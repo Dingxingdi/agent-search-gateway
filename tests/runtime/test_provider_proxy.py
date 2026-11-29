@@ -7,7 +7,7 @@ import ssl
 import struct
 import subprocess
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from http.client import HTTPResponse
 from pathlib import Path
 from typing import cast
@@ -520,7 +520,7 @@ async def _routing_server(
 
         async def wait_closed(writer: asyncio.StreamWriter) -> None:
             # A peer may reset the connection after reading the complete response.
-            with suppress(ConnectionResetError):
+            with suppress(ConnectionResetError, BrokenPipeError):
                 await writer.wait_closed()
 
         await asyncio.wait_for(asyncio.gather(*(wait_closed(writer) for writer in writers)), 3)
@@ -597,6 +597,27 @@ async def test_routing_server_closes_after_tls_peer_resets_completed_response(
         assert port is not None
         await asyncio.to_thread(read_and_reset, port)
         assert requests == ["GET / HTTP/1.1"]
+
+
+@pytest.mark.parametrize(
+    ("close_error", "tolerated"),
+    [(ConnectionResetError, True), (BrokenPipeError, True), (ConnectionAbortedError, False)],
+)
+async def test_routing_server_writer_close_errors(
+    monkeypatch: pytest.MonkeyPatch, close_error: type[ConnectionError], tolerated: bool
+) -> None:
+    wait_closed = asyncio.StreamWriter.wait_closed
+
+    async def report_close_error(writer: asyncio.StreamWriter) -> None:
+        await wait_closed(writer)
+        raise close_error("writer shutdown")
+
+    with nullcontext() if tolerated else pytest.raises(close_error, match="writer shutdown"):
+        async with _routing_server(b"verified") as (url, requests):
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.get(url)
+            assert response.content == b"verified" and requests == ["GET / HTTP/1.1"]
+            monkeypatch.setattr(asyncio.StreamWriter, "wait_closed", report_close_error)
 
 
 async def test_ssl_cert_directory_trusts_certificate_from_second_directory(
