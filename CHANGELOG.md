@@ -8,6 +8,8 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-11-29
+
 ### Added
 
 - Nimble, Context.dev and Valyu support opt-in keyword search and URL fetch. Academic Valyu can be enabled separately for paper search.
