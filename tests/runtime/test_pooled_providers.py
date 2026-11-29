@@ -232,6 +232,66 @@ async def test_langsearch_pool_falls_back_only_after_member_failure(
     assert hosts == expected_hosts
 
 
+@pytest.mark.parametrize(
+    "case, expected_hosts, count",
+    [
+        ("empty", ["first.test"], 0),
+        ("partial", ["first.test"], 1),
+        ("rejected", ["first.test"], 0),
+        ("http", ["first.test", "second.test"], 1),
+        ("business", ["first.test", "second.test"], 1),
+        ("retry", ["first.test", "first.test"], 1),
+    ],
+)
+async def test_valyu_member_fallback_and_physical_retry(
+    case: str, expected_hosts: list[str], count: int
+) -> None:
+    from agent_search_gateway.config import ResolvedRateWindow
+    from agent_search_gateway.providers.web.valyu import ValyuAdapter
+    from tests.support.controlled import ManualClock
+
+    hosts: list[str] = []
+    clock = ManualClock()
+    policy = ResolvedRatePolicy((ResolvedRateWindow(2, 600),))
+    gates = [RateGate(policy, monotonic=clock.monotonic, sleep=clock.sleep) for _ in range(2)]
+    valid = {"url": "https://article.test", "title": "Article"}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "first.test":
+            if case == "http":
+                return httpx.Response(401)
+            if case == "business":
+                return httpx.Response(200, json={"success": False})
+            if case == "retry" and len(hosts) == 1:
+                return httpx.Response(429)
+            if case in {"empty", "partial", "rejected"}:
+                rows = {"empty": [], "partial": [None, valid], "rejected": [None, {}]}[case]
+                return httpx.Response(206, json={"success": True, "results": rows})
+        return httpx.Response(200, json={"success": True, "results": [valid]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        members: list[CredentialMember[WebAdapter]] = []
+        for host, gate in zip(("first.test", "second.test"), gates, strict=True):
+            executor = HttpJsonExecutor(
+                client, RetryPolicy(2, 0.01, 0.02, 1.0), provider_name="valyu", rate_gate=gate
+            )
+            adapter = ValyuAdapter(
+                name="valyu",
+                api_url=f"https://{host}",
+                secret=SecretValue("fixture"),
+                http_executor=executor,
+            )
+            members.append(CredentialMember(adapter, rate=gate))
+        pool = CredentialPool("web", "valyu", members, strategy="fill_first")
+        hits = await PooledWebProvider(pool).search("topic")
+        assert hits == [KeywordSearchHit(valid["url"], title="Article")] * count
+        assert hosts == expected_hosts
+        if case == "retry":
+            assert gates[0].next_available_in_seconds() == 600
+            assert gates[1].next_available_in_seconds() == 0
+
+
 def _physical_client(
     http: httpx.AsyncClient, host: str, *, request_body_bytes: int = 512
 ) -> OpenAIChatCompletionsClient:

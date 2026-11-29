@@ -23,6 +23,15 @@ def test_readme_separates_end_user_tool_install_from_locked_development() -> Non
     assert tool_install_index < development_index
 
 
+def test_installed_cli_alias_is_documented_with_its_canonical_names() -> None:
+    for path in ("README.md", "docs/public-interface.md"):
+        document = (_ROOT / path).read_text(encoding="utf-8")
+        assert "`asg`" in document
+        assert "`asg --version`" in document
+        assert "`agent-search-gateway <version>`" in document
+        assert "`agent-search-gateway-mcp`" in document
+
+
 def test_optional_mcp_install_and_client_setup() -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     assert "uv tool install '.[mcp]'" in readme

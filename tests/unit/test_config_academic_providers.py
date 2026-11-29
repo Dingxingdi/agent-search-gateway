@@ -147,6 +147,71 @@ def test_enabled_openalex_resolves_api_key_and_optional_contact(with_contact: bo
     assert dict(provider.options) == {}
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_valyu_academic_credentials_are_resolved_per_member(enabled: bool) -> None:
+    from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
+
+    names = ("VALYU_API_KEY", "SECOND")
+    members = [
+        {"api_key_env": name, "api_url": f"https://member-{i}.test"} for i, name in enumerate(names)
+    ]
+    table = {
+        "enabled": enabled,
+        "use_proxy": False,
+        "credential_strategy": "fill_first",
+        "credentials": [
+            members[0],
+            {
+                **members[1],
+                "rate_limits": [{"requests": 2, "period_seconds": 60}],
+                "max_concurrency": 3,
+                "min_interval_seconds": 1,
+            },
+        ],
+    }
+    [provider] = resolve_academic_provider_config(
+        {"academic_providers": {"valyu": table}},
+        build_default_academic_registry(),
+        dict.fromkeys(names, "fixture") if enabled else {},
+    ).providers
+    assert provider.enabled is enabled
+    if enabled:
+        a, b = provider.credentials
+        assert provider.credential_strategy == "fill_first"
+        assert provider.use_proxy is False
+        assert [c.options["api_url"] for c in (a, b)] == [m["api_url"] for m in members]
+        assert (a.api_key_env, b.api_key_env) == names
+        assert a.max_concurrency is None and a.rate_policy.windows == ()
+        assert a.rate_policy.min_interval_seconds is None
+        assert b.max_concurrency == 3 and b.rate_policy.min_interval_seconds == 1
+        assert [(w.requests, w.period_seconds) for w in b.rate_policy.windows] == [(2, 60)]
+    else:
+        assert provider.credentials == ()
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        {},
+        {"api_key_env": "MISSING"},
+        {"api_key_env": "KEY", "contact_email_env": "CONTACT"},
+        {"api_key_env": "KEY", "max_concurrency": 0},
+        {"api_key_env": "KEY", "api_url": "ftp://invalid.test"},
+        {"api_key_env": "KEY", "unknown": True},
+    ],
+)
+def test_valyu_academic_rejects_invalid_enabled_member(member: dict[str, object]) -> None:
+    from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
+
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_academic_provider_config(
+            {"academic_providers": {"valyu": {"enabled": True, "credentials": [member]}}},
+            build_default_academic_registry(),
+            {"KEY": "fixture", "CONTACT": "example@example.test"},
+        )
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+
+
 def test_academic_config_supports_none_optional_and_required_modes() -> None:
     data = {
         "academic_providers": {

@@ -1,0 +1,15 @@
+{
+  "success": true,
+  "results": [
+    {
+      "url": "https://other.example.test/",
+      "status": "success",
+      "content": "Unsolicited body"
+    },
+    {
+      "url": "https://example.test/page",
+      "status": "success",
+      "content": " \n# Verified page\n\nOriginal text.\n "
+    }
+  ]
+}

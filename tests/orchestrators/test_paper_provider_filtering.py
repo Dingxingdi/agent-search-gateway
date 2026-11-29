@@ -124,28 +124,30 @@ async def test_paper_empty_runtime_precedes_selection(tmp_path: Path, selector: 
     assert empty.value.code is ErrorCode.EMPTY_QUERY
 
 
-async def test_paper_selected_failure_does_not_fall_back(tmp_path: Path) -> None:
-    providers = _providers()
-    providers[1].failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "selected failed")
+@pytest.mark.parametrize("selected", ["openalex", "valyu"])
+async def test_paper_selected_failure_does_not_fall_back(tmp_path: Path, selected: str) -> None:
+    providers = (*_providers(), FakeAcademicSearchProvider("valyu"))
+    target = next(p for p in providers if p.name == selected)
+    target.failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "selected failed")
     orchestrator, resolver, _ = _build(tmp_path, providers)
     with pytest.raises(ExecutionFailure) as error:
-        await orchestrator.paper_search("query", request_id="11111111", provider="openalex")
+        await orchestrator.paper_search("query", request_id="11111111", provider=selected)
     assert error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert error.value.message == "All academic search provider pipelines failed"
-    assert [p.calls for p in providers] == [[], ["query"], []]
+    assert all(p.calls == (["query"] if p.name == selected else []) for p in providers)
     assert not resolver.calls
     assert not list((tmp_path / "results").glob("*"))
 
 
-async def test_paper_empty_selected_success(tmp_path: Path) -> None:
-    providers = _providers()
-    providers[1].result = []
+@pytest.mark.parametrize("selected", ["openalex", "valyu"])
+async def test_paper_empty_selected_success(tmp_path: Path, selected: str) -> None:
+    providers = (*_providers(), FakeAcademicSearchProvider("valyu"))
+    target = next(p for p in providers if p.name == selected)
+    target.result = []
     orchestrator, resolver, _ = _build(tmp_path, providers)
-    path = Path(
-        await orchestrator.paper_search("query", request_id="11111111", provider="openalex")
-    )
+    path = Path(await orchestrator.paper_search("query", request_id="11111111", provider=selected))
     assert path.read_text() == ""
-    assert [p.calls for p in providers] == [[], ["query"], []]
+    assert all(p.calls == (["query"] if p.name == selected else []) for p in providers)
     assert resolver.calls == []
 
 

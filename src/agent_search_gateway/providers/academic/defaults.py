@@ -13,6 +13,7 @@ from .registry import (
 )
 from .semantic_scholar import SemanticScholarProvider
 from .unpaywall import UnpaywallResolver
+from .valyu import ValyuProvider
 
 _ALLOWED_OPTIONS = frozenset({"api_url"})
 
@@ -42,6 +43,7 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             "crossref", CrossrefProvider, _ALLOWED_OPTIONS, "none", "optional"
         ),
         AcademicProviderRegistration("core", CoreProvider, _ALLOWED_OPTIONS, "required", "none"),
+        AcademicProviderRegistration("valyu", ValyuProvider, _ALLOWED_OPTIONS, "required", "none"),
     )
     for registration in registrations:
         registry.register(registration)

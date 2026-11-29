@@ -938,7 +938,7 @@ def test_disabled_new_provider_needs_no_credential_or_constructor_validation() -
     }
 
 
-_NEW_KEYED_PROVIDERS = ("doubao", "youcom", "keenable")
+_NEW_KEYED_PROVIDERS = ("doubao", "youcom", "keenable", "nimble", "context_dev", "valyu")
 _NEW_PROVIDERS = (*_NEW_KEYED_PROVIDERS, "open_websearch")
 
 
@@ -1146,6 +1146,21 @@ def test_new_keyed_provider_requires_named_environment_value(
             {"web_providers": {provider_name: table}},
             build_default_registry(),
             {"OTHER": "unused"},
+        )
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+
+
+@pytest.mark.parametrize("name", ["nimble", "context_dev", "valyu"])
+@pytest.mark.parametrize(
+    "option", [{"api_url": "  "}, {"api_url": 9}, {"min_interval_seconds": -1}]
+)
+def test_rest_web_rejects_invalid_member_endpoint_or_interval(
+    name: str, option: dict[str, object]
+) -> None:
+    table = {"enable_search": True, "credentials": [{"api_key_env": "KEY", **option}]}
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config(
+            {"web_providers": {name: table}}, build_default_registry(), {"KEY": "fixture"}
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
 

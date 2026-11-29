@@ -101,13 +101,13 @@ Nimble/Context.dev use `Authorization: Bearer ...`; both Valyu adapters use `X-A
 - Reference: `src/agent_search_gateway/providers/web/langsearch.py`, `tests/support/http.py`, `tests/support/web_diagnostics.py`
 - Docs: Architecture D3/D7/D9; testing W1–W11 and the Nimble Search row.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Start with `test_nimble_search_posts_metadata_only_request`: construct the adapter directly with a recording requester and a complete synthetic success envelope. Search a Unicode/punctuation query. Assert exactly one POST, joined base/path, Bearer auth, `stage="search"`, the exact body above, ordered URL/title/description mapping and both body fields empty.
 
 Add one behavior per cycle: base ending in slash/path prefix; absent/null optional text; unexpected answer/content ignored even when its type is invalid; empty/mixed/all-rejected arrays; invalid root/results; documented business failure; accurate candidate counts. Wrong non-null title/description types reject that item, not its valid neighbors.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_nimble.py::test_nimble_search_posts_metadata_only_request -v
@@ -115,7 +115,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: the missing Nimble adapter behavior is reported by the test, not an unrelated collection error. Later cases must fail on their own request/mapping/envelope assertion before the corresponding implementation.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 store injected name/base/SecretValue/JsonRequester
@@ -131,7 +131,7 @@ emit one provider_candidates_summary and return surviving hits
 
 Keep diagnostics as a small module-local extractor where the generic search extractor does not match the vendor envelope. Reuse safe/best-effort diagnostics. Do not construct an HTTP client or retry inside the adapter.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_nimble.py tests/providers/web/test_langsearch.py -v
@@ -139,7 +139,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: all added cases and the reference adapter regressions pass. Add MockTransport cases for decode/nonretryable HTTP, diagnostics classification, redaction and diagnostic-only exceptions; use generic executor tests for exhaustive retry behavior.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Keep parsing and response diagnostics consistent without parsing twice into externally visible events. Avoid a new vendor-common framework. Re-run the Step 4 command.
 
@@ -153,13 +153,13 @@ Keep parsing and response diagnostics consistent without parsing twice into exte
 - Reference: `src/agent_search_gateway/providers/web/common.py` and `src/agent_search_gateway/providers/web/exa.py`
 - Docs: Architecture D3/D7; error handling §4.1/§6; testing F1–F10.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add `test_nimble_fetch_requires_successful_matching_markdown`. With an admitted/normalized target, require a single Markdown-only Extract request and a candidate whose two body fields contain the returned text.
 
 Cycle through `status="success"` versus documented failure/pending states and wrong types; absent/invalid data; missing/null/blank/non-string Markdown; absent/invalid/mismatched required returned URL; normalized-equivalent URL; unsolicited HTML; transport/decode failures. A successful status plus a nonmatching final URL must fail. Do not accept a queued task or poll for completion.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_nimble.py -k fetch -v
@@ -167,7 +167,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: Fetch is not implemented or fails the newly specified strict success/body/identity check.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 send one POST /v2/extract with the single target and formats=["markdown"]
@@ -179,7 +179,7 @@ return URLFetchCandidate(raw_content=markdown, content=markdown)
 
 Use `parse_fetch_with_diagnostics` / `fetch_response_diagnostics` around the same side-effect-free parser if suitable. Business failures carry only allowlisted status/code/message diagnostics. Do not introduce redirect equivalence, browser options, polling or a fallback format.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_nimble.py tests/providers/test_http_executor.py -v
@@ -187,7 +187,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: Search remains metadata-only, strict Extract tests pass, diagnostic-only failure preserves successful parsing, and only the executor performs physical retries.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Remove duplicated local envelope checks where useful, retain one request per physical attempt, and re-run Step 4.
 
@@ -201,7 +201,7 @@ Remove duplicated local envelope checks where useful, retain one request per phy
 - Reference: `src/agent_search_gateway/providers/web/langsearch.py`, `tests/support/http.py`
 - Docs: Architecture D4/D7; error handling §2/§4.2; testing W1–W11.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Start with `test_context_dev_search_posts_metadata_only_request`, asserting the exact two-field body, Bearer auth, correct prefix joining, query preservation and description mapping with empty bodies. Specifically assert the absence of `markdownOptions` and `highlightsOptions`.
 
@@ -209,7 +209,7 @@ Add `test_context_dev_search_rejects_query_over_500_characters` with 500/501-cha
 
 Cover optional metadata, mixed/empty/all-rejected results, wrong envelope types, documented `error_code`/message failure, successful partial results, unsolicited Markdown/highlights and safe diagnostics.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_context_dev.py -k search -v
@@ -217,7 +217,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: the adapter behavior is missing; each subsequent boundary case fails before the corresponding check exists.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 validate the received query against the documented 1..500 character bound
@@ -229,7 +229,7 @@ ignore unsolicited page content/highlights; return discovery hits only
 
 Keep Context-specific failure interpretation local. Do not require an invented top-level `success` field, reject a valid partial result solely for being partial, or add public query options.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_context_dev.py tests/providers/web/test_nimble.py -v
@@ -237,7 +237,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: all Search cases pass; the oversized query makes zero HTTP calls and other adapters' query contracts remain intact.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Keep the length check and vendor envelope validation inside this module. Re-run Step 4; do not alter shared input limits or the parser.
 
@@ -252,13 +252,13 @@ Keep the length check and vendor envelope validation inside this module. Re-run 
 - Reference: `src/agent_search_gateway/providers/web/common.py`
 - Docs: Architecture D4/D7; error handling §4.2; testing F1–F10.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add `test_context_dev_fetch_requires_markdown_success`. Assert the exact single-URL Scrape body and nonempty expected candidate content.
 
 Add separate cases for `markdown.success` absent/null/false/`1`/`"true"`, another successful format with failed Markdown, missing/non-object Markdown envelope, invalid/blank data, a non-object root, and an explicitly incompatible or invalid returned URL. Accept existing normalized-equivalent identities. Test any documented no-echo single-URL response only after confirming the response association contract; absence is not permission to ignore an explicitly returned bad identity.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_context_dev.py -k fetch -v
@@ -266,7 +266,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: the missing Fetch implementation or the particular missing strict per-format check fails.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 send one POST /v1/web/scrape for the normalized target
@@ -279,7 +279,7 @@ return URLFetchCandidate with that verified Markdown in both body fields
 
 HTTP success, HTML success, metadata, or an error message is insufficient. Keep the parser side-effect-free for reuse by the existing Fetch diagnostic helpers. No scrape-to-search fallback, extra formats or browser actions.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_context_dev.py tests/providers/test_http_executor.py -v
@@ -287,7 +287,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: Fetch failures remain typed, no unrelated body is returned, diagnostics use safe classifications, and the query-limit/Search cases remain green.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Keep business validation separate from best-effort diagnostic formatting and re-run Step 4. Do not alter normalization rules.
 
@@ -301,13 +301,13 @@ Keep business validation separate from best-effort diagnostic formatting and re-
 - Reference: `src/agent_search_gateway/providers/web/langsearch.py`, `src/agent_search_gateway/providers/diagnostics.py`
 - Docs: Architecture D5/D7/D9; error handling §4.3; testing W1–W11.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add `test_valyu_search_posts_web_only_request`, asserting X-API-Key, unchanged query, exact bounded body and a single request. Use an envelope with `success: true`, ordered results and an optional warning. Assert URL/title/description mapping and empty body fields even when upstream supplies content.
 
 Add separate cases for every wrong `success` value, including `1`, `"true"` and missing; malformed root/results; empty/mixed/all-rejected arrays; invalid optional field types; valid warnings; correct count events; diagnostics failure that preserves a valid result. Exact request equality excludes `url_only`, fast mode, AI answer calls and per-hit Contents requests.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_valyu.py -k search -v
@@ -315,7 +315,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: the missing Web Valyu implementation, then the specific absent envelope/candidate behavior, causes the failure.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 send POST /v1/search with search_type="web" and response_length=1000
@@ -327,7 +327,7 @@ emit one search/adapter candidate summary
 
 Use an adapter-local business-aware diagnostic extractor. A generic "results is a list" classifier would misclassify `success: false` plus an array. Select only safe scalar error/status fields. Bounded returned text is not a billing limit and must not be described as one.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_valyu.py tests/providers/web/test_langsearch.py tests/observability/test_provider_diagnostics.py -v
@@ -335,7 +335,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: strict boolean validation, tolerant item handling, warning preservation and safe diagnostics all pass without modifying shared observability.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Reuse local request headers and envelope parsing only where their contracts are identical. Do not import the future Academic Valyu adapter or add a shared Valyu base class. Re-run Step 4.
 
@@ -349,13 +349,13 @@ Reuse local request headers and envelope parsing only where their contracts are 
 - Reference: `src/agent_search_gateway/providers/web/exa.py` and `src/agent_search_gateway/providers/web/common.py`
 - Docs: Architecture D5/D7; error handling §4.4/§6; testing F1–F10.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add `test_valyu_fetch_uses_matching_successful_contents_result`. Include an unsolicited other result before the matching one to prove that selecting the first result is insufficient. Assert exactly one requested URL, synchronous normal extraction, summary/screenshot disabled, short response, X-API-Key and `stage="fetch"`.
 
 Cycle through root `success` wrong types/false/missing; wrong results type; no matching result; matching result `status` missing/invalid/`failed`/`not_found`; missing/null/blank/object content; explicit invalid or incompatible returned URL; explicit incompatible `final_url`; normalized-equivalent URL/final URL; valid extra results. Do not accept an async job envelope.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_valyu.py -k fetch -v
@@ -363,7 +363,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: Fetch is absent or the newly tested identity/status/body invariant fails.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 POST /v1/contents once with the approved one-URL synchronous body
@@ -377,7 +377,7 @@ return the associated text in URLFetchCandidate; otherwise raise Web failure
 
 Ignore unsolicited entries as possible sources of content; never use their bodies for the target. A missing or invalid matching result is failure. Preserve the existing URL-equivalence policy even if the vendor documents looser redirect heuristics. Reuse Fetch diagnostic helpers and executor HTTP/decode handling.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/web/test_valyu.py tests/providers/test_http_executor.py -v
@@ -385,7 +385,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: only verified matching successful text is returned; no polling, extra extraction, AI request or SDK retry occurs. Existing Search tests remain green.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Share only module-local checks that preserve both operations' exact semantics. Re-run Step 4.
 
@@ -399,7 +399,7 @@ Share only module-local checks that preserve both operations' exact semantics. R
 - Reference: `src/agent_search_gateway/providers/academic/core.py`, `src/agent_search_gateway/providers/academic/common.py`, `tests/support/http.py`, `tests/support/academic_diagnostics.py`
 - Docs: Architecture D6; error handling §4.3/§5; testing P1/P3/P6/P7/P9–P12.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add `test_valyu_paper_search_posts_academic_only_request`. Use a synthetic academic paper result containing the documented required response fields, a stable illustrative native paper ID, title, landing URL and `source_type="paper"`. Assert the complete request body, stage, auth, custom base prefix, one request and a minimal `PaperSearchHit(source="valyu", ...)`.
 
@@ -407,7 +407,7 @@ Then test exact boolean success, root/results types, empty success, successful w
 
 Where official source/schema evidence identifies chunk-only records, add a P6 negative case with `source_type="paper"`, valid title/URL and nonempty ID that still represents only a chunk. Reject that documented identity; do not invent a chunk discriminator or reject opaque IDs by an arbitrary string heuristic. If document-versus-chunk semantics cannot be established, keep L7 explicitly unverified.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/academic/test_valyu.py::test_valyu_paper_search_posts_academic_only_request -v
@@ -415,7 +415,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: the Academic adapter is missing, then each newly introduced identity or envelope check fails until implemented.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 construct ValyuProvider with injected executor, SecretValue and api_url
@@ -434,7 +434,7 @@ Use the actual upstream `id`, not a transaction ID, array index, synthesized has
 
 A module-local response diagnostic extractor must check `success is True`; do not reuse `json_candidates_diagnostics` alone for a business-status envelope. Preserve the existing `ProtocolFailure` contract and allowlisted candidate reasons.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/academic/test_valyu.py tests/providers/academic/test_core.py tests/academic/test_paper_aggregator_identity.py -v
@@ -442,7 +442,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: valid minimum papers are accepted by aggregation; non-papers and invalid required identity are rejected per item; empty/all-rejected lists are successful; business/envelope failures are ProtocolFailure.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Use the existing mapper for counts and rejection logs once. Keep this module independent of `src/agent_search_gateway/providers/web/valyu.py`. Re-run Step 4.
 
@@ -455,7 +455,7 @@ Use the existing mapper for counts and rejection logs once. Keep this module ind
 - Reference: `src/agent_search_gateway/academic/normalization.py`, `src/agent_search_gateway/academic/aggregator.py`, `src/agent_search_gateway/providers/diagnostics.py`, `tests/support/academic_diagnostics.py`
 - Docs: Architecture D6/D9; error handling §5/§7; testing P2/P4/P5/P8/P12.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add `test_valyu_paper_search_maps_explicit_bibliographic_fields`. Extend a synthetic paper with documented `authors`, `abstract`, `doi`, `publication_date` and `citation_count`. Assert exact existing Python types and canonical identifiers, then run actual aggregation.
 
@@ -463,7 +463,7 @@ Add distinct cases for a supported arXiv landing URL and DOI URL; malformed or u
 
 Use real HTTP transport for diagnostic classification/redaction and ordinary diagnostic-extractor exceptions. Use `event_fields`, `assert_candidate_counts` and `assert_private_payload_absent` from the existing Academic support module. Do not reuse its narrowly hardcoded `assert_json_candidates` fixture expectations for this different matrix.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/academic/test_valyu.py::test_valyu_paper_search_maps_explicit_bibliographic_fields -v
@@ -471,7 +471,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: the required-identity-only implementation lacks the asserted optional mapping. Add malformed optional-field tests before broadening the mapper.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 authors = string_tuple(documented authors)
@@ -489,7 +489,7 @@ If a later verified schema explicitly supplies additional supported metadata, ma
 
 Keep business diagnostics scalar, bounded and best-effort. Do not swallow cancellation. Reject malformed candidates without invalidating the whole successful results list.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/academic/test_valyu.py tests/academic/test_identifier_normalization.py tests/academic/test_paper_aggregator_identity.py tests/academic/test_paper_aggregator_merge.py -v
@@ -497,7 +497,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: exact optional values map correctly; invalid optional data does not poison valid minimum identity; generic page text remains outside abstract; counts and safe diagnostics are accurate.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Keep any helper private and focused. Reuse existing normalizers, leave the public PaperIdentifiers model and aggregation algorithm intact, and re-run Step 4.
 
@@ -523,7 +523,7 @@ Keep any helper private and focused. Reuse existing normalizers, leave the publi
 
 This task connects already-tested adapters to the existing system. Keep the initial registry test RED before adding registration entries. The remaining scenarios are integration regressions, not justification to redesign the core.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add `test_new_rest_providers_are_registered_in_approved_order` to the Web registry suite. Before registration, assert the missing names explicitly so the failure identifies the absent feature. Verify 29 Web registrations and the exact suffix:
 
@@ -558,7 +558,7 @@ Add public workflow cases to the new acceptance module using the existing isolat
 
 Use existing CLI/MCP contract suites for transport parity; no new MCP route or full transport matrix is needed.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/test_registry.py::test_new_rest_providers_are_registered_in_approved_order -v
@@ -566,7 +566,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers/
 
 Expected: `nimble`, `context_dev` and `valyu` are absent before the default-registry edit. Run the Academic counterpart likewise. For subsequent already-green infrastructure cases, record regression evidence rather than claiming a fabricated initial failure.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```text
 import the three completed Web adapters
@@ -579,7 +579,7 @@ let the existing config parser, runtime factory and pooled facades do the rest
 
 Do not add a vendor branch to runtime/config/doctor or modify pooling. If a test identifies an adapter constructor or mapping mismatch, fix that new adapter with a targeted test. Keep Web and Academic Valyu separate even when their environment reference is identical.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers tests/runtime tests/unit/test_config_web_providers.py tests/unit/test_config_academic_providers.py tests/doctor tests/acceptance/test_nimble_context_valyu.py tests/orchestrators/test_paper_provider_filtering.py tests/orchestrators/test_paper_search_pipeline.py -v
@@ -587,7 +587,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/providers 
 
 Expected: registrations, real assembly, correct requests, state isolation and workflow assertions pass. Full documentation-count contracts are updated in Task 10 before the repository-wide gate.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Keep adapter factories independent, reuse existing test utilities and parameterize only truly identical cases. Do not build a second test/runtime framework. Re-run Step 4 after any refactor.
 
@@ -605,7 +605,7 @@ Keep adapter factories independent, reuse existing test utilities and parameteri
 - Reference: `tests/docs/test_documented_config.py:142-168,360,609-641,909`
 - Docs: Architecture D8/D10/§6/§7; testing §6.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Extend existing documented-config tests to expect all four new disabled tables, exact base URLs and environment reference names, and independent enablement. For Academic Valyu, add an explicit enabled test: the existing template loop only enables Web entries and Unpaywall.
 
@@ -613,7 +613,7 @@ Update the provider-selection fixture's 22 Web templates to 25, keeping all prev
 
 Extend installation documentation assertions for the installed alias without rewriting canonical command examples. Do not alter the existing CI invocation/matrix assertions.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/docs/test_documented_config.py tests/docs/test_installation_contract.py -v
@@ -621,7 +621,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/docs/test_
 
 Expected: the newly required provider examples, names/counts and alias documentation are not yet present.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 Add the existing-schema credential arrays:
 
@@ -647,7 +647,7 @@ In README/public-interface/rate reference/changelog, document:
 
 Use source-backed account/plan policies in the rate reference. A reliable published fixed limit may be documented, but do not invent a numeric window when the source only describes account-specific limits. Update checked-date expectations for the three new names to the actual implementation verification date, while preserving older rows' dates. Do not update `docs/site/index.html` unless a real maintained enumeration is found; none was identified during planning.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/docs tests/unit/test_config_web_providers.py tests/unit/test_config_academic_providers.py -v
@@ -655,7 +655,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/docs tests
 
 Expected: disabled examples load without new keys; enabling each entry requires its proper credential; Web/Academic Valyu remain separate; all documentation names/counts and existing installation contracts agree.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Use one clear Valyu rate row with both category policies rather than duplicating the name and breaking the set-based contract. Remove redundant documentation while preserving the billing/identity limitations. Re-run Step 4.
 
@@ -669,7 +669,7 @@ Use one clear Valyu rate row with both category policies rather than duplicating
 - Reference: `tests/mcp/wheel_smoke.py:22-29,71-125`, `tests/acceptance/test_gateway_workflows.py:76-116`, `.github/workflows/ci.yml:128-148`
 - Docs: Architecture D2; testing §5; alias documentation from Task 10.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add `test_console_scripts_share_cli_entrypoint` using `tomllib` to assert:
 
@@ -687,7 +687,7 @@ Extend the existing wheel smoke script, which already runs in separate base and 
 
 The wheel script runs under `-I`, outside the source-tree import path. Do not import pytest or `tests.mcp._support`: the latter imports MCP/uvicorn and would contaminate the base installation. A small standard-library/installed-runtime helper inside `wheel_smoke.py` is sufficient. Use `await asyncio.to_thread(_run, ...)` for synchronous subprocess calls while the private daemon runs on the event loop.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/unit/test_package_metadata.py::test_console_scripts_share_cli_entrypoint -v
@@ -695,7 +695,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/unit/test_
 
 Expected: the `asg` script entry is absent. Build/install the pre-change wheel in a fresh isolated tool directory when validating the new installed-command assertion; it should fail because the executable is missing, not because a global alias happened to exist.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ```toml
 [project.scripts]
@@ -706,7 +706,7 @@ asg = "agent_search_gateway.cli:main"
 
 No wrapper, parser branch, shell alias, daemon rename, new path or MCP alias is needed. Keep the existing wheel CI calls; extending the invoked script already covers both installation modes.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/unit/test_package_metadata.py tests/cli/test_cli.py tests/docs/test_installation_contract.py tests/mcp/test_entrypoint.py -v
@@ -714,7 +714,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/unit/test_
 
 Then execute **both** isolated wheel modes using the exact commands in the final package gate below. Expected: the installed alias exists, resolves correctly, matches canonical behavior for success and failure, and base install still avoids optional MCP imports.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Keep daemon startup/cleanup bounded and stop only the helper's own daemon. Reuse the wheel script's existing runner/environment functions. Re-run Step 4 and the affected wheel modes if the helper changes.
 
@@ -730,7 +730,7 @@ Keep daemon startup/cleanup bounded and stop only the helper's own daemon. Reuse
 - Reference: `tests/integration/test_live_langsearch.py`, `tests/unit/test_live_langsearch_validation.py`, `tests/cli/test_cli.py`, `tests/acceptance/test_gateway_workflows.py`
 - Docs: Testing L1–L7 and §7; error handling §8.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Write offline tests for the new harness before making any real request. Start with `test_nimble_live_search_requires_positive_retrieval`, using an injected MockTransport and isolated paths to prove that HTTP success with an empty result is not reported as positive retrieval. Keep the test collectable while its harness is absent, as in the earlier adapter tasks.
 
@@ -748,7 +748,7 @@ Exercise each operation's evidence collector with synthetic success and failure.
 
 Parameterize shared evidence rules where useful, while retaining vendor-specific payload/status assertions. This test module exercises test-harness behavior; it must not add methods to production classes.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/unit/test_live_nimble_context_valyu_validation.py::test_nimble_live_search_requires_positive_retrieval -v
@@ -756,7 +756,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/unit/test_
 
 Expected: the requested evidence rule is not yet implemented. A missing service key, blocked network or skipped integration test is not the expected RED.
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 Follow the existing LangSearch harness's isolated configuration, safe evidence, injected client factory, bounded `_run(..., budget=90)` and cleanup pattern. The new modules are opt-in under `WEB_SEARCH_RUN_INTEGRATION=1`; their offline validation remains runnable with that flag off. Reuse a small local test helper only if it removes actual repeated orchestration; do not create a production live-test framework.
 
@@ -791,7 +791,7 @@ For L7, first establish paper/document granularity independently of stability: f
 
 A service/key/plan/credit/network/schema/empty-result problem must be classified for the specific operation. Preserve ordinary executor retries within the deadline. No unbounded reruns or extra modes are authorized by the smoke plan.
 
-- [ ] **Step 4: Run test to verify it passes (and component suite)**
+- [x] **Step 4: Run test to verify it passes (and component suite)**
 
 ```bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/unit/test_live_nimble_context_valyu_validation.py tests/unit/test_live_langsearch_validation.py -v
@@ -800,7 +800,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest tests/integratio
 
 Expected: deterministic harness validation passes without vendor traffic; all seven live tests are skipped while opt-in is off. Run the actual live operations only at the live gate below, after offline/package verification.
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 Keep evidence helpers small, callbacks best-effort and cleanup bounded. Retain independent L1–L7 results even when common harness code is shared. Re-run Step 4.
 
@@ -958,12 +958,75 @@ Deliver implementation artifacts at their absolute LocalHost paths. Do not uploa
 
 Before marking implementation complete, verify these cross-task invariants:
 
-- [ ] All seven requests use the same documented payloads in adapters, fixtures, request guards and live checks.
-- [ ] `URLFetchCandidate` identity is validated before construction; no invented URL member.
-- [ ] Web failures remain `ExecutionFailure`; Academic protocol failures remain `ProtocolFailure`; ordinary transport/retry/cancellation contracts are preserved.
-- [ ] Optional Academic types match the current dataclass; native IDs stay in `source_id`/sources rather than a new public identifier.
-- [ ] Existing helpers' real signatures are used; no duplicate summary event or unsupported candidate rejection reason.
-- [ ] Registry/config/docs distinguish 37 registrations from 36 unique provider names.
-- [ ] Wheel smoke executes installed code in both dependency modes and covers a real private-daemon operation with mocked upstream.
-- [ ] Seven live outcomes are reported honestly, including upstream field/identity uncertainties.
-- [ ] All actual changes remain in the approved worktree and scope.
+- [x] All seven requests use the same documented payloads in adapters, fixtures, request guards and live checks.
+- [x] `URLFetchCandidate` identity is validated before construction; no invented URL member.
+- [x] Web failures remain `ExecutionFailure`; Academic protocol failures remain `ProtocolFailure`; ordinary transport/retry/cancellation contracts are preserved.
+- [x] Optional Academic types match the current dataclass; native IDs stay in `source_id`/sources rather than a new public identifier.
+- [x] Existing helpers' real signatures are used; no duplicate summary event or unsupported candidate rejection reason.
+- [x] Registry/config/docs distinguish 37 registrations from 36 unique provider names.
+- [x] Wheel smoke executes installed code in both dependency modes and covers a real private-daemon operation with mocked upstream.
+- [x] Seven live outcomes are reported honestly, including upstream field/identity uncertainties.
+- [x] All actual changes remain in the approved worktree and scope.
+
+## Execution record — 2026-11-29
+
+Tasks 1–12 are implemented in the designated worktree. Gates A and B passed. Gate C produced six verified live operations and one explicit, unresolved Academic identity-granularity requirement (L7); the implementation must not be described as seven-operation live acceptance.
+
+### Implementation and review
+
+- Tasks 1–9: four independent adapters, both registry extensions, required native identity and optional bibliography mapping, configuration/runtime/pool regressions, and private-daemon workflow tests are complete.
+- Task 10: all four disabled configuration tables, provider and alias documentation, public-interface documentation, the Unreleased changelog and documentation assertions are complete. The three previously blocked public files were updated using the user's authorized Bash workflow with SHA-256 checks and exact replacements. The former 12 documentation/configuration failures are resolved.
+- Task 11: the installed `asg` entry point targets the same CLI main function. Source tests and both isolated installed-wheel modes passed, including canonical/alias behavior and an actual private-daemon operation using a mocked upstream.
+- Task 12: bounded live harnesses and offline evidence validation are complete. The harness regression has 83 passes (64 new-provider cases and 19 existing LangSearch cases). All seven live operations were subsequently executed once; no alternate business query or stability repeat was made in this run.
+
+Independent review found no actionable production defects. The paper merge regression was strengthened to associate each DOI/arXiv identifier and distinct abstract with its exact Semantic Scholar record. Two L7 harness defects were found and corrected with regression tests: conflicting accepted DOI/arXiv identities must reject a stability match, and a valid empty primary academic search permits one bounded alternate query before any separate stability repeat. Re-review confirmed both corrections. The final Task 10 documentation/configuration review found no issues; component tests verified literal environment-reference names that the connector masks during review.
+
+Two test-layout adjustments were necessary: `tests/providers/web/__init__.py` prevents the two planned `test_valyu.py` files from colliding during default pytest collection, and the existing runtime registry golden was extended with the three appended Web registrations. Doctor's two added no-network/category-label/redaction checks are in the new acceptance module.
+
+### Offline and package evidence
+
+The source environment is Linux WSL2 x86_64 with Python 3.12.3. The isolated wheel installations used Linux x86_64 and Python 3.14.6; the MCP installation had SDK 2.3.0. The CI platform/Python matrix and CI secret-scanning action were not run locally.
+
+| Check | Result |
+|---|---|
+| Locked environment synchronization | Passed |
+| Repository Ruff format check | Passed; 284 files |
+| Repository Ruff lint | Passed |
+| Repository mypy | Passed; 280 source files |
+| Final documentation/configuration component | 1,437 passed |
+| Final full offline pytest, default import mode | **6,716 passed, 28 skipped, 0 failed** in 75.77 seconds |
+| Locked dependency audit | Passed; no known vulnerabilities or adverse project statuses in 49 packages |
+| Documentation rebuild after the final README changes | Passed |
+| Generated index/API files and version substitution | Passed |
+| Isolated base wheel | Passed: installed executable provenance, command parity and private-daemon LangSearch operation |
+| Isolated MCP-extra wheel | Passed: the same CLI parity/business checks and existing MCP checks |
+| Production/package diff boundary | Passed: four new adapter modules, two registry edits, and one console-script alias |
+| Whitespace review | No trailing whitespace in the reviewed tracked additions; new Python files pass Ruff formatting and seven new JSON fixtures passed their whitespace check |
+
+The wheel and quality checks preceded the final documentation-only repair; their covered production, package-entry-point, dependency and test-helper code has not changed. The full offline suite and documentation build were rerun after that repair.
+
+### Seven-operation live evidence
+
+All operations used the specified POST endpoints and guarded request bodies through the actual CLI, private daemon and adapters. Each made one physical vendor request, returned HTTP 200, and closed its owned client/daemon resources successfully. Fetch used a fresh admitted URL and mocked only its existing LLM processing stages.
+
+| Label | Operation and endpoint | Physical attempts | Accepted results | Outcome |
+|---|---|---:|---:|---|
+| L1 | Nimble Search, `/v2/search` | 1 | 10 | Verified metadata retrieval; stored Search bodies empty |
+| L2 | Nimble Extract, `/v2/extract` | 1 | 1 | Verified target association and nonempty Markdown |
+| L3 | Context.dev Search, `/v1/web/search` | 1 | 9 | Verified metadata retrieval; stored Search bodies empty |
+| L4 | Context.dev Scrape, `/v1/web/scrape` | 1 | 1 | Verified target association and nonempty Markdown |
+| L5 | Valyu Web Search, `/v1/search` | 1 | 10 | Verified title/URL metadata; stored Search bodies empty |
+| L6 | Valyu Contents, `/v1/contents` | 1 | 1 | Verified target association and nonempty textual content |
+| L7 | Valyu Academic Search, `/v1/search` | 1 | 2 | **Unresolved `identity_granularity`; live test failed** |
+
+The live pytest results were Nimble **2 passed**, Context.dev **2 passed**, and Valyu **2 passed, 1 failed**. The L7 response contained 10 upstream results; the real aggregator accepted two paper records. Both accepted records had authors, explicit abstracts, publication dates and arXiv identifiers; one had a DOI. Neither had sufficient evidence that its native ID identifies the complete paper. Whole-paper granularity must be established before stability, so the harness correctly made no repeat request and does not claim stable native identity. This remains the sole unverified live contract; no production identity rule or request mode was relaxed.
+
+Safe captured evidence is retained locally under `.pytest_cache/asg-live-20261129/` in `nimble.txt`, `context_dev.txt` and `valyu.txt`. These ignored files contain endpoint/status/count evidence and test outcomes, not credential values or upstream response dumps.
+
+### Final scope and delivery
+
+All changes are in this worktree. The four new example tables are disabled. Provider registration totals are 37 (29 Web, 7 Academic, 1 OA), covering 36 distinct names. Valyu's Web and Academic pools remain independent; upstream shared-quota coordination remains deferred to issue #119.
+
+The production version, dependencies, lockfile, CLI implementation, runtime, HTTP layer, credential pools, public models, aggregation and CI definition are unchanged. The final review confirms the four new production modules, two registry edits and the single console-script entry. No installed user configuration or unrelated process was changed.
+
+The commit-snapshot sensitive-URL check is run against the committed HEAD after saving this record; its actual result and commit identity belong to the final handover evidence. CI results are not inferred from local verification. L7's identity-granularity limitation remains explicit regardless of the commit check outcome.

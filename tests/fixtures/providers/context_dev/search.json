@@ -1,0 +1,6 @@
+{
+  "results": [
+    {"url": "https://example.test/first", "title": "First", "description": "First description"},
+    {"url": "https://example.test/second", "title": "Second", "description": "Second description"}
+  ]
+}

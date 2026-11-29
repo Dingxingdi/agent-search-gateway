@@ -3,11 +3,15 @@
 import argparse
 import asyncio
 import importlib.util
+import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import sysconfig
+from contextlib import aclosing
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -43,6 +47,109 @@ def _run(home: Path, *argv: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _check_cli_parity(cli: Path, alias: Path, home: Path) -> None:
+    for flags, status, expected in [
+        (["--help"], 0, "keyword-search"),
+        (["--version"], 0, f"{_CLI} {version(_CLI)}"),
+        (["start", "--help"], 0, "--debug"),
+        (["keyword-search", "--help"], 0, "--provider"),
+        (["keyword-search"], 2, "query"),
+        (["keyword-search", "wheel smoke"], 1, f"{_CLI} start"),
+    ]:
+        canonical = _run(home, str(cli), *flags)
+        short = _run(home, str(alias), *flags)
+        assert (short.returncode, short.stdout, short.stderr) == (
+            canonical.returncode,
+            canonical.stdout,
+            canonical.stderr,
+        ), flags
+        assert canonical.returncode == status, canonical.stderr
+        output, empty = (
+            (canonical.stdout, canonical.stderr)
+            if status == 0
+            else (canonical.stderr, canonical.stdout)
+        )
+        assert _CLI in output and expected in output and not empty, flags
+
+
+async def _check_keyword_search(cli: Path, alias: Path, home: Path) -> None:
+    import httpx
+
+    from agent_search_gateway.config import resolve_config
+    from agent_search_gateway.daemon import ForegroundDaemon
+    from agent_search_gateway.paths import RuntimePaths
+    from agent_search_gateway.providers.defaults import build_default_registry
+    from agent_search_gateway.runtime import Runtime
+
+    query = "wheel smoke"
+    article = {"url": "https://example.test/article", "name": "Article", "snippet": "Abstract"}
+    seen: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.method == "POST"
+        assert str(request.url) == "https://api.langsearch.com/v1/web-search"
+        assert json.loads(request.content) == {"query": query, "count": 10}
+        return httpx.Response(200, json={"code": 200, "data": {"webPages": {"value": [article]}}})
+
+    # A second enabled provider makes a dropped --provider selector observable.
+    registry = build_default_registry()
+    config = resolve_config(
+        {
+            "web_providers": {
+                name: {
+                    "enable_search": True,
+                    "enable_fetch": False,
+                    "credentials": [{"api_url": endpoint, "api_key_env": "WHEEL_TEST"}],
+                }
+                for name, endpoint in (
+                    ("langsearch", "https://api.langsearch.com"),
+                    ("tavily", "https://tavily.invalid"),
+                )
+            },
+            "llm_providers": {
+                "chat": {
+                    "protocol": "openai",
+                    "api_endpoint": "chat_completions",
+                    "credentials": [
+                        {"api_url": "https://llm.invalid", "api_key_env": "WHEEL_TEST"}
+                    ],
+                }
+            },
+            "global_default_llm": {"provider": "chat", "model": "offline"},
+            "fetch_llm": {"judge": {}, "safety": {}, "content_clean": {}, "focus_summary": {}},
+            "retry": {"max_attempts": 1},
+        },
+        registry,
+        {"WHEEL_TEST": "fixture"},
+    )
+    paths = RuntimePaths.from_home(home)
+    factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    runtime = await Runtime.build(config, paths, registry=registry, http_client_factory=factory)
+    async with aclosing(runtime), asyncio.TaskGroup() as tasks:
+        daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime, environ={})
+        serving = tasks.create_task(daemon.start())
+        await asyncio.wait_for(daemon.ready.wait(), timeout=5)
+        try:
+            for executable in (cli, alias):
+                seen.clear()
+                result = await asyncio.to_thread(
+                    _run, home, str(executable), "keyword-search", query, "--provider", "langsearch"
+                )
+                assert result.returncode == 0 and not result.stderr, result.stderr
+                assert len(seen) == 1
+                (filename,) = result.stdout.splitlines()
+                path = Path(filename)
+                assert path.is_absolute() and path.resolve().parent == paths.results_dir.resolve()
+                assert re.fullmatch(r"keyword-[0-9a-f]{8}\.jsonl", path.name)
+                rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                assert rows == [{"url": article["url"], "abstract": article["snippet"]}]
+        finally:
+            async with asyncio.timeout(5):
+                await daemon.stop_for_test()
+                await serving
+
+
 async def _check_mcp(executable: Path, home: Path) -> None:
     from mcp import types
     from mcp.client import Client
@@ -76,19 +183,15 @@ def main() -> None:
     cli = (args.bin_dir / _CLI).absolute()
     mcp = cli.with_name(f"{_CLI}-mcp")
     scripts = Path(sysconfig.get_path("scripts"))
-    for executable in (cli, mcp):
+    alias = cli.with_name("asg")
+    for executable in (cli, mcp, alias):
+        assert executable.is_file(), f"missing installed command: {executable.name}"
         assert executable.samefile(scripts / executable.name), f"wrong installation: {executable}"
 
     with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
         home = Path(directory)
-        for flags, expected in [
-            (["--help"], "keyword-search"),
-            (["--version"], f"{_CLI} {version(_CLI)}"),
-            (["start", "--help"], "--debug"),
-        ]:
-            result = _run(home, str(cli), *flags)
-            result.check_returncode()
-            assert expected in result.stdout and not result.stderr
+        _check_cli_parity(cli, alias, home)
+        asyncio.run(_check_keyword_search(cli, alias, home))
 
         for flags in ([], ["--version"]):
             probe = _run(home, sys.executable, "-I", "-c", _CLI_PROBE, *flags)

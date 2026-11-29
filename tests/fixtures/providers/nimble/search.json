@@ -1,0 +1,16 @@
+{
+  "results": [
+    {
+      "url": "https://first.example.test/",
+      "title": "First title",
+      "description": "First description"
+    },
+    {
+      "url": "https://second.example.test/",
+      "title": "Second title",
+      "description": "Second description"
+    }
+  ],
+  "total_results": 2,
+  "request_id": "req-example"
+}

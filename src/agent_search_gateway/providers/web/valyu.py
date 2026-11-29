@@ -1,0 +1,190 @@
+"""Valyu web search and synchronous Contents adapter."""
+
+import logging
+from collections.abc import Mapping
+
+import httpx
+
+from ...errors import ExecutionFailure
+from ...observability import SecretValue, log_event
+from ...url_normalization import NormalizedURL
+from ..contracts import KeywordSearchHit, URLFetchCandidate
+from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
+from .common import (
+    JsonRequester,
+    candidate_rejection_reason,
+    endpoint,
+    failure,
+    fetch_response_diagnostics,
+    non_empty_string,
+    normalized_match,
+    optional_string,
+    parse_fetch_with_diagnostics,
+    require_list,
+    require_object,
+    selected_error_fields,
+)
+
+
+def _business_failure_diagnostics(root: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "category": "provider_response",
+        "semantic_result": "error",
+        **selected_error_fields({"message": root.get("error")}),
+    }
+
+
+def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+    if not response.is_success:
+        return {"category": "http_status", "semantic_result": "error"}
+    try:
+        root = response.json()
+    except ValueError:
+        return {"category": "decode", "semantic_result": "unknown"}
+    if isinstance(root, dict):
+        if root.get("success") is False:
+            return _business_failure_diagnostics(root)
+        if root.get("success") is True and isinstance(root.get("results"), list):
+            return {"response_kind": "object", "semantic_result": "success"}
+    return {"category": "invalid_envelope", "semantic_result": "unknown"}
+
+
+class ValyuAdapter:
+    def __init__(
+        self,
+        *,
+        name: str,
+        api_url: str,
+        secret: SecretValue,
+        http_executor: JsonRequester,
+    ) -> None:
+        self.name = name
+        self._api_url = api_url
+        self._secret = secret
+        self._http = http_executor
+
+    async def search(self, query: str) -> list[KeywordSearchHit]:
+        payload = await self._http.request_json(
+            "POST",
+            endpoint(self._api_url, "/v1/search"),
+            stage="search",
+            response_diagnostics=_search_response_diagnostics,
+            headers={"X-API-Key": self._secret.reveal()},
+            json_body={
+                "query": query,
+                "search_type": "web",
+                "max_num_results": 10,
+                "response_length": 1000,
+            },
+        )
+        root = require_object(payload, self.name, "search", "response")
+        if root.get("success") is False:
+            raise failure(
+                self.name,
+                "search",
+                "provider reported unsuccessful search",
+                diagnostics=best_effort_diagnostics(lambda: _business_failure_diagnostics(root)),
+            )
+        if root.get("success") is not True:
+            raise failure(self.name, "search", "success must be true")
+        results = require_list(root.get("results"), self.name, "search", "results")
+        counts = CandidateCounts(len(results))
+        hits: list[KeywordSearchHit] = []
+        for item in results:
+            try:
+                result = require_object(item, self.name, "search", "result")
+                hits.append(
+                    KeywordSearchHit(
+                        url=non_empty_string(result.get("url"), self.name, "search", "result.url"),
+                        title=optional_string(
+                            result.get("title"), self.name, "search", "result.title"
+                        ),
+                        snippet=optional_string(
+                            result.get("description"), self.name, "search", "result.description"
+                        ),
+                    )
+                )
+            except ExecutionFailure:
+                counts.reject(candidate_rejection_reason(item, "url"))
+                continue
+            counts.accept()
+        log_event(
+            logging.getLogger(__name__),
+            logging.DEBUG,
+            "provider_candidates_summary",
+            provider=self.name,
+            stage="search",
+            phase="adapter",
+            exc_info=False,
+            **counts.as_fields(),
+        )
+        return hits
+
+    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        def parse(payload: object) -> URLFetchCandidate:
+            return self._parse_fetch(payload, url)
+
+        def diagnostics(response: httpx.Response) -> Mapping[str, object]:
+            if not response.is_success:
+                return {"category": "http_status", "semantic_result": "error"}
+            return fetch_response_diagnostics(response, parse)
+
+        payload = await self._http.request_json(
+            "POST",
+            endpoint(self._api_url, "/v1/contents"),
+            stage="fetch",
+            response_diagnostics=diagnostics,
+            headers={"X-API-Key": self._secret.reveal()},
+            json_body={
+                "urls": [str(url)],
+                "extract_effort": "normal",
+                "summary": False,
+                "screenshot": False,
+                "async": False,
+                "response_length": "short",
+            },
+        )
+        return parse_fetch_with_diagnostics(payload, parse)
+
+    def _parse_fetch(self, payload: object, url: NormalizedURL) -> URLFetchCandidate:
+        root = require_object(payload, self.name, "fetch", "response")
+        if root.get("success") is False:
+            raise failure(
+                self.name,
+                "fetch",
+                "provider reported unsuccessful contents",
+                diagnostics=best_effort_diagnostics(lambda: _business_failure_diagnostics(root)),
+            )
+        if root.get("success") is not True:
+            raise failure(self.name, "fetch", "success must be true")
+        results = require_list(root.get("results"), self.name, "fetch", "results")
+        for item in results:
+            try:
+                result = require_object(item, self.name, "fetch", "result")
+                matches = normalized_match(result.get("url"), url, self.name, "fetch")
+            except ExecutionFailure:
+                continue
+            if matches:
+                break
+        else:
+            raise failure(self.name, "fetch", "matching contents URL was not returned")
+        if result.get("status") in ("failed", "not_found"):
+            raise failure(
+                self.name,
+                "fetch",
+                "provider reported unsuccessful contents result",
+                diagnostics=best_effort_diagnostics(
+                    lambda: {
+                        **_business_failure_diagnostics(result),
+                        **safe_diagnostic_fields({"upstream_status": result["status"]}),
+                    }
+                ),
+            )
+        if result.get("status") != "success":
+            raise failure(self.name, "fetch", "result.status must be success")
+        if "final_url" in result and not normalized_match(
+            result["final_url"], url, self.name, "fetch"
+        ):
+            raise failure(self.name, "fetch", "final contents URL is incompatible")
+        content = non_empty_string(result.get("content"), self.name, "fetch", "result.content")
+        return URLFetchCandidate(raw_content=content, content=content)

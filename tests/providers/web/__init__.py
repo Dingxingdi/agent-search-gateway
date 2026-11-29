@@ -1,0 +1,1 @@
+"""Web provider adapter tests."""

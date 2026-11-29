@@ -1,0 +1,371 @@
+"""Offline public CLI workflows using registered REST providers and an isolated daemon."""
+
+import json
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+
+from agent_search_gateway.config import load_toml, resolve_config
+from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.models import URLStatus
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.url_normalization import normalize_url
+from tests.acceptance.test_gateway_workflows import (
+    _filtering_cli,
+    _running_daemon,
+    _successful_path,
+)
+from tests.runtime.test_new_web_runtime_assembly import _config
+
+_NAMES = ("nimble", "context_dev", "valyu")
+_URL = "https://article.test/story"
+_BODY = "A verified article body about tidal energy."
+_QUERY = "tidal energy"
+_SEARCH = {
+    "nimble": (
+        "/v2/search",
+        {
+            "query": _QUERY,
+            "max_results": 10,
+            "search_depth": "lite",
+            "full_content": False,
+            "include_answer": False,
+        },
+    ),
+    "context_dev": ("/v1/web/search", {"query": _QUERY, "numResults": 10}),
+    "valyu": (
+        "/v1/search",
+        {"query": _QUERY, "max_num_results": 10, "search_type": "web", "response_length": 1000},
+    ),
+}
+_FETCH = {
+    "nimble": ("/v2/extract", {"url": _URL, "formats": ["markdown"]}),
+    "context_dev": (
+        "/v1/web/scrape",
+        {"url": _URL, "formats": {"markdown": True}, "sharedParams": {"mainContentOnly": True}},
+    ),
+    "valyu": (
+        "/v1/contents",
+        {
+            "urls": [_URL],
+            "extract_effort": "normal",
+            "summary": False,
+            "screenshot": False,
+            "async": False,
+            "response_length": "short",
+        },
+    ),
+}
+
+
+def _member(name: str) -> dict[str, str]:
+    return {"api_key_env": "TEST_WEB", "api_url": f"https://{name.replace('_', '-')}.test"}
+
+
+@asynccontextmanager
+async def _gateway(
+    tmp_path: Path,
+    web: dict[str, object],
+    handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    academic: dict[str, object] | None = None,
+) -> AsyncIterator[tuple[RuntimePaths, Runtime, list[str]]]:
+    paths = RuntimePaths.from_home(tmp_path)
+    config = _config(web)
+    config["academic_providers"] = academic or {}
+    config["fetch_llm"] = {
+        stage: {"model": stage} for stage in ("judge", "safety", "content_clean", "focus_summary")
+    }
+    stages: list[str] = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.url.host != "primary.example.test":
+            return handler(request)
+        payload = json.loads(request.content)
+        stage = payload["model"]
+        stages.append(stage)
+        replies = {
+            "judge": '{"ok":true}',
+            "safety": '{"ok":true}',
+            "content_clean": "Clean article",
+            "focus_summary": "Focused article",
+        }
+        return httpx.Response(200, json={"choices": [{"message": {"content": replies[stage]}}]})
+
+    resolved = resolve_config(
+        config,
+        build_default_registry(),
+        {"TEST_WEB": "fixture", "TEST_LLM": "fixture"},
+        academic_registry=build_default_academic_registry(),
+    )
+    runtime = await Runtime.build(
+        resolved,
+        paths,
+        http_client_factory=lambda **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(route), **kwargs
+        ),
+    )
+    try:
+        daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+        async with _running_daemon(daemon):
+            yield paths, runtime, stages
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.parametrize("available", [True, False])
+async def test_doctor_checks_rest_credentials_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool
+) -> None:
+    from agent_search_gateway import doctor
+    from tests.doctor._support import environment_name, write_valid_config
+
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    data = load_toml(paths.config_file)
+    data["web_providers"] = {
+        n: {"enable_search": True, "enable_fetch": True, "credentials": [_member(n)]}
+        for n in _NAMES
+    }
+    data["academic_providers"] = {"valyu": {"enabled": True, "credentials": [_member("valyu")]}}
+    monkeypatch.setattr(doctor, "load_toml", lambda path: data)
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("doctor attempted runtime construction or network access")
+
+    monkeypatch.setattr(Runtime, "build", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    env = {environment_name(): "example"}
+    value = "synthetic-member-value"
+    if available:
+        env["TEST_WEB"] = value
+    report = await doctor.run_doctor(paths, environ=env)
+    assert report.exit_code == int(not available)
+    assert "TEST_WEB" in repr(report)
+    assert value not in repr(report)
+    if available:
+        messages = [check.message for check in report.checks]
+        for category in ("web_providers", "academic_providers"):
+            assert f"{category}.valyu.credentials[0]: configuration valid" in messages
+
+
+def _search_result(name: str) -> dict[str, object]:
+    items = [
+        {"url": "https://ARTICLE.test/story", "title": "Tidal energy", "content": "search text"},
+        {"url": _URL, "title": "Tidal energy", "content": "duplicate text"},
+    ]
+    return {"results": items, **({"success": True} if name == "valyu" else {})}
+
+
+def _markdown(name: str, url: str, body: str) -> dict[str, object]:
+    if name == "nimble":
+        return {"status": "success", "url": url, "data": {"markdown": body}}
+    if name == "context_dev":
+        return {"url": url, "markdown": {"success": True, "data": body}}
+    return {"success": True, "results": [{"url": url, "status": "success", "content": body}]}
+
+
+@pytest.mark.parametrize("name", _NAMES)
+async def test_selected_keyword_search_then_explicit_fetch(tmp_path: Path, name: str) -> None:
+    web: dict[str, object] = {
+        n: {
+            "enable_search": n in {name, "valyu"},
+            "enable_fetch": n == name,
+            "credentials": [_member(n)],
+        }
+        for n in _NAMES
+    }
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == f"{name.replace('_', '-')}.test" and request.method == "POST"
+        path = request.url.path
+        calls.append(path)
+        if path == _SEARCH[name][0]:
+            assert json.loads(request.content) == _SEARCH[name][1]
+            return httpx.Response(200, json=_search_result(name))
+        assert (path, json.loads(request.content)) == _FETCH[name]
+        return httpx.Response(200, json=_markdown(name, _URL, _BODY))
+
+    async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
+        code, _, error = await _filtering_cli(paths, ["url-fetch", _URL])
+        assert code != 0 and error == "URL was not admitted by search\n"
+        assert not calls and not stages
+        output = _successful_path(
+            await _filtering_cli(paths, ["keyword-search", _QUERY, "--provider", name])
+        )
+        assert [json.loads(line) for line in output.read_text().splitlines()] == [
+            {"url": _URL, "abstract": "Tidal energy"}
+        ]
+        record = runtime.store.get(normalize_url(_URL))
+        assert record is not None and record.status is URLStatus.NEED_FETCH
+        assert record.raw_content == record.content == ""
+        assert calls == [_SEARCH[name][0]] and not stages
+        assert await _filtering_cli(paths, ["url-fetch", _URL, "tides"]) == (
+            0,
+            "Focused article\n",
+            "",
+        )
+        assert calls == [_SEARCH[name][0], _FETCH[name][0]]
+        assert stages == ["judge", "safety", "focus_summary"]
+        record = runtime.store.get(normalize_url(_URL))
+        assert record is not None and record.status is URLStatus.READY
+        assert record.raw_content == record.content == _BODY
+
+
+@pytest.mark.parametrize(
+    "name, invalid", [("nimble", "failed"), ("context_dev", "mismatch"), ("valyu", "blank")]
+)
+async def test_invalid_extraction_preserves_admitted_metadata(
+    tmp_path: Path, name: str, invalid: str
+) -> None:
+    web: dict[str, object] = {
+        name: {"enable_search": True, "enable_fetch": True, "credentials": [_member(name)]}
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _SEARCH[name][0]:
+            return httpx.Response(200, json=_search_result(name))
+        assert request.url.path == _FETCH[name][0]
+        if invalid == "failed":
+            return httpx.Response(200, json={"status": "failed", "data": {"markdown": "private"}})
+        if invalid == "mismatch":
+            return httpx.Response(200, json=_markdown(name, "https://other.test", "private"))
+        return httpx.Response(200, json=_markdown(name, _URL, "  "))
+
+    async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
+        _successful_path(await _filtering_cli(paths, ["keyword-search", _QUERY]))
+        code, _, error = await _filtering_cli(paths, ["url-fetch", _URL])
+        assert code != 0 and error == "All URL fetch provider pipelines failed\n"
+        record = runtime.store.get(normalize_url(_URL))
+        assert record is not None and record.status is URLStatus.NEED_FETCH
+        assert record.raw_content == record.content == ""
+        assert not stages
+
+
+@pytest.mark.parametrize("operation", ["keyword-search", "paper-search"])
+@pytest.mark.parametrize("outcome", ["partial", "failure", "empty"])
+async def test_default_fanout_preserves_success_and_failure_contract(
+    tmp_path: Path, operation: str, outcome: str
+) -> None:
+    web: dict[str, object] = {
+        name: {"enable_search": True, "credentials": [_member(name)]}
+        for name in ("valyu", "nimble")
+    }
+    academic: dict[str, object] = {
+        name: {"enabled": True, "credentials": [_member(name)]} for name in ("valyu", "core")
+    }
+    paper = operation == "paper-search"
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host != "valyu.test" or outcome == "failure":
+            return httpx.Response(401)
+        assert json.loads(request.content)["search_type"] == ("proprietary" if paper else "web")
+        item = {"id": "opaque-17", "url": _URL, "title": "Tidal energy", "source_type": "paper"}
+        return httpx.Response(
+            200, json={"success": True, "results": [item] if outcome == "partial" else []}
+        )
+
+    async with _gateway(tmp_path, web, respond, academic=academic) as (paths, _, stages):
+        result = await _filtering_cli(paths, [operation, _QUERY])
+        assert sorted(calls) == sorted(["valyu.test", "core.test" if paper else "nimble.test"])
+        assert not stages
+        if outcome == "failure":
+            code, stdout, stderr = result
+            assert code == 1 and stdout == ""
+            assert "provider pipelines failed" in stderr
+            assert not list(paths.results_dir.glob("*.jsonl"))
+        else:
+            lines = _successful_path(result).read_text().splitlines()
+            if outcome == "empty":
+                assert lines == []
+            else:
+                [record] = [json.loads(line) for line in lines]
+                assert record["url"] == _URL
+                if paper:
+                    assert record["sources"] == ["valyu"]
+                else:
+                    assert record == {"url": _URL, "abstract": "Tidal energy"}
+
+
+async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) -> None:
+    web: dict[str, object] = {"valyu": {"enable_search": True, "credentials": [_member("web")]}}
+    academic: dict[str, object] = {
+        name: {"enabled": True, "credentials": [_member(name)]} for name in ("core", "valyu")
+    }
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "results": [
+                    {
+                        "id": "opaque-17",
+                        "source_type": "paper",
+                        "title": "Tidal energy",
+                        "url": _URL,
+                        "doi": "10.1000/tidal",
+                    }
+                ],
+            },
+        )
+
+    async with _gateway(tmp_path, web, respond, academic=academic) as (paths, runtime, stages):
+        assert runtime.oa_resolver is None
+        path = _successful_path(
+            await _filtering_cli(paths, ["paper-search", _QUERY, "--provider", "valyu"])
+        )
+        [record] = [json.loads(line) for line in path.read_text().splitlines()]
+        assert record["sources"] == ["valyu"] and record["identifiers"]["doi"] == "10.1000/tidal"
+        assert "opaque-17" not in path.read_text()
+        [request] = requests
+        assert str(request.url) == "https://valyu.test/v1/search"
+        assert json.loads(request.content) == {
+            "query": _QUERY,
+            "search_type": "proprietary",
+            "included_sources": ["academic"],
+            "response_length": 1000,
+            "max_num_results": 10,
+        }
+        assert not stages
+
+
+async def test_invalid_first_extraction_falls_back_and_cleans_raw_body(tmp_path: Path) -> None:
+    web: dict[str, object] = {
+        "fetch_order": ["valyu", "tavily"],
+        "valyu": {"enable_search": True, "enable_fetch": True, "credentials": [_member("valyu")]},
+        "tavily": {"enable_fetch": True, "credentials": [_member("tavily")]},
+    }
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append(path)
+        if path == "/v1/search":
+            return httpx.Response(200, json=_search_result("valyu"))
+        if path == "/v1/contents":
+            return httpx.Response(200, json=_markdown("valyu", _URL, " "))
+        assert request.url.host == "tavily.test" and path == "/extract"
+        return httpx.Response(200, json={"results": [{"url": _URL, "raw_content": _BODY}]})
+
+    async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
+        _successful_path(
+            await _filtering_cli(paths, ["keyword-search", _QUERY, "--provider", "valyu"])
+        )
+        assert await _filtering_cli(paths, ["url-fetch", _URL]) == (0, "Clean article\n", "")
+        record = runtime.store.get(normalize_url(_URL))
+        assert record is not None and record.status is URLStatus.READY
+        assert (record.raw_content, record.content) == (_BODY, "Clean article")
+        assert calls == ["/v1/search", "/v1/contents", "/extract"]
+        assert stages == ["judge", "content_clean", "safety"]

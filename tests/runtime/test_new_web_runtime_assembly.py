@@ -18,10 +18,13 @@ from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpJsonExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
+from agent_search_gateway.providers.web.nimble import NimbleAdapter
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
+from agent_search_gateway.providers.web.valyu import ValyuAdapter
 from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import Runtime
@@ -620,6 +623,50 @@ async def test_inactive_langsearch_skips_runtime_construction(
     finally:
         await runtime.aclose()
     assert all(client.close_calls == 1 for client in client_factory.clients)
+
+
+async def test_rest_web_members_share_each_facade_and_respect_fetch_order(
+    tmp_path: Path, client_factory: _ClientFactory
+) -> None:
+    names = ("nimble", "context_dev", "valyu")
+    web: dict[str, object] = {"fetch_order": ["valyu"]}
+    for name in names:
+        web[name] = {
+            "enable_search": True,
+            "enable_fetch": True,
+            "use_proxy": False,
+            "credential_strategy": "fill_first",
+            "credentials": [
+                {"api_key_env": "TEST_WEB", "api_url": f"https://first-{name}.test"},
+                {
+                    "api_key_env": "TEST_WEB",
+                    "api_url": f"https://next-{name}.test",
+                    "max_concurrency": 2,
+                    "rate_limits": [{"requests": 2, "period_seconds": 60}],
+                },
+            ],
+        }
+    runtime = await _build_runtime(tmp_path, web, client_factory)
+    try:
+        assert [p.name for p in runtime.web_search_providers] == list(names)
+        assert [p.name for p in runtime.web_fetch_providers] == ["valyu", "nimble", "context_dev"]
+        fetch = {p.name: p for p in runtime.web_fetch_providers}
+        for provider in runtime.web_search_providers:
+            assert provider is cast(object, fetch[provider.name])
+            assert isinstance(provider, PooledWebProvider)
+            first, second = provider._pool._members
+            assert first.rate is None and first.capacity is None
+            assert second.capacity is not None and second.capacity.limit == 2
+            assert second.rate is not None
+            for member, prefix in ((first, "first"), (second, "next")):
+                adapter = member.adapter
+                assert isinstance(adapter, (NimbleAdapter, ContextDevAdapter, ValyuAdapter))
+                assert adapter._api_url == f"https://{prefix}-{provider.name}.test"
+                assert isinstance(adapter._http, HttpJsonExecutor)
+                assert adapter._http._rate_gate is member.rate
+                assert adapter._http._client in client_factory.clients
+    finally:
+        await runtime.aclose()
 
 
 async def test_langsearch_runtime_injects_the_member_executor_and_rate_gate(
