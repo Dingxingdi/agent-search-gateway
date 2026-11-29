@@ -1,0 +1,8 @@
+{
+  "status": "success",
+  "url": "https://EXAMPLE.test/guide",
+  "data": {
+    "markdown": "# Guide\n\n  Example code.\n",
+    "html": "<p>Unrequested HTML</p>"
+  }
+}

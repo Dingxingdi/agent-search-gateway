@@ -9,10 +9,12 @@ from agent_search_gateway.providers.academic.defaults import (
 from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
 from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
+from agent_search_gateway.providers.academic.valyu import ValyuProvider
 
 
 def test_default_academic_registry_has_exact_order_factories_and_requirements() -> None:
     registrations = build_default_academic_registry().list_in_registration_order()
+    assert "valyu" in [item.name for item in registrations], "missing academic valyu registration"
     assert [item.name for item in registrations] == [
         "arxiv",
         "semantic_scholar",
@@ -20,6 +22,7 @@ def test_default_academic_registry_has_exact_order_factories_and_requirements() 
         "dblp",
         "crossref",
         "core",
+        "valyu",
     ]
     assert [item.factory for item in registrations] == [
         ArxivProvider,
@@ -28,6 +31,7 @@ def test_default_academic_registry_has_exact_order_factories_and_requirements() 
         DblpProvider,
         CrossrefProvider,
         CoreProvider,
+        ValyuProvider,
     ]
     assert [(item.authentication, item.contact) for item in registrations] == [
         ("none", "none"),
@@ -35,6 +39,7 @@ def test_default_academic_registry_has_exact_order_factories_and_requirements() 
         ("required", "optional"),
         ("none", "none"),
         ("none", "optional"),
+        ("required", "none"),
         ("required", "none"),
     ]
     assert registrations[0].allowed_config_keys == frozenset(

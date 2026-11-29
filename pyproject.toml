@@ -46,6 +46,7 @@ mcp = [
 [project.scripts]
 agent-search-gateway = "agent_search_gateway.cli:main"
 agent-search-gateway-mcp = "agent_search_gateway.mcp.__main__:main"
+asg = "agent_search_gateway.cli:main"
 
 [project.urls]
 Changelog = "https://github.com/Dingxingdi/agent-search-gateway/blob/main/CHANGELOG.md"

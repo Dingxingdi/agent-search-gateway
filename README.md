@@ -17,6 +17,8 @@ cd agent-search-gateway
 uv tool install .
 ```
 
+The package also installs `asg`. Both CLI names call `agent_search_gateway.cli:main` and share the daemon lifecycle, configuration and runtime paths, output, errors and exit codes. Help uses the canonical name `agent-search-gateway`, and `asg --version` prints `agent-search-gateway <version>`. The optional MCP entry point remains `agent-search-gateway-mcp`. There is no `asg-mcp` command.
+
 For a reproducible installation, check out a specific release tag before running `uv tool install .`. Tagged GitHub Releases also contain a wheel and source distribution built by CI. The repository `uv.lock` controls development and CI; the installed tool environment is resolved independently. PyPI publishing is not configured yet.
 
 Create `~/.config/agent-search-gateway-cli/config.toml` from `config.example.toml` and adjust the enabled providers. Only providers that require credentials use `api_key_env` in the default template; providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only; credential values remain in the daemon process environment.
@@ -146,6 +148,9 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 | You.com | yes | yes |
 | Keenable | yes | yes |
 | open-webSearch | yes | yes |
+| Nimble | yes | yes |
+| Context.dev | yes | yes |
+| Valyu | yes | yes |
 | Yuanbao | yes | no |
 | Zhihu | yes | no |
 | Baidu Qianfan | yes | no |
@@ -156,6 +161,18 @@ Parallel accepts optional Search mode `turbo`, `fast`, `basic`, or `advanced`, p
 Jina Reader is a credential-free, fetch-only provider, so its configuration must omit `api_key_env`. Each actual Jina Reader request sends `X-No-Cache: true` to refresh Reader-side content. This does not bypass content already prepared by the gateway: an admitted URL whose body is already prepared still short-circuits before provider dispatch, and the gateway exposes no force-refresh option. Use `fetch_order` to give Jina priority when free-first behavior is desired.
 
 Search and Fetch share the same logical provider's credential pool; each member has its own optional gates. LLM aliases likewise share their pool across models and stages.
+
+#### Enabling Nimble, Context.dev and Valyu
+
+The gateway has 37 registrations across 29 Web providers, 7 Academic providers and 1 open-access resolver, covering 36 unique names because Valyu appears in both Web and Academic search.
+
+The example configuration disables all four entries. Edit `[web_providers.nimble]`, `[web_providers.context_dev]` or `[web_providers.valyu]` to enable `enable_search` and `enable_fetch` independently. Set `enabled = true` in `[academic_providers.valyu]` to include Valyu in paper discovery. Supply the environment variable named by each enabled entry to the daemon, then run `agent-search-gateway stop` and `agent-search-gateway start` to load the changes.
+
+Keyword Search returns metadata. To retrieve the body of an admitted URL, call `url-fetch` explicitly. The daemon tries enabled Fetch providers according to `fetch_order`, followed by unlisted enabled providers in declaration order. To use a single Fetch provider, enable Fetch only for that provider. The `--provider` selector applies to Search.
+
+Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. `response_length` and `max_num_results` bound individual requests. Web and Academic Valyu have separate local credential pools, even with the same key, so these settings cannot enforce a shared billing cap. Calls from both pools may spend the same upstream allowance. [Shared quota coordination (#119)](https://github.com/Dingxingdi/agent-search-gateway/issues/119)
+
+Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--provider context_dev`, shorten an overlong query or select another enabled Search provider.
 
 #### Firecrawl search and explicit fetch
 
@@ -420,7 +437,11 @@ Use `--provider` to select an enabled search provider for one request. `llm-sear
 
 ```bash
 agent-search-gateway keyword-search "query" --provider tavily
+agent-search-gateway keyword-search "query" --provider nimble
+agent-search-gateway keyword-search "query" --provider context_dev
+agent-search-gateway keyword-search "query" --provider valyu
 agent-search-gateway paper-search "topic" --provider arxiv
+agent-search-gateway paper-search "topic" --provider valyu
 agent-search-gateway llm-search "prompt" --provider openai_main
 agent-search-gateway llm-search "prompt" --model gpt-5
 agent-search-gateway llm-search "prompt" --provider openai_main --model gpt-5
@@ -603,7 +624,9 @@ See [DEBUG tracing](#debug-tracing) for the content and redaction rules.
 
 ## Academic paper search
 
-Direct paper discovery queries enabled academic providers concurrently and merges records by DOI, arXiv id, provider-native id, then a conservative bibliographic fallback. The built-in discovery order is arXiv, Semantic Scholar, OpenAlex, dblp, Crossref, then CORE. Unpaywall is not a discovery provider; it runs after deduplication and only for DOI-bearing papers.
+Direct paper discovery queries enabled academic providers concurrently and merges records by DOI, arXiv id, provider-native id, then a conservative bibliographic fallback. The built-in discovery order is arXiv, Semantic Scholar, OpenAlex, dblp, Crossref, CORE, then Valyu. Unpaywall is not a discovery provider; it runs after deduplication and only for DOI-bearing papers.
+
+**Academic Valyu** supports paper discovery through `paper-search --provider valyu`. Bibliographic fields may be sparse. When Valyu supplies a native ID, the adapter retains it internally as `source_id`. The public paper record gains no Valyu-specific identifier. An opaque ID alone establishes neither that the hit represents a whole paper nor that its ID remains stable across searches. Only an explicit upstream abstract populates `abstract`. The gateway discards descriptions and content excerpts.
 
 **dblp availability warning:** dblp has been observed to trigger bot verification even with infrequent API calls. Reducing request frequency does not guarantee availability. If this affects your searches, you can optionally disable dblp by editing `enabled` in the existing `[academic_providers.dblp]` table (do not append a duplicate table):
 

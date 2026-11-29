@@ -1,6 +1,9 @@
+import asyncio
+import json
 from pathlib import Path
 
 import httpx
+import pytest
 
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.paths import RuntimePaths
@@ -8,7 +11,10 @@ from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
+from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from tests.runtime.conftest import configured_capacity
 from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient
@@ -77,6 +83,113 @@ async def test_runtime_instantiates_only_enabled_academic_providers_in_configure
 
     await runtime.aclose()
     assert all(client.close_calls == 1 for client in clients)
+
+
+@pytest.mark.parametrize("web, academic", [(True, False), (False, True), (True, True)])
+async def test_valyu_categories_select_independent_members(
+    tmp_path: Path, web: bool, academic: bool
+) -> None:
+    from tests.runtime.test_new_web_runtime_assembly import _config as web_config
+
+    ref = "VALYU_API_KEY"
+
+    def members(category: str) -> list[dict[str, object]]:
+        return [
+            {
+                "api_key_env": ref,
+                "api_url": f"https://{category}-{index}.test",
+                "max_concurrency": 1,
+                "rate_limits": [{"requests": 1, "period_seconds": 600}],
+            }
+            for index in range(2)
+        ]
+
+    raw = web_config(
+        {
+            "valyu": {
+                "enable_search": web,
+                "enable_fetch": web,
+                "credentials": members("web"),
+                "credential_strategy": "fill_first",
+            }
+        }
+    )
+    raw["academic_providers"] = {
+        "valyu": {
+            "enabled": academic,
+            "credentials": members("academic"),
+            "credential_strategy": "fill_first",
+        }
+    }
+    calls: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        kind = body["search_type"]
+        assert request.method == "POST" and request.url.path == "/v1/search"
+        assert body == {
+            "query": "topic",
+            "max_num_results": 10,
+            "response_length": 1000,
+            "search_type": kind,
+            **({"included_sources": ["academic"]} if kind == "proprietary" else {}),
+        }
+        calls.append((request.url.host, kind))
+        return httpx.Response(200, json={"success": True, "results": []})
+
+    runtime = await Runtime.build(
+        resolve_config(
+            raw,
+            build_default_registry(),
+            dict.fromkeys((ref, "TEST_LLM"), "fixture"),
+            academic_registry=build_default_academic_registry(),
+        ),
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), **kwargs
+        ),
+    )
+    try:
+        assert [p.name for p in runtime.web_search_providers] == (["valyu"] if web else [])
+        assert [p.name for p in runtime.academic_search_providers] == (
+            ["valyu"] if academic else []
+        )
+        assert runtime.oa_resolver is None
+        if web:
+            [search] = runtime.web_search_providers
+            assert await search.search("topic") == []
+            assert calls == [("web-0.test", "web")]
+        if academic:
+            [paper] = runtime.academic_search_providers
+            assert isinstance(paper, PooledAcademicProvider)
+            if web:
+                [fetch] = runtime.web_fetch_providers
+                assert isinstance(fetch, PooledWebProvider)
+                w, a = fetch._pool._members[0], paper._pool._members[0]
+                assert w.rate is not None and a.rate is not None and w.rate is not a.rate
+                assert w.capacity is not a.capacity
+                assert w.rate.next_available_in_seconds() > 0
+                assert a.rate.next_available_in_seconds() == 0
+                assert isinstance(a.adapter, ValyuProvider)
+                assert isinstance(a.adapter._executor, HttpJsonExecutor)
+                assert a.adapter._executor._rate_gate is a.rate
+                reservation = await fetch.try_reserve_fetch()
+                assert reservation is not None
+                try:
+                    assert reservation.index == 1
+                    assert reservation.member.capacity is not None
+                    assert reservation.member.capacity.in_use == 1
+                    async with asyncio.timeout(2):
+                        assert await paper.search("topic") == []
+                finally:
+                    await reservation.release()
+            else:
+                assert await paper.search("topic") == []
+            assert calls == ([("web-0.test", "web")] if web else []) + [
+                ("academic-0.test", "proprietary")
+            ]
+    finally:
+        await runtime.aclose()
 
 
 async def test_academic_and_oa_credential_endpoints_and_contacts(tmp_path: Path) -> None:

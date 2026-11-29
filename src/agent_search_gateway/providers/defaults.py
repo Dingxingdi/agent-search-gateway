@@ -6,6 +6,7 @@ from .web.anysearch import AnySearchAdapter
 from .web.baiduqianfan import BaiduQianfanAdapter
 from .web.brave import BraveAdapter
 from .web.brightdata import BrightDataAdapter
+from .web.context_dev import ContextDevAdapter
 from .web.decodo import DecodoAdapter
 from .web.doubao import DoubaoAdapter
 from .web.exa import ExaAdapter
@@ -14,6 +15,7 @@ from .web.jina import JinaReaderAdapter
 from .web.keenable import KeenableAdapter
 from .web.langsearch import LangSearchAdapter
 from .web.linkup import LinkupAdapter
+from .web.nimble import NimbleAdapter
 from .web.open_websearch import OpenWebSearchAdapter
 from .web.parallel import ParallelAdapter
 from .web.scrape_do import ScrapeDoAdapter
@@ -24,6 +26,7 @@ from .web.scrapingdog import ScrapingDogAdapter
 from .web.serpapi import SerpApiAdapter
 from .web.tavily import TavilyAdapter
 from .web.tinyfish import TinyFishAdapter
+from .web.valyu import ValyuAdapter
 from .web.youcom import YouComAdapter
 from .web.yuanbao import YuanbaoAdapter
 from .web.zenrows import ZenRowsAdapter
@@ -195,6 +198,24 @@ def build_default_registry() -> ProviderRegistry:
             "langsearch",
             ProviderCapabilities(search=True, fetch=False),
             LangSearchAdapter,
+            frozenset({"api_url"}),
+        ),
+        WebProviderRegistration(
+            "nimble",
+            ProviderCapabilities(search=True, fetch=True),
+            NimbleAdapter,
+            frozenset({"api_url"}),
+        ),
+        WebProviderRegistration(
+            "context_dev",
+            ProviderCapabilities(search=True, fetch=True),
+            ContextDevAdapter,
+            frozenset({"api_url"}),
+        ),
+        WebProviderRegistration(
+            "valyu",
+            ProviderCapabilities(search=True, fetch=True),
+            ValyuAdapter,
             frozenset({"api_url"}),
         ),
     )

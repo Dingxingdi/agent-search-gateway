@@ -95,6 +95,105 @@ async def test_partial_success_and_completed_empty_are_success_but_all_fail_is_e
     assert not list(all_failed_dir.glob("paper-*.jsonl"))
 
 
+async def test_valyu_and_semantic_scholar_merge_strong_ids_and_keep_sparse_results(
+    tmp_path: Path,
+) -> None:
+    from agent_search_gateway.observability import SecretValue
+    from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
+    from agent_search_gateway.providers.academic.valyu import ValyuProvider
+    from tests.support.http import RecordingJsonExecutor
+
+    doi, arxiv = "10.1000/tides", "2401.00001"
+    valyu_rows = [
+        {
+            "id": "opaque-1",
+            "url": "https://first.test/work",
+            "doi": doi,
+            "abstract": "Valyu DOI abstract",
+        },
+        {
+            "id": "opaque-2",
+            "url": f"https://arxiv.org/abs/{arxiv}",
+            "abstract": "Valyu arXiv abstract",
+        },
+        {
+            "id": "opaque-3",
+            "url": "https://sparse.test/valyu",
+            "abstract": "Valyu sparse abstract",
+        },
+    ]
+    valyu_http = RecordingJsonExecutor(
+        [
+            {
+                "success": True,
+                "results": [
+                    {**row, "source_type": "paper", "title": "Tides"} for row in valyu_rows
+                ],
+            }
+        ]
+    )
+    scholar_http = RecordingJsonExecutor(
+        [
+            {
+                "data": [
+                    {
+                        "paperId": (str(i) * 40),
+                        "title": "Tides",
+                        "url": f"https://scholar.test/{i}",
+                        "authors": [{"name": "Researcher"}],
+                        "externalIds": identifiers,
+                    }
+                    for i, identifiers in enumerate(({"DOI": doi}, {"ArXiv": arxiv}, {}), start=1)
+                ]
+            }
+        ]
+    )
+    providers = [
+        SemanticScholarProvider(scholar_http),
+        ValyuProvider(valyu_http, api_key=SecretValue("fixture")),
+    ]
+    orchestrator = _orchestrator(tmp_path, list(providers))
+    target = Path(await orchestrator.paper_search("topic", request_id="12345678"))
+    rows = [json.loads(line) for line in target.read_text().splitlines()]
+    assert len(scholar_http.requests) == len(valyu_http.requests) == 1
+    assert len(rows) == 4
+    merged = [row for row in rows if row["sources"] == ["semantic_scholar", "valyu"]]
+    assert len(merged) == 2
+    merged_by_scholar_id = {row["identifiers"]["semantic_scholar_id"]: row for row in merged}
+    assert set(merged_by_scholar_id) == {"1" * 40, "2" * 40}
+    doi_row = merged_by_scholar_id["1" * 40]
+    assert doi_row["identifiers"] == {
+        "doi": doi,
+        "arxiv_id": "",
+        "semantic_scholar_id": "1" * 40,
+        "openalex_id": "",
+        "dblp_key": "",
+        "core_id": "",
+    }
+    assert doi_row["abstract"] == "Valyu DOI abstract"
+    assert doi_row["url"] == "https://scholar.test/1"
+    arxiv_row = merged_by_scholar_id["2" * 40]
+    assert arxiv_row["identifiers"] == {
+        "doi": "",
+        "arxiv_id": arxiv,
+        "semantic_scholar_id": "2" * 40,
+        "openalex_id": "",
+        "dblp_key": "",
+        "core_id": "",
+    }
+    assert arxiv_row["abstract"] == "Valyu arXiv abstract"
+    assert arxiv_row["url"] == "https://scholar.test/2"
+    for row in merged:
+        assert row["title"] == "Tides"
+        assert row["authors"] == ["Researcher"]
+    assert {row["url"] for row in rows if len(row["sources"]) == 1} == {
+        "https://scholar.test/3",
+        "https://sparse.test/valyu",
+    }
+    assert "opaque-" not in target.read_text()
+    assert all("valyu_id" not in row["identifiers"] for row in rows)
+
+
 class ControlledProvider:
     def __init__(self, name: str, hit: PaperSearchHit) -> None:
         self.name = name

@@ -387,6 +387,9 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
         ("open_websearch", True, True),
         ("baiduqianfan", True, False),
         ("langsearch", True, False),
+        ("nimble", True, True),
+        ("context_dev", True, True),
+        ("valyu", True, True),
     ]
     parallel_registration = registry.get("parallel")
     assert parallel_registration is not None

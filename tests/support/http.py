@@ -3,12 +3,26 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+import httpx
+
 from agent_search_gateway.providers.http import (
     RequestHeaders,
     ResponseDecoder,
     ResponseDiagnosticExtractor,
     ResponseInspector,
 )
+
+
+def recording_response_transport(
+    status_code: int, content: bytes
+) -> tuple[httpx.MockTransport, list[httpx.Request]]:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status_code, content=content)
+
+    return httpx.MockTransport(respond), requests
 
 
 @dataclass(frozen=True, slots=True)

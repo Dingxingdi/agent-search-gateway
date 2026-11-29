@@ -257,6 +257,30 @@ api_url = "https://api.langsearch.com"
 api_key_env = "LANGSEARCH_API_KEY"
 rate_limits = [{ requests = 5, period_seconds = 1 }]
 
+[web_providers.nimble]
+enable_search = false
+enable_fetch = false
+
+[[web_providers.nimble.credentials]]
+api_url = "https://sdk.nimbleway.com"
+api_key_env = "NIMBLE_API_KEY"
+
+[web_providers.context_dev]
+enable_search = false
+enable_fetch = false
+
+[[web_providers.context_dev.credentials]]
+api_url = "https://api.context.dev"
+api_key_env = "CONTEXT_DEV_API_KEY"
+
+[web_providers.valyu]
+enable_search = false
+enable_fetch = false
+
+[[web_providers.valyu.credentials]]
+api_url = "https://api.valyu.ai"
+api_key_env = "VALYU_API_KEY"
+
 [web_providers.yuanbao]
 enable_search = true
 enable_fetch = false
@@ -341,6 +365,13 @@ enabled = true
 rate_limits = [{ requests = 1, period_seconds = 10 }]
 api_url = "https://api.core.ac.uk/v3"
 api_key_env = "CORE_API_KEY"
+
+[academic_providers.valyu]
+enabled = false
+
+[[academic_providers.valyu.credentials]]
+api_url = "https://api.valyu.ai"
+api_key_env = "VALYU_API_KEY"
 
 [oa_resolvers.unpaywall]
 use_proxy = true

@@ -1,0 +1,20 @@
+{
+  "success": true,
+  "warnings": [
+    "A subset of sources was unavailable"
+  ],
+  "results": [
+    {
+      "url": "https://first.example.test/",
+      "title": "First",
+      "description": "First summary",
+      "content": "Ignored body"
+    },
+    {
+      "url": "https://second.example.test/",
+      "title": "Second",
+      "description": "Second summary",
+      "content": "Ignored too"
+    }
+  ]
+}

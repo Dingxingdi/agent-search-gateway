@@ -2,10 +2,13 @@ import asyncio
 import logging
 import os
 import shutil
+import socket
 import ssl
+import struct
 import subprocess
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from http.client import HTTPResponse
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
@@ -514,9 +517,13 @@ async def _routing_server(
             if not task.done():
                 task.cancel()
         outcomes = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=3)
-        await asyncio.wait_for(
-            asyncio.gather(*(writer.wait_closed() for writer in writers)), timeout=3
-        )
+
+        async def wait_closed(writer: asyncio.StreamWriter) -> None:
+            # A peer may reset the connection after reading the complete response.
+            with suppress(ConnectionResetError):
+                await writer.wait_closed()
+
+        await asyncio.wait_for(asyncio.gather(*(wait_closed(writer) for writer in writers)), 3)
         assert all(
             outcome is None or isinstance(outcome, asyncio.CancelledError) for outcome in outcomes
         )
@@ -565,6 +572,31 @@ def _localhost_certificate(tmp_path: Path, *, with_ip_san: bool) -> tuple[Path, 
     server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_context.load_cert_chain(cert, key)
     return trusted, server_context
+
+
+async def test_routing_server_closes_after_tls_peer_resets_completed_response(
+    tmp_path: Path,
+) -> None:
+    trusted, server_context = _localhost_certificate(tmp_path, with_ip_san=True)
+    context = ssl.create_default_context(capath=str(trusted))
+
+    def read_and_reset(port: int) -> None:
+        with (
+            socket.create_connection(("127.0.0.1", port), timeout=3) as sock,
+            context.wrap_socket(sock, server_hostname="127.0.0.1") as client,
+        ):
+            client.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            with HTTPResponse(client) as response:
+                response.begin()
+                assert response.status == 200 and response.read() == b"verified"
+            # Reset TCP on close instead of sending the TLS close-notify alert.
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+    async with _routing_server(b"verified", tls=server_context) as (url, requests):
+        port = httpx.URL(url).port
+        assert port is not None
+        await asyncio.to_thread(read_and_reset, port)
+        assert requests == ["GET / HTTP/1.1"]
 
 
 async def test_ssl_cert_directory_trusts_certificate_from_second_directory(

@@ -17,6 +17,7 @@ from agent_search_gateway.config import (
     resolve_config,
     resolve_retry_policy,
 )
+from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
@@ -69,7 +70,9 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     )
     enabled = [p for p in config.web.providers if p.enable_search or p.enable_fetch]
     assert all(provider.credentials for provider in enabled)
-    assert all(provider.credentials for provider in config.academic.providers)
+    assert all(
+        bool(provider.credentials) == provider.enabled for provider in config.academic.providers
+    )
     assert all(provider.credentials for provider in config.llm.providers)
     if enable_templates:
         assert config.oa_resolver is not None and config.oa_resolver.credentials
@@ -155,13 +158,20 @@ def test_documented_rate_reference_covers_registered_non_llm_providers() -> None
     ]
     names = [cells[0].strip().strip("`") for cells in rows]
     assert set(names) == expected
-    assert len(rows) == len(expected) == 33
+    assert len(rows) == len(expected) == 36
+    assert [len(reg.list_in_registration_order()) for reg in registries] == [29, 7, 1]
+    [valyu] = [cells for cells in rows if cells[0].strip() == "`valyu`"]
+    assert "Web" in valyu[1] and "Academic" in valyu[1]
     for name, product, mode, upstream, local, sources, checked in rows:
         assert all(cell.strip() for cell in (product, mode, upstream, local)), name
         assert re.search(r"\]\(https://[^)]+\)", sources), name
-        expected_date = {"baiduqianfan": "2026-11-21", "langsearch": "2026-11-28"}.get(
-            name.strip().strip("`"), "2026-11-19"
-        )
+        expected_date = {
+            "baiduqianfan": "2026-11-21",
+            "langsearch": "2026-11-28",
+            "nimble": "2026-11-29",
+            "context_dev": "2026-11-29",
+            "valyu": "2026-11-29",
+        }.get(name.strip().strip("`"), "2026-11-19")
         assert checked.strip() == expected_date, name
 
 
@@ -339,6 +349,10 @@ def test_readme_documents_request_scoped_provider_and_model_filters() -> None:
     assert selections == {
         ("keyword-search", "tavily", None, None),
         ("paper-search", "arxiv", None, None),
+        ("keyword-search", "nimble", None, None),
+        ("keyword-search", "context_dev", None, None),
+        ("keyword-search", "valyu", None, None),
+        ("paper-search", "valyu", None, None),
         ("llm-search", "openai_main", None, "web"),
         ("llm-search", None, "gpt-5", "web"),
         ("llm-search", "openai_main", "gpt-5", "web"),
@@ -658,6 +672,75 @@ def test_new_web_example_resolves_without_new_credentials_and_can_be_enabled(nam
     assert configured.credentials[0].api_key_env == key_env
 
 
+@pytest.mark.parametrize(
+    ("name", "base", "key_env"),
+    [
+        ("nimble", "https://sdk.nimbleway.com", "NIMBLE_API_KEY"),
+        ("context_dev", "https://api.context.dev", "CONTEXT_DEV_API_KEY"),
+        ("valyu", "https://api.valyu.ai", "VALYU_API_KEY"),
+    ],
+)
+@pytest.mark.parametrize("flag", ["enable_search", "enable_fetch"])
+def test_opt_in_web_example_enables_one_capability(
+    name: str, base: str, key_env: str, flag: str
+) -> None:
+    data = load_toml(_ROOT / "config.example.toml")
+    web = data["web_providers"]
+    assert isinstance(web, dict) and name in web
+    table = web[name]
+    assert table == {
+        "enable_search": False,
+        "enable_fetch": False,
+        "credentials": [{"api_url": base, "api_key_env": key_env}],
+    }
+    without_key = _stub_environment(data)
+    del without_key[key_env]
+    registry = build_default_registry()
+    academic = build_default_academic_registry()
+    disabled = resolve_config(data, registry, without_key, academic_registry=academic)
+    assert next(p for p in disabled.web.providers if p.name == name).credentials == ()
+
+    table[flag] = True
+    with pytest.raises(ConfigFailure, match=key_env):
+        resolve_config(data, registry, without_key, academic_registry=academic)
+    config = resolve_config(data, registry, _stub_environment(data), academic_registry=academic)
+    provider = next(p for p in config.web.providers if p.name == name)
+    assert (provider.enable_search, provider.enable_fetch) == (
+        flag == "enable_search",
+        flag == "enable_fetch",
+    )
+    assert provider.credentials[0].api_key_env == key_env
+    assert next(p for p in config.academic.providers if p.name == "valyu").credentials == ()
+
+
+def test_academic_valyu_example_enables_paper_search_independently() -> None:
+    data = load_toml(_ROOT / "config.example.toml")
+    academic = data["academic_providers"]
+    assert isinstance(academic, dict) and "valyu" in academic
+    table = academic["valyu"]
+    key_env = "VALYU_API_KEY"
+    assert table == {
+        "enabled": False,
+        "credentials": [{"api_url": "https://api.valyu.ai", "api_key_env": key_env}],
+    }
+    without_key = _stub_environment(data)
+    del without_key[key_env]
+    web_registry = build_default_registry()
+    academic_registry = build_default_academic_registry()
+    disabled = resolve_config(data, web_registry, without_key, academic_registry=academic_registry)
+    assert next(p for p in disabled.academic.providers if p.name == "valyu").credentials == ()
+
+    table["enabled"] = True
+    with pytest.raises(ConfigFailure, match=key_env):
+        resolve_config(data, web_registry, without_key, academic_registry=academic_registry)
+    config = resolve_config(
+        data, web_registry, _stub_environment(data), academic_registry=academic_registry
+    )
+    provider = next(p for p in config.academic.providers if p.name == "valyu")
+    assert provider.enabled and provider.credentials[0].api_key_env == key_env
+    assert next(p for p in config.web.providers if p.name == "valyu").credentials == ()
+
+
 def test_zhihu_example_explains_account_quotas_and_explicit_limits() -> None:
     example = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     section = example.split("[web_providers.zhihu]", 1)[1].split("\n[", 1)[0]
@@ -931,6 +1014,9 @@ def test_example_provider_selection_omits_only_requested_templates() -> None:
         "open_websearch",
         "baiduqianfan",
         "langsearch",
+        "nimble",
+        "context_dev",
+        "valyu",
         "yuanbao",
         "zhihu",
     }
@@ -1046,6 +1132,9 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         "Zhihu": ("yes", "no"),
         "Baidu Qianfan": ("yes", "no"),
         "LangSearch": ("yes", "no"),
+        "Nimble": ("yes", "yes"),
+        "Context.dev": ("yes", "yes"),
+        "Valyu": ("yes", "yes"),
     }
     for display_name, (search_label, fetch_label) in expected_rows.items():
         assert f"| {display_name} | {search_label} | {fetch_label} |" in readme

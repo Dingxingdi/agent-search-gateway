@@ -1,0 +1,7 @@
+{
+  "url": "https://EXAMPLE.test/guide",
+  "markdown": {
+    "success": true,
+    "data": "# Guide\n\n  Context example.\n"
+  }
+}

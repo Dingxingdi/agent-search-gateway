@@ -1,0 +1,11 @@
+{
+  "success": true,
+  "results": [
+    {
+      "source_type": "paper",
+      "id": "https://doi.org/10.1000/valyu.example",
+      "title": "An illustrative paper",
+      "url": "https://doi.org/10.1000/valyu.example"
+    }
+  ]
+}
