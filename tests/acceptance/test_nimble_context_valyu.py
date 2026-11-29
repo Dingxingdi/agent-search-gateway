@@ -175,22 +175,25 @@ def _markdown(name: str, url: str, body: str) -> dict[str, object]:
 async def test_selected_keyword_search_then_explicit_fetch(tmp_path: Path, name: str) -> None:
     web: dict[str, object] = {
         n: {
-            "enable_search": n in {name, "valyu"},
+            "enable_search": True,
             "enable_fetch": n == name,
             "credentials": [_member(n)],
         }
         for n in _NAMES
     }
-    calls: list[str] = []
+    base = _member(name)["api_url"]
+    search_call = ("POST", base + _SEARCH[name][0])
+    fetch_call = ("POST", base + _FETCH[name][0])
+    calls: list[tuple[str, str]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == f"{name.replace('_', '-')}.test" and request.method == "POST"
-        path = request.url.path
-        calls.append(path)
-        if path == _SEARCH[name][0]:
+        call = (request.method, str(request.url))
+        calls.append(call)
+        if call == search_call:
             assert json.loads(request.content) == _SEARCH[name][1]
             return httpx.Response(200, json=_search_result(name))
-        assert (path, json.loads(request.content)) == _FETCH[name]
+        assert call == fetch_call
+        assert json.loads(request.content) == _FETCH[name][1]
         return httpx.Response(200, json=_markdown(name, _URL, _BODY))
 
     async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
@@ -206,13 +209,13 @@ async def test_selected_keyword_search_then_explicit_fetch(tmp_path: Path, name:
         record = runtime.store.get(normalize_url(_URL))
         assert record is not None and record.status is URLStatus.NEED_FETCH
         assert record.raw_content == record.content == ""
-        assert calls == [_SEARCH[name][0]] and not stages
+        assert calls == [search_call] and not stages
         assert await _filtering_cli(paths, ["url-fetch", _URL, "tides"]) == (
             0,
             "Focused article\n",
             "",
         )
-        assert calls == [_SEARCH[name][0], _FETCH[name][0]]
+        assert calls == [search_call, fetch_call]
         assert stages == ["judge", "safety", "focus_summary"]
         record = runtime.store.get(normalize_url(_URL))
         assert record is not None and record.status is URLStatus.READY

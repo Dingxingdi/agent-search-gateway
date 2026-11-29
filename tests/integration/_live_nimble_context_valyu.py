@@ -24,6 +24,10 @@ from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
+from agent_search_gateway.search_result_urls import (
+    InvalidSearchResultRedirect,
+    unwrap_search_result_url,
+)
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_nimble_context_valyu import _FETCH, _SEARCH
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown
@@ -151,7 +155,7 @@ class Probe:
         self.case = case
         self.key = key
         self.report = evidence
-        self.base = base
+        self.base = base.rstrip("/")
         self.query = ""
         self.extracted = ""
         self.items: list[Any] = []
@@ -364,8 +368,8 @@ async def _exercise(probe: Probe, runtime: Runtime, paths: RuntimePaths) -> None
                     title = item.get("title")
                     if isinstance(title, str) and title.strip():
                         try:
-                            url = normalize_url(item["url"])
-                        except InputFailure:
+                            url = normalize_url(unwrap_search_result_url(item["url"]))
+                        except (InvalidSearchResultRedirect, InputFailure):
                             continue
                         if runtime.store.get(url) is not None:
                             titled_urls.add(url)

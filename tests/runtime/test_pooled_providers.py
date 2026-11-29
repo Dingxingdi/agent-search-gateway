@@ -248,12 +248,13 @@ async def test_valyu_member_fallback_and_physical_retry(
 ) -> None:
     from agent_search_gateway.config import ResolvedRateWindow
     from agent_search_gateway.providers.web.valyu import ValyuAdapter
-    from tests.support.controlled import ManualClock
+
+    async def unexpected_rate_wait(delay: float) -> None:
+        pytest.fail(f"unexpected rate-gate wait of {delay} seconds")
 
     hosts: list[str] = []
-    clock = ManualClock()
     policy = ResolvedRatePolicy((ResolvedRateWindow(2, 600),))
-    gates = [RateGate(policy, monotonic=clock.monotonic, sleep=clock.sleep) for _ in range(2)]
+    gates = [RateGate(policy, monotonic=lambda: 0.0, sleep=unexpected_rate_wait) for _ in range(2)]
     valid = {"url": "https://article.test", "title": "Article"}
 
     def respond(request: httpx.Request) -> httpx.Response:

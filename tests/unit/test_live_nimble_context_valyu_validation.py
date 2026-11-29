@@ -108,7 +108,7 @@ async def test_verified_contract_through_private_cli(
             _env(label),
             paths,
             _client_factory(httpx.MockTransport(success), clients),
-            base="https://provider.example.test/custom",
+            base="https://provider.example.test/custom/",
         )
     assert command.await_count == len(calls) == 1
     for invocation, (method, url, sent) in zip(command.await_args_list, calls, strict=True):
@@ -675,6 +675,37 @@ async def test_interrupted_response_body_keeps_executor_retry(
     e = json.loads(capsys.readouterr().out)
     assert e["commands"] == 1 and requests == e["attempt_count"] == 2
     assert e["attempts"][0]["outcome"] == "network" and e["accepted"] == 1
+
+
+@pytest.mark.parametrize(
+    "wrapped_url",
+    [
+        "https://www.google.com/goto?url=https%3A%2F%2Fexample.test%2Farticle",
+        "https://www.google.com/goto?url=CAESopaque",
+    ],
+    ids=["direct-destination", "opaque-token"],
+)
+async def test_valyu_web_counts_title_on_admitted_google_goto(
+    wrapped_url: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "results": [
+                    {"url": "https://www.google.com/goto?url=", "title": "Invalid redirect"},
+                    {"url": wrapped_url, "title": "Article"},
+                ],
+            },
+        )
+
+    await _run(
+        valyu.SEARCH, _env("L5"), _paths(tmp_path), _client_factory(httpx.MockTransport(respond))
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == "verified"
+    assert report["accepted"] == report["title_url_count"] == 1
 
 
 @pytest.mark.parametrize(
