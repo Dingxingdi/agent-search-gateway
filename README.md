@@ -172,6 +172,8 @@ Keyword Search returns metadata. To retrieve the body of an admitted URL, call `
 
 Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. `response_length` and `max_num_results` bound individual requests. Web and Academic Valyu have separate local credential pools, even with the same key, so these settings cannot enforce a shared billing cap. Calls from both pools may spend the same upstream allowance. [Shared quota coordination (#119)](https://github.com/Dingxingdi/agent-search-gateway/issues/119)
 
+Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--provider context_dev`, shorten an overlong query or select another enabled Search provider.
+
 #### Firecrawl search and explicit fetch
 
 Firecrawl keyword search requests Web metadata (URLs, titles and descriptions/highlights), without `scrapeOptions`. Search does not fetch or cache page bodies, including unexpected bodies returned upstream. Fetching an admitted URL requires an explicit `url-fetch`; only that step calls Scrape with the configured formats and parsers. Search and Fetch remain separately billable upstream operations.
