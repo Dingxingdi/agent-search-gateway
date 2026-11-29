@@ -136,12 +136,14 @@ class NimbleAdapter:
                         "category": "provider_response",
                         "semantic_result": "error",
                         "upstream_status": status,
-                        "upstream_code": root.get("code"),
+                        "upstream_code": root.get("status_code"),
                         "upstream_message": root.get("message"),
                     }
                 ),
             )
-        if not normalized_match(root.get("url"), url, self.name, "fetch"):
+        if not normalized_match(
+            root.get("url"), url, self.name, "fetch", equivalent_root_paths=True
+        ):
             raise failure(self.name, "fetch", "matching extraction URL was not returned")
         data = require_object(root.get("data"), self.name, "fetch", "data")
         markdown = non_empty_string(data.get("markdown"), self.name, "fetch", "data.markdown")

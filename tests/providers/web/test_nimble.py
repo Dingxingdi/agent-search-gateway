@@ -248,6 +248,13 @@ async def test_nimble_fetch_requires_successful_matching_markdown() -> None:
     assert candidate == URLFetchCandidate(raw_content=markdown, content=markdown)
 
 
+async def test_nimble_fetch_accepts_an_explicit_root_path() -> None:
+    target = normalize_url("https://example.test")
+    payload = {"status": "success", "url": "https://example.test/", "data": {"markdown": "Guide"}}
+    candidate = await _adapter(RecordingJsonExecutor([payload])).fetch(target)
+    assert candidate == URLFetchCandidate("Guide", "Guide")
+
+
 async def test_nimble_fetch_diagnostic_exception_preserves_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -325,7 +332,7 @@ async def test_nimble_fetch_classifies_http_response(
 async def test_nimble_fetch_selects_only_scalar_business_diagnostics(nested: bool) -> None:
     payload = {
         "status": "blocked",
-        "code": {"detail": "internal"} if nested else 403,
+        "status_code": {"detail": "internal"} if nested else 403,
         "message": ["internal"] if nested else "target blocked",
         "data": {"markdown": "page content"},
         "trace": "extra",

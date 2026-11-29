@@ -265,6 +265,36 @@ async def test_context_dev_fetch_requires_markdown_success() -> None:
 
 
 @pytest.mark.parametrize(
+    ("requested", "echoed"),
+    [
+        ("https://example.test", "https://example.test/"),
+        ("https://example.test/", "https://example.test"),
+    ],
+)
+async def test_context_dev_fetch_accepts_equivalent_root_paths(requested: str, echoed: str) -> None:
+    payload = {"url": echoed, "markdown": {"success": True, "data": "Guide"}}
+    candidate = await _adapter(RecordingJsonExecutor([payload])).fetch(normalize_url(requested))
+    assert candidate == URLFetchCandidate("Guide", "Guide")
+
+
+@pytest.mark.parametrize(
+    "echoed",
+    [
+        "https://other.test/?q=1#top",
+        "https://example.test:443/?q=1#top",
+        "https://example.test/other?q=1#top",
+        "https://example.test/?q=2#top",
+        "https://example.test/?q=1#other",
+    ],
+)
+async def test_context_dev_fetch_preserves_other_root_url_components(echoed: str) -> None:
+    target = normalize_url("https://example.test?q=1#top")
+    payload = {"url": echoed, "markdown": {"success": True, "data": "Unrelated body"}}
+    with pytest.raises(ExecutionFailure):
+        await _adapter(RecordingJsonExecutor([payload])).fetch(target)
+
+
+@pytest.mark.parametrize(
     "status",
     [
         {},

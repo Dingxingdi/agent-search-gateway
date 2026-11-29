@@ -125,7 +125,9 @@ class ContextDevAdapter:
                 "provider reported failure",
                 diagnostics=best_effort_diagnostics(lambda: _error_fields(root)),
             )
-        if not normalized_match(root.get("url"), url, self.name, "fetch"):
+        if not normalized_match(
+            root.get("url"), url, self.name, "fetch", equivalent_root_paths=True
+        ):
             raise failure(self.name, "fetch", "matching scrape URL was not returned")
         markdown = require_object(root.get("markdown"), self.name, "fetch", "markdown")
         success = markdown.get("success")

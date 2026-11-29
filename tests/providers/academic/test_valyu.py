@@ -310,6 +310,28 @@ async def test_invalid_optional_fields_preserve_the_paper(
     assert record.title == hit.title
 
 
+@pytest.mark.parametrize(
+    ("publication_date", "expected"),
+    [
+        ("2024-02-29", date(2024, 2, 29)),
+        ("2023-02-29", None),
+        ("2024-03-17garbage", None),
+        ("2024-03-17T12:00:00Z", None),
+        ("2024-W12-7", None),
+        ("20240317", None),
+        ("2024-03-17 ", None),
+        ("", None),
+    ],
+)
+async def test_publication_date_requires_complete_calendar_date(
+    publication_date: str, expected: date | None
+) -> None:
+    hit = await _search_paper(publication_date=publication_date)
+    assert hit.published_date == expected
+    (record,) = PaperAggregator(["valyu"]).aggregate([hit])
+    assert record.title == hit.title
+
+
 @pytest.mark.parametrize("exception_type", [ValueError, asyncio.CancelledError])
 async def test_diagnostic_extractor_failure(
     monkeypatch: pytest.MonkeyPatch,

@@ -98,6 +98,10 @@ class ValyuProvider:
             normalize_url(url)
         except InputFailure:
             return None, "invalid_url"
+        publication_date = item.get("publication_date")
+        published_date = parse_iso_date(publication_date)
+        if published_date is not None and published_date.isoformat() != publication_date:
+            published_date = None
         return PaperSearchHit(
             source=self.name,
             source_id=source_id,
@@ -107,6 +111,6 @@ class ValyuProvider:
             abstract=text(item.get("abstract")),
             doi=normalize_doi(text(item.get("doi"))) or normalize_doi(url) or "",
             arxiv_id=normalize_arxiv_id(url) or "",
-            published_date=parse_iso_date(item.get("publication_date")),
+            published_date=published_date,
             citation_count=nonnegative_int(item.get("citation_count")),
         ), ""

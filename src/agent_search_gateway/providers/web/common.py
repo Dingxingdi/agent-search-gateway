@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Callable, Mapping
 from typing import Literal, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -125,12 +126,25 @@ def candidate_rejection_reason(item: object, url_key: Literal["url", "link"]) ->
     return "invalid_record"
 
 
-def normalized_match(candidate: object, target: NormalizedURL, provider: str, stage: str) -> bool:
+def normalized_match(
+    candidate: object,
+    target: NormalizedURL,
+    provider: str,
+    stage: str,
+    *,
+    equivalent_root_paths: bool = False,
+) -> bool:
     text = non_empty_string(candidate, provider, stage, "result.url")
     try:
-        return normalize_url(text) == target
+        normalized = normalize_url(text)
     except Exception as exc:
         raise failure(provider, stage, "result URL is invalid") from exc
+    if equivalent_root_paths and normalized != target:
+        parts = urlsplit(target)
+        if parts.path in ("", "/"):
+            alternate_root = "/" if not parts.path else ""
+            return normalized == parts._replace(path=alternate_root).geturl()
+    return normalized == target
 
 
 def json_search_response_diagnostics(

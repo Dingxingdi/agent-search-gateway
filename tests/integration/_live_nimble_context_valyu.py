@@ -358,6 +358,9 @@ async def _exercise(probe: Probe, runtime: Runtime, paths: RuntimePaths) -> None
                 for item in probe.items:
                     if not isinstance(item, dict) or not isinstance(item.get("url"), str):
                         continue
+                    description = item.get("description")
+                    if description is not None and not isinstance(description, str):
+                        continue
                     title = item.get("title")
                     if isinstance(title, str) and title.strip():
                         try:

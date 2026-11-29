@@ -350,6 +350,8 @@ async def test_fetch_requires_successful_matching_status(status: object) -> None
         "",
         "not a URL",
         "https://different.test/page",
+        "https://example.test/page/",
+        "https://example.test/page?new",
         "https://example.test/page#new",
         "https://example.test:443/page",
     ],
@@ -583,6 +585,16 @@ async def test_fetch_rejects_missing_required_result_field(missing: str) -> None
         await _adapter(RecordingJsonExecutor([_contents_payload(results=[item])])).fetch(
             normalize_url("https://example.test/page")
         )
+
+
+async def test_fetch_matches_root_path_for_result_and_final_url() -> None:
+    target = normalize_url("https://example.test?lang=en#top")
+    echoed = "https://example.test/?lang=en#top"
+    payload = _contents_payload(
+        results=[{"url": echoed, "final_url": echoed, "status": "success", "content": "Verified"}]
+    )
+    candidate = await _adapter(RecordingJsonExecutor([payload])).fetch(target)
+    assert candidate == URLFetchCandidate("Verified", "Verified")
 
 
 @pytest.mark.parametrize("final_url", [None, " HTTPS://EXAMPLE.TEST/page "])

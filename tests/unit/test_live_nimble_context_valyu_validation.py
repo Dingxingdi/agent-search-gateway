@@ -677,8 +677,16 @@ async def test_interrupted_response_body_keeps_executor_retry(
     assert e["attempts"][0]["outcome"] == "network" and e["accepted"] == 1
 
 
+@pytest.mark.parametrize(
+    "unusable_hit",
+    [
+        {"title": "Title on an unusable result"},
+        {"url": _TARGET, "title": "Title on a rejected duplicate", "description": 42},
+    ],
+    ids=["missing-url", "duplicate-url-invalid-description"],
+)
 async def test_valyu_web_needs_title_on_an_admitted_url(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], unusable_hit: dict[str, object]
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -687,7 +695,7 @@ async def test_valyu_web_needs_title_on_an_admitted_url(
                 "success": True,
                 "results": [
                     {"url": _TARGET, "description": "A snippet with no title"},
-                    {"title": "Title on an unusable result"},
+                    unusable_hit,
                 ],
             },
         )

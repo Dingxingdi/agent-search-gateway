@@ -161,7 +161,9 @@ class ValyuAdapter:
         for item in results:
             try:
                 result = require_object(item, self.name, "fetch", "result")
-                matches = normalized_match(result.get("url"), url, self.name, "fetch")
+                matches = normalized_match(
+                    result.get("url"), url, self.name, "fetch", equivalent_root_paths=True
+                )
             except ExecutionFailure:
                 continue
             if matches:
@@ -183,7 +185,7 @@ class ValyuAdapter:
         if result.get("status") != "success":
             raise failure(self.name, "fetch", "result.status must be success")
         if "final_url" in result and not normalized_match(
-            result["final_url"], url, self.name, "fetch"
+            result["final_url"], url, self.name, "fetch", equivalent_root_paths=True
         ):
             raise failure(self.name, "fetch", "final contents URL is incompatible")
         content = non_empty_string(result.get("content"), self.name, "fetch", "result.content")
