@@ -18,7 +18,7 @@ from agent_search_gateway.providers.http import HttpJsonExecutor
 from agent_search_gateway.providers.web import nimble
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.http import RecordingJsonExecutor
+from tests.support.http import RecordingJsonExecutor, recording_response_transport
 from tests.support.logging import without_debug_body_previews
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
@@ -175,13 +175,8 @@ async def test_nimble_search_classifies_http_response(
     code: ErrorCode | None,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    requests: list[httpx.Request] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(status, content=body)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+    transport, requests = recording_response_transport(status, body)
+    async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="nimble")
         if code is None:
             assert await _adapter(executor).search("query") == []
