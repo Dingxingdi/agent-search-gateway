@@ -80,11 +80,11 @@ Vendor-specific request field names, payload nesting, result status values and a
 | ID | Case | Expected |
 |---|---|---|
 | P1 | Ordinary query and successful academic response | Correct route/auth/stage and academic-only filter; query unchanged; one request |
-| P2 | Paper with stable ID, title, valid landing URL and full supported metadata | Correct PaperSearchHit mapping; source valyu |
+| P2 | Paper with nonempty upstream result ID, title, valid landing URL and full supported metadata | Correct PaperSearchHit mapping; source valyu |
 | P3 | Paper with required identity fields but no optional metadata | Valid hit; optional fields use existing defaults |
 | P4 | Supported DOI and arXiv metadata/explicit identifier URL | Existing normalizers produce canonical IDs |
 | P5 | Invalid/unverifiable optional DOI, arXiv ID, publication date, citation count or authors | Omit invalid optional data without poisoning a valid hit; no fabricated metadata |
-| P6 | Missing/blank/unstable source ID, title or invalid landing URL | Reject candidate; transaction ID, position or chunk ID alone is not a paper ID |
+| P6 | Missing/blank/wrong-type result ID or title; missing/invalid landing URL | Reject candidate; do not substitute transaction IDs, positions or invented IDs. An otherwise valid paper with an opaque result ID is accepted |
 | P7 | Non-paper proprietary item or unverified paper classification | Reject, even when other fields look usable |
 | P8 | Generic content/description returned instead of real abstract | Do not populate abstract from generic text |
 | P9 | Mixed valid and invalid records, including all-rejected and empty arrays | Preserve valid order; successful partial/empty result and accurate counts |
@@ -160,11 +160,11 @@ Expected files: tests/integration/test_live_nimble.py, test_live_context_dev.py 
 | L4 | Context.dev url-fetch | Genuine Scrape Markdown success, matching/verified association and nonempty text |
 | L5 | Valyu keyword-search | Web-restricted successful Search with usable title/URL metadata |
 | L6 | Valyu url-fetch | Genuine single-URL Contents success with validated result status and nonempty text |
-| L7 | Valyu paper-search | Academic-only real Search, at least one accepted paper with stable native paper identity, title and valid landing URL; report observed optional fields and DOI/arXiv quality |
+| L7 | Valyu paper-search | Academic-only real Search, at least one accepted paper with a nonempty upstream result ID, title and valid landing URL; report observed optional fields and DOI/arXiv quality |
 
 Use existing CLI flags (including --provider where supported) for provider-selective search; for Fetch, enable only the target Fetch provider in the isolated config so the selected provider cannot be masked by fallback. Admit a known suitable URL through the existing test-supported workflow, not by bypassing admission in production. Mock existing Fetch LLM stages and disable unrelated providers/OA where appropriate to isolate the intended upstream request and avoid other paid calls. Verify actual upstream operation rather than accepting a cached body or another provider's result as a pass.
 
-For paper search, verify the academic preset and actual returned paper/source types under the available account; verify the native ID identifies the paper rather than a transient transaction or chunk (repeat a bounded suitable query or cross-check the documented identity where necessary). Record counts of required and optional fields, not arbitrary raw payloads. If stable identity, required metadata or academic-only selection cannot be confirmed, do not claim positive L7 or invent IDs to pass.
+For paper search, verify the academic preset and actual returned paper/source types under the available account; require a nonempty upstream result ID, nonempty title and valid landing URL, and at least one matching record accepted by the real aggregator. Record counts of required and optional fields, not arbitrary raw payloads. Preserve the existing DOI/arXiv and conservative bibliographic matching behavior. The vendor documents a result ID, not a whole-paper identity; do not require whole-paper granularity or a repeat query to establish stability. Missing optional metadata may reduce deduplication but does not fail L7. Missing required metadata, incorrect paper/source classification, or no usable paper still fails L7.
 
 A valid empty search is API success but not positive retrieval evidence. Use a bounded alternative query if needed. Respect existing retries and configured account limits. Do not repeatedly spend credits to overcome an unavailable service. Missing key, access restriction, insufficient credits, network failure, schema mismatch or unexpected empty results must be reported separately as an honest blocker for that operation. A passing offline mock is not a substitute for positive live evidence.
 

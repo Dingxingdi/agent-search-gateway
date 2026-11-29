@@ -47,29 +47,12 @@ _BASE = {
 
 
 @dataclass(frozen=True)
-class AcceptedWork:
-    native: str
-    doi: str | None
-    arxiv_id: str | None
-
-    def matches_repeat(self, other: "AcceptedWork") -> bool:
-        return (
-            self.native == other.native
-            and not (self.doi and other.doi and self.doi != other.doi)
-            and not (self.arxiv_id and other.arxiv_id and self.arxiv_id != other.arxiv_id)
-        )
-
-
-@dataclass(frozen=True)
 class Case:
     label: str
     provider: str
     operation: str
     extract: Callable[[dict[str, Any]], tuple[str, str]] | None = None
-    papers: (
-        Callable[[Path, RuntimePaths, list[Any]], tuple[int, dict[str, int], set[AcceptedWork]]]
-        | None
-    ) = None
+    papers: Callable[[Path, RuntimePaths, list[Any]], tuple[int, dict[str, int]]] | None = None
 
 
 def _contract(provider: str, operation: str, query: str) -> tuple[str, dict[str, object]]:
@@ -319,28 +302,17 @@ async def _exercise_papers(probe: Probe, paths: RuntimePaths) -> None:
         stdout = await _successful_command(probe, paths, query)
         if stdout is None:
             return
-        e.accepted, e.quality, proven = papers(Path(stdout.strip()), paths, probe.items)
+        e.accepted, e.quality = papers(Path(stdout.strip()), paths, probe.items)
+        received = e.attempts[-1].received
         if e.accepted:
-            break
-        if e.attempts[-1].received != 0:
+            e.category = (
+                "verified" if received is not None and e.accepted <= received else "count_mismatch"
+            )
+            return
+        if received != 0:
             e.category = "unusable_results"
             return
-    else:
-        e.category = "empty_results"
-        return
-
-    if not proven:
-        e.category = "identity_granularity"
-        return
-    stdout = await _successful_command(probe, paths, query)
-    if stdout is None:
-        return
-    _, _, repeated = papers(Path(stdout.strip()), paths, probe.items)
-    stable = {
-        first.native for first in proven if any(first.matches_repeat(other) for other in repeated)
-    }
-    e.quality["stable"] = len(stable)
-    e.category = "verified" if stable else "identity_stability"
+    e.category = "empty_results"
 
 
 async def _exercise(probe: Probe, runtime: Runtime, paths: RuntimePaths) -> None:

@@ -35,7 +35,7 @@
 - Nimble official Python SDK describes REST base https://sdk.nimbleway.com, Bearer authentication, POST /v2/search, POST /v2/extract, search result metadata and synchronous extraction status/data envelope. Source: https://github.com/nimbleway/nimble-python (Context7 library /nimbleway/nimble-python).
 - Context.dev documents https://api.context.dev, Bearer authentication, POST /v1/web/search and /v1/web/scrape, metadata search when markdown/highlights are not enabled, and per-format Markdown success/data. Sources: https://docs.context.dev/api-reference/web-scraping/search ; https://docs.context.dev/api-reference/web-scraping/scrape ; https://docs.context.dev/search/page-content (Context7 library /websites/context_dev).
 - Valyu documents https://api.valyu.ai, X-API-Key authentication, POST /v1/search and /v1/contents, source selection, curated academic preset, response length and per-URL Contents status. Sources: https://docs.valyu.ai/api-reference/endpoint/search ; https://docs.valyu.ai/api-reference/endpoint/contents ; https://github.com/valyuai/skills (Context7 library /valyuai/skills).
-- References checked during brainstorming on 2026-11-29. Exact live payloads, dataset permissions, stable paper IDs, optional metadata and account-specific limits require implementation-time verification. No live API tests have been run.
+- References checked during brainstorming on 2026-11-29. Exact live payloads, dataset permissions, usable paper records, optional metadata and account-specific limits require implementation-time verification. The [Valyu OpenAPI schema](https://docs.valyu.ai/api-reference/openapi.json) documents `id` as a result identifier, not a guaranteed whole-paper or cross-query stable identifier. No live API tests have been run.
 - Web admission requires a valid URL plus nonempty snippet or title. Successful empty/partial candidate lists do not constitute credential failures.
 - PaperAggregator requires source, nonempty source_id and title, and a valid landing URL. Other PaperSearchHit fields are optional. DOI and arXiv identifiers enable cross-provider merging. Generic native source IDs are already accepted; no additional public identifier field is needed.
 
@@ -84,9 +84,9 @@ The existing CLI (including its new packaging alias) and both MCP transports ret
 
 #### D6 — Valyu Academic Search
 - Description: Separate Academic adapter; POST /v1/search with query, search_type proprietary, included_sources containing only the documented academic preset, max_num_results 10 and proposed response_length 1000. Do not enable fast_mode or url_only. Accept results established as papers by documented source/type metadata (e.g. source_type paper); exclude books, patents, non-paper financial data and generic Web results. No per-hit enrichment.
-- Mapping: source is valyu; source_id is the stable upstream result id; title and URL from corresponding result fields; parse publication_date when valid. Map authors, DOI, arXiv ID, abstract, venue and other optional fields only when reliably and explicitly provided. Canonical DOI/arXiv ID can be extracted from an unambiguous identifier URL using existing normalization. Do not treat generic content/description as the abstract or invent metadata. Invalid or absent optional fields use existing defaults. Verify stable native identity and chunk/document semantics in live smoke.
+- Mapping: source is valyu; source_id is the nonempty upstream result id; title and URL from corresponding result fields; parse publication_date when valid. Map authors, DOI, arXiv ID, abstract, venue and other optional fields only when reliably and explicitly provided. Canonical DOI/arXiv ID can be extracted from an unambiguous identifier URL using existing normalization. Do not treat generic content/description as the abstract or invent metadata. Invalid or absent optional fields use existing defaults. Verify usable paper candidates and the actual aggregate output in live smoke; do not require the result ID to identify a whole paper or remain stable across queries.
 - Rationale: Existing AcademicSearchProvider accepts a string and returns PaperSearchHit candidates. Existing aggregator accepts optional missing metadata and generic native source IDs.
-- Trade-off: Coverage and metadata depend on dataset and account. Missing strong IDs reduce cross-provider deduplication. Native Valyu IDs remain internal; no new PaperIdentifiers field. Permission warnings may reduce recall.
+- Trade-off: Coverage and metadata depend on dataset and account. Missing DOI/arXiv IDs can reduce deduplication: distinct result IDs for the same paper may leave duplicate records when the existing conservative bibliographic fallback cannot match them. Native Valyu result IDs remain internal; no new PaperIdentifiers field. Permission warnings may reduce recall.
 - Rejected alternatives: Search all proprietary sources and guess paper type, reuse Web adapter, add a full-text field, synthesize bibliography, or fetch each candidate.
 
 ### State Management / Storage
@@ -214,7 +214,7 @@ if valyu Academic enabled and selected:
         send one academic-scoped search through existing executor
         if terminal HTTP/decode/business/envelope failure: raise existing failure
         for each result:
-            if non-paper or missing stable id, title or valid landing URL:
+            if non-paper or missing/invalid result id, title or landing URL:
                 count rejection; continue
             map explicit supported bibliographic metadata
             leave unknown optional fields empty

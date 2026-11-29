@@ -75,7 +75,7 @@ Planning checked official references on 2026-11-29 using documentation-lookup / 
 
 The approved request bodies below remain the implementation target. Validate exact payloads with the bounded live tests before reporting each operation complete. Nimble's SDK documents `include_answer`, while the retrieved Search OpenAPI does not list it; retain the approved false setting for the initial contract test and explicitly verify its acceptance in smoke. Do not silently delete a specified option or enable answer generation to make a request pass.
 
-Valyu's current SearchResult schema explicitly supplies optional `authors: list[str]`, `abstract`, `doi`, `citation_count` and `publication_date`. It does not establish a dedicated `arxiv_id` or `venue` mapping: derive arXiv only from a supported unambiguous identifier URL, and leave unverified fields at their existing defaults. Its result `id` is documented as a result identifier, typically a URL; live evidence must still establish document/paper stability and distinguish it from chunks.
+Valyu's current SearchResult schema explicitly supplies optional `authors: list[str]`, `abstract`, `doi`, `citation_count` and `publication_date`. It does not establish a dedicated `arxiv_id` or `venue` mapping: derive arXiv only from a supported unambiguous identifier URL, and leave unverified fields at their existing defaults. Its result `id` is documented as a result identifier, typically a URL. Preserve it as `source_id`; whole-paper granularity and cross-query stability are not guaranteed and are not acceptance requirements (user-approved correction on 2026-11-29).
 
 | Operation | Route | Exact approved JSON body, using the received query / admitted URL |
 |---|---|---|
@@ -401,11 +401,11 @@ Share only module-local checks that preserve both operations' exact semantics. R
 
 - [x] **Step 1: Write the failing test**
 
-Add `test_valyu_paper_search_posts_academic_only_request`. Use a synthetic academic paper result containing the documented required response fields, a stable illustrative native paper ID, title, landing URL and `source_type="paper"`. Assert the complete request body, stage, auth, custom base prefix, one request and a minimal `PaperSearchHit(source="valyu", ...)`.
+Add `test_valyu_paper_search_posts_academic_only_request`. Use a synthetic academic paper result containing the documented required response fields, a nonempty illustrative upstream result ID, title, landing URL and `source_type="paper"`. Assert the complete request body, stage, auth, custom base prefix, one request and a minimal `PaperSearchHit(source="valyu", ...)`.
 
 Then test exact boolean success, root/results types, empty success, successful warnings, non-paper classifications and explicit generic Web provenance, missing/blank/wrong-type native ID/title/URL, invalid URL scheme/host/port, and mixed valid/invalid order. The minimal valid paper without optional metadata must survive the real `PaperAggregator(["valyu"]).aggregate(hits)`.
 
-Where official source/schema evidence identifies chunk-only records, add a P6 negative case with `source_type="paper"`, valid title/URL and nonempty ID that still represents only a chunk. Reject that documented identity; do not invent a chunk discriminator or reject opaque IDs by an arbitrary string heuristic. If document-versus-chunk semantics cannot be established, keep L7 explicitly unverified.
+For P6, reject missing, blank or wrong-type result IDs, titles or invalid landing URLs. Accept opaque upstream result IDs for otherwise valid paper candidates; do not invent a chunk discriminator, synthesize IDs, or require whole-paper granularity.
 
 - [x] **Step 2: Run test to verify it fails**
 
@@ -425,12 +425,12 @@ as_mapping(root); require success is True; as_list(results), else protocol_failu
 map_paper_candidates("valyu", results, _map_item, logger=module_logger):
     require dict and documented paper classification consistent with academic provenance
     read native id/title/url with text()
-    reject missing identity or documented transaction/chunk-only identity
+    reject missing/invalid result id, title or url
     validate landing URL with normalize_url()
     return PaperSearchHit(source="valyu", source_id=native_id, title=title, url=url), ""
 ```
 
-Use the actual upstream `id`, not a transaction ID, array index, synthesized hash or guessed chunk-to-paper transformation. Fixtures represent the documented contract; paper/document granularity and repeat stability are separate verification requirements. A repeated chunk ID can be stable without identifying the whole paper. Catch the expected URL input failure for a bad candidate, not cancellation or arbitrary errors.
+Use the actual upstream `id`, not a transaction ID, array index, synthesized hash or guessed chunk-to-paper transformation. Fixtures represent the documented result-ID contract. Distinct result IDs for one paper may be merged via DOI/arXiv or existing conservative bibliographic matching; sparse records may remain duplicated. No production identity change or stability repeat is required. Catch the expected URL input failure for a bad candidate, not cancellation or arbitrary errors.
 
 A module-local response diagnostic extractor must check `success is True`; do not reuse `json_candidates_diagnostics` alone for a business-status envelope. Preserve the existing `ProtocolFailure` contract and allowlisted candidate reasons.
 
@@ -742,7 +742,7 @@ Exercise each operation's evidence collector with synthetic success and failure.
 - Safe HTTP/status/count evidence resets per physical attempt; a prior success status cannot mask a later network failure.
 - An empty primary Search allows at most one bounded alternate query; transport/auth/credit/schema failures do not trigger a new business query.
 - Fetch requires admitted identity, the expected vendor success signal and nonempty matched text.
-- Academic success requires at least one paper accepted by the real aggregator; missing/still-unverified stable identity is an explicit unresolved item.
+- Academic success requires at least one paper accepted by the real aggregator, with a nonempty upstream result ID, valid title/landing URL and matching paper provenance. No whole-paper ID granularity or repeat-stability check is required.
 - Deadline exhaustion includes retry/backoff time, cancels owned work and cleans up the private daemon/runtime without touching another process.
 - Diagnostics contain no credential values, arbitrary response bodies, sensitive URL parameters or account details.
 
@@ -785,9 +785,9 @@ Use these separately reported tests/evidence labels:
 | L4 | `test_live_context_dev_fetch` | Real `/v1/web/scrape`, Markdown success and nonempty text with echoed or verified single-URL association |
 | L5 | `test_live_valyu_search` | Real `/v1/search`, `search_type="web"`, strict successful envelope and usable title/URL metadata |
 | L6 | `test_live_valyu_fetch` | Real `/v1/contents`, one URL, matching successful result, accepted final identity and nonempty textual content |
-| L7 | `test_live_valyu_paper_search` | Real proprietary/academic-only request, actual paper/source classification, accepted paper identity/title/landing URL and recorded optional-field quality |
+| L7 | `test_live_valyu_paper_search` | Real proprietary/academic-only request, actual paper/source classification, nonempty result ID/title/valid landing URL, accepted aggregate records and recorded optional-field quality |
 
-For L7, first establish paper/document granularity independently of stability: for example, the native ID itself resolves to the matching canonical DOI/arXiv paper URL, or authoritative source documentation/maps establish that it identifies the complete work. Merely having a paper landing URL beside an opaque result ID is insufficient. Then use at most one bounded repeat of a suitable query when needed to check stability for the same paper. A repeat alone cannot exclude stable chunk IDs. If only an opaque result ID with unverified semantics is available, record an `identity_granularity` blocker and do not claim positive L7. Report accepted count and optional authors/abstract/date/DOI/arXiv counts without dumping payloads. Do not synthesize an ID or relax the paper predicate to make this test pass.
+For L7, require a successful academic-only request, real paper/source classification and at least one matching accepted aggregate record with a nonempty upstream result ID, nonempty title and valid landing URL. Record counts of accepted records with native IDs and optional authors/abstract/date/DOI/arXiv fields, without dumping payloads. Opaque result IDs and missing optional metadata do not fail L7. Do not synthesize an ID or relax the paper predicate. A valid empty primary response may use one bounded alternate query; no repeat for cross-query stability is required. Existing aggregation stays unchanged.
 
 A service/key/plan/credit/network/schema/empty-result problem must be classified for the specific operation. Preserve ordinary executor retries within the deadline. No unbounded reruns or extra modes are authorized by the smoke plan.
 
@@ -910,7 +910,7 @@ Record L1–L7 individually with:
 
 - Operation, provider/category and tested exact endpoint contract.
 - Safe HTTP/business classification, number of physical attempts and usable/accepted result count.
-- For Search: metadata and empty-body evidence; for Fetch: target association and nonempty extraction; for Academic: stable native identity and optional/strong identifier quality.
+- For Search: metadata and empty-body evidence; for Fetch: target association and nonempty extraction; for Academic: actual paper provenance, nonempty result IDs, and optional/strong identifier quality.
 - Positive evidence or a precise unresolved blocker. A valid empty response is API success but not positive retrieval evidence.
 
 If a required contract remains unverified, keep that operation explicitly incomplete. Authentication/credit/service problems do not justify enabling another vendor mode, changing the approved payload, relaxing validation or spending repeatedly.
@@ -961,14 +961,16 @@ Before marking implementation complete, verify these cross-task invariants:
 - [x] All seven requests use the same documented payloads in adapters, fixtures, request guards and live checks.
 - [x] `URLFetchCandidate` identity is validated before construction; no invented URL member.
 - [x] Web failures remain `ExecutionFailure`; Academic protocol failures remain `ProtocolFailure`; ordinary transport/retry/cancellation contracts are preserved.
-- [x] Optional Academic types match the current dataclass; native IDs stay in `source_id`/sources rather than a new public identifier.
+- [x] Optional Academic types match the current dataclass; native IDs stay internal in `source_id`; `sources` retains provider names and no new public identifier is introduced.
 - [x] Existing helpers' real signatures are used; no duplicate summary event or unsupported candidate rejection reason.
 - [x] Registry/config/docs distinguish 37 registrations from 36 unique provider names.
 - [x] Wheel smoke executes installed code in both dependency modes and covers a real private-daemon operation with mocked upstream.
 - [x] Seven live outcomes are reported honestly, including upstream field/identity uncertainties.
 - [x] All actual changes remain in the approved worktree and scope.
 
-## Execution record — 2026-11-29
+## Original execution record — 2026-11-29
+
+This record preserves the original L7 failure under the superseded whole-paper ID requirement. See the acceptance correction and subsequent verification below.
 
 Tasks 1–12 are implemented in the designated worktree. Gates A and B passed. Gate C produced six verified live operations and one explicit, unresolved Academic identity-granularity requirement (L7); the implementation must not be described as seven-operation live acceptance.
 
@@ -1030,3 +1032,22 @@ All changes are in this worktree. The four new example tables are disabled. Prov
 The production version, dependencies, lockfile, CLI implementation, runtime, HTTP layer, credential pools, public models, aggregation and CI definition are unchanged. The final review confirms the four new production modules, two registry edits and the single console-script entry. No installed user configuration or unrelated process was changed.
 
 The commit-snapshot sensitive-URL check is run against the committed HEAD after saving this record; its actual result and commit identity belong to the final handover evidence. CI results are not inferred from local verification. L7's identity-granularity limitation remains explicit regardless of the commit check outcome.
+
+## Acceptance correction and re-verification — 2026-11-29
+
+The user approved accepting Valyu's documented result ID as the existing internal `source_id` without requiring whole-paper identity or cross-query stability. Only the test harness, its regression tests, and the relevant design/public-interface documentation changed. Production adapters, request parameters, aggregation, registration and public models remain unchanged. The original failure above is historical evidence under the superseded criterion, not a current acceptance blocker.
+
+The revised L7 requires positive retrieval through the real academic-only request, at least one matching accepted paper record, valid title/landing URL, a nonempty upstream result ID and correct provenance. Optional metadata is counted but not mandatory. Opaque IDs and sparse papers can pass. Distinct result IDs may leave duplicates when strong identifiers and conservative bibliographic matching are unavailable. The revised harness does not repeat a successful query for stability; it still permits one bounded alternate after an empty response and rejects malformed or unusable records.
+
+| Verification | Result |
+|---|---|
+| New regression cases before harness correction | 9 failed, 2 passed, 54 deselected (expected RED for the revised criterion and provenance checks) |
+| Focused harness, adapter, aggregation and documentation tests | 204 passed |
+| Ruff format / lint | Passed (284 formatted files) |
+| mypy | Passed (280 source files) |
+| Full offline pytest with integration disabled | 6,717 passed, 28 skipped, 0 failed |
+| Revised L7 real Academic Search | 1 passed; one physical POST, HTTP 200, 10 upstream results, 2 accepted papers |
+| L7 metadata coverage | native result ID 2/2, authors 2/2, abstract 2/2, publication date 2/2, arXiv ID 2/2, DOI 1/2 |
+| Prior L1–L6 real evidence | Six passed; unchanged production contracts, no additional requests |
+
+The revised L7 completed cleanup successfully and is verified under the approved result-ID contract. All seven live operation acceptance requirements are now satisfied across the original and revised runs. Whole-paper granularity and cross-query ID stability remain unverified and are not requirements. The separate evidence file is `.pytest_cache/asg-live-20261129/valyu-paper-revised.txt`; previous live evidence is retained. The README already accurately warns that opaque IDs do not establish whole-paper identity or cross-query stability. A further README wording edit was refused by the dedicated edit tool's content guard; the approved clarification about possible duplicate papers is present in the public-interface documentation and design specifications. No README write was forced. No CI platform matrix or CI secret-scanning result is inferred.

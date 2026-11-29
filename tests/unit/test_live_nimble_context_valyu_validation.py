@@ -43,7 +43,7 @@ _HIT = {
 _PAPER_ITEM = {
     "source_type": "paper",
     "title": "Transformer",
-    "id": _PAPER,
+    "id": "opaque-result-id",
     "url": _PAPER,
     "abstract": "Example",
     "authors": ["A. Author"],
@@ -110,7 +110,7 @@ async def test_verified_contract_through_private_cli(
             _client_factory(httpx.MockTransport(success), clients),
             base="https://provider.example.test/custom",
         )
-    assert command.await_count == len(calls) == (2 if label == "L7" else 1)
+    assert command.await_count == len(calls) == 1
     for invocation, (method, url, sent) in zip(command.await_args_list, calls, strict=True):
         args, used_paths = invocation.args
         assert used_paths == paths and method == "POST"
@@ -147,9 +147,7 @@ async def test_verified_contract_through_private_cli(
             "published_date": 1,
             "doi": 1,
             "arxiv_id": 1,
-            "proven": 1,
-            "unverified": 0,
-            "stable": 1,
+            "native_id": 1,
         }
     else:
         assert e["empty_bodies"]
@@ -177,8 +175,20 @@ async def test_verified_contract_through_private_cli(
         (
             "L7",
             200,
-            {"success": True, "results": [{**_PAPER_ITEM, "id": "opaque"}]},
-            "identity_granularity",
+            {"success": True, "results": [{**_PAPER_ITEM, "id": " "}]},
+            "unusable_results",
+        ),
+        (
+            "L7",
+            200,
+            {"success": True, "results": [{**_PAPER_ITEM, "source_type": "book"}]},
+            "unusable_results",
+        ),
+        (
+            "L7",
+            200,
+            {"success": True, "results": [{**_PAPER_ITEM, "url": "ftp://paper.test/work"}]},
+            "unusable_results",
         ),
         ("L1", 402, {}, "credit"),
         ("L7", 401, {}, "authentication"),
@@ -215,8 +225,7 @@ async def test_precise_blocker_without_extra_business_query(
     report = json.loads(output)
     assert report["commands"] == len(report["attempts"]) == 1 and report["cleanup"]
     assert report["attempts"][0]["status"] == status
-    if blocker == "identity_granularity":
-        assert report["accepted"] == report["quality"]["unverified"] == 1
+    assert report["accepted"] == 0
 
 
 @pytest.mark.parametrize("label", list(_CASES))
@@ -385,55 +394,53 @@ async def test_cached_body_cannot_verify_fetch(
     assert not e["attempts"] and e["commands"] == e["accepted"] == 0 and e["cleanup"]
 
 
-@pytest.mark.parametrize("overlap", [True, False], ids=["stable-doi", "different-work"])
-async def test_only_same_proven_accepted_work_can_verify_repeat(
-    overlap: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    native = "https://doi.org/10.1000/example"
-    queries: list[str] = []
-    opaque = {
-        **_PAPER_ITEM,
-        "url": "https://journal.test/other",
-        "title": "Other",
-        "id": "opaque",
-        "doi": "",
-    }
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        queries.append(json.loads(request.content)["query"])
-        work = native if overlap or len(queries) == 1 else "https://doi.org/10.1000/another"
-        item = {"source_type": "paper", "url": work, "title": "Document", "id": work}
-        return httpx.Response(200, json={"success": True, "results": [opaque, item]})
-
-    run = _run(
-        _CASES["L7"], _env("L7"), _paths(tmp_path), _client_factory(httpx.MockTransport(respond))
-    )
-    if overlap:
-        await run
-    else:
-        with pytest.raises(pytest.fail.Exception, match="identity_stability"):
-            await run
-    e = json.loads(capsys.readouterr().out)
-    assert len(queries) == 2 and queries[0] == queries[1]
-    assert e["accepted"] == 2 and e["quality"]["unverified"] == e["quality"]["proven"] == 1
-    assert e["quality"]["stable"] == int(overlap) and e["cleanup"]
-
-
 @pytest.mark.parametrize(
-    ("native_doi", "repeat_fields", "other_stable", "stable"),
+    ("items", "accepted", "doi_count", "arxiv_count"),
     [
-        (True, {"url": "https://arxiv.org/abs/1810.04805"}, False, 0),
-        (False, {"doi": "10.1000/different"}, False, 0),
-        (True, {"url": "https://arxiv.org/abs/1810.04805"}, True, 1),
-        (False, {"doi": ""}, False, 1),
+        (
+            [
+                {
+                    "source_type": "paper",
+                    "id": "opaque-result",
+                    "title": "Sparse paper",
+                    "url": "https://journal.test/paper",
+                }
+            ],
+            1,
+            0,
+            0,
+        ),
+        (
+            [
+                {**_PAPER_ITEM, "id": "result-1"},
+                {**_PAPER_ITEM, "id": "result-2"},
+            ],
+            1,
+            1,
+            1,
+        ),
+        (
+            [
+                {
+                    "source_type": "paper",
+                    "id": native,
+                    "title": "Sparse paper",
+                    "url": "https://journal.test/paper",
+                }
+                for native in ("result-1", "result-2")
+            ],
+            2,
+            0,
+            0,
+        ),
     ],
-    ids=["conflicting-arxiv", "conflicting-doi", "independent-stable-work", "missing-optional-doi"],
+    ids=["opaque-without-strong-ids", "strong-id-merge", "sparse-duplicates"],
 )
-async def test_repeat_compares_accepted_identifiers_for_each_native_work(
-    native_doi: bool,
-    repeat_fields: dict[str, str],
-    other_stable: bool,
-    stable: int,
+async def test_valyu_papers_accept_result_ids_without_requiring_paper_granularity(
+    items: list[dict[str, Any]],
+    accepted: int,
+    doi_count: int,
+    arxiv_count: int,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -441,54 +448,38 @@ async def test_repeat_compares_accepted_identifiers_for_each_native_work(
 
     def respond(request: httpx.Request) -> httpx.Response:
         queries.append(json.loads(request.content)["query"])
-        item = {**_PAPER_ITEM, "id": "https://doi.org/10.1000/example" if native_doi else _PAPER}
-        if len(queries) == 2:
-            item.update(repeat_fields)
-        results = [item]
-        if other_stable:
-            other = "https://doi.org/10.1000/independent"
-            results.append(
-                {"source_type": "paper", "title": "Independent", "url": other, "id": other}
-            )
-        return httpx.Response(200, json={"success": True, "results": results})
+        return httpx.Response(200, json={"success": True, "results": items})
 
-    run = _run(
+    await _run(
         valyu.PAPER, _env("L7"), _paths(tmp_path), _client_factory(httpx.MockTransport(respond))
     )
-    if stable:
-        await run
-    else:
-        with pytest.raises(pytest.fail.Exception, match="identity_stability"):
-            await run
     report = json.loads(capsys.readouterr().out)
-    assert report["commands"] == len(queries) == 2 and queries[0] == queries[1]
-    assert report["accepted"] == report["quality"]["proven"] == 1 + int(other_stable)
-    assert report["quality"]["stable"] == stable
-    result_files = list(_paths(tmp_path).results_dir.glob("paper-*.jsonl"))
-    assert len(result_files) == 2
-    assert all(len(path.read_text().splitlines()) == report["accepted"] for path in result_files)
+    assert report["category"] == "verified" and report["cleanup"]
+    assert len(queries) == report["commands"] == report["attempt_count"] == 1
+    assert report["accepted"] == report["quality"]["native_id"] == accepted
+    assert report["quality"]["doi"] == doi_count
+    assert report["quality"]["arxiv_id"] == arxiv_count
+    [result_file] = _paths(tmp_path).results_dir.glob("paper-*.jsonl")
+    assert len(result_file.read_text().splitlines()) == accepted
 
 
 @pytest.mark.parametrize(
-    ("alternate", "repeat", "category"),
+    ("alternate", "category"),
     [
-        ([_PAPER_ITEM], [_PAPER_ITEM], "verified"),
-        ([], None, "empty_results"),
-        ([{**_PAPER_ITEM, "id": "opaque"}], None, "identity_granularity"),
-        ([_PAPER_ITEM], [], "identity_stability"),
-        ([_PAPER_ITEM], [{**_PAPER_ITEM, "doi": "10.1000/different"}], "identity_stability"),
+        ([_PAPER_ITEM], "verified"),
+        ([], "empty_results"),
+        ([{**_PAPER_ITEM, "id": ""}], "unusable_results"),
     ],
-    ids=["stable", "both-empty", "opaque-alternate", "empty-repeat", "conflicting-repeat"],
+    ids=["opaque-alternate", "both-empty", "invalid-alternate"],
 )
-async def test_paper_empty_primary_selects_one_alternate_before_stability_repeat(
+async def test_paper_empty_primary_selects_at_most_one_alternate(
     alternate: list[dict[str, Any]],
-    repeat: list[dict[str, Any]] | None,
     category: str,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     queries: list[str] = []
-    responses = iter([[], alternate] if repeat is None else [[], alternate, repeat])
+    responses = iter([[], alternate])
 
     def respond(request: httpx.Request) -> httpx.Response:
         queries.append(json.loads(request.content)["query"])
@@ -503,10 +494,9 @@ async def test_paper_empty_primary_selects_one_alternate_before_stability_repeat
         with pytest.raises(pytest.fail.Exception, match=category):
             await run
     report = json.loads(capsys.readouterr().out)
-    assert len(queries) == report["commands"] == (2 if repeat is None else 3)
-    assert queries[0] != queries[1] and all(query == queries[1] for query in queries[2:])
-    assert report["accepted"] == len(alternate)
-    assert report["quality"]["stable"] == int(category == "verified")
+    assert len(queries) == report["commands"] == report["attempt_count"] == 2
+    assert queries[0] != queries[1]
+    assert report["accepted"] == int(category == "verified")
 
 
 async def test_alternate_only_after_empty_can_verify_second_query(
@@ -628,23 +618,38 @@ async def test_budget_bounds_owned_client_shutdown(tmp_path: Path) -> None:
     assert not paths.socket_file.exists()
 
 
-async def test_conflicting_native_and_landing_doi_cannot_prove_whole_work(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"id": ""},
+        {"source_type": "book"},
+        {"source": "web"},
+        {"title": "Different paper"},
+        {"url": "https://journal.test/other"},
+    ],
+)
+def test_paper_evidence_requires_matching_upstream_paper(
+    mutation: dict[str, str], tmp_path: Path
 ) -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        item = {
-            **_PAPER_ITEM,
-            "id": "https://doi.org/10.1000/example",
-            "url": "https://doi.org/10.1000/different",
-        }
-        return httpx.Response(200, json={"success": True, "results": [item]})
-
-    with pytest.raises(pytest.fail.Exception, match="identity_granularity"):
-        await _run(
-            valyu.PAPER, _env("L7"), _paths(tmp_path), _client_factory(httpx.MockTransport(respond))
+    paths = _paths(tmp_path)
+    paths.results_dir.mkdir()
+    result = paths.results_dir / "paper-test.jsonl"
+    result.write_text(
+        json.dumps(
+            {
+                "sources": ["valyu"],
+                "title": _PAPER_ITEM["title"],
+                "url": _PAPER,
+                "authors": [],
+                "abstract": "",
+                "published_date": "",
+                "identifiers": {"doi": "", "arxiv_id": ""},
+            }
         )
-    report = json.loads(capsys.readouterr().out)
-    assert report["commands"] == report["accepted"] == 1
+        + "\n"
+    )
+    with pytest.raises(ValueError, match="unexpected paper provenance"):
+        valyu.accepted_papers(result, paths, [{**_PAPER_ITEM, **mutation}])
 
 
 async def test_interrupted_response_body_keeps_executor_retry(
