@@ -74,6 +74,14 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
         bool(provider.credentials) == provider.enabled for provider in config.academic.providers
     )
     assert all(provider.credentials for provider in config.llm.providers)
+    (search,) = config.llm.search_invocations
+    (public,) = config.llm.public_pool.invocations
+    assert (search.provider, search.model) == ("openai_main", "gpt-4o-mini")
+    assert (public.provider, public.model) == (search.provider, search.model)
+    assert search.extra_body == public.extra_body == {}
+    assert config.llm.public_pool.provider_strategy == "round_robin"
+    for stage in ("judge", "safety", "content_clean", "focus_summary"):
+        assert getattr(config.llm, stage).invocations == ()
     if enable_templates:
         assert config.oa_resolver is not None and config.oa_resolver.credentials
 
@@ -104,6 +112,88 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     assert report.exit_code == 0
     assert len(observed) == int(enable_templates)
     assert all(request.url.path == "/health" for request in observed)
+
+
+def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -> None:
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    migration_heading = "### Fetch LLM configuration migration"
+    assert migration_heading in readme
+    migration = readme.split(migration_heading, 1)[1].split("\n## ", 1)[0]
+    old_public = LLMInvocation(
+        provider="openai_main", model="gpt-4o-mini", extra_body={"temperature": 0}
+    )
+    # These are the old resolved values listed in the migration table, after
+    # applying the old inheritance rules, not an attempted new-schema merge.
+    old_stages = {
+        "judge": LLMInvocation(
+            provider="openai_review", model="gpt-4o", extra_body={"temperature": 0.1}
+        ),
+        "safety": old_public,
+        "content_clean": LLMInvocation(
+            provider="openai_main", model="gpt-4o", extra_body={"temperature": 0.2}
+        ),
+        "focus_summary": old_public,
+    }
+    headings = (
+        "#### Migration A: Keep a public fallback",
+        "#### Migration B: Preserve fixed stage invocations",
+    )
+    for heading in headings:
+        assert heading in migration, f"Missing complete migration example: {heading}"
+        section = migration.split(heading, 1)[1].split("\n#### ", 1)[0]
+        blocks = re.findall(r"^```toml\n(.*?)^```", section, flags=re.MULTILINE | re.DOTALL)
+        assert len(blocks) == 1, f"Expected one complete TOML block under {heading}"
+        raw = tomllib.loads(blocks[0])
+        config = resolve_config(raw, build_default_registry(), _stub_environment(raw))
+        llm = config.llm
+        assert {provider.name for provider in llm.providers} == {"openai_main", "openai_review"}
+        assert all(provider.credentials for provider in llm.providers)
+        assert llm.search_invocations == (
+            LLMInvocation(provider="openai_main", model="gpt-4o-mini", extra_body={}),
+        )
+        search = raw["search_llm"]["providers"][0]
+        assert "provider" in search and "model" in search and "extra_body" not in search
+
+        if heading == headings[0]:
+            assert llm.public_pool.invocations == (old_public,)
+            assert llm.public_pool.provider_strategy == "fill_first"
+            assert llm.judge.provider_strategy == "round_robin"
+            assert llm.content_clean.provider_strategy == "fill_first"
+            for stage, old_invocation in old_stages.items():
+                pool = getattr(llm, stage)
+                expected = () if old_invocation == old_public else (old_invocation,)
+                assert pool.invocations == expected
+                # The migrated public invocation is a real, distinct fallback
+                # after either explicit stage invocation, not inherited fields.
+                assert pool.invocations + llm.public_pool.invocations == (
+                    (old_public,) if not expected else (old_invocation, old_public)
+                )
+        else:
+            fetch = raw["fetch_llm"]
+            assert "providers" not in fetch
+            assert llm.public_pool.invocations == ()
+            for stage, old_invocation in old_stages.items():
+                pool = getattr(llm, stage)
+                assert pool.invocations == (old_invocation,)
+                assert pool.provider_strategy == "round_robin"
+
+
+async def test_doctor_points_to_fetch_migration_and_preserves_the_old_file(tmp_path: Path) -> None:
+    from agent_search_gateway.doctor import run_doctor
+    from tests.doctor._support import environment_name, write_valid_config
+
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    with paths.config_file.open("a", encoding="utf-8") as config_file:
+        config_file.write('\n[global_default_llm]\nextra_body = { private = "migration-marker" }\n')
+    original = paths.config_file.read_bytes()
+
+    report = await run_doctor(paths, environ={environment_name(): "synthetic"})
+    assert report.exit_code == 1
+    assert "global_default_llm" in report.checks[0].message
+    assert "README.md#fetch-llm-configuration-migration" in report.checks[0].message
+    assert "migration-marker" not in repr(report)
+    assert paths.config_file.read_bytes() == original
 
 
 async def test_free_fragment_doctor_and_unlimited_second_member(tmp_path: Path) -> None:

@@ -11,7 +11,6 @@ import pytest
 
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, RetryPolicy, URLStatus
 from agent_search_gateway.observability import (
     DebugLoggingSession,
@@ -38,6 +37,7 @@ from tests.support.acceptance import (
     build_debug_acceptance_runtime,
 )
 from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import without_debug_body_previews
 
 
@@ -481,7 +481,7 @@ async def test_concurrent_workflows_isolate_terminal_counts_and_private_rotated_
             for name in ("good", "bad")
         ]
         invocation = LLMInvocation("judge", "model")
-        stages = LLMStages(
+        stages = make_llm_stages(
             {"judge": FakeLLMClient("judge")},
             judge=invocation,
             safety=invocation,
@@ -638,7 +638,7 @@ async def test_preview_fault_preserves_keyword_workflow_result_and_error_code(
                 ),
             )
             invocation = LLMInvocation("chat", "model")
-            stages = LLMStages(
+            stages = make_llm_stages(
                 {"chat": FakeLLMClient("chat")},
                 judge=invocation,
                 safety=invocation,
@@ -675,7 +675,7 @@ async def test_keyword_redirect_body_rejection_logs_omit_signed_target_query(
     target = "https://example.org/article?signature=[REDACTED_SECRET]&token=[REDACTED_SECRET]"
     wrapper = "https://www.google.com/goto?url=" + quote(target, safe="")
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": FakeLLMClient("judge", json_result={"ok": False})},
         judge=invocation,
         safety=invocation,

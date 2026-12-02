@@ -180,7 +180,10 @@ async def test_partial_build_and_startup_error_resources(
                     "credentials": [{"api_url": "https://example.test", "api_key_env": "ENV_D"}],
                 }
             },
-            "global_default_llm": {"provider": "local", "model": "test"},
+            "fetch_llm": {
+                stage: {"providers": [{"provider": "local", "model": stage}]}
+                for stage in ("judge", "safety", "content_clean", "focus_summary")
+            },
         },
         registry,
         {"ENV_D": "example"},
@@ -215,6 +218,96 @@ async def test_partial_build_and_startup_error_resources(
         assert len(clients) == (1 if failure == "second-client" else 2)
     for client in clients:
         client.aclose.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize(
+    "failure", ["last-client", "stage-assembly", "build-cancel", "startup-cancel", "shutdown"]
+)
+async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    pending_before = asyncio.all_tasks()
+    field = "api_" + "key_env"
+    config = resolve_config(
+        {
+            "llm_providers": {
+                alias: {
+                    "protocol": "openai",
+                    "api_endpoint": "chat_completions",
+                    "credentials": [
+                        {"api_url": f"https://{alias}-{index}.example.test", field: "SYNTHETIC"}
+                        for index in range(2)
+                    ],
+                }
+                for alias in ("public_only", "stage_only")
+            },
+            "search_llm": {"providers": [{"provider": "public_only", "model": "search"}]},
+            "fetch_llm": {
+                "providers": [{"provider": "public_only", "model": "public"}],
+                **{
+                    stage: {"providers": [{"provider": "stage_only", "model": stage}]}
+                    for stage in ("judge", "safety", "content_clean", "focus_summary")
+                },
+            },
+        },
+        build_default_registry(),
+        {"SYNTHETIC": "synthetic-value"},
+    )
+    clients: list[httpx.AsyncClient] = []
+    close_counts: list[int] = []
+    primary = ValueError("synthetic assembly failure")
+
+    class Client(httpx.AsyncClient):
+        def __init__(self) -> None:
+            super().__init__(transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+            self.index = len(clients)
+            close_counts.append(0)
+
+        async def aclose(self) -> None:
+            close_counts[self.index] += 1
+            await super().aclose()
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        if len(clients) == 3 and failure == "last-client":
+            raise primary
+        client = Client()
+        clients.append(client)
+        return client
+
+    if failure in {"stage-assembly", "build-cancel"}:
+        error = primary if failure == "stage-assembly" else asyncio.CancelledError()
+        # The actual Fetch scheduler has already been assembled when stages are built.
+        monkeypatch.setattr(runtime, "LLMStages", Mock(side_effect=error))
+    paths = RuntimePaths.from_home(tmp_path)
+
+    async def build() -> runtime.Runtime:
+        return await runtime.Runtime.build(config, paths, http_client_factory=factory)
+
+    if failure in {"last-client", "stage-assembly"}:
+        with pytest.raises(ValueError) as caught:
+            await build()
+        assert caught.value is primary
+    elif failure == "build-cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(build())
+    else:
+        built = await build()
+        if failure == "startup-cancel":
+            daemon = ForegroundDaemon(paths, runtime_factory=lambda: built)
+            monkeypatch.setattr(
+                asyncio, "start_unix_server", AsyncMock(side_effect=asyncio.CancelledError())
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(daemon.start())
+            assert not daemon.ready.is_set()
+            assert not paths.socket_file.exists()
+        await built.aclose()
+        await built.aclose()
+
+    assert len(clients) == (3 if failure == "last-client" else 4)
+    assert close_counts == [1] * len(clients)
+    assert all(client.is_closed for client in clients)
+    assert asyncio.all_tasks() == pending_before
 
 
 async def test_resource_owner_joins_close_during_repeated_cancellation() -> None:

@@ -7,7 +7,6 @@ import httpx
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
@@ -18,6 +17,7 @@ from agent_search_gateway.request_ids import bind_request_id
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 
 
@@ -72,7 +72,7 @@ def _orchestrator(
     store: URLStore | None = None,
 ) -> SearchOrchestrator:
     fallback = invocations[0] if invocations else LLMInvocation("unused", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         clients,
         judge=fallback,
         safety=fallback,
@@ -86,6 +86,53 @@ def _orchestrator(
         store=store or URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
     )
+
+
+async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -> None:
+    from agent_search_gateway.config import ResolvedLLMInvocationPool
+    from agent_search_gateway.llm.stages import LLMStages
+    from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+    from tests.support.llm_stages import pooled_test_llm
+
+    calls: list[LLMInvocation] = []
+    fetch_a = LLMInvocation("a", "fetch-a")
+    fetch_b = LLMInvocation("b", "fetch-b")
+    search_first = LLMInvocation("a", "search", {"temperature": 0.1})
+    search_duplicate = LLMInvocation("a", "search", {"temperature": 0.9})
+    search_failed = LLMInvocation("b", "failed-search")
+    fetch_only = LLMInvocation("c", "fetch-only")
+
+    class Client(_SearchClient):
+        async def complete_text(
+            self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+        ) -> str:
+            calls.append(invocation)
+            if invocation is search_failed:
+                raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "Search branch failed")
+            return "## Result\nURL: https://example.com/result\nAbstract: Result"
+
+    clients = {name: pooled_test_llm(Client(name)) for name in ("a", "b", "c")}
+    scheduler = FetchLLMScheduler(
+        clients,
+        public_pool=ResolvedLLMInvocationPool((fetch_a, fetch_b)),
+        stage_pools={"judge": ResolvedLLMInvocationPool((fetch_only,))},
+        request_timeout_seconds=1,
+    )
+    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    orchestrator = SearchOrchestrator(
+        keyword_providers=(),
+        llm_invocations=(search_first, search_duplicate, search_failed),
+        stages=stages,
+        store=URLStore(),
+        result_writer=ResultWriter(tmp_path / "results"),
+    )
+
+    assert await stages.content_clean("body")
+    path = Path(await orchestrator.llm_search("find", request_id="10101010"))
+    assert len(path.read_text().splitlines()) == 1
+    assert await stages.focus_summary("body", "focus")
+    assert calls == [fetch_a, search_first, search_duplicate, search_failed, fetch_b]
+    assert calls[1] is search_first and calls[2] is search_duplicate
 
 
 async def test_llm_search_runs_independent_entries_and_isolates_pipeline_failures(
@@ -192,7 +239,7 @@ async def test_llm_search_debug_events_cover_invocations_parse_failures_and_pers
         ),
     }
     fallback = good
-    stages = LLMStages(
+    stages = make_llm_stages(
         clients,
         judge=fallback,
         safety=fallback,
@@ -294,7 +341,7 @@ async def test_protocol_retry_has_one_provider_terminal_outcome(
             sleep=no_sleep,
             logger=logger,
         )
-        stages = LLMStages(
+        stages = make_llm_stages(
             {"openai": client},
             judge=invocation,
             safety=invocation,

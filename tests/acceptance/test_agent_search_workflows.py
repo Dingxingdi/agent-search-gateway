@@ -92,7 +92,7 @@ api_endpoint = "chat_completions"
 api_url = "https://llm.example.test"
 api_key_env = "ENV_D"
 
-[global_default_llm]
+[[fetch_llm.providers]]
 provider = "fetch"
 model = "fetch-model"
 
@@ -102,11 +102,6 @@ model = "lookup"
 [[search_llm.providers]]
 provider = "fetch"
 model = "unused"
-
-[fetch_llm.judge]
-[fetch_llm.safety]
-[fetch_llm.content_clean]
-[fetch_llm.focus_summary]
 
 [retry]
 max_attempts = 1

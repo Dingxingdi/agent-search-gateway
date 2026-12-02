@@ -1,4 +1,4 @@
-"""Agent configuration stays independent of LLM search and fetch inheritance."""
+"""Agent configuration stays independent of LLM Search and Fetch pools."""
 
 import copy
 
@@ -71,10 +71,10 @@ def test_search_namespaces_are_independently_optional(
     resolved = resolve_config(data, ProviderRegistry(), _environment())
     assert bool(resolved.agent.search_invocations) is agent_enabled
     assert bool(resolved.llm.search_invocations) is llm_enabled
-    assert resolved.llm.judge.model == "judge-model"
-    assert resolved.llm.safety.model == "fetch-model"
-    assert resolved.llm.content_clean.model == "fetch-model"
-    assert resolved.llm.focus_summary.model == "fetch-model"
+    assert resolved.llm.judge.invocations[0].model == "judge-model"
+    assert resolved.llm.content_clean.invocations[0].model == "fetch-model"
+    assert resolved.llm.safety.invocations == resolved.llm.focus_summary.invocations == ()
+    assert resolved.llm.public_pool.invocations[0].model == "fetch-model"
     if agent_enabled:
         assert resolved.agent.search_invocations[0].model is None
 
@@ -346,13 +346,13 @@ def test_agent_valid_numeric_boundaries(timeout: float, concurrency: int) -> Non
     assert config.agent.providers[0].max_concurrency == concurrency
 
 
-def test_agent_search_does_not_remove_fetch_requirements_or_global_fallback() -> None:
+def test_agent_search_requires_effective_fetch_coverage_for_every_stage() -> None:
     from agent_search_gateway.errors import ConfigFailure
 
     data = _agent_data()
-    data.pop("fetch_llm")
-    config = resolve_config(data, ProviderRegistry(), _environment())
-    assert config.llm.safety.model == "global-model"
-    data.pop("global_default_llm")
-    with pytest.raises(ConfigFailure):
+    fetch = data["fetch_llm"]
+    assert isinstance(fetch, dict)
+    assert resolve_config(data, ProviderRegistry(), _environment()).llm.public_pool.invocations
+    fetch.pop("providers")
+    with pytest.raises(ConfigFailure, match=r"fetch_llm\.safety"):
         resolve_config(data, ProviderRegistry(), _environment())

@@ -14,12 +14,13 @@ from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
+from tests.support.llm_stages import make_llm_stages
 
 
 def _stages() -> LLMStages:
     invocation = LLMInvocation("llm", "model", {})
     client = FakeLLMClient("llm", json_result={"ok": True})
-    return LLMStages(
+    return make_llm_stages(
         {"llm": client},
         judge=invocation,
         safety=invocation,

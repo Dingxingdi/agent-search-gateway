@@ -127,3 +127,33 @@ class PreparedLLMClient(Protocol):
     async def complete_json_prepared(
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage], prepared: PreparedInput
     ) -> Mapping[str, object]: ...
+
+
+class ReservableLLMClient(LLMClient, Protocol):
+    async def try_reserve(self) -> CredentialReservation[PreparedLLMClient] | None: ...
+
+    async def wait_available(self, budget: SelectionBudget) -> None: ...
+
+    def prepare_request(
+        self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+    ) -> PreparedInput: ...
+
+    async def complete_text_reserved(
+        self,
+        invocation: LLMInvocation,
+        messages: Sequence[ChatMessage],
+        prepared: PreparedInput,
+        *,
+        first: CredentialReservation[PreparedLLMClient],
+        budget: SelectionBudget,
+    ) -> str: ...
+
+    async def complete_json_reserved(
+        self,
+        invocation: LLMInvocation,
+        messages: Sequence[ChatMessage],
+        prepared: PreparedInput,
+        *,
+        first: CredentialReservation[PreparedLLMClient],
+        budget: SelectionBudget,
+    ) -> Mapping[str, object]: ...

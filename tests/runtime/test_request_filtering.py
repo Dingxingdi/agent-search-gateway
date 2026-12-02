@@ -123,7 +123,8 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
     search = runtime.search_orchestrator
     invocations = search._llm_invocations
     stages = search._stages
-    fallback = stages._judge
+    scheduler = stages._fetch_scheduler
+    public_pool = scheduler._public_pool
     try:
         path = Path(
             await search.llm_search(
@@ -144,7 +145,9 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
         )
         assert runtime.llm_clients is clients and runtime.quotas is quotas
         assert search._llm_invocations is invocations and search._stages is stages
-        assert stages._judge is fallback and fallback.provider == "primary"
+        assert stages._fetch_scheduler is scheduler and scheduler._public_pool is public_pool
+        assert public_pool.config.invocations == resolved.llm.public_pool.invocations
+        assert [item.provider for item in public_pool.config.invocations] == ["primary"]
         await search.llm_search("again", request_id="22222222")
         assert len(calls) == 2
     finally:

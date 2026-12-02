@@ -592,14 +592,24 @@ class LLMProviderConfig:
     use_proxy: bool = True
 
 
+FetchLLMStage = Literal["judge", "safety", "content_clean", "focus_summary"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedLLMInvocationPool:
+    invocations: tuple[LLMInvocation, ...] = ()
+    provider_strategy: Literal["round_robin", "fill_first"] = "round_robin"
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedLLMConfig:
     providers: tuple[LLMProviderConfig, ...]
     search_invocations: tuple[LLMInvocation, ...]
-    judge: LLMInvocation
-    safety: LLMInvocation
-    content_clean: LLMInvocation
-    focus_summary: LLMInvocation
+    public_pool: ResolvedLLMInvocationPool
+    judge: ResolvedLLMInvocationPool
+    safety: ResolvedLLMInvocationPool
+    content_clean: ResolvedLLMInvocationPool
+    focus_summary: ResolvedLLMInvocationPool
 
 
 @dataclass(frozen=True, slots=True)
@@ -650,87 +660,49 @@ def _required_string(table: Mapping[str, object], key: str, label: str) -> str:
     return value
 
 
-def _first_defined(key: str, *tables: Mapping[str, object]) -> object | None:
-    for table in tables:
-        if key in table:
-            return table[key]
-    return None
+def _llm_invocations(table: Mapping[str, object], label: str) -> tuple[LLMInvocation, ...]:
+    _reject_removed_default_limit(table, label)
+    entries = table.get("providers", [])
+    if not isinstance(entries, list):
+        raise _config_error(f"{label}.providers must be an array of tables")
 
-
-def _resolve_extra_body(*tables: Mapping[str, object]) -> dict[str, object]:
-    value = _first_defined("extra_body", *tables)
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise _config_error("LLM extra_body must be a table")
-    return copy.deepcopy(value)
-
-
-def _resolve_invocation(
-    label: str,
-    scopes: tuple[Mapping[str, object], ...],
-    *,
-    require_explicit_provider: bool = False,
-) -> LLMInvocation:
-    provider_value = (
-        scopes[0].get("provider")
-        if require_explicit_provider
-        else _first_defined("provider", *scopes)
-    )
-    model_value = _first_defined("model", *scopes)
-    if not isinstance(provider_value, str) or not provider_value.strip():
-        raise _config_error(f"{label} requires provider")
-    if not isinstance(model_value, str) or not model_value.strip():
-        raise _config_error(f"{label} requires model")
-    return LLMInvocation(
-        provider=provider_value,
-        model=model_value,
-        extra_body=_resolve_extra_body(*scopes),
-    )
-
-
-def _search_invocations(
-    data: Mapping[str, object],
-    global_table: Mapping[str, object],
-) -> tuple[LLMInvocation, ...]:
-    search_table = _require_mapping(data.get("search_llm", {}), "search_llm")
-    _reject_removed_default_limit(search_table, "search_llm")
-    raw_entries = search_table.get("providers", [])
-    if not isinstance(raw_entries, list):
-        raise _config_error("search_llm.providers must be an array of tables")
-
-    resolved: list[LLMInvocation] = []
-    for index, raw_entry in enumerate(raw_entries):
-        entry = _require_mapping(raw_entry, f"search_llm.providers[{index}]")
-        _reject_removed_default_limit(entry, f"search_llm.providers[{index}]")
-        resolved.append(
-            _resolve_invocation(
-                f"search_llm.providers[{index}]",
-                (entry, global_table),
-                require_explicit_provider=True,
-            )
-        )
-    return tuple(resolved)
-
-
-def _fetch_invocations(
-    data: Mapping[str, object],
-    global_table: Mapping[str, object],
-) -> tuple[LLMInvocation, LLMInvocation, LLMInvocation, LLMInvocation]:
-    fetch_table = _require_mapping(data.get("fetch_llm", {}), "fetch_llm")
-    _reject_removed_default_limit(fetch_table, "fetch_llm")
-    names = ("judge", "safety", "content_clean", "focus_summary")
     invocations: list[LLMInvocation] = []
-    for name in names:
-        stage_table = _require_mapping(fetch_table.get(name, {}), f"fetch_llm.{name}")
-        _reject_removed_default_limit(stage_table, f"fetch_llm.{name}")
-        invocations.append(
-            _resolve_invocation(
-                f"fetch_llm.{name}",
-                (stage_table, fetch_table, global_table),
+    for index, raw in enumerate(entries):
+        path = f"{label}.providers[{index}]"
+        entry = _require_mapping(raw, path)
+        _reject_removed_default_limit(entry, path)
+        provider = _required_string(entry, "provider", path)
+        model = _required_string(entry, "model", path)
+        extra_body = _require_mapping(entry.get("extra_body", {}), f"{path}.extra_body")
+        invocations.append(LLMInvocation(provider, model, copy.deepcopy(dict(extra_body))))
+    return tuple(invocations)
+
+
+def _fetch_table(raw: object, label: str) -> Mapping[str, object]:
+    table = _require_mapping(raw, label)
+    for key in ("provider", "model", "extra_body"):
+        if key in table:
+            raise _config_error(
+                f"{label}.{key} was removed; configure {label}.providers instead. "
+                "See README.md#fetch-llm-configuration-migration"
             )
-        )
-    return invocations[0], invocations[1], invocations[2], invocations[3]
+    return table
+
+
+def _fetch_pool(table: Mapping[str, object], label: str) -> ResolvedLLMInvocationPool:
+    strategy = table.get("provider_strategy", "round_robin")
+    if not isinstance(strategy, str) or strategy not in ("round_robin", "fill_first"):
+        raise _config_error(f"{label}.provider_strategy must be round_robin or fill_first")
+    invocations = _llm_invocations(table, label)
+    seen: set[tuple[str, str]] = set()
+    for index, item in enumerate(invocations):
+        identity = (item.provider, item.model)
+        if identity in seen:
+            raise _config_error(f"{label}.providers[{index}] duplicates a provider/model pair")
+        seen.add(identity)
+    return ResolvedLLMInvocationPool(
+        invocations, cast(Literal["round_robin", "fill_first"], strategy)
+    )
 
 
 def _resolve_referenced_llm_providers(
@@ -809,28 +781,43 @@ def resolve_llm_config(
     data: Mapping[str, object],
     environ: Mapping[str, str],
 ) -> ResolvedLLMConfig:
+    if "global_default_llm" in data:
+        raise _config_error(
+            "global_default_llm was removed; use explicit search_llm.providers and "
+            "fetch_llm pools. See README.md#fetch-llm-configuration-migration"
+        )
     llm_table = _require_mapping(data.get("llm_providers", {}), "llm_providers")
     if "default_max_concurrency" in llm_table:
         raise _config_error(
             "llm_providers.default_max_concurrency was removed; set max_concurrency in credentials"
         )
-    global_table = _require_mapping(data.get("global_default_llm", {}), "global_default_llm")
-    _reject_removed_default_limit(global_table, "global_default_llm")
-    search_invocations = _search_invocations(data, global_table)
-    judge, safety, content_clean, focus_summary = _fetch_invocations(data, global_table)
-    all_invocations = (*search_invocations, judge, safety, content_clean, focus_summary)
-    providers = _resolve_referenced_llm_providers(
-        llm_table,
-        {invocation.provider for invocation in all_invocations},
-        environ,
-    )
+    fetch_table = _fetch_table(data.get("fetch_llm", {}), "fetch_llm")
+    stage_tables = {
+        name: _fetch_table(fetch_table.get(name, {}), f"fetch_llm.{name}")
+        for name in ("judge", "safety", "content_clean", "focus_summary")
+    }
+    search_table = _require_mapping(data.get("search_llm", {}), "search_llm")
+    search_invocations = _llm_invocations(search_table, "search_llm")
+    public_pool = _fetch_pool(fetch_table, "fetch_llm")
+    stages = {}
+    referenced = {item.provider for item in (*search_invocations, *public_pool.invocations)}
+    for name, stage in stage_tables.items():
+        path = f"fetch_llm.{name}"
+        pool = _fetch_pool(stage, path)
+        if not pool.invocations and not public_pool.invocations:
+            raise _config_error(
+                f"{path} requires entries in {path}.providers or fetch_llm.providers"
+            )
+        stages[name] = pool
+        referenced.update(item.provider for item in pool.invocations)
     return ResolvedLLMConfig(
-        providers=providers,
+        providers=_resolve_referenced_llm_providers(llm_table, referenced, environ),
         search_invocations=search_invocations,
-        judge=judge,
-        safety=safety,
-        content_clean=content_clean,
-        focus_summary=focus_summary,
+        public_pool=public_pool,
+        judge=stages["judge"],
+        safety=stages["safety"],
+        content_clean=stages["content_clean"],
+        focus_summary=stages["focus_summary"],
     )
 
 

@@ -99,6 +99,47 @@ class PooledLLMClient:
         self._pool = pool
         self._prepare_request = prepare_request
 
+    async def try_reserve(self) -> CredentialReservation[PreparedLLMClient] | None:
+        return await self._pool.try_reserve(set())
+
+    async def wait_available(self, budget: SelectionBudget) -> None:
+        await self._pool.wait_available(set(), budget)
+
+    def prepare_request(
+        self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+    ) -> PreparedInput:
+        return self._prepare_request(invocation, messages)
+
+    async def complete_text_reserved(
+        self,
+        invocation: LLMInvocation,
+        messages: Sequence[ChatMessage],
+        prepared: PreparedInput,
+        *,
+        first: CredentialReservation[PreparedLLMClient],
+        budget: SelectionBudget,
+    ) -> str:
+        return await self._pool.invoke(
+            lambda client: client.complete_text_prepared(invocation, messages, prepared),
+            first=first,
+            budget=budget,
+        )
+
+    async def complete_json_reserved(
+        self,
+        invocation: LLMInvocation,
+        messages: Sequence[ChatMessage],
+        prepared: PreparedInput,
+        *,
+        first: CredentialReservation[PreparedLLMClient],
+        budget: SelectionBudget,
+    ) -> Mapping[str, object]:
+        return await self._pool.invoke(
+            lambda client: client.complete_json_prepared(invocation, messages, prepared),
+            first=first,
+            budget=budget,
+        )
+
     async def complete_text(
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
     ) -> str:

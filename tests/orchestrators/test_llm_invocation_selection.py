@@ -3,12 +3,12 @@ from pathlib import Path
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeLLMClient
+from tests.support.llm_stages import make_llm_stages
 
 
 def _invocations() -> tuple[LLMInvocation, ...]:
@@ -26,7 +26,7 @@ def _orchestrator(tmp_path: Path, invocations: tuple[LLMInvocation, ...]) -> Sea
     return SearchOrchestrator(
         keyword_providers=(),
         llm_invocations=invocations,
-        stages=LLMStages(
+        stages=make_llm_stages(
             {client.name: client},
             judge=fallback,
             safety=fallback,

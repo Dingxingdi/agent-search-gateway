@@ -201,6 +201,51 @@ async def test_doctor_reports_invalid_agent_configuration(tmp_path: Path, model_
     assert "configuration invalid" in report.checks[0].message
 
 
+@pytest.mark.parametrize(
+    "reference", ["public", "judge", "safety", "content_clean", "focus_summary"]
+)
+@pytest.mark.parametrize("invalid", ["endpoint", "missing_env", "limit"])
+async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reference: str, invalid: str
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    data = load_toml(paths.config_file)
+    providers = data["llm_providers"]
+    assert isinstance(providers, dict)
+    fetch = data["fetch_llm"]
+    assert isinstance(fetch, dict)
+    primary = providers["primary"]
+    members = [dict(primary["credentials"][0]), dict(primary["credentials"][0])]
+    providers["fetch_only"] = {**primary, "credentials": members}
+    data["search_llm"] = {"providers": [{"provider": "primary", "model": "search"}]}
+    candidate = {"provider": "fetch_only", "model": "unprobed-model"}
+    if reference == "public":
+        fetch["providers"].append(candidate)
+    else:
+        fetch[reference] = {"providers": [candidate]}
+    if invalid == "endpoint":
+        members[1]["api_url"] = 7
+    elif invalid == "missing_env":
+        members[1]["api_" + "key_env"] = "FETCH_ONLY_MISSING"
+    else:
+        members[1]["max_concurrency"] = 0
+    monkeypatch.setattr(doctor, "load_toml", lambda path: data)
+    resolve = Mock(wraps=resolve_config)
+    monkeypatch.setattr(doctor, "resolve_config", resolve)
+
+    report = await run_doctor(
+        paths, environ={environment_name(): "synthetic-value"}, socket_probe=_missing_socket
+    )
+
+    resolve.assert_called_once()
+    assert report.exit_code == 1
+    assert report.checks[0].status is DoctorStatus.FAIL
+    assert "llm_providers.fetch_only.credentials[1]" in report.checks[0].message
+    assert report.checks[-1].status is DoctorStatus.INFO
+    assert "synthetic-value" not in repr(report)
+
+
 @pytest.mark.parametrize("invalid", ["endpoint", "missing_env"])
 async def test_doctor_reports_invalid_second_credential(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str

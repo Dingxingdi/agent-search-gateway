@@ -1,0 +1,403 @@
+"""Select ready LLM invocations for Fetch stages."""
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import TypeVar
+
+from ..concurrency import join_cleanup
+from ..config import FetchLLMStage, ResolvedLLMInvocationPool
+from ..credential_pool import CredentialReservation
+from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
+from ..input_limits import PreparedInput
+from ..models import LLMInvocation, StageDecision
+from ..observability import credential_context, elapsed_ms, log_event
+from ..providers.contracts import ChatMessage, PreparedLLMClient, ReservableLLMClient
+from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
+from ..rate_limit import SelectionBudget
+
+CandidateKey = tuple[str, str]
+RawT = TypeVar("RawT")
+ResultT = TypeVar("ResultT")
+Execute = Callable[
+    [
+        ReservableLLMClient,
+        LLMInvocation,
+        Sequence[ChatMessage],
+        PreparedInput,
+        CredentialReservation[PreparedLLMClient],
+        SelectionBudget,
+    ],
+    Awaitable[RawT],
+]
+
+
+def _key(invocation: LLMInvocation) -> CandidateKey:
+    return invocation.provider, invocation.model
+
+
+def _availability_timeout() -> ExecutionFailure:
+    return ExecutionFailure(
+        ErrorCode.LLM_STAGE_FAILED,
+        "LLM availability wait timed out",
+        reason="rate_limit_wait_timeout",
+    )
+
+
+def _log_cleanup_failure(stage: FetchLLMStage, key: CandidateKey, reason: str) -> None:
+    # Even a broken diagnostic sink must leave the primary exception intact.
+    with suppress(Exception):
+        log_event(
+            logging.getLogger(__name__),
+            logging.WARNING,
+            "llm_cleanup_failed",
+            stage=stage,
+            provider=key[0],
+            model=key[1],
+            reason=reason,
+        )
+
+
+@dataclass(slots=True)
+class _Pool:
+    config: ResolvedLLMInvocationPool
+    cursor: int = 0
+
+    def candidates(
+        self, excluded: set[CandidateKey]
+    ) -> Iterator[tuple[int, LLMInvocation, CandidateKey]]:
+        invocations = self.config.invocations
+        for offset in range(len(invocations)):
+            index = (self.cursor + offset) % len(invocations)
+            invocation = invocations[index]
+            key = _key(invocation)
+            if key not in excluded:
+                yield index, invocation, key
+
+    def reserved(self, index: int) -> None:
+        if self.config.provider_strategy == "round_robin":
+            self.cursor = (index + 1) % len(self.config.invocations)
+
+
+class FetchLLMScheduler:
+    def __init__(
+        self,
+        clients: Mapping[str, ReservableLLMClient],
+        *,
+        public_pool: ResolvedLLMInvocationPool,
+        stage_pools: Mapping[FetchLLMStage, ResolvedLLMInvocationPool],
+        request_timeout_seconds: float,
+        monotonic: Callable[[], float] = time.monotonic,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self._clients = clients
+        self._public_pool = _Pool(public_pool)
+        self._stage_pools = {stage: _Pool(pool) for stage, pool in stage_pools.items()}
+        self._selection_lock = asyncio.Lock()
+        self._request_timeout_seconds = request_timeout_seconds
+        self._monotonic = monotonic
+        self._logger = logger or logging.getLogger(__name__)
+
+    async def run_stage(
+        self,
+        stage: FetchLLMStage,
+        messages: Sequence[ChatMessage],
+        execute: Execute[RawT],
+        validate: Callable[[RawT], ResultT],
+        *,
+        input_chars: int,
+        focus_chars: int = 0,
+    ) -> ResultT:
+        stage_pool = self._stage_pools.get(stage)
+        stage_invocations = stage_pool.config.invocations if stage_pool else ()
+        stage_keys = {_key(i) for i in stage_invocations}
+        attempted: set[CandidateKey] = set()
+        timed_out: set[CandidateKey] = set()
+        # Register each identity once, in configuration order, independent of shared cursors.
+        keys = dict.fromkeys(
+            _key(i) for i in (*stage_invocations, *self._public_pool.config.invocations)
+        )
+        budgets = {key: SelectionBudget(self._request_timeout_seconds) for key in keys}
+
+        task = asyncio.current_task()
+        last_execution_failure: ExecutionFailure | None = None
+        started = self._monotonic()
+        identity: dict[str, str] = {}
+        last_identity: dict[str, str] = {}
+        last_phase = phase = "availability"
+        try:
+            while True:
+                identity = {}
+                phase = "availability"
+                await asyncio.sleep(0)
+                first = None
+                primary: BaseException | None = None
+                try:
+                    async with self._selection_lock:
+                        excluded = attempted | timed_out
+                        for pool, skipped in (
+                            (stage_pool, excluded),
+                            (self._public_pool, excluded | stage_keys),
+                        ):
+                            if pool is None:
+                                continue
+                            for index, invocation, key in pool.candidates(skipped):
+                                client = self._clients[invocation.provider]
+                                first = await client.try_reserve()
+                                if first is not None:
+                                    pool.reserved(index)
+                                    attempted.add(key)
+                                    break
+                                # A synchronous probe may have requested cancellation.
+                                if task is not None and task.cancelling():
+                                    await asyncio.sleep(0)
+                            if first is not None:
+                                break
+                    if first is None:
+                        remaining = {
+                            key: budget for key, budget in budgets.items() if key not in excluded
+                        }
+                        if remaining:
+                            timed_out.update(
+                                await self._wait_available(stage, remaining, last_execution_failure)
+                            )
+                            continue
+                        if last_execution_failure is not None:
+                            raise last_execution_failure
+                        raise _availability_timeout()
+                    identity = {
+                        "provider": invocation.provider,
+                        "model": invocation.model,
+                        "pool_tier": "stage" if pool is stage_pool else "public",
+                    }
+                    invocation_started = self._monotonic()
+                    self._event(
+                        "llm_stage_started",
+                        stage,
+                        identity,
+                        input_chars=input_chars,
+                        focus_chars=focus_chars,
+                        focus_present=focus_chars > 0,
+                    )
+                    await asyncio.sleep(0)
+                    phase = "preflight"
+                    # Local request-preparation failures terminate the stage.
+                    prepared = client.prepare_request(invocation, messages)
+                    await asyncio.sleep(0)
+                    try:
+                        phase = "execution"
+                        raw = await execute(
+                            client, invocation, messages, prepared, first, budgets[key]
+                        )
+                        # The credential operation has already released its capacity lease.
+                        phase = "validation"
+                        result = validate(raw)
+                    except ExecutionFailure as failure:
+                        if task is not None and task.cancelling():
+                            await asyncio.sleep(0)
+                        primary = last_execution_failure = failure
+                        last_identity, last_phase = identity, phase
+                        self._failure_event(
+                            "llm_invocation_failed",
+                            stage,
+                            identity,
+                            failure,
+                            phase,
+                            started=invocation_started,
+                        )
+                        continue
+                except BaseException as exc:
+                    primary = exc
+                    raise
+                finally:
+                    if first is not None:
+                        await self._release(first, stage, invocation, primary)
+                await asyncio.sleep(0)
+                fields: dict[str, object] = {}
+                if isinstance(result, StageDecision):
+                    fields.update(ok=result.ok, reason_present=bool(result.reason))
+                elif isinstance(result, str):
+                    fields["output_chars"] = len(result)
+                self._event(
+                    "llm_stage_completed",
+                    stage,
+                    identity,
+                    elapsed_ms=elapsed_ms(self._monotonic, invocation_started),
+                    **fields,
+                )
+                # A synchronous diagnostic handler can request cancellation.
+                if task is not None and task.cancelling():
+                    await asyncio.sleep(0)
+                return result
+        except asyncio.CancelledError:
+            self._event(
+                "llm_stage_cancelled",
+                stage,
+                identity,
+                elapsed_ms=elapsed_ms(self._monotonic, started),
+            )
+            raise
+        except Exception as exc:
+            if exc is last_execution_failure:
+                identity, phase = last_identity, last_phase
+            self._failure_event(
+                "llm_stage_failed",
+                stage,
+                identity,
+                exc,
+                phase,
+                started=started,
+                attempted_count=len(attempted),
+                wait_timeout_count=len(timed_out),
+            )
+            if task is not None and task.cancelling():
+                try:
+                    await asyncio.sleep(0)
+                except asyncio.CancelledError:
+                    self._event(
+                        "llm_stage_cancelled",
+                        stage,
+                        identity,
+                        elapsed_ms=elapsed_ms(self._monotonic, started),
+                    )
+                    raise
+            raise
+
+    def _event(
+        self, name: str, stage: FetchLLMStage, identity: Mapping[str, str], **fields: object
+    ) -> None:
+        # Logical invocation events have no physical credential of their own.
+        with suppress(Exception), credential_context(None):
+            log_event(
+                self._logger, logging.DEBUG, name, exc_info=False, stage=stage, **identity, **fields
+            )
+
+    def _failure_event(
+        self,
+        name: str,
+        stage: FetchLLMStage,
+        identity: Mapping[str, str],
+        exc: Exception,
+        phase: str,
+        *,
+        started: float,
+        **counts: int,
+    ) -> None:
+        self._event(
+            name,
+            stage,
+            identity,
+            error_type=type(exc).__name__,
+            failure_phase=phase,
+            reason=safe_failure_reason(exc),
+            category="protocol" if isinstance(exc, ProtocolFailure) else "execution_failure",
+            elapsed_ms=elapsed_ms(self._monotonic, started),
+            **counts,
+            **diagnostic_fields_from_failure(exc),
+        )
+
+    @staticmethod
+    async def _release(
+        first: CredentialReservation[PreparedLLMClient],
+        stage: FetchLLMStage,
+        invocation: LLMInvocation,
+        primary: BaseException | None,
+    ) -> None:
+        cleanup_error: Exception | None = None
+
+        async def release() -> None:
+            nonlocal cleanup_error
+            try:
+                await first.release()
+            except Exception as exc:
+                cleanup_error = exc
+                _log_cleanup_failure(stage, _key(invocation), "reservation_release")
+
+        # Joining the cleanup independently preserves a cancellation arriving during release.
+        await join_cleanup(asyncio.create_task(release()))
+        if cleanup_error is not None:
+            raise primary if primary is not None else cleanup_error
+
+    async def _wait_available(
+        self,
+        stage: FetchLLMStage,
+        remaining: Mapping[CandidateKey, SelectionBudget],
+        last_execution_failure: ExecutionFailure | None,
+    ) -> set[CandidateKey]:
+        started = self._monotonic()
+        observers = {
+            key: asyncio.create_task(self._observe(self._clients[key[0]], budget, started))
+            for key, budget in remaining.items()
+        }
+        cancelled_here = set()
+        cleanup_errors: dict[CandidateKey, BaseException] = {}
+        try:
+            await asyncio.wait(observers.values(), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for key, observer in observers.items():
+                if not observer.cancelling() and observer.cancel():
+                    cancelled_here.add(key)
+            await join_cleanup(
+                asyncio.create_task(self._join_observers(stage, observers, cleanup_errors))
+            )
+        expired = set()
+        for key, observer in observers.items():
+            if key in cleanup_errors:
+                continue
+            if key in cancelled_here and observer.cancelled() and observer.cancelling() == 1:
+                # Cancellation during the credential pool's finally can interrupt the
+                # propagation of a waiter failure. Only discard our own cancellation.
+                try:
+                    observer.result()
+                except asyncio.CancelledError as cancelled:
+                    interrupted = cancelled.__context__
+                if interrupted is not None:
+                    if not (
+                        isinstance(interrupted, ExecutionFailure)
+                        and interrupted.reason == "rate_limit_wait_timeout"
+                    ):
+                        raise interrupted
+                    expired.add(key)
+                elif remaining[key].past_deadline:
+                    expired.add(key)
+                continue
+            try:
+                observer.result()
+            except ExecutionFailure as failure:
+                if failure.reason != "rate_limit_wait_timeout":
+                    raise
+                expired.add(key)
+        if cleanup_errors:
+            raise last_execution_failure or next(iter(cleanup_errors.values()))
+        return expired
+
+    async def _observe(
+        self, client: ReservableLLMClient, budget: SelectionBudget, started: float
+    ) -> None:
+        # The coordinator is already waiting before this observer gets its first turn.
+        elapsed = self._monotonic() - started
+        remaining = budget.remaining_seconds
+        budget.charge_wait(elapsed)
+        if elapsed > remaining:
+            raise _availability_timeout()
+        await client.wait_available(budget)
+
+    @staticmethod
+    async def _join_observers(
+        stage: FetchLLMStage,
+        observers: Mapping[CandidateKey, asyncio.Task[None]],
+        cleanup_errors: dict[CandidateKey, BaseException],
+    ) -> None:
+        await asyncio.gather(*observers.values(), return_exceptions=True)
+        for key, observer in observers.items():
+            if observer.cancelling() and not observer.cancelled():
+                failure = observer.exception()
+                if failure and not (
+                    isinstance(failure, ExecutionFailure)
+                    and failure.reason == "rate_limit_wait_timeout"
+                ):
+                    cleanup_errors[key] = failure
+                    _log_cleanup_failure(stage, key, "observer_cleanup")

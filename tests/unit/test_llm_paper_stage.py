@@ -1,6 +1,6 @@
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation
 from tests.support.fakes import FakeLLMClient
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
 
@@ -9,7 +9,7 @@ async def test_llm_paper_stage_uses_separate_strict_prompt_and_safe_logging() ->
     invocation = LLMInvocation("search", "paper-model", {})
     output = "MODEL_PAPER_OUTPUT_SENTINEL"
     client = FakeLLMClient("search", text_result=output)
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"search": client},
         judge=invocation,
         safety=invocation,

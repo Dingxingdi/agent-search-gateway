@@ -151,7 +151,7 @@ preflight、ConfigFailure/InputFailure、意外异常、CancelledError 直接传
 - Test: `tests/runtime/test_pooled_providers.py`
 - Reference: `src/agent_search_gateway/credential_pool.py:109–269`、`src/agent_search_gateway/providers/pooled.py:43–65`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首先添加 `test_reserved_llm_call_consumes_first_reservation_and_same_budget`，按 text/JSON 参数化：使用真实 cap=1 的 CredentialPool、真实 PooledLLMClient 和可观察 prepared adapter，预留后执行一次，断言 operation 完成、不会第二次 acquire、首发使用同一个剩余 budget、lease 归零。以现有 `test_web_fetch_consumes_first_reservation_and_budget` 为参考，不通过增大 cap 掩盖死锁。
 
@@ -164,7 +164,7 @@ preflight、ConfigFailure/InputFailure、意外异常、CancelledError 直接传
 | 既有 complete_text/complete_json | 签名和 Search 行为不变；preflight 仍在 CredentialPool 执行之前。 |
 | 底层 credential 最终失败 | 异常类型、code、reason、cause 和 diagnostics 不被 facade 重写。 |
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_pooled_providers.py -k reserved_llm_call_consumes_first_reservation_and_same_budget
@@ -172,7 +172,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_poo
 
 Expected：当前 facade 缺少该 reserved 行为，目标契约断言失败。新协议的导入/测试 fixture 应能被正确收集；只在缺失实现造成的失败上进入 GREEN。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ~~~text
 ReservableLLMClient 继承 LLMClient 协议，使用第 2 节固定签名
@@ -191,7 +191,7 @@ JSON reserved 方法使用同样的单 member 回调，调用 complete_json_prep
 
 不在 reserved 方法内部重新 prepare，不增加 retry、gate、异常包装或新的 client。外层 reservation 的释放保护属于取得它的调用者；CredentialPool 正常执行结束仍负责原 lease 释放。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_pooled_providers.py tests/runtime/test_credential_pool.py
@@ -199,7 +199,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_poo
 
 Expected：新增两种返回模式 PASS，原 Web/LLM/Academic/OA pooled provider 和 credential 资源回归 PASS；无挂起任务或新 warning。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 只提取 reserved text/JSON 之间确有重复的小委托逻辑；不重构 CredentialPool 或 adapter。再次运行本任务 Step 4。完整应用门禁见 Task 8 和第 6 节。
 
@@ -213,7 +213,7 @@ Expected：新增两种返回模式 PASS，原 Web/LLM/Academic/OA pooled provid
 - Modify/Test if reused: `tests/support/fakes.py`
 - Reference: `tests/support/controlled.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首个用例 `test_stage_pool_precedes_ready_public_pool`：配置 S1、公共 G1，二者均可预留，执行真实新 scheduler，断言只选择 S1、返回其有效结果、公共 cursor 未推进。测试使用实际 invocation 对象和可观察 reservable clients；不 mock 被测 run_stage。
 
@@ -231,7 +231,7 @@ Expected：新增两种返回模式 PASS，原 Web/LLM/Academic/OA pooled provid
 | 不同阶段并发选择 | 阶段 cursor 独立，公共 cursor 按成功预留顺序推进，不按 HTTP 完成顺序推进。 |
 | 选中候选被 Event 阻塞 | 当前阶段不发送其他候选；独立调用仍可开始，证明选择锁不覆盖 HTTP。 |
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_llm.py -k stage_pool_precedes_ready_public_pool
@@ -239,7 +239,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_l
 
 Expected：缺少两级 selector 或错误选择 G1，目标行为失败；不接受测试伪造“已选择 S1”。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ~~~text
 保存原 public pool 的 invocations、strategy、cursor
@@ -257,7 +257,7 @@ Expected：缺少两级 selector 或错误选择 G1，目标行为失败；不�
 
 可以使用一个 scheduler 级短选择锁保护两级扫描及 cursor，避免锁顺序复杂化。锁不覆盖 availability wait、请求、retry 或 validator。第一次实现只覆盖 ready 路径；all-blocked 的等待在 Task 4 完成，不能在公共入口启用未完整的 scheduler。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_llm.py tests/runtime/test_pooled_providers.py
@@ -265,7 +265,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_l
 
 Expected：所有 ready-path 策略/身份/并发测试 PASS，原 facade 回归 PASS。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 候选身份、原索引扫描、成功预留时推进 cursor 各保留一处实现；不创建虚构 credential 或 flatten 后的第二个公共池。重复 Step 4。
 
@@ -278,7 +278,7 @@ Expected：所有 ready-path 策略/身份/并发测试 PASS，原 facade 回归
 - Test: `tests/runtime/test_pooled_providers.py`
 - Reference: `src/agent_search_gateway/llm/stages.py:282–305`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首个用例 `test_candidate_failure_tries_next_identity_once`：S1 的完整 credential operation 失败，G1 返回合法结果。断言 S1 完整结束后才执行 G1；S1 只进入一次 invocation；结果没有附加中间错误。
 
@@ -299,7 +299,7 @@ Expected：所有 ready-path 策略/身份/并发测试 PASS，原 facade 回归
 | A 已失败、B preflight 失败 | 立即传播 B 本地错误，不以 A 上游失败替代，不调用 C。 |
 | ConfigFailure/InputFailure、RuntimeError/TypeError、CancelledError | 直接传播；不归类为可用性故障。 |
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_llm.py -k candidate_failure_tries_next_identity_once
@@ -307,13 +307,13 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_l
 
 Expected：S1 失败直接结束、错误重复尝试 S1 或缺少后续 G1，明确暴露缺失的 invocation 级 fallback。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 按第 2 节的两个窄 catch 实现。成功预留即将 key 标为 attempted；prepare 在 catch 外；execute 和同步 validate 各自只捕获预期 ExecutionFailure，分别记录 dependency / validation 原因。ProtocolFailure 仍保留其既有类型。成功结果无论布尔值都 return；失败在完成 release 后重新从阶段优先顺序选择剩余项。
 
 `last_execution_failure` 只由实际 invocation 执行或 validator 的失败更新；不要用“最后一个任意 Exception”代替。候选失效集合、错误与预算仅属于本次调用，不写到 pool 健康状态。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_llm.py tests/runtime/test_pooled_providers.py tests/runtime/test_credential_pool.py
@@ -321,7 +321,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_l
 
 Expected：嵌套 retry 顺序、合法否定、preflight 直传、最后实际错误和无跨请求故障记忆全部 PASS。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 共享 text/JSON 的选择与错误循环，保持 RawT/ResultT 配对；不以 Any、宽异常捕获或异常 message 字符串掩盖类型/分类问题。再次运行 Step 4。
 
@@ -334,7 +334,7 @@ Expected：嵌套 retry 顺序、合法否定、preflight 直传、最后实际�
 - Reference/Test: `tests/scheduler/test_fetch_capacity.py`
 - Reference: `src/agent_search_gateway/scheduler/fetch.py:94–162`、`src/agent_search_gateway/rate_limit.py:129–183`、`tests/support/controlled.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首个用例 `test_all_blocked_candidates_wait_then_rescan_stage_priority`：阶段/公共真实 gate 都 blocked，同时启动观察；释放后令公共 observer 先完成而阶段在重扫时也 ready。断言零投机 HTTP、observer 零 reservation/permit，最终仍选择阶段项，并已 join 所有 observer。
 
@@ -349,7 +349,7 @@ Expected：嵌套 retry 顺序、合法否定、preflight 直传、最后实际�
 - A 长时间网络/retry/backoff 后选择 B，不把 A 执行耗时扣进 B 的选择预算，不引入 stage 总 deadline。
 - A 已实际失败、其他项等待耗尽：最终抛出 A 原异常；纯等待耗尽为 `LLM_STAGE_FAILED` / `rate_limit_wait_timeout`，不伪造 HTTP attempt。
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_llm_wait.py -k all_blocked_candidates_wait_then_rescan_stage_priority
@@ -357,7 +357,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_l
 
 Expected：all-blocked 未等待、错误根据 observer 完成顺序执行或遗留 observer；测试用 ManualClock/Event 触发，不能依赖真实长 sleep。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ~~~text
 无 ready reservation：
@@ -374,7 +374,7 @@ Expected：all-blocked 未等待、错误根据 observer 完成顺序执行或�
 
 使用现有 budget API 完成计量，不复制内部 deadline 状态。只为 availability 建任务；选中后的 complete_reserved 仍在当前 task await。只记录等待失败，不覆盖已保存的实际 execution/validation failure。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_llm.py tests/scheduler/test_llm_wait.py tests/scheduler/test_fetch_capacity.py tests/runtime/test_credential_pool.py
@@ -382,7 +382,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_l
 
 Expected：虚假唤醒、精确 deadline、losing observer timeout、first-permit 竞争全部有界通过，原 Web/credential 等待语义不变。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 只提取 scheduler 自己的 observer 收集/清理小函数。避免为了复用几十行而引入 Web/LLM 通用调度框架或改动现有低层模块。重复 Step 4。
 
@@ -396,7 +396,7 @@ Expected：虚假唤醒、精确 deadline、losing observer timeout、first-perm
 - Test: `tests/runtime/test_pooled_providers.py`
 - Reference/Test: `tests/runtime/test_credential_pool.py`、`tests/scheduler/test_fetch_capacity.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首个用例 `test_pending_cancellation_after_validation_prevents_success_return`：validator 同步产生合法结果，同时对当前 stage task 发出取消；它本身不 await。断言收到 CancelledError，而不是成功结果或备用模型请求，资源可被下一次独立请求获取。
 
@@ -414,7 +414,7 @@ Expected：虚假唤醒、精确 deadline、losing observer timeout、first-perm
 | logger/validator 意外异常 | 资源释放，原异常传播，不继续备用模型。 |
 | cleanup 自身出错，同时已有主失败/取消 | 等待已启动清理结束；保留原主失败/取消和必要安全清理诊断，零后续候选 dispatch，不改 gate 内部。 |
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_llm_cancellation.py -k pending_cancellation_after_validation_prevents_success_return
@@ -422,7 +422,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_l
 
 Expected：缺少最终取消检查点时返回成功或发生后续 dispatch，行为断言失败。watchdog 只防测试挂起，不用于猜测时序。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ~~~text
 try_reserve 成功返回后，在任何后续 await/可失败操作前安排资源所有权
@@ -435,7 +435,7 @@ CancelledError 不写入 last_execution_failure，不记录为普通 provider fa
 
 直接 await 底层 operation，不新增 shield 包裹整个 HTTP 请求。清理异常不得覆盖正在传播的主异常/取消；已暂存、尚待 fallback 的 candidate failure 也算主因。无主因时按原清理异常边界传播；任何清理失败都不触发后续候选，并以现有安全诊断记录。不要使调用者取消后，后台仍继续付费请求。不要取消其他 URL、Search 或 agent 的任务。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_llm_cancellation.py tests/scheduler/test_llm_wait.py tests/runtime/test_pooled_providers.py tests/runtime/test_credential_pool.py
@@ -443,7 +443,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/scheduler/test_l
 
 Expected：每个边界都传播取消，下一次真实 reserve 成功，无泄露 waiter/task、双重 release 或额外 dispatch。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 只统一本 scheduler 的取消安全清理，继续使用既有 release/join_cleanup 实现；不复制一套 shield/lease 设施。重跑 Step 4。
 
@@ -456,7 +456,7 @@ Expected：每个边界都传播取消，下一次真实 reserve 成功，无泄
 - Test: `tests/providers/llm/test_openai_chat.py`（保留并按 Task 8 迁移其中的阶段构造）
 - Modify only to fix a demonstrated new-layer defect: `src/agent_search_gateway/scheduler/llm.py`、`src/agent_search_gateway/providers/pooled.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首个用例 `test_fetch_pool_skips_alias_occupied_by_search_using_real_gate`：同一个真实 PooledLLMClient 的 Search complete_text 占满 cap=1；Fetch 阶段候选引用其另一个 model，公共 B 空闲。断言 Fetch 选择 B，A 未获得额外额度；释放 Search 后新 Fetch 调用重新优先选择 A。
 
@@ -469,7 +469,7 @@ Expected：每个边界都传播取消，下一次真实 reserve 成功，无泄
 - 不同候选的 model 长度、extra_body 占用及 UTF-8 输入预算不同：分别从同一原始 messages 调用 prepare，B 不能使用 A 的 prepared/truncated messages。保留 protected focus/instructions。
 - 原 reserved body keys、safe diagnostics、input budget、debug preview 的既有回归不被修改。
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_pooled_providers.py -k fetch_pool_skips_alias_occupied_by_search_using_real_gate
@@ -477,11 +477,11 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_poo
 
 Expected：若新层复制 gate、再次 acquire 或在 blocked A 内等待，断言/有界 watchdog 能定位错误。若前序任务已实现该行为，本项记为真实组件回归 PASS，不伪造 RED；针对实际缺口补最小失败用例。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 仅修正被真实资源用例证明的新层缺口：保持 alias map 实例共享、传原 first/budget、实际 operation 留在同一 task、每候选独立 prepare。不能放宽 cap/rate/timeout 或修改旧底层模块来让测试通过。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_pooled_providers.py tests/runtime/test_credential_pool.py tests/providers/llm/test_openai_chat.py tests/scheduler/test_llm.py tests/scheduler/test_llm_wait.py tests/scheduler/test_llm_cancellation.py
@@ -489,7 +489,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_poo
 
 Expected：物理请求顺序、限额、零额外发送、输入截断与清理均由实际观测验证。MockTransport 结果不表述为真实上游或 HTTPX 连接池性能验证。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 复用 `test_pooled_providers.py` 已有 `_physical_client` 等本地辅助，不创建第二套 HTTP 执行器。Step 4 保持绿色。
 
@@ -504,7 +504,7 @@ Expected：物理请求顺序、限额、零额外发送、输入截断与清理
 - Modify/Test: 第 4.1 节逐文件列出的 runtime、MCP、acceptance、integration 配置 fixture
 - Docs: `README.md:92,526–534`、`docs/public-interface.md:123–124`（先同步现行 schema 描述；完整迁移说明在 Task 11）
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首个用例 `test_resolve_llm_config_accepts_public_pool_and_explicit_search`：最小合法 alias credentials、公共 A/B、显式 Search A/m-search，用合成环境解析。断言冻结 pool 保存原顺序、Search 独立、所有 alias 已被收集，不访问网络。
 
@@ -530,7 +530,7 @@ Expected：物理请求顺序、限额、零额外发送、输入截断与清理
 - 保持未引用 alias 的既有边界：旧 credential 字段仍被既有规则拒绝，其他未引用 provider 的无效值不被额外扩大校验。
 - 配置错误带配置路径/成员索引和安全信息；不输出 key/extra_body 原值，不写回用户文件。
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/unit/test_config_llm.py -k accepts_public_pool_and_explicit_search
@@ -538,7 +538,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/unit/test_config
 
 Expected：旧 resolver 仍要求 global/单项继承或没有返回 pool，目标解析断言失败。未知 alias 等负向测试必须提供显式 model，避免被更早的 missing-model 错误遮住原验证目标。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ~~~text
 先拒绝旧 LLM 表/字段 presence
@@ -559,7 +559,7 @@ Fetch pool parser：
 
 配置示例和现行文档先同步到新形状，保证后续全套不会因遗漏样例失败；Task 11 再补完整的两种迁移策略和运行语义说明。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/unit/test_config_llm.py tests/unit/test_config_agent.py tests/doctor/test_config.py tests/doctor/test_no_network.py tests/doctor/test_credential_limits.py tests/docs/test_documented_config.py
@@ -567,7 +567,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/unit/test_config
 
 Expected：新 schema、迁移错误、Agent 独立配置和 Doctor 原解析回归 PASS。本步骤与 Task 8 是同一次契约切换；全应用构造验证必须等 Task 8 完成，不能将此局部结果声明为完整可运行版本。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 用一个单项 parser 服务 Search/Fetch，将 Fetch-only duplicate/coverage 校验显式留在 pool 层。移除多 scopes/逐字段继承，不保留死分支；重跑 Step 4，继续 Task 8。
 
@@ -584,7 +584,7 @@ Expected：新 schema、迁移错误、Agent 独立配置和 Doctor 原解析回
 - Test: `tests/observability/test_provider_event_logging.py`
 - Modify/Test: 第 4.2 节全部直接构造 LLMStages 的测试及 support helper
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首个用例 `test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search`：真实解析新配置，A 在 Search、公共同模型/不同模型和多个阶段重复引用，B 只由一个阶段引用。通过 client factory 计数与真实受控请求证明 A 每个 credential 只构建一次 physical client，Fetch/Search 使用同一 pool，B 正确构建。
 
@@ -598,7 +598,7 @@ Expected：新 schema、迁移错误、Agent 独立配置和 Doctor 原解析回
 - 两个不同 URL/Judge 并发，控制模型和完成顺序交错；每条实际调用日志绑定本次 provider/model/stage/pool_tier/request_id，不引用共享 last_provider。
 - 合成 key、带认证 URL、extra_body、正文、prompt、上游错误哨兵不出现在新增事件或公开错误。保留 safe diagnostic allowlist、长度上限和原 DEBUG opt-in 行为。
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_runtime_assembly.py -k wires_one_shared_llm_client_into_fetch_pools_and_search
@@ -606,7 +606,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/runtime/test_run
 
 Expected：旧 Runtime/LLMStages 仍将 pool 当单 invocation 或未注入 scheduler，构造/行为断言失败。阶段日志用例针对错误固定 provider、缺失 tier 或串请求的行为失败。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 ~~~text
 Runtime._build_llm_clients 返回 Mapping 所需的 reservable 实现类型
@@ -643,7 +643,7 @@ Fetch 的日志由调度器在实际选中后记录；LLMStages 继续拥有业�
 - 最终耗尽只记录一次阶段失败摘要，包含 stage、attempted_count、wait_timeout_count 和代表错误分类；实际错误按原 identity/cause 传播。
 - `scheduler/fetch.py` 的三个 `dependency=self._stages.judge_provider` 改为 `dependency="fetch_llm.judge"`。保留 Web provider 自身归属、failed_stage=judge、原 `raise failure from exc` 和 diagnostics，不修改 Web 选择控制流。
 
-- [ ] **Step 4: Run test to verify it passes (and full suite)**
+- [x] **Step 4: Run test to verify it passes (and full suite)**
 
 先验证构造与实际归因：
 
@@ -659,7 +659,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v
 
 Expected：原所有离线测试与新增测试 PASS；只有已有 opt-in live 等环境门控允许 SKIP，不能新增 skip 掩盖迁移。MCP/CLI/Doctor/Agent/Search 原行为断言仍在。若失败，只修复新接口或遗漏 fixture；不改业务状态机来配合错误测试数据。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 移除无调用者的旧 Fetch-only logging wrapper，复用既有安全诊断函数。规范新泛型参数和 Runtime map 注解，不能以大范围 cast/Any 消除错配。重跑受影响定向测试；若此次重构改变构造或共享状态，重跑全套；否则最终统一全套见第 6 节。
 
@@ -674,7 +674,7 @@ Expected：原所有离线测试与新增测试 PASS；只有已有 opt-in live 
 - Reference only: `src/agent_search_gateway/orchestrators/fetch.py:92–205`、`src/agent_search_gateway/url_store.py`
 - Modify only for new-layer defects: `src/agent_search_gateway/scheduler/llm.py`、`src/agent_search_gateway/llm/stages.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 新增 `test_fresh_judge_fails_over_on_same_body_without_refetch`：metadata-only URL 已 admission，Web A 只抓取一次，Judge S1 依赖失败、G1 通过；使用真实新 scheduler 和既有 store/orchestrator，断言两个 Judge 看到同一原始正文，继续原后续阶段，没有 Web B 调用。
 
@@ -702,7 +702,7 @@ Expected：原所有离线测试与新增测试 PASS；只有已有 opt-in live 
 - 真正的 Web execution_failure outcome 才沿用 ALL_PROVIDERS_FAILED；纯 semantic failure 的 UNAVAILABLE 聚合照旧。
 - 取消/程序错误在新 scheduler 中不触发 fallback；外层现有包装边界仍保留，例如 Clean 的原 Exception 包装不在本次改写。
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/orchestrators/test_url_fetch_flow.py -k fresh_judge_fails_over_on_same_body_without_refetch
@@ -710,11 +710,11 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/orchestrators/te
 
 Expected：未接入新调度的路径会在 S1 终止；错误实现会多抓一次、写入错误状态或吞掉失败。若前序实现已满足，此用例直接记为回归 PASS，剩余缺口继续按最小失败用例修复。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 复用现有 FetchOrchestrator、URLStore 和 Web FetchScheduler，新增组合断言；缺口修在新 selector、typed validator 调用或装配处。只有 Task 8 的固定依赖日志调整允许修改 Web scheduler；不得新增状态、缓存失败正文、放宽 Safety 或改变 admission。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/orchestrators/test_url_fetch_flow.py tests/orchestrators/test_url_fetch_singleflight.py tests/orchestrators/test_url_fetch_admission.py tests/scheduler/test_fetch_outcomes.py tests/scheduler/test_fetch_capacity.py
@@ -722,7 +722,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/orchestrators/te
 
 Expected：既有拒绝/依赖故障区分、状态恢复、singleflight、无 provider、Cheap Check、invalid URL 与 admission 全部保留。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 仅抽取重复测试 setup；保留显式状态、正文和调用序列断言，不把所有失败压成同一个“抛异常”断言。重跑 Step 4。
 
@@ -736,7 +736,7 @@ Expected：既有拒绝/依赖故障区分、状态恢复、singleflight、无 p
 - Test: `tests/runtime/test_runtime_assembly.py`、`tests/runtime/test_runtime_resources.py`
 - Reference only: `src/agent_search_gateway/orchestrators/search.py`、`src/agent_search_gateway/doctor.py`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 新增 `test_llm_search_does_not_advance_fetch_public_cursor`：公共 RR A/B，先执行一个 Fetch stage 选择 A，执行 Search（包括重复 invocation），再执行一个 Fetch stage，应选择 B。Search 的失败不会调用 Fetch-only C；通过实际调用序列断言，不直接修改/读取 cursor 私有字段作为唯一证据。
 
@@ -749,7 +749,7 @@ Expected：既有拒绝/依赖故障区分、状态恢复、singleflight、无 p
 - 构建失败和启动取消关闭所有已创建 physical client 一次；正常 shutdown/重复 close 没有半初始化 scheduler、悬挂 observer 或关闭两次。保留代理/TLS、HTTPX、Agent lifecycle 回归。
 - Runtime 重建只重建内存 pool/cursor/gate，不读取/写入故障历史。
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/orchestrators/test_llm_search.py -k does_not_advance_fetch_public_cursor
@@ -757,11 +757,11 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/orchestrators/te
 
 Expected：若 Search 被错误接入新池或消费其 cursor，会选错后续 Fetch 模型；正确前序实现可直接通过此隔离回归。Doctor/资源缺口必须通过实际配置或 factory 计数暴露。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 Search 始终走 clients[invocation.provider].complete_text 和原并行 orchestration。Doctor 复用解析结果，不改生产检查逻辑。资源缺口只在 Runtime 装配/新层清理处修正，继续使用 _RuntimeResources；不添加后台探活任务或持久化健康文件。
 
-- [ ] **Step 4: Run test to verify it passes (and regression suite)**
+- [x] **Step 4: Run test to verify it passes (and regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/orchestrators/test_llm_search.py tests/orchestrators/test_scoped_llm_search.py tests/orchestrators/test_llm_provider_model_filtering.py tests/orchestrators/test_llm_invocation_selection.py tests/doctor tests/runtime
@@ -769,7 +769,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/orchestrators/te
 
 Expected：Search 重复/筛选/并行/部分成功及原生命周期均 PASS，Doctor 零新增 LLM HTTP。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 复用现有 Search selection 与 Doctor support，不把两种调度统一成一个引擎。重跑 Step 4 中受影响套件；若无生产变动，不额外重复无关全套。
 
@@ -784,7 +784,7 @@ Expected：Search 重复/筛选/并行/部分成功及原生命周期均 PASS，
 - Test: `tests/docs/test_documented_config.py`
 - Reference: `RELEASING.md`、`docs/designs/architectures/20261130-llm-provider-failover.md:147–154`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 添加 `test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials`：读取最终文档的完整 TOML 示例（优先复用现有文档测试；没有提取 helper 时只补本测试需要的最小 TOML 块提取），以合成环境调用真实 resolver，验证两种迁移结果：
 
@@ -793,7 +793,7 @@ Expected：Search 重复/筛选/并行/部分成功及原生命周期均 PASS，
 
 同时检查正常示例含显式 Search provider/model、可省略 extra_body、独立策略与合法 alias references。检查公共例子仍可通过既有 Doctor 合成测试，而不是只做字符串存在性断言。
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/docs/test_documented_config.py -k documented_fetch_pool_migrations_resolve_with_synthetic_credentials
@@ -801,7 +801,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/docs/test_docume
 
 Expected：缺少完整迁移示例、仍隐式继承 model 或阶段配置无法独立解析时失败。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 文档按以下顺序说明：
 
@@ -816,7 +816,7 @@ Expected：缺少完整迁移示例、仍隐式继承 model 或阶段配置无�
 
 保留历史 release/design 文档。README 中 Agent 关于“不继承”的说明应移除过时全局配置依赖，但不能误改 Agent model 的既有可选语义。
 
-- [ ] **Step 4: Run test to verify it passes (and documentation regression suite)**
+- [x] **Step 4: Run test to verify it passes (and documentation regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/docs tests/unit/test_config_llm.py tests/unit/test_config_agent.py tests/doctor/test_config.py
@@ -825,7 +825,7 @@ uv run --group docs --extra mcp python scripts/build_docs.py
 
 Expected：完整示例通过真实解析，文档测试 PASS，文档构建成功。生成的 site 产物按仓库原策略处理，不将无关生成文件加入提交。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 只在一个规范迁移段完整解释 schema，其他文档引用它；必要的接口契约在 public-interface 保持自足。通过 LocalHost search 检查当前 src/tests/docs 中的旧语法引用，逐项分类为拒绝测试、迁移前示例、历史记录或遗漏，不要求把所有文字引用清零。重复 Step 4 中受影响验证。
 
@@ -839,7 +839,7 @@ Expected：完整示例通过真实解析，文档测试 PASS，文档构建成�
 - Test: `tests/acceptance/test_credential_pool_fetch_state.py`
 - Regression: `tests/mcp/test_shared_daemon.py`、`tests/mcp/wheel_smoke.py`、`tests/cli/`、`tests/daemon/`
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 首先写 `test_fresh_fetch_completes_after_nested_llm_provider_failover`，使用生产 acceptance harness：
 
@@ -886,7 +886,7 @@ Judge L1/cred1 的原 retry 耗尽 -> L1/cred2 终端失败
 
 取消使用现有真实任务/daemon stop harness，不假设 CLI/MCP 客户端断开会新增全链路取消语义。不能 monkeypatch 掉被验收的 scheduler、stage、pool 或 URLStore。
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/acceptance/test_llm_provider_failover.py -k fresh_fetch_completes_after_nested_llm_provider_failover
@@ -894,11 +894,11 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/acceptance/test_
 
 Expected：任何尚未连接的 schema/runtime/stage 路径会在真实出站/状态断言失败。若所有前置实现正确，直接记录端到端 PASS；只为暴露的缺口写最小 RED，不用禁用真实层来“修复”测试。
 
-- [ ] **Step 3: Describe the minimal implementation**
+- [x] **Step 3: Describe the minimal implementation**
 
 复用已验证的组件与上述 harness，补齐必要合成 upstream 响应；缺口回到对应最小生产边界修复。保留 CLI stdout 只返回一个绝对结果路径、stderr、JSONL/literal response 和错误 envelope 的既有断言。不要为每种 scheduler 单元组合复制三套 CLI/MCP transport 测试，核心组合走一套真实 daemon，接口兼容走现有 transport 套件。
 
-- [ ] **Step 4: Run test to verify it passes (and acceptance regression suite)**
+- [x] **Step 4: Run test to verify it passes (and acceptance regression suite)**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/acceptance/test_llm_provider_failover.py tests/acceptance/test_credential_pool_fetch_state.py tests/acceptance/test_gateway_workflows.py tests/mcp tests/cli tests/daemon
@@ -906,7 +906,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v tests/acceptance/test_
 
 Expected：七组代表性组合和原生命周期/两个 MCP transport 回归 PASS，默认不发送真实上游请求。
 
-- [ ] **Step 5: Refactor (keep tests green)**
+- [x] **Step 5: Refactor (keep tests green)**
 
 只提取多个场景实际共用的 synthetic response/config helpers。保留明确物理请求/状态序列，不能缩减成“最终返回非空”。完成第 6 节最终门禁后再报告实现完成。
 
@@ -1070,12 +1070,12 @@ Expected：canonical CLI/asg 与 base/MCP 安装契约通过，退出不遗留�
 
 ### 6.4 完成前的范围检查与记录
 
-- [ ] 通过 LocalHost search 定向核查当前运行路径中的 global_default_llm、旧 Fetch 直接字段、固定 judge_provider 与旧 LLMStages 构造；对保留的迁移前示例/拒绝测试逐项分类。
-- [ ] 确认生产变更仅为第 1 节所列 7 个文件（1 个新增、6 个修改）；若额外变动有必要，附最小失败用例和理由。
-- [ ] 确认没有修改凭证/rate/retry/vendor 核心语义、Search fan-out、URLStore、公开错误码或 CLI/MCP schema；#75/#122 仍未实现。
-- [ ] 使用 show_changes 核对本任务改动；只 stage 本任务文件，执行 `git diff --cached --check`，保留其他 agent 的修改。
-- [ ] 实施验收记录列出每条实际命令、PASS/FAIL/SKIP、Python/依赖环境、未验证路径和阻塞；把 MockTransport 验收与真实 upstream smoke 分开。
-- [ ] 只提交已完成且验证过的本任务实现；未请求时不发布 PR、不推送、不处理 release 版本号。
+- [x] 通过 LocalHost search 定向核查当前运行路径中的 global_default_llm、旧 Fetch 直接字段、固定 judge_provider 与旧 LLMStages 构造；对保留的迁移前示例/拒绝测试逐项分类。
+- [x] 确认生产变更仅为第 1 节所列 7 个文件（1 个新增、6 个修改）；若额外变动有必要，附最小失败用例和理由。
+- [x] 确认没有修改凭证/rate/retry/vendor 核心语义、Search fan-out、URLStore、公开错误码或 CLI/MCP schema；#75/#122 仍未实现。
+- [x] 使用 show_changes 核对本任务改动；只 stage 本任务文件，执行 `git diff --cached --check`，保留其他 agent 的修改。
+- [x] 实施验收记录列出每条实际命令、PASS/FAIL/SKIP、Python/依赖环境、未验证路径和阻塞；把 MockTransport 验收与真实 upstream smoke 分开。
+- [x] 只提交已完成且验证过的本任务实现；未请求时不发布 PR、不推送、不处理 release 版本号。
 
 ## 7. 计划自身的验收
 
@@ -1089,3 +1089,76 @@ Expected：canonical CLI/asg 与 base/MCP 安装契约通过，退出不遗留�
 - [x] 本次变更只有此计划文件；已核对将单独提交的文档范围，实施未开始。
 
 规划验收记录：完成 spec 覆盖与类型/接口审阅，并修正外层 reservation 清理范围、observer 取消归属、测试依赖顺序、底层委托签名、文本 validator 参数绑定及 fresh Judge 缺省 reason。结构检查验证 12 个任务、60 个 TDD 步骤、3 个 spec 链接、72 个文件路径引用（含 5 个明确计划新增文件）及 28 个 Bash 命令块的语法；命令块未执行。后续功能测试、真实 upstream smoke 和 CI 结果仍由实施阶段记录。
+
+## 8. 实施记录（已完成）
+
+2026-12-02 开始按 subagent-driven-development 严格串行执行。以下为实际实施结果，与第 7 节的规划验收分开；12 项实施任务及第 6 节本地门禁均已完成，本节随本地实现提交保存。
+
+| Task | 状态 | 实际验收 |
+|---|---|---|
+| 1：可预留 LLM 调用边界 | 已完成 | pooled/credential 定向回归 87 passed；Ruff、格式、mypy src 通过。 |
+| 2：两级选择、遮蔽、游标 | 已完成 | 调度与 pooled 回归 57 passed，其中新增调度测试 13 项；静态检查通过。 |
+| 3：执行/校验失败切换 | 已完成 | 定向回归 144 passed；离线全套 6810 passed、28 skipped（65.58 秒）；静态检查通过。 |
+| 4：可用性等待与独立预算 | 已完成 | 重构前后定向回归均为 114 passed，其中新增等待测试 19 项；两文件 Ruff、格式、mypy 通过。 |
+| 5：取消与资源清理 | 已完成 | 四文件定向回归 155 passed（含 25 个取消用例），另 33 个 scheduler 用例通过；Ruff、格式、mypy 通过。修复 caller 提前提交及 observer 清理时原异常被取消遮蔽的问题。 |
+| 6：真实配额与请求准备组合 | 已完成 | 六文件离线回归 233 passed；Ruff、格式、严格 mypy 通过。Search/Fetch 双向资源竞争、10 组重试/计数及独立 UTF-8/Focus 请求准备均通过；无需生产修改。 |
+| 7：显式配置与 fixture 迁移 | 已完成 | 六文件定向门禁 602 passed，完整文档测试 59 passed；15 个 Python 文件 Ruff、格式、mypy 通过。全 src 仅四处旧 Runtime 参数类型错误留待 Task 8 协调切换。 |
+| 8：Runtime/阶段与日志接线 | 已完成 | 八文件 103 passed，调度三文件 77 passed，相关取消/状态回归 72 passed；全套 7015 passed、28 skipped（61.08 秒）；31 文件 Ruff/格式、125 文件 mypy 通过。47 处原构造已迁移；修复四个日志/取消交付边界。 |
+| 9：URL 状态与错误回归 | 已完成 | 五文件离线回归 91 passed（0.35 秒）；三改动测试文件 Ruff/格式/mypy 通过；生产无变更。同正文切换、cached/fresh 错误映射、状态恢复、singleflight 及跨 URL 配额/游标共享均通过。 |
+| 10：Search/Doctor/生命周期 | 已完成 | 计划门禁 599 passed，追加调度/日志/业务门禁 878 passed；八改动文件 Ruff/格式/mypy 通过。新增 27 个参数实例证明 Search 隔离、Doctor 全引用、关闭一次及重建新 gate/cursor。另经 RED/GREEN 补齐终态失败日志回调取消时的 cancelled 事件。 |
+| 11：完整迁移文档 | 已完成 | 两份真实解析迁移示例经 RED/GREEN 通过；文档/配置/Doctor 门禁 625 passed，文档构建 exit 0，测试文件 Ruff/格式/mypy 通过；版本与依赖未修改，旧语法已分类。 |
+| 12：真实 Runtime/daemon 验收 | 已完成 | 新增 17 个离线端到端用例，七组真实 Runtime/daemon/socket/CLI 组合及原 transport 回归 482 passed（26.72 秒）；新测试 Ruff/格式/严格 mypy 通过；生产无变更。 |
+| 最终门禁 | 已完成 | 最终全套 7079 passed、28 skipped；全目录 Ruff/格式/mypy、文档与 wheel/sdist 构建、隔离 base/MCP wheel smoke 全部通过；最终只读范围审查 No findings。 |
+
+Tasks 1–4、Task 7 配置契约和 Task 8 Runtime/阶段接线已分别由独立只读 review-agent 复核。Task 8 审查发现的两个失败路径取消边界已通过 RED/GREEN 修复，复核后没有未解决问题；只读复核没有重复运行全套测试。上述验收使用合成凭证及 MockTransport，未调用真实 upstream。生产入口已完成新配置与共享调度器切换。所有实现、测试与文档保留在本工作树并收录到本地提交；没有推送、PR 或发布操作。Task 10 又补齐终态失败日志回调取消时的 cancelled 事件，已完成 RED/GREEN 和复核。最终范围审查 No findings。已有行为的组合回归按计划允许首次即 PASS，没有为产生 RED 而破坏已实现行为。
+
+### 8.1 最终环境与完整日志
+
+- 工作树：`/home/agent/agent-search-gateway/.worktrees/design-llm-provider-failover-20261130`；分支：`design-llm-provider-failover-20261130`。
+- 本地全量门禁：Linux x86_64（WSL2，glibc 2.39），Python 3.12.3，uv 0.12.1；pytest 9.1.1、pytest-asyncio 1.4.0、Ruff 0.16.4、mypy 1.20.2、httpx 0.28.1、MCP SDK 2.3.0、pydantic 2.14.4、uvicorn 0.54.0。
+- 隔离 wheel 环境由 `uv tool install` 创建，实际 Python 3.14.6；base 不安装 MCP SDK，MCP 环境使用 SDK 2.3.0。安装依赖按 wheel 声明解析，与工作树的 locked 测试环境分开。
+- 最终日志目录：`.pytest_cache/llm-failover-final-givvme3w/`。包含 `environment.json`、`results.json`、`build-results.json`、`wheel-results.json` 及各命令完整日志；所有文件均在本工作树原地保留。
+
+### 8.2 实际最终命令与结果
+
+下表命令均已执行并返回 0。测试输出写入本地日志后读取摘要，避免工具显示上限中止长输出。wheel 命令中的 `$asg_validation_dir` 对应本次独立目录 `.llm-pools-validation-w_v62io1`，`$asg_wheel` 对应当前版本唯一 wheel 的绝对路径；完整 argv 保存在 `wheel-results.json`。
+
+| 实际命令 | 结果 |
+|---|---|
+| `uv sync --locked --group dev --extra mcp` | PASS |
+| `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v` | PASS：7079 passed、28 skipped，pytest 59.40 秒 |
+| `uv run --extra mcp ruff format --check src tests scripts` | PASS：290 files already formatted |
+| `uv run --extra mcp ruff check .` | PASS：All checks passed |
+| `uv run --extra mcp mypy src tests scripts` | PASS：286 source files，零错误 |
+| `uv sync --locked --group docs --extra mcp` | PASS |
+| `uv run --group docs --extra mcp python scripts/build_docs.py` | PASS |
+| `uv build` | PASS：wheel 与 sdist 均生成，新 scheduler 模块已包含在 wheel |
+| `UV_TOOL_DIR="$asg_validation_dir/base-tools" UV_TOOL_BIN_DIR="$asg_validation_dir/base-bin" uv tool install "$asg_wheel"` | PASS |
+| `"$asg_validation_dir/base-bin/agent-search-gateway" --help` 与 `start --help` | 两条均 PASS |
+| `"$asg_validation_dir/base-tools/agent-search-gateway/bin/python" tests/mcp/wheel_smoke.py --mode base --bin-dir "$asg_validation_dir/base-bin"` | PASS：Linux x86_64，Python 3.14.6，MCP SDK absent |
+| `UV_TOOL_DIR="$asg_validation_dir/mcp-tools" UV_TOOL_BIN_DIR="$asg_validation_dir/mcp-bin" uv tool install "agent-search-gateway[mcp] @ file://$asg_wheel"` | PASS |
+| `"$asg_validation_dir/mcp-bin/agent-search-gateway" --help` 与 `start --help` | 两条均 PASS |
+| `"$asg_validation_dir/mcp-tools/agent-search-gateway/bin/python" tests/mcp/wheel_smoke.py --mode mcp --bin-dir "$asg_validation_dir/mcp-bin"` | PASS：Linux x86_64，Python 3.14.6，MCP SDK 2.3.0 |
+
+另以 Python 断言核验 `site/index.html`、`site/api/agent_search_gateway.html` 均存在，首页不再含 `{{PROJECT_VERSION}}`，wheel 包含 `agent_search_gateway/scheduler/llm.py`。base/MCP smoke 的隔离解释器实际运行 canonical CLI/asg、Runtime/daemon/socket 查询及 MCP stdio 检查；验收完成后仅清理本次独立安装目录。构建产物原地保留：
+
+- `dist/agent_search_gateway-3.3.0-py3-none-any.whl`
+- `dist/agent_search_gateway-3.3.0.tar.gz`
+- `site/index.html`
+- `site/api/agent_search_gateway.html`
+
+Task 12 的完整定向记录位于 `.pytest_cache/task12-acceptance-_8kclqv0/pytest-v.log`（482 passed）；最终全套也已包含新增 17 个端到端用例。
+
+### 8.3 跳过、失败修复与未执行范围
+
+28 个 SKIP 全部来自原有 `tests/integration/test_live_*.py`，由 `WEB_SEARCH_RUN_INTEGRATION=0` 关闭真实上游 opt-in 探测；本任务没有新增 skip 或放宽公开断言。真实 provider/upstream smoke 未执行。实际 Runtime、daemon、Unix socket、CLI 和 MCP 链路的验收使用合成凭证及 MockTransport。
+
+Task 8 首次直接显示全量 verbose 输出曾因工具输出上限以 143 退出，随后改为本地日志捕获。首次捕获全套暴露的三个旧取消时序假设和一个旧私有字段引用已修正；对应定向回归及后续完整全套均通过。最终功能、格式、类型、文档及安装验收均通过，无遗留阻塞。
+
+远端 CI 尚未触发；Linux Python 3.11/3.13/3.14 全套、macOS Python 3.12 全套、网络 `uv audit --locked --preview-features audit-command`、远端 Secret scan/TruffleHog 与最终 verify 聚合状态没有在本次本地交付中验证。Python 3.14.6 的 wheel smoke 不代表该版本完整 pytest 矩阵已运行。既有 CI 配置保持不变。
+
+### 8.4 最终范围确认
+
+最终 show_changes 状态与独立只读审查确认生产代码恰为第 1 节允许的七个文件；Web Fetch scheduler 仅有三处日志依赖身份改为 `fetch_llm.judge`。其余改动属于本计划测试/fixture、四个当前文档或配置入口及本实施记录，没有修改凭证/rate/retry/vendor 核心、Search fan-out、URLStore、公开错误码、CLI/MCP schema、`pyproject.toml`、`uv.lock` 或 CI。
+
+定向检索确认：`global_default_llm` 与旧 Fetch 直接字段仅保留于拒绝逻辑、拒绝测试、明确迁移前示例和历史设计；`judge_provider` 剩余为测试 helper 参数；当前 `LLMStages` 构造均传入新 scheduler。README 两份完整迁移配置已由真实 resolver 验证；包版本保持 3.3.0，Unreleased 明确下次发布为 v4.0.0。#75/#122 未纳入本次实现。最终只暂存本任务清单；提交前 `git diff --cached --check` 首次发现本记录末尾多余空行，清理后再次检查通过。

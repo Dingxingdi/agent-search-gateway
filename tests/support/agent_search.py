@@ -5,12 +5,12 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import AgentInvocation, LLMInvocation
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import AgentTextRunner, ChatMessage, OAResolver
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
+from tests.support.llm_stages import make_llm_stages
 
 
 def web_markdown(url: str = "https://example.test/web", abstract: str = "Agent result") -> str:
@@ -56,7 +56,7 @@ def agent_orchestrator(
     logger: logging.Logger | None = None,
 ) -> SearchOrchestrator:
     fallback = LLMInvocation("unused-fetch", "fetch-model")
-    stages = LLMStages(
+    stages = make_llm_stages(
         {},
         judge=fallback,
         safety=fallback,

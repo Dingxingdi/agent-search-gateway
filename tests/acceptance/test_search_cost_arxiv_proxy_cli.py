@@ -78,9 +78,8 @@ async def _gateway(
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
             }
         },
-        "global_default_llm": {"provider": "chat", "model": "default"},
         "fetch_llm": {
-            stage: {"model": stage}
+            stage: {"providers": [{"provider": "chat", "model": stage}]}
             for stage in ("judge", "content_clean", "safety", "focus_summary")
         },
         "retry": {"max_attempts": 1},

@@ -5,15 +5,19 @@ from collections.abc import Mapping, Sequence
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.config import ResolvedLLMInvocationPool
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation
+from agent_search_gateway.models import LLMInvocation, URLStatus
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.request_ids import bind_request_id, current_request_id
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from agent_search_gateway.url_store import URLStore
-from tests.support.fakes import pooled_web
+from tests.support.fakes import FakeLLMClient, pooled_web
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 from tests.support.logging import structured_test_logger
 
 _WAIT_TIMEOUT_SECONDS = 5.0
@@ -114,7 +118,7 @@ def _build(
     safety = LLMInvocation("llm", "safety-model", {})
     clean = LLMInvocation("llm", "clean-model", {})
     focus = LLMInvocation("llm", "focus-model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"llm": client},
         judge=judge,
         safety=safety,
@@ -149,6 +153,16 @@ async def test_url_fetch_singleflight_shares_exact_request_and_serializes_differ
     await provider.entered.wait()
     second = asyncio.create_task(orchestrator.url_fetch(str(url)))
     await asyncio.wait_for(joined.wait(), timeout=_WAIT_TIMEOUT_SECONDS)
+    joined.clear()
+    departing = asyncio.create_task(orchestrator.url_fetch(str(url)))
+    await asyncio.wait_for(joined.wait(), timeout=_WAIT_TIMEOUT_SECONDS)
+    departing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await departing
+    assert not first.done() and not second.done()
+    pending = store.get(url)
+    assert pending is not None and pending.status is URLStatus.NEED_FETCH
+    assert (pending.raw_content, pending.content) == ("", "")
     provider.release.set()
     assert tuple(await asyncio.gather(first, second)) == (f"content:{url}", f"content:{url}")
     assert provider.calls == [url]
@@ -226,10 +240,100 @@ async def test_cancelled_focus_leader_releases_url_for_waiting_focus_and_retry()
         client.release_event("alpha").set()
         assert await fetch.url_fetch(str(url), "alpha") == "summary:alpha"
 
+    final = store.get(url)
+    assert final is not None
+    assert (final.status, final.raw_content, final.content) == (
+        URLStatus.READY,
+        "",
+        "verified by first fetch",
+    )
     assert client.focus_calls == ["alpha", "beta", "alpha"]
     assert client.safety_calls == 1
     assert client.max_active == 1 and client.active == 0
     assert provider.calls == []
+
+
+async def test_distinct_url_fetches_share_quota_and_cursor_but_keep_request_state() -> None:
+    store = URLStore()
+    first = normalize_url("https://example.com/first")
+    second = normalize_url("https://example.com/second")
+    for url, body in ((first, "first private body"), (second, "second private body")):
+        store.admit(url, "known")
+        async with store.serialization(url):
+            store.accept_candidate(url, content=body)
+            store.mark_ready(url)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class FocusClient(FakeLLMClient):
+        async def complete_text(
+            self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+        ) -> str:
+            await super().complete_text(invocation, messages)
+            if invocation.model == "b":
+                raise ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "model b failed")
+            if messages[-1]["content"].endswith("first private body"):
+                entered.set()
+                await release.wait()
+                return "first summary"
+            return "second summary"
+
+    logger, stream = structured_test_logger("tests.fetch.distinct-urls")
+    waiting = _event_signal(logger, "quota_waiting")
+    gate = CapacityGate(1, provider="llm", quota_kind="llm", logger=logger)
+    client = FocusClient("llm")
+    pool = ResolvedLLMInvocationPool(
+        tuple(LLMInvocation("llm", model, {}) for model in ("a", "b")),
+        "round_robin",
+    )
+    llm = FetchLLMScheduler(
+        {"llm": pooled_test_llm(client, gate)},
+        public_pool=pool,
+        stage_pools={},
+        request_timeout_seconds=_WAIT_TIMEOUT_SECONDS,
+        logger=logger,
+    )
+    stages = LLMStages({"llm": client}, fetch_scheduler=llm, logger=logger)
+    fetch = FetchOrchestrator(
+        store=store,
+        scheduler=FetchScheduler([], stages),
+        stages=stages,
+        logger=logger,
+    )
+
+    async def invoke(url: NormalizedURL, request_id: str) -> str:
+        with bind_request_id(request_id):
+            return await fetch.url_fetch(str(url), "pricing")
+
+    async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        one = tasks.create_task(invoke(first, "11111111"))
+        await entered.wait()
+        two = tasks.create_task(invoke(second, "22222222"))
+        await waiting.wait()
+        assert len(client.text_calls) == 1 and gate.in_use == 1
+        release.set()
+        assert (await one, await two) == ("first summary", "second summary")
+
+    assert [inv.model for inv, _ in client.text_calls] == ["a", "b", "a"]
+    first_prompt, second_prompt, retry = [msgs[-1]["content"] for _, msgs in client.text_calls]
+    assert first_prompt.endswith("first private body")
+    assert second_prompt == retry and retry.endswith("second private body")
+    assert gate.max_observed_in_use == 1 and gate.in_use == 0
+    for url, body in ((first, "first private body"), (second, "second private body")):
+        saved = store.get(url)
+        assert saved is not None and (saved.status, saved.content) == (URLStatus.READY, body)
+
+    logged = stream.getvalue()
+    starts = [line for line in logged.splitlines() if "event=llm_stage_started " in line]
+    assert len(starts) == 3
+    for line, request_id, model in zip(
+        starts, ["11111111", "22222222", "22222222"], ["a", "b", "a"], strict=True
+    ):
+        assert f"request={request_id}" in line and f"model={model} " in line
+        assert "provider=llm" in line and "stage=focus_summary" in line
+    failures = [line for line in logged.splitlines() if "event=llm_invocation_failed " in line]
+    assert len(failures) == 1 and "request=22222222" in failures[0] and "model=b " in failures[0]
+    assert "private body" not in logged
 
 
 async def test_url_fetch_singleflight_preserves_leader_provider_correlation() -> None:

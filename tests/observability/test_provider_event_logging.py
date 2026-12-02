@@ -11,6 +11,7 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.config import ResolvedLLMInvocationPool
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
@@ -23,7 +24,13 @@ from agent_search_gateway.models import (
     SuccessResponse,
     URLStatus,
 )
-from agent_search_gateway.observability import SecretValue, configure_debug_logging, log_event
+from agent_search_gateway.observability import (
+    CredentialIdentity,
+    SecretValue,
+    configure_debug_logging,
+    credential_context,
+    log_event,
+)
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
@@ -34,8 +41,11 @@ from agent_search_gateway.providers.http import HttpJsonExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
+from agent_search_gateway.rate_limit import SelectionBudget
+from agent_search_gateway.request_ids import bind_request_id
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.acceptance import AcceptanceRuntime
@@ -46,7 +56,8 @@ from tests.support.fakes import (
     FakeLLMClient,
     FakeOAResolver,
 )
-from tests.support.logging import without_debug_body_previews
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm
+from tests.support.logging import structured_test_logger, without_debug_body_previews
 
 
 async def test_paper_workflow_logs_lifecycle_rejection_and_enrichment_without_payloads(
@@ -214,7 +225,7 @@ async def test_provider_terminal_event_preserves_upstream_code_after_retries(
         runtime.search_orchestrator = SearchOrchestrator(
             keyword_providers=providers,
             llm_invocations=(),
-            stages=LLMStages(
+            stages=make_llm_stages(
                 {"judge": FakeLLMClient("judge")},
                 judge=invocation,
                 safety=invocation,
@@ -376,7 +387,7 @@ async def test_repeated_text_invocations_own_each_scope_terminal(
     async def runner(model: str | None, messages: Sequence[ChatMessage]) -> str:
         return await client.complete_text(invocation, messages)
 
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"same": client},
         judge=invocation,
         safety=invocation,
@@ -467,7 +478,7 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
     invocation = LLMInvocation("owner", "model")
     store = URLStore()
     web_gate, academic_gate = CapacityGate(1), CapacityGate(1)
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"owner": Client("owner")},
         judge=invocation,
         safety=invocation,
@@ -756,3 +767,134 @@ async def test_url_state_events_follow_atomic_commits(caplog: pytest.LogCaptureF
         ("need_safety", "ready"),
     ]
     assert all(body not in str(f) and str(url) not in str(f) for f in transitions)
+
+
+async def test_concurrent_url_judges_attribute_failed_and_completed_invocations() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowJudge(FakeLLMClient):
+        async def complete_json(
+            self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+        ) -> Mapping[str, object]:
+            entered.set()
+            await release.wait()
+            raise ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "UPSTREAM_ERROR_SENTINEL")
+
+    primary = LLMInvocation(
+        "primary",
+        "first",
+        {
+            "private": "EXTRA_BODY_SENTINEL",
+            "headers": {"Authorization": "KEY_SENTINEL"},
+            "url": str(httpx.URL("https://example.test", params={"token": "AUTH_URL_SENTINEL"})),
+        },
+    )
+    backup = LLMInvocation("backup", "second")
+    clients = {
+        primary.provider: pooled_test_llm(SlowJudge("primary"), CapacityGate(1)),
+        backup.provider: pooled_test_llm(FakeLLMClient("backup", json_result={"ok": True})),
+    }
+    logger, stream = structured_test_logger("tests.fetch.concurrent-judge")
+    scheduler = FetchLLMScheduler(
+        clients,
+        public_pool=ResolvedLLMInvocationPool((backup,)),
+        stage_pools={"judge": ResolvedLLMInvocationPool((primary,))},
+        request_timeout_seconds=1,
+        logger=logger,
+    )
+    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    store = URLStore()
+    fetch = FetchOrchestrator(store=store, scheduler=FetchScheduler((), stages), stages=stages)
+    first, second = (normalize_url(f"https://example.test/{n}") for n in (1, 2))
+    await store.admit_candidate(first, "abstract", content="BODY_SENTINEL")
+    await store.admit_candidate(second, "abstract", content="PROMPT_SENTINEL")
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        with bind_request_id("11111111"):
+            pending = group.create_task(fetch.url_fetch(first))
+        try:
+            await entered.wait()
+            with bind_request_id("22222222"):
+                assert await fetch.url_fetch(second) == "PROMPT_SENTINEL"
+        finally:
+            release.set()
+    assert pending.result() == "BODY_SENTINEL"
+
+    lines = [line for line in stream.getvalue().splitlines() if "stage=judge " in line]
+    expected = [
+        ("11111111", "started", primary, "stage"),
+        ("22222222", "started", backup, "public"),
+        ("22222222", "completed", backup, "public"),
+        ("11111111", "invocation_failed", primary, "stage"),
+        ("11111111", "started", backup, "public"),
+        ("11111111", "completed", backup, "public"),
+    ]
+    assert len(lines) == len(expected)
+    for line, (request_id, event, invocation, tier) in zip(lines, expected, strict=True):
+        name = "llm_invocation_failed" if event == "invocation_failed" else f"llm_stage_{event}"
+        for field in (
+            f"request={request_id}",
+            f"event={name}",
+            f"provider={invocation.provider}",
+            f"model={invocation.model}",
+            f"pool_tier={tier}",
+        ):
+            assert field in line
+        assert "SENTINEL" not in line
+    assert "failure_phase=execution" in lines[3]
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+async def test_wait_only_stage_logs_have_no_invocation_or_credential(
+    cancel: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = pooled_test_llm(FakeLLMClient("busy"), CapacityGate(1))
+    held = await client.try_reserve()
+    assert held is not None
+    entered = asyncio.Event()
+    original = client.wait_available
+
+    async def observe(budget: SelectionBudget) -> None:
+        entered.set()
+        await original(budget)
+
+    monkeypatch.setattr(client, "wait_available", observe)
+    logger, stream = structured_test_logger("tests.fetch.wait-only")
+    clients = {"busy": client}
+    scheduler = FetchLLMScheduler(
+        clients,
+        public_pool=ResolvedLLMInvocationPool((LLMInvocation("busy", "model"),)),
+        stage_pools={},
+        request_timeout_seconds=2 if cancel else 0.01,
+        logger=logger,
+    )
+    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    try:
+        with bind_request_id("feed1234"), credential_context(CredentialIdentity("web", "owner", 1)):
+            pending = asyncio.create_task(stages.judge("BODY_SENTINEL"))
+        async with asyncio.timeout(1):
+            await entered.wait()
+            if cancel:
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            else:
+                with pytest.raises(ExecutionFailure) as caught:
+                    await pending
+                assert caught.value.reason == "rate_limit_wait_timeout"
+    finally:
+        await held.release()
+    [line] = stream.getvalue().splitlines()
+    assert "request=feed1234" in line and "stage=judge" in line
+    if cancel:
+        assert "event=llm_stage_cancelled" in line
+    else:
+        for field in (
+            "event=llm_stage_failed",
+            "attempted_count=0",
+            "wait_timeout_count=1",
+            "reason=rate_limit_wait_timeout",
+            "failure_phase=availability",
+        ):
+            assert field in line
+    for field in ("provider=", "model=", "credential_index=", "pool_tier=", "SENTINEL"):
+        assert field not in line

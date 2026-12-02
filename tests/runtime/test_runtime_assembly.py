@@ -136,14 +136,8 @@ def _config() -> dict[str, object]:
                 ],
             },
         },
-        "global_default_llm": {"provider": "primary", "model": "global"},
         "search_llm": {"providers": [{"provider": "secondary", "model": "search"}]},
-        "fetch_llm": {
-            "judge": {},
-            "safety": {},
-            "content_clean": {},
-            "focus_summary": {},
-        },
+        "fetch_llm": {"providers": [{"provider": "primary", "model": "global"}]},
         "retry": {"max_attempts": 2},
     }
 
@@ -315,7 +309,7 @@ async def test_runtime_exhausted_web_rate_allows_same_named_llm_and_agent(tmp_pa
     assert isinstance(web, dict) and isinstance(llm, dict)
     web["tavily"]["credentials"][0]["min_interval_seconds"] = 3600
     llm["tavily"] = llm.pop("primary")
-    raw["global_default_llm"] = {"provider": "tavily", "model": "global"}
+    raw["fetch_llm"] = {"providers": [{"provider": "tavily", "model": "global"}]}
     command = write_fake_cli(
         tmp_path,
         f'print(json.dumps({{"status": "SUCCESS", "response": {web_markdown()!r}}}))',
@@ -794,6 +788,165 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
     await runtime.aclose()
     assert len(clients) == 13
     assert all(client.close_calls == 1 for client in clients)
+
+
+async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
+    tmp_path: Path,
+) -> None:
+    raw = _config()
+    raw["web_providers"] = {}
+    llm = raw["llm_providers"]
+    assert isinstance(llm, dict)
+    llm["primary"]["credentials"].append(
+        {"api_key_env": "ENV_D2", "api_url": "https://llm-primary-2.example.test"}
+    )
+    shared = {"provider": "primary", "model": "shared"}
+    other = {"provider": "primary", "model": "other"}
+    raw["search_llm"] = {"providers": [shared]}
+    raw["fetch_llm"] = {
+        "providers": [shared, other],
+        "judge": {"providers": [shared]},
+        "content_clean": {"providers": [other]},
+        "safety": {"providers": [{"provider": "secondary", "model": "only-safety"}]},
+    }
+    registry = build_default_registry()
+    config = resolve_config(raw, registry, {**_environment(), "ENV_D2": "synthetic-second"})
+    clients: list[httpx.AsyncClient] = []
+    sends: list[tuple[int, str, str]] = []
+
+    def factory(**_: object) -> httpx.AsyncClient:
+        index = len(clients)
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            model = json.loads(request.content)["model"]
+            sends.append((index, request.url.host, model))
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        clients.append(client)
+        return client
+
+    runtime = await Runtime.build(
+        config, RuntimePaths.from_home(tmp_path), http_client_factory=factory
+    )
+    try:
+        search = runtime.search_orchestrator._stages
+        fetch = runtime.fetch_orchestrator._stages
+        assert (
+            await search.llm_search_markdown(config.llm.search_invocations[0], "find")
+            == '{"ok":true}'
+        )
+        assert (await fetch.judge("body")).ok
+        assert await fetch.content_clean("body") == '{"ok":true}'
+        assert (await fetch.safety("body")).ok
+        assert await fetch.focus_summary("body", "focus") == '{"ok":true}'
+        assert len(clients) == 3
+        assert sends == [
+            (0, "llm-primary.example.test", "shared"),
+            (1, "llm-primary-2.example.test", "shared"),
+            (0, "llm-primary.example.test", "other"),
+            (2, "llm-secondary.example.test", "only-safety"),
+            (1, "llm-primary-2.example.test", "shared"),
+        ]
+    finally:
+        await runtime.aclose()
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("gate", ["capacity", "rate"])
+async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
+    tmp_path: Path, gate: str
+) -> None:
+    from agent_search_gateway.providers.pooled import PooledLLMClient
+
+    raw = _config()
+    raw["web_providers"] = {}
+    llm = raw["llm_providers"]
+    assert isinstance(llm, dict)
+    llm["primary"]["credentials"][0]["max_concurrency"] = 1
+    if gate == "rate":
+        llm["primary"]["credentials"][0]["rate_limits"] = [{"requests": 1, "period_seconds": 3600}]
+    raw["search_llm"] = {"providers": [{"provider": "secondary", "model": "search"}]}
+    raw["fetch_llm"] = {
+        "providers": [
+            {"provider": "primary", "model": "public-a"},
+            {"provider": "secondary", "model": "public-b"},
+        ]
+    }
+    raw["retry"] = {"max_attempts": 1}
+    config = resolve_config(raw, build_default_registry(), _environment())
+    paths = RuntimePaths.from_home(tmp_path)
+    sends: list[tuple[int, str, str]] = []
+
+    class Client(httpx.AsyncClient):
+        def __init__(self, index: int) -> None:
+            def respond(request: httpx.Request) -> httpx.Response:
+                model = json.loads(request.content)["model"]
+                sends.append((index, request.url.host, model))
+                if index == 1:
+                    return httpx.Response(401, json={"error": {"message": "synthetic failure"}})
+                content = "## Result\nURL: https://example.com/result\nAbstract: Result"
+                return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+            super().__init__(transport=httpx.MockTransport(respond))
+            self.close_calls = 0
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+            await super().aclose()
+
+    clients: list[Client] = []
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        client = Client(len(clients))
+        clients.append(client)
+        return client
+
+    first = await Runtime.build(config, paths, http_client_factory=factory)
+    rebuilt: Runtime | None = None
+    reservation = None
+    try:
+        with pytest.raises(ExecutionFailure) as failed_search:
+            await first.search_orchestrator.llm_search("find", request_id="10101010")
+        assert failed_search.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        assert await first.fetch_orchestrator._stages.content_clean("body")
+        old_client = first.llm_clients["primary"]
+        assert isinstance(old_client, PooledLLMClient)
+        reservation = await old_client.try_reserve()
+        if gate == "capacity":
+            assert reservation is not None
+            assert await old_client.try_reserve() is None
+        else:
+            assert reservation is None
+        assert not [path for path in tmp_path.rglob("*") if path.is_file()]
+        await first.aclose()
+
+        rebuilt = await Runtime.build(config, paths, http_client_factory=factory)
+        async with asyncio.timeout(1):
+            assert await rebuilt.fetch_orchestrator._stages.content_clean("body")
+            result = Path(
+                await rebuilt.search_orchestrator.llm_search("find", request_id="20202020")
+            )
+            assert await rebuilt.fetch_orchestrator._stages.focus_summary("body", "focus")
+        assert result.read_text().splitlines()
+        assert sends == [
+            (1, "llm-secondary.example.test", "search"),
+            (0, "llm-primary.example.test", "public-a"),
+            (2, "llm-primary.example.test", "public-a"),
+            (3, "llm-secondary.example.test", "search"),
+            (3, "llm-secondary.example.test", "public-b"),
+        ]
+        assert {path for path in tmp_path.rglob("*") if path.is_file()} == {result}
+    finally:
+        if reservation is not None:
+            await reservation.release()
+        await first.aclose()
+        if rebuilt is not None:
+            await rebuilt.aclose()
+            await rebuilt.aclose()
+
+    assert len(clients) == 4
+    assert all(client.is_closed and client.close_calls == 1 for client in clients)
 
 
 async def test_runtime_builds_one_pool_per_logical_provider(tmp_path: Path) -> None:

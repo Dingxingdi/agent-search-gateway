@@ -45,6 +45,7 @@ from .providers.contracts import (
     OAResolver,
     PreparedLLMClient,
     ReservableFetchProvider,
+    ReservableLLMClient,
     WebAdapter,
 )
 from .providers.defaults import build_default_registry
@@ -60,6 +61,7 @@ from .providers.registry import ProviderRegistry, WebProviderRegistration
 from .rate_limit import make_rate_gate
 from .result_writer import ResultWriter
 from .scheduler.fetch import FetchScheduler
+from .scheduler.llm import FetchLLMScheduler
 from .url_store import URLStore
 
 HttpClientFactory = Callable[..., httpx.AsyncClient]
@@ -369,10 +371,17 @@ class Runtime:
             llm_clients = await cls._build_llm_clients(config, assembly)
             stages = LLMStages(
                 llm_clients,
-                judge=config.llm.judge,
-                safety=config.llm.safety,
-                content_clean=config.llm.content_clean,
-                focus_summary=config.llm.focus_summary,
+                fetch_scheduler=FetchLLMScheduler(
+                    llm_clients,
+                    public_pool=config.llm.public_pool,
+                    stage_pools={
+                        "judge": config.llm.judge,
+                        "safety": config.llm.safety,
+                        "content_clean": config.llm.content_clean,
+                        "focus_summary": config.llm.focus_summary,
+                    },
+                    request_timeout_seconds=config.retry.request_timeout_seconds,
+                ),
                 agent_runners=agent_runners,
             )
             store = URLStore()
@@ -564,8 +573,8 @@ class Runtime:
     @staticmethod
     async def _build_llm_clients(
         config: ResolvedConfig, assembly: _HTTPAssembly
-    ) -> dict[str, LLMClient]:
-        clients: dict[str, LLMClient] = {}
+    ) -> dict[str, ReservableLLMClient]:
+        clients: dict[str, ReservableLLMClient] = {}
         for provider in config.llm.providers:
             create = partial(_llm_adapter, provider.name, config)
             pool, first = await assembly.build_pool("llm", provider, create)

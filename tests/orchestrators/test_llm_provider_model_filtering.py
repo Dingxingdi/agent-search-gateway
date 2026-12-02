@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, LLMSearchScope
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import ChatMessage
@@ -16,6 +15,7 @@ from agent_search_gateway.url_store import URLStore
 from tests.orchestrators.test_llm_invocation_selection import MISMATCHES, _invocations
 from tests.orchestrators.test_scoped_llm_search import PAPER_BLOCK
 from tests.support.fakes import FakeLLMClient, FakeOAResolver
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
 
@@ -67,7 +67,7 @@ def _build(
         for name in ("openai_main", "deepseek_main", "azure_main", "fetch_only")
     }
     fallback = LLMInvocation("fetch_only", "global-model")
-    stages = LLMStages(
+    stages = make_llm_stages(
         clients, judge=fallback, safety=fallback, content_clean=fallback, focus_summary=fallback
     )
     resolver = FakeOAResolver()

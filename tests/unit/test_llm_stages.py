@@ -1,13 +1,19 @@
 import asyncio
+import logging
 from collections.abc import Sequence
+from unittest.mock import patch
 
 import pytest
 
+from agent_search_gateway.config import ResolvedLLMInvocationPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, StageDecision
 from agent_search_gateway.providers.contracts import ChatMessage
+from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.support.fakes import FakeLLMClient
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 from tests.support.logging import structured_test_logger
 
 
@@ -35,7 +41,7 @@ async def test_llm_stages_use_resolved_invocations_and_validate_outputs() -> Non
         "search",
         text_result="## Result\nURL: https://example.com\nAbstract: result",
     )
-    stages = LLMStages(
+    stages = make_llm_stages(
         {
             "judge": judge_client,
             "safety": safety_client,
@@ -111,7 +117,7 @@ async def test_llm_stage_debug_events_are_semantic_and_payload_safe() -> None:
         "focus": FakeLLMClient("focus", text_result="MODEL_FOCUS_BODY_SENTINEL"),
         "search": FakeLLMClient("search", text_result="MODEL_SEARCH_BODY_SENTINEL"),
     }
-    stages = LLMStages(
+    stages = make_llm_stages(
         clients,
         judge=judge,
         safety=safety,
@@ -205,7 +211,7 @@ async def test_llm_stage_debug_events_are_semantic_and_payload_safe() -> None:
 async def test_llm_stage_cancellation_is_logged_and_reraised_without_payload() -> None:
     logger, stream = structured_test_logger("tests.llm.cancelled")
     invocation = LLMInvocation("cancel", "cancel-model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"cancel": _CancelledTextClient("cancel")},
         judge=invocation,
         safety=invocation,
@@ -242,7 +248,7 @@ async def test_llm_stage_failure_carries_safe_dependency_diagnostics() -> None:
             "answer": "ANSWER_SENTINEL",
         },
     )
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"openai": FakeLLMClient("openai", failure=failure)},
         judge=invocation,
         safety=invocation,
@@ -271,3 +277,186 @@ async def test_llm_stage_failure_carries_safe_dependency_diagnostics() -> None:
     ):
         assert sentinel not in logged
     assert "event=provider_failed" not in logged
+
+
+async def test_focus_builds_one_prompt_and_prepares_it_for_each_actual_invocation() -> None:
+    first, second = LLMInvocation("first", "m1"), LLMInvocation("second", "m2")
+    clients = {
+        "first": pooled_test_llm(FakeLLMClient("first", text_result="   ")),
+        "second": pooled_test_llm(FakeLLMClient("second", text_result="  summary  ")),
+    }
+    logger, stream = structured_test_logger("tests.fetch.focus-fallback")
+    scheduler = FetchLLMScheduler(
+        clients,
+        public_pool=ResolvedLLMInvocationPool((second,)),
+        stage_pools={"focus_summary": ResolvedLLMInvocationPool((first,))},
+        request_timeout_seconds=1,
+        logger=logger,
+    )
+    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    with (
+        patch(
+            "agent_search_gateway.llm.stages.focus_summary_messages", wraps=focus_summary_messages
+        ) as build,
+        patch.object(
+            clients["first"], "prepare_request", wraps=clients["first"].prepare_request
+        ) as prep1,
+        patch.object(
+            clients["second"], "prepare_request", wraps=clients["second"].prepare_request
+        ) as prep2,
+    ):
+        with pytest.raises(ExecutionFailure, match="focus must be non-empty"):
+            await stages.focus_summary("BODY_SENTINEL", "   ")
+        build.assert_not_called()
+        assert stream.getvalue() == ""
+        assert await stages.focus_summary("BODY_SENTINEL", "  topic  ") == "summary"
+        build.assert_called_once_with("BODY_SENTINEL", "topic")
+        prep1.assert_called_once()
+        prep2.assert_called_once()
+        assert prep1.call_args.args[0] == first and prep2.call_args.args[0] == second
+        assert prep1.call_args.args[1] is prep2.call_args.args[1]
+    logged = stream.getvalue()
+    assert logged.count("focus_chars=5") == 2
+    assert logged.count("event=llm_invocation_failed") == 1
+    assert "failure_phase=validation" in logged and "output_chars=7" in logged
+    assert "event=llm_stage_failed" not in logged and "SENTINEL" not in logged
+
+
+@pytest.mark.parametrize("unexpected", [False, True], ids=["preflight", "validator-defect"])
+async def test_immediate_stage_failure_is_logged_once_for_its_selected_invocation(
+    unexpected: bool,
+) -> None:
+    invocation = LLMInvocation("selected", "judge")
+    client = FakeLLMClient("selected")
+    backup = FakeLLMClient("fallback")
+    pooled = pooled_test_llm(client)
+    clients = {"selected": pooled, "fallback": pooled_test_llm(backup)}
+    logger, stream = structured_test_logger("tests.fetch.immediate-stop")
+    scheduler = FetchLLMScheduler(
+        clients,
+        public_pool=ResolvedLLMInvocationPool((LLMInvocation("fallback", "other"),)),
+        stage_pools={"judge": ResolvedLLMInvocationPool((invocation,))},
+        request_timeout_seconds=1,
+        logger=logger,
+    )
+    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    if unexpected:
+        failure: Exception = TypeError("BUG_SENTINEL")
+        defect = patch.object(stages, "_parse_decision", side_effect=failure)
+    else:
+        failure = ExecutionFailure(
+            ErrorCode.LLM_STAGE_FAILED, "Request does not fit", reason="input_budget_unfit"
+        )
+        defect = patch.object(pooled, "prepare_request", side_effect=failure)
+    with defect, pytest.raises(type(failure)) as caught:
+        await stages.judge("PROMPT_SENTINEL")
+    assert caught.value is failure and not backup.json_calls
+    assert len(client.json_calls) == int(unexpected)
+    lines = stream.getvalue().splitlines()
+    assert len(lines) == 2
+    assert "event=llm_stage_started" in lines[0] and "event=llm_stage_failed" in lines[1]
+    assert "attempted_count=1" in lines[1] and "wait_timeout_count=0" in lines[1]
+    assert ("failure_phase=validation" if unexpected else "failure_phase=preflight") in lines[1]
+    for line in lines:
+        assert "provider=selected" in line and "model=judge" in line and "pool_tier=stage" in line
+        assert "SENTINEL" not in line
+
+
+@pytest.mark.parametrize("terminal", ["llm_stage_completed", "llm_stage_failed"])
+async def test_terminal_log_cancellation_prevents_caller_from_committing_a_stage_outcome(
+    terminal: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def cancel_on_terminal(
+        logger: logging.Logger, level: int, event: str, **fields: object
+    ) -> None:
+        events.append((event, fields))
+        if event == terminal:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+
+    monkeypatch.setattr("agent_search_gateway.scheduler.llm.log_event", cancel_on_terminal)
+    first = FakeLLMClient(
+        "first",
+        failure=(
+            ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "candidate failed")
+            if terminal == "llm_stage_failed"
+            else None
+        ),
+    )
+    invocation = LLMInvocation("first", "model")
+    stages = make_llm_stages(
+        {"first": first},
+        judge=invocation,
+        safety=invocation,
+        content_clean=invocation,
+        focus_summary=invocation,
+    )
+    returned: list[StageDecision | ExecutionFailure] = []
+
+    async def caller() -> None:
+        try:
+            returned.append(await stages.judge("body"))
+        except ExecutionFailure as exc:
+            returned.append(exc)
+        await asyncio.sleep(0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(caller())
+    assert returned == []
+    assert len(first.json_calls) == 1
+    outcomes = [
+        (event, fields) for event, fields in events if event in {terminal, "llm_stage_cancelled"}
+    ]
+    assert [event for event, _ in outcomes] == [terminal, "llm_stage_cancelled"]
+    for _, fields in outcomes:
+        assert fields["stage"] == "judge"
+        assert fields["provider"] == "first" and fields["model"] == "model"
+        assert fields["pool_tier"] == "stage"
+
+
+async def test_exhausted_judge_reports_one_summary_for_the_representative_failure() -> None:
+    first = LLMInvocation("invalid", "invalid-decision")
+    second = LLMInvocation("unavailable", "other-model")
+    failure = ExecutionFailure(
+        ErrorCode.LLM_STAGE_FAILED,
+        "Service unavailable",
+        reason="execution_failure",
+        diagnostics={"http_status": 503, "extra_body": "EXTRA_SENTINEL"},
+    )
+    clients = {
+        "invalid": pooled_test_llm(FakeLLMClient("invalid", json_result={"ok": "BAD_SENTINEL"})),
+        "unavailable": pooled_test_llm(FakeLLMClient("unavailable", failure=failure)),
+    }
+    logger, stream = structured_test_logger("tests.fetch.exhausted")
+    scheduler = FetchLLMScheduler(
+        clients,
+        public_pool=ResolvedLLMInvocationPool((second,)),
+        stage_pools={"judge": ResolvedLLMInvocationPool((first,))},
+        request_timeout_seconds=1,
+        logger=logger,
+    )
+    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    with pytest.raises(ExecutionFailure) as caught:
+        await stages.judge("PROMPT_SENTINEL")
+    assert caught.value is failure
+    lines = stream.getvalue().splitlines()
+    failures = [line for line in lines if "event=llm_invocation_failed " in line]
+    assert len(failures) == 2
+    assert "failure_phase=validation" in failures[0] and "provider=invalid" in failures[0]
+    assert "failure_phase=execution" in failures[1] and "provider=unavailable" in failures[1]
+    [summary] = [line for line in lines if "event=llm_stage_failed " in line]
+    for field in (
+        "provider=unavailable",
+        "model=other-model",
+        "pool_tier=public",
+        "attempted_count=2",
+        "wait_timeout_count=0",
+        "http_status=503",
+        "failure_phase=execution",
+    ):
+        assert field in summary
+    assert "SENTINEL" not in stream.getvalue() + str(caught.value)

@@ -222,7 +222,7 @@ class FetchScheduler:
                 started,
                 exc,
                 failed_stage="judge",
-                dependency=self._stages.judge_provider,
+                dependency="fetch_llm.judge",
             )
             raise
         except ExecutionFailure as exc:
@@ -238,7 +238,7 @@ class FetchScheduler:
                 started,
                 failure,
                 failed_stage="judge",
-                dependency=self._stages.judge_provider,
+                dependency="fetch_llm.judge",
             )
             raise failure from exc
         except Exception as exc:
@@ -253,7 +253,7 @@ class FetchScheduler:
                 started,
                 failure,
                 failed_stage="judge",
-                dependency=self._stages.judge_provider,
+                dependency="fetch_llm.judge",
             )
             raise failure from exc
 

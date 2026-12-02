@@ -91,6 +91,63 @@ Each HTTP credential accepts independently optional `rate_limits`, `min_interval
 
 Under `[input_limits]`, the defaults are `llm_request_body_bytes = 131072` for the complete serialized LLM JSON request and `agent_prompt_bytes = 98304` for the single serialized Agent prompt argument. Both count UTF-8 bytes independently of model tokenization. Oversized variable text retains roughly 80% of its kept bytes from the head and 20% from the tail. The gateway preserves instructions, template framing and protected user focus. If protected content and framing cannot fit, `input_budget_unfit` ends preparation before a call. A known OS single-argument limit or embedded NUL can also reject a fitted Agent prompt during preflight. The OS still enforces aggregate argv/environment limits at spawn and an `E2BIG` rejection maps to `argument_limit`.
 
+### Fetch LLM pools and Search invocations
+
+**Breaking configuration change for the next major release (v4.0.0):** Fetch
+uses ordered `fetch_llm.providers` and `fetch_llm.<stage>.providers` arrays, for
+`judge`, `safety`, `content_clean` and `focus_summary`. The existing
+`llm_providers.<alias>` definitions and ordered `credentials` arrays are unchanged.
+Every LLM Fetch or Search invocation requires a `provider` alias and a nonempty
+`model`; optional `extra_body` defaults to `{}`. Invocation fields are complete
+and never inherit or merge. Referenced aliases and credentials must pass existing
+configuration validation, including environment references; the boundary for
+unreferenced aliases is unchanged.
+
+Each Fetch stage must have a nonempty effective candidate set from its own pool
+and the public pool; either individual pool may be omitted or empty. A ready
+stage candidate takes priority over a ready unshadowed public candidate. A ready
+public candidate can run while all stage candidates are temporarily limited.
+Only when all remaining candidates are temporarily unavailable does selection
+wait for availability. Every pool independently supports `provider_strategy`
+`round_robin` (default, rotating starting position) or `fill_first` (scan from the
+first entry each time), skipping unavailable candidates. The public cursor is
+shared across all four stages; stage cursors and strategies are independent.
+
+Fetch identity is the exact case-sensitive `(provider, model)` pair; `extra_body`
+does not distinguish identities. Duplicate identities within one pool are
+configuration errors. A stage identity permanently shadows the same public
+identity for that stage call, even if blocked, failed or timed out. Different
+models under one alias remain distinct candidates sharing the same physical
+credential pool and rate/capacity gates with other stages and Search.
+
+A stage call has only one active invocation. Existing HTTP/protocol retries and
+credential fallback complete before invocation fallback. Terminal dependency
+execution failures and expected stage-output validation failures can advance to
+another candidate using the same original input. Independent calls remain
+concurrent. A valid Judge/Safety `ok=false` ends LLM selection as a business result.
+Local input/configuration/preflight errors, unexpected exceptions and cancellation
+propagate directly. Exhaustion and cancellation preserve existing URL states,
+error codes and error boundaries, without rerunning completed stages, bypassing
+Safety or returning full content after a failed Focus Summary. There is no new
+global cap, overall deadline, persistent health history or cooldown.
+
+Search does not use Fetch pools or their strategies. Its explicit invocations
+retain configured order, duplicates, concurrent fan-out, request filtering and
+partial-success behavior. Omitted Search or an empty `search_llm.providers` array
+is legal and retains the existing no-search-provider behavior. CLI/MCP request
+and success/error schemas are unchanged. Agent invocation `model` remains
+optional and uses the Harness default when omitted.
+
+The presence of `global_default_llm`, including an empty table or programmatic
+`None`, is rejected. Direct `provider`, `model` and `extra_body` fields on public
+or stage Fetch tables are also rejected by presence, including empty values and
+mixed old/new configurations. Startup/Doctor diagnostics identify the
+configuration path without exposing credentials or full extra-body values;
+configuration files are never rewritten automatically. Follow the
+[canonical migration guide](../README.md#fetch-llm-configuration-migration) for
+two complete alternatives: add a real lower-priority public fallback, or
+preserve all four old resolved stage invocations without any public pool.
+
 ### Agent search contract
 
 `agent-search PROMPT --scope web|paper|all` is a supported CLI command with default
@@ -120,9 +177,9 @@ discriminator and put Web rows before paper rows. Empty successful branches and
 partial success follow the documented search behavior; complete failure writes
 no result file. Paper landing admission and PDF metadata rules are shared.
 
-`fetch_llm` remains mandatory through existing stage inheritance, while
-`search_llm` and `search_agent` are independently optional. Agent execution is a
-fresh noninteractive process per invocation, without gateway retries. The
+`search_llm` and `search_agent` are independently optional. An Agent-only search
+setup still requires valid configuration for all four Fetch LLM stages.
+Agent execution is a fresh noninteractive process per invocation, without gateway retries. The
 configured single-process deadline and output limits apply. `timeout_seconds` defaults
 to 300 and accepts representable finite positive numbers without a Gateway-imposed
 upper bound. Each agy invocation still receives that timeout and has Python protection

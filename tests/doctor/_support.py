@@ -19,7 +19,7 @@ def write_valid_config(path: Path) -> None:
                 'api_url = "https://llm.example.test"',
                 f'{credential_field} = "{env_name}"',
                 "",
-                "[global_default_llm]",
+                "[[fetch_llm.providers]]",
                 'provider = "primary"',
                 'model = "test-model"',
                 "",
