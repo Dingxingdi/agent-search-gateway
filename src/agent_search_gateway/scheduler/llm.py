@@ -306,18 +306,20 @@ class FetchLLMScheduler:
         invocation: LLMInvocation,
         primary: BaseException | None,
     ) -> None:
-        cleanup_error: Exception | None = None
+        outcome: asyncio.Future[Exception | None] = asyncio.get_running_loop().create_future()
 
         async def release() -> None:
-            nonlocal cleanup_error
             try:
                 await first.release()
             except Exception as exc:
-                cleanup_error = exc
+                outcome.set_result(exc)
                 _log_cleanup_failure(stage, _key(invocation), "reservation_release")
+            else:
+                outcome.set_result(None)
 
         # Joining the cleanup independently preserves a cancellation arriving during release.
         await join_cleanup(asyncio.create_task(release()))
+        cleanup_error = outcome.result()
         if cleanup_error is not None:
             raise primary if primary is not None else cleanup_error
 
@@ -347,28 +349,28 @@ class FetchLLMScheduler:
         for key, observer in observers.items():
             if key in cleanup_errors:
                 continue
-            if key in cancelled_here and observer.cancelled() and observer.cancelling() == 1:
-                # Cancellation during the credential pool's finally can interrupt the
-                # propagation of a waiter failure. Only discard our own cancellation.
-                try:
-                    observer.result()
-                except asyncio.CancelledError as cancelled:
-                    interrupted = cancelled.__context__
-                if interrupted is not None:
-                    if not (
-                        isinstance(interrupted, ExecutionFailure)
-                        and interrupted.reason == "rate_limit_wait_timeout"
-                    ):
-                        raise interrupted
-                    expired.add(key)
-                elif remaining[key].past_deadline:
-                    expired.add(key)
-                continue
             try:
                 observer.result()
+            except asyncio.CancelledError as cancelled:
+                if key not in cancelled_here or observer.cancelling() != 1:
+                    raise
+                # Our cancellation can interrupt a waiter failure during pool cleanup.
+                interrupted = cancelled.__context__
             except ExecutionFailure as failure:
                 if failure.reason != "rate_limit_wait_timeout":
                     raise
+                expired.add(key)
+                continue
+            else:
+                continue
+            if interrupted is not None:
+                if not (
+                    isinstance(interrupted, ExecutionFailure)
+                    and interrupted.reason == "rate_limit_wait_timeout"
+                ):
+                    raise interrupted
+                expired.add(key)
+            elif remaining[key].past_deadline:
                 expired.add(key)
         if cleanup_errors:
             raise last_execution_failure or next(iter(cleanup_errors.values()))
