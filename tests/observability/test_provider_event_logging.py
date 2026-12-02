@@ -872,8 +872,8 @@ async def test_wait_only_stage_logs_have_no_invocation_or_credential(
         with bind_request_id("feed1234"), credential_context(CredentialIdentity("web", "owner", 1)):
             pending = asyncio.create_task(stages.judge("BODY_SENTINEL"))
         async with asyncio.timeout(1):
-            await entered.wait()
             if cancel:
+                await entered.wait()
                 pending.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await pending
@@ -883,11 +883,25 @@ async def test_wait_only_stage_logs_have_no_invocation_or_credential(
                 assert caught.value.reason == "rate_limit_wait_timeout"
     finally:
         await held.release()
-    [line] = stream.getvalue().splitlines()
-    assert "request=feed1234" in line and "stage=judge" in line
+    lines = stream.getvalue().splitlines()
+    waiting, line = lines[0], lines[-1]
+    assert "event=llm_stage_waiting" in waiting and "remaining_count=1" in waiting
+    for entry in lines:
+        assert "request=feed1234" in entry and "stage=judge" in entry
+        assert "credential_index=" not in entry and "SENTINEL" not in entry
     if cancel:
+        assert len(lines) == 2
         assert "event=llm_stage_cancelled" in line
     else:
+        assert len(lines) == 3
+        for field in (
+            "event=llm_candidate_wait_timed_out",
+            "provider=busy",
+            "model=model",
+            "pool_tier=public",
+            "reason=rate_limit_wait_timeout",
+        ):
+            assert field in lines[1]
         for field in (
             "event=llm_stage_failed",
             "attempted_count=0",
@@ -896,5 +910,6 @@ async def test_wait_only_stage_logs_have_no_invocation_or_credential(
             "failure_phase=availability",
         ):
             assert field in line
-    for field in ("provider=", "model=", "credential_index=", "pool_tier=", "SENTINEL"):
-        assert field not in line
+    for entry in (waiting, line):
+        for field in ("provider=", "model=", "pool_tier="):
+            assert field not in entry

@@ -135,6 +135,7 @@ def test_every_fetch_stage_needs_effective_candidates(missing: str | None) -> No
     }
     with pytest.raises(ConfigFailure) as caught:
         resolve_llm_config(data, _environment())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"fetch_llm.{missing or 'judge'}" in str(caught.value)
     assert "providers" in str(caught.value)
 
@@ -151,6 +152,7 @@ def test_same_fetch_pool_rejects_duplicate_identity_despite_different_body(
             {"llm_providers": _config()["llm_providers"], "fetch_llm": fetch}, _environment()
         )
     path = "fetch_llm" if stage is None else f"fetch_llm.{stage}"
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"{path}.providers[1]" in str(caught.value)
     assert "duplicate" in str(caught.value)
     assert "payload-marker" not in str(caught.value)
@@ -201,6 +203,7 @@ def test_invalid_invocation_reports_field_without_values(
         data[scope] = table
     with pytest.raises(ConfigFailure) as caught:
         resolve_llm_config(data, _environment())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"{scope}.providers{suffix}" in str(caught.value)
     assert "private-marker" not in str(caught.value)
 
@@ -216,6 +219,7 @@ def test_global_default_presence_requires_explicit_migration(legacy: object) -> 
     }
     with pytest.raises(ConfigFailure) as caught:
         resolve_llm_config(data, _environment())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert "global_default_llm" in str(caught.value)
     assert "README.md#fetch-llm-configuration-migration" in str(caught.value)
     assert "private-marker" not in str(caught.value)
@@ -240,6 +244,7 @@ def test_legacy_fetch_fields_require_migration_even_with_new_entries(
     path = "fetch_llm" if stage is None else f"fetch_llm.{stage}"
     with pytest.raises(ConfigFailure) as caught:
         resolve_llm_config(data, _environment())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"{path}.{key}" in str(caught.value)
     assert f"{path}.providers" in str(caught.value)
     assert "README.md#fetch-llm-configuration-migration" in str(caught.value)
@@ -304,6 +309,7 @@ def test_invalid_fetch_strategy_reports_its_pool(stage: str | None, value: objec
     with pytest.raises(ConfigFailure) as caught:
         resolve_llm_config(data, _environment())
     path = "fetch_llm" if stage is None else f"fetch_llm.{stage}"
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"{path}.provider_strategy" in str(caught.value)
     assert "private-marker" not in str(caught.value)
 
@@ -327,6 +333,7 @@ def test_fetch_only_alias_resolves_and_validates_every_credential(stage: str | N
     data = {"llm_providers": aliases, "fetch_llm": fetch}
     with pytest.raises(ConfigFailure) as caught:
         resolve_llm_config(data, _environment())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert "llm_providers.secondary.credentials[1].api_key_env" in str(caught.value)
     resolved = resolve_llm_config(data, {**_environment(), "BACKUP_ENV": "synthetic"})
     (provider,) = [item for item in resolved.providers if item.name == "secondary"]

@@ -161,9 +161,26 @@ class FetchLLMScheduler:
                             key: budget for key, budget in budgets.items() if key not in excluded
                         }
                         if remaining:
-                            timed_out.update(
-                                await self._wait_available(stage, remaining, last_execution_failure)
+                            self._event(
+                                "llm_stage_waiting", stage, {}, remaining_count=len(remaining)
                             )
+                            expired = await self._wait_available(
+                                stage, remaining, last_execution_failure
+                            )
+                            timed_out.update(expired)
+                            for expired_key in sorted(expired):
+                                self._event(
+                                    "llm_candidate_wait_timed_out",
+                                    stage,
+                                    {
+                                        "provider": expired_key[0],
+                                        "model": expired_key[1],
+                                        "pool_tier": "stage"
+                                        if expired_key in stage_keys
+                                        else "public",
+                                    },
+                                    reason="rate_limit_wait_timeout",
+                                )
                             continue
                         if last_execution_failure is not None:
                             raise last_execution_failure
@@ -330,6 +347,10 @@ class FetchLLMScheduler:
         last_execution_failure: ExecutionFailure | None,
     ) -> set[CandidateKey]:
         started = self._monotonic()
+        initial_budgets = {
+            key: (budget.remaining_seconds, budget.waited_seconds)
+            for key, budget in remaining.items()
+        }
         observers = {
             key: asyncio.create_task(self._observe(self._clients[key[0]], budget, started))
             for key, budget in remaining.items()
@@ -345,7 +366,16 @@ class FetchLLMScheduler:
             await join_cleanup(
                 asyncio.create_task(self._join_observers(stage, observers, cleanup_errors))
             )
+        elapsed = self._monotonic() - started
         expired = set()
+        for key, budget in remaining.items():
+            available, waited_before = initial_budgets[key]
+            # Registration and pool waits already charge this same interval. Add only
+            # the remainder, including mandatory observer cleanup before the rescan.
+            charged = budget.waited_seconds - waited_before
+            budget.charge_wait(max(0.0, elapsed - charged))
+            if elapsed > available:
+                expired.add(key)
         for key, observer in observers.items():
             if key in cleanup_errors:
                 continue

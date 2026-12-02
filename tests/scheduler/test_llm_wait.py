@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from unittest.mock import create_autospec
@@ -83,8 +84,9 @@ async def until(task: asyncio.Task[str], predicate: Callable[[], bool]) -> None:
 
 
 async def test_all_blocked_candidates_wait_then_rescan_stage_priority(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.scheduler.llm")
     clock = ManualClock()
     stage, public = Candidate("S", clock), Candidate("G", clock)
     router = scheduler(clock, stage=(stage,), public=(public,))
@@ -112,11 +114,23 @@ async def test_all_blocked_candidates_wait_then_rescan_stage_priority(
     assert stage.capacity.in_use == public.capacity.in_use == 0
     assert not clock.sleepers
     assert asyncio.all_tasks() == baseline
+    records = [
+        record for record in caplog.records if record.name == "agent_search_gateway.scheduler.llm"
+    ]
+    assert [getattr(record, "gateway_event", None) for record in records] == [
+        "llm_stage_waiting",
+        "llm_stage_started",
+        "llm_stage_completed",
+    ]
+    waiting = getattr(records[0], "gateway_fields", {})
+    assert waiting["stage"] == "judge" and waiting["remaining_count"] == 2
+    assert not {"provider", "model", "credential_index", "pool_tier"} & waiting.keys()
 
 
 async def test_timed_out_stage_identity_stays_shadowed_while_ready_public_continues(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.scheduler.llm")
     clock = ManualClock()
     stage, public = Candidate("S", clock), Candidate("G", clock, interval=2)
     router = scheduler(clock, stage=(stage,), public=(stage, public))
@@ -151,6 +165,76 @@ async def test_timed_out_stage_identity_stays_shadowed_while_ready_public_contin
     assert stage.adapter.complete_text_prepared.await_count == 0
     assert public.adapter.complete_text_prepared.await_count == 1
     assert not clock.sleepers
+    records = [
+        record for record in caplog.records if record.name == "agent_search_gateway.scheduler.llm"
+    ]
+    assert [getattr(record, "gateway_event", None) for record in records] == [
+        "llm_stage_waiting",
+        "llm_candidate_wait_timed_out",
+        "llm_stage_started",
+        "llm_stage_completed",
+    ]
+    expired = getattr(records[1], "gateway_fields", {})
+    assert expired["stage"] == "judge"
+    assert expired["provider"] == "S" and expired["model"] == "model"
+    assert expired["pool_tier"] == "stage"
+    assert expired["reason"] == "rate_limit_wait_timeout"
+    assert "credential_index" not in expired
+
+
+@pytest.mark.parametrize("cleanup_at", [1.5, 2, 3])
+async def test_observer_join_time_consumes_selection_and_first_permit_budget(
+    cleanup_at: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = ManualClock()
+    stage, public = Candidate("S", clock), Candidate("G", clock)
+    router = scheduler(clock, stage=(stage,), public=(public,))
+    cleaning, finish = asyncio.Event(), asyncio.Event()
+    wait_gate = stage.capacity.wait_until_available
+    first_send_budgets: list[tuple[float, float]] = []
+
+    async def hold_cleanup() -> None:
+        try:
+            await wait_gate()
+        finally:
+            cleaning.set()
+            await finish.wait()
+
+    def first_permit(*args: object) -> str:
+        budget = consume_initial_rate_budget(stage.rate)
+        assert budget is not None
+        first_send_budgets.append((budget.remaining_seconds, budget.waited_seconds))
+        return "accepted"
+
+    monkeypatch.setattr(stage.capacity, "wait_until_available", hold_cleanup)
+    stage.adapter.complete_text_prepared.side_effect = first_permit
+    baseline = asyncio.all_tasks()
+    async with (
+        stage.capacity.lease() as held_stage,
+        public.capacity.lease() as held_public,
+        running(router) as task,
+    ):
+        try:
+            await until(task, lambda: len(clock.sleepers) == 2)
+            await clock.advance_to(1)
+            await held_public.release()
+            await cleaning.wait()
+            await clock.advance_to(cleanup_at)
+            await held_stage.release()
+        finally:
+            finish.set()
+        if cleanup_at > 2:
+            with pytest.raises(ExecutionFailure) as caught:
+                await task
+            assert caught.value.reason == "rate_limit_wait_timeout"
+            stage.adapter.complete_text_prepared.assert_not_awaited()
+            assert first_send_budgets == []
+        else:
+            assert await task == "accepted"
+            assert first_send_budgets == [(2 - cleanup_at, cleanup_at)]
+    public.adapter.complete_text_prepared.assert_not_awaited()
+    assert stage.capacity.in_use == public.capacity.in_use == 0
+    assert not clock.sleepers and asyncio.all_tasks() == baseline
 
 
 @pytest.mark.parametrize("wake_at", [2, 4])
