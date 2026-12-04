@@ -5,7 +5,6 @@ from collections.abc import Mapping, Sequence
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, OAResolution
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
@@ -29,6 +28,7 @@ from tests.support.fakes import (
     FakeURLFetchProvider,
     pooled_web,
 )
+from tests.support.llm_stages import make_llm_stages
 
 
 class _AcceptanceLLMClient:
@@ -155,7 +155,7 @@ class AcceptanceRuntime:
         clean = LLMInvocation("llm", "clean-model", {})
         focus = LLMInvocation("llm", "focus-model", {})
         search = LLMInvocation("llm", "search-model", {})
-        stages = LLMStages(
+        stages = make_llm_stages(
             {"llm": client},
             judge=judge,
             safety=safety,
@@ -247,7 +247,7 @@ class DebugAcceptanceRuntime:
             ],
         )
         invocation = LLMInvocation("judge", "judge-model", {})
-        stages = LLMStages(
+        stages = make_llm_stages(
             {"judge": _DebugAcceptanceLLMClient()},
             judge=invocation,
             safety=invocation,
@@ -332,7 +332,7 @@ class FilteringAcceptanceRuntime:
             for name in ("openai_main", "deepseek_main", "azure_main", "fetch_only")
         }
         fallback = LLMInvocation("fetch_only", "global-model")
-        stages = LLMStages(
+        stages = make_llm_stages(
             self.llm_clients,
             judge=fallback,
             safety=fallback,

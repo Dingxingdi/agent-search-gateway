@@ -56,7 +56,7 @@ def _config(key: str) -> ResolvedConfig:
                     "credentials": [{"api_url": "https://llm.invalid", "api_key_env": "UNUSED"}],
                 }
             },
-            "global_default_llm": {"provider": "unused", "model": "unused"},
+            "fetch_llm": {"providers": [{"provider": "unused", "model": "unused"}]},
             "retry": {
                 "max_attempts": 2,
                 "base_delay_seconds": 0.25,

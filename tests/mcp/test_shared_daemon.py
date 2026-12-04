@@ -79,8 +79,9 @@ async def web_daemon(mcp_home: Path) -> AsyncIterator[tuple[RuntimePaths, list[s
                     "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://llm.test"}],
                 },
             },
-            "global_default_llm": {"provider": "chat", "model": "default"},
-            "fetch_llm": {stage: {"model": stage} for stage in _STAGES},
+            "fetch_llm": {
+                stage: {"providers": [{"provider": "chat", "model": stage}]} for stage in _STAGES
+            },
             "retry": {"max_attempts": 1},
         },
         build_default_registry(),

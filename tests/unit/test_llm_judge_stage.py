@@ -1,9 +1,10 @@
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.llm.stages import LLMStages, cheap_check
+from agent_search_gateway.llm.stages import cheap_check
 from agent_search_gateway.models import LLMInvocation, StageDecision
 from tests.support.fakes import FakeLLMClient
+from tests.support.llm_stages import make_llm_stages
 
 
 async def test_judge_distinguishes_semantic_rejection_from_execution_failure() -> None:
@@ -13,7 +14,7 @@ async def test_judge_distinguishes_semantic_rejection_from_execution_failure() -
 
     invocation = LLMInvocation("judge-provider", "judge-model", {"temperature": 0})
     client = FakeLLMClient("judge-provider", json_result={"ok": False, "reason": "not body"})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge-provider": client},
         judge=invocation,
         safety=invocation,

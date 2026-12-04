@@ -7,11 +7,11 @@ import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.llm.prompts import focus_summary_messages, judge_messages
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 
 
@@ -738,7 +738,7 @@ async def test_openai_stage_failures_keep_safe_stage_and_category(
             sleep=_no_sleep,
             logger=logger,
         )
-        stages = LLMStages(
+        stages = make_llm_stages(
             {"openai": client},
             judge=invocation,
             safety=invocation,

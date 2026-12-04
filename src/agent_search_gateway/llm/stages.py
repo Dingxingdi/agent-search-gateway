@@ -4,13 +4,22 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TypeVar
 
+from ..credential_pool import CredentialReservation
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
+from ..input_limits import PreparedInput
 from ..models import AgentInvocation, LLMInvocation, StageDecision
 from ..observability import elapsed_ms, log_event
-from ..providers.contracts import AgentTextRunner, ChatMessage, LLMClient
+from ..providers.contracts import (
+    AgentTextRunner,
+    ChatMessage,
+    LLMClient,
+    PreparedLLMClient,
+    ReservableLLMClient,
+)
 from ..providers.diagnostics import diagnostic_fields_from_failure
+from ..rate_limit import SelectionBudget
+from ..scheduler.llm import FetchLLMScheduler
 from .prompts import (
     content_clean_messages,
     focus_summary_messages,
@@ -20,7 +29,31 @@ from .prompts import (
     safety_messages,
 )
 
-T = TypeVar("T")
+
+async def _execute_json(
+    client: ReservableLLMClient,
+    invocation: LLMInvocation,
+    messages: Sequence[ChatMessage],
+    prepared: PreparedInput,
+    first: CredentialReservation[PreparedLLMClient],
+    budget: SelectionBudget,
+) -> Mapping[str, object]:
+    return await client.complete_json_reserved(
+        invocation, messages, prepared, first=first, budget=budget
+    )
+
+
+async def _execute_text(
+    client: ReservableLLMClient,
+    invocation: LLMInvocation,
+    messages: Sequence[ChatMessage],
+    prepared: PreparedInput,
+    first: CredentialReservation[PreparedLLMClient],
+    budget: SelectionBudget,
+) -> str:
+    return await client.complete_text_reserved(
+        invocation, messages, prepared, first=first, budget=budget
+    )
 
 
 def cheap_check(candidate: str) -> bool:
@@ -32,73 +65,55 @@ class LLMStages:
         self,
         clients: Mapping[str, LLMClient],
         *,
-        judge: LLMInvocation,
-        safety: LLMInvocation,
-        content_clean: LLMInvocation,
-        focus_summary: LLMInvocation,
+        fetch_scheduler: FetchLLMScheduler,
         agent_runners: Mapping[str, AgentTextRunner] | None = None,
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clients = dict(clients)
         self._agent_runners = dict(agent_runners or {})
-        self._judge = judge
-        self._safety = safety
-        self._content_clean = content_clean
-        self._focus_summary = focus_summary
+        self._fetch_scheduler = fetch_scheduler
         self._logger = logger or logging.getLogger(__name__)
         self._monotonic = monotonic
 
-    @property
-    def judge_provider(self) -> str:
-        return self._judge.provider
-
     async def judge(self, candidate: str) -> StageDecision:
-        return await self._run_decision_stage(
-            self._judge,
+        return await self._fetch_scheduler.run_stage(
             "judge",
+            judge_messages(candidate),
+            _execute_json,
+            self._parse_decision,
             input_chars=len(candidate),
-            operation=lambda: self._client(self._judge.provider).complete_json(
-                self._judge,
-                judge_messages(candidate),
-            ),
         )
 
     async def safety(self, content: str) -> StageDecision:
-        return await self._run_decision_stage(
-            self._safety,
+        return await self._fetch_scheduler.run_stage(
             "safety",
+            safety_messages(content),
+            _execute_json,
+            self._parse_decision,
             input_chars=len(content),
-            operation=lambda: self._client(self._safety.provider).complete_json(
-                self._safety,
-                safety_messages(content),
-            ),
         )
 
     async def content_clean(self, raw_content: str) -> str:
-        return await self._run_text_stage(
-            self._content_clean,
+        return await self._fetch_scheduler.run_stage(
             "content_clean",
+            content_clean_messages(raw_content),
+            _execute_text,
+            lambda text: self._require_non_empty(text, "content-clean"),
             input_chars=len(raw_content),
-            operation=lambda: self._client(self._content_clean.provider).complete_text(
-                self._content_clean,
-                content_clean_messages(raw_content),
-            ),
         )
 
     async def focus_summary(self, content: str, focus: str) -> str:
         normalized_focus = focus.strip()
         if not normalized_focus:
             raise ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "focus must be non-empty")
-        return await self._run_text_stage(
-            self._focus_summary,
+        return await self._fetch_scheduler.run_stage(
             "focus_summary",
+            focus_summary_messages(content, normalized_focus),
+            _execute_text,
+            lambda text: self._require_non_empty(text, "focus-summary"),
             input_chars=len(content),
             focus_chars=len(normalized_focus),
-            operation=lambda: self._client(self._focus_summary.provider).complete_text(
-                self._focus_summary,
-                focus_summary_messages(content, normalized_focus),
-            ),
         )
 
     async def llm_search_markdown(self, invocation: LLMInvocation, prompt: str) -> str:
@@ -149,36 +164,6 @@ class LLMStages:
                 ErrorCode.ALL_PROVIDERS_FAILED, "Agent returned empty text", reason="empty_response"
             )
         return text.strip()
-
-    async def _run_decision_stage(
-        self,
-        invocation: LLMInvocation,
-        stage: str,
-        *,
-        input_chars: int,
-        operation: Callable[[], Awaitable[Mapping[str, object]]],
-    ) -> StageDecision:
-        started = self._stage_started(invocation, stage, input_chars=input_chars)
-        try:
-            decision = self._parse_decision(await operation())
-        except asyncio.CancelledError:
-            self._stage_cancelled(invocation, stage, started)
-            raise
-        except Exception as exc:
-            self._stage_failed(invocation, stage, started, exc)
-            raise
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "llm_stage_completed",
-            provider=invocation.provider,
-            stage=stage,
-            model=invocation.model,
-            ok=decision.ok,
-            reason_present=bool(decision.reason),
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-        )
-        return decision
 
     async def _run_text_stage(
         self,

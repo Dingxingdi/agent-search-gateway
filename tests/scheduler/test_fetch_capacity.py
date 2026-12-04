@@ -11,7 +11,6 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import FetchOutcome, LLMInvocation, RetryPolicy
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpJsonExecutor
@@ -21,6 +20,7 @@ from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.fakes import pooled_web
+from tests.support.llm_stages import make_llm_stages
 
 
 class _AlwaysAcceptJudge:
@@ -74,7 +74,7 @@ def _scheduler(
     rates: dict[str, RateGate] | None = None,
 ) -> FetchScheduler:
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": _AlwaysAcceptJudge()},
         judge=invocation,
         safety=invocation,
@@ -531,7 +531,7 @@ async def test_fetch_uses_first_logical_provider_with_ready_credential(both_bloc
         )
     )
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": _AlwaysAcceptJudge()},
         judge=invocation,
         safety=invocation,
@@ -604,7 +604,7 @@ async def test_late_pool_timeout_survives_cancellation_during_waiter_cleanup() -
     )
     later = pooled_web(other, rate=rates["b"], monotonic=clock.monotonic, sleep=clock.sleep)
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": _AlwaysAcceptJudge()},
         judge=invocation,
         safety=invocation,

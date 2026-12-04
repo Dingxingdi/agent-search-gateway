@@ -89,7 +89,7 @@ For example, the template sets `[web_providers.zhihu] use_proxy = false` and lea
 
 ### Credential pools, provider limits and input sizes
 
-Each enabled or referenced Web, academic, OA and LLM provider uses a `credentials` array, even when authentication is not required. Keep capability switches, `use_proxy`, and provider-specific shared request options at the logical provider level. LLM aliases also keep `protocol` and `api_endpoint`; invocation and model settings remain in `[global_default_llm]`, `[[search_llm.providers]]`, and `[fetch_llm]` or its stage tables. TinyFish's two endpoint URLs belong to each credential. Bright Data's `search_zone` and `fetch_zone` may be shared provider defaults and overridden per credential. Put endpoint URLs, authentication environment references, and limits in each credential entry. For example, edit the existing Tavily configuration to use two members:
+Each enabled or referenced Web, academic, OA and LLM provider uses a `credentials` array, even when authentication is not required. Keep capability switches, `use_proxy`, and provider-specific shared request options at the logical provider level. LLM aliases also keep `protocol` and `api_endpoint`. Configure each invocation in `[[search_llm.providers]]`, `[[fetch_llm.providers]]`, or `[[fetch_llm.<stage>.providers]]`. TinyFish's two endpoint URLs belong to each credential. Bright Data's `search_zone` and `fetch_zone` may be shared provider defaults and overridden per credential. Put endpoint URLs, authentication environment references, and limits in each credential entry. For example, edit the existing Tavily configuration to use two members:
 
 ```toml
 [web_providers.tavily]
@@ -473,6 +473,129 @@ Selection lasts for one request; the next command without flags uses the full co
 
 For a smoke test, start the daemon with `--debug` and correlate the result filename's request ID with the search-stage provider/model events. Only the selected search pipelines should execute; legitimate OA enrichment events may name other services. Successful search stdout remains only the absolute result-file path.
 
+### Fetch LLM configuration migration
+
+The `llm_providers.<alias>` definitions and their ordered `credentials` arrays stay unchanged. In each LLM invocation, `provider` is that exact alias, `model` is required, and `extra_body` is optional with default `{}`. Each invocation is complete: fields are never inherited or merged from a public invocation, another stage, or a Search entry. Preserve the old **resolved** provider, model and complete extra body when migrating; copying only an old stage override can change its meaning.
+
+Fetch has an ordered public array, `[[fetch_llm.providers]]`, and four independent ordered stage arrays: `[[fetch_llm.judge.providers]]`, `[[fetch_llm.safety.providers]]`, `[[fetch_llm.content_clean.providers]]` and `[[fetch_llm.focus_summary.providers]]`. Selection first considers currently ready stage candidates, then ready unshadowed public candidates. If stage candidates are temporarily limited while a public candidate is ready, the public candidate runs immediately; the scheduler waits only when all remaining candidates are temporarily unavailable. Either pool may be omitted or empty, but each of the four stages must have at least one effective candidate.
+
+Each pool has its own `provider_strategy`: `round_robin` (default) rotates the starting position across selections, while `fill_first` scans from the first entry each time. Both skip currently unavailable candidates. A stage's strategy does not inherit the public strategy. All four stages share the public pool's cursor; each stage has its own cursor. Identity is the exact case-sensitive `(provider, model)` pair, ignoring `extra_body`. Repeating an identity within one pool is a configuration error. A stage entry shadows the same public identity for the entire stage call, even after the stage entry fails, is blocked, or times out; different extra bodies do not make the public copy a fallback.
+
+Only one invocation is active at a time within a stage call. Its existing HTTP/protocol retries and complete credential fallback run before a different invocation is tried. A terminal dependency execution failure or expected stage-output validation failure can select another candidate with the same original input; independent stage calls can run concurrently. An alias's physical credential pool and rate/capacity gates remain shared across models, stages and Search. This adds no global concurrency cap, overall deadline, health history or cooldown.
+
+A valid Judge/Safety `ok=false` is final for that LLM stage and does not ask another model to reconsider it. Local input/configuration/preflight errors, unexpected exceptions and cancellation propagate directly without model fallback. Exhaustion and cancellation preserve the existing URL-state and public-error boundaries: completed stages are not rerun, uncommitted content is not substituted, Safety is not bypassed, and a failed Focus Summary does not return the full body as a fallback.
+
+The two alternatives below start from these **old resolved invocations**, after the old configuration's inheritance has already been applied. This table records the migration input, not a configuration to start:
+
+| Old resolved invocation | Provider alias | Model | Complete extra body |
+|---|---|---|---|
+| Global default | `openai_main` | `gpt-4o-mini` | `{ temperature = 0 }` |
+| Judge | `openai_review` | `gpt-4o` | `{ temperature = 0.1 }` |
+| Safety | `openai_main` | `gpt-4o-mini` | `{ temperature = 0 }` |
+| Content Clean | `openai_main` | `gpt-4o` | `{ temperature = 0.2 }` |
+| Focus Summary | `openai_main` | `gpt-4o-mini` | `{ temperature = 0 }` |
+
+Each following block is a complete minimal new configuration with every referenced alias and credential defined. The names `MIGRATION_MAIN_API_KEY` and `MIGRATION_REVIEW_API_KEY` refer to environment variables, never literal credentials. For offline resolver/Doctor validation, supply a synthetic environment mapping such as `{"MIGRATION_MAIN_API_KEY": "synthetic-main", "MIGRATION_REVIEW_API_KEY": "synthetic-review"}`; the documentation tests do so without sending upstream requests. For actual use, set these variables to your own credentials and choose models supported by those accounts. Doctor validates the configuration and credentials locally; it does not probe model access or guarantee fallback availability.
+
+#### Migration A: Keep a public fallback
+
+Move the old resolved global invocation to the public pool and expand the Judge and Content Clean differences into full stage entries. Safety and Focus Summary use the public pool directly. Judge and Content Clean now also have a real lower-priority public fallback, which changes their previous fixed-invocation behavior. Public `fill_first` and Judge's omitted/default `round_robin` demonstrate independent strategies; Content Clean explicitly chooses its own `fill_first`.
+
+```toml
+[llm_providers.openai_main]
+protocol = "openai"
+api_endpoint = "chat_completions"
+
+[[llm_providers.openai_main.credentials]]
+api_url = "https://api.openai.com"
+api_key_env = "MIGRATION_MAIN_API_KEY"
+
+[llm_providers.openai_review]
+protocol = "openai"
+api_endpoint = "chat_completions"
+
+[[llm_providers.openai_review.credentials]]
+api_url = "https://api.openai.com"
+api_key_env = "MIGRATION_REVIEW_API_KEY"
+
+[fetch_llm]
+provider_strategy = "fill_first"
+
+[[fetch_llm.providers]]
+provider = "openai_main"
+model = "gpt-4o-mini"
+extra_body = { temperature = 0 }
+
+[[fetch_llm.judge.providers]]
+provider = "openai_review"
+model = "gpt-4o"
+extra_body = { temperature = 0.1 }
+
+[fetch_llm.content_clean]
+provider_strategy = "fill_first"
+
+[[fetch_llm.content_clean.providers]]
+provider = "openai_main"
+model = "gpt-4o"
+extra_body = { temperature = 0.2 }
+
+[[search_llm.providers]]
+provider = "openai_main"
+model = "gpt-4o-mini"
+# extra_body is omitted and resolves to {}, independently of Fetch.
+```
+
+#### Migration B: Preserve fixed stage invocations
+
+Omit the public pool entirely and copy each of the four old resolved invocations into its own stage pool. This preserves each stage's provider, model and complete extra body without introducing a public fallback. Each pool independently defaults to `round_robin`; with one candidate its strategy does not change the fixed invocation.
+
+```toml
+[llm_providers.openai_main]
+protocol = "openai"
+api_endpoint = "chat_completions"
+
+[[llm_providers.openai_main.credentials]]
+api_url = "https://api.openai.com"
+api_key_env = "MIGRATION_MAIN_API_KEY"
+
+[llm_providers.openai_review]
+protocol = "openai"
+api_endpoint = "chat_completions"
+
+[[llm_providers.openai_review.credentials]]
+api_url = "https://api.openai.com"
+api_key_env = "MIGRATION_REVIEW_API_KEY"
+
+[[fetch_llm.judge.providers]]
+provider = "openai_review"
+model = "gpt-4o"
+extra_body = { temperature = 0.1 }
+
+[[fetch_llm.safety.providers]]
+provider = "openai_main"
+model = "gpt-4o-mini"
+extra_body = { temperature = 0 }
+
+[[fetch_llm.content_clean.providers]]
+provider = "openai_main"
+model = "gpt-4o"
+extra_body = { temperature = 0.2 }
+
+[[fetch_llm.focus_summary.providers]]
+provider = "openai_main"
+model = "gpt-4o-mini"
+extra_body = { temperature = 0 }
+
+[[search_llm.providers]]
+provider = "openai_main"
+model = "gpt-4o-mini"
+# extra_body is omitted and resolves to {}, independently of Fetch.
+```
+
+Search entries also require explicit `provider` and `model`; omitted `extra_body` resolves to `{}`, as both examples demonstrate. Search does not inherit Fetch values or use Fetch failover. Its configured order, duplicate invocations, concurrent fan-out, request filters and partial-success behavior stay unchanged. An omitted Search configuration or `[search_llm]` with `providers = []` is legal and retains the existing no-search-provider behavior.
+
+Remove the `global_default_llm` table itself, including an empty table. Its presence is rejected, as are direct `provider`, `model` or `extra_body` fields on `fetch_llm` or any of its four stage tables, including mixed old/new configurations and empty values (or `None` in programmatically supplied configuration). Startup and Doctor diagnostics point to this migration section. They do not print credentials or complete extra-body values and never rewrite your configuration automatically. All referenced aliases and their credentials must pass the existing resolver validation; this does not broaden validation of unreferenced aliases. Agent invocation `model` remains optional and still uses the Harness default when omitted.
+
 ## Agent search
 
 Agent search uses the installed and authenticated Antigravity CLI (`agy`).
@@ -523,15 +646,15 @@ LLM provider aliases, even when their names match.
 | Invocation `provider` | Required string | Exact key in `agent_providers` |
 | Invocation `model` | Optional string | If present, nonempty; omission delegates to the Harness default |
 
-The four `fetch_llm` stages (judge, safety, content_clean, focus_summary) must still
-resolve through the existing explicit or inherited LLM configuration.
+Each of the four `fetch_llm` stages (judge, safety, content_clean, focus_summary)
+requires at least one invocation in its stage pool or the shared public pool.
 `search_llm` and `search_agent` are independently optional. Omit `search_agent`, or
 replace its entries with `[search_agent]` and `providers = []`, to disable Agent
 search. An Agent-only search setup still needs valid fetch LLM configuration.
 
 Install, authenticate, and choose a saved default model in Antigravity before use.
-The gateway does not install it, log in, discover models, or inherit a model from
-`global_default_llm`. `doctor` validates Agent configuration locally without
+The gateway does not install it, log in, or discover models. An Agent invocation
+with an omitted model uses the Harness default. `doctor` validates Agent configuration locally without
 checking executable availability, authentication, or model access.
 
 To pin a model, obtain its exact slug from your installed version's `agy models`

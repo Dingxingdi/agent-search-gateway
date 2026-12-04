@@ -15,7 +15,6 @@ from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, InputFailure
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import (
     AgentInvocation,
     ErrorResponse,
@@ -68,6 +67,7 @@ from tests.support.fakes import (
     FakeURLFetchProvider,
     pooled_web,
 )
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
 _DAEMON_TIMEOUT_SECONDS = 2.0
@@ -291,9 +291,8 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
             }
         },
-        "global_default_llm": {"provider": "chat", "model": "default"},
         "fetch_llm": {
-            stage: {"model": stage}
+            stage: {"providers": [{"provider": "chat", "model": stage}]}
             for stage in ("judge", "safety", "content_clean", "focus_summary")
         },
         "retry": {"max_attempts": 1},
@@ -443,7 +442,7 @@ async def test_fetch_singleflight_cancellation_stops_pending_attempt(
         else None
     )
     invocation = LLMInvocation("llm", "model")
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"llm": FakeLLMClient("llm")},
         judge=invocation,
         safety=invocation,
@@ -879,7 +878,7 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
             url, "Existing abstract", raw_content="Existing raw", content="Existing content"
         )
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": FakeLLMClient("judge")},
         judge=invocation,
         safety=invocation,
@@ -1004,7 +1003,7 @@ async def test_zhihu_cli_selection_deduplicates_both_branch_urls(
     )
     store = URLStore()
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": FakeLLMClient("judge")},
         judge=invocation,
         safety=invocation,
@@ -1104,7 +1103,7 @@ async def test_zhihu_terminal_event_matches_branch_outcomes(
     )
     store = URLStore()
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": FakeLLMClient("judge")},
         judge=invocation,
         safety=invocation,
@@ -1223,7 +1222,7 @@ async def test_yuanbao_summary_does_not_skip_url_fetch(tmp_path: Path) -> None:
 
     store = URLStore()
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": FakeLLMClient("judge")},
         judge=invocation,
         safety=invocation,
@@ -1289,7 +1288,7 @@ async def test_google_goto_is_unchanged_outside_keyword_ingestion(
     store = URLStore()
     invocation = LLMInvocation("llm", "model", {})
     markdown = paper_markdown(wrapper) if "paper" in kind else web_markdown(wrapper)
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"llm": FakeLLMClient("llm", text_result=markdown)},
         judge=invocation,
         safety=invocation,
@@ -1355,7 +1354,7 @@ class _NewWebWorkflow:
         self.store = URLStore()
         self.capacities = {name: CapacityGate(1), "tavily": CapacityGate(1)}
         self.llm = FakeLLMClient("llm", text_result=_NEW_WEB_BODY)
-        self.stages = LLMStages(
+        self.stages = make_llm_stages(
             {"llm": self.llm},
             judge=LLMInvocation("llm", "judge"),
             safety=LLMInvocation("llm", "safety"),

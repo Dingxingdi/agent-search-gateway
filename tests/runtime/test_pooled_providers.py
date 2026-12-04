@@ -1,26 +1,40 @@
 import asyncio
 import json
+import logging
+from collections.abc import Mapping, Sequence
 from unittest.mock import Mock, create_autospec
 
 import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.config import (
+    FetchLLMStage,
+    ResolvedLLMInvocationPool,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+)
+from agent_search_gateway.credential_pool import (
+    CredentialMember,
+    CredentialPool,
+    CredentialReservation,
+)
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.input_limits import PreparedInput
+from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput
+from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, OAResolution, RetryPolicy
+from agent_search_gateway.models import LLMInvocation, OAResolution, RetryPolicy, StageDecision
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import (
     AcademicSearchProvider,
+    ChatMessage,
     KeywordSearchHit,
     KeywordSearchProvider,
     LLMClient,
     OAResolver,
     PaperSearchHit,
     PreparedLLMClient,
+    ReservableLLMClient,
     URLFetchCandidate,
     WebAdapter,
 )
@@ -34,7 +48,11 @@ from agent_search_gateway.providers.pooled import (
 )
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
+from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
+from tests.scheduler.test_llm import execute_text
+from tests.support.controlled import ControlledProvider
+from tests.support.llm_stages import make_llm_stages
 
 
 @pytest.mark.parametrize("limit", ["capacity", "rate"])
@@ -108,6 +126,104 @@ async def test_web_fetch_consumes_first_reservation_and_budget() -> None:
             )
         assert result.raw_content == "A"
         assert gate.in_use == 0
+    finally:
+        await first.release()
+
+
+@pytest.mark.parametrize("mode, expected", [("text", "answer"), ("json", {"ok": True})])
+async def test_reserved_llm_call_consumes_first_reservation_and_same_budget(
+    mode: str, expected: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = logging.getLogger(__name__)
+    caplog.set_level(logging.DEBUG, logger=logger.name)
+    gate = CapacityGate(1, provider="logical", quota_kind="llm", logger=logger)
+    rate = RateGate(ResolvedRatePolicy((), 1.0))
+    budget = SelectionBudget(1.0)
+    budget.charge_wait(0.75)
+    invocation = LLMInvocation("logical", "model")
+    messages = [{"role": "user", "content": "question"}]
+    prepared = PreparedInput(b"{}", 2, False)
+
+    def complete(
+        actual_invocation: LLMInvocation,
+        actual_messages: Sequence[ChatMessage],
+        actual_prepared: PreparedInput,
+    ) -> object:
+        assert actual_invocation is invocation
+        assert actual_messages is messages
+        assert actual_prepared is prepared
+        assert gate.in_use == 1
+        assert consume_initial_rate_budget(rate) is budget
+        assert budget.remaining_seconds == 0.25
+        return expected
+
+    member = create_autospec(PreparedLLMClient, instance=True)
+    getattr(member, f"complete_{mode}_prepared").side_effect = complete
+    prepare = Mock(return_value=prepared)
+    pool = CredentialPool[PreparedLLMClient](
+        "llm", "logical", [CredentialMember(member, gate, rate)]
+    )
+    provider: ReservableLLMClient = PooledLLMClient(pool, prepare)
+    await provider.wait_available(budget)
+    first = await provider.try_reserve()
+    assert first is not None and gate.in_use == 1
+    try:
+        with pytest.raises(ExecutionFailure) as caught:
+            await provider.wait_available(SelectionBudget(0))
+        assert caught.value.reason == "rate_limit_wait_timeout"
+        body = provider.prepare_request(invocation, messages)
+        async with asyncio.timeout(2):
+            result = await getattr(provider, f"complete_{mode}_reserved")(
+                invocation, messages, body, first=first, budget=budget
+            )
+        assert result == expected
+        assert gate.in_use == 0
+        assert [getattr(record, "gateway_event", None) for record in caplog.records].count(
+            "quota_acquired"
+        ) == 1
+        prepare.assert_called_once_with(invocation, messages)
+    finally:
+        await first.release()
+
+
+@pytest.mark.parametrize("mode", ["text", "json"])
+async def test_reserved_llm_call_preserves_final_credential_failure(mode: str) -> None:
+    cause = ValueError("malformed upstream response")
+    failure = ExecutionFailure(
+        ErrorCode.PROTOCOL_ERROR,
+        "invalid response",
+        reason="invalid_shape",
+        diagnostics={"status": 200},
+    )
+    failure.__cause__ = cause
+    members = [create_autospec(PreparedLLMClient, instance=True) for _ in range(2)]
+    for member, error in zip(
+        members, [ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "first"), failure], strict=True
+    ):
+        getattr(member, f"complete_{mode}_prepared").side_effect = error
+    gates = [CapacityGate(1), CapacityGate(1)]
+    pool = CredentialPool[PreparedLLMClient](
+        "llm",
+        "logical",
+        [CredentialMember(m, g) for m, g in zip(members, gates, strict=True)],
+    )
+    provider = PooledLLMClient(pool, Mock(return_value=PreparedInput(b"{}", 2, False)))
+    first = await provider.try_reserve()
+    assert first is not None
+    try:
+        invocation = LLMInvocation("logical", "model")
+        messages = [{"role": "user", "content": "question"}]
+        prepared = provider.prepare_request(invocation, messages)
+        with pytest.raises(ExecutionFailure) as caught:
+            await getattr(provider, f"complete_{mode}_reserved")(
+                invocation, messages, prepared, first=first, budget=SelectionBudget(1)
+            )
+        assert caught.value is failure
+        assert caught.value.code is ErrorCode.PROTOCOL_ERROR
+        assert caught.value.reason == "invalid_shape"
+        assert caught.value.__cause__ is cause
+        assert caught.value.diagnostics == {"status": 200}
+        assert [gate.in_use for gate in gates] == [0, 0]
     finally:
         await first.release()
 
@@ -294,29 +410,504 @@ async def test_valyu_member_fallback_and_physical_retry(
 
 
 def _physical_client(
-    http: httpx.AsyncClient, host: str, *, request_body_bytes: int = 512
+    http: httpx.AsyncClient,
+    host: str,
+    *,
+    alias: str = "logical",
+    attempts: int = 1,
+    request_body_bytes: int = 512,
+    rate_gate: RateGate | None = None,
 ) -> OpenAIChatCompletionsClient:
-    policy = RetryPolicy(1, 0.01, 0.02, 1.0)
+    policy = RetryPolicy(attempts, 0.01, 0.02, 1.0)
     return OpenAIChatCompletionsClient(
-        name="logical",
+        name=alias,
         api_url=f"https://{host}.example.test",
-        secret=SecretValue("fixture"),
-        executor=HttpJsonExecutor(http, policy, provider_name="logical"),
+        secret=SecretValue(f"fixture-{host}"),
+        executor=HttpJsonExecutor(http, policy, provider_name=alias, rate_gate=rate_gate),
         retry_policy=policy,
         request_body_bytes=request_body_bytes,
     )
 
 
+def _alias_client(
+    http: httpx.AsyncClient,
+    alias: str,
+    *,
+    capacity: CapacityGate | None = None,
+    rate: RateGate | None = None,
+    request_body_bytes: int = 512,
+    timeout: float = 1,
+) -> PooledLLMClient:
+    adapter = _physical_client(
+        http, alias.lower(), alias=alias, rate_gate=rate, request_body_bytes=request_body_bytes
+    )
+    credentials = CredentialPool[PreparedLLMClient](
+        "llm",
+        alias,
+        [CredentialMember(adapter, capacity, rate)],
+        request_timeout_seconds=timeout,
+        error_code=ErrorCode.LLM_STAGE_FAILED,
+    )
+    return PooledLLMClient(credentials, adapter.prepare_request)
+
+
+def _window(permits: int) -> RateGate:
+    return RateGate(ResolvedRatePolicy((ResolvedRateWindow(permits, 60),)), monotonic=lambda: 0.0)
+
+
+class _HeldCompletion:
+    def __init__(self, model: str) -> None:
+        self.model = model
+        self.hold = ControlledProvider()
+        self.sent: list[tuple[str, str]] = []
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        self.sent.append((request.url.host, model))
+        if model == self.model:
+            await self.hold.run(model)
+        return _completion(model)
+
+
+async def _fetch_text(router: FetchLLMScheduler, stage: FetchLLMStage = "content_clean") -> str:
+    return await router.run_stage(stage, (), execute_text, str.strip, input_chars=0)
+
+
+async def test_fetch_pool_skips_alias_occupied_by_search_using_real_gate() -> None:
+    gate, rate_a, rate_b = CapacityGate(1), _window(2), _window(1)
+    upstream = _HeldCompletion("search")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.respond)) as http:
+        primary = _alias_client(http, "A", capacity=gate, rate=rate_a)
+        router = FetchLLMScheduler(
+            {"A": primary, "B": _alias_client(http, "B", rate=rate_b)},
+            stage_pools={
+                "content_clean": ResolvedLLMInvocationPool((LLMInvocation("A", "clean"),))
+            },
+            public_pool=ResolvedLLMInvocationPool((LLMInvocation("B", "backup"),)),
+            request_timeout_seconds=1,
+        )
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            search = group.create_task(primary.complete_text(LLMInvocation("A", "search"), ()))
+            await upstream.hold.entered.wait()
+            try:
+                assert await _fetch_text(router) == "backup"
+                assert gate.in_use == 1
+                assert rate_a.next_available_in_seconds() == 0
+                assert rate_b.next_available_in_seconds() == 60
+            finally:
+                upstream.hold.release.set()
+            assert await search == "search"
+            assert await _fetch_text(router) == "clean"
+        assert gate.in_use == 0
+        assert rate_a.next_available_in_seconds() == 60
+    assert upstream.sent == [
+        ("a.example.test", "search"),
+        ("b.example.test", "backup"),
+        ("a.example.test", "clean"),
+    ]
+
+
+async def test_fetch_holds_shared_alias_while_search_keeps_its_own_selection() -> None:
+    gate = CapacityGate(1)
+    upstream = _HeldCompletion("stage-a")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.respond)) as http:
+        primary = _alias_client(http, "A", capacity=gate, timeout=0)
+        router = FetchLLMScheduler(
+            {"A": primary, "B": _alias_client(http, "B")},
+            stage_pools={},
+            public_pool=ResolvedLLMInvocationPool(
+                (LLMInvocation("A", "stage-a"), LLMInvocation("B", "stage-b"))
+            ),
+            request_timeout_seconds=1,
+        )
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            fetch = group.create_task(_fetch_text(router))
+            await upstream.hold.entered.wait()
+            try:
+                with pytest.raises(ExecutionFailure) as caught:
+                    await primary.complete_text(LLMInvocation("A", "search"), ())
+                assert (caught.value.code, caught.value.reason) == (
+                    ErrorCode.LLM_STAGE_FAILED,
+                    "rate_limit_wait_timeout",
+                )
+                assert upstream.sent == [("a.example.test", "stage-a")]
+            finally:
+                upstream.hold.release.set()
+            assert await fetch == "stage-a"
+            assert await primary.complete_text(LLMInvocation("A", "search"), ()) == "search"
+            assert await _fetch_text(router, "focus_summary") == "stage-b"
+    assert upstream.sent == [
+        ("a.example.test", "stage-a"),
+        ("a.example.test", "search"),
+        ("b.example.test", "stage-b"),
+    ]
+
+
+@pytest.mark.parametrize("limited", [True, False], ids=["shared-cap", "unlimited"])
+async def test_models_across_stage_and_public_use_same_alias_capacity(limited: bool) -> None:
+    upstream = _HeldCompletion("stage-model")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.respond)) as http:
+        primary = _alias_client(http, "A", capacity=CapacityGate(1) if limited else None)
+        router = FetchLLMScheduler(
+            {"A": primary, "B": _alias_client(http, "B")},
+            stage_pools={
+                "content_clean": ResolvedLLMInvocationPool((LLMInvocation("A", "stage-model"),))
+            },
+            public_pool=ResolvedLLMInvocationPool(
+                (LLMInvocation("A", "public-model"), LLMInvocation("B", "backup")), "fill_first"
+            ),
+            request_timeout_seconds=1,
+        )
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            clean = group.create_task(_fetch_text(router))
+            await upstream.hold.entered.wait()
+            try:
+                assert await _fetch_text(router, "focus_summary") == (
+                    "backup" if limited else "public-model"
+                )
+                assert not clean.done()
+            finally:
+                upstream.hold.release.set()
+            assert await clean == "stage-model"
+            assert await _fetch_text(router, "focus_summary") == "public-model"
+    assert upstream.sent == [
+        ("a.example.test", "stage-model"),
+        ("b.example.test", "backup") if limited else ("a.example.test", "public-model"),
+        ("a.example.test", "public-model"),
+    ]
+
+
+@pytest.mark.parametrize("backup_cap", [640, 4096], ids=["truncated", "full"])
+async def test_fallback_prepares_original_focus_messages_for_each_invocation(
+    backup_cap: int,
+) -> None:
+    body, focus = "資料🌍" * 100, "哪些地区？"
+    messages = focus_summary_messages(body, focus)
+    primary = LLMInvocation("A", "primary-" * 10, {"vendor_padding": "x" * 72})
+    backup = LLMInvocation("B", "b", {"temperature": 0.2})
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return (
+            httpx.Response(404) if request.url.host == "a.example.test" else _completion("summary")
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        router = FetchLLMScheduler(
+            {
+                "A": _alias_client(http, "A", request_body_bytes=512),
+                "B": _alias_client(http, "B", request_body_bytes=backup_cap),
+            },
+            public_pool=ResolvedLLMInvocationPool((backup,)),
+            stage_pools={"focus_summary": ResolvedLLMInvocationPool((primary,))},
+            request_timeout_seconds=1,
+        )
+        assert (
+            await router.run_stage(
+                "focus_summary",
+                messages,
+                execute_text,
+                str.strip,
+                input_chars=len(body),
+                focus_chars=len(focus),
+            )
+            == "summary"
+        )
+    a, b = sent
+    assert (a.url.host, b.url.host) == ("a.example.test", "b.example.test")
+    assert len(a.content) <= 512 and len(b.content) <= backup_cap
+    contents = []
+    for request, invocation in ((a, primary), (b, backup)):
+        payload = json.loads(request.content.decode("utf-8"))
+        system, user = payload.pop("messages")
+        assert payload == {"model": invocation.model, **invocation.extra_body}
+        assert system == messages[0]
+        assert user["role"] == "user"
+        prefix = f"Focus: {focus}\n\nPage content:\n"
+        assert user["content"].startswith(prefix)
+        contents.append(user["content"].removeprefix(prefix))
+    short, long = contents
+    assert TRUNCATION_MARKER in short
+    assert len(short.encode()) < len(long.encode())
+    if backup_cap == 640:
+        head, tail = long.split(TRUNCATION_MARKER)
+        assert head and tail and body.startswith(head) and body.endswith(tail)
+    else:
+        assert long == body
+
+
+async def test_unsent_fetch_does_not_spend_a_real_permit() -> None:
+    gate, rate = CapacityGate(1), _window(1)
+
+    def unexpected_send(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Unexpected request to {request.url.host}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_send)) as http:
+        client = _alias_client(http, "A", capacity=gate, rate=rate)
+        router = FetchLLMScheduler(
+            {"A": client},
+            public_pool=ResolvedLLMInvocationPool((LLMInvocation("A", "oversize" * 100),)),
+            stage_pools={},
+            request_timeout_seconds=0,
+        )
+        async with gate.lease():
+            with pytest.raises(ExecutionFailure) as blocked:
+                await _fetch_text(router)
+            assert blocked.value.reason == "rate_limit_wait_timeout"
+            assert rate.next_available_in_seconds() == 0
+        with pytest.raises(ExecutionFailure, match="input_budget_unfit"):
+            await _fetch_text(router)
+        assert gate.in_use == 0 and rate.next_available_in_seconds() == 0
+
+
+async def test_cancelling_fetch_after_send_releases_capacity_and_preserves_rate_charge() -> None:
+    gate, rate = CapacityGate(1), _window(1)
+    upstream = _HeldCompletion("clean")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.respond)) as http:
+        router = FetchLLMScheduler(
+            {
+                "A": _alias_client(http, "A", capacity=gate, rate=rate),
+                "B": _alias_client(http, "B"),
+            },
+            public_pool=ResolvedLLMInvocationPool((LLMInvocation("B", "backup"),)),
+            stage_pools={
+                "content_clean": ResolvedLLMInvocationPool((LLMInvocation("A", "clean"),))
+            },
+            request_timeout_seconds=1,
+        )
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            fetch = group.create_task(_fetch_text(router))
+            await upstream.hold.entered.wait()
+            assert gate.in_use == 1 and rate.next_available_in_seconds() == 60
+            fetch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await fetch
+        assert gate.in_use == 0 and rate.next_available_in_seconds() == 60
+        assert upstream.sent == [("a.example.test", "clean")]
+        assert await _fetch_text(router) == "backup"
+    assert upstream.sent == [("a.example.test", "clean"), ("b.example.test", "backup")]
+
+
+def _decision_router(
+    http: httpx.AsyncClient,
+    gates: Mapping[str, CapacityGate],
+    rates: Mapping[str, RateGate] | None = None,
+) -> FetchLLMScheduler:
+    clients = {}
+    rates = rates or {}
+    for alias, hosts in (("A", ("a1", "a2")), ("B", ("b1",))):
+        physical = [
+            _physical_client(http, host, alias=alias, attempts=2, rate_gate=rates.get(host))
+            for host in hosts
+        ]
+        pool = CredentialPool[PreparedLLMClient](
+            "llm",
+            alias,
+            [
+                CredentialMember(c, gates[h], rates.get(h))
+                for c, h in zip(physical, hosts, strict=True)
+            ],
+            strategy="fill_first",
+        )
+        clients[alias] = PooledLLMClient(pool, physical[0].prepare_request)
+    stage_pool = ResolvedLLMInvocationPool((LLMInvocation("A", "primary"),))
+    return FetchLLMScheduler(
+        clients,
+        public_pool=ResolvedLLMInvocationPool((LLMInvocation("B", "backup"),)),
+        stage_pools={"judge": stage_pool, "safety": stage_pool},
+        request_timeout_seconds=1,
+    )
+
+
+async def _execute_json(
+    client: ReservableLLMClient,
+    invocation: LLMInvocation,
+    messages: Sequence[ChatMessage],
+    prepared: PreparedInput,
+    first: CredentialReservation[PreparedLLMClient],
+    budget: SelectionBudget,
+) -> Mapping[str, object]:
+    return await client.complete_json_reserved(
+        invocation, messages, prepared, first=first, budget=budget
+    )
+
+
+def _completion(content: str) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+
 @pytest.mark.parametrize(
-    "invalid, reason",
+    "failure, failures, expected",
     [
-        (LLMInvocation("other", "model"), "does not match"),
-        (LLMInvocation("logical", "model", {"messages": []}), "cannot override"),
-        (LLMInvocation("logical", "m" * 1024), "input_budget_unfit"),
+        (429, 1, ["a1", "a1"]),
+        ("transport_timeout", 1, ["a1", "a1"]),
+        (503, 1, ["a1", "a1"]),
+        (503, 2, ["a1", "a1", "a2"]),
+        (503, 4, ["a1", "a1", "a2", "a2", "b1"]),
+        (404, 2, ["a1", "a2", "b1"]),
+        ("envelope", 4, ["a1", "a1", "a2", "a2", "b1"]),
+        ("empty_content", 4, ["a1", "a1", "a2", "a2", "b1"]),
+        ("json_decode", 4, ["a1", "a1", "a2", "a2", "b1"]),
+        ("non_object", 4, ["a1", "a1", "a2", "a2", "b1"]),
     ],
 )
-async def test_llm_prepare_failure_never_selects_credential(
+async def test_decision_finishes_physical_retries_before_switching_candidate(
+    failure: int | str, failures: int, expected: list[str]
+) -> None:
+    calls = []
+    gates = {h: CapacityGate(1) for h in ("a1", "a2", "b1")}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        host = request.url.host.split(".")[0]
+        calls.append(host)
+        assert request.headers["Authorization"] == f"Bearer fixture-{host}"
+        assert json.loads(request.content)["model"] == ("backup" if host == "b1" else "primary")
+        assert gates[host].in_use == 1
+        if len(calls) > failures:
+            return _completion('{"ok":true}')
+        if isinstance(failure, int):
+            return httpx.Response(failure)
+        if failure == "transport_timeout":
+            raise httpx.ReadTimeout("upstream timeout", request=request)
+        if failure == "empty_content":
+            return _completion("   ")
+        if failure == "envelope":
+            return httpx.Response(200, json={"choices": []})
+        return _completion("[" if failure == "json_decode" else "[]")
+
+    # Each credential has exactly enough permits for its expected physical sends.
+    rates = {host: _window(max(1, expected.count(host))) for host in gates}
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http,
+        asyncio.timeout(2),
+    ):
+        router = _decision_router(http, gates, rates)
+        decision = await router.run_stage(
+            "judge", (), _execute_json, LLMStages._parse_decision, input_chars=0
+        )
+        assert decision.ok
+    assert calls == expected
+    for host, gate in rates.items():
+        assert gate.next_available_in_seconds() == (60 if host in expected else 0)
+
+
+async def test_newly_available_backup_does_not_preempt_active_credential_pool() -> None:
+    gates = {host: CapacityGate(1) for host in ("a1", "a2", "b1")}
+    entered, finish = asyncio.Event(), asyncio.Event()
+    sends = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        host = request.url.host.split(".")[0]
+        sends.append(host)
+        if host == "a1":
+            entered.set()
+            await finish.wait()
+            return httpx.Response(503)
+        return _completion('{"ok":true}')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        router = _decision_router(http, gates)
+        async with asyncio.timeout(2), gates["b1"].lease() as backup, asyncio.TaskGroup() as group:
+            fetch = group.create_task(
+                router.run_stage(
+                    "judge", (), _execute_json, LLMStages._parse_decision, input_chars=0
+                )
+            )
+            await entered.wait()
+            try:
+                await backup.release()
+                assert gates["a1"].in_use == 1 and gates["b1"].in_use == 0
+            finally:
+                finish.set()
+            assert (await fetch).ok
+    assert sends == ["a1", "a1", "a2"]
+    assert all(gate.in_use == 0 for gate in gates.values())
+
+
+@pytest.mark.parametrize("stage", ["judge", "safety"])
+@pytest.mark.parametrize(
+    "primary, accepted",
+    [
+        ({}, None),
+        ({"ok": "true"}, None),
+        ({"ok": 1}, None),
+        ({"ok": None}, None),
+        ({"ok": False, "reason": 1}, None),
+        ({"ok": True}, StageDecision(True, "")),
+        ({"ok": False, "reason": "  denied  "}, StageDecision(False, "denied")),
+    ],
+)
+async def test_decision_schema_validated_once_after_credential_release(
+    stage: FetchLLMStage, primary: dict[str, object], accepted: StageDecision | None
+) -> None:
+    calls = []
+    gates = {h: CapacityGate(1) for h in ("a1", "a2", "b1")}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        host = request.url.host.split(".")[0]
+        calls.append(host)
+        assert len(calls) <= 2
+        payload = {"ok": True, "reason": "backup"} if host == "b1" else primary
+        return _completion(json.dumps(payload))
+
+    def validate(payload: Mapping[str, object]) -> StageDecision:
+        assert all(gate.in_use == 0 for gate in gates.values())
+        return LLMStages._parse_decision(payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        router = _decision_router(http, gates)
+        result = await router.run_stage(stage, (), _execute_json, validate, input_chars=0)
+    assert result == (accepted if accepted is not None else StageDecision(True, "backup"))
+    assert calls == (["a1"] if accepted is not None else ["a1", "b1"])
+
+
+_INVALID_LLM_INVOCATIONS = [
+    (LLMInvocation("other", "model"), "does not match"),
+    (LLMInvocation("logical", "model", {"messages": []}), "cannot override"),
+    (LLMInvocation("logical", "m" * 1024), "input_budget_unfit"),
+]
+
+
+@pytest.mark.parametrize("invalid, reason", _INVALID_LLM_INVOCATIONS)
+async def test_reserved_llm_preflight_failure_leaves_permit_and_lease_available(
     invalid: LLMInvocation, reason: str
+) -> None:
+    gate = CapacityGate(1)
+    rate = RateGate(ResolvedRatePolicy((), 60.0), monotonic=lambda: 0.0)
+
+    def unexpected_send(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Unexpected request to {request.url.host}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_send)) as http:
+        client = _physical_client(http, "a", rate_gate=rate)
+        pool = CredentialPool[PreparedLLMClient](
+            "llm", "logical", [CredentialMember(client, gate, rate)]
+        )
+        provider = PooledLLMClient(pool, client.prepare_request)
+        first = await provider.try_reserve()
+        assert first is not None and gate.in_use == 1
+        try:
+            with pytest.raises(ExecutionFailure, match=reason) as caught:
+                provider.prepare_request(invalid, [{"role": "user", "content": "short"}])
+            assert caught.value.code is ErrorCode.LLM_STAGE_FAILED
+            assert rate.next_available_in_seconds() == 0
+        finally:
+            await first.release()
+        assert gate.in_use == 0
+        next_reservation = await provider.try_reserve()
+        assert next_reservation is not None
+        await next_reservation.release()
+
+
+@pytest.mark.parametrize("operation", ["complete_text", "complete_json"])
+@pytest.mark.parametrize("invalid, reason", _INVALID_LLM_INVOCATIONS)
+async def test_llm_prepare_failure_never_selects_credential(
+    invalid: LLMInvocation, reason: str, operation: str
 ) -> None:
     hosts = []
     gates = [CapacityGate(1), CapacityGate(1)]
@@ -324,7 +915,7 @@ async def test_llm_prepare_failure_never_selects_credential(
     def respond(request: httpx.Request) -> httpx.Response:
         hosts.append(request.url.host)
         assert gates[0].in_use == 1
-        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         clients = [_physical_client(http, host) for host in ("a", "b")]
@@ -337,14 +928,15 @@ async def test_llm_prepare_failure_never_selects_credential(
         )
         provider = PooledLLMClient(pool, clients[0].prepare_request)
         messages = [{"role": "user", "content": "short"}]
+        complete = getattr(provider, operation)
         with pytest.raises(ExecutionFailure, match=reason) as caught:
-            await provider.complete_text(invalid, messages)
+            await complete(invalid, messages)
         assert caught.value.code is ErrorCode.LLM_STAGE_FAILED
         assert hosts == []
         assert [gate.max_observed_in_use for gate in gates] == [0, 0]
         async with asyncio.timeout(2):
-            value = await provider.complete_text(LLMInvocation("logical", "model"), messages)
-        assert value == "ok"
+            value = await complete(LLMInvocation("logical", "model"), messages)
+        assert value == ('{"ok":true}' if operation == "complete_text" else {"ok": True})
         assert hosts == ["a.example.test"]
         assert gates[0].in_use == 0
 
@@ -376,7 +968,7 @@ async def test_all_llm_stages_share_alias_pool_and_keep_model_selection() -> Non
             request_timeout_seconds=1,
         )
         provider = PooledLLMClient(pool, clients[0].prepare_request)
-        stages = LLMStages(
+        stages = make_llm_stages(
             {"logical": provider},
             judge=invocation("judge"),
             safety=invocation("safety"),

@@ -9,13 +9,13 @@ from agent_search_gateway.errors import (
     ExecutionFailure,
     InputFailure,
 )
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, URLStatus
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
+from tests.support.llm_stages import make_llm_stages
 
 
 class _CachedPathClient:
@@ -52,7 +52,7 @@ def _build(store: URLStore, client: _CachedPathClient) -> FetchOrchestrator:
     safety = LLMInvocation("llm", "safety-model", {})
     clean = LLMInvocation("llm", "clean-model", {})
     focus = LLMInvocation("llm", "focus-model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"llm": client},
         judge=judge,
         safety=safety,

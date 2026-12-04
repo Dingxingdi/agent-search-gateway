@@ -80,7 +80,8 @@ async def _gateway(
     config = _config(web)
     config["academic_providers"] = academic or {}
     config["fetch_llm"] = {
-        stage: {"model": stage} for stage in ("judge", "safety", "content_clean", "focus_summary")
+        stage: {"providers": [{"provider": "primary", "model": stage}]}
+        for stage in ("judge", "safety", "content_clean", "focus_summary")
     }
     stages: list[str] = []
 

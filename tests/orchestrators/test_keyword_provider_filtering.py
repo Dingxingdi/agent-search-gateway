@@ -7,7 +7,6 @@ import pytest
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
@@ -19,6 +18,7 @@ from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
 from tests.support.http import RecordingJsonExecutor
+from tests.support.llm_stages import make_llm_stages
 
 
 def _build(
@@ -27,7 +27,7 @@ def _build(
     store = URLStore()
     judge = LLMInvocation("judge_only", "review-model")
     client = FakeLLMClient("judge_only", json_result={"ok": True})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {client.name: client}, judge=judge, safety=judge, content_clean=judge, focus_summary=judge
     )
     gates = {p.name: CapacityGate(1) for p in providers}

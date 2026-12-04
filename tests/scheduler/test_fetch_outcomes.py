@@ -8,8 +8,8 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation
+from agent_search_gateway.observability import DiagnosticText
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
@@ -18,6 +18,7 @@ from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
 
@@ -57,7 +58,7 @@ def _scheduler(
     timeout: float = 30,
 ) -> FetchScheduler:
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": judge or _JudgeClient()},
         judge=invocation,
         safety=invocation,
@@ -139,7 +140,7 @@ async def test_fetch_scheduler_classifies_execution_semantic_and_accepted_outcom
 async def test_fetch_scheduler_attributes_judge_dependency_failure_and_stops_fallback() -> None:
     logger, stream = structured_test_logger("tests.fetch.judge-failure")
     invocation = LLMInvocation("judge", "judge-model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": _JudgeClient()},
         judge=invocation,
         safety=invocation,
@@ -166,7 +167,7 @@ async def test_fetch_scheduler_attributes_judge_dependency_failure_and_stops_fal
         "event=provider_failed" in line
         and "provider=first" in line
         and "failed_stage=judge" in line
-        and "dependency=judge" in line
+        and "dependency=fetch_llm.judge" in line
         for line in stream.getvalue().splitlines()
     )
 
@@ -174,7 +175,7 @@ async def test_fetch_scheduler_attributes_judge_dependency_failure_and_stops_fal
 async def test_fetch_scheduler_debug_events_cover_fallback_semantics_and_acceptance() -> None:
     logger, stream = structured_test_logger("tests.fetch.scheduler-events")
     invocation = LLMInvocation("judge", "judge-model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": _JudgeClient()},
         judge=invocation,
         safety=invocation,
@@ -360,13 +361,25 @@ async def test_semantic_fetch_rejection_completes_once_before_fallback(body: str
     assert "outcome=semantic_failure" in terminal
 
 
-async def test_judge_failure_keeps_diagnostics_and_public_failure_without_fallback() -> None:
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (ErrorCode.LLM_STAGE_FAILED, "timeout"),
+        (ErrorCode.PROTOCOL_ERROR, "timeout"),
+        (ErrorCode.PROTOCOL_ERROR, None),
+        (ErrorCode.PROTOCOL_ERROR, ""),
+    ],
+)
+async def test_judge_failure_keeps_diagnostics_and_public_failure_without_fallback(
+    code: ErrorCode,
+    reason: str | None,
+) -> None:
     logger, stream = structured_test_logger("tests.fetch.judge-terminal")
     invocation = LLMInvocation("judge", "judge-model", {})
     original = ExecutionFailure(
-        ErrorCode.LLM_STAGE_FAILED,
+        code,
         "PUBLIC_MESSAGE_SENTINEL",
-        reason="timeout",
+        reason=reason,
         diagnostics={
             "upstream_code": "judge_busy",
             "upstream_type": "capacity",
@@ -374,7 +387,7 @@ async def test_judge_failure_keeps_diagnostics_and_public_failure_without_fallba
             "stage": "OWNER_SENTINEL",
         },
     )
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": FakeLLMClient("judge", failure=original)},
         judge=invocation,
         safety=invocation,
@@ -393,7 +406,8 @@ async def test_judge_failure_keeps_diagnostics_and_public_failure_without_fallba
         await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
     assert caught.value.code == original.code
     assert caught.value.message == original.message
-    assert caught.value.reason == original.reason
+    expected_reason = reason or "judge_execution_failed"
+    assert caught.value.reason == expected_reason
     assert caught.value.__cause__ is original
     assert later.calls == []
     logged = stream.getvalue()
@@ -406,15 +420,20 @@ async def test_judge_failure_keeps_diagnostics_and_public_failure_without_fallba
             "provider=first",
             "stage=fetch",
             "failed_stage=judge",
-            "dependency=judge",
-            "reason=timeout",
+            "dependency=fetch_llm.judge",
+            f"reason={expected_reason}",
             "upstream_code=judge_busy",
             "upstream_type=capacity",
             "http_status=503",
         )
     )
     assert "upstream_status=" not in terminal[0]
-    assert caught.value.diagnostics
+    diagnostics = caught.value.diagnostics
+    assert set(diagnostics) == {"upstream_code", "upstream_type", "http_status"}
+    assert diagnostics["http_status"] == 503
+    for key, expected in (("upstream_code", "judge_busy"), ("upstream_type", "capacity")):
+        value = diagnostics[key]
+        assert isinstance(value, DiagnosticText) and value.text == expected
     assert "event=provider_completed " not in logged
     assert "event=provider_fallback " not in logged
     assert "SENTINEL" not in logged
@@ -441,7 +460,7 @@ async def test_fetch_cancellation_records_one_terminal_and_never_falls_back(phas
 
     logger, stream = structured_test_logger("tests.fetch.cancel-terminal")
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": BlockingJudge()},
         judge=invocation,
         safety=invocation,
@@ -474,7 +493,7 @@ async def test_fetch_cancellation_records_one_terminal_and_never_falls_back(phas
     assert "event=provider_completed " not in logged
     assert "event=provider_fallback " not in logged
     if phase == "judge":
-        assert "failed_stage=judge" in logged and "dependency=judge" in logged
+        assert "failed_stage=judge" in logged and "dependency=fetch_llm.judge" in logged
 
 
 async def test_unexpected_fetch_validation_error_logs_once_without_changing_propagation() -> None:
@@ -588,7 +607,7 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
         )
     )
     invocation = LLMInvocation("judge", "model", {})
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"judge": _JudgeClient()},
         judge=invocation,
         safety=invocation,

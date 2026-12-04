@@ -8,6 +8,10 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking LLM configuration change; next official release: v4.0.0.** Remove `global_default_llm` and direct Fetch invocation fields. Fetch now uses ordered public and per-stage `providers` arrays with independent `round_robin`/`fill_first` strategies, readiness-based stage priority and invocation failover after existing credential retries/fallback. Each LLM Fetch/Search invocation requires explicit provider/model; optional extra_body defaults to an empty table without inheritance or merging. Existing LLM provider/credential definitions and Search fan-out remain unchanged. Follow the [Fetch LLM configuration migration guide](README.md#fetch-llm-configuration-migration) to choose a real public fallback or preserve four fixed stage invocations without one. Old and mixed schemas are rejected; user configuration is never rewritten automatically.
+
 ## [3.3.0] - 2026-11-29
 
 ### Added

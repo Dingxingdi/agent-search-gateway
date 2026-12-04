@@ -399,32 +399,33 @@ api_url = "https://api.openai.com"
 api_key_env = "OPENAI_API_KEY"
 max_concurrency = 2
 
-[global_default_llm]
-provider = "openai_main"
-model = "gpt-4o-mini"
-extra_body = {}
-
+# Search requires explicit provider/model; extra_body may be omitted (defaults {}).
+# Search runs each selected entry, including duplicate provider/model pairs.
 [[search_llm.providers]]
 provider = "openai_main"
 model = "gpt-4o-mini"
 extra_body = {}
 
+# Public candidates serve judge, safety, content_clean and focus_summary.
+# Ready stage candidates take priority; ready public candidates are real fallback.
 [fetch_llm]
+provider_strategy = "round_robin"
+
+[[fetch_llm.providers]]
 provider = "openai_main"
 model = "gpt-4o-mini"
 extra_body = {}
 
-[fetch_llm.judge]
-extra_body = {}
-
-[fetch_llm.safety]
-extra_body = {}
-
-[fetch_llm.content_clean]
-extra_body = {}
-
-[fetch_llm.focus_summary]
-extra_body = {}
+# To prefer a stage-specific model, add a complete invocation; fields never merge:
+# [fetch_llm.judge]
+# provider_strategy = "fill_first"  # Independent of the public strategy.
+# [[fetch_llm.judge.providers]]
+# provider = "openai_main"
+# model = "gpt-4o"
+# extra_body = { temperature = 0 }  # Optional; omission means {}, not public values.
+# Each pool independently defaults to round_robin; fill_first scans from the start.
+# To preserve four fixed stage invocations, configure all four and omit public providers.
+# See README.md#fetch-llm-configuration-migration for two complete migration examples.
 
 # Agent and LLM search are independent; all four fetch_llm stages must still resolve.
 # Install/authenticate agy and select its saved default model before using Agent search.
@@ -446,7 +447,7 @@ pass_env = []             # Additional environment-variable names only.
 # to disable Agent search. Do not add a second entry just to demonstrate pinning.
 [[search_agent.providers]]
 provider = "antigravity_main"
-# Omit model to use the Harness default; it never inherits global_default_llm.
+# Omit model to use the Harness default.
 # model = "MODEL"         # Optional exact slug from your installed agy models.
 # Gateway --model filters configured entries; it cannot override an omitted model.
 

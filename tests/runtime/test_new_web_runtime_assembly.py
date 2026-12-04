@@ -109,9 +109,8 @@ def _config(web: dict[str, object]) -> dict[str, object]:
             }
             for name in ("primary", "secondary")
         },
-        "global_default_llm": {"provider": "primary", "model": "global"},
         "search_llm": {"providers": [{"provider": "secondary", "model": "search"}]},
-        "fetch_llm": {"judge": {}, "safety": {}, "content_clean": {}, "focus_summary": {}},
+        "fetch_llm": {"providers": [{"provider": "primary", "model": "global"}]},
         "retry": {"max_attempts": 1},
     }
 

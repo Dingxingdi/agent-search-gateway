@@ -6,6 +6,7 @@ from typing import cast
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.config import FetchLLMStage, ResolvedLLMInvocationPool
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, URLStatus
@@ -13,14 +14,16 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators import fetch as fetch_module
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
+from agent_search_gateway.providers.contracts import ChatMessage, LLMClient, URLFetchCandidate
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
-from tests.support.fakes import FakeURLFetchProvider, pooled_web
+from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
 from tests.support.http import RecordingJsonExecutor
+from tests.support.llm_stages import pooled_test_llm
 
 
 class _FlowClient:
@@ -32,6 +35,7 @@ class _FlowClient:
         self.clean_output = "cleaned body"
         self.focus_calls = 0
         self.calls: list[tuple[str, str]] = []
+        self.judge_inputs: list[tuple[ChatMessage, ...]] = []
         self._pauses: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
 
     def pause(self, model: str) -> tuple[asyncio.Event, asyncio.Event]:
@@ -53,6 +57,8 @@ class _FlowClient:
         messages: Sequence[ChatMessage],
     ) -> Mapping[str, object]:
         text = messages[-1]["content"]
+        if invocation.model == "judge-model":
+            self.judge_inputs.append(tuple(dict(message) for message in messages))
         await self._record_call(invocation.model, text)
         if invocation.model == self.fail_model:
             raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "decision transport")
@@ -81,31 +87,418 @@ class _FlowClient:
         return None
 
 
-def _flow_stages(client: _FlowClient) -> LLMStages:
-    judge = LLMInvocation("llm", "judge-model", {})
-    safety = LLMInvocation("llm", "safety-model", {})
-    clean = LLMInvocation("llm", "clean-model", {})
-    focus = LLMInvocation("llm", "focus-model", {})
-    return LLMStages(
-        {"llm": client},
-        judge=judge,
-        safety=safety,
-        content_clean=clean,
-        focus_summary=focus,
+def _flow_stages(client: _FlowClient, *backups: FakeLLMClient) -> LLMStages:
+    clients: dict[str, LLMClient] = {client.name: client}
+    clients.update({backup.name: backup for backup in backups})
+    models: dict[FetchLLMStage, str] = {
+        "judge": "judge-model",
+        "content_clean": "clean-model",
+        "safety": "safety-model",
+        "focus_summary": "focus-model",
+    }
+    scheduler = FetchLLMScheduler(
+        {name: pooled_test_llm(c) for name, c in clients.items()},
+        public_pool=ResolvedLLMInvocationPool(
+            tuple(LLMInvocation(c.name, "public-model", {}) for c in backups)
+        ),
+        stage_pools={
+            stage: ResolvedLLMInvocationPool((LLMInvocation(client.name, model, {}),))
+            for stage, model in models.items()
+        },
+        request_timeout_seconds=1,
     )
+    return LLMStages(clients, fetch_scheduler=scheduler)
 
 
 def _build(
     store: URLStore,
     client: _FlowClient,
     providers: list[FakeURLFetchProvider],
+    *backups: FakeLLMClient,
 ) -> FetchOrchestrator:
-    stages = _flow_stages(client)
+    stages = _flow_stages(client, *backups)
     scheduler = FetchScheduler(
         [pooled_web(p, CapacityGate(1)) for p in providers],
         stages,
     )
     return FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
+
+
+async def test_fresh_judge_fails_over_on_same_body_without_refetch() -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/fresh-judge")
+    assert store.admit(url, "known").status is URLStatus.NEED_FETCH
+    raw = "body from the first fetch provider"
+    first = FakeURLFetchProvider("web-a", URLFetchCandidate(raw_content=raw))
+    later = FakeURLFetchProvider("web-b")
+    primary = _FlowClient()
+    primary.fail_model = "judge-model"
+    backup = FakeLLMClient("public")
+    fetch = _build(store, primary, [first, later], backup)
+
+    assert await fetch.url_fetch(str(url)) == "cleaned body"
+
+    assert first.calls == [url] and later.calls == []
+    assert [model for model, _ in primary.calls] == ["judge-model", "clean-model", "safety-model"]
+    [(invocation, messages)] = backup.json_calls
+    assert invocation.provider == "public"
+    assert primary.judge_inputs == [messages]
+    assert messages[-1]["content"] == primary.calls[0][1]
+    assert primary.calls[0][1].endswith(raw) and primary.calls[1][1].endswith(raw)
+    assert primary.calls[2][1].endswith("cleaned body")
+    assert backup.text_calls == []
+    record = store.get(url)
+    assert record is not None
+    assert (record.status, record.raw_content, record.content) == (
+        URLStatus.READY,
+        raw,
+        "cleaned body",
+    )
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["fresh", "cached"])
+async def test_exhausted_judge_preserves_snapshot_and_retries_at_original_boundary(
+    cached: bool,
+) -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/judge-exhaustion")
+    raw = "cached raw" if cached else "first fetch raw"
+    snapshot = (
+        await store.admit_candidate(url, "known", raw_content=raw)
+        if cached
+        else store.admit(url, "known")
+    )
+    web = FakeURLFetchProvider("web-a", URLFetchCandidate(raw_content=raw))
+    later = FakeURLFetchProvider("web-b")
+    primary = _FlowClient()
+    primary.fail_model = "judge-model"
+    original = ExecutionFailure(
+        ErrorCode.PROTOCOL_ERROR,
+        "invalid reply",
+        reason="upstream_protocol_error",
+        diagnostics={"http_status": 502},
+    )
+    backup = FakeLLMClient("public", failure=original)
+    fetch = _build(store, primary, [web, later], backup)
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(str(url))
+    assert caught.value.__cause__ is original
+    if cached:
+        assert (caught.value.code, caught.value.message) == (
+            ErrorCode.LLM_STAGE_FAILED,
+            "Judge LLM stage failed",
+        )
+    else:
+        assert (caught.value.code, caught.value.message, caught.value.reason) == (
+            ErrorCode.PROTOCOL_ERROR,
+            original.message,
+            original.reason,
+        )
+        assert caught.value.diagnostics == {"http_status": 502}
+    assert store.get(url) is snapshot
+    assert (snapshot.status, snapshot.raw_content, snapshot.content) == (
+        (URLStatus.NEED_JUDGE, raw, "") if cached else (URLStatus.NEED_FETCH, "", "")
+    )
+    assert [m for m, _ in primary.calls] == ["judge-model"]
+    [(_, messages)] = backup.json_calls
+    assert messages[-1]["content"] == primary.calls[0][1]
+    assert primary.calls[0][1].endswith(raw)
+    assert web.calls == ([] if cached else [url])
+    assert later.calls == []
+
+    primary.fail_model = ""
+    web.result = URLFetchCandidate(raw_content="second fetch raw")
+    assert await fetch.url_fetch(str(url)) == "cleaned body"
+    resumed_raw = raw if cached else "second fetch raw"
+    assert [m for m, _ in primary.calls[1:]] == ["judge-model", "clean-model", "safety-model"]
+    assert primary.calls[1][1].endswith(resumed_raw)
+    assert web.calls == ([] if cached else [url, url])
+    assert later.calls == [] and len(backup.json_calls) == 1
+    final = store.get(url)
+    assert final is not None
+    assert (final.status, final.raw_content, final.content) == (
+        URLStatus.READY,
+        resumed_raw,
+        "cleaned body",
+    )
+
+
+@pytest.mark.parametrize("content", ["", "cached clean"])
+async def test_cached_judge_backup_commits_original_pair_before_next_stage(content: str) -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/cached-judge")
+    await store.admit_candidate(url, "known", raw_content="cached raw", content=content)
+    primary = _FlowClient()
+    primary.fail_model = "judge-model"
+    next_model = "safety-model" if content else "clean-model"
+    entered, release = primary.pause(next_model)
+    backup = FakeLLMClient("public")
+    web = FakeURLFetchProvider("web")
+    fetch = _build(store, primary, [web], backup)
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(fetch.url_fetch(str(url)))
+        await entered.wait()
+        record = store.get(url)
+        assert record is not None
+        assert (record.status, record.raw_content, record.content) == (
+            URLStatus.NEED_SAFETY if content else URLStatus.NEED_CLEAN,
+            "cached raw",
+            content,
+        )
+        release.set()
+        assert await task == (content or "cleaned body")
+    [(_, messages)] = backup.json_calls
+    assert messages[-1]["content"] == primary.calls[0][1]
+    assert primary.calls[0][1].endswith(content or "cached raw")
+    assert [m for m, _ in primary.calls] == (
+        ["judge-model", "safety-model"]
+        if content
+        else ["judge-model", "clean-model", "safety-model"]
+    )
+    assert web.calls == []
+
+
+@pytest.mark.parametrize(
+    ("second_outcome", "status"),
+    [
+        ("accept", URLStatus.READY),
+        ("reject", URLStatus.UNAVAILABLE),
+        ("failure", URLStatus.NEED_FETCH),
+    ],
+)
+async def test_fresh_judge_rejection_uses_next_web_body(
+    second_outcome: str, status: URLStatus
+) -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/web-fallback")
+    store.admit(url, "known")
+    first = FakeURLFetchProvider("web-a", URLFetchCandidate(raw_content="rejected first body"))
+    second = FakeURLFetchProvider("web-b", URLFetchCandidate(raw_content="second body"))
+    third = FakeURLFetchProvider("web-c")
+    primary = _FlowClient()
+    primary.fail_model = "judge-model"
+
+    class WebBodyJudge(FakeLLMClient):
+        async def complete_json(
+            self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+        ) -> Mapping[str, object]:
+            decision = await super().complete_json(invocation, messages)
+            if messages[-1]["content"].endswith("second body"):
+                if second_outcome == "failure":
+                    raise ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "second Judge failed")
+                return {"ok": second_outcome == "accept", "reason": "judged second body"}
+            return decision
+
+    backup = WebBodyJudge("public", json_result={"ok": False, "reason": "rejected"})
+    providers = [first, second] if second_outcome == "reject" else [first, second, third]
+    fetch = _build(store, primary, providers, backup)
+
+    if second_outcome == "failure":
+        with pytest.raises(ExecutionFailure) as caught:
+            await fetch.url_fetch(str(url))
+        assert (caught.value.code, caught.value.message, caught.value.reason) == (
+            ErrorCode.PROTOCOL_ERROR,
+            "second Judge failed",
+            "judge_execution_failed",
+        )
+    else:
+        assert await fetch.url_fetch(str(url)) == (
+            "cleaned body" if second_outcome == "accept" else UNAVAILABLE_MESSAGE
+        )
+    record = store.get(url)
+    assert record is not None and record.status is status
+    assert (record.raw_content, record.content) == (
+        ("second body", "cleaned body") if status is URLStatus.READY else ("", "")
+    )
+    assert first.calls == [url] and second.calls == [url] and third.calls == []
+    expected_stages = ["judge-model", "judge-model"]
+    if status is URLStatus.READY:
+        expected_stages.extend(["clean-model", "safety-model"])
+    assert [model for model, _ in primary.calls] == expected_stages
+    prompts = [messages[-1]["content"] for _, messages in backup.json_calls]
+    assert prompts == [text for _, text in primary.calls[:2]]
+    assert prompts[0].endswith("rejected first body") and prompts[1].endswith("second body")
+
+
+async def test_clean_backup_commits_once_before_safety() -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/clean-backup")
+    store.admit(url, "known")
+    web = FakeURLFetchProvider("web", URLFetchCandidate(raw_content="original raw"))
+    primary = _FlowClient()
+    primary.fail_model = "clean-model"
+    entered, release = primary.pause("safety-model")
+    backup = FakeLLMClient("public", text_result="public cleaned body")
+    fetch = _build(store, primary, [web], backup)
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(fetch.url_fetch(str(url)))
+        await entered.wait()
+        record = store.get(url)
+        assert record is not None
+        assert (record.status, record.raw_content, record.content) == (
+            URLStatus.NEED_SAFETY,
+            "original raw",
+            "public cleaned body",
+        )
+        release.set()
+        assert await task == "public cleaned body"
+    assert [m for m, _ in primary.calls] == ["judge-model", "clean-model", "safety-model"]
+    [(_, messages)] = backup.text_calls
+    assert messages[-1]["content"] == primary.calls[1][1]
+    assert primary.calls[1][1].endswith("original raw")
+    assert primary.calls[2][1].endswith("public cleaned body")
+    assert backup.json_calls == [] and web.calls == [url]
+
+
+@pytest.mark.parametrize("ok", [True, False])
+async def test_safety_backup_decision_is_final_and_cached(ok: bool) -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/safety-backup")
+    await store.admit_candidate(url, "known", raw_content="accepted raw")
+    primary = _FlowClient()
+    primary.fail_model = "safety-model"
+    backup = FakeLLMClient("public", json_result={"ok": ok, "reason": "judgment"})
+    spare = FakeLLMClient("spare")
+    web = FakeURLFetchProvider("web")
+    fetch = _build(store, primary, [web], backup, spare)
+
+    expected = "cleaned body" if ok else UNAVAILABLE_MESSAGE
+    assert await fetch.url_fetch(str(url)) == expected
+    record = store.get(url)
+    assert record is not None
+    assert (record.status, record.raw_content, record.content) == (
+        URLStatus.READY if ok else URLStatus.UNAVAILABLE,
+        "accepted raw",
+        "cleaned body",
+    )
+    assert await fetch.url_fetch(str(url), None if ok else "focus") == expected
+    assert store.get(url) is record
+    assert [m for m, _ in primary.calls] == ["judge-model", "clean-model", "safety-model"]
+    [(_, messages)] = backup.json_calls
+    assert messages[-1]["content"] == primary.calls[-1][1]
+    assert primary.calls[-1][1].endswith("cleaned body")
+    assert backup.text_calls == [] and spare.json_calls == [] and spare.text_calls == []
+    assert web.calls == []
+
+
+@pytest.mark.parametrize(
+    ("model", "pending", "content", "retry"),
+    [
+        ("clean-model", URLStatus.NEED_CLEAN, "", ["clean-model", "safety-model"]),
+        ("safety-model", URLStatus.NEED_SAFETY, "cleaned body", ["safety-model"]),
+    ],
+)
+async def test_exhausted_clean_or_safety_resumes_without_repeating_previous_stages(
+    model: str, pending: URLStatus, content: str, retry: list[str]
+) -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/stage-exhaustion")
+    store.admit(url, "known")
+    web = FakeURLFetchProvider("web", URLFetchCandidate(raw_content="raw page"))
+    primary = _FlowClient()
+    primary.fail_model = model
+    original = ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "invalid response")
+    backup = FakeLLMClient("public", failure=original)
+    fetch = _build(store, primary, [web], backup)
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(str(url))
+    assert caught.value.code is ErrorCode.LLM_STAGE_FAILED
+    assert caught.value.__cause__ is original
+    record = store.get(url)
+    assert record is not None
+    assert (record.status, record.raw_content, record.content) == (pending, "raw page", content)
+    assert [m for m, _ in primary.calls] == (
+        ["judge-model", "clean-model"]
+        if not content
+        else ["judge-model", "clean-model", "safety-model"]
+    )
+    [(_, messages)] = backup.text_calls + backup.json_calls
+    assert messages[-1]["content"] == primary.calls[-1][1]
+    assert primary.calls[-1][1].endswith(content or "raw page")
+
+    primary.calls.clear()
+    primary.fail_model = ""
+    assert await fetch.url_fetch(str(url)) == "cleaned body"
+    assert [m for m, _ in primary.calls] == retry
+    assert len(backup.text_calls) + len(backup.json_calls) == 1
+    assert web.calls == [url]
+    final = store.get(url)
+    assert final is not None and final.status is URLStatus.READY
+
+
+async def test_focus_exhaustion_and_later_backup_success_leave_ready_body_unchanged() -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/focus-backup")
+    store.admit(url, "known")
+    async with store.serialization(url):
+        store.accept_candidate(url, content="original ready body")
+        ready = store.mark_ready(url)
+    primary = _FlowClient()
+    primary.fail_model = "focus-model"
+    original = ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "invalid summary")
+    backup = FakeLLMClient("public", failure=original)
+    web = FakeURLFetchProvider("web")
+    fetch = _build(store, primary, [web], backup)
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(str(url), "pricing")
+    assert caught.value.code is ErrorCode.LLM_STAGE_FAILED and caught.value.__cause__ is original
+    assert store.get(url) is ready
+    assert await fetch.url_fetch(str(url)) == "original ready body"
+    assert len(primary.calls) == len(backup.text_calls) == 1
+
+    backup.failure = None
+    for summary in ("first summary", "second summary"):
+        backup.text_result = summary
+        assert await fetch.url_fetch(str(url), "pricing") == summary
+        assert store.get(url) is ready
+    prompts = [text for model, text in primary.calls if model == "focus-model"]
+    assert len(prompts) == len(primary.calls) == 3
+    assert prompts == [messages[-1]["content"] for _, messages in backup.text_calls]
+    assert all("pricing" in prompt and prompt.endswith("original ready body") for prompt in prompts)
+    assert web.calls == [] and backup.json_calls == []
+
+
+async def test_clean_programming_error_keeps_outer_wrapper_without_llm_fallback() -> None:
+    original = RuntimeError("unexpected clean implementation error")
+
+    class BrokenClean(_FlowClient):
+        async def complete_text(
+            self,
+            invocation: LLMInvocation,
+            messages: Sequence[ChatMessage],
+        ) -> str:
+            await self._record_call(invocation.model, messages[-1]["content"])
+            raise original
+
+    store = URLStore()
+    url = normalize_url("https://example.com/clean-error")
+    await store.admit_candidate(url, "known", raw_content="original raw")
+    primary = BrokenClean()
+    backup = FakeLLMClient("public")
+    web = FakeURLFetchProvider("web")
+    fetch = _build(store, primary, [web], backup)
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(str(url))
+    assert (caught.value.code, caught.value.message) == (
+        ErrorCode.LLM_STAGE_FAILED,
+        "Content-clean LLM stage failed",
+    )
+    assert caught.value.__cause__ is original
+    record = store.get(url)
+    assert record is not None
+    assert (record.status, record.raw_content, record.content) == (
+        URLStatus.NEED_CLEAN,
+        "original raw",
+        "",
+    )
+    assert [m for m, _ in primary.calls] == ["judge-model", "clean-model"]
+    assert backup.text_calls == [] and backup.json_calls == [] and web.calls == []
 
 
 @pytest.mark.parametrize("safety_ok", [True, False])
@@ -272,16 +665,22 @@ async def test_cached_rejection_then_fetch_execution_failure_is_recoverable(
     url = normalize_url("https://example.com/recover")
     await store.admit_candidate(url, "known", raw_content="old raw", content="semantic-reject")
     provider = FakeURLFetchProvider(
-        "offline", failure=ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "provider execution")
+        "offline", failure=ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "provider execution")
     )
     client = _FlowClient()
-    fetch = _build(store, client, [provider] if with_provider else [])
+    client.fail_model = "judge-model"
+    backup = FakeLLMClient("public", json_result={"ok": False, "reason": "rejected"})
+    spare = FakeLLMClient("spare")
+    fetch = _build(store, client, [provider] if with_provider else [], backup, spare)
 
     with pytest.raises(ExecutionFailure) as failure:
         await fetch.url_fetch(str(url))
     assert failure.value.code is (
         ErrorCode.ALL_PROVIDERS_FAILED if with_provider else ErrorCode.NO_URL_FETCH_PROVIDERS
     )
+    if with_provider:
+        assert failure.value.message == "All URL fetch provider pipelines failed"
+        assert failure.value.__cause__ is provider.failure
     snapshot = store.get(url)
     assert snapshot is not None
     assert (snapshot.status, snapshot.raw_content, snapshot.content) == (
@@ -292,6 +691,11 @@ async def test_cached_rejection_then_fetch_execution_failure_is_recoverable(
     assert provider.calls == ([url] if with_provider else [])
     assert [model for model, _ in client.calls] == ["judge-model"]
     assert client.calls[0][1].endswith("semantic-reject")
+
+    [(_, messages)] = backup.json_calls
+    assert messages[-1]["content"] == client.calls[0][1]
+    assert spare.json_calls == [] and spare.text_calls == []
+    client.fail_model = ""
 
     await store.admit_candidate(url, "new abstract", content="new content")
     assert await fetch.url_fetch(str(url)) == "new content"
@@ -393,17 +797,19 @@ async def test_stage_cancellation_preserves_last_committed_status(
     await store.admit_candidate(url, "known", raw_content="original raw")
     client = _FlowClient()
     entered, release = client.pause(interrupted)
-    fetch = _build(store, client, [])
+    backup = FakeLLMClient("public")
+    fetch = _build(store, client, [], backup)
     stages = ["judge-model", "clean-model", "safety-model", "focus-model"]
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         request = tasks.create_task(fetch.url_fetch(str(url), "pricing"))
         await entered.wait()
         if after_result:
-            # Wake the completed stage first. Cancellation runs at its next suspension.
-            _, next_release = client.pause(retry_from)
+            # The next stage starts only after the previous result is committed.
+            next_entered, next_release = client.pause(retry_from)
             release.set()
-            asyncio.get_running_loop().call_soon(request.cancel)
+            await next_entered.wait()
+            request.cancel()
         else:
             next_release = release
             request.cancel()
@@ -413,11 +819,11 @@ async def test_stage_cancellation_preserves_last_committed_status(
     record = store.get(url)
     assert record is not None
     assert (record.status, record.raw_content, record.content) == (pending, "original raw", content)
+    assert backup.json_calls == [] and backup.text_calls == []
     attempted = [model for model, _ in client.calls]
     through_interruption = stages[: stages.index(interrupted) + 1]
     if after_result:
-        # The next stage may have started when cancellation arrives, but cannot have committed.
-        assert attempted in (through_interruption, [*through_interruption, retry_from])
+        assert attempted == [*through_interruption, retry_from]
     else:
         assert attempted == through_interruption
 

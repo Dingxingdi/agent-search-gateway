@@ -7,12 +7,12 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation
+from agent_search_gateway.models import LLMInvocation, LLMSearchScope
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
+from tests.support.llm_stages import make_llm_stages
 
 PAPER_BLOCK = """## Paper
 Title: Shared Paper
@@ -90,7 +90,7 @@ def make_orchestrator(
 ) -> SearchOrchestrator:
     invocations = tuple(LLMInvocation(name, f"{name}-model", {}) for name in clients)
     fallback = invocations[0]
-    stages = LLMStages(
+    stages = make_llm_stages(
         clients,
         judge=fallback,
         safety=fallback,
@@ -106,6 +106,32 @@ def make_orchestrator(
         paper_aggregator=PaperAggregator(tuple(f"llm:{name}" for name in clients)),
         paper_resolver=None,
     )
+
+
+@pytest.mark.parametrize("scope", ["web", "paper", "all"])
+async def test_unlimited_search_invocations_reach_barrier_concurrently(
+    tmp_path: Path, scope: LLMSearchScope
+) -> None:
+    barrier = asyncio.Barrier(4 if scope == "all" else 2)
+
+    class BarrierClient(ScopedClient):
+        async def complete_text(
+            self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+        ) -> str:
+            await barrier.wait()
+            return await super().complete_text(invocation, messages)
+
+    first, second = BarrierClient("first"), BarrierClient("second")
+    orchestrator = make_orchestrator(tmp_path, {"first": first, "second": second})
+    async with asyncio.timeout(1):
+        path = Path(await orchestrator.llm_search("prompt", request_id="10101010", scope=scope))
+
+    branches = ["web", "paper"] if scope == "all" else [scope]
+    assert sorted(first.calls) == sorted(second.calls) == sorted(branches)
+    payloads = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(payloads) == len(branches)
+    if "paper" in branches:
+        assert payloads[-1]["sources"] == ["llm:first", "llm:second"]
 
 
 async def test_default_web_scope_is_byte_compatible_with_explicit_web(tmp_path: Path) -> None:

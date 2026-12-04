@@ -95,6 +95,61 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
     assert not paths.socket_file.exists() and not paths.results_dir.exists()
 
 
+async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    field = "api_" + "key_env"
+    with paths.config_file.open("a") as target:
+        target.write(
+            '[[search_llm.providers]]\nprovider = "primary"\nmodel = "search"\n'
+            '[[fetch_llm.providers]]\nprovider = "public_only"\nmodel = "unknown-public-model"\n'
+        )
+        for stage in ("judge", "safety", "content_clean", "focus_summary"):
+            target.write(
+                f'[[fetch_llm.{stage}.providers]]\nprovider = "stage_only"\n'
+                f'model = "unknown-{stage}-model"\n'
+            )
+        for alias in ("public_only", "stage_only"):
+            target.write(
+                f'[llm_providers.{alias}]\nprotocol = "openai"\napi_endpoint = "chat_completions"\n'
+            )
+            for index in range(2):
+                target.write(
+                    f"[[llm_providers.{alias}.credentials]]\n"
+                    'api_url = "https://not-contacted.example.test"\n'
+                    f'{field} = "{alias.upper()}_{index}"\n'
+                )
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Doctor must not build Runtime or create HTTP/probe clients")
+
+    monkeypatch.setattr(Runtime, "build", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(doctor, "_probe_open_websearch_health", forbidden)
+    environ = {
+        environment_name(): "synthetic-primary",
+        **{
+            f"{alias.upper()}_{index}": f"synthetic-{alias}-{index}"
+            for alias in ("public_only", "stage_only")
+            for index in range(2)
+        },
+    }
+
+    report = await run_doctor(paths, environ=environ)
+
+    assert report.exit_code == 0
+    assert report.checks[0].message == "configuration valid"
+    messages = [check.message for check in report.checks]
+    for alias in ("public_only", "stage_only"):
+        for index in range(2):
+            assert f"llm_providers.{alias}.credentials[{index}]: configuration valid" in messages
+            assert f"environment variable {alias.upper()}_{index} is set" in messages
+    assert all(value not in repr(report) for value in environ.values())
+    assert not paths.results_dir.exists() and not paths.debug_log_file.exists()
+
+
 async def test_doctor_disabled_and_unreferenced_credentials_stay_local(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

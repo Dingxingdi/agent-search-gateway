@@ -9,6 +9,7 @@ from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import AgentInvocation, LLMInvocation
 from agent_search_gateway.providers.contracts import ChatMessage
 from tests.support.fakes import FakeLLMClient
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
 
@@ -27,7 +28,7 @@ async def test_agent_web_stage_uses_existing_prompt_messages(
     invocation = LLMInvocation("same", "llm-model")
     client = FakeLLMClient("same", text_result="llm text")
     logger, stream = structured_test_logger("tests.agent.facade")
-    stages = LLMStages(
+    stages = make_llm_stages(
         {"same": client},
         judge=invocation,
         safety=invocation,
@@ -57,7 +58,7 @@ async def test_agent_stage_missing_runner_empty_text_and_cancellation(
         return "  "
 
     inv = LLMInvocation("same", "llm")
-    stages = LLMStages(
+    stages = make_llm_stages(
         {},
         judge=inv,
         safety=inv,

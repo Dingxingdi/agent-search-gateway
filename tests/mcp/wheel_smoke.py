@@ -116,8 +116,7 @@ async def _check_keyword_search(cli: Path, alias: Path, home: Path) -> None:
                     ],
                 }
             },
-            "global_default_llm": {"provider": "chat", "model": "offline"},
-            "fetch_llm": {"judge": {}, "safety": {}, "content_clean": {}, "focus_summary": {}},
+            "fetch_llm": {"providers": [{"provider": "chat", "model": "offline"}]},
             "retry": {"max_attempts": 1},
         },
         registry,
