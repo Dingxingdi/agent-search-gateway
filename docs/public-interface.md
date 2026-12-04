@@ -4,7 +4,7 @@
 
 ## Supported user-facing interfaces
 
-The `3.x` compatibility policy covers these public interfaces.
+The `4.x` compatibility policy covers these public interfaces.
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -93,7 +93,7 @@ Under `[input_limits]`, the defaults are `llm_request_body_bytes = 131072` for t
 
 ### Fetch LLM pools and Search invocations
 
-**Breaking configuration change for the next major release (v4.0.0):** Fetch
+**v4.0.0 introduces a breaking configuration change.** Fetch
 uses ordered `fetch_llm.providers` and `fetch_llm.<stage>.providers` arrays, for
 `judge`, `safety`, `content_clean` and `focus_summary`. The existing
 `llm_providers.<alias>` definitions and ordered `credentials` arrays are unchanged.
@@ -237,7 +237,7 @@ adapter, and does not rewrite LLM, Agent, or paper-search URLs.
 
 Doctor validates every enabled or referenced credential separately, including later members, and reports namespace/provider/index labels. A successful member cannot hide another member's configuration or health failure. Existing applicable health checks do not perform paid Search or Fetch or measure balances.
 
-`doctor` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `3.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
+`doctor` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `4.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
 
 DEBUG diagnostics cover Web search/Fetch, academic/OA, HTTP, LLM, and Agent operations.
 HTTP attempts, received responses, scheduled retries, and terminal HTTP failures are
