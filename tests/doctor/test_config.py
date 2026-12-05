@@ -58,6 +58,46 @@ async def test_doctor_resolves_real_config_and_mentions_only_environment_name(
     assert opaque not in repr(report)
 
 
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_doctor_validates_mixed_native_protocols_locally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: bool
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    with paths.config_file.open("a") as target:
+        for protocol, endpoint in (
+            ("openai", "responses"),
+            ("anthropic", "messages"),
+            ("gemini", "interactions"),
+        ):
+            target.write(
+                f"[llm_providers.{endpoint}]\n"
+                f'protocol = "{protocol}"\napi_endpoint = "{endpoint}"\n'
+                f"[[llm_providers.{endpoint}.credentials]]\n"
+                'api_url = "https://proxy.example.test"\n'
+                f'api_key_env = "{environment_name()}"\n'
+                "[[search_llm.providers]]\n"
+                f'provider = "{endpoint}"\nmodel = "custom-model"\n'
+            )
+            if endpoint == "messages":
+                budget = '"invalid-option-marker"' if invalid else "8"
+                target.write(f"extra_body = {{ max_tokens = {budget} }}\n")
+    send = AsyncMock(side_effect=AssertionError("unexpected HTTP request"))
+    monkeypatch.setattr("httpx.AsyncClient.send", send)
+    report = await run_doctor(
+        paths, environ={environment_name(): "synthetic-value"}, socket_probe=_missing_socket
+    )
+    send.assert_not_awaited()
+    assert report.exit_code == int(invalid)
+    if invalid:
+        assert report.checks[0].status is DoctorStatus.FAIL
+        assert "search_llm.providers[1].extra_body.max_tokens" in report.checks[0].message
+    else:
+        assert report.checks[0] == DoctorCheck(DoctorStatus.OK, "configuration valid")
+    assert "invalid-option-marker" not in repr(report)
+    assert "synthetic-value" not in repr(report)
+
+
 async def test_doctor_resolves_config_once_and_passes_enabled_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

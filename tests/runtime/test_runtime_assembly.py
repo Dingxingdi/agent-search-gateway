@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -24,16 +25,21 @@ from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
-from agent_search_gateway.providers.contracts import ChatMessage, ProviderCapabilities
+from agent_search_gateway.providers.contracts import (
+    ChatMessage,
+    PreparedLLMClient,
+    ProviderCapabilities,
+)
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.jina import JinaReaderAdapter
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.rate_limit import make_rate_gate
+from agent_search_gateway.rate_limit import SelectionBudget, make_rate_gate
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
@@ -44,10 +50,12 @@ from tests.support.logging import structured_test_logger
 
 
 class _CountingAsyncClient(httpx.AsyncClient):
-    def __init__(self, **kwargs: object) -> None:
-        super().__init__(
-            transport=httpx.MockTransport(lambda request: httpx.Response(500, request=request))
-        )
+    def __init__(
+        self,
+        handler: Callable[[httpx.Request], httpx.Response] = lambda req: httpx.Response(500),
+        **kwargs: object,
+    ) -> None:
+        super().__init__(transport=httpx.MockTransport(handler))
         self.close_calls = 0
 
     async def aclose(self) -> None:
@@ -206,6 +214,37 @@ async def test_runtime_llm_caps_each_stage_request(
         assert user["content"].endswith("TAIL")
         assert "[... truncated ...]" in user["content"]
         assert "OMITTED" not in user["content"]
+
+
+async def test_physical_llm_client_prepares_chat_request(tmp_path: Path) -> None:
+    def assert_request_bytes(client: PreparedLLMClient) -> None:
+        invocation = LLMInvocation("primary", "model", {"temperature": 0.2})
+        prepared = client.prepare_request(invocation, [{"role": "user", "content": "你好"}])
+        expected = httpx.Request(
+            "POST",
+            "https://llm-primary.example.test/v1/chat/completions",
+            json={
+                "model": "model",
+                "messages": [{"role": "user", "content": "你好"}],
+                "temperature": 0.2,
+            },
+        )
+        assert prepared.content == expected.content
+
+    runtime = await Runtime.build(
+        resolve_config(_config(), build_default_registry(), _environment()),
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: _CountingAsyncClient(),
+    )
+    try:
+        client = runtime.llm_clients["primary"]
+        assert isinstance(client, PooledLLMClient)
+        first = await client.try_reserve()
+        assert first is not None
+        async with first.consume() as member:
+            assert_request_bytes(member.adapter)
+    finally:
+        await runtime.aclose()
 
 
 async def test_url_fetch_judge_rate_timeout_on_retry_and_pool_selection(tmp_path: Path) -> None:
@@ -790,6 +829,201 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
     assert all(client.close_calls == 1 for client in clients)
 
 
+async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path) -> None:
+    routes = {
+        "legacy": ("openai", "chat_completions", "/v1/chat/completions", "authorization"),
+        "shared": ("openai", "responses", "/v1/responses", "authorization"),
+        "claude": ("anthropic", "messages", "/v1/messages", "x-api-key"),
+        "google": ("gemini", "interactions", "/v1beta/interactions", "x-goog-api-key"),
+    }
+    providers = {}
+    environment = {}
+    invocations = []
+    for name, (protocol, endpoint, _, _) in routes.items():
+        credentials = []
+        hosts = ("shared-a", "shared-b") if name == "shared" else (name,)
+        for host in hosts:
+            variable = host.upper().replace("-", "_") + "_KEY"
+            environment[variable] = f"fixture-{host}"
+            credential: dict[str, object] = {
+                "api_url": f"https://{host}.test",
+                "api_key_env": variable,
+            }
+            if name == "shared":
+                credential.update(
+                    max_concurrency=1, rate_limits=[{"requests": 3, "period_seconds": 3600}]
+                )
+            credentials.append(credential)
+        providers[name] = {
+            "protocol": protocol,
+            "api_endpoint": endpoint,
+            "credentials": credentials,
+            "use_proxy": name != "shared",
+        }
+        invocation_entry: dict[str, object] = {"provider": name, "model": "same"}
+        if name == "claude":
+            invocation_entry["extra_body"] = {"max_tokens": 128}
+        invocations.append(invocation_entry)
+    raw = {
+        "llm_providers": providers,
+        "search_llm": {"providers": invocations},
+        "fetch_llm": {"providers": [{"provider": "shared", "model": "second"}]},
+        "retry": {"max_attempts": 1, "request_timeout_seconds": 1},
+    }
+    config = resolve_config(raw, build_default_registry(), environment)
+    answer = '{"ok":true}'
+    text_block = {"type": "text", "text": answer}
+    responses = {
+        "/v1/chat/completions": {"choices": [{"message": {"content": answer}}]},
+        "/v1/responses": {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": answer}],
+                }
+            ],
+        },
+        "/v1/messages": {
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [text_block],
+        },
+        "/v1beta/interactions": {
+            "status": "completed",
+            "steps": [{"type": "model_output", "content": [text_block]}],
+        },
+    }
+    clients: list[_CountingAsyncClient] = []
+    requests: list[tuple[int, httpx.Request]] = []
+    proxy_modes: list[bool] = []
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        index = len(clients)
+        proxy_modes.append(kwargs.get("trust_env", True) is True)
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append((index, request))
+            return httpx.Response(200, json=responses[request.url.path])
+
+        client = _CountingAsyncClient(handler=respond)
+        clients.append(client)
+        return client
+
+    runtime = await Runtime.build(
+        config, RuntimePaths.from_home(tmp_path), http_client_factory=factory
+    )
+    try:
+        assert runtime.llm_clients.keys() == routes.keys()
+        assert len(clients) == 5
+        shared = runtime.llm_clients["shared"]
+        assert isinstance(shared, PooledLLMClient)
+        first = await shared.try_reserve()
+        second = await shared.try_reserve()
+        assert first is not None and second is not None
+        try:
+            assert await shared.try_reserve() is None
+        finally:
+            await first.release()
+            await second.release()
+
+        user: ChatMessage = {"role": "user", "content": "question"}
+        messages: list[ChatMessage] = [{"role": "system", "content": "rules"}, user]
+        bodies: dict[str, dict[str, object]] = {
+            "legacy": {"messages": messages},
+            "shared": {"instructions": "rules", "input": "question", "store": False},
+            "claude": {"system": "rules", "messages": [user], "max_tokens": 128},
+            "google": {"system_instruction": "rules", "input": "question", "store": False},
+        }
+        for invocation in config.llm.search_invocations:
+            name = invocation.provider
+            client = runtime.llm_clients[name]
+            assert isinstance(client, PooledLLMClient)
+            start = len(requests)
+            assert await client.complete_text(invocation, messages) == answer
+            assert await client.complete_json(invocation, messages) == {"ok": True}
+            prepared = client.prepare_request(invocation, messages)
+            for complete, expected in (
+                (client.complete_text_reserved, answer),
+                (client.complete_json_reserved, {"ok": True}),
+            ):
+                reservation = await client.try_reserve()
+                assert reservation is not None
+                assert (
+                    await complete(
+                        invocation, messages, prepared, first=reservation, budget=SelectionBudget(1)
+                    )
+                    == expected
+                )
+            sends = requests[start:]
+            wire_hosts = ["shared-a", "shared-b"] * 2 if name == "shared" else [name] * 4
+            assert [req.url.host for _, req in sends] == [f"{host}.test" for host in wire_hosts]
+            _, _, path, header = routes[name]
+            for (index, req), host in zip(sends, wire_hosts, strict=True):
+                assert req.method == "POST" and req.url.path == path
+                key = f"fixture-{host}"
+                expected_key = "Bearer " + key if header == "authorization" else key
+                assert req.headers[header] == expected_key
+                assert proxy_modes[index] == (name != "shared")
+                assert req.content == prepared.content
+                assert json.loads(req.content) == {"model": "same", **bodies[name]}
+
+        search_invocation = next(
+            item for item in config.llm.search_invocations if item.provider == "shared"
+        )
+        search = runtime.search_orchestrator._stages
+        fetch = runtime.fetch_orchestrator._stages
+        assert await search.llm_search_markdown(search_invocation, "query") == answer
+        assert (await fetch.judge("body")).ok
+        assert [(req.url.host, json.loads(req.content)["model"]) for _, req in requests[-2:]] == [
+            ("shared-a.test", "same"),
+            ("shared-b.test", "second"),
+        ]
+        assert await shared.try_reserve() is None  # Both credentials spent their three sends.
+        assert len({(index, req.url.host) for index, req in requests}) == 5
+        assert {index for index, _ in requests} == set(range(len(clients)))
+    finally:
+        await runtime.aclose()
+        await runtime.aclose()
+    assert all(client.close_calls == 1 for client in clients)
+
+
+async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None:
+    alias = {
+        "protocol": "openai",
+        "api_endpoint": "responses",
+        "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
+    }
+    raw = {
+        "llm_providers": {"ready": alias, "unknown": alias},
+        "fetch_llm": {
+            "providers": [{"provider": name, "model": "m"} for name in ("ready", "unknown")]
+        },
+    }
+    config = resolve_config(raw, build_default_registry(), {"TEST_TOKEN": "fixture"})
+    first, second = config.llm.providers
+    broken = replace(config.llm, providers=(first, replace(second, api_endpoint="unknown")))
+    clients: list[_CountingAsyncClient] = []
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        client = _CountingAsyncClient()
+        clients.append(client)
+        return client
+
+    with pytest.raises(ConfigFailure) as caught:
+        await Runtime.build(
+            replace(config, llm=broken),
+            RuntimePaths.from_home(tmp_path),
+            http_client_factory=factory,
+        )
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert len(clients) == 1
+    assert clients[0].is_closed and clients[0].close_calls == 1
+
+
 async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
     tmp_path: Path,
 ) -> None:
@@ -857,8 +1091,6 @@ async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
 async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
     tmp_path: Path, gate: str
 ) -> None:
-    from agent_search_gateway.providers.pooled import PooledLLMClient
-
     raw = _config()
     raw["web_providers"] = {}
     llm = raw["llm_providers"]

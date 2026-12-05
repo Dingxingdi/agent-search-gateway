@@ -120,6 +120,10 @@ class LLMClient(Protocol):
 
 
 class PreparedLLMClient(Protocol):
+    def prepare_request(
+        self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+    ) -> PreparedInput: ...
+
     async def complete_text_prepared(
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage], prepared: PreparedInput
     ) -> str: ...

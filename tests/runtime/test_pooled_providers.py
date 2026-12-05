@@ -40,6 +40,7 @@ from agent_search_gateway.providers.contracts import (
 )
 from agent_search_gateway.providers.http import HttpJsonExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.pooled import (
     PooledAcademicProvider,
     PooledLLMClient,
@@ -53,6 +54,7 @@ from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.scheduler.test_llm import execute_text
 from tests.support.controlled import ControlledProvider
 from tests.support.llm_stages import make_llm_stages
+from tests.support.logging import structured_test_logger
 
 
 @pytest.mark.parametrize("limit", ["capacity", "rate"])
@@ -638,6 +640,54 @@ async def test_fallback_prepares_original_focus_messages_for_each_invocation(
         assert head and tail and body.startswith(head) and body.endswith(tail)
     else:
         assert long == body
+
+
+async def test_native_fetch_preflight_releases_lease_without_permit_or_fallback() -> None:
+    primary_gate, backup_gate = CapacityGate(1), CapacityGate(1)
+    rate = _window(1)
+    marker = "private-option-fixture"
+    invalid = LLMInvocation("A", "primary", {"store": marker})
+
+    def unexpected_send(_: httpx.Request) -> httpx.Response:
+        pytest.fail("preflight sent a request")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_send)) as http:
+        policy = RetryPolicy(2, 0, 0, 1)
+        adapter = OpenAIResponsesClient(
+            name="A",
+            api_url="https://a.example.test",
+            secret=SecretValue("fixture"),
+            executor=HttpJsonExecutor(http, policy, provider_name="A", rate_gate=rate),
+            retry_policy=policy,
+        )
+        primary = CredentialPool[PreparedLLMClient](
+            "llm", "A", [CredentialMember(adapter, primary_gate, rate)]
+        )
+        client = PooledLLMClient(primary, adapter.prepare_request)
+        logger, stream = structured_test_logger("tests.native-preflight")
+        router = FetchLLMScheduler(
+            {"A": client, "B": _alias_client(http, "B", capacity=backup_gate)},
+            stage_pools={"content_clean": ResolvedLLMInvocationPool((invalid,))},
+            public_pool=ResolvedLLMInvocationPool((LLMInvocation("B", "backup"),)),
+            request_timeout_seconds=1,
+            logger=logger,
+        )
+        with pytest.raises(ExecutionFailure) as caught:
+            await router.run_stage(
+                "content_clean",
+                [{"role": "user", "content": "q"}],
+                execute_text,
+                str.strip,
+                input_chars=1,
+            )
+        assert caught.value.code is ErrorCode.LLM_STAGE_FAILED
+        assert "store" in caught.value.message
+        assert marker not in caught.value.message and marker not in stream.getvalue()
+        assert primary_gate.max_observed_in_use == 1 and primary_gate.in_use == 0
+        assert backup_gate.max_observed_in_use == 0 and rate.next_available_in_seconds() == 0
+        reservation = await client.try_reserve()
+        assert reservation is not None
+        await reservation.release()
 
 
 async def test_unsent_fetch_does_not_spend_a_real_permit() -> None:

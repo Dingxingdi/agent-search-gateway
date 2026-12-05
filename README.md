@@ -87,6 +87,21 @@ Every Web, academic, OA resolver and LLM provider table accepts a strict boolean
 
 For example, the template sets `[web_providers.zhihu] use_proxy = false` and leaves Firecrawl, arXiv, the LLM provider and the OA resolver at `true`. Other HTTP providers accept the same field. This setting does not change external Agent subprocess networking; use the Agent's documented `pass_env` configuration for its environment.
 
+### LLM protocols
+
+Choose one `protocol` and `api_endpoint` pair for each `llm_providers.<alias>`. In each credential entry, set `api_url` to the base URL and `api_key_env` to the name of an environment variable available to the daemon. The gateway appends the endpoint path.
+
+| `protocol` | `api_endpoint` | Example `api_url` | Appended path | Authentication header |
+|---|---|---|---|---|
+| `openai` | `chat_completions` | `https://api.openai.com` | `/v1/chat/completions` | `Authorization` (Bearer) |
+| `openai` | `responses` | `https://api.openai.com` | `/v1/responses` | `Authorization` (Bearer) |
+| `anthropic` | `messages` | `https://api.anthropic.com` | `/v1/messages` | `x-api-key` |
+| `gemini` | `interactions` | `https://generativelanguage.googleapis.com` | `/v1beta/interactions` | `x-goog-api-key` |
+
+The active LLM example uses Chat Completions. To enable another endpoint, uncomment its alias, credential and Search invocation in [config.example.toml](config.example.toml). Select a model available to your account. To use the same alias in Fetch, put its invocation in the public Fetch pool or a stage pool. Each invocation supplies its own native options in `extra_body`. For Anthropic Messages, set a positive integer `max_tokens` on every invocation, for example `extra_body = { max_tokens = 8192 }`.
+
+The commented examples show optional provider-hosted search tools. Keep the `tools` field to request one when the model supports it, or omit it for plain generation. Responses, Messages and Interactions use synchronous, single-turn calls and require a completed text result. Streaming, background polling, conversation continuation and client-executed tools are unsupported. Responses and Interactions always send `store = false`.
+
 ### Credential pools, provider limits and input sizes
 
 Each enabled or referenced Web, academic, OA and LLM provider uses a `credentials` array, even when authentication is not required. Keep capability switches, `use_proxy`, and provider-specific shared request options at the logical provider level. LLM aliases also keep `protocol` and `api_endpoint`. Configure each invocation in `[[search_llm.providers]]`, `[[fetch_llm.providers]]`, or `[[fetch_llm.<stage>.providers]]`. TinyFish's two endpoint URLs belong to each credential. Bright Data's `search_zone` and `fetch_zone` may be shared provider defaults and overridden per credential. Put endpoint URLs, authentication environment references, and limits in each credential entry. For example, edit the existing Tavily configuration to use two members:

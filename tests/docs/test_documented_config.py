@@ -114,6 +114,70 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     assert all(request.url.path == "/health" for request in observed)
 
 
+@pytest.mark.parametrize(
+    ("alias", "protocol", "endpoint", "base_url", "env_name", "options"),
+    [
+        (
+            "openai_responses",
+            "openai",
+            "responses",
+            "https://api.openai.com",
+            "OPENAI_API_KEY",
+            {"tools": [{"type": "web_search"}]},
+        ),
+        (
+            "anthropic_messages",
+            "anthropic",
+            "messages",
+            "https://api.anthropic.com",
+            "ANTHROPIC_API_KEY",
+            {"max_tokens": 8192, "tools": [{"type": "web_search_20250305", "name": "web_search"}]},
+        ),
+        (
+            "gemini_interactions",
+            "gemini",
+            "interactions",
+            "https://generativelanguage.googleapis.com",
+            "GEMINI_API_KEY",
+            {"tools": [{"type": "google_search"}]},
+        ),
+    ],
+)
+def test_documented_native_llm_examples_resolve(
+    alias: str,
+    protocol: str,
+    endpoint: str,
+    base_url: str,
+    env_name: str,
+    options: dict[str, object],
+) -> None:
+    example = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
+    defaults = tomllib.loads(example)
+    assert set(defaults["llm_providers"]) == {"openai_main"}
+    chat = defaults["llm_providers"]["openai_main"]
+    assert (chat["protocol"], chat["api_endpoint"]) == ("openai", "chat_completions")
+
+    block = re.search(
+        rf"^# BEGIN {alias}\n(.*?)^# END {alias}$", example, flags=re.MULTILINE | re.DOTALL
+    )
+    assert block is not None, f"Missing commented native LLM example: {alias}"
+    lines = block[1].splitlines()
+    assert all(line.startswith("# ") or line == "#" for line in lines)
+    enabled = "\n".join(line.removeprefix("#").removeprefix(" ") for line in lines)
+    raw = tomllib.loads(example[: block.start()] + enabled + example[block.end() :])
+    llm = resolve_config(raw, build_default_registry(), _stub_environment(raw)).llm
+
+    provider = next(p for p in llm.providers if p.name == alias)
+    assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
+    (credential,) = provider.credentials
+    assert credential.options["api_url"] == base_url
+    assert credential.api_key_env == env_name
+    assert credential.api_key is not None
+    (invocation,) = (entry for entry in llm.search_invocations if entry.provider == alias)
+    assert invocation.model.strip()
+    assert invocation.extra_body == options
+
+
 def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     migration_heading = "### Fetch LLM configuration migration"
