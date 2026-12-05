@@ -427,6 +427,55 @@ extra_body = {}
 # To preserve four fixed stage invocations, configure all four and omit public providers.
 # See README.md#fetch-llm-configuration-migration for two complete migration examples.
 
+# Optional native LLMs. Uncomment the TOML between one pair of BEGIN/END markers,
+# set the credential's environment variable and choose a model available to your account.
+# Each block adds a Search invocation. For Fetch, use [[fetch_llm.providers]] or
+# [[fetch_llm.<stage>.providers]] as its invocation header (e.g. [[fetch_llm.judge.providers]]).
+# The tools below enable provider-hosted search. Omit tools to use plain generation.
+# Anthropic still requires a positive integer max_tokens on every invocation.
+
+# BEGIN openai_responses
+# [llm_providers.openai_responses]
+# protocol = "openai"
+# api_endpoint = "responses"
+# [[llm_providers.openai_responses.credentials]]
+# api_url = "https://api.openai.com"
+# api_key_env = "OPENAI_API_KEY"
+#
+# [[search_llm.providers]]
+# provider = "openai_responses"
+# model = "gpt-4.1"
+# extra_body = { tools = [{ type = "web_search" }] }
+# END openai_responses
+
+# BEGIN anthropic_messages
+# [llm_providers.anthropic_messages]
+# protocol = "anthropic"
+# api_endpoint = "messages"
+# [[llm_providers.anthropic_messages.credentials]]
+# api_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+#
+# [[search_llm.providers]]
+# provider = "anthropic_messages"
+# model = "claude-sonnet-4-6"
+# extra_body = { max_tokens = 8192, tools = [{ type = "web_search_20250305", name = "web_search" }] }
+# END anthropic_messages
+
+# BEGIN gemini_interactions
+# [llm_providers.gemini_interactions]
+# protocol = "gemini"
+# api_endpoint = "interactions"
+# [[llm_providers.gemini_interactions.credentials]]
+# api_url = "https://generativelanguage.googleapis.com"
+# api_key_env = "GEMINI_API_KEY"
+#
+# [[search_llm.providers]]
+# provider = "gemini_interactions"
+# model = "gemini-3.5-flash"
+# extra_body = { tools = [{ type = "google_search" }] }
+# END gemini_interactions
+
 # Agent and LLM search are independent; all four fetch_llm stages must still resolve.
 # Install/authenticate agy and select its saved default model before using Agent search.
 [agent_providers.antigravity_main]

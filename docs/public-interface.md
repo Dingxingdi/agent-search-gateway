@@ -91,6 +91,21 @@ Each HTTP credential accepts independently optional `rate_limits`, `min_interval
 
 Under `[input_limits]`, the defaults are `llm_request_body_bytes = 131072` for the complete serialized LLM JSON request and `agent_prompt_bytes = 98304` for the single serialized Agent prompt argument. Both count UTF-8 bytes independently of model tokenization. Oversized variable text retains roughly 80% of its kept bytes from the head and 20% from the tail. The gateway preserves instructions, template framing and protected user focus. If protected content and framing cannot fit, `input_budget_unfit` ends preparation before a call. A known OS single-argument limit or embedded NUL can also reject a fitted Agent prompt during preflight. The OS still enforces aggregate argv/environment limits at spawn and an `E2BIG` rejection maps to `argument_limit`.
 
+### LLM endpoint configuration
+
+Set both `protocol` and `api_endpoint` on each alias. Each credential's `api_key_env` names the daemon environment variable containing its key. The gateway appends the fixed path to the credential's `api_url`. Use a base URL without the endpoint suffix.
+
+| `protocol` / `api_endpoint` | Example base URL | Fixed path | Request headers |
+|---|---|---|---|
+| `openai` / `chat_completions` | `https://api.openai.com` | `/v1/chat/completions` | Bearer authorization |
+| `openai` / `responses` | `https://api.openai.com` | `/v1/responses` | Bearer authorization |
+| `anthropic` / `messages` | `https://api.anthropic.com` | `/v1/messages` | `x-api-key`, `anthropic-version: 2023-06-01` |
+| `gemini` / `interactions` | `https://generativelanguage.googleapis.com` | `/v1beta/interactions` | `x-goog-api-key`, `Api-Revision: 2026-05-20` |
+
+For Responses, Messages and Interactions, each Search, public Fetch or stage-specific Fetch invocation may supply native generation options and provider-hosted search tools in its own `extra_body`. The gateway adds no tools automatically. Messages requires an explicit positive integer `max_tokens` on every invocation. See the three commented [configuration examples](../config.example.toml).
+
+These endpoints accept synchronous, single-turn calls and return terminal text to Search and Fetch. The gateway supplies the model and input fields, including the system instructions. Streaming, background jobs, cross-call state and client tool loops are unsupported. Responses and Interactions always send `store = false`.
+
 ### Fetch LLM pools and Search invocations
 
 **v4.0.0 introduces a breaking configuration change.** Fetch

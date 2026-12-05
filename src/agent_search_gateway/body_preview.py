@@ -34,6 +34,7 @@ _SENSITIVE_KEYS = frozenset(
         "refreshtoken",
         "apikey",
         "xapikey",
+        "xgoogapikey",
         "privatekey",
         "credentials",
         "jwt",

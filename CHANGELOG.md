@@ -8,6 +8,10 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Search and all four Fetch stages can use OpenAI Responses, Anthropic Messages and Gemini Interactions alongside Chat Completions. Each invocation selects its model and native options, including optional provider-hosted search tools. Anthropic Messages requires an explicit positive `max_tokens`.
+
 ## [4.0.0] - 2026-12-04
 
 ### Changed

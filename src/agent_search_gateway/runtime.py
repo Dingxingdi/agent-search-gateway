@@ -50,7 +50,11 @@ from .providers.contracts import (
 )
 from .providers.defaults import build_default_registry
 from .providers.http import HttpJsonExecutor
+from .providers.llm.anthropic_messages import AnthropicMessagesClient
+from .providers.llm.common import ProtocolLLMClient
+from .providers.llm.gemini_interactions import GeminiInteractionsClient
 from .providers.llm.openai_chat import OpenAIChatCompletionsClient
+from .providers.llm.openai_responses import OpenAIResponsesClient
 from .providers.pooled import (
     PooledAcademicProvider,
     PooledLLMClient,
@@ -264,21 +268,34 @@ def _web_adapter(
 
 
 def _llm_adapter(
-    name: str, config: ResolvedConfig, credential: ResolvedCredential, executor: HttpJsonExecutor
-) -> PreparedLLMClient:
-    api_url = credential.options["api_url"]
-    if not isinstance(api_url, str) or credential.api_key is None:
-        raise ConfigFailure(
-            ErrorCode.CONFIG_ERROR, f"Invalid configuration for LLM provider {name}"
+    provider: LLMProviderConfig, config: ResolvedConfig
+) -> Callable[[ResolvedCredential, HttpJsonExecutor], PreparedLLMClient]:
+    factories: dict[tuple[str, str], type[ProtocolLLMClient]] = {
+        ("anthropic", "messages"): AnthropicMessagesClient,
+        ("gemini", "interactions"): GeminiInteractionsClient,
+        ("openai", "chat_completions"): OpenAIChatCompletionsClient,
+        ("openai", "responses"): OpenAIResponsesClient,
+    }
+    factory = factories.get((provider.protocol, provider.api_endpoint))
+    if factory is None:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported LLM protocol and endpoint")
+
+    def create(credential: ResolvedCredential, executor: HttpJsonExecutor) -> PreparedLLMClient:
+        api_url = credential.options.get("api_url")
+        if not isinstance(api_url, str) or credential.api_key is None:
+            raise ConfigFailure(
+                ErrorCode.CONFIG_ERROR, f"Invalid configuration for LLM provider {provider.name}"
+            )
+        return factory(
+            name=provider.name,
+            api_url=api_url,
+            secret=credential.api_key,
+            executor=executor,
+            request_body_bytes=config.input_limits.llm_request_body_bytes,
+            retry_policy=config.retry,
         )
-    return OpenAIChatCompletionsClient(
-        name=name,
-        api_url=api_url,
-        secret=credential.api_key,
-        executor=executor,
-        request_body_bytes=config.input_limits.llm_request_body_bytes,
-        retry_policy=config.retry,
-    )
+
+    return create
 
 
 def _academic_adapter(
@@ -576,11 +593,10 @@ class Runtime:
     ) -> dict[str, ReservableLLMClient]:
         clients: dict[str, ReservableLLMClient] = {}
         for provider in config.llm.providers:
-            create = partial(_llm_adapter, provider.name, config)
+            create = _llm_adapter(provider, config)
             pool, first = await assembly.build_pool("llm", provider, create)
             # All physical clients use the alias protocol and input budget.
-            prepare = cast(OpenAIChatCompletionsClient, first).prepare_request
-            clients[provider.name] = PooledLLMClient(pool, prepare)
+            clients[provider.name] = PooledLLMClient(pool, first.prepare_request)
         return clients
 
     async def aclose(self) -> None:

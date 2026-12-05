@@ -13,6 +13,13 @@ import pytest
 from agent_search_gateway.config import load_toml
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
+from agent_search_gateway.input_limits import TRUNCATION_MARKER
+from agent_search_gateway.llm.prompts import (
+    content_clean_messages,
+    focus_summary_messages,
+    judge_messages,
+    safety_messages,
+)
 from agent_search_gateway.models import ErrorResponse, URLFetchRequest, URLStatus
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.paths import RuntimePaths
@@ -32,7 +39,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _metadata,
 )
 from tests.doctor._support import environment_name, write_valid_config
-from tests.support.agent_search import web_markdown
+from tests.support.agent_search import paper_markdown, web_markdown
 
 _STAGES = ("judge", "content_clean", "safety", "focus_summary")
 _RAW = "<article>Offline raw body sentinel</article>"
@@ -47,10 +54,20 @@ def paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
 
 
-def _alias(name: str, members: int = 1, **limits: int) -> dict[str, object]:
+_ENDPOINTS = {
+    "chat_completions": ("openai", "/v1/chat/completions", "authorization"),
+    "responses": ("openai", "/v1/responses", "authorization"),
+    "messages": ("anthropic", "/v1/messages", "x-api-key"),
+    "interactions": ("gemini", "/v1beta/interactions", "x-goog-api-key"),
+}
+
+
+def _alias(
+    name: str, members: int = 1, *, endpoint: str = "chat_completions", **limits: int
+) -> dict[str, object]:
     return {
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
+        "protocol": _ENDPOINTS[endpoint][0],
+        "api_endpoint": endpoint,
         "credentials": [
             {"api_url": f"https://{name}.test", "api_key_env": f"MEMBER_{n}", **limits}
             for n in range(1, members + 1)
@@ -58,16 +75,224 @@ def _alias(name: str, members: int = 1, **limits: int) -> dict[str, object]:
     }
 
 
-def _invocation(alias: str, model: str, **extra_body: str) -> dict[str, object]:
+def _invocation(
+    alias: str, model: str, *, endpoint: str = "chat_completions", **extra_body: object
+) -> dict[str, object]:
+    if endpoint == "messages":
+        extra_body.setdefault("max_tokens", 64)
     return {"provider": alias, "model": model, "extra_body": extra_body}
 
 
-def _stage_pools() -> dict[str, object]:
-    return {s: {"providers": [_invocation("primary", s)]} for s in _STAGES}
+def _stage_pools(endpoint: str = "chat_completions") -> dict[str, object]:
+    return {s: {"providers": [_invocation("primary", s, endpoint=endpoint)]} for s in _STAGES}
 
 
-def _scraped() -> httpx.Response:
-    return httpx.Response(200, json={"success": True, "data": {"rawHtml": _RAW}})
+def _scraped(raw: str = _RAW) -> httpx.Response:
+    return httpx.Response(200, json={"success": True, "data": {"rawHtml": raw}})
+
+
+def _wire_reply(request: httpx.Request, reply: str | None = None) -> httpx.Response:
+    path = request.url.path
+    if path == "/v1/chat/completions":
+        return _completion(request, reply)
+    if reply is None:
+        reply = {
+            "judge": _ACCEPT,
+            "content_clean": _CLEAN,
+            "safety": _ACCEPT,
+            "focus_summary": "Focused summary",
+        }[json.loads(request.content)["model"]]
+    block = {"type": "text", "text": reply}
+    payload: dict[str, object]
+    if path == "/v1/responses":
+        payload = {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": reply}],
+                }
+            ],
+        }
+    elif path == "/v1/messages":
+        payload = {
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [block],
+        }
+    else:
+        assert path == "/v1beta/interactions"
+        payload = {
+            "id": "private-interaction-id",
+            "status": "completed",
+            "steps": [{"type": "model_output", "content": [block]}],
+        }
+    return httpx.Response(200, json=payload)
+
+
+def _assert_wire(
+    request: httpx.Request, endpoint: str, host: str, model: str, member: str = "MEMBER_1"
+) -> None:
+    _, path, header = _ENDPOINTS[endpoint]
+    assert request.method == "POST"
+    assert str(request.url) == f"https://{host}.test{path}"
+    credential = _ENV[member]
+    assert request.headers[header] == ("Bearer " if header == "authorization" else "") + credential
+    assert {"authorization", "x-api-key", "x-goog-api-key"}.intersection(request.headers) == {
+        header
+    }
+    assert json.loads(request.content)["model"] == model
+
+
+async def test_mixed_protocol_fetch_runs_four_stages(paths: RuntimePaths) -> None:
+    endpoints = ("responses", "messages", "interactions", "chat_completions")
+    pairs = list(zip(_STAGES, endpoints, strict=True))
+    overrides = {
+        "llm_providers": {ep: _alias(ep, endpoint=ep) for ep in endpoints},
+        "fetch_llm": {
+            stage: {"providers": [_invocation(ep, stage, endpoint=ep)]} for stage, ep in pairs
+        },
+    }
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if str(request.url) == _SEARCH:
+            return _metadata()
+        if str(request.url) == _SCRAPE:
+            return _scraped()
+        return _wire_reply(request)
+
+    async with _gateway(
+        paths, httpx.MockTransport(respond), web=("firecrawl",), overrides=overrides, environ=_ENV
+    ) as runtime:
+        await _keyword(paths, "firecrawl")
+        _assert_no_cached_body(runtime)
+        assert await _filtering_cli(paths, ["url-fetch", _TARGET, "topic"]) == (
+            0,
+            "Focused summary\n",
+            "",
+        )
+        row = runtime.store.get(normalize_url(_TARGET))
+        assert row is not None and (row.status, row.raw_content, row.content) == (
+            URLStatus.READY,
+            _RAW,
+            _CLEAN,
+        )
+        assert [str(r.url) for r in calls[:2]] == [_SEARCH, _SCRAPE]
+        for request, (stage, ep) in zip(calls[2:], pairs, strict=True):
+            _assert_wire(request, ep, ep, stage)
+        judge, clean, safety, focus = (json.loads(r.content) for r in calls[2:])
+        assert judge == {
+            "model": "judge",
+            "instructions": judge_messages(_RAW)[0]["content"],
+            "input": f"Candidate content:\n{_RAW}",
+            "store": False,
+        }
+        assert clean == {
+            "model": "content_clean",
+            "system": content_clean_messages(_RAW)[0]["content"],
+            "messages": [{"role": "user", "content": _RAW}],
+            "max_tokens": 64,
+        }
+        assert safety == {
+            "model": "safety",
+            "system_instruction": safety_messages(_CLEAN)[0]["content"],
+            "input": f"Final content:\n{_CLEAN}",
+            "store": False,
+        }
+        assert focus == {
+            "model": "focus_summary",
+            "messages": list(focus_summary_messages(_CLEAN, "topic")),
+        }
+        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _CLEAN + "\n", "")
+        assert len(calls) == 6
+
+
+async def test_native_nested_llm_provider_failover_refits_original_page(
+    paths: RuntimePaths,
+) -> None:
+    marker = "restored-by-public-candidate"
+    raw = "<article>" + "a" * 480 + marker + "z" * 250 + "</article>"
+    budget = 1150
+    metadata = {"routing": "p" * 480}
+    preferred = _alias("first", endpoint="responses")
+    preferred.update(
+        credential_strategy="fill_first",
+        credentials=[
+            {"api_url": f"https://{host}.test", "api_key_env": f"MEMBER_{n}"}
+            for n, host in enumerate(("first", "second"), 1)
+        ],
+    )
+    pools = _stage_pools()
+    pools["judge"] = {
+        "provider_strategy": "fill_first",
+        "providers": [_invocation("preferred", "strict", metadata=metadata)],
+    }
+    pools.update(
+        provider_strategy="fill_first",
+        providers=[_invocation("public", "backup", endpoint="messages")],
+    )
+    overrides = {
+        "llm_providers": {
+            "primary": _alias("primary"),
+            "preferred": preferred,
+            "public": _alias("public", endpoint="messages"),
+        },
+        "fetch_llm": pools,
+        "retry": _RETRY,
+        "input_limits": {"llm_request_body_bytes": budget},
+    }
+    calls: list[httpx.Request] = []
+    failures = iter(
+        [httpx.Response(503), httpx.Response(200, json={}), httpx.Response(200, json={})]
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if str(request.url) == _SEARCH:
+            return _metadata()
+        if str(request.url) == _SCRAPE:
+            return _scraped(raw)
+        if request.url.host == "first.test":
+            return next(failures)
+        if request.url.host == "second.test":
+            return httpx.Response(401)
+        return _wire_reply(request, _ACCEPT if request.url.host == "public.test" else None)
+
+    async with _gateway(
+        paths, httpx.MockTransport(respond), web=("firecrawl",), overrides=overrides, environ=_ENV
+    ) as runtime:
+        await _keyword(paths, "firecrawl")
+        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _CLEAN + "\n", "")
+        row = runtime.store.get(normalize_url(_TARGET))
+        assert row is not None and (row.status, row.raw_content, row.content) == (
+            URLStatus.READY,
+            raw,
+            _CLEAN,
+        )
+    assert [str(r.url) for r in calls[:2]] == [_SEARCH, _SCRAPE]
+    assert len(calls) == 9
+    for request in calls[2:5]:
+        _assert_wire(request, "responses", "first", "strict")
+    _assert_wire(calls[5], "responses", "second", "strict", "MEMBER_2")
+    _assert_wire(calls[6], "messages", "public", "backup")
+    _assert_wire(calls[7], "chat_completions", "primary", "content_clean")
+    _assert_wire(calls[8], "chat_completions", "primary", "safety")
+    assert all(r.content == calls[2].content for r in calls[2:6])
+    assert all(len(r.content) <= budget for r in calls[2:])
+    strict, public = json.loads(calls[2].content), json.loads(calls[6].content)
+    assert strict["metadata"] == metadata
+    assert TRUNCATION_MARKER in strict["input"] and marker not in strict["input"]
+    assert public == {
+        "model": "backup",
+        "system": strict["instructions"],
+        "messages": [{"role": "user", "content": f"Candidate content:\n{raw}"}],
+        "max_tokens": 64,
+    }
 
 
 async def test_fresh_fetch_completes_after_nested_llm_provider_failover(
@@ -139,8 +364,222 @@ def _metadata_urls(*urls: str) -> httpx.Response:
     return httpx.Response(200, json={"success": True, "data": {"web": rows}})
 
 
+_NATIVE_SEARCH_TOOLS = {
+    "responses": [{"type": "web_search"}],
+    "messages": [{"type": "web_search_20250305", "name": "web_search"}],
+    "interactions": [{"type": "google_search"}],
+}
+
+
+@pytest.mark.parametrize("endpoint", ["responses", "messages", "interactions"])
+@pytest.mark.parametrize("scope", ["web", "paper"])
+async def test_mixed_protocol_search_respects_scope_and_filters(
+    paths: RuntimePaths, endpoint: str, scope: str
+) -> None:
+    tools = _NATIVE_SEARCH_TOOLS[endpoint]
+    pools = _stage_pools(endpoint)
+    pools["judge"] = {
+        "providers": [_invocation("primary", "judge", endpoint=endpoint, tools=tools)]
+    }
+    overrides = {
+        "llm_providers": {"primary": _alias("primary", endpoint=endpoint), "chat": _alias("chat")},
+        "search_llm": {
+            "providers": [
+                _invocation("primary", "lookup", endpoint=endpoint, tools=tools),
+                _invocation("chat", "lookup"),
+                _invocation("primary", "plain", endpoint=endpoint),
+            ]
+        },
+        "fetch_llm": pools,
+        "oa_resolvers": {
+            "unpaywall": {
+                "enabled": True,
+                "credentials": [{"api_url": "https://oa.test", "contact_email_env": "OA_EMAIL"}],
+            }
+        },
+    }
+    calls: list[tuple[str, str]] = []
+    resolved: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oa.test":
+            assert request.method == "GET"
+            doi = request.url.path.removeprefix("/")
+            resolved.append(doi)
+            return httpx.Response(
+                200,
+                json={
+                    "is_oa": True,
+                    "oa_status": "green",
+                    "best_oa_location": {
+                        "url_for_pdf": f"https://oa.test/{doi}.pdf",
+                        "license": "cc-by",
+                    },
+                },
+            )
+        alias = request.url.host.removesuffix(".test")
+        payload = json.loads(request.content)
+        model = payload["model"]
+        _assert_wire(request, endpoint if alias == "primary" else "chat_completions", alias, model)
+        assert ("## Paper" if scope == "paper" else "## Result") in request.content.decode()
+        if alias == "primary" and model == "lookup":
+            assert payload["tools"] == tools
+        else:
+            assert "tools" not in payload
+        calls.append((alias, model))
+        label = f"{alias}-{model}"
+        url = f"https://result.test/{label}"
+        markdown = (
+            web_markdown(url, label)
+            if scope == "web"
+            else paper_markdown(url, doi=f"10.1000/{label}", title=label)
+        )
+        return _wire_reply(request, markdown)
+
+    async with _gateway(
+        paths,
+        httpx.MockTransport(respond),
+        overrides=overrides,
+        environ={**_ENV, "OA_EMAIL": "test@example.org"},
+    ):
+        base = ["llm-search", "find studies", "--scope", scope]
+        for flags, expected in [
+            (["--model", "lookup"], [("primary", "lookup"), ("chat", "lookup")]),
+            (["--provider", "primary", "--model", "plain"], [("primary", "plain")]),
+        ]:
+            calls.clear()
+            resolved.clear()
+            path = _successful_path(await _filtering_cli(paths, [*base, *flags]))
+            assert sorted(calls) == sorted(expected)
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            labels = [f"{alias}-{model}" for alias, model in expected]
+            if scope == "web":
+                assert rows == [
+                    {"url": f"https://result.test/{label}", "abstract": label} for label in labels
+                ]
+                assert not resolved
+            else:
+                assert sorted(resolved) == sorted(f"10.1000/{label}" for label in labels)
+                assert [row["title"] for row in rows] == sorted(labels)
+                for row in rows:
+                    label = row["title"]
+                    alias = label.split("-")[0]
+                    doi = f"10.1000/{label}"
+                    assert "type" not in row
+                    assert row["sources"] == [f"llm:{alias}"]
+                    assert row["url"] == f"https://result.test/{label}"
+                    assert row["identifiers"]["doi"] == doi
+                    assert row["pdf_url"] == f"https://oa.test/{doi}.pdf"
+                    assert row["is_open_access"] is True
+                    assert (row["oa_status"], row["license"]) == ("green", "cc-by")
+
+
+@pytest.mark.parametrize("native_model", ["malformed", "oversized"])
+@pytest.mark.parametrize("frontend", ["cli", "mcp"])
+async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
+    paths: RuntimePaths, frontend: str, native_model: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A fixed native option cannot fit even after truncating the user prompt.
+    oversized = "private-preflight-value" * 400
+    search_invocation = (
+        _invocation("primary", native_model, generation_config={"padding": oversized})
+        if native_model == "oversized"
+        else _invocation("primary", native_model)
+    )
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    overrides = {
+        "llm_providers": {
+            "primary": _alias("primary", endpoint="interactions"),
+            "chat": _alias("chat"),
+        },
+        "fetch_llm": _stage_pools(),
+        "search_llm": {
+            "providers": [
+                search_invocation,
+                _invocation("chat", "valid"),
+            ]
+        },
+        "retry": _RETRY,
+        "input_limits": {"llm_request_body_bytes": 4096},
+    }
+    calls: list[str] = []
+    private_text = "private malformed result"
+    expected = {"url": "https://example.test/web", "abstract": "Agent result"}
+
+    fail_chat = False
+    partial_calls = ["malformed", "valid"] if native_model == "malformed" else ["valid"]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "malformed":
+            _assert_wire(request, "interactions", "primary", model)
+            return _wire_reply(request, private_text)
+        _assert_wire(request, "chat_completions", "chat", "valid")
+        return httpx.Response(401) if fail_chat else _wire_reply(request, web_markdown())
+
+    async with _gateway(paths, httpx.MockTransport(respond), overrides=overrides, environ=_ENV):
+        if frontend == "cli":
+            base = ["llm-search", "find", "--scope", "web"]
+            path = _successful_path(await _filtering_cli(paths, base))
+            assert json.loads(path.read_text()) == expected
+            assert sorted(calls) == partial_calls
+            fail_chat = True
+            before = set(paths.results_dir.iterdir())
+            code, stdout, error = await _filtering_cli(paths, base)
+            assert (code, stdout, error) == (
+                1,
+                "",
+                "All LLM web search provider pipelines failed\n",
+            )
+        else:
+            pytest.importorskip("mcp")
+            from mcp.client import Client
+
+            from agent_search_gateway.mcp.adapter import GatewayAdapter
+            from agent_search_gateway.mcp.server import create_server
+            from tests.mcp.test_stdio import _text
+
+            async with Client(create_server(GatewayAdapter(paths)), cache=None) as client:
+                arguments = {"prompt": "find", "scope": "web"}
+                success = await client.call_tool("llm_search", arguments)
+                assert json.loads(_text(success)) == expected
+                assert sorted(calls) == partial_calls
+                fail_chat = True
+                before = set(paths.results_dir.iterdir())
+                failure = await client.call_tool("llm_search", arguments)
+                error = _text(failure, error=True)
+                assert error == (
+                    f"{ErrorCode.ALL_PROVIDERS_FAILED.value}: "
+                    "All relevant providers failed. Consult the daemon logs."
+                )
+        assert sorted(calls) == sorted(partial_calls * 2)
+        assert set(paths.results_dir.iterdir()) == before
+        native_failures = [
+            fields
+            for record in caplog.records
+            if getattr(record, "gateway_event", None) == "provider_failed"
+            and (fields := getattr(record, "gateway_fields", {})).get("model") == native_model
+            and fields.get("stage") == "llm_search"
+        ]
+        assert len(native_failures) == 2
+        if native_model == "malformed":
+            assert all(fields["reason"] == "invalid_markdown" for fields in native_failures)
+
+        for secret in (
+            private_text,
+            "private-interaction-id",
+            "model_output",
+            "private-preflight-value",
+            *_ENV.values(),
+        ):
+            assert secret not in error
+
+
+@pytest.mark.parametrize("endpoint", ["chat_completions", "responses"])
 async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
     paths: RuntimePaths,
+    endpoint: str,
 ) -> None:
     first, second = (f"{_TARGET}/{i}" for i in (1, 2))
     entered, release = asyncio.Event(), asyncio.Event()
@@ -152,16 +591,23 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
         if str(request.url) == _SCRAPE:
             return httpx.Response(200, json={"success": True, "data": {"markdown": "Article"}})
         model = json.loads(request.content)["model"]
+        primary_call = model in ("lookup", "strict")
+        _assert_wire(
+            request,
+            endpoint if primary_call else "chat_completions",
+            "primary" if primary_call else "backup",
+            model,
+        )
         models.append(model)
         if model == "lookup":
             entered.set()
             await release.wait()
-            return _completion(request, web_markdown())
-        return _completion(request, _ACCEPT)
+            return _wire_reply(request, web_markdown())
+        return _wire_reply(request, _ACCEPT)
 
     overrides = {
         "llm_providers": {
-            "primary": _alias("primary", max_concurrency=1),
+            "primary": _alias("primary", endpoint=endpoint, max_concurrency=1),
             "backup": _alias("backup"),
         },
         "search_llm": {"providers": [_invocation("primary", "lookup")]},
@@ -195,21 +641,40 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
 
 
 @pytest.mark.parametrize("stage", ["judge", "safety"])
+@pytest.mark.parametrize(
+    "preferred,public,invalid,malformed_first",
+    [
+        ("chat_completions", "chat_completions", '{"ok":"invalid"}', False),
+        ("responses", "messages", "{}", False),
+        ("messages", "interactions", '{"ok":1}', False),
+        ("interactions", "responses", '{"ok":false,"reason":1}', True),
+    ],
+)
 async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selection(
     paths: RuntimePaths,
     stage: str,
+    preferred: str,
+    public: str,
+    invalid: str,
+    malformed_first: bool,
 ) -> None:
-    pools = _stage_pools()
-    pools[stage] = {"providers": [_invocation("primary", "strict")]}
+    pools = _stage_pools(preferred)
+    pools[stage] = {"providers": [_invocation("primary", "strict", endpoint=preferred)]}
     pools.update(
         provider_strategy="fill_first",
         providers=[
-            _invocation("backup", "refuser"),
-            _invocation("backup", "last"),
+            _invocation("backup", "refuser", endpoint=public),
+            _invocation("backup", "last", endpoint=public),
         ],
     )
     overrides = {
-        "llm_providers": {"primary": _alias("primary", 2), "backup": _alias("backup")},
+        "llm_providers": {
+            "primary": {
+                **_alias("primary", 2, endpoint=preferred),
+                "credential_strategy": "fill_first",
+            },
+            "backup": _alias("backup", endpoint=public),
+        },
         "fetch_llm": pools,
         "retry": _RETRY,
     }
@@ -228,11 +693,16 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         model = payload["model"]
         calls.append(model)
         if model == "strict":
-            recovered = "Replacement page" in payload["messages"][-1]["content"]
-            return _completion(request, _ACCEPT if recovered else '{"ok":"invalid"}')
+            _assert_wire(request, preferred, "primary", model)
+            if b"Replacement page" in request.content:
+                return _wire_reply(request, _ACCEPT)
+            if malformed_first and calls.count("strict") == 1:
+                return _wire_reply(request, "{")
+            return _wire_reply(request, invalid)
         if model == "refuser":
-            return _completion(request, '{"ok":false}')
-        return _completion(request, _ACCEPT if model == "last" else None)
+            _assert_wire(request, public, "backup", model)
+            return _wire_reply(request, '{"ok":false}')
+        return _wire_reply(request, _ACCEPT if model == "last" else None)
 
     async with _gateway(
         paths,
@@ -259,6 +729,8 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         row = runtime.store.get(normalize_url(_TARGET))
         assert row is not None and row.status is status
         assert await _filtering_cli(paths, argv) == outcome
+        if malformed_first:
+            expected.insert(expected.index("strict"), "strict")
         assert calls == expected
 
 
@@ -305,20 +777,28 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
     ],
     ids=["cached-judge", "fresh-judge", "content-clean", "safety", "focus-summary"],
 )
+@pytest.mark.parametrize("mixed", [False, True], ids=["chat", "mixed"])
 async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
     paths: RuntimePaths,
     stage: str,
     cached: bool,
+    mixed: bool,
     status: URLStatus,
     raw: str,
     content: str,
     before: list[str],
     resume: list[str],
 ) -> None:
-    pools = _stage_pools()
-    pools["providers"] = [_invocation("backup", "alternate")]
+    primary, backup = (
+        ("messages", "interactions") if mixed else ("chat_completions", "chat_completions")
+    )
+    pools = _stage_pools(primary)
+    pools["providers"] = [_invocation("backup", "alternate", endpoint=backup)]
     overrides = {
-        "llm_providers": {"primary": _alias("primary"), "backup": _alias("backup")},
+        "llm_providers": {
+            "primary": _alias("primary", endpoint=primary, max_concurrency=1),
+            "backup": _alias("backup", endpoint=backup, max_concurrency=1),
+        },
         "fetch_llm": pools,
     }
     calls: list[str] = []
@@ -338,9 +818,23 @@ async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
             return httpx.Response(503)
         model = json.loads(request.content)["model"]
         calls.append(model)
+        alternate = model == "alternate"
+        _assert_wire(
+            request, backup if alternate else primary, "backup" if alternate else "primary", model
+        )
+        if not healthy and mixed and model == stage:
+            return httpx.Response(
+                200,
+                json={
+                    "type": "message",
+                    "role": "assistant",
+                    "stop_reason": "refusal" if stage == "judge" else "max_tokens",
+                    "content": [{"type": "text", "text": '{"ok":false}'}],
+                },
+            )
         if not healthy and model in {stage, "alternate"}:
             return httpx.Response(401, json={"error": {"message": "private upstream sentinel"}})
-        return _completion(request, _ACCEPT if model == "alternate" else None)
+        return _wire_reply(request, _ACCEPT if alternate else None)
 
     async with _gateway(
         paths,
@@ -378,6 +872,12 @@ async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
         )
         assert calls == [*before, stage, "alternate"]
 
+        for client in runtime.llm_clients.values():
+            assert isinstance(client, PooledLLMClient)
+            lease = await client.try_reserve()
+            assert lease is not None
+            await lease.release()
+
         healthy = True
         argv = ["url-fetch", _TARGET, *([focus] if focus else [])]
         expected = "Focused summary" if focus else _CLEAN
@@ -392,8 +892,10 @@ async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
         )
 
 
+@pytest.mark.parametrize("endpoint", ["chat_completions", "responses"])
 async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_order(
     paths: RuntimePaths,
+    endpoint: str,
 ) -> None:
     labels = ["one", "two", "other", "failed"]
     urls = [f"{_TARGET}/{i}" for i in (1, 2)]
@@ -403,13 +905,17 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
     calls: list[tuple[str, str, str]] = []
     fetch_calls: list[str] = []
     search_rows = [
-        _invocation("primary", "lookup", variant="one"),
-        _invocation("primary", "lookup", variant="two"),
-        _invocation("primary", "other", variant="other"),
-        _invocation("backup", "lookup", variant="failed"),
+        _invocation("primary", "lookup", metadata={"variant": "one"}),
+        _invocation("primary", "lookup", metadata={"variant": "two"}),
+        _invocation("primary", "other", metadata={"variant": "other"}),
+        _invocation("backup", "lookup", metadata={"variant": "failed"}),
     ]
     overrides = {
-        "llm_providers": {name: _alias(name) for name in ("primary", "backup", "fetchonly")},
+        "llm_providers": {
+            "primary": _alias("primary", endpoint=endpoint),
+            "backup": _alias("backup"),
+            "fetchonly": _alias("fetchonly"),
+        },
         "search_llm": {"providers": search_rows},
         "fetch_llm": {
             "providers": [
@@ -430,17 +936,18 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
         payload = json.loads(request.content)
         alias = request.url.host.removesuffix(".test")
         model = payload["model"]
-        label = payload.get("variant", "fetch")
+        label = payload.get("metadata", {}).get("variant", "fetch")
+        _assert_wire(request, endpoint if alias == "primary" else "chat_completions", alias, model)
         calls.append((alias, model, label))
         if label == "fetch":
-            return _completion(request, _ACCEPT)
+            return _wire_reply(request, _ACCEPT)
         if len(calls) == len(labels):
             entered.set()
         await release[label].wait()
         finished[label].set()
         if label == "failed":
             return httpx.Response(401)
-        return _completion(request, web_markdown(f"https://result.test/{label}", label))
+        return _wire_reply(request, web_markdown(f"https://result.test/{label}", label))
 
     async with _gateway(
         paths, httpx.MockTransport(respond), web=("firecrawl",), overrides=overrides, environ=_ENV

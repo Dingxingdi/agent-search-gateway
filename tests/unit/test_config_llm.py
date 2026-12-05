@@ -84,6 +84,194 @@ def _environment() -> dict[str, str]:
 _STAGES = ("judge", "safety", "content_clean", "focus_summary")
 
 
+def _native_config(protocol: str, endpoint: str, options: dict[str, object]) -> dict[str, object]:
+    data = _config()
+    alias = _primary(data)
+    alias.update(
+        protocol=protocol, api_endpoint=endpoint, use_proxy=False, credential_strategy="fill_first"
+    )
+    credentials = alias["credentials"]
+    assert isinstance(credentials, list)
+    credentials[0].update(
+        api_url="https://proxy.example.test/v1", max_concurrency=3, min_interval_seconds=0.25
+    )
+    entry = {"provider": "primary", "model": "arbitrary-model", "extra_body": options}
+    data["search_llm"] = {"providers": [entry, entry]}
+    data["fetch_llm"] = {
+        "provider_strategy": "fill_first",
+        "providers": [entry],
+        **{stage: {"providers": [entry]} for stage in _STAGES},
+    }
+    return data
+
+
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "options"),
+    [
+        ("openai", "chat_completions", {"model": "legacy-preflight"}),
+        ("openai", "responses", {"text": {"format": {"type": "text"}}}),
+        ("anthropic", "messages", {"max_tokens": 5, "stop_sequences": ["end"]}),
+        ("gemini", "interactions", {"generation_config": {"temperature": 0.5}}),
+    ],
+)
+def test_native_pair_resolves_for_referenced_alias(
+    protocol: str, endpoint: str, options: dict[str, object]
+) -> None:
+    data = _native_config(protocol, endpoint, options)
+    aliases = data["llm_providers"]
+    assert isinstance(aliases, dict)
+    aliases["secondary"].update(protocol="anthropic", api_endpoint="messages")
+    resolved = resolve_llm_config(data, {"LLM_A_ENV": "test-identity"})
+    (provider,) = resolved.providers
+    assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
+    assert provider.use_proxy is False
+    assert provider.credential_strategy == "fill_first"
+    (credential,) = provider.credentials
+    assert credential.api_key_env == "LLM_A_ENV"
+    assert credential.api_key is not None
+    assert credential.options["api_url"] == "https://proxy.example.test/v1"
+    assert credential.max_concurrency == 3
+    assert credential.rate_policy.min_interval_seconds == 0.25
+    first, duplicate = resolved.search_invocations
+    assert (first.provider, first.model, first.extra_body) == (
+        "primary",
+        "arbitrary-model",
+        options,
+    )
+    assert duplicate == first
+    assert first.extra_body is not duplicate.extra_body
+    assert resolved.public_pool.invocations == (first,)
+    assert resolved.public_pool.provider_strategy == "fill_first"
+    for stage in _STAGES:
+        assert getattr(resolved, stage).invocations == (first,)
+
+
+def _assert_native_option_error(
+    protocol: str, endpoint: str, options: dict[str, object], field: str
+) -> None:
+    data = _native_config(protocol, endpoint, options)
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_llm_config(data, _environment())
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"search_llm.providers[0].extra_body.{field}" in str(caught.value)
+    assert "private-value" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "fields"),
+    [
+        ("openai", "responses", ("model", "input", "instructions")),
+        ("anthropic", "messages", ("model", "messages", "system")),
+        ("gemini", "interactions", ("model", "input", "system_instruction")),
+    ],
+)
+@pytest.mark.parametrize("value", [None, "arbitrary-model", "private-value"])
+def test_native_owned_fields_are_rejected(
+    protocol: str, endpoint: str, fields: tuple[str, ...], value: object
+) -> None:
+    for field in fields:
+        options = {"max_tokens": 5, field: value}
+        _assert_native_option_error(protocol, endpoint, options, field)
+
+
+@pytest.mark.parametrize("scope", ["search_llm", "fetch_llm", *[f"fetch_llm.{s}" for s in _STAGES]])
+def test_native_options_validate_original_pool_positions(scope: str) -> None:
+    data = _native_config("openai", "responses", {})
+    fetch = data["fetch_llm"]
+    assert isinstance(fetch, dict)
+    if scope == "search_llm":
+        table = data["search_llm"]
+    elif scope == "fetch_llm":
+        table = fetch
+    else:
+        table = fetch[scope.split(".")[1]]
+    assert isinstance(table, dict)
+    invalid = {"provider": "primary", "model": "shadowed", "extra_body": {"input": "private-value"}}
+    if scope == "fetch_llm":
+        for stage in _STAGES:
+            fetch[stage]["providers"].append({**invalid, "extra_body": {}})
+    index = len(table["providers"])
+    table["providers"].append(invalid)
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_llm_config(data, _environment())
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"{scope}.providers[{index}].extra_body.input" in str(caught.value)
+    assert "private-value" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "fields"),
+    [
+        ("openai", "responses", ("stream", "store", "background")),
+        ("anthropic", "messages", ("stream",)),
+        ("gemini", "interactions", ("stream", "store", "background")),
+    ],
+)
+@pytest.mark.parametrize("value", [0, "private-value", None, True, False])
+def test_native_flags_accept_only_literal_false(
+    protocol: str, endpoint: str, fields: tuple[str, ...], value: object
+) -> None:
+    for field in fields:
+        options = {"max_tokens": 5, field: value}
+        if value is False:
+            resolved = resolve_llm_config(
+                _native_config(protocol, endpoint, options), _environment()
+            )
+            assert resolved.search_invocations[0].extra_body[field] is False
+        else:
+            _assert_native_option_error(protocol, endpoint, options, field)
+
+
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "fields"),
+    [
+        ("openai", "responses", ("conversation", "previous_response_id", "background_options")),
+        ("gemini", "interactions", ("previous_interaction_id", "agent")),
+    ],
+)
+@pytest.mark.parametrize("value", [None, "private-value"])
+def test_native_session_options_are_rejected_by_presence(
+    protocol: str, endpoint: str, fields: tuple[str, ...], value: object
+) -> None:
+    for field in fields:
+        _assert_native_option_error(protocol, endpoint, {field: value}, field)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, *[{"max_tokens": value} for value in (None, 0, -1, True, False, 1.5, "private-value")]],
+)
+def test_messages_requires_positive_integer_output_budget(options: dict[str, object]) -> None:
+    _assert_native_option_error("anthropic", "messages", options, "max_tokens")
+
+
+def test_unknown_native_invocation_reports_path_without_alias_value() -> None:
+    data = _native_config("openai", "responses", {})
+    search = data["search_llm"]
+    assert isinstance(search, dict)
+    search["providers"].append({"provider": "private-alias-value", "model": "private-model"})
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_llm_config(data, _environment())
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert "search_llm.providers[2].provider" in str(caught.value)
+    assert "private-alias-value" not in str(caught.value)
+    assert "private-model" not in str(caught.value)
+
+
+@pytest.mark.parametrize("key", ["protocol", "api_endpoint"])
+@pytest.mark.parametrize("fields", [{}, {"value": None}, {"value": ""}, {"value": 3}])
+def test_native_pair_requires_both_nonempty_strings(key: str, fields: dict[str, object]) -> None:
+    data = _native_config("openai", "responses", {})
+    primary = _primary(data)
+    primary.pop(key)
+    if fields:
+        primary[key] = fields["value"]
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_llm_config(data, _environment())
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"llm_providers.primary.{key}" in str(caught.value)
+
+
 @pytest.mark.parametrize("public", [{}, {"providers": []}])
 def test_stage_pools_can_supply_all_four_models_without_public_entries(
     public: dict[str, object],
@@ -776,7 +964,7 @@ def _bad_endpoint(data: dict[str, object]) -> None:
     assert isinstance(providers, dict)
     primary = providers["primary"]
     assert isinstance(primary, dict)
-    primary["api_endpoint"] = "responses"
+    primary["api_endpoint"] = "messages"
 
 
 def _bad_concurrency(data: dict[str, object]) -> None:
