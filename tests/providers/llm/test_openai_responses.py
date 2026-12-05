@@ -204,7 +204,7 @@ class TestResponses(NativeContract):
             (
                 [
                     {"type": "shell_call", "call_id": "one"},
-                    {"type": "shell_call_output", "call_id": "another"},
+                    {"type": "shell_call_output", "call_id": "another", "status": "completed"},
                 ],
                 False,
             ),
@@ -212,6 +212,13 @@ class TestResponses(NativeContract):
                 [
                     {"type": "shell_call", "call_id": "one"},
                     {"type": "shell_call_output", "call_id": "one", "output": []},
+                ],
+                False,
+            ),
+            (
+                [
+                    {"type": "shell_call", "call_id": "one"},
+                    {"type": "shell_call_output", "call_id": "one", "status": "completed"},
                 ],
                 True,
             ),

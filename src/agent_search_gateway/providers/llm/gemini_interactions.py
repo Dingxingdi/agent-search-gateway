@@ -1,6 +1,7 @@
 """Gemini Interactions adapter for the 2026-05-20 steps schema."""
 
 from collections.abc import Mapping, Sequence
+from typing import cast
 
 from ...models import LLMInvocation
 from ..contracts import ChatMessage
@@ -37,13 +38,17 @@ class GeminiInteractionsClient(NativeLLMClient):
         segment: list[Mapping[str, object]] = []
         previous_output = False
         for step in self._typed_items(payload.get("steps"), payload):
-            if step["type"] == "function_call":
+            step_type = cast(str, step["type"])
+            if step_type == "function_call":
                 raise self._native_failure(payload, "provider_response")
-            is_output = step["type"] == "model_output"
+            is_output = step_type == "model_output"
             if is_output:
                 if not previous_output:
                     segment.clear()
                 segment.append(step)
+            elif step_type in ("user_input", "thought") or step_type.endswith(("_call", "_result")):
+                # A later input, reasoning step, or tool exchange supersedes the preceding output.
+                segment.clear()
             previous_output = is_output
 
         parts = []

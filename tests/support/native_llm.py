@@ -29,6 +29,10 @@ from tests.support.logging import structured_test_logger
 _AUTH_HEADERS = {"authorization", "x-api-key", "x-goog-api-key"}
 
 
+async def _unexpected_rate_wait(delay: float) -> None:
+    pytest.fail(f"Unexpected rate-gate wait of {delay} seconds")
+
+
 class NativeContract:
     client_type: type[ProtocolLLMClient]
     path: str
@@ -130,7 +134,9 @@ class NativeContract:
         if nested:
             pairs.append((2, 1))
         rate = RateGate(
-            ResolvedRatePolicy((ResolvedRateWindow(len(pairs), 60),)), monotonic=lambda: 0.0
+            ResolvedRatePolicy((ResolvedRateWindow(len(pairs), 60),)),
+            monotonic=lambda: 0.0,
+            sleep=_unexpected_rate_wait,
         )
         logger, stream = structured_test_logger("tests.native-retries")
         records = BufferingHandler(100)
@@ -254,7 +260,11 @@ class NativeContract:
     @pytest.mark.parametrize("scope", ["http", "protocol"])
     async def test_cancellation_in_retry_backoff_releases_capacity(self, scope: str) -> None:
         backoff = ControlledProvider()
-        rate = RateGate(ResolvedRatePolicy((ResolvedRateWindow(1, 60),)), monotonic=lambda: 0.0)
+        rate = RateGate(
+            ResolvedRatePolicy((ResolvedRateWindow(1, 60),)),
+            monotonic=lambda: 0.0,
+            sleep=_unexpected_rate_wait,
+        )
         capacity = CapacityGate(1)
         sends = 0
 

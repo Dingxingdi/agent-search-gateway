@@ -52,7 +52,7 @@ class OpenAIResponsesClient(NativeLLMClient):
                 if not isinstance(call_id, str) or not call_id:
                     raise self._native_failure(payload)
                 pending_shell_calls.add(call_id)
-            if kind == "shell_call_output" and item.get("status", "completed") == "completed":
+            if kind == "shell_call_output" and item.get("status") == "completed":
                 call_id = item.get("call_id")
                 if isinstance(call_id, str):
                     pending_shell_calls.discard(call_id)

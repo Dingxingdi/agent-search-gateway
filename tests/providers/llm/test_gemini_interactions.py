@@ -67,6 +67,7 @@ async def test_interactions_returns_last_contiguous_model_output(tmp_path: Path)
                 _model_output(
                     {"type": "text", "text": "second\n", "annotations": []}, status="done"
                 ),
+                {"type": "opaque", "data": "trailing metadata"},
             ),
         )
 
@@ -124,7 +125,8 @@ class TestInteractions(NativeContract):
         "options",
         [
             *({key: None} for key in ("model", "input", "system_instruction")),
-            *({key: None} for key in ("agent", "previous_interaction_id")),
+            *({key: None} for key in ("agent", "previous_interaction_id", "continuation_token")),
+            {"continuation_token": "resume"},
             *(
                 {key: value}
                 for key in ("store", "stream", "background")
@@ -190,6 +192,21 @@ class TestInteractions(NativeContract):
             (
                 _interaction(_model_output(_text("partial")), {"type": "function_call"}),
                 "provider_response",
+            ),
+            *(
+                (
+                    _interaction(
+                        _model_output(_text("preliminary")), *({"type": kind} for kind in later)
+                    ),
+                    "empty_output",
+                )
+                for later in (
+                    ("google_search_call",),
+                    ("google_search_result",),
+                    ("google_search_call", "google_search_result", "opaque"),
+                    ("thought",),
+                    ("user_input",),
+                )
             ),
             (_interaction(), "empty_output"),
             (_interaction({"type": "user_input", "content": [_text("user")]}), "empty_output"),

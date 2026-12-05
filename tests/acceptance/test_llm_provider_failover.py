@@ -474,10 +474,17 @@ async def test_mixed_protocol_search_respects_scope_and_filters(
                     assert (row["oa_status"], row["license"]) == ("green", "cc-by")
 
 
-@pytest.mark.parametrize("native_model", ["malformed", "oversized"])
+@pytest.mark.parametrize(
+    "native_model,expected_reason",
+    [("malformed", "invalid_markdown"), ("oversized", "input_budget_unfit")],
+)
 @pytest.mark.parametrize("frontend", ["cli", "mcp"])
 async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
-    paths: RuntimePaths, frontend: str, native_model: str, caplog: pytest.LogCaptureFixture
+    paths: RuntimePaths,
+    frontend: str,
+    native_model: str,
+    expected_reason: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # A fixed native option cannot fit even after truncating the user prompt.
     oversized = "private-preflight-value" * 400
@@ -555,16 +562,14 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
                 )
         assert sorted(calls) == sorted(partial_calls * 2)
         assert set(paths.results_dir.iterdir()) == before
-        native_failures = [
-            fields
+        native_failure_reasons = [
+            fields["reason"]
             for record in caplog.records
             if getattr(record, "gateway_event", None) == "provider_failed"
             and (fields := getattr(record, "gateway_fields", {})).get("model") == native_model
             and fields.get("stage") == "llm_search"
         ]
-        assert len(native_failures) == 2
-        if native_model == "malformed":
-            assert all(fields["reason"] == "invalid_markdown" for fields in native_failures)
+        assert native_failure_reasons == [expected_reason, expected_reason]
 
         for secret in (
             private_text,

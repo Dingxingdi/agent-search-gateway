@@ -226,7 +226,7 @@ def test_native_flags_accept_only_literal_false(
     ("protocol", "endpoint", "fields"),
     [
         ("openai", "responses", ("conversation", "previous_response_id", "background_options")),
-        ("gemini", "interactions", ("previous_interaction_id", "agent")),
+        ("gemini", "interactions", ("previous_interaction_id", "continuation_token", "agent")),
     ],
 )
 @pytest.mark.parametrize("value", [None, "private-value"])

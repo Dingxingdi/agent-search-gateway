@@ -31,7 +31,7 @@ def _message(*blocks: object, **fields: object) -> dict[str, object]:
 
 
 async def test_messages_sends_version_and_returns_end_turn_text(tmp_path: Path) -> None:
-    options = {"max_tokens": 64}
+    options = {"max_tokens": 64, "tools": [{"type": "web_search_20250305", "name": "web_search"}]}
     provider = {"provider": "proxy", "model": "m", "extra_body": options}
     config = resolve_config(
         {
@@ -88,6 +88,7 @@ async def test_messages_sends_version_and_returns_end_turn_text(tmp_path: Path) 
         "system": "s",
         "messages": [{"role": "user", "content": "u"}],
         "max_tokens": 64,
+        "tools": [{"type": "web_search_20250305", "name": "web_search"}],
     }
 
 

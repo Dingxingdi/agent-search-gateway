@@ -720,6 +720,7 @@ _NATIVE_FORBIDDEN_FIELDS = {
         "input",
         "system_instruction",
         "previous_interaction_id",
+        "continuation_token",
         "agent",
     ),
 }

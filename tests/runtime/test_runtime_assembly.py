@@ -220,10 +220,16 @@ async def test_physical_llm_client_prepares_chat_request(tmp_path: Path) -> None
     def assert_request_bytes(client: PreparedLLMClient) -> None:
         invocation = LLMInvocation("primary", "model", {"temperature": 0.2})
         prepared = client.prepare_request(invocation, [{"role": "user", "content": "你好"}])
-        expected = (
-            '{"model":"model","messages":[{"role":"user","content":"你好"}],"temperature":0.2}'
+        expected = httpx.Request(
+            "POST",
+            "https://llm-primary.example.test/v1/chat/completions",
+            json={
+                "model": "model",
+                "messages": [{"role": "user", "content": "你好"}],
+                "temperature": 0.2,
+            },
         )
-        assert prepared.content == expected.encode()
+        assert prepared.content == expected.content
 
     runtime = await Runtime.build(
         resolve_config(_config(), build_default_registry(), _environment()),
