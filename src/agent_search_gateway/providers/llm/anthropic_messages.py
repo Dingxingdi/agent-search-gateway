@@ -46,11 +46,17 @@ class AnthropicMessagesClient(NativeLLMClient):
         elif reason != "end_turn":
             raise self._native_failure(payload, "provider_response")
 
-        parts = []
+        parts: list[str] = []
         for block in self._typed_items(payload.get("content"), payload):
-            if block["type"] in ("tool_use", "refusal"):
+            block_type = block["type"]
+            if block_type in ("tool_use", "refusal"):
                 raise self._native_failure(payload, "provider_response")
-            if block["type"] == "text":
+            if block_type == "server_tool_use" or (
+                isinstance(block_type, str) and block_type.endswith("_tool_result")
+            ):
+                # Text before a hosted tool finishes can be a preamble to the final answer.
+                parts.clear()
+            elif block_type == "text":
                 value = block.get("text")
                 if not isinstance(value, str):
                     raise self._native_failure(payload)

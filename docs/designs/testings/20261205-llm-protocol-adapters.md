@@ -56,7 +56,7 @@ Use ConfigFailure with CONFIG_ERROR. Assert safe path/index and the relevant inv
 | Native owned keys | Responses model/input/instructions; Messages model/messages/system; Interactions model/input/system_instruction, including duplicate-value and null cases |
 | Stateless mode | Responses/Interactions store true, numeric false-equivalent, string and null; reject; omitted/false remains valid |
 | Execution mode | Each new protocol stream true or non-bool; Responses/Interactions background true or non-bool; reject |
-| Stateful/agent inputs | Responses conversation, previous_response_id, background_options; Interactions previous_interaction_id, agent; reject presence, including null |
+| Stateful/agent inputs | Responses conversation, previous_response_id, background_options; Interactions previous_interaction_id, continuation_token, agent; reject presence, including null |
 | Direct preflight | Alias mismatch, unsupported role sequence, invalid text values and native fields; no send or retry |
 | Chat compatibility | Existing model/messages collision remains the existing preflight error, not a newly introduced startup rejection |
 

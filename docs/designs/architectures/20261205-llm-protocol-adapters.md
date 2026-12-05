@@ -62,7 +62,7 @@ Runtime resolves the existing alias protocol/endpoint pair to one of four first-
 |---|---|---|
 | OpenAI Responses | model, input, instructions | store must be false if supplied and is emitted as false; stream/background if present must be false; reject conversation, previous_response_id and background_options |
 | Anthropic Messages | model, messages, system | max_tokens required, positive int; stream if present must be false |
-| Gemini Interactions | model, input, system_instruction | store must be false if supplied and is emitted as false; stream/background if present must be false; reject previous_interaction_id and agent |
+| Gemini Interactions | model, input, system_instruction | store must be false if supplied and is emitted as false; stream/background if present must be false; reject previous_interaction_id, continuation_token and agent |
 
 These constraints implement the synchronous stateless scope, not a vendor-option allowlist. Model-specific generation, reasoning and supported server-side tools remain native pass-through. The gateway does not execute client-side tool calls or continue an unfinished interaction. The error-handling spec will detail exact terminal-status behavior.
 

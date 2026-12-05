@@ -47,7 +47,7 @@ After resolving the referenced aliases, validate all native invocations in Searc
 | Responses/Interactions store supplied with any value other than literal false | Configuration failure; omitted or literal false produces a false value in the request |
 | Native stream supplied with any value other than literal false | Configuration failure; no SSE |
 | Responses/Interactions background supplied with any value other than literal false | Configuration failure; no background job |
-| Responses conversation, previous_response_id or background_options supplied; Interactions previous_interaction_id or agent supplied | Configuration failure, including explicit null; no session/state dependency |
+| Responses conversation, previous_response_id or background_options supplied; Interactions previous_interaction_id, continuation_token or agent supplied | Configuration failure, including explicit null; no session/state dependency |
 | Other native generation and server-side tool options | Pass through as configured; do not add a model/parameter/tool capability catalogue or comprehensive vendor schema validator |
 | Existing Chat reserved model/messages collision | Preserve current preflight validation timing and error classification |
 
@@ -100,7 +100,7 @@ For a successful terminal envelope:
 
 **Anthropic Messages**
 - Require the documented assistant message shape and content array. Accept end_turn, or stop_sequence when the invocation explicitly configured a custom stop sequence and usable output is present.
-- Join text blocks in order. Thinking/redacted_thinking, server-tool metadata, server-tool calls/results and other valid non-text blocks are not output text.
+- Join the final answer’s text blocks in wire order. Each server tool call or result starts a new answer segment. Discard text from before that boundary and require usable text after the last tool exchange. Skip thinking, redacted thinking and other non-text metadata when joining the selected blocks.
 - A client tool request, pause_turn, refusal or token/context limit is not a finished usable text result, even when partial text exists. Do not send continuation requests or increase token limits. A completed server-managed tool operation with valid final text is allowed.
 
 **Gemini Interactions**

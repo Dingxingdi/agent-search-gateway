@@ -30,7 +30,7 @@ def _message(*blocks: object, **fields: object) -> dict[str, object]:
     }
 
 
-async def test_messages_sends_version_and_returns_end_turn_text(tmp_path: Path) -> None:
+async def test_messages_sends_version_and_parses_final_json_after_search(tmp_path: Path) -> None:
     options = {"max_tokens": 64, "tools": [{"type": "web_search_20250305", "name": "web_search"}]}
     provider = {"provider": "proxy", "model": "m", "extra_body": options}
     config = resolve_config(
@@ -56,12 +56,13 @@ async def test_messages_sends_version_and_returns_end_turn_text(tmp_path: Path) 
         return httpx.Response(
             200,
             json=_message(
-                _text(" first "),
+                _text("I will search for that."),
                 {"type": "thinking", "thinking": "private"},
                 {"type": "server_tool_use", "id": "search", "name": "web_search"},
                 {"type": "web_search_tool_result", "tool_use_id": "search", "content": []},
+                _text('{"answer":"first '),
                 {"type": "redacted_thinking", "data": "private"},
-                _text("second\n"),
+                _text('second"}'),
             ),
         )
 
@@ -71,13 +72,13 @@ async def test_messages_sends_version_and_returns_end_turn_text(tmp_path: Path) 
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        result = await runtime.llm_clients["proxy"].complete_text(
+        result = await runtime.llm_clients["proxy"].complete_json(
             LLMInvocation("proxy", "m", options),
             [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
         )
     finally:
         await runtime.aclose()
-    assert result == " first second\n"
+    assert result == {"answer": "first second"}
     (request,) = requests
     assert request.method == "POST"
     assert str(request.url) == "https://llm.test/v1/messages"
@@ -159,6 +160,10 @@ class TestMessages(NativeContract):
             (_message(_text("partial"), {"type": "refusal"}), "provider_response"),
             (_message({"type": "thinking", "thinking": "private"}), "empty_output"),
             (_message(_text(" ")), "empty_output"),
+            *(
+                (_message(_text("Searching."), {"type": block_type}, _text(" ")), "empty_output")
+                for block_type in ("server_tool_use", "web_search_tool_result")
+            ),
         ],
     )
     async def test_invalid_response(self, payload: object, category: str) -> None:
