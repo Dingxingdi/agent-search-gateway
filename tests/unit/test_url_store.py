@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import FrozenInstanceError, fields
+from dataclasses import FrozenInstanceError, fields, replace
 from enum import StrEnum
 
 import pytest
@@ -35,6 +35,34 @@ def test_url_record_preserves_exactly_five_frozen_fields() -> None:
     }
 
 
+async def test_get_or_create_initializes_direct_record_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger="agent_search_gateway.url_store")
+    store = URLStore()
+    url = normalize_url(" https://EXAMPLE.com/page ")
+    assert store.get(url) is None
+    async with store.serialization(url):
+        first = store.get_or_create(url)
+        second = store.get_or_create(url)
+    assert first == URLRecord(url)
+    assert tuple(getattr(first, field.name) for field in fields(URLRecord)) == (
+        url,
+        "",
+        "",
+        "",
+        URLStatus.NEED_FETCH,
+    )
+    assert second is first
+    assert store.get(url) is first
+    commits = [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if vars(record).get("gateway_event") == "url_state_committed"
+    ]
+    assert commits == [{"previous_status": None, "status": "need_fetch"}]
+
+
 async def test_candidate_pair_is_atomic_and_first_abstract_wins() -> None:
     store = URLStore()
     url = normalize_url("https://EXAMPLE.com/page")
@@ -49,17 +77,17 @@ async def test_candidate_pair_is_atomic_and_first_abstract_wins() -> None:
     assert store.get(url) == second
 
 
-@pytest.mark.parametrize(
-    ("raw_content", "content", "status"),
-    [
-        (" raw\n", "", URLStatus.NEED_JUDGE),
-        ("", " content\n", URLStatus.NEED_JUDGE),
-        (" raw\n", " content\n", URLStatus.NEED_JUDGE),
-        ("\n ", "\t", URLStatus.NEED_FETCH),
-        (" raw\n", "\t", URLStatus.NEED_JUDGE),
-        ("\n ", " content\n", URLStatus.NEED_JUDGE),
-    ],
-)
+_CANDIDATE_CASES = [
+    (" raw\n", "", URLStatus.NEED_JUDGE),
+    ("", " content\n", URLStatus.NEED_JUDGE),
+    (" raw\n", " content\n", URLStatus.NEED_JUDGE),
+    ("\n ", "\t", URLStatus.NEED_FETCH),
+    (" raw\n", "\t", URLStatus.NEED_JUDGE),
+    ("\n ", " content\n", URLStatus.NEED_JUDGE),
+]
+
+
+@pytest.mark.parametrize(("raw_content", "content", "status"), _CANDIDATE_CASES)
 async def test_candidate_meaningfulness_preserves_nonempty_text(
     raw_content: str, content: str, status: URLStatus
 ) -> None:
@@ -71,11 +99,13 @@ async def test_candidate_meaningfulness_preserves_nonempty_text(
     assert record.status is status
 
 
-async def _store_at(status: URLStatus) -> tuple[URLStore, URLRecord]:
+async def _store_at(
+    status: URLStatus, abstract: str = "First abstract"
+) -> tuple[URLStore, URLRecord]:
     store = URLStore()
     url = normalize_url("https://example.com/page")
-    record = store.admit(url, "First abstract")
     async with store.serialization(url):
+        record = store.admit(url, abstract) if abstract else store.get_or_create(url)
         if status in {URLStatus.NEED_CLEAN, URLStatus.NEED_SAFETY, URLStatus.READY}:
             record = store.accept_candidate(url, raw_content="raw-A")
             assert record.status is URLStatus.NEED_CLEAN
@@ -86,46 +116,98 @@ async def _store_at(status: URLStatus) -> tuple[URLStore, URLRecord]:
                 record = store.mark_ready(url)
         elif status is URLStatus.UNAVAILABLE:
             record = store.mark_unavailable(url)
-    if status is URLStatus.NEED_JUDGE:
+        elif status is URLStatus.NEED_JUDGE and not abstract:
+            # Search requires an abstract, so only this valid snapshot needs a private commit.
+            record = store._commit(URLRecord(url, raw_content="raw-A", status=status))
+    if status is URLStatus.NEED_JUDGE and abstract:
         record = await store.admit_candidate(url, "Later abstract", raw_content="raw-A")
     assert record.status is status
     return store, record
 
 
+@pytest.mark.parametrize("abstract", ["", "First abstract"], ids=["direct", "search"])
 @pytest.mark.parametrize("status", list(URLStatus))
-async def test_metadata_admission_preserves_every_existing_status(status: URLStatus) -> None:
-    store, before = await _store_at(status)
-    after = store.admit(before.url, " Second abstract ")
-    assert after == before
-    assert after.abstract == "First abstract"
-    assert store.get(before.url) == before
-
-
-@pytest.mark.parametrize("status", list(URLStatus))
-async def test_search_candidate_preserves_selected_and_terminal_states(status: URLStatus) -> None:
-    store, before = await _store_at(status)
-    after = await store.admit_candidate(
-        before.url, "Second abstract", raw_content="raw-B", content="content-B"
+async def test_get_or_create_preserves_every_existing_snapshot(
+    status: URLStatus, abstract: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    store, before = await _store_at(status, abstract)
+    caplog.clear()
+    caplog.set_level("DEBUG", logger="agent_search_gateway.url_store")
+    async with store.serialization(before.url):
+        assert store.get_or_create(before.url) is before
+        assert store.get_or_create(before.url) is before
+    assert store.get(before.url) is before
+    assert before.abstract == abstract
+    assert not any(
+        vars(record).get("gateway_event") == "url_state_committed" for record in caplog.records
     )
-    if status is URLStatus.NEED_FETCH:
-        assert after.status is URLStatus.NEED_JUDGE
-        assert (after.raw_content, after.content) == ("raw-B", "content-B")
-        assert before.raw_content == before.content == ""
-        assert before.status is URLStatus.NEED_FETCH
-    else:
-        assert after == before
-    assert after.abstract == "First abstract"
 
 
-@pytest.mark.parametrize("status", [URLStatus.READY, URLStatus.UNAVAILABLE])
-async def test_terminal_candidate_admission_while_url_is_locked(status: URLStatus) -> None:
-    store, before = await _store_at(status)
-    async with store.serialization(before.url), asyncio.timeout(1):
-        after = await store.admit_candidate(before.url, "Later abstract", content="later body")
+async def test_admit_backfills_only_abstract_on_direct_record() -> None:
+    store, before = await _store_at(URLStatus.READY, abstract="")
+    after = store.admit(before.url, " A ")
+    assert after == replace(before, abstract="A")
+    assert store.get(before.url) is after
+    assert store.admit(before.url, "B") is after
+    assert before.abstract == ""
+
+
+@pytest.mark.parametrize("abstract", ["", "First abstract"], ids=["direct", "search"])
+@pytest.mark.parametrize("status", list(URLStatus))
+async def test_metadata_admission_preserves_every_existing_status(
+    status: URLStatus, abstract: str
+) -> None:
+    store, before = await _store_at(status, abstract)
+    after = store.admit(before.url, " Second abstract ")
+    assert after == replace(before, abstract=abstract or "Second abstract")
+    assert store.admit(before.url, "Third abstract") is after
+    assert store.get(before.url) is after
+    assert before.abstract == abstract
+    if abstract:
         assert after is before
+
+
+@pytest.mark.parametrize("abstract", ["", "First abstract"], ids=["direct", "search"])
+@pytest.mark.parametrize("status", list(URLStatus))
+@pytest.mark.parametrize(("raw_content", "content", "candidate_status"), _CANDIDATE_CASES)
+async def test_search_candidate_preserves_selected_and_terminal_states(
+    status: URLStatus, abstract: str, raw_content: str, content: str, candidate_status: URLStatus
+) -> None:
+    store, before = await _store_at(status, abstract)
+    after = await store.admit_candidate(
+        before.url, " Second abstract ", raw_content=raw_content, content=content
+    )
+    expected = replace(before, abstract=abstract or "Second abstract")
+    if status is URLStatus.NEED_FETCH:
+        expected = replace(
+            expected,
+            raw_content=raw_content if raw_content.strip() else "",
+            content=content if content.strip() else "",
+            status=candidate_status,
+        )
+    assert after == expected
+    assert store.get(before.url) is after
+    assert before.abstract == abstract
+    if abstract and status is not URLStatus.NEED_FETCH:
+        assert after is before
+
+
+@pytest.mark.parametrize("abstract", ["", "First abstract"], ids=["direct", "search"])
+@pytest.mark.parametrize("status", [URLStatus.READY, URLStatus.UNAVAILABLE])
+async def test_terminal_candidate_admission_while_url_is_locked(
+    status: URLStatus, abstract: str
+) -> None:
+    store, before = await _store_at(status, abstract)
+    async with store.serialization(before.url), asyncio.timeout(1):
+        after = await store.admit_candidate(before.url, " Later abstract ", content="later body")
+        assert after == replace(before, abstract=abstract or "Later abstract")
+        assert (
+            await store.admit_candidate(before.url, "Third abstract", content="other body") is after
+        )
         with pytest.raises(ValueError, match="non-empty abstract"):
             await store.admit_candidate(before.url, " ", content="later body")
-    assert store.get(before.url) is before
+    assert store.get(before.url) is after
+    assert before.abstract == abstract
 
 
 @pytest.mark.parametrize("from_search", [False, True])
@@ -243,6 +325,7 @@ async def test_stage_operations_require_admission(operation: str) -> None:
     assert store.get(url) is None
 
 
+@pytest.mark.parametrize("abstract", ["", "Abstract"])
 @pytest.mark.parametrize(
     ("status", "raw_content", "content"),
     [
@@ -259,18 +342,28 @@ async def test_stage_operations_require_admission(operation: str) -> None:
     ],
 )
 def test_store_rejects_invalid_body_status_combinations(
-    status: URLStatus, raw_content: str, content: str
+    status: URLStatus, raw_content: str, content: str, abstract: str
 ) -> None:
     store = URLStore()
     url = normalize_url("https://example.com/page")
     before = store.admit(url, "Abstract")
     invalid = URLRecord(
-        url, raw_content=raw_content, content=content, abstract="Abstract", status=status
+        url, raw_content=raw_content, content=content, abstract=abstract, status=status
     )
     # Exercise the private atomic commit guard, without adding an arbitrary public setter.
     with pytest.raises(ValueError):
         store._commit(invalid)
     assert store.get(url) == before
+
+
+@pytest.mark.parametrize("abstract", [" ", "\n\t"])
+def test_store_rejects_nonempty_whitespace_abstracts(abstract: str) -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/page")
+    before = store.admit(url, "Abstract")
+    with pytest.raises(ValueError, match="non-empty abstract"):
+        store._commit(URLRecord(url, abstract=abstract))
+    assert store.get(url) is before
 
 
 @pytest.mark.parametrize("status", [URLStatus.NEED_FETCH, URLStatus.NEED_JUDGE])
@@ -297,6 +390,40 @@ async def test_invalid_clean_output_leaves_need_clean_unchanged(content: str) ->
         with pytest.raises(ValueError):
             store.set_clean_content(before.url, content)
     assert store.get(before.url) == before
+
+
+@pytest.mark.parametrize(
+    ("status", "existing_abstract"),
+    [(None, "")]
+    + [(status, abstract) for status in URLStatus for abstract in ["", "First abstract"]],
+)
+@pytest.mark.parametrize("abstract", ["", " \n\t"], ids=["empty", "whitespace"])
+@pytest.mark.parametrize("with_candidate", [False, True], ids=["admit", "admit_candidate"])
+async def test_invalid_abstract_never_writes(
+    status: URLStatus | None,
+    existing_abstract: str,
+    abstract: str,
+    with_candidate: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    if status is None:
+        store = URLStore()
+        url = normalize_url("https://example.com/page")
+        before = None
+    else:
+        store, before = await _store_at(status, existing_abstract)
+        url = before.url
+    caplog.clear()
+    caplog.set_level("DEBUG", logger="agent_search_gateway.url_store")
+    with pytest.raises(ValueError, match="non-empty abstract"):
+        if with_candidate:
+            await store.admit_candidate(url, abstract, raw_content="raw-B", content="content-B")
+        else:
+            store.admit(url, abstract)
+    assert store.get(url) is before
+    assert not any(
+        vars(record).get("gateway_event") == "url_state_committed" for record in caplog.records
+    )
 
 
 async def test_abstract_validation_and_normalized_url_contract() -> None:
@@ -350,10 +477,10 @@ async def test_concurrent_admissions_keep_first_complete_candidate_pair() -> Non
     assert second.status is URLStatus.NEED_JUDGE
 
 
-async def test_waiting_admission_rereads_completed_fetch_state() -> None:
+@pytest.mark.parametrize("abstract", ["", "First abstract"], ids=["direct", "search"])
+async def test_waiting_admission_rereads_completed_fetch_state(abstract: str) -> None:
     store = URLStore()
     url = normalize_url("https://example.com/page")
-    store.admit(url, "First abstract")
     started = asyncio.Event()
 
     async def search_admission() -> URLRecord:
@@ -363,6 +490,7 @@ async def test_waiting_admission_rereads_completed_fetch_state() -> None:
         )
 
     async with store.serialization(url):
+        store.admit(url, abstract) if abstract else store.get_or_create(url)
         waiting = asyncio.create_task(search_admission())
         await started.wait()
         assert not waiting.done()
@@ -370,8 +498,10 @@ async def test_waiting_admission_rereads_completed_fetch_state() -> None:
         store.set_clean_content(url, "content-A")
         ready = store.mark_ready(url)
 
-    assert await waiting == ready
-    assert store.get(url) == ready
+    after = await waiting
+    assert after == replace(ready, abstract=abstract or "Search abstract")
+    assert store.get(url) is after
+    assert ready.abstract == abstract
 
 
 async def test_serialization_is_per_url_and_cancelled_waiter_does_not_poison_lock() -> None:

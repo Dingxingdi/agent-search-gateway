@@ -32,13 +32,13 @@ The optional `agent-search-gateway-mcp` executable uses STDIO by default (`--tra
 | `paper_search(query, provider=null)` | Search enabled academic providers. |
 | `llm_search(prompt, scope="web", provider=null, model=null)` | Search with configured LLM invocations. |
 | `agent_search(prompt, scope="web", provider=null, model=null)` | Search with configured Agent invocations. |
-| `url_fetch(url, focus=null)` | Fetch a URL already admitted by search in the current daemon, optionally focused on a topic. |
+| `url_fetch(url, focus=null)` | Fetch an HTTP(S) URL directly, with an optional focus. |
 
 Arguments are named JSON fields with strict types. The required `query`, `prompt`, or `url` must be a nonblank string. The allowed `scope` strings are `web` (default), `paper`, and `all`. Omit `provider`, `model`, or `focus` or pass JSON `null` to use the default. A supplied provider or model must be a string and is matched exactly and case-sensitively after trimming. A blank selector is rejected. Supplying both filters selects their intersection. Focus is trimmed, and a blank focus is equivalent to null.
 
 A successful call returns one `TextContent` with `isError` false. Each search returns the complete JSONL text, preserving row order, whitespace, and final newlines. An empty search returns the empty string. Fetch returns the daemon's literal text, including the successful unavailable message `URL unavailable: it may have failed content validation or been flagged as unsafe.` Fetch text is never interpreted as a filename.
 
-Unknown tools and schema violations (including extra fields, wrong types, or an invalid scope) produce a JSON-RPC `INVALID_PARAMS` error. Business failures return one `TextContent` with `isError` true, safe guidance, and the existing gateway error code when applicable. For example, fetching a URL that search has not admitted returns `url_not_admitted`. For client configuration, lifecycle and the HTTP trust boundary, see [MCP client setup](../README.md#mcp-client-setup).
+Unknown tools and schema violations (including extra fields, wrong types, or an invalid scope) produce a JSON-RPC `INVALID_PARAMS` error. Business failures return one `TextContent` with `isError` true, safe guidance, and the existing gateway error code when applicable. For client configuration, lifecycle and the HTTP trust boundary, see [MCP client setup](../README.md#mcp-client-setup).
 
 ### HTTP provider configuration
 
@@ -75,7 +75,7 @@ Firecrawl Search returns metadata without requesting page scraping; page bodies 
 
 arXiv supports `query_fields` (nonempty ordered unique list of `ti`/`abs`, default `["ti", "abs"]`), `max_results` (integer 1–100, default 10), `sort_by` (`relevance`/`submittedDate`/`lastUpdatedDate`, default `relevance`) and `sort_order` (`ascending`/`descending`, default `descending`). Ordinary terms are AND-connected, fields within each term are OR-connected, and quoted phrases stay grouped. There is one logical query with existing retries, without LLM rewriting or a second retrieval pass. Literal inputs that cannot preserve their meaning in upstream syntax fail the arXiv provider with `PROTOCOL_ERROR` before HTTP; successful sibling providers remain usable. Long natural-language AND queries may reduce recall.
 
-Nimble (`nimble`), Context.dev (`context_dev`) and Valyu (`valyu`) each support independently enabled Web Search and Fetch. Keyword search retains metadata only. Fetching a body requires an explicit `url-fetch` on an admitted URL. Select an enabled Search provider with `--provider`; configure Fetch enablement and `fetch_order` to select or prioritize Fetch providers.
+Nimble (`nimble`), Context.dev (`context_dev`) and Valyu (`valyu`) each support independently enabled Web Search and Fetch. Keyword search retains metadata only. Fetching a body requires an explicit `url-fetch`. Select an enabled Search provider with `--provider`; configure Fetch enablement and `fetch_order` to select or prioritize Fetch providers.
 
 Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--provider context_dev`, shorten an overlong query or select another enabled Search provider.
 
@@ -190,7 +190,7 @@ Web rows retain exactly `url` and `abstract`; paper rows retain the existing
 paper schema with `agent:<alias>` provenance. Mixed results add a `type`
 discriminator and put Web rows before paper rows. Empty successful branches and
 partial success follow the documented search behavior; complete failure writes
-no result file. Paper landing admission and PDF metadata rules are shared.
+no result file. Paper results add only landing URLs to the store. Callers can pass a PDF URL directly to Fetch. Extraction depends on provider support and body validation.
 
 `search_llm` and `search_agent` are independently optional. An Agent-only search
 setup still requires valid configuration for all four Fetch LLM stages.
@@ -228,7 +228,11 @@ Search does not request full page text and performs no cheap check, Judge, Clean
 
 URL records hold exactly URL, raw content, content, abstract and status. The six statuses are `need_fetch`, `need_judge`, `need_clean`, `need_safety`, `ready` and `unavailable`. Metadata-only Search admission starts at `need_fetch`; natural body candidates start at `need_judge`.
 
-Fetch requires an admitted URL. Under the existing per-URL lock it rereads state, judges cached candidates, cleans when required and runs Safety once for the final body. Cached-body rejection clears both body fields and continues actual Fetch. Pure execution failure then leaves `need_fetch`; stage errors retain the last completed state for a later retry. A ready body reuses its Safety result, without TTL or refresh. Focus summaries are request-specific and never cached. Unavailable records retain the existing unavailable response.
+CLI `url-fetch` and MCP `url_fetch` accept a valid HTTP(S) URL without prior Search. For example, `asg url-fetch https://www.iana.org/help/example-domains` works from an empty store. Each unknown URL adds an in-memory record at `need_fetch` with an empty abstract. If Search later finds the same normalized URL, its first valid abstract fills that field and preserves the Fetch state and body. Fetch may consume provider and LLM quota. Under the per-URL lock, Fetch rereads state, judges cached candidates, fetches a replacement if needed, cleans raw text when required and runs Safety on the final body.
+
+Provider exhaustion without usable content or a Safety rejection can return a successful unavailable response. An `unavailable` record has no TTL. With no enabled Fetch provider, a direct Fetch returns `no_url_fetch_providers`. If every provider pipeline fails during execution, it returns `all_providers_failed`. Execution failures leave the last completed state available for retry. A plain Fetch reuses a `ready` body and its Safety result. The optional focus produces a request-specific summary. Restarting clears all URL state, and the same URL can be fetched directly again.
+
+Use Fetch only with trusted callers. Target reachability depends on the deployment and configured provider. Content Safety runs after retrieval and provides no network-layer SSRF protection.
 
 ### Keyword result URL identity
 

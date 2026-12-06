@@ -3,9 +3,9 @@
 [![CI](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-`agent-search-gateway` is a local foreground daemon plus a thin CLI for aggregated keyword search, LLM and Agent search, academic discovery, and fetching URLs admitted by search.
+`agent-search-gateway` is a local foreground daemon plus a thin CLI for aggregated keyword search, LLM and Agent search, academic discovery, and direct HTTP(S) URL fetching.
 
-The gateway keeps URL admission and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks the local installation and, when enabled, the configured open-webSearch daemon.
+The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks the local installation and, when enabled, the configured open-webSearch daemon.
 
 ## Installation
 
@@ -57,7 +57,7 @@ Run `agent-search-gateway start` in its own foreground process. Run the MCP serv
 
 Remote clients receive the complete result text and need no access to local result paths. The gateway preserves the search JSONL (including an empty success) and returns Fetch text literally, even if it resembles a filename. The gateway does not truncate results, though a client's rendering or event-size limits may apply. See the [tool signatures and error contract](docs/public-interface.md#mcp-server).
 
-CLI and MCP callers share URL admission, cached bodies and paid provider quotas in a single trust domain. Restarting the daemon loses in-memory state, so a new search must admit a URL before Fetch can use it again. Client cancellation, disconnection or exit can leave daemon work running. If execution outcome is unknown, do not retry automatically: another call can incur duplicate charges.
+Use the CLI and MCP only with callers in a single trust domain. They share cached bodies and paid provider quotas, and can submit any valid HTTP(S) URL directly. Which targets a provider can reach depends on the deployment and provider. Safety evaluates retrieved content after the request and provides no network-layer SSRF protection. Restarting clears the cache, so fetching the same URL again can incur fresh charges. Client cancellation, disconnection or exit can leave daemon work running. If execution outcome is unknown, do not retry automatically: another call can incur duplicate charges.
 
 **Remote HTTP access.** Keep the backend on loopback and restrict access to a trusted reverse proxy or secure tunnel on the same host. That boundary must provide authentication, TLS and external access restrictions. Validate the external Host and any Origin **before** forwarding an approved backend Host and, if translation is necessary, its corresponding backend Origin. Never discard or rewrite an unvalidated Origin. The backend accepts only the loopback Hosts `127.0.0.1`, `localhost`, and `[::1]`, either with an explicit port or without one, with the matching `http://` Origins. DNS rebinding protection stays enabled even on a non-loopback bind, which emits a warning on stderr. Binding another address does not enable external hostnames, native authentication or tenant isolation.
 
@@ -173,7 +173,7 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 
 Parallel accepts optional Search mode `turbo`, `fast`, `basic`, or `advanced`, plus independent Search and Extract fetch policies. Extract always requests full content internally, while Search result count is left to Parallel's provider default. When enabling Parallel, set `api_key_env` to the name of the environment variable that holds the credential.
 
-Jina Reader is a credential-free, fetch-only provider, so its configuration must omit `api_key_env`. Each actual Jina Reader request sends `X-No-Cache: true` to refresh Reader-side content. This does not bypass content already prepared by the gateway: an admitted URL whose body is already prepared still short-circuits before provider dispatch, and the gateway exposes no force-refresh option. Use `fetch_order` to give Jina priority when free-first behavior is desired.
+Jina Reader is a credential-free, fetch-only provider, so its configuration must omit `api_key_env`. Each actual Jina Reader request sends `X-No-Cache: true` to refresh Reader-side content. This does not bypass content already prepared by the gateway: a URL with a ready body still short-circuits before provider dispatch, and the gateway exposes no force-refresh option. Use `fetch_order` to give Jina priority when free-first behavior is desired.
 
 Search and Fetch share the same logical provider's credential pool; each member has its own optional gates. LLM aliases likewise share their pool across models and stages.
 
@@ -183,7 +183,7 @@ The gateway has 37 registrations across 29 Web providers, 7 Academic providers a
 
 The example configuration disables all four entries. Edit `[web_providers.nimble]`, `[web_providers.context_dev]` or `[web_providers.valyu]` to enable `enable_search` and `enable_fetch` independently. Set `enabled = true` in `[academic_providers.valyu]` to include Valyu in paper discovery. Supply the environment variable named by each enabled entry to the daemon, then run `agent-search-gateway stop` and `agent-search-gateway start` to load the changes.
 
-Keyword Search returns metadata. To retrieve the body of an admitted URL, call `url-fetch` explicitly. The daemon tries enabled Fetch providers according to `fetch_order`, followed by unlisted enabled providers in declaration order. To use a single Fetch provider, enable Fetch only for that provider. The `--provider` selector applies to Search.
+Keyword Search returns metadata. To retrieve a page body, call `url-fetch` explicitly. The daemon tries enabled Fetch providers according to `fetch_order`, followed by unlisted enabled providers in declaration order. To use a single Fetch provider, enable Fetch only for that provider. The `--provider` selector applies to Search.
 
 Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. `response_length` and `max_num_results` bound individual requests. Web and Academic Valyu have separate local credential pools, even with the same key, so these settings cannot enforce a shared billing cap. Calls from both pools may spend the same upstream allowance. [Shared quota coordination (#119)](https://github.com/Dingxingdi/agent-search-gateway/issues/119)
 
@@ -191,7 +191,7 @@ Context.dev Search accepts queries of 1–500 characters. The adapter rejects qu
 
 #### Firecrawl search and explicit fetch
 
-Firecrawl keyword search requests Web metadata (URLs, titles and descriptions/highlights), without `scrapeOptions`. Search does not fetch or cache page bodies, including unexpected bodies returned upstream. Fetching an admitted URL requires an explicit `url-fetch`; only that step calls Scrape with the configured formats and parsers. Search and Fetch remain separately billable upstream operations.
+Firecrawl keyword search requests Web metadata (URLs, titles and descriptions/highlights), without `scrapeOptions`. Search does not fetch or cache page bodies, including unexpected bodies returned upstream. An explicit `url-fetch` calls Scrape with the configured formats and parsers when Firecrawl handles the request. Search and Fetch remain separately billable upstream operations.
 
 Configure these options in the existing `[web_providers.firecrawl]` table:
 
@@ -287,8 +287,7 @@ engine succeeded; `results[*].engine` confirms only the engines with observed hi
 
 Use `keyword-search --provider NAME` to isolate an enabled Search provider.
 `url-fetch` has no `--provider` flag: isolate Fetch using a temporary configuration
-or the opt-in adapter checks below. Normal CLI Fetch still requires a URL admitted
-by search in the same gateway runtime.
+or the opt-in adapter checks below.
 
 #### Baidu Qianfan
 
@@ -357,7 +356,7 @@ api_url = "https://developer.zhihu.com"
 api_key_env = "ZHIHU_ACCESS_SECRET"
 ```
 
-`api_key_env` names the environment variable holding each credential in the daemon environment. `YUANBAO_API_KEY` and `ZHIHU_ACCESS_SECRET` are example names selected by this configuration; the adapters do not hardcode them. Export the named variables and restart the daemon after updating the configuration. Restarting clears in-memory URL admission and cached content, so search again before fetching URLs.
+`api_key_env` names the environment variable holding each credential in the daemon environment. `YUANBAO_API_KEY` and `ZHIHU_ACCESS_SECRET` are example names selected by this configuration; the adapters do not hardcode them. Export the named variables and restart the daemon after updating the configuration.
 
 Zhihu is one logical provider that concurrently calls the site-search and global-search APIs at `/api/v1/content/zhihu_search` and `/api/v1/content/global_search`. One logical search may consume two API quotas; retries can add physical requests. An ordinary failure in either branch preserves the successful sibling's results, including a successful empty result. Both branches failing makes the logical provider fail.
 
@@ -382,7 +381,7 @@ search_api_url = "https://api.search.tinyfish.ai"
 fetch_api_url = "https://api.fetch.tinyfish.ai"
 ```
 
-Edit these two keys in each existing TinyFish credential entry; keep its authentication reference and provider enable flags unchanged. Upgrading the package or changing `config.example.toml` does not update an existing user configuration. Restart the daemon after updating its configuration; restarting clears in-memory URL admission and cached content, so search again before using `url-fetch`. Deliberately configured custom endpoints remain supported and are not automatically rewritten.
+Edit these two keys in each existing TinyFish credential entry; keep its authentication reference and provider enable flags unchanged. Upgrading the package or changing `config.example.toml` does not update an existing user configuration. Restart the daemon after updating its configuration. Deliberately configured custom endpoints remain supported and are not automatically rewritten.
 
 #### Known provider limitations
 
@@ -392,7 +391,7 @@ ScraperAPI (`scraperapi`) and Scrape.do (`scrape_do`) can return Google `google.
 
 A recognized wrapper with a missing, duplicate, empty, malformed, or unsafe destination is discarded individually. Unknown URL shapes, including unsupported opaque formats outside this rule, pass through unchanged to the existing URL rules. The gateway does not follow network redirects, recursively unwrap destinations, or decode opaque tokens. This shared rule covers matching links from every keyword provider; it does not rewrite LLM, Agent, or paper-search URLs, migrate previously admitted URLs, or establish that a particular provider has returned this shape in a live test.
 
-If unsupported wrapper formats affect your results, use another search provider or set `enable_search = false` in the `[web_providers.scraperapi]` and `[web_providers.scrape_do]` blocks. Their `enable_fetch` flags are independent and may remain enabled. Restarting clears previously admitted links and requires searching again before fetching URLs.
+If unsupported wrapper formats affect your results, use another search provider or set `enable_search = false` in the `[web_providers.scraperapi]` and `[web_providers.scrape_do]` blocks. Their `enable_fetch` flags are independent and may remain enabled.
 
 ## Commands
 
@@ -484,7 +483,7 @@ An explicitly empty or whitespace-only selector is an input error. Unmatched sel
 
 Filters affect search fan-out only. Normal paper OA enrichment can still run; keyword Search never invokes the Fetch body stages. `url-fetch`, `start`, `stop`, and `doctor` do not accept these flags. The daemon still validates and assembles all enabled providers at startup, so selecting one provider does not bypass startup validation for other enabled providers.
 
-Selection lasts for one request; the next command without flags uses the full configured set. After installing a version with these flags, stop and restart an already-running older daemon once to load the new code. Subsequent selector changes do not require restarting. Restarting clears in-memory URL admission and cached content, so search again before fetching previously admitted URLs.
+Selection lasts for one request; the next command without flags uses the full configured set. After installing a version with these flags, stop and restart an already-running older daemon once to load the new code. Subsequent selector changes do not require restarting.
 
 For a smoke test, start the daemon with `--debug` and correlate the result filename's request ID with the search-stage provider/model events. Only the selected search pipelines should execute; legitimate OA enrichment events may name other services. Successful search stdout remains only the absolute result-file path.
 
@@ -703,7 +702,7 @@ not resume a previous conversation.
 A successful branch may return no admissible rows and still create an empty file.
 Individual invocation or branch failures do not discard successful siblings.
 If all selected invocations or both branches fail, no result file is created.
-Only parsed and admitted landing URLs can be fetched; PDF metadata is not admitted.
+Paper results add landing URLs to the shared store. Pass a PDF URL directly to `url-fetch` to attempt extraction.
 
 | Budget | Limit |
 |---|---|
@@ -849,14 +848,20 @@ arXiv and dblp require no credentials. Semantic Scholar may set `api_key_env`; o
 
 `llm-search --scope paper` writes the same paper rows to `llm-<request-id>.jsonl`. `llm-search --scope all` uses the mixed sink: web rows are emitted first with `"type":"web"`, followed by paper rows with `"type":"paper"`. The `type` field is added only by the mixed writer. Plain `llm-search` remains the legacy web-only path and its JSONL bytes are unchanged.
 
-Paper landing URLs are admitted to the shared URL store using the academic abstract, or the title when no abstract exists, so a later `url-fetch` may retrieve them. Paper PDF URLs are output metadata only and are not admitted automatically. Unpaywall enrichment never replaces a stronger direct PDF and resolver failures do not discard an already discovered paper.
+Paper landing URLs are admitted to the shared URL store using the academic abstract, or the title when no abstract exists, so a later `url-fetch` may retrieve them. Paper Search returns PDF URLs as metadata and adds only landing URLs to the store. You can pass a `pdf_url` directly to `url-fetch`. Extraction depends on the configured provider and body validation. Unpaywall enrichment never replaces a stronger direct PDF and resolver failures do not discard an already discovered paper.
 
 Search commands create result files only after a successful branch has completed and all rows validate. Input/configuration errors, no-provider failures, and all-provider/all-branch failures do not create result files. A successful empty search may create an empty JSONL file.
 
-Fetch a URL that has already been admitted by a successful search. The final positional focus is optional:
+After a search, pass a result URL and an optional focus to Fetch.
 
 ```bash
 agent-search-gateway url-fetch "https://example.com/article" "pricing details"
+```
+
+You can also fetch a known URL directly, even immediately after starting the daemon.
+
+```bash
+asg url-fetch https://www.iana.org/help/example-domains
 ```
 
 `keyword-search`, `llm-search --scope web`, and `agent-search --scope web` print the absolute path of a newly created JSONL result file. Each line contains exactly two public fields:
@@ -867,7 +872,13 @@ agent-search-gateway url-fetch "https://example.com/article" "pricing details"
 
 Successful search files use `keyword-<request_id>.jsonl`, `llm-<request_id>.jsonl`, `paper-<request_id>.jsonl`, or `agent-<request_id>.jsonl`. In DEBUG mode that same eight-hex-character request ID appears on the daemon's internal events, making the result file a direct correlation key for the trace.
 
-A URL must first be admitted by keyword, LLM, Agent, or academic paper search before `url-fetch` can use it. Search admits URLs and any naturally supplied body candidate without running Fetch Judge, Clean, Safety or Focus. On explicit Fetch, a cached candidate is judged first; a rejected candidate is discarded before fetching a replacement. The gateway progresses through NEED_FETCH, NEED_JUDGE, NEED_CLEAN, NEED_SAFETY, READY and UNAVAILABLE as appropriate. Execution failures remain retryable at the last committed stage; semantic exhaustion or Safety rejection may mark the URL unavailable. READY content is reused without rerunning body stages. Optional Focus is a request-only summary and never replaces the cached full body. Admission, cached body content, and unavailable state are in memory only. A daemon restart therefore requires searching again before fetching the same URL.
+The first Fetch of an unknown valid HTTP(S) URL creates an in-memory record and sends the URL to the configured Fetch providers. Each new URL uses memory and may consume both provider and LLM quota. Search can populate metadata or a body candidate ahead of time. If Fetch rejects a candidate supplied by Search, it discards the candidate and tries the Fetch providers. Once Fetch accepts a body, it cleans raw text when needed and checks the final content for safety.
+
+If all Fetch providers fail to execute or return an empty raw body, Fetch reports `all_providers_failed`. Execution errors are retryable from the last completed stage.
+
+If Judge raises an execution error, Fetch stops immediately and returns the error. The URL remains retryable even if content checks rejected an earlier provider candidate.
+
+When Fetch finishes trying its providers without accepting a body, it returns the unavailable message if content checks rejected at least one Fetch provider candidate. Safety rejection also returns this message. The resulting UNAVAILABLE record has no TTL. A plain Fetch of a READY URL reuses the full body and its Safety result. An optional focus requests a summary for that call. Restarting clears both READY and UNAVAILABLE records, and a subsequent direct Fetch starts fresh.
 
 Business command stdout is final-output-only: successful search commands print only the absolute result path, and successful fetch commands print only their final text. DEBUG events are emitted by the daemon process to its stderr and debug log, not into a requesting business CLI's stdout.
 

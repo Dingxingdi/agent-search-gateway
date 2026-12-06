@@ -88,6 +88,59 @@ def _orchestrator(
     )
 
 
+@pytest.mark.parametrize(
+    ("first", "second"), [("keyword", "llm"), ("llm", "agent"), ("agent", "keyword")]
+)
+async def test_web_searches_share_first_abstract_after_direct_fetch(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    from agent_search_gateway.models import AgentInvocation, URLRecord, URLStatus
+    from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
+    from tests.orchestrators.test_keyword_provider_filtering import _build as build_keyword
+    from tests.orchestrators.test_url_fetch_flow import _build as build_fetch
+    from tests.orchestrators.test_url_fetch_flow import _FlowClient
+    from tests.support.agent_search import RecordingRunner, agent_orchestrator, web_markdown
+    from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
+
+    url = normalize_url("https://example.org/shared")
+    missing = normalize_url("https://example.org/missing-abstract")
+    keyword_provider = FakeKeywordSearchProvider(
+        "web", [KeywordSearchHit(url, snippet="keyword abstract"), KeywordSearchHit(missing)]
+    )
+    keyword, store, _, _ = build_keyword(tmp_path, [keyword_provider])
+    invalid = web_markdown(missing, "")
+    invocation = LLMInvocation("llm", "model")
+    llm_client = _SearchClient("llm", web_markdown(url, "llm abstract") + invalid)
+    llm = _orchestrator(tmp_path, (invocation,), {"llm": llm_client}, store)
+    runner = RecordingRunner(web_markdown(url, "agent abstract") + invalid)
+    agent = agent_orchestrator(tmp_path, [AgentInvocation("agent")], {"agent": runner}, store=store)
+
+    client = _FlowClient()
+    web = FakeURLFetchProvider("fetch", URLFetchCandidate(raw_content="raw", content="direct body"))
+    fetch = build_fetch(store, client, [web])
+    for target in (url, missing):
+        assert await fetch.url_fetch(target) == "direct body"
+    before = store.get(missing)
+    assert before == URLRecord(missing, "raw", "direct body", "", URLStatus.READY)
+
+    expected_abstract = f"{first} abstract"
+    for source, request_id in [(first, "ac001810"), (second, "ac001811")]:
+        if source == "keyword":
+            result = await keyword.keyword_search("query", request_id=request_id)
+        elif source == "llm":
+            result = await llm.llm_search("query", request_id=request_id)
+        else:
+            assert source == "agent"
+            result = await agent.agent_search("query", request_id=request_id)
+        assert json.loads(Path(result).read_text()) == {"url": url, "abstract": expected_abstract}
+        assert store.get(url) == URLRecord(
+            url, "raw", "direct body", expected_abstract, URLStatus.READY
+        )
+        assert store.get(missing) is before
+    assert web.calls == [url, missing]
+    assert [model for model, _ in client.calls] == ["judge-model", "safety-model"] * 2
+
+
 async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -> None:
     from agent_search_gateway.config import ResolvedLLMInvocationPool
     from agent_search_gateway.llm.stages import LLMStages

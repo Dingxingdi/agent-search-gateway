@@ -34,6 +34,7 @@ from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpJsonExecutor
 from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import (
     _filtering_cli,
     _running_daemon,
@@ -59,9 +60,8 @@ _UNSAFE_CLEAN = "Private cleaned text rejected by the safety stage."
 _STAGES = ("judge", "content_clean", "safety", "focus_summary")
 
 
-@pytest.fixture
-async def web_daemon(mcp_home: Path) -> AsyncIterator[tuple[RuntimePaths, list[str]]]:
-    paths = RuntimePaths.from_home(mcp_home)
+@asynccontextmanager
+async def _web_daemon(paths: RuntimePaths) -> AsyncIterator[list[str]]:
     events: list[str] = []
     config = resolve_config(
         {
@@ -121,6 +121,13 @@ async def web_daemon(mcp_home: Path) -> AsyncIterator[tuple[RuntimePaths, list[s
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
     )
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
+        yield events
+
+
+@pytest.fixture
+async def web_daemon(mcp_home: Path) -> AsyncIterator[tuple[RuntimePaths, list[str]]]:
+    paths = RuntimePaths.from_home(mcp_home)
+    async with _web_daemon(paths) as events:
         yield paths, events
 
 
@@ -164,6 +171,40 @@ async def test_keyword_admission_and_fetch_cache_across_cli_stdio_http(
             assert events == work * 2
 
 
+@pytest.mark.parametrize(
+    ("target", "expected"), [("ready", _ARTICLE), ("unsafe", UNAVAILABLE_MESSAGE)]
+)
+async def test_direct_fetch_and_later_search_share_state_across_frontends(
+    mcp_home: Path, web_daemon: tuple[RuntimePaths, list[str]], target: str, expected: str
+) -> None:
+    paths, events = web_daemon
+
+    async def check_fetch(client: Client | None, url: str) -> None:
+        if client is None:
+            assert await _filtering_cli(paths, ["url-fetch", url]) == (0, expected + "\n", "")
+        else:
+            assert _text(await client.call_tool("url_fetch", {"url": url})) == expected
+
+    with captured_stdio(mcp_home) as capture:
+        async with asyncio.timeout(25), capture.client as stdio, http_frontend(mcp_home) as http:
+            for source, first in (("cli", None), ("stdio", stdio), ("http", http)):
+                query = f"{source}/{target}"
+                url = f"https://example.test/{query}"
+                before = len(events)
+                await check_fetch(first, url)
+                prepared = ["fetch", "judge", "content_clean", "safety"]
+                assert events[before:] == prepared
+                for other in (None, stdio, http):
+                    if other is not first:
+                        await check_fetch(other, url)
+                assert events[before:] == prepared
+
+                text = await _search_file_text(http, paths, "keyword", query=query)
+                assert json.loads(text) == {"url": url, "abstract": "Keyword abstract"}
+                await check_fetch(first, url)
+                assert events[before:] == [*prepared, "search"]
+
+
 async def test_natural_body_deferred_stages_run_only_on_fetch(
     mcp_home: Path,
     web_daemon: tuple[RuntimePaths, list[str]],
@@ -182,21 +223,24 @@ async def test_natural_body_deferred_stages_run_only_on_fetch(
         assert events == ["search", "judge", "content_clean", "safety", "focus_summary"]
 
 
-async def test_unavailable_fetch_cache_is_distinct_from_failed_admission(
+async def test_direct_unavailable_fetch_cache_is_distinct_from_invalid_url(
     mcp_home: Path,
     web_daemon: tuple[RuntimePaths, list[str]],
 ) -> None:
     paths, events = web_daemon
     async with asyncio.timeout(15), http_frontend(mcp_home) as client:
         url = "https://example.test/unsafe"
-        denied = _text(await client.call_tool("url_fetch", {"url": url}), error=True)
-        assert ErrorCode.URL_NOT_ADMITTED.value in denied
-        assert all(secret not in denied for secret in (_UNSAFE_BODY, _UNSAFE_CLEAN))
+        invalid = _text(
+            await client.call_tool("url_fetch", {"url": "ftp://private.test"}), error=True
+        )
+        assert ErrorCode.INVALID_URL.value in invalid
+        assert all(secret not in invalid for secret in (_UNSAFE_BODY, _UNSAFE_CLEAN))
         assert events == []
+        assert _text(await client.call_tool("url_fetch", {"url": url})) == UNAVAILABLE_MESSAGE
+        assert events == ["fetch", "judge", "content_clean", "safety"]
         text = await _search_file_text(client, paths, "keyword", query="unsafe")
         assert json.loads(text) == {"url": url, "abstract": "Keyword abstract"}
-        assert _text(await client.call_tool("url_fetch", {"url": url})) == UNAVAILABLE_MESSAGE
-        work = ["search", "fetch", "judge", "content_clean", "safety"]
+        work = ["fetch", "judge", "content_clean", "safety", "search"]
         assert events == work
         assert await _filtering_cli(paths, ["url-fetch", url]) == (
             0,
@@ -216,14 +260,16 @@ async def test_paper_admission_includes_landing_url_and_excludes_pdf(mcp_home: P
         first = json.loads(text.splitlines()[0])
         assert first["url"] == "https://example.com/paper"
         assert first["pdf_url"] == "https://repository.example/paper.pdf"
-        denied = await client.call_tool("url_fetch", {"url": first["pdf_url"]})
-        assert ErrorCode.URL_NOT_ADMITTED.value in _text(denied, error=True)
+        landing = normalize_url(first["url"])
+        pdf = normalize_url(first["pdf_url"])
+        assert runtime.store.get(landing) is not None and runtime.store.get(pdf) is None
         assert not runtime.fetch_provider.calls
-        assert (
-            _text(await client.call_tool("url_fetch", {"url": first["url"]}))
-            == "Full article content"
-        )
-        assert len(runtime.fetch_provider.calls) == 1
+        for target in (pdf, landing):
+            assert (
+                _text(await client.call_tool("url_fetch", {"url": target}))
+                == "Full article content"
+            )
+        assert runtime.fetch_provider.calls == [pdf, landing]
 
 
 def _recording_agent(recorder: RecordingClient) -> AgentTextRunner:
@@ -521,35 +567,35 @@ async def test_omitted_limits_admit_all_three_entrypoints_before_release(mcp_hom
     assert sorted(upstream.sends) == sorted((query, "firecrawl.test") for query in queries)
 
 
-async def test_daemon_restart_preserves_clients_and_requires_fresh_admission(
+async def test_daemon_restart_preserves_clients_and_fetches_again(
     mcp_home: Path,
 ) -> None:
     paths = RuntimePaths.from_home(mcp_home)
-    fetch = {"url": "https://example.com/article"}
-    first = build_acceptance_runtime(paths)
+    fetch = {"url": "https://example.test/article"}
+    prepared = ["fetch", "judge", "content_clean", "safety"]
     with captured_stdio(mcp_home) as capture:
         async with asyncio.timeout(25), capture.client as stdio, http_frontend(mcp_home) as http:
-            async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: first)):
-                text = await _search_file_text(stdio, paths, "keyword", query="before restart")
+            async with _web_daemon(paths) as first:
+                text = await _search_file_text(stdio, paths, "keyword", query="article")
                 assert json.loads(text)["url"] == fetch["url"]
-                assert _text(await http.call_tool("url_fetch", fetch)) == "Full article content"
-            assert first.close_calls == 1 and not paths.socket_file.exists()
+                assert _text(await http.call_tool("url_fetch", fetch)) == _ARTICLE
+                assert first == ["search", *prepared]
+            assert not paths.socket_file.exists()
 
             for client in (stdio, http):
                 missing = _text(await client.call_tool("url_fetch", fetch), error=True)
                 assert "agent-search-gateway start" in missing and str(mcp_home) not in missing
             assert not paths.socket_file.exists()
 
-            second = build_acceptance_runtime(paths)
-            async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: second)):
+            async with _web_daemon(paths) as second:
+                assert second == []
                 for client in (stdio, http):
-                    denied = _text(await client.call_tool("url_fetch", fetch), error=True)
-                    assert ErrorCode.URL_NOT_ADMITTED.value in denied
-                assert not second.fetch_provider.calls
-                text = await _search_file_text(http, paths, "keyword", query="after restart")
-                assert json.loads(text)["url"] == fetch["url"]
-                assert _text(await stdio.call_tool("url_fetch", fetch)) == "Full article content"
-                assert len(second.fetch_provider.calls) == 1
+                    assert _text(await client.call_tool("url_fetch", fetch)) == _ARTICLE
+                    assert second == prepared
+                text = await _search_file_text(http, paths, "keyword", query="article")
+                assert json.loads(text) == {"url": fetch["url"], "abstract": "Keyword abstract"}
+                assert _text(await stdio.call_tool("url_fetch", fetch)) == _ARTICLE
+                assert second == [*prepared, "search"]
 
 
 @pytest.mark.parametrize("close_first", ["stdio", "http"])
@@ -672,10 +718,8 @@ async def test_http_concurrent_sessions_survive_call_error_and_session_close(
         try:
             assert await upstream.arrivals.get() == "held"
             async with http_session(url, "legacy") as closing:
-                result = await closing.call_tool(
-                    "url_fetch", {"url": "https://article.test/unknown"}
-                )
-                assert ErrorCode.URL_NOT_ADMITTED.value in _text(result, error=True)
+                result = await closing.call_tool("url_fetch", {"url": "https:///missing-host"})
+                assert ErrorCode.INVALID_URL.value in _text(result, error=True)
             await _keyword_call(mcp_home, second, "after-close")
             assert not held.done() and upstream.in_flight == 1
         finally:

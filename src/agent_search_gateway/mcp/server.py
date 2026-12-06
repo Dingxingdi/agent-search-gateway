@@ -51,8 +51,7 @@ _TOOLS: dict[str, tuple[type[_QueryArgs | _PromptArgs | _FetchArgs], str]] = {
     "agent_search": (_PromptArgs, f"Search with an agent and return JSONL text. {_PROMPT_FILTERS}"),
     "url_fetch": (
         _FetchArgs,
-        "Fetch a URL previously admitted by search and return its final text, optionally "
-        "focused on a specific topic.",
+        "Fetch an HTTP(S) URL directly and return its final text, optionally focused on a topic.",
     ),
 }
 

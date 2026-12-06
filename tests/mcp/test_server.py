@@ -48,7 +48,7 @@ async def test_discovery_tool_contract(paths: RuntimePaths) -> None:
         properties = schema["properties"]
         if tool.name == "url_fetch":
             required, nullable = "url", {"focus"}
-            assert "admit" in description and "text" in description
+            assert "http(s) url directly" in description and "text" in description
         else:
             assert "jsonl" in description and "alias" in description
             if tool.name in {"keyword_search", "paper_search"}:

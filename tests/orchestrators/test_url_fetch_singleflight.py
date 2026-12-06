@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 
 import pytest
 
@@ -54,7 +55,9 @@ class _SingleflightClient:
     name = "llm"
 
     def __init__(self) -> None:
+        self.judge_calls = 0
         self.safety_calls = 0
+        self.failing_focus: str | None = None
         self.focus_calls: list[str] = []
         self.focus_entered: dict[str, asyncio.Event] = {}
         self.focus_release: dict[str, asyncio.Event] = {}
@@ -73,6 +76,7 @@ class _SingleflightClient:
         messages: Sequence[ChatMessage],
     ) -> Mapping[str, object]:
         if invocation.model == "judge-model":
+            self.judge_calls += 1
             return {"ok": True}
         self.safety_calls += 1
         return {"ok": True}
@@ -97,6 +101,8 @@ class _SingleflightClient:
             await release.wait()
         finally:
             self.active -= 1
+        if focus == self.failing_focus:
+            raise ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "summary failed")
         return f"summary:{focus}"
 
     async def aclose(self) -> None:
@@ -207,6 +213,145 @@ async def test_url_fetch_singleflight_shares_exact_request_and_serializes_differ
     client.release_event("one").set()
     client.release_event("two").set()
     assert tuple(await asyncio.gather(one, two)) == ("summary:one", "summary:two")
+
+
+@pytest.mark.parametrize("failure", [False, True], ids=["shared-result", "shared-error"])
+async def test_direct_fetch_shares_normalized_focus_and_serializes_other_focus(
+    failure: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.url_store")
+    store = URLStore()
+    url = normalize_url("https://example.com/direct")
+    logger, _ = structured_test_logger("tests.fetch.direct-focus")
+    joined = _event_signal(logger, "singleflight_joined")
+    client = _SingleflightClient()
+    if failure:
+        client.failing_focus = "alpha"
+    provider = _ControlledFetch()
+    fetch = _build(store, client, provider, logger=logger)
+
+    async def summarize(address: str, focus: str) -> str | ExecutionFailure:
+        try:
+            return await fetch.url_fetch(address, focus)
+        except ExecutionFailure as exc:
+            return exc
+
+    async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        leader = tasks.create_task(summarize(str(url), "alpha"))
+        await provider.entered.wait()
+        follower = tasks.create_task(summarize(" HTTPS://EXAMPLE.COM/direct ", " alpha "))
+        await joined.wait()
+        next_leader = _event_signal(logger, "singleflight_leader")
+        other = tasks.create_task(summarize(str(url), "beta"))
+        await next_leader.wait()
+        assert provider.calls == [url] and client.focus_calls == []
+
+        provider.release.set()
+        await _await_focus(client, "alpha")
+        assert client.focus_calls == ["alpha"]
+        client.release_event("alpha").set()
+        result, shared = await leader, await follower
+        if failure:
+            assert (
+                isinstance(result, ExecutionFailure) and result.code is ErrorCode.LLM_STAGE_FAILED
+            )
+            assert shared is result
+        else:
+            assert result == shared == "summary:alpha"
+        await _await_focus(client, "beta")
+        client.release_event("beta").set()
+        assert await other == "summary:beta"
+        assert client.focus_calls == ["alpha", "beta"]
+        client.failing_focus = None
+        assert await fetch.url_fetch(str(url), "alpha") == "summary:alpha"
+
+    final = store.get(url)
+    assert final is not None
+    assert (final.status, final.raw_content, final.content) == (
+        URLStatus.READY,
+        f"raw:{url}",
+        f"content:{url}",
+    )
+    assert provider.calls == [url] and client.judge_calls == client.safety_calls == 1
+    assert client.focus_calls == ["alpha", "beta", "alpha"] and client.max_active == 1
+    commits = [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if vars(record).get("gateway_event") == "url_state_committed"
+    ]
+    assert [commit for commit in commits if commit["previous_status"] is None] == [
+        {"previous_status": None, "status": "need_fetch"}
+    ]
+
+
+@pytest.mark.parametrize("before_creation", [True, False], ids=["waiting-for-lock", "in-provider"])
+async def test_cancelled_direct_leader_retries_from_last_committed_state(
+    before_creation: bool,
+) -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/interrupted")
+    client = _SingleflightClient()
+    provider = _ControlledFetch()
+    logger, _ = structured_test_logger("tests.fetch.direct-cancellation")
+    leader = _event_signal(logger, "singleflight_leader")
+    fetch = _build(store, client, provider, logger=logger)
+    async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        async with store.serialization(url) if before_creation else nullcontext():
+            request = tasks.create_task(fetch.url_fetch(str(url)))
+            await (leader if before_creation else provider.entered).wait()
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            snapshot = store.get(url)
+            if before_creation:
+                assert snapshot is None and provider.calls == []
+            else:
+                assert snapshot is not None and provider.calls == [url]
+                assert (snapshot.status, snapshot.raw_content, snapshot.content) == (
+                    URLStatus.NEED_FETCH,
+                    "",
+                    "",
+                )
+            assert client.judge_calls == client.safety_calls == 0
+
+        provider.release.set()
+        assert await fetch.url_fetch(str(url)) == f"content:{url}"
+    assert provider.calls == ([url] if before_creation else [url, url])
+    assert client.judge_calls == client.safety_calls == 1
+    final = store.get(url)
+    assert final is not None and final.status is URLStatus.READY
+
+
+async def test_independent_direct_urls_enter_provider_before_either_returns() -> None:
+    store = URLStore()
+    client = _SingleflightClient()
+    provider = _ControlledFetch()
+    fetch = _build(store, client, provider)
+    first = normalize_url("https://example.com/first")
+    second = normalize_url("https://example.com/second")
+
+    async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        one = tasks.create_task(fetch.url_fetch(str(first)))
+        await provider.entered.wait()
+        provider.entered.clear()
+        two = tasks.create_task(fetch.url_fetch(str(second)))
+        await provider.entered.wait()
+        assert provider.calls == [first, second]
+        for url in (first, second):
+            pending = store.get(url)
+            assert pending is not None and pending.status is URLStatus.NEED_FETCH
+        provider.release.set()
+        assert (await one, await two) == (f"content:{first}", f"content:{second}")
+
+    for url in (first, second):
+        ready = store.get(url)
+        assert ready is not None
+        assert (ready.status, ready.raw_content, ready.content) == (
+            URLStatus.READY,
+            f"raw:{url}",
+            f"content:{url}",
+        )
+    assert client.judge_calls == client.safety_calls == 2
 
 
 async def test_cancelled_focus_leader_releases_url_for_waiting_focus_and_retry() -> None:
