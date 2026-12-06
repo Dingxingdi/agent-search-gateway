@@ -874,7 +874,9 @@ Successful search files use `keyword-<request_id>.jsonl`, `llm-<request_id>.json
 
 The first Fetch of an unknown valid HTTP(S) URL creates an in-memory record and sends the URL to the configured Fetch providers. Each new URL uses memory and may consume both provider and LLM quota. Search can populate metadata or a body candidate ahead of time. Fetch judges the candidate, discards it if rejected, cleans raw text when needed and checks the final content for safety.
 
-If providers finish without usable content, or Safety rejects the body, Fetch returns the unavailable message. The resulting UNAVAILABLE record has no TTL. Execution errors are retryable from the last completed stage. A plain Fetch of a READY URL reuses the full body and its Safety result. An optional focus requests a summary for that call. Restarting clears both READY and UNAVAILABLE records, and a subsequent direct Fetch starts fresh.
+If all Fetch providers fail to execute or return an empty raw body, Fetch reports `all_providers_failed`. Execution errors are retryable from the last completed stage.
+
+If no provider supplies an accepted body and at least one candidate fails the content checks, Fetch returns the unavailable message. Safety rejection also returns this message. The resulting UNAVAILABLE record has no TTL. A plain Fetch of a READY URL reuses the full body and its Safety result. An optional focus requests a summary for that call. Restarting clears both READY and UNAVAILABLE records, and a subsequent direct Fetch starts fresh.
 
 Business command stdout is final-output-only: successful search commands print only the absolute result path, and successful fetch commands print only their final text. DEBUG events are emitted by the daemon process to its stderr and debug log, not into a requesting business CLI's stdout.
 
