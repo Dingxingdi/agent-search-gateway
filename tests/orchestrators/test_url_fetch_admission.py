@@ -66,18 +66,41 @@ def _build(store: URLStore, client: _CachedPathClient) -> FetchOrchestrator:
     return FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
 
 
-async def test_url_fetch_enforces_admission_and_uses_cached_fields() -> None:
+@pytest.mark.parametrize(
+    "url", ["", "   ", "not-a-url", "ftp://example.com", "https:///x", "https://a:bad"]
+)
+async def test_invalid_url_fails_before_store_creation_or_upstream_calls(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = URLStore()
     client = _CachedPathClient()
     orchestrator = _build(store, client)
-
+    monkeypatch.setattr(store, "get_or_create", lambda _: pytest.fail("invalid URL reached store"))
     with pytest.raises(InputFailure) as invalid:
-        await orchestrator.url_fetch("not-a-url")
+        await orchestrator.url_fetch(url)
     assert invalid.value.code is ErrorCode.INVALID_URL
+    assert client.json_calls == client.text_calls == []
 
-    with pytest.raises(InputFailure) as not_admitted:
-        await orchestrator.url_fetch("https://example.com/missing")
-    assert not_admitted.value.code is ErrorCode.URL_NOT_ADMITTED
+
+async def test_direct_url_without_fetch_providers_remains_retryable() -> None:
+    store = URLStore()
+    client = _CachedPathClient()
+    orchestrator = _build(store, client)
+    url = normalize_url("https://example.com/missing")
+
+    with pytest.raises(ExecutionFailure) as failure:
+        await orchestrator.url_fetch(str(url))
+    assert failure.value.code is ErrorCode.NO_URL_FETCH_PROVIDERS
+    snapshot = store.get(url)
+    assert snapshot is not None and snapshot.status is URLStatus.NEED_FETCH
+    assert snapshot.raw_content == snapshot.content == snapshot.abstract == ""
+    assert client.json_calls == client.text_calls == []
+
+
+async def test_url_fetch_uses_admitted_cached_fields() -> None:
+    store = URLStore()
+    client = _CachedPathClient()
+    orchestrator = _build(store, client)
 
     unavailable_url = normalize_url("https://example.com/unavailable")
     store.admit(unavailable_url, "known")
@@ -113,17 +136,17 @@ async def test_url_fetch_enforces_admission_and_uses_cached_fields() -> None:
     assert snapshot is not None and snapshot.status is URLStatus.NEED_FETCH
 
 
-async def test_url_status_admission_is_checked_inside_store_serialization() -> None:
+async def test_direct_url_creation_waits_for_store_serialization() -> None:
     store = URLStore()
     url = normalize_url("https://example.com/awaiting-admission")
     client = _CachedPathClient()
     orchestrator = _build(store, client)
 
     async with store.serialization(url):
-        # Even a missing URL must wait for concurrent admission before deciding.
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(0):
                 await orchestrator.url_fetch(str(url))
+        assert store.get(url) is None
         store.admit(url, "now admitted")
 
     with pytest.raises(ExecutionFailure) as no_provider:

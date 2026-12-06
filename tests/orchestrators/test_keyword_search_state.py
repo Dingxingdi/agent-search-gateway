@@ -2,13 +2,14 @@ import asyncio
 import json
 from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from agent_search_gateway.llm import stages as stage_module
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import URLRecord, URLStatus
@@ -531,6 +532,230 @@ async def test_keyword_search_preserves_terminal_snapshot(
 
     assert json.loads(path.read_text()) == {"url": url, "abstract": "Stored abstract"}
     assert store.get(url) == original
+
+
+class _PausedFetchProvider(FakeURLFetchProvider):
+    def __init__(self, candidate: URLFetchCandidate) -> None:
+        super().__init__("fetch", candidate)
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        self.entered.set()
+        await self.release.wait()
+        return await super().fetch(url)
+
+
+@pytest.mark.parametrize(
+    ("pause_at", "pending"),
+    [
+        ("provider", URLStatus.NEED_FETCH),
+        ("judge-model", URLStatus.NEED_FETCH),
+        ("clean-model", URLStatus.NEED_CLEAN),
+        ("safety-model", URLStatus.NEED_SAFETY),
+    ],
+)
+async def test_metadata_search_completes_during_direct_fetch(
+    tmp_path: Path, pause_at: str, pending: URLStatus
+) -> None:
+    url = normalize_url("https://example.org/in-flight")
+    provider = FakeKeywordSearchProvider("web", [KeywordSearchHit(url, snippet="A")])
+    search, store, _, _ = _build_keyword(tmp_path, [provider])
+    client = _FlowClient()
+    web = _PausedFetchProvider(URLFetchCandidate(raw_content="direct raw"))
+    fetch = _build_fetch(store, client, [web])
+    if pause_at == "provider":
+        entered, release = web.entered, web.release
+    else:
+        web.release.set()
+        entered, release = client.pause(pause_at)
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        fetching = tasks.create_task(fetch.url_fetch(url))
+        await entered.wait()
+        before = store.get(url)
+        assert before is not None and before.status is pending and before.abstract == ""
+        path = Path(await search.keyword_search("query", request_id="ac001806"))
+        assert json.loads(path.read_text()) == {"url": url, "abstract": "A"}
+        assert store.get(url) == replace(before, abstract="A")
+        release.set()
+
+    assert fetching.result() == client.clean_output
+    assert store.get(url) == URLRecord(url, "direct raw", client.clean_output, "A", URLStatus.READY)
+    assert web.calls == [url]
+
+
+@pytest.mark.parametrize(
+    ("failure", "pending"),
+    [
+        ("provider", URLStatus.NEED_FETCH),
+        ("clean-model", URLStatus.NEED_CLEAN),
+        ("safety-model", URLStatus.NEED_SAFETY),
+    ],
+)
+async def test_search_backfills_direct_fetch_after_execution_failure(
+    tmp_path: Path, failure: str, pending: URLStatus
+) -> None:
+    url = normalize_url("https://example.org/retry")
+    # Even a natural candidate cannot replace the pair already accepted for Clean or Safety.
+    hit = KeywordSearchHit(url, snippet="A", raw_content="" if failure == "provider" else "later")
+    search, store, _, _ = _build_keyword(tmp_path, [FakeKeywordSearchProvider("web", [hit])])
+    web = FakeURLFetchProvider("fetch", URLFetchCandidate(raw_content="direct raw"))
+    client = _FlowClient()
+    if failure == "provider":
+        web.failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "offline")
+    else:
+        client.fail_model = failure
+    fetch = _build_fetch(store, client, [web])
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(url)
+    assert caught.value.code is (
+        ErrorCode.ALL_PROVIDERS_FAILED if failure == "provider" else ErrorCode.LLM_STAGE_FAILED
+    )
+    before = store.get(url)
+    assert before is not None and before.status is pending and before.abstract == ""
+    path = Path(await search.keyword_search("query", request_id="ac001807"))
+    assert json.loads(path.read_text()) == {"url": url, "abstract": "A"}
+    assert store.get(url) == replace(before, abstract="A")
+
+
+async def test_natural_candidate_queued_first_is_judged_by_waiting_fetch(tmp_path: Path) -> None:
+    url = normalize_url("https://example.org/search-first")
+    store = _ObservedAdmissions()
+    hit = KeywordSearchHit(url, snippet="A", raw_content="search raw", content="search body")
+    search = _orchestrator(tmp_path, [FakeKeywordSearchProvider("web", [hit])], store)
+    web = FakeURLFetchProvider("fetch")
+    client = _FlowClient()
+    fetch = _build_fetch(store, client, [web])
+    entered_judge, release_judge = client.pause("judge-model")
+    fetch_started = asyncio.Event()
+
+    async def request_fetch() -> str:
+        fetch_started.set()
+        return await fetch.url_fetch(url)
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with store.serialization(url):
+            searching = tasks.create_task(search.keyword_search("query", request_id="ac001809"))
+            await store.started["A"].wait()
+            fetching = tasks.create_task(request_fetch())
+            await fetch_started.wait()
+            assert store.get(url) is None
+        await entered_judge.wait()
+        assert store.get(url) == URLRecord(
+            url, "search raw", "search body", "A", URLStatus.NEED_JUDGE
+        )
+        release_judge.set()
+
+    assert json.loads(Path(searching.result()).read_text()) == {"url": url, "abstract": "A"}
+    assert fetching.result() == "search body" and web.calls == []
+    assert [model for model, _ in client.calls] == ["judge-model", "safety-model"]
+    assert store.get(url) == URLRecord(url, "search raw", "search body", "A", URLStatus.READY)
+
+
+@pytest.mark.parametrize("outcome", ["ready", "unsafe", "failure-valid", "failure-invalid"])
+async def test_natural_candidate_waits_for_direct_fetch_outcome(
+    tmp_path: Path, outcome: str
+) -> None:
+    url = normalize_url("https://example.org/contended-direct")
+    store = _ObservedAdmissions()
+    search_body = "semantic-reject search body" if outcome == "failure-invalid" else "search body"
+    hit = KeywordSearchHit(url, snippet="A", raw_content="search raw", content=search_body)
+    search = _orchestrator(tmp_path, [FakeKeywordSearchProvider("web", [hit])], store)
+    web = _PausedFetchProvider(URLFetchCandidate(raw_content="direct raw", content="direct body"))
+    client = _FlowClient()
+    client.safety_ok = outcome != "unsafe"
+    failed = outcome.startswith("failure")
+    if failed:
+        web.failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "offline")
+    fetch = _build_fetch(store, client, [web])
+
+    async def direct_fetch() -> str | None:
+        if failed:
+            with pytest.raises(ExecutionFailure) as caught:
+                await fetch.url_fetch(url)
+            assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+            return None
+        return await fetch.url_fetch(url)
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        fetching = tasks.create_task(direct_fetch())
+        await web.entered.wait()
+        searching = tasks.create_task(search.keyword_search("query", request_id="ac001808"))
+        await store.started["A"].wait()
+        assert "A" not in store.finished and store.get(url) == URLRecord(url)
+        web.release.set()
+
+    assert json.loads(Path(searching.result()).read_text()) == {"url": url, "abstract": "A"}
+    assert "A" in store.finished and web.calls == [url]
+    if failed:
+        assert fetching.result() is None and client.calls == []
+        assert store.get(url) == URLRecord(
+            url, "search raw", search_body, "A", URLStatus.NEED_JUDGE
+        )
+        web.failure = None
+        if outcome == "failure-invalid":
+            expected, expected_raw = "direct body", "direct raw"
+            judged = [search_body, expected]
+        else:
+            expected, expected_raw = search_body, "search raw"
+            judged = [search_body]
+        assert await fetch.url_fetch(url) == expected
+        assert [model for model, _ in client.calls] == ["judge-model"] * len(judged) + [
+            "safety-model"
+        ]
+        prompts = [messages[-1]["content"] for messages in client.judge_inputs]
+        assert all(prompt.endswith(body) for prompt, body in zip(prompts, judged, strict=True))
+        assert web.calls == ([url, url] if outcome == "failure-invalid" else [url])
+        assert store.get(url) == URLRecord(url, expected_raw, expected, "A", URLStatus.READY)
+    else:
+        expected = "direct body" if outcome == "ready" else UNAVAILABLE_MESSAGE
+        status = URLStatus.READY if outcome == "ready" else URLStatus.UNAVAILABLE
+        assert fetching.result() == expected
+        assert store.get(url) == URLRecord(url, "direct raw", "direct body", "A", status)
+        assert await fetch.url_fetch(url) == expected
+        assert web.calls == [url]
+        assert [model for model, _ in client.calls] == ["judge-model", "safety-model"]
+
+
+@pytest.mark.parametrize("outcome", ["ready", "semantic-rejection", "safety-rejection"])
+@pytest.mark.parametrize("natural_body", [False, True], ids=["metadata", "candidate"])
+async def test_keyword_backfills_direct_terminal_record(
+    tmp_path: Path, outcome: str, natural_body: bool
+) -> None:
+    url = normalize_url("https://example.org/terminal")
+    other = normalize_url("https://example.org/not-in-search")
+    hit = KeywordSearchHit(
+        url,
+        snippet="Search abstract",
+        raw_content="search raw" if natural_body else "",
+        content="search body" if natural_body else "",
+    )
+    provider = FakeKeywordSearchProvider("web", [hit, hit])
+    search, store, search_client, _ = _build_keyword(tmp_path, [provider])
+    web = FakeURLFetchProvider(
+        "fetch", URLFetchCandidate(raw_content="other raw", content="other body")
+    )
+    client = _FlowClient()
+    fetch = _build_fetch(store, client, [web])
+    assert await fetch.url_fetch(other) == "other body"
+    content = "semantic-reject" if outcome == "semantic-rejection" else "direct body"
+    web.result = URLFetchCandidate(raw_content="direct raw", content=content)
+    client.safety_ok = outcome != "safety-rejection"
+    expected = content if outcome == "ready" else UNAVAILABLE_MESSAGE
+    assert await fetch.url_fetch(url) == expected
+    snapshot = store.get(url)
+    assert snapshot is not None and snapshot.abstract == ""
+    assert snapshot.status is (URLStatus.READY if outcome == "ready" else URLStatus.UNAVAILABLE)
+    calls = client.calls.copy()
+
+    path = Path(await search.keyword_search("query", request_id="ac001805"))
+    assert json.loads(path.read_text()) == {"url": url, "abstract": "Search abstract"}
+    assert store.get(url) == replace(snapshot, abstract="Search abstract")
+    assert await fetch.url_fetch(url) == expected
+    assert web.calls == [other, url] and client.calls == calls
+    assert provider.calls == ["query"]
+    assert search_client.json_calls == search_client.text_calls == []
 
 
 async def test_keyword_search_debug_events_cover_provider_candidate_body_and_persistence(

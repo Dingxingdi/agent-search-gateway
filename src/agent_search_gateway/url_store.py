@@ -29,6 +29,13 @@ class URLStore:
         """Serialize body admission and Fetch stages for one normalized URL."""
         return self._locks.acquire(url)
 
+    def get_or_create(self, url: NormalizedURL) -> URLRecord:
+        """Return a snapshot or initialize it while Fetch holds serialization."""
+        existing = self._records.get(url)
+        if existing is not None:
+            return existing
+        return self._commit(URLRecord(url=url))
+
     def admit(self, url: NormalizedURL, abstract: str) -> URLRecord:
         """Admit metadata synchronously without changing existing body state."""
         normalized_abstract = abstract.strip()
@@ -36,7 +43,9 @@ class URLStore:
             raise ValueError("URL records require a non-empty abstract")
         existing = self._records.get(url)
         if existing is not None:
-            return existing
+            if existing.abstract:
+                return existing
+            return self._commit(replace(existing, abstract=normalized_abstract))
         return self._commit(URLRecord(url=url, abstract=normalized_abstract))
 
     async def admit_candidate(
@@ -144,7 +153,7 @@ class URLStore:
     def _validate(record: URLRecord) -> None:
         if not isinstance(record.status, URLStatus):
             raise ValueError("URL records require a valid processing status")
-        if not record.abstract.strip():
+        if record.abstract != "" and not record.abstract.strip():
             raise ValueError("URL records require a non-empty abstract")
         has_raw = bool(record.raw_content.strip())
         has_content = bool(record.content.strip())

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-search-gateway"
 version = "4.1.0"
-description = "Local daemon and CLI for aggregated web and academic search plus admitted-URL fetching."
+description = "Local daemon and CLI for aggregated web and academic search and direct HTTP(S) URL fetching."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

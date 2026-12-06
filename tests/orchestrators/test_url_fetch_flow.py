@@ -19,7 +19,7 @@ from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
-from agent_search_gateway.url_normalization import normalize_url
+from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
 from tests.support.http import RecordingJsonExecutor
@@ -124,6 +124,108 @@ def _build(
     return FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
 
 
+@pytest.mark.parametrize(
+    "content", ["", "Provider extracted a readable article."], ids=["raw", "content"]
+)
+async def test_first_direct_fetch_returns_validated_body(content: str) -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/direct")
+    raw = "Raw article body from the fetch provider."
+    provider = FakeURLFetchProvider("web", URLFetchCandidate(raw_content=raw, content=content))
+    client = _FlowClient()
+    fetch = _build(store, client, [provider])
+    final = content or client.clean_output
+
+    assert await fetch.url_fetch("  HTTPS://EXAMPLE.COM/direct  ") == final
+    assert provider.calls == [url]
+    expected = [("judge-model", content or raw)]
+    if not content:
+        expected.append(("clean-model", raw))
+    expected.append(("safety-model", final))
+    assert [model for model, _ in client.calls] == [model for model, _ in expected]
+    for (_, prompt), (_, body) in zip(client.calls, expected, strict=True):
+        assert prompt.endswith(body)
+    record = store.get(url)
+    assert record is not None
+    assert (record.status, record.abstract, record.raw_content, record.content) == (
+        URLStatus.READY,
+        "",
+        raw,
+        final,
+    )
+
+    calls = client.calls.copy()
+    assert await fetch.url_fetch(str(url)) == final
+    assert provider.calls == [url] and client.calls == calls
+
+
+async def test_first_direct_fetch_focus_summarizes_only_after_safety() -> None:
+    store = URLStore()
+    url = normalize_url("https://example.com/direct-focus")
+    body = "A readable article about tidal energy."
+    provider = FakeURLFetchProvider("web", URLFetchCandidate(raw_content=body, content=body))
+    client = _FlowClient()
+    fetch = _build(store, client, [provider])
+
+    assert await fetch.url_fetch(str(url), "  tides  ") == "summary-1"
+    assert [model for model, _ in client.calls] == ["judge-model", "safety-model", "focus-model"]
+    focus_prompt = client.calls[-1][1]
+    assert "Focus: tides" in focus_prompt and focus_prompt.endswith(body)
+    record = store.get(url)
+    assert record is not None and record.status is URLStatus.READY and record.content == body
+    assert await fetch.url_fetch(str(url)) == body
+    assert provider.calls == [url] and len(client.calls) == 3
+
+
+@pytest.fixture(params=["direct", "search-first"])
+def fetch_entry(request: pytest.FixtureRequest) -> tuple[URLStore, NormalizedURL]:
+    store = URLStore()
+    url = normalize_url("https://example.com/article")
+    if request.param == "search-first":
+        store.admit(url, "known")
+    return store, url
+
+
+@pytest.mark.parametrize("providers_enabled", [False, True], ids=["no-provider", "all-failed"])
+async def test_provider_execution_exhaustion_allows_independent_retry(
+    fetch_entry: tuple[URLStore, NormalizedURL], providers_enabled: bool
+) -> None:
+    store, url = fetch_entry
+    missing = FakeURLFetchProvider(
+        "missing",
+        failure=ExecutionFailure(
+            ErrorCode.PROTOCOL_ERROR, "missing", diagnostics={"http_status": 404}
+        ),
+    )
+    offline = FakeURLFetchProvider(
+        "offline", failure=ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "connection failed")
+    )
+    client = _FlowClient()
+    fetch = _build(store, client, [missing, offline] if providers_enabled else [])
+
+    with pytest.raises(ExecutionFailure) as error:
+        await fetch.url_fetch(str(url))
+    assert error.value.code is (
+        ErrorCode.ALL_PROVIDERS_FAILED if providers_enabled else ErrorCode.NO_URL_FETCH_PROVIDERS
+    )
+    pending = store.get(url)
+    assert pending is not None
+    assert (pending.status, pending.raw_content, pending.content) == (URLStatus.NEED_FETCH, "", "")
+    assert missing.calls == offline.calls == ([url] if providers_enabled else [])
+    assert client.calls == []
+
+    if not providers_enabled:
+        fetch = _build(store, client, [offline])
+    offline.failure = None
+    offline.result = URLFetchCandidate(raw_content="recovered raw", content="recovered body")
+    assert await fetch.url_fetch(str(url)) == "recovered body"
+    assert missing.calls == ([url, url] if providers_enabled else [])
+    assert offline.calls == ([url, url] if providers_enabled else [url])
+    assert [model for model, _ in client.calls] == ["judge-model", "safety-model"]
+    final = store.get(url)
+    assert final is not None and final.status is URLStatus.READY
+
+
 async def test_fresh_judge_fails_over_on_same_body_without_refetch() -> None:
     store = URLStore()
     url = normalize_url("https://example.com/fresh-judge")
@@ -156,18 +258,19 @@ async def test_fresh_judge_fails_over_on_same_body_without_refetch() -> None:
     )
 
 
-@pytest.mark.parametrize("cached", [False, True], ids=["fresh", "cached"])
+@pytest.mark.parametrize("entry", ["direct", "search-first", "cached"])
 async def test_exhausted_judge_preserves_snapshot_and_retries_at_original_boundary(
-    cached: bool,
+    entry: str,
 ) -> None:
     store = URLStore()
     url = normalize_url("https://example.com/judge-exhaustion")
+    cached = entry == "cached"
     raw = "cached raw" if cached else "first fetch raw"
-    snapshot = (
+    if cached:
         await store.admit_candidate(url, "known", raw_content=raw)
-        if cached
-        else store.admit(url, "known")
-    )
+    elif entry == "search-first":
+        store.admit(url, "known")
+    original_snapshot = store.get(url)
     web = FakeURLFetchProvider("web-a", URLFetchCandidate(raw_content=raw))
     later = FakeURLFetchProvider("web-b")
     primary = _FlowClient()
@@ -196,7 +299,10 @@ async def test_exhausted_judge_preserves_snapshot_and_retries_at_original_bounda
             original.reason,
         )
         assert caught.value.diagnostics == {"http_status": 502}
-    assert store.get(url) is snapshot
+    snapshot = store.get(url)
+    assert snapshot is not None
+    if original_snapshot is not None:
+        assert snapshot is original_snapshot
     assert (snapshot.status, snapshot.raw_content, snapshot.content) == (
         (URLStatus.NEED_JUDGE, raw, "") if cached else (URLStatus.NEED_FETCH, "", "")
     )
@@ -266,14 +372,16 @@ async def test_cached_judge_backup_commits_original_pair_before_next_stage(conte
         ("accept", URLStatus.READY),
         ("reject", URLStatus.UNAVAILABLE),
         ("failure", URLStatus.NEED_FETCH),
+        ("invalid", URLStatus.NEED_FETCH),
     ],
 )
 async def test_fresh_judge_rejection_uses_next_web_body(
-    second_outcome: str, status: URLStatus
+    fetch_entry: tuple[URLStore, NormalizedURL], second_outcome: str, status: URLStatus
 ) -> None:
-    store = URLStore()
-    url = normalize_url("https://example.com/web-fallback")
-    store.admit(url, "known")
+    store, url = fetch_entry
+    cheap = FakeURLFetchProvider(
+        "empty", URLFetchCandidate(raw_content="private raw", content="  ")
+    )
     first = FakeURLFetchProvider("web-a", URLFetchCandidate(raw_content="rejected first body"))
     second = FakeURLFetchProvider("web-b", URLFetchCandidate(raw_content="second body"))
     third = FakeURLFetchProvider("web-c")
@@ -288,19 +396,25 @@ async def test_fresh_judge_rejection_uses_next_web_body(
             if messages[-1]["content"].endswith("second body"):
                 if second_outcome == "failure":
                     raise ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "second Judge failed")
+                if second_outcome == "invalid":
+                    return {"ok": "yes"}
                 return {"ok": second_outcome == "accept", "reason": "judged second body"}
             return decision
 
     backup = WebBodyJudge("public", json_result={"ok": False, "reason": "rejected"})
-    providers = [first, second] if second_outcome == "reject" else [first, second, third]
+    providers = [cheap, first, second]
+    if second_outcome != "reject":
+        providers.append(third)
     fetch = _build(store, primary, providers, backup)
 
-    if second_outcome == "failure":
+    if status is URLStatus.NEED_FETCH:
         with pytest.raises(ExecutionFailure) as caught:
             await fetch.url_fetch(str(url))
         assert (caught.value.code, caught.value.message, caught.value.reason) == (
-            ErrorCode.PROTOCOL_ERROR,
-            "second Judge failed",
+            ErrorCode.PROTOCOL_ERROR if second_outcome == "failure" else ErrorCode.LLM_STAGE_FAILED,
+            "second Judge failed"
+            if second_outcome == "failure"
+            else "LLM decision response requires boolean ok",
             "judge_execution_failed",
         )
     else:
@@ -312,7 +426,7 @@ async def test_fresh_judge_rejection_uses_next_web_body(
     assert (record.raw_content, record.content) == (
         ("second body", "cleaned body") if status is URLStatus.READY else ("", "")
     )
-    assert first.calls == [url] and second.calls == [url] and third.calls == []
+    assert cheap.calls == first.calls == second.calls == [url] and third.calls == []
     expected_stages = ["judge-model", "judge-model"]
     if status is URLStatus.READY:
         expected_stages.extend(["clean-model", "safety-model"])
@@ -320,6 +434,27 @@ async def test_fresh_judge_rejection_uses_next_web_body(
     prompts = [messages[-1]["content"] for _, messages in backup.json_calls]
     assert prompts == [text for _, text in primary.calls[:2]]
     assert prompts[0].endswith("rejected first body") and prompts[1].endswith("second body")
+
+    if status is URLStatus.NEED_FETCH:
+        primary.fail_model = ""
+        first.result = URLFetchCandidate(raw_content="retry raw", content="retry content")
+        assert await fetch.url_fetch(str(url)) == "retry content"
+        assert (
+            cheap.calls == first.calls == [url, url] and second.calls == [url] and third.calls == []
+        )
+        assert [model for model, _ in primary.calls[2:]] == ["judge-model", "safety-model"]
+        final = store.get(url)
+        assert final is not None
+        assert (final.status, final.raw_content, final.content) == (
+            URLStatus.READY,
+            "retry raw",
+            "retry content",
+        )
+    else:
+        assert await fetch.url_fetch(str(url)) == (record.content or UNAVAILABLE_MESSAGE)
+        assert store.get(url) is record
+        assert cheap.calls == first.calls == second.calls == [url] and third.calls == []
+        assert [model for model, _ in primary.calls] == expected_stages
 
 
 async def test_clean_backup_commits_once_before_safety() -> None:
@@ -391,23 +526,33 @@ async def test_safety_backup_decision_is_final_and_cached(ok: bool) -> None:
         ("safety-model", URLStatus.NEED_SAFETY, "cleaned body", ["safety-model"]),
     ],
 )
+@pytest.mark.parametrize("invalid_output", [False, True], ids=["execution", "invalid-output"])
 async def test_exhausted_clean_or_safety_resumes_without_repeating_previous_stages(
-    model: str, pending: URLStatus, content: str, retry: list[str]
+    fetch_entry: tuple[URLStore, NormalizedURL],
+    model: str,
+    pending: URLStatus,
+    content: str,
+    retry: list[str],
+    invalid_output: bool,
 ) -> None:
-    store = URLStore()
-    url = normalize_url("https://example.com/stage-exhaustion")
-    store.admit(url, "known")
+    store, url = fetch_entry
     web = FakeURLFetchProvider("web", URLFetchCandidate(raw_content="raw page"))
     primary = _FlowClient()
     primary.fail_model = model
     original = ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "invalid response")
-    backup = FakeLLMClient("public", failure=original)
+    backup = FakeLLMClient(
+        "public",
+        failure=None if invalid_output else original,
+        text_result="  ",
+        json_result={"ok": "yes"},
+    )
     fetch = _build(store, primary, [web], backup)
 
     with pytest.raises(ExecutionFailure) as caught:
         await fetch.url_fetch(str(url))
     assert caught.value.code is ErrorCode.LLM_STAGE_FAILED
-    assert caught.value.__cause__ is original
+    if not invalid_output:
+        assert caught.value.__cause__ is original
     record = store.get(url)
     assert record is not None
     assert (record.status, record.raw_content, record.content) == (pending, "raw page", content)
@@ -702,26 +847,44 @@ async def test_cached_rejection_then_fetch_execution_failure_is_recoverable(
     assert [model for model, _ in client.calls[1:]] == ["judge-model", "safety-model"]
 
 
-@pytest.mark.parametrize("source", ["fetch", "safety"])
-async def test_explicit_rejection_stays_unavailable(source: str) -> None:
-    store = URLStore()
-    url = normalize_url("https://example.com/rejected")
-    store.admit(url, "known")
+@pytest.mark.parametrize("source", ["cheap", "fetch", "safety"])
+async def test_explicit_rejection_stays_unavailable(
+    fetch_entry: tuple[URLStore, NormalizedURL], source: str
+) -> None:
+    store, url = fetch_entry
     client = _FlowClient()
     client.safety_ok = False
-    raw = "semantic-reject" if source == "fetch" else "accepted raw"
+    raw = {"cheap": "  ", "fetch": "semantic-reject", "safety": "accepted raw"}[source]
     provider = FakeURLFetchProvider("fetch", URLFetchCandidate(raw_content=raw))
-    fetch = _build(store, client, [provider])
+    offline = FakeURLFetchProvider(
+        "offline", failure=ExecutionFailure(ErrorCode.PROTOCOL_ERROR, "offline")
+    )
+    spare = FakeLLMClient("spare")
+    fetch = _build(store, client, [provider, offline], spare)
 
     assert await fetch.url_fetch(str(url), "focus") == UNAVAILABLE_MESSAGE
     snapshot = store.get(url)
     assert snapshot is not None and snapshot.status is URLStatus.UNAVAILABLE
-    assert await store.admit_candidate(url, "again", content="other") is snapshot
-    assert await fetch.url_fetch(str(url), "focus") == UNAVAILABLE_MESSAGE
-    assert provider.calls == [url]
-    assert [model for model, _ in client.calls] == (
-        ["judge-model"] if source == "fetch" else ["judge-model", "clean-model", "safety-model"]
+    expected_pair = (raw, client.clean_output) if source == "safety" else ("", "")
+    assert (snapshot.raw_content, snapshot.content) == expected_pair
+    refreshed = await store.admit_candidate(url, "again", content="other")
+    if snapshot.abstract:
+        assert refreshed is snapshot
+    assert (refreshed.status, refreshed.raw_content, refreshed.content) == (
+        URLStatus.UNAVAILABLE,
+        *expected_pair,
     )
+    for focus in (None, "focus"):
+        assert await fetch.url_fetch(str(url), focus) == UNAVAILABLE_MESSAGE
+    assert provider.calls == [url]
+    assert offline.calls == ([] if source == "safety" else [url])
+    expected_stages = {
+        "cheap": [],
+        "fetch": ["judge-model"],
+        "safety": ["judge-model", "clean-model", "safety-model"],
+    }
+    assert [model for model, _ in client.calls] == expected_stages[source]
+    assert spare.json_calls == spare.text_calls == []
 
 
 @pytest.mark.parametrize(
@@ -789,16 +952,26 @@ async def test_url_status_stage_failure_resumes_at_first_unfinished_stage(
         ("safety-model", True, URLStatus.READY, "cleaned body", "focus-model"),
     ],
 )
+@pytest.mark.parametrize("cached", [False, True], ids=["direct", "search-candidate"])
 async def test_stage_cancellation_preserves_last_committed_status(
-    interrupted: str, after_result: bool, pending: URLStatus, content: str, retry_from: str
+    interrupted: str,
+    after_result: bool,
+    pending: URLStatus,
+    content: str,
+    retry_from: str,
+    cached: bool,
 ) -> None:
     store = URLStore()
     url = normalize_url("https://example.com/cancel-stage")
-    await store.admit_candidate(url, "known", raw_content="original raw")
+    if cached:
+        await store.admit_candidate(url, "known", raw_content="original raw")
+    elif interrupted == "judge-model" and not after_result:
+        pending = URLStatus.NEED_FETCH
+    provider = FakeURLFetchProvider("fetch", URLFetchCandidate(raw_content="original raw"))
     client = _FlowClient()
     entered, release = client.pause(interrupted)
     backup = FakeLLMClient("public")
-    fetch = _build(store, client, [], backup)
+    fetch = _build(store, client, [provider], backup)
     stages = ["judge-model", "clean-model", "safety-model", "focus-model"]
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
@@ -818,7 +991,10 @@ async def test_stage_cancellation_preserves_last_committed_status(
 
     record = store.get(url)
     assert record is not None
-    assert (record.status, record.raw_content, record.content) == (pending, "original raw", content)
+    saved_raw = "" if pending is URLStatus.NEED_FETCH else "original raw"
+    assert (record.status, record.raw_content, record.content) == (pending, saved_raw, content)
+    initial_calls = [] if cached else [url]
+    assert provider.calls == initial_calls
     assert backup.json_calls == [] and backup.text_calls == []
     attempted = [model for model, _ in client.calls]
     through_interruption = stages[: stages.index(interrupted) + 1]
@@ -832,6 +1008,7 @@ async def test_stage_cancellation_preserves_last_committed_status(
     async with asyncio.timeout(5):
         assert await fetch.url_fetch(str(url), "pricing") == "summary-1"
     assert [model for model, _ in client.calls] == stages[stages.index(retry_from) :]
+    assert provider.calls == initial_calls + ([url] if pending is URLStatus.NEED_FETCH else [])
     final = store.get(url)
     assert final is not None
     assert (final.status, final.raw_content, final.content) == (
@@ -841,28 +1018,38 @@ async def test_stage_cancellation_preserves_last_committed_status(
     )
 
 
-async def test_ready_focus_failure_does_not_fallback_to_full_content() -> None:
+@pytest.mark.parametrize("direct", [False, True], ids=["ready", "direct"])
+async def test_ready_focus_failure_does_not_fallback_to_full_content(direct: bool) -> None:
     store = URLStore()
     url = normalize_url("https://example.com/focus")
-    store.admit(url, "known")
-    async with store.serialization(url):
-        store.accept_candidate(url, content="full body")
-        ready = store.mark_ready(url)
+    if not direct:
+        store.admit(url, "known")
+        async with store.serialization(url):
+            store.accept_candidate(url, content="full body")
+            store.mark_ready(url)
     client = _FlowClient()
-    provider = FakeURLFetchProvider("fetch")
+    provider = FakeURLFetchProvider(
+        "fetch", URLFetchCandidate(raw_content="raw page", content="full body")
+    )
     fetch = _build(store, client, [provider])
     client.fail_model = "focus-model"
+    original = store.get(url)
 
     with pytest.raises(ExecutionFailure) as failure:
         await fetch.url_fetch(str(url), "pricing")
     assert failure.value.code is ErrorCode.LLM_STAGE_FAILED
-    assert store.get(url) is ready
+    assert "full body" not in str(failure.value)
+    ready = store.get(url)
+    assert ready is not None and (ready.status, ready.content) == (URLStatus.READY, "full body")
+    if original is not None:
+        assert ready is original
 
     client.fail_model = ""
     assert await fetch.url_fetch(str(url), "   ") == "full body"
     assert await fetch.url_fetch(str(url), "pricing") == "summary-1"
     assert await fetch.url_fetch(str(url), "pricing") == "summary-2"
-    assert [model for model, _ in client.calls] == ["focus-model"] * 3
+    prepared = ["judge-model", "safety-model"] if direct else []
+    assert [model for model, _ in client.calls] == prepared + ["focus-model"] * 3
     assert all(prompt.endswith("full body") for _, prompt in client.calls)
-    assert provider.calls == []
+    assert provider.calls == ([url] if direct else [])
     assert store.get(url) is ready

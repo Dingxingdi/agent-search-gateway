@@ -9,7 +9,6 @@ from mcp import types
 from mcp.shared.exceptions import MCPError
 
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.models import (
     AgentSearchRequest,
     KeywordSearchRequest,
@@ -80,6 +79,10 @@ def _assert_schemas(tools: list[types.Tool]) -> None:
         schema = tool.input_schema
         field = required[tool.name]
         nullable = {"focus"} if field == "url" else {"provider"}
+        if field == "url":
+            description = tool.description or ""
+            assert "HTTP(S) URL directly" in description
+            assert "optionally" in description and "focus" in description
         if field == "prompt":
             nullable.add("model")
         properties = schema["properties"]
@@ -113,9 +116,8 @@ async def test_transport_recovery_and_handshake(
         daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
         async with _running_daemon(daemon):
             fetch_args = {"url": "https://example.com/article"}
-            denied = await client.call_tool("url_fetch", fetch_args)
-            assert ErrorCode.URL_NOT_ADMITTED.value in _text(denied, error=True)
-            assert not runtime.fetch_provider.calls
+            assert _text(await client.call_tool("url_fetch", fetch_args)) == "Full article content"
+            assert runtime.fetch_provider.calls == [fetch_args["url"]]
             search = await client.call_tool("keyword_search", arguments)
             (written,) = paths.results_dir.glob("keyword-*.jsonl")
             original = written.read_bytes().decode("utf-8")
@@ -163,6 +165,12 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
             {"url": "https://example.org/", "focus": " focus "},
             URLFetchRequest("https://example.org/", "focus"),
             " full text\r\nsecond line\n",
+        ),
+        (
+            "url_fetch",
+            {"url": "https://example.org/"},
+            URLFetchRequest("https://example.org/", None),
+            str(paths.results_dir / "keyword-1234abcd.jsonl"),
         ),
     ]
     async with (

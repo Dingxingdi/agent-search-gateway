@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable
 
 from ..concurrency import SingleflightGroup
-from ..errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure, InputFailure
+from ..errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from ..llm.stages import LLMStages, cheap_check
 from ..models import URLRecord, URLStatus
 from ..observability import elapsed_ms, log_event, target_url_for_log
@@ -74,10 +74,7 @@ class FetchOrchestrator:
                 url=target_url_for_log(str(normalized_url)),
                 wait_ms=elapsed_ms(self._monotonic, lock_started),
             )
-            snapshot = self._store.get(normalized_url)
-            if snapshot is None:
-                self._log_state(normalized_url, "url_not_admitted")
-                raise InputFailure(ErrorCode.URL_NOT_ADMITTED, "URL was not admitted by search")
+            snapshot = self._store.get_or_create(normalized_url)
             final = await self._prepare_content(snapshot)
             if final.status is URLStatus.UNAVAILABLE:
                 self._log_state(normalized_url, "stored_unavailable")

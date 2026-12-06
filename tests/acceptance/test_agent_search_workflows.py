@@ -18,6 +18,7 @@ from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.acceptance import build_acceptance_runtime
 from tests.support.agent_cli import write_fake_cli
@@ -112,6 +113,9 @@ max_attempts = 1
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         if request.url.host == "fetch.example.test":
+            target = json.loads(request.content)["url"]
+            if target == "https://example.test/metadata.pdf":
+                return httpx.Response(200, text="Readable body extracted from the PDF")
             return httpx.Response(200, text="Full fetched article")
         payload = json.loads(request.content)
         if payload["model"] == "lookup":
@@ -239,6 +243,11 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(tmp_path: Path, s
         assert len(observations) == (2 if scope == "all" else 1)
         assert all(row["model"] == "harness-default" for row in observations)
         for row in rows:
+            landing = runtime.store.get(normalize_url(row["url"]))
+            assert landing is not None and landing.abstract == row["abstract"]
+            if "pdf_url" in row:
+                assert row["pdf_url"] == "https://example.test/metadata.pdf"
+                assert runtime.store.get(normalize_url(row["pdf_url"])) is None
             assert await invoke(paths, ["url-fetch", row["url"]]) == (
                 0,
                 "Full fetched article\n",
@@ -252,13 +261,22 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(tmp_path: Path, s
         assert any(request.url.host == "llm.example.test" for request in http_calls)
         assert any(request.url.host == "fetch.example.test" for request in http_calls)
         if scope != "web":
+            pdf_url = rows[-1]["pdf_url"]
             before = len(http_calls)
-            assert await invoke(paths, ["url-fetch", "https://example.test/metadata.pdf"]) == (
-                1,
+            assert await invoke(paths, ["url-fetch", pdf_url]) == (
+                0,
+                "Readable body extracted from the PDF\n",
                 "",
-                "URL was not admitted by search\n",
             )
-            assert len(http_calls) == before
+            extract, judge, safety = http_calls[before:]
+            assert extract.url.host == "fetch.example.test"
+            assert json.loads(extract.content) == {"url": pdf_url}
+            assert [
+                json.loads(call.content)["messages"][-1]["content"] for call in (judge, safety)
+            ] == [
+                "Candidate content:\nReadable body extracted from the PDF",
+                "Final content:\nReadable body extracted from the PDF",
+            ]
         gate = runtime.quotas.get_agent("a")
         assert gate is not None and gate.in_use == 0
     assert not paths.socket_file.exists()

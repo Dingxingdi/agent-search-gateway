@@ -283,6 +283,8 @@ async def test_search_candidate_has_request_local_focus_and_ready_fulltext(
     def respond(request: httpx.Request) -> httpx.Response:
         if str(request.url) == _CHAT:
             models.append(json.loads(request.content)["model"])
+            if models[-1] == "focus_summary" and models.count("focus_summary") == 1:
+                return httpx.Response(503, text="Clean article")
             return _completion(request)
         assert request.url.path == "/search"
         row = {"url": _TARGET, "content": "Abstract", "raw_content": "Natural article"}
@@ -302,9 +304,13 @@ async def test_search_candidate_has_request_local_focus_and_ready_fulltext(
         assert (ready.raw_content, ready.content) == ("Natural article", "Clean article")
         assert await _filtering_cli(paths, fetch) == (0, "Clean article\n", "")
         assert models == fulltext_stages
+        error = await send_request(paths.socket_file, URLFetchRequest(_TARGET, "topic"))
+        assert error == ErrorResponse(ErrorCode.LLM_STAGE_FAILED, "Focus-summary LLM stage failed")
+        assert "Clean article" not in repr(error)
+        assert runtime.store.get(normalize_url(_TARGET)) is ready
         assert await _filtering_cli(paths, [*fetch, "topic"]) == (0, "Focused summary\n", "")
         assert await _filtering_cli(paths, fetch) == (0, "Clean article\n", "")
-        assert models == [*fulltext_stages, "focus_summary"]
+        assert models == [*fulltext_stages, "focus_summary", "focus_summary"]
         assert runtime.store.get(normalize_url(_TARGET)) == ready
 
 
@@ -583,32 +589,51 @@ async def test_doctor_reports_each_member_and_rejects_legacy_schema(
     assert sentinel not in stdout
 
 
+@pytest.mark.parametrize("retry_directly", [False, True], ids=["search-candidate", "direct"])
 async def test_unavailable_text_and_error_envelope_keep_page_content_private(
     paths: RuntimePaths,
+    retry_directly: bool,
 ) -> None:
     sentinel = "offline-unsafe-page-body"
     stages: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/extract":
+            stages.append("fetch")
+            if len(stages) == 1:
+                return httpx.Response(503, text=sentinel)
+            assert retry_directly
+            return httpx.Response(
+                200, json={"results": [{"url": _TARGET, "raw_content": sentinel}]}
+            )
         if request.url.path == "/search":
             row = {"url": _TARGET, "content": "Abstract", "raw_content": sentinel}
             return httpx.Response(200, json={"results": [row]})
         model = json.loads(request.content)["model"]
         stages.append(model)
+        if model == "content_clean":
+            return _completion(request, sentinel)
         return _completion(request, '{"ok":false}' if model == "safety" else None)
 
     async with _gateway(paths, httpx.MockTransport(respond), web=("tavily",)) as runtime:
         response = await send_request(paths.socket_file, URLFetchRequest(_TARGET, None))
         assert response == ErrorResponse(
-            ErrorCode.URL_NOT_ADMITTED, "URL was not admitted by search"
+            ErrorCode.ALL_PROVIDERS_FAILED, "All URL fetch provider pipelines failed"
         )
-        await _keyword(paths, "tavily")
-        for _ in range(2):
-            assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (
+        assert sentinel not in repr(response)
+        assert stages == ["fetch"]
+        pending = runtime.store.get(normalize_url(_TARGET))
+        assert pending is not None and pending.status is URLStatus.NEED_FETCH
+        if not retry_directly:
+            await _keyword(paths, "tavily")
+        for focus_args in ([], ["topic"]):
+            assert await _filtering_cli(paths, ["url-fetch", _TARGET, *focus_args]) == (
                 0,
                 UNAVAILABLE_MESSAGE + "\n",
                 "",
             )
         record = runtime.store.get(normalize_url(_TARGET))
         assert record is not None and record.status is URLStatus.UNAVAILABLE
-        assert stages == ["judge", "content_clean", "safety"]
+        assert (record.raw_content, record.content) == (sentinel, sentinel)
+        fetch_calls = ["fetch", "fetch"] if retry_directly else ["fetch"]
+        assert stages == [*fetch_calls, "judge", "content_clean", "safety"]

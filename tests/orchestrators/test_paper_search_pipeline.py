@@ -274,6 +274,58 @@ async def test_duplicate_hits_merge_then_resolve_doi_once_and_admit_only_landing
     assert store.get(normalize_url(direct_pdf)) is None
 
 
+@pytest.mark.parametrize("abstract", ["Academic abstract", ""], ids=["abstract", "title-fallback"])
+async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetch(
+    tmp_path: Path, abstract: str
+) -> None:
+    from agent_search_gateway.models import URLRecord, URLStatus
+    from agent_search_gateway.providers.contracts import URLFetchCandidate
+    from tests.orchestrators.test_url_fetch_flow import _build as build_fetch
+    from tests.orchestrators.test_url_fetch_flow import _FlowClient
+    from tests.support.fakes import FakeURLFetchProvider
+
+    landing = normalize_url("https://example.test/paper")
+    pdf = normalize_url("https://example.test/paper.pdf")
+    title = "Academic title"
+    paper = FakeAcademicSearchProvider(
+        "core", [_hit("core", "1", title=title, abstract=abstract, url=landing, pdf_url=pdf)]
+    )
+    store = URLStore()
+    search = _orchestrator(tmp_path, [paper], store=store)
+    web = FakeURLFetchProvider(
+        "fetch", URLFetchCandidate(raw_content="landing raw", content="landing body")
+    )
+    client = _FlowClient()
+    fetch = build_fetch(store, client, [web])
+    assert await fetch.url_fetch(landing) == "landing body"
+
+    path = Path(await search.paper_search("query", request_id="ac001812"))
+    row = json.loads(path.read_text())
+    assert (row["url"], row["title"], row["abstract"], row["pdf_url"]) == (
+        landing,
+        title,
+        abstract,
+        pdf,
+    )
+    assert store.get(landing) == URLRecord(
+        landing, "landing raw", "landing body", abstract or title, URLStatus.READY
+    )
+    assert store.get(pdf) is None and web.calls == [landing]
+
+    web.result = URLFetchCandidate(raw_content="PDF extracted text")
+    assert await fetch.url_fetch(pdf) == client.clean_output
+    assert store.get(pdf) == URLRecord(
+        pdf, "PDF extracted text", client.clean_output, "", URLStatus.READY
+    )
+    assert web.calls == [landing, pdf]
+    assert [model for model, _ in client.calls[2:]] == [
+        "judge-model",
+        "clean-model",
+        "safety-model",
+    ]
+    assert client.calls[-1][1].endswith(client.clean_output)
+
+
 async def test_title_fallback_is_used_for_landing_admission_and_logs_are_payload_safe(
     tmp_path: Path,
 ) -> None:

@@ -173,7 +173,10 @@ def _markdown(name: str, url: str, body: str) -> dict[str, object]:
 
 
 @pytest.mark.parametrize("name", _NAMES)
-async def test_selected_keyword_search_then_explicit_fetch(tmp_path: Path, name: str) -> None:
+@pytest.mark.parametrize("fetch_first", [False, True], ids=["search-first", "fetch-first"])
+async def test_selected_keyword_search_and_explicit_fetch(
+    tmp_path: Path, name: str, fetch_first: bool
+) -> None:
     web: dict[str, object] = {
         n: {
             "enable_search": True,
@@ -198,25 +201,34 @@ async def test_selected_keyword_search_then_explicit_fetch(tmp_path: Path, name:
         return httpx.Response(200, json=_markdown(name, _URL, _BODY))
 
     async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
-        code, _, error = await _filtering_cli(paths, ["url-fetch", _URL])
-        assert code != 0 and error == "URL was not admitted by search\n"
-        assert not calls and not stages
+        url = normalize_url(_URL)
+        assert runtime.store.get(url) is None
+        if fetch_first:
+            assert await _filtering_cli(paths, ["url-fetch", _URL]) == (0, _BODY + "\n", "")
+            direct = runtime.store.get(url)
+            assert direct is not None and direct.status is URLStatus.READY and direct.abstract == ""
+            assert calls == [fetch_call] and stages == ["judge", "safety"]
         output = _successful_path(
             await _filtering_cli(paths, ["keyword-search", _QUERY, "--provider", name])
         )
         assert [json.loads(line) for line in output.read_text().splitlines()] == [
             {"url": _URL, "abstract": "Tidal energy"}
         ]
-        record = runtime.store.get(normalize_url(_URL))
-        assert record is not None and record.status is URLStatus.NEED_FETCH
-        assert record.raw_content == record.content == ""
-        assert calls == [search_call] and not stages
+        record = runtime.store.get(url)
+        assert record is not None and record.abstract == "Tidal energy"
+        if fetch_first:
+            assert record.status is URLStatus.READY and record.content == _BODY
+            assert calls == [fetch_call, search_call] and stages == ["judge", "safety"]
+        else:
+            assert record.status is URLStatus.NEED_FETCH
+            assert record.raw_content == record.content == ""
+            assert calls == [search_call] and not stages
         assert await _filtering_cli(paths, ["url-fetch", _URL, "tides"]) == (
             0,
             "Focused article\n",
             "",
         )
-        assert calls == [search_call, fetch_call]
+        assert calls == ([fetch_call, search_call] if fetch_first else [search_call, fetch_call])
         assert stages == ["judge", "safety", "focus_summary"]
         record = runtime.store.get(normalize_url(_URL))
         assert record is not None and record.status is URLStatus.READY

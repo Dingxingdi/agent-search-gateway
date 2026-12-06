@@ -17,6 +17,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 _CLI = "agent-search-gateway"
+_FETCH_URL = "https://example.com/article"
+_FETCH_TEXT = "Clean article for the wheel smoke test."
+_FETCH_FOCUS = "publication date"
+_FETCH_SUMMARY = "The article was published in December."
 _CLI_PROBE = """
 import sys
 import sysconfig
@@ -72,7 +76,37 @@ def _check_cli_parity(cli: Path, alias: Path, home: Path) -> None:
         assert _CLI in output and expected in output and not empty, flags
 
 
-async def _check_keyword_search(cli: Path, alias: Path, home: Path) -> None:
+async def _check_url_fetch(
+    cli: Path, alias: Path, home: Path, socket_path: Path, events: list[str]
+) -> None:
+    for executable in (alias, cli):
+        for focus, expected in [((), _FETCH_TEXT), ((_FETCH_FOCUS,), _FETCH_SUMMARY)]:
+            result = await asyncio.to_thread(
+                _run, home, str(executable), "url-fetch", _FETCH_URL, *focus
+            )
+            assert (result.returncode, result.stdout, result.stderr) == (0, expected + "\n", "")
+
+    async with asyncio.timeout(5):
+        reader, writer = await asyncio.open_unix_connection(socket_path)
+        try:
+            writer.write(b'{"type":"url_fetch","url":"https://example.com/article","focus":null}\n')
+            await writer.drain()
+            frame = await reader.readline()
+            assert frame.endswith(b"\n") and json.loads(frame) == {"ok": True, "text": _FETCH_TEXT}
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    assert events == [
+        "extract",
+        "judge",
+        "content_clean",
+        "safety",
+        "focus_summary",
+        "focus_summary",
+    ]
+
+
+async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
     import httpx
 
     from agent_search_gateway.config import resolve_config
@@ -83,14 +117,37 @@ async def _check_keyword_search(cli: Path, alias: Path, home: Path) -> None:
 
     query = "wheel smoke"
     article = {"url": "https://example.test/article", "name": "Article", "snippet": "Abstract"}
-    seen: list[httpx.Request] = []
+    events: list[str] = []
+    replies = {
+        "judge": '{"ok":true}',
+        "content_clean": _FETCH_TEXT,
+        "safety": '{"ok":true}',
+        "focus_summary": _FETCH_SUMMARY,
+    }
 
     def respond(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
         assert request.method == "POST"
-        assert str(request.url) == "https://api.langsearch.com/v1/web-search"
-        assert json.loads(request.content) == {"query": query, "count": 10}
-        return httpx.Response(200, json={"code": 200, "data": {"webPages": {"value": [article]}}})
+        payload = json.loads(request.content)
+        if str(request.url) == "https://api.langsearch.com/v1/web-search":
+            assert payload == {"query": query, "count": 10}
+            events.append("search")
+            return httpx.Response(
+                200, json={"code": 200, "data": {"webPages": {"value": [article]}}}
+            )
+        if request.url.host == "tavily.invalid":
+            assert request.url.path == "/extract" and payload["urls"] == [_FETCH_URL]
+            events.append("extract")
+            hit = {
+                "url": _FETCH_URL,
+                "raw_content": "Raw article body supplied by the wheel smoke test.",
+            }
+            return httpx.Response(200, json={"results": [hit]})
+        assert request.url.host == "llm.invalid"
+        stage = payload["model"]
+        events.append(stage)
+        if stage == "focus_summary":
+            assert _FETCH_FOCUS in payload["messages"][-1]["content"]
+        return httpx.Response(200, json={"choices": [{"message": {"content": replies[stage]}}]})
 
     # A second enabled provider makes a dropped --provider selector observable.
     registry = build_default_registry()
@@ -99,7 +156,7 @@ async def _check_keyword_search(cli: Path, alias: Path, home: Path) -> None:
             "web_providers": {
                 name: {
                     "enable_search": True,
-                    "enable_fetch": False,
+                    "enable_fetch": name == "tavily",
                     "credentials": [{"api_url": endpoint, "api_key_env": "WHEEL_TEST"}],
                 }
                 for name, endpoint in (
@@ -116,7 +173,9 @@ async def _check_keyword_search(cli: Path, alias: Path, home: Path) -> None:
                     ],
                 }
             },
-            "fetch_llm": {"providers": [{"provider": "chat", "model": "offline"}]},
+            "fetch_llm": {
+                stage: {"providers": [{"provider": "chat", "model": stage}]} for stage in replies
+            },
             "retry": {"max_attempts": 1},
         },
         registry,
@@ -131,18 +190,20 @@ async def _check_keyword_search(cli: Path, alias: Path, home: Path) -> None:
         await asyncio.wait_for(daemon.ready.wait(), timeout=5)
         try:
             for executable in (cli, alias):
-                seen.clear()
+                events.clear()
                 result = await asyncio.to_thread(
                     _run, home, str(executable), "keyword-search", query, "--provider", "langsearch"
                 )
                 assert result.returncode == 0 and not result.stderr, result.stderr
-                assert len(seen) == 1
+                assert events == ["search"]
                 (filename,) = result.stdout.splitlines()
                 path = Path(filename)
                 assert path.is_absolute() and path.resolve().parent == paths.results_dir.resolve()
                 assert re.fullmatch(r"keyword-[0-9a-f]{8}\.jsonl", path.name)
                 rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
                 assert rows == [{"url": article["url"], "abstract": article["snippet"]}]
+            events.clear()
+            await _check_url_fetch(cli, alias, home, paths.socket_file, events)
         finally:
             async with asyncio.timeout(5):
                 await daemon.stop_for_test()
@@ -190,7 +251,7 @@ def main() -> None:
     with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
         home = Path(directory)
         _check_cli_parity(cli, alias, home)
-        asyncio.run(_check_keyword_search(cli, alias, home))
+        asyncio.run(_check_daemon_commands(cli, alias, home))
 
         for flags in ([], ["--version"]):
             probe = _run(home, sys.executable, "-I", "-c", _CLI_PROBE, *flags)

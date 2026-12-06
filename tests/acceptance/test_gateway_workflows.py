@@ -14,7 +14,7 @@ from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.errors import ErrorCode, InputFailure
+from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.models import (
     AgentInvocation,
     ErrorResponse,
@@ -190,14 +190,17 @@ async def test_real_socket_workflows_match_public_contract_without_network(
             "https://example.com/article",
             "https://example.com/paper",
         ]
-        pdf_fetch = await send_request(
-            paths.socket_file,
-            URLFetchRequest("https://repository.example/paper.pdf", None),
-        )
-        assert pdf_fetch == ErrorResponse(
-            ErrorCode.URL_NOT_ADMITTED,
-            "URL was not admitted by search",
-        )
+        pdf_url = normalize_url(paper_lines[0]["pdf_url"])
+        assert runtime.store.get(pdf_url) is None
+        pdf_body = "Readable text extracted from the repository PDF"
+        runtime.fetch_provider.result = URLFetchCandidate(raw_content=pdf_body, content=pdf_body)
+        pdf_fetch = await send_request(paths.socket_file, URLFetchRequest(pdf_url, None))
+        assert pdf_fetch == SuccessResponse(pdf_body)
+        assert runtime.fetch_provider.calls == [
+            normalize_url("https://example.com/article"),
+            normalize_url("https://example.com/paper"),
+            pdf_url,
+        ]
 
         mixed_stdout = io.StringIO()
         mixed_stderr = io.StringIO()
@@ -232,15 +235,11 @@ async def test_real_socket_workflows_match_public_contract_without_network(
     fresh_runtime = build_acceptance_runtime(paths)
     fresh_daemon = ForegroundDaemon(paths, runtime_factory=lambda: fresh_runtime)
     async with _running_daemon(fresh_daemon) as fresh_task:
-        after_restart = await send_request(
-            paths.socket_file,
-            URLFetchRequest("https://example.com/article", None),
-        )
-        assert after_restart == ErrorResponse(
-            ErrorCode.URL_NOT_ADMITTED,
-            "URL was not admitted by search",
-        )
-        assert fresh_runtime.fetch_provider.calls == []
+        article = normalize_url("https://example.com/article")
+        assert fresh_runtime.store.get(article) is None
+        after_restart = await send_request(paths.socket_file, URLFetchRequest(article, None))
+        assert after_restart == SuccessResponse("Full article content")
+        assert fresh_runtime.fetch_provider.calls == [article]
 
         assert await send_request(paths.socket_file, ShutdownRequest()) == SuccessResponse(
             "Daemon stopped."
@@ -933,9 +932,6 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
                 scheduler=FetchScheduler([pooled_web(brightdata, CapacityGate(1))], stages),
                 stages=stages,
             )
-            with pytest.raises(InputFailure) as not_admitted:
-                await fetch.url_fetch(wrapper)
-            assert not_admitted.value.code is ErrorCode.URL_NOT_ADMITTED
             assert await fetch.url_fetch(target) == (
                 "Existing content" if existing_body else "Fetched article body"
             )
@@ -955,13 +951,14 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
         else [("brightdata", "fetch"), ("brightdata", "search"), ("scraperapi", "search")]
     )
     logged = log_file.read_text()
-    for event in ("candidate_accepted", "candidate_rejected", "body_skipped", "body_accepted"):
+    for event in ("candidate_accepted", "candidate_rejected", "body_accepted"):
         assert f"event={event}" in logged
     assert "reason=duplicate" in logged
     assert "phase=adapter" in logged and "phase=staging" in logged
     assert "[REDACTED_SECRET]" not in logged
     assert "signature=" not in logged and "token=" not in logged
     if not existing_body:
+        assert "event=body_skipped" in logged and "reason=provider_fetch_required" in logged
         assert "event=provider_selected" in logged and "stage=fetch" in logged
 
 
@@ -1551,19 +1548,19 @@ async def test_new_provider_failure_does_not_discard_other_search_results(
 
 
 @pytest.mark.parametrize("name", _NEW_WEB_PROVIDERS)
-async def test_new_provider_cannot_fetch_unadmitted_url(tmp_path: Path, name: str) -> None:
+async def test_new_provider_direct_fetch_uses_fallback(tmp_path: Path, name: str) -> None:
     http = _NewWebHTTP(name)
     async with httpx.AsyncClient(transport=httpx.MockTransport(http)) as client:
         workflow = _NewWebWorkflow(tmp_path, client, name)
-        await workflow.search(provider=name)
-        before = list(http.calls)
-        unknown = "https://example.org/unadmitted"
-        with pytest.raises(InputFailure) as error:
-            await workflow.fetch_orchestrator.url_fetch(unknown)
-        assert error.value.code is ErrorCode.URL_NOT_ADMITTED
-        assert http.calls == before == [(name, "search")]
-        assert workflow.store.get(normalize_url(unknown)) is None
-        assert not workflow.llm.json_calls and not workflow.llm.text_calls
+        url = normalize_url(_NEW_WEB_TARGET)
+        assert workflow.store.get(url) is None
+        assert await workflow.fetch_orchestrator.url_fetch(url) == _NEW_WEB_BODY
+        assert http.calls == [(name, "fetch"), ("tavily", "fetch")]
+        assert [call[0].model for call in workflow.llm.json_calls] == ["judge", "safety"]
+        assert [call[0].model for call in workflow.llm.text_calls] == ["clean"]
+        record = workflow.store.get(url)
+        assert record is not None and record.status is URLStatus.READY
+        assert record.abstract == "" and record.content == _NEW_WEB_BODY
 
 
 @pytest.mark.parametrize("name", _NEW_WEB_PROVIDERS)

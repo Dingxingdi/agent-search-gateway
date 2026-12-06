@@ -81,7 +81,7 @@ class _AcceptanceLLMClient:
 
 class AcceptanceRuntime:
     def __init__(self, paths: RuntimePaths) -> None:
-        store = URLStore()
+        self.store = URLStore()
         keyword_provider = FakeKeywordSearchProvider(
             "keyword",
             [
@@ -168,7 +168,7 @@ class AcceptanceRuntime:
             keyword_providers=[keyword_provider],
             llm_invocations=[search],
             stages=stages,
-            store=store,
+            store=self.store,
             result_writer=result_writer,
             paper_aggregator=paper_aggregator,
             paper_resolver=self.oa_resolver,
@@ -177,11 +177,11 @@ class AcceptanceRuntime:
             providers=self.academic_providers,
             aggregator=paper_aggregator,
             resolver=self.oa_resolver,
-            store=store,
+            store=self.store,
             result_writer=result_writer,
         )
         self.fetch_orchestrator = FetchOrchestrator(
-            store=store,
+            store=self.store,
             scheduler=FetchScheduler([pooled_web(self.fetch_provider, CapacityGate(2))], stages),
             stages=stages,
         )
