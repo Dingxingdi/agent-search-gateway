@@ -876,7 +876,9 @@ The first Fetch of an unknown valid HTTP(S) URL creates an in-memory record and 
 
 If all Fetch providers fail to execute or return an empty raw body, Fetch reports `all_providers_failed`. Execution errors are retryable from the last completed stage.
 
-If a candidate from a Fetch provider fails the content checks and no Fetch provider supplies an accepted body, Fetch returns the unavailable message. Safety rejection also returns this message. The resulting UNAVAILABLE record has no TTL. A plain Fetch of a READY URL reuses the full body and its Safety result. An optional focus requests a summary for that call. Restarting clears both READY and UNAVAILABLE records, and a subsequent direct Fetch starts fresh.
+If Judge raises an execution error, Fetch stops immediately and returns the error. The URL remains retryable even if content checks rejected an earlier provider candidate.
+
+When Fetch finishes trying its providers without accepting a body, it returns the unavailable message if content checks rejected at least one Fetch provider candidate. Safety rejection also returns this message. The resulting UNAVAILABLE record has no TTL. A plain Fetch of a READY URL reuses the full body and its Safety result. An optional focus requests a summary for that call. Restarting clears both READY and UNAVAILABLE records, and a subsequent direct Fetch starts fresh.
 
 Business command stdout is final-output-only: successful search commands print only the absolute result path, and successful fetch commands print only their final text. DEBUG events are emitted by the daemon process to its stderr and debug log, not into a requesting business CLI's stdout.
 
