@@ -8,9 +8,11 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-06
+
 ### Changed
 
-- CLI `url-fetch` and MCP `url_fetch` now accept valid HTTP(S) URLs without prior Search. Previously an unknown URL returned `url_not_admitted`. A direct Fetch can now contact configured providers and consume Fetch and LLM quota, including after a daemon restart.
+- **Breaking change to URL Fetch.** CLI `url-fetch` and MCP `url_fetch` now accept valid HTTP(S) URLs without prior Search, including after a daemon restart. A request that previously returned `url_not_admitted` can now contact configured providers and consume Fetch and LLM quota. Clients that require prior Search must check the URL against their search results before calling Fetch.
 
 ## [4.1.0] - 2026-12-05
 
