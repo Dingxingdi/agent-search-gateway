@@ -30,7 +30,7 @@ class ApifyAdapter:
         for field in ("search_api_url", "fetch_api_url"):
             value = options.get(field)
             message = f"{field} requires an absolute HTTP(S) URL"
-            if not isinstance(value, str):
+            if not isinstance(value, str) or value != value.strip():
                 raise ConfigFailure(ErrorCode.CONFIG_ERROR, message)
             try:
                 normalize_url(value)

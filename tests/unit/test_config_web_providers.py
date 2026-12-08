@@ -364,7 +364,7 @@ def test_dual_endpoint_credentials_keep_member_options(
         "credentials": [
             {
                 "api_key_env": "FIRST",
-                "search_api_url": "https://s1.example/path/?version=2",
+                "search_api_url": "https://s1.example/search%20path/?q=query%20",
                 "fetch_api_url": "http://f1.example/path/",
                 "max_concurrency": 3,
                 "rate_limits": [{"requests": 4, "period_seconds": 60}],
@@ -388,7 +388,7 @@ def test_dual_endpoint_credentials_keep_member_options(
         return
     first, second = provider.credentials
     assert dict(first.options) == {
-        "search_api_url": "https://s1.example/path/?version=2",
+        "search_api_url": "https://s1.example/search%20path/?q=query%20",
         "fetch_api_url": "http://f1.example/path/",
     }
     assert dict(second.options) == {
@@ -419,6 +419,8 @@ def test_dual_endpoint_credentials_keep_member_options(
         pytest.param("https://private.invalid/a\nb", id="embedded-newline"),
         pytest.param("https://☃.private.invalid/", id="invalid-idna"),
         pytest.param(" https://private.invalid/", id="leading-space"),
+        pytest.param("https://private.invalid/path ", id="trailing-space"),
+        pytest.param("https://private.invalid/path\n", id="trailing-newline"),
     ],
 )
 def test_apify_credential_endpoints(switch: str, field: str, value: object) -> None:
