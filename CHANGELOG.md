@@ -8,6 +8,8 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-08
+
 ### Added
 
 - Apify’s official Web Search and Web Fetch Actors can be enabled independently for keyword search and Markdown URL fetch.
