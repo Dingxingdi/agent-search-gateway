@@ -415,6 +415,10 @@ def test_dual_endpoint_credentials_keep_member_options(
         "ftp://private.invalid",
         "https:///private.invalid",
         "https://private.invalid:99999",
+        pytest.param("https://member:fixture@private.invalid/", id="userinfo"),
+        pytest.param("https://private.invalid/a\nb", id="embedded-newline"),
+        pytest.param("https://☃.private.invalid/", id="invalid-idna"),
+        pytest.param(" https://private.invalid/", id="leading-space"),
     ],
 )
 def test_apify_credential_endpoints(switch: str, field: str, value: object) -> None:
@@ -434,9 +438,11 @@ def test_apify_credential_endpoints(switch: str, field: str, value: object) -> N
             {"web_providers": {"apify": table}}, build_default_registry(), {"KEY": "fixture"}
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert "web_providers.apify.credentials[1]" in str(caught.value)
-    assert field in str(caught.value)
-    assert "private.invalid" not in str(caught.value)
+    message = str(caught.value)
+    assert "web_providers.apify.credentials[1]" in message
+    assert field in message
+    assert "private.invalid" not in message
+    assert "fixture" not in message
 
 
 @pytest.mark.parametrize("key_env", [None, "", "MISSING", "EMPTY"])
