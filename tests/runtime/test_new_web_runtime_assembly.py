@@ -18,6 +18,7 @@ from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpJsonExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
@@ -116,10 +117,12 @@ def _config(web: dict[str, object]) -> dict[str, object]:
 
 
 async def _build_runtime(
-    tmp_path: Path, web: dict[str, object], client_factory: _ClientFactory
+    tmp_path: Path, web: dict[str, object], client_factory: _ClientFactory, **web_keys: str
 ) -> Runtime:
     registry = build_default_registry()
-    resolved = resolve_config(_config(web), registry, {"TEST_WEB": "x", "TEST_LLM": "x"})
+    resolved = resolve_config(
+        _config(web), registry, {"TEST_WEB": "x", "TEST_LLM": "x", **web_keys}
+    )
     return await Runtime.build(
         resolved,
         RuntimePaths.from_home(tmp_path),
@@ -192,6 +195,7 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
 def _response(name: str, *, search: bool) -> httpx.Response:
     if search:
         payloads: dict[str, object] = {
+            "apify": {"results": []},
             "doubao": {"Result": {"WebResults": []}},
             "youcom": {"results": {"web": []}},
             "keenable": {"results": []},
@@ -199,6 +203,7 @@ def _response(name: str, *, search: bool) -> httpx.Response:
         }
     else:
         payloads = {
+            "apify": {"url": str(_TARGET), "fetch": {"httpStatusCode": 200}, "markdown": _BODY},
             "doubao": {"Result": {"Data": {"StatusCode": 200, "ContentText": _BODY}}},
             "youcom": [{"url": str(_TARGET), "markdown": _BODY}],
             "keenable": {"url": str(_TARGET), "content": _BODY},
@@ -325,7 +330,7 @@ class _SchedulerWaitingHandler(logging.Handler):
             self.waiting.set()
 
 
-@pytest.mark.parametrize("name", _ADAPTERS)
+@pytest.mark.parametrize("name", [*_ADAPTERS, "apify"])
 async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
     tmp_path: Path,
     name: str,
@@ -336,7 +341,19 @@ async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
     release_search = asyncio.Event()
     fetch_entered = asyncio.Event()
     scheduler_waiting = asyncio.Event()
-    _, search_path, _ = _ENDPOINTS[name]
+    config = _provider_config(name, max_concurrency=1)
+    if name == "apify":
+        search_path = "/search"
+        config["credentials"] = [
+            {
+                "api_key_env": "TEST_WEB",
+                "search_api_url": "https://actor.test/search",
+                "fetch_api_url": "https://actor.test/fetch",
+                "max_concurrency": 1,
+            }
+        ]
+    else:
+        _, search_path, _ = _ENDPOINTS[name]
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "primary.example.test":
@@ -349,9 +366,7 @@ async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
         return _response(name, search=False)
 
     client_factory.transport = httpx.MockTransport(handler)
-    runtime = await _build_runtime(
-        tmp_path, {name: _provider_config(name, max_concurrency=1)}, client_factory
-    )
+    runtime = await _build_runtime(tmp_path, {name: config}, client_factory)
     logger = logging.getLogger("agent_search_gateway.scheduler.fetch")
     caplog.set_level(logging.DEBUG, logger=logger.name)
     waiting_handler = _SchedulerWaitingHandler(scheduler_waiting)
@@ -620,6 +635,88 @@ async def test_inactive_langsearch_skips_runtime_construction(
         assert runtime.web_fetch_providers == ()
         assert len(client_factory.clients) == 2  # Only the two LLM clients.
     finally:
+        await runtime.aclose()
+    assert all(client.close_calls == 1 for client in client_factory.clients)
+
+
+@pytest.mark.parametrize(
+    "enable_search, enable_fetch", [(True, True), (True, False), (False, True), (False, False)]
+)
+async def test_apify_members_share_search_and_fetch(
+    tmp_path: Path, client_factory: _ClientFactory, enable_search: bool, enable_fetch: bool
+) -> None:
+    sends: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append((str(request.url), request.headers["Authorization"]))
+        return _response("apify", search=request.url.path == "/query/")
+
+    endpoints = [
+        ("https://a.test/query/?actor=1", "https://a.test/page/?actor=2"),
+        ("https://b.test/query/?actor=3", "https://b.test/page/?actor=4"),
+    ]
+    web: dict[str, object] = {
+        "open_websearch": _provider_config("open_websearch"),
+        "apify": {
+            "enable_search": enable_search,
+            "enable_fetch": enable_fetch,
+            "credential_strategy": "round_robin",
+            "credentials": [
+                {
+                    "api_key_env": key,
+                    "search_api_url": search_url,
+                    "fetch_api_url": fetch_url,
+                    "max_concurrency": limit,
+                    "rate_limits": [{"requests": limit + 2, "period_seconds": 60}],
+                }
+                for (search_url, fetch_url), key, limit in zip(
+                    endpoints, ("FIRST", "SECOND"), (1, 2), strict=True
+                )
+            ],
+        },
+    }
+    if enable_fetch:
+        web["fetch_order"] = ["apify"]
+    client_factory.transport = httpx.MockTransport(respond)
+    runtime = await _build_runtime(tmp_path, web, client_factory, FIRST="one", SECOND="two")
+    try:
+        searches, fetches = runtime.web_search_providers, runtime.web_fetch_providers
+        assert [p.name for p in searches] == (
+            ["open_websearch", "apify"] if enable_search else ["open_websearch"]
+        )
+        assert [p.name for p in fetches] == (["apify"] if enable_fetch else []) + ["open_websearch"]
+        assert len(client_factory.clients) == 3 + 2 * (enable_search or enable_fetch)
+        if enable_search or enable_fetch:
+            facade = searches[-1] if enable_search else fetches[0]
+            assert isinstance(facade, PooledWebProvider)
+            first, second = facade._pool._members
+            assert first.rate is not second.rate
+            for member, limit in ((first, 1), (second, 2)):
+                assert member.capacity is not None and member.capacity.limit == limit
+                assert member.rate is not None
+                assert isinstance(member.adapter, ApifyAdapter)
+                assert isinstance(member.adapter._http, HttpJsonExecutor)
+                assert member.adapter._http._rate_gate is member.rate
+                assert member.adapter._http._client in client_factory.clients
+        if enable_search and enable_fetch:
+            assert searches[-1] is cast(object, fetches[0])
+        actions = ["search", "fetch", "fetch", "search"]
+        enabled = {"search": enable_search, "fetch": enable_fetch}
+        expected = []
+        for turn, stage in enumerate(stage for stage in actions if enabled[stage]):
+            index = turn % 2
+            search_url, fetch_url = endpoints[index]
+            auth = ("Bearer one", "Bearer two")[index]
+            if stage == "search":
+                assert await searches[-1].search("runtime query") == []
+                expected.append((search_url, auth))
+            else:
+                candidate = await fetches[0].fetch(_TARGET)
+                assert candidate.content == _BODY
+                expected.append((fetch_url, auth))
+        assert sends == expected
+    finally:
+        await runtime.aclose()
         await runtime.aclose()
     assert all(client.close_calls == 1 for client in client_factory.clients)
 
