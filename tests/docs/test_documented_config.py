@@ -871,6 +871,41 @@ def test_opt_in_web_example_enables_one_capability(
     assert next(p for p in config.academic.providers if p.name == "valyu").credentials == ()
 
 
+@pytest.mark.parametrize("search", [False, True])
+@pytest.mark.parametrize("fetch", [False, True])
+def test_apify_example_is_opt_in(search: bool, fetch: bool) -> None:
+    data = load_toml(_ROOT / "config.example.toml")
+    registry = build_default_registry()
+    environment = _stub_environment(data)
+    key_env = "APIFY_API_TOKEN"
+    environment.pop(key_env, None)
+    disabled = resolve_config(data, registry, environment)
+    providers = {p.name: p for p in disabled.web.providers}
+    assert "apify" in providers
+    default = providers["apify"]
+    assert (default.enable_search, default.enable_fetch, default.credentials) == (False, False, ())
+
+    web = data["web_providers"]
+    assert isinstance(web, dict)
+    table = web["apify"]
+    endpoints = {
+        "search_api_url": "https://web-search.apify.actor",
+        "fetch_api_url": "https://web-fetch.apify.actor",
+    }
+    assert table["credentials"] == [{**endpoints, "api_key_env": key_env}]
+    table.update(enable_search=search, enable_fetch=fetch)
+    environment[key_env] = "synthetic"
+    config = resolve_config(data, registry, environment)
+    apify = next(p for p in config.web.providers if p.name == "apify")
+    assert (apify.enable_search, apify.enable_fetch) == (search, fetch)
+    if search or fetch:
+        [member] = apify.credentials
+        assert member.api_key_env == key_env
+        assert dict(member.options) == endpoints
+    else:
+        assert apify.credentials == ()
+
+
 def test_academic_valyu_example_enables_paper_search_independently() -> None:
     data = load_toml(_ROOT / "config.example.toml")
     academic = data["academic_providers"]
@@ -1175,6 +1210,7 @@ def test_example_provider_selection_omits_only_requested_templates() -> None:
         "nimble",
         "context_dev",
         "valyu",
+        "apify",
         "yuanbao",
         "zhihu",
     }
@@ -1206,7 +1242,7 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     }
     example_names = registered_names - {"zenrows", "decodo", "scrapingdog", "scrapegraphai"}
     assert example_names <= set(web)
-    assert "apify" not in web
+    assert "apify" in web
     assert "scrape" not in web
 
     by_name = {item.name: item for item in resolved.web.providers}
@@ -1293,6 +1329,7 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         "Nimble": ("yes", "yes"),
         "Context.dev": ("yes", "yes"),
         "Valyu": ("yes", "yes"),
+        "Apify": ("yes", "yes"),
     }
     for display_name, (search_label, fetch_label) in expected_rows.items():
         assert f"| {display_name} | {search_label} | {fetch_label} |" in readme
@@ -1300,7 +1337,6 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     assert "Each actual Jina Reader request sends `X-No-Cache: true`" in readme
     assert "does not bypass content already prepared by the gateway" in readme
     assert "no force-refresh option" in readme
-    assert "| Apify |" not in readme
 
 
 def test_example_tinyfish_uses_documented_public_endpoints() -> None:

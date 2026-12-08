@@ -281,6 +281,16 @@ enable_fetch = false
 api_url = "https://api.valyu.ai"
 api_key_env = "VALYU_API_KEY"
 
+[web_providers.apify]
+enable_search = false
+enable_fetch = false
+
+[[web_providers.apify.credentials]]
+# Full synchronous Actor endpoints. Set any member limits from your account allowances.
+search_api_url = "https://web-search.apify.actor"
+fetch_api_url = "https://web-fetch.apify.actor"
+api_key_env = "APIFY_API_TOKEN"
+
 [web_providers.yuanbao]
 enable_search = true
 enable_fetch = false
