@@ -7,6 +7,7 @@ from agent_search_gateway.providers.contracts import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
@@ -34,7 +35,7 @@ from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
 def test_web_registration_limits_member_options_to_endpoints_and_account_zones() -> None:
     for registration in build_default_registry().list_in_registration_order():
         expected = {"api_url"}
-        if registration.name == "tinyfish":
+        if registration.name in {"tinyfish", "apify"}:
             expected = {"search_api_url", "fetch_api_url"}
         elif registration.name == "brightdata":
             expected.update({"search_zone", "fetch_zone"})
@@ -242,14 +243,33 @@ def test_langsearch_registration_contract() -> None:
     assert registration.allowed_config_keys == registration.credential_option_keys == {"api_url"}
 
 
+def test_apify_registration_contract() -> None:
+    registry = build_default_registry()
+    registration = registry.get("apify")
+    assert registration is not None
+    names = [item.name for item in registry.list_in_registration_order()]
+    assert names.count("apify") == 1 and names[-2:] == ["valyu", "apify"]
+    assert registration.factory is ApifyAdapter
+    assert registration.capabilities == ProviderCapabilities(search=True, fetch=True)
+    assert registration.requires_api_key and not registration.supports_optional_api_key
+    assert (
+        registration.allowed_config_keys
+        == registration.credential_option_keys
+        == {
+            "search_api_url",
+            "fetch_api_url",
+        }
+    )
+
+
 def test_new_rest_providers_are_registered_in_approved_order() -> None:
     registrations = build_default_registry().list_in_registration_order()
     names = [item.name for item in registrations]
     factories = {"nimble": NimbleAdapter, "context_dev": ContextDevAdapter, "valyu": ValyuAdapter}
     assert not (missing := factories.keys() - set(names)), f"missing registrations: {missing}"
-    assert len(names) == 29
-    assert names[24:] == ["baiduqianfan", "langsearch", "nimble", "context_dev", "valyu"]
-    for entry in registrations[26:]:
+    assert len(names) == 30
+    assert names[24:] == ["baiduqianfan", "langsearch", "nimble", "context_dev", "valyu", "apify"]
+    for entry in registrations[26:29]:
         assert entry.factory is factories[entry.name]
         assert entry.capabilities == ProviderCapabilities(search=True, fetch=True)
         assert entry.requires_api_key

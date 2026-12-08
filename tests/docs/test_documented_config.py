@@ -312,10 +312,13 @@ def test_documented_rate_reference_covers_registered_non_llm_providers() -> None
     ]
     names = [cells[0].strip().strip("`") for cells in rows]
     assert set(names) == expected
-    assert len(rows) == len(expected) == 36
-    assert [len(reg.list_in_registration_order()) for reg in registries] == [29, 7, 1]
+    assert len(rows) == len(expected) == 37
+    assert [len(reg.list_in_registration_order()) for reg in registries] == [30, 7, 1]
     [valyu] = [cells for cells in rows if cells[0].strip() == "`valyu`"]
     assert "Web" in valyu[1] and "Academic" in valyu[1]
+    [apify] = [cells for cells in rows if cells[0].strip() == "`apify`"]
+    for actor in ("web-search", "web-fetch"):
+        assert f"](https://apify.com/apify/{actor})" in apify[5]
     for name, product, mode, upstream, local, sources, checked in rows:
         assert all(cell.strip() for cell in (product, mode, upstream, local)), name
         assert re.search(r"\]\(https://[^)]+\)", sources), name
@@ -325,6 +328,7 @@ def test_documented_rate_reference_covers_registered_non_llm_providers() -> None
             "nimble": "2026-11-29",
             "context_dev": "2026-11-29",
             "valyu": "2026-11-29",
+            "apify": "2026-12-08",
         }.get(name.strip().strip("`"), "2026-11-19")
         assert checked.strip() == expected_date, name
 

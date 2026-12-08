@@ -3,6 +3,7 @@
 from .contracts import ProviderCapabilities
 from .registry import ProviderRegistry, WebProviderRegistration
 from .web.anysearch import AnySearchAdapter
+from .web.apify import ApifyAdapter
 from .web.baiduqianfan import BaiduQianfanAdapter
 from .web.brave import BraveAdapter
 from .web.brightdata import BrightDataAdapter
@@ -217,6 +218,13 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ValyuAdapter,
             frozenset({"api_url"}),
+        ),
+        WebProviderRegistration(
+            "apify",
+            ProviderCapabilities(search=True, fetch=True),
+            ApifyAdapter,
+            frozenset({"search_api_url", "fetch_api_url"}),
+            validate_config=ApifyAdapter.validate_config,
         ),
     )
     for registration in registrations:
