@@ -41,6 +41,8 @@ class ApifyAdapter:
                 raise ConfigFailure(ErrorCode.CONFIG_ERROR, message)
             if endpoint.userinfo:
                 raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"{field} must not contain userinfo")
+            if endpoint.fragment:
+                raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"{field} must not contain a fragment")
 
     def __init__(
         self,
