@@ -1,16 +1,24 @@
+import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from io import StringIO
 from pathlib import Path
 
+import httpx
 import pytest
 
-from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
+from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
+from tests.support.logging import structured_test_logger
 
 _SEARCH_URL = "https://search.test/custom/path/?variant=native"
 _FETCH_URL = "https://fetch.test/custom/path/"
@@ -203,3 +211,217 @@ async def test_fetch_vendor_error_precedes_url_validation() -> None:
     with pytest.raises(ExecutionFailure) as caught:
         await _adapter(executor).fetch(normalize_url(_TARGET))
     assert caught.value.diagnostics["category"] == "provider_response"
+
+
+@asynccontextmanager
+async def _http_attempts(
+    responses: Sequence[httpx.Response | BaseException],
+) -> AsyncIterator[tuple[ApifyAdapter, list[str], StringIO]]:
+    logger, stream = structured_test_logger(
+        "tests.apify.http", secrets=[SecretValue("member-token")]
+    )
+    urls: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        response = responses[len(urls)]
+        urls.append(str(request.url))
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpJsonExecutor(
+            client, RetryPolicy(2, 0, 0, 1), provider_name="apify", logger=logger
+        )
+        yield _adapter(executor), urls, stream
+
+
+async def _call(adapter: ApifyAdapter, stage: str) -> list[KeywordSearchHit] | URLFetchCandidate:
+    if stage == "search":
+        return await adapter.search("query")
+    return await adapter.fetch(normalize_url(_TARGET))
+
+
+def _valid_payload(stage: str) -> dict[str, object]:
+    if stage == "search":
+        return {"results": []}
+    return {"url": _TARGET, "fetch": {"httpStatusCode": 200}, "markdown": "# Target body"}
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+async def test_apify_http_diagnostics_vendor_error(stage: str) -> None:
+    payload = {
+        **_valid_payload(stage),
+        "code": "INVALID_INPUT",
+        "error": "invalid member-token " + "x" * 600 + "PRIVATE_TAIL",
+    }
+    async with _http_attempts([httpx.Response(200, json=payload)]) as (adapter, urls, stream):
+        with pytest.raises(ExecutionFailure) as caught:
+            await _call(adapter, stage)
+    assert urls == [_SEARCH_URL if stage == "search" else _FETCH_URL]
+    assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
+    fields = caught.value.diagnostics
+    assert fields["category"] == "provider_response"
+    code = fields["upstream_code"]
+    assert isinstance(code, DiagnosticText) and code.text == "INVALID_INPUT"
+    logged = stream.getvalue()
+    assert "upstream_code=INVALID_INPUT" in logged and "upstream_message=" in logged
+    assert "PRIVATE_TAIL" not in logged
+    assert "member-token" not in logged + repr(caught.value) + repr(fields)
+
+
+@pytest.mark.parametrize("payload", [[], {}, {"results": None}, {"results": {}}])
+async def test_apify_http_diagnostics_invalid_search_envelope(payload: object) -> None:
+    async with _http_attempts([httpx.Response(200, json=payload)]) as (adapter, urls, stream):
+        with pytest.raises(ExecutionFailure) as caught:
+            await adapter.search("query")
+    assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
+    assert caught.value.diagnostics["category"] == "invalid_envelope"
+    assert urls == [_SEARCH_URL]
+    assert "category=invalid_envelope" in stream.getvalue()
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+async def test_apify_http_diagnostics_restricts_logged_fields(stage: str) -> None:
+    payload = {
+        **_valid_payload(stage),
+        "code": {"nested": "PRIVATE_CODE"},
+        "error": {"message": "PRIVATE_NESTED"},
+        "markdown": "PRIVATE_TARGET",
+    }
+    async with _http_attempts([httpx.Response(200, json=payload)]) as (adapter, urls, stream):
+        with pytest.raises(ExecutionFailure) as caught:
+            await _call(adapter, stage)
+    assert urls == [_SEARCH_URL if stage == "search" else _FETCH_URL]
+    fields = caught.value.diagnostics
+    assert fields["category"] == "provider_response"
+    assert "upstream_code" not in fields and "upstream_message" not in fields
+    logged = stream.getvalue() + repr(caught.value) + repr(fields)
+    assert "PRIVATE_" not in logged
+    assert "Authorization" not in logged
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+async def test_apify_http_diagnostics_invalid_json(stage: str) -> None:
+    async with _http_attempts([httpx.Response(200, content=b"PRIVATE_JSON")]) as (
+        adapter,
+        urls,
+        stream,
+    ):
+        with pytest.raises(ProtocolFailure) as caught:
+            await _call(adapter, stage)
+    assert urls == [_SEARCH_URL if stage == "search" else _FETCH_URL]
+    assert caught.value.code == ErrorCode.PROTOCOL_ERROR
+    assert caught.value.diagnostics["category"] == "decode"
+    assert "category=decode" in stream.getvalue()
+    assert "PRIVATE_JSON" not in stream.getvalue() + repr(caught.value)
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
+async def test_apify_http_diagnostics_terminal_status(stage: str, status: int) -> None:
+    response = httpx.Response(status, json={"code": "DENIED", "error": "Not allowed"})
+    async with _http_attempts([response]) as (adapter, urls, stream):
+        with pytest.raises(HttpStatusFailure) as caught:
+            await _call(adapter, stage)
+    assert urls == [_SEARCH_URL if stage == "search" else _FETCH_URL]
+    assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
+    assert caught.value.status_code == caught.value.diagnostics["http_status"] == status
+    [failed] = [s for s in stream.getvalue().splitlines() if "event=http_failed" in s]
+    assert "category=status" in failed and "upstream_code=DENIED" in failed
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize("first", [408, 429, 503, "timeout", "network"])
+async def test_apify_http_diagnostics_retry(stage: str, first: int | str) -> None:
+    outcome: httpx.Response | BaseException
+    if isinstance(first, int):
+        outcome = httpx.Response(
+            first, headers={"Retry-After": "0"}, json={"code": "BUSY", "error": "try again"}
+        )
+    elif first == "timeout":
+        outcome = httpx.ReadTimeout("PRIVATE_TRANSPORT")
+    else:
+        outcome = httpx.ConnectError("PRIVATE_TRANSPORT")
+    responses = [outcome, httpx.Response(200, json=_valid_payload(stage))]
+    async with _http_attempts(responses) as (adapter, urls, stream):
+        candidate = await _call(adapter, stage)
+    assert candidate == (
+        [] if stage == "search" else URLFetchCandidate("# Target body", "# Target body")
+    )
+    assert urls == [_SEARCH_URL if stage == "search" else _FETCH_URL] * 2
+    [retry] = [s for s in stream.getvalue().splitlines() if "event=http_retrying" in s]
+    assert retry.startswith("WARNING ") and "attempt=1" in retry
+    if isinstance(first, int):
+        assert "category=status" in retry and f"http_status={first}" in retry
+        assert "delay_source=retry_after" in retry
+    else:
+        assert "category=transport" in retry
+    assert "PRIVATE_TRANSPORT" not in stream.getvalue()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_apify_http_diagnostics_target_status(status: int) -> None:
+    payload = {
+        "url": _TARGET,
+        "fetch": {"httpStatusCode": status},
+        "markdown": "PRIVATE_ERROR_PAGE",
+    }
+    async with _http_attempts([httpx.Response(200, json=payload)]) as (adapter, urls, stream):
+        with pytest.raises(ExecutionFailure) as caught:
+            await adapter.fetch(normalize_url(_TARGET))
+    assert urls == [_FETCH_URL]
+    assert caught.value.diagnostics["category"] == "provider_response"
+    [line] = [
+        s for s in stream.getvalue().splitlines() if "event=provider_response_diagnostic" in s
+    ]
+    assert line.startswith("DEBUG ") and "http_status=200" in line
+    assert f"upstream_status={status}" in line and "category=provider_response" in line
+    assert "PRIVATE_ERROR_PAGE" not in stream.getvalue()
+    assert "event=http_retrying" not in stream.getvalue()
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+async def test_apify_http_diagnostics_cancellation(stage: str) -> None:
+    async with _http_attempts([asyncio.CancelledError()]) as (adapter, urls, stream):
+        with pytest.raises(asyncio.CancelledError):
+            await _call(adapter, stage)
+    assert urls == [_SEARCH_URL if stage == "search" else _FETCH_URL]
+    assert "event=http_retrying" not in stream.getvalue()
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_apify_http_diagnostics_extractor_failure(
+    stage: str, cancel: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def broken(*args: object, **kwargs: object) -> None:
+        nonlocal calls
+        calls += 1
+        if cancel:
+            raise asyncio.CancelledError
+        raise RuntimeError("PRIVATE_DIAGNOSTIC")
+
+    if stage == "search":
+        monkeypatch.setattr(ApifyAdapter, "_search_response_diagnostics", broken)
+    else:
+        monkeypatch.setattr(
+            "agent_search_gateway.providers.web.apify.fetch_response_diagnostics", broken
+        )
+    payload = _valid_payload(stage)
+    expected: list[KeywordSearchHit] | URLFetchCandidate = URLFetchCandidate(
+        "# Target body", "# Target body"
+    )
+    if stage == "search":
+        payload["results"] = [{"url": _TARGET}]
+        expected = [KeywordSearchHit(_TARGET, "", "")]
+    async with _http_attempts([httpx.Response(200, json=payload)]) as (adapter, urls, stream):
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await _call(adapter, stage)
+        else:
+            assert await _call(adapter, stage) == expected
+    assert calls == 1 and urls == [_SEARCH_URL if stage == "search" else _FETCH_URL]
+    assert "PRIVATE_DIAGNOSTIC" not in stream.getvalue()
