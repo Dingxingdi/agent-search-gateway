@@ -133,7 +133,7 @@ For each HTTP credential, optionally set `rate_limits` to an array of `{ request
 
 Initial member selection and first-permit waiting share a per-provider `[retry].request_timeout_seconds` budget for capacity and rate. Subsequent physical attempts retain their normal rate-wait timeout. Execution, HTTP retries/backoff, and Judge are outside that selection budget. Fetch tries the first provider in priority order with an available member; when none is available it waits for availability rather than dispatching duplicate network requests. A returned body rejected by Judge advances to the next logical provider, not another member of the same provider.
 
-The [provider rate reference](docs/provider-rate-limits.md) gives account and endpoint conditions, sources and optional configurations for all 33 registered Web, academic and OA services. Some limits are unpublished. The count describes source coverage and does not certify live success. Edit your existing credential entries to adopt the settings that fit your account.
+The [provider rate reference](docs/provider-rate-limits.md) gives account and endpoint conditions, sources and optional configurations for all 37 unique Web, academic and OA service names. Some limits are unpublished. The count describes source coverage and does not certify live success. Edit your existing credential entries to adopt the settings that fit your account.
 
 Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the complete serialized LLM JSON body, and `agent_prompt_bytes` defaults to **98304** for the single serialized Agent prompt argument. Both measure UTF-8 bytes. Token counts depend on the model. For oversized input the gateway keeps approximately 80% of the retained variable text from its head and 20% from its tail, with an omission marker. It preserves the system instructions, template and protected user focus. If the protected content and required framing cannot fit, preparation fails with `input_budget_unfit` before any send or spawn.
 
@@ -166,6 +166,7 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 | Nimble | yes | yes |
 | Context.dev | yes | yes |
 | Valyu | yes | yes |
+| Apify | yes | yes |
 | Yuanbao | yes | no |
 | Zhihu | yes | no |
 | Baidu Qianfan | yes | no |
@@ -179,7 +180,7 @@ Search and Fetch share the same logical provider's credential pool; each member 
 
 #### Enabling Nimble, Context.dev and Valyu
 
-The gateway has 37 registrations across 29 Web providers, 7 Academic providers and 1 open-access resolver, covering 36 unique names because Valyu appears in both Web and Academic search.
+The gateway has 38 registrations across 30 Web providers, 7 Academic providers and 1 open-access resolver, covering 37 unique names because Valyu appears in both Web and Academic search.
 
 The example configuration disables all four entries. Edit `[web_providers.nimble]`, `[web_providers.context_dev]` or `[web_providers.valyu]` to enable `enable_search` and `enable_fetch` independently. Set `enabled = true` in `[academic_providers.valyu]` to include Valyu in paper discovery. Supply the environment variable named by each enabled entry to the daemon, then run `agent-search-gateway stop` and `agent-search-gateway start` to load the changes.
 
@@ -188,6 +189,27 @@ Keyword Search returns metadata. To retrieve a page body, call `url-fetch` expli
 Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. `response_length` and `max_num_results` bound individual requests. Web and Academic Valyu have separate local credential pools, even with the same key, so these settings cannot enforce a shared billing cap. Calls from both pools may spend the same upstream allowance. [Shared quota coordination (#119)](https://github.com/Dingxingdi/agent-search-gateway/issues/119)
 
 Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--provider context_dev`, shorten an overlong query or select another enabled Search provider.
+
+#### Enabling Apify Web Search and Web Fetch
+
+In `[web_providers.apify]`, set `enable_search`, `enable_fetch`, or both to `true`. The example disables both. Set `APIFY_API_TOKEN` in the daemon's environment, then run `agent-search-gateway stop` and `agent-search-gateway start` to reload the configuration.
+
+```bash
+agent-search-gateway keyword-search "example" --provider apify
+agent-search-gateway url-fetch https://example.org/
+```
+
+Search discovers URLs, titles and snippets. To retrieve a body, call `url-fetch` on a discovered URL or directly on a known URL. The daemon chooses among enabled Fetch providers using `web_providers.fetch_order`. Enable Fetch only for Apify to require it. An accepted Markdown candidate follows the gateway's usual content judgment and safety checks.
+
+Each Apify credential specifies two complete synchronous endpoints. Search posts `{"query":"example"}` to `search_api_url`. Fetch posts `{"url":"https://example.org/","formats":["markdown"]}` to `fetch_api_url`. Both receive the member's Bearer token, so use trusted HTTPS endpoints for remote services. Plain HTTP exposes the credential to anyone who can observe the connection. Use it only when you independently protect the entire route, including any proxy.
+
+Apify can charge for converting a target error page or for running an Actor again after its response is lost. The shared `[retry]` setting `max_attempts = 1` limits each credential to one HTTP attempt and applies gateway-wide. Additional Apify credentials can still start another Actor run through fallback. Check your account allowances before setting a member rate or concurrency limit. [Actor sources and rate reference](docs/provider-rate-limits.md)
+
+#### Using a third-party Actor with an existing adapter
+
+Check each operation against the adapter's HTTP method, final URL (including appended paths and query parameters), authentication, request body, response fields and error handling. An Apify-compatible Search response contains a `results` array with a `url` and optional `title` and `snippet` per hit. Fetch must return the original `url`, an integer 2xx `fetch.httpStatusCode` and nonblank top-level `markdown`. A top-level non-null `error` or a failed target status rejects the response even if the Actor returns HTTP 200.
+
+If the contract matches, edit the corresponding credential member and set `api_key_env` to the daemon environment variable for the replacement service. For example, Nimble uses one `api_url` and appends `/v2/search` or `/v2/extract`. Apify takes separate `search_api_url` and `fetch_api_url` values and posts to each as configured. An Actor that returns a run ID and requires polling or a dataset read needs a dedicated adapter and tests, as does any service with a different wire contract.
 
 #### Firecrawl search and explicit fetch
 

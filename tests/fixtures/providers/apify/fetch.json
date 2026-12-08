@@ -1,0 +1,9 @@
+{
+  "url": "https://origin.test/page",
+  "fetch": {
+    "loadedUrl": "https://destination.test/article",
+    "httpStatusCode": 200
+  },
+  "markdown": "  # Article\n\n正文。\n",
+  "text": "Other format"
+}

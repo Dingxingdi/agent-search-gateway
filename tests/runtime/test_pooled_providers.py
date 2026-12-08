@@ -47,6 +47,7 @@ from agent_search_gateway.providers.pooled import (
     PooledOAResolver,
     PooledWebProvider,
 )
+from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
@@ -283,6 +284,107 @@ async def test_typed_facades_preserve_success_and_failure_contracts(
         calls[1].assert_not_awaited()
     if kind == "llm":
         prepare.assert_called_once_with(*args)
+
+
+_APIFY_PAGE = "https://article.test/page"
+
+
+@pytest.mark.parametrize(
+    "stage, first_status, first_payload, expected_hosts, expected_hits",
+    [
+        pytest.param("search", 200, {"results": []}, ["a.test"], [], id="empty"),
+        pytest.param(
+            "search",
+            200,
+            {"results": [None, {"url": _APIFY_PAGE}]},
+            ["a.test"],
+            [KeywordSearchHit(_APIFY_PAGE)],
+            id="mixed",
+        ),
+        pytest.param("search", 200, {"results": [{}, None]}, ["a.test"], [], id="all-rejected"),
+        pytest.param(
+            "search",
+            200,
+            {"error": "unavailable"},
+            ["a.test", "b.test"],
+            [KeywordSearchHit(_APIFY_PAGE)],
+            id="business-error",
+        ),
+        pytest.param(
+            "search",
+            503,
+            {},
+            ["a.test", "a.test", "b.test"],
+            [KeywordSearchHit(_APIFY_PAGE)],
+            id="outer-retries-exhausted",
+        ),
+        pytest.param(
+            "fetch",
+            200,
+            {"url": _APIFY_PAGE, "fetch": {"httpStatusCode": 429}, "markdown": "blocked"},
+            ["a.test", "b.test"],
+            [],
+            id="inner-429",
+        ),
+    ],
+)
+async def test_apify_pool_fallback(
+    stage: str,
+    first_status: int,
+    first_payload: dict[str, object],
+    expected_hosts: list[str],
+    expected_hits: list[KeywordSearchHit],
+) -> None:
+    hosts = ("a.test", "b.test")
+    sends: list[str] = []
+    capacities = {host: CapacityGate(1) for host in hosts}
+    rates = {host: _window(expected_hosts.count(host) + 1) for host in hosts}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        sends.append(host)
+        assert capacities[host].in_use == 1
+        assert request.url.path == f"/{stage}"
+        if host == "a.test":
+            return httpx.Response(first_status, json=first_payload)
+        if stage == "fetch":
+            return httpx.Response(
+                200, json={"url": _APIFY_PAGE, "fetch": {"httpStatusCode": 200}, "markdown": "body"}
+            )
+        return httpx.Response(200, json={"results": [{"url": _APIFY_PAGE}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        members: list[CredentialMember[WebAdapter]] = []
+        for host in hosts:
+            executor = HttpJsonExecutor(
+                http, RetryPolicy(2, 0, 0, 1), provider_name="apify", rate_gate=rates[host]
+            )
+            adapter = ApifyAdapter(
+                name="apify",
+                search_api_url=f"https://{host}/search",
+                fetch_api_url=f"https://{host}/fetch",
+                secret=SecretValue(f"fixture-{host}"),
+                http_executor=executor,
+            )
+            members.append(CredentialMember(adapter, capacities[host], rates[host]))
+        pool = CredentialPool("web", "apify", members, strategy="fill_first")
+        provider = PooledWebProvider(pool)
+        if stage == "search":
+            assert await provider.search("query") == expected_hits
+        else:
+            first = await provider.try_reserve_fetch()
+            assert first is not None
+            result = await provider.fetch_reserved(
+                normalize_url(_APIFY_PAGE), first, SelectionBudget(1)
+            )
+            assert result == URLFetchCandidate(raw_content="body", content="body")
+    assert sends == expected_hosts
+    for host in hosts:
+        assert capacities[host].in_use == 0
+        # Exactly one spare permit remains after the expected physical requests.
+        assert rates[host].next_available_in_seconds() == 0
+        await rates[host].permit(timeout_seconds=0)
+        assert rates[host].next_available_in_seconds() == 60
 
 
 def _langsearch_pages(*items: object) -> dict[str, object]:

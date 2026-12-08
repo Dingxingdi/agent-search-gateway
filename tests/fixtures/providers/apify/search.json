@@ -1,0 +1,23 @@
+{
+  "results": [
+    {
+      "url": "https://first.test/",
+      "title": "First",
+      "snippet": "First snippet",
+      "rank": 1,
+      "siteLinks": [
+        {
+          "url": "https://first.test/sub"
+        }
+      ],
+      "content": "Discarded body",
+      "markdown": "Discarded Markdown"
+    },
+    {
+      "url": "https://second.test/",
+      "title": "Second",
+      "snippet": "Second snippet",
+      "engine": "synthetic"
+    }
+  ]
+}

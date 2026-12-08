@@ -197,6 +197,8 @@ def test_fetch_order_rejects_invalid_entries(order: object) -> None:
         ("tavily", "min_interval_seconds"),
         ("tinyfish", "search_api_url"),
         ("tinyfish", "fetch_api_url"),
+        ("apify", "search_api_url"),
+        ("apify", "fetch_api_url"),
         ("unknown_disabled", "api_url"),
     ],
 )
@@ -347,29 +349,138 @@ def test_web_credentials_reject_unregistered_overrides(name: str, field: str) ->
     assert "private.invalid" not in str(error.value)
 
 
-def test_tinyfish_credentials_keep_both_registered_endpoints() -> None:
-    members = [
-        {
-            "api_key_env": "KEY",
-            "search_api_url": "https://s1.example",
-            "fetch_api_url": "https://f1.example",
-        },
-        {
-            "api_key_env": "KEY",
-            "search_api_url": "https://s2.example",
-            "fetch_api_url": "https://f2.example",
-        },
-    ]
-    config = {"web_providers": {"tinyfish": {"enable_search": True, "credentials": members}}}
+@pytest.mark.parametrize("name", ["tinyfish", "apify"])
+@pytest.mark.parametrize(
+    ("search", "fetch"), [(True, True), (True, False), (False, True), (False, False)]
+)
+def test_dual_endpoint_credentials_keep_member_options(
+    name: str, search: bool, fetch: bool
+) -> None:
+    table = {
+        "enable_search": search,
+        "enable_fetch": fetch,
+        "use_proxy": False,
+        "credential_strategy": "fill_first",
+        "credentials": [
+            {
+                "api_key_env": "FIRST",
+                "search_api_url": "https://s1.example/search%20path/?q=query%20",
+                "fetch_api_url": "http://f1.example/path%23tag/?q=%23topic",
+                "max_concurrency": 3,
+                "rate_limits": [{"requests": 4, "period_seconds": 60}],
+                "min_interval_seconds": 0.25,
+            },
+            {
+                "api_key_env": "SECOND",
+                "search_api_url": "https://s2.example",
+                "fetch_api_url": "https://f2.example",
+            },
+        ],
+    }
+    environment = {"FIRST": "one", "SECOND": "two"} if search or fetch else {}
     [provider] = resolve_web_provider_config(
-        config, build_default_registry(), {"KEY": "x"}
+        {"web_providers": {name: table}}, build_default_registry(), environment
     ).providers
-    assert [
-        (c.options["search_api_url"], c.options["fetch_api_url"]) for c in provider.credentials
-    ] == [
-        ("https://s1.example", "https://f1.example"),
-        ("https://s2.example", "https://f2.example"),
-    ]
+    assert (provider.enable_search, provider.enable_fetch) == (search, fetch)
+    assert provider.use_proxy is False and provider.credential_strategy == "fill_first"
+    if not (search or fetch):
+        assert provider.credentials == ()
+        return
+    first, second = provider.credentials
+    assert dict(first.options) == {
+        "search_api_url": "https://s1.example/search%20path/?q=query%20",
+        "fetch_api_url": "http://f1.example/path%23tag/?q=%23topic",
+    }
+    assert dict(second.options) == {
+        "search_api_url": "https://s2.example",
+        "fetch_api_url": "https://f2.example",
+    }
+    assert first.api_key is not None and first.api_key.reveal() == environment["FIRST"]
+    assert second.api_key is not None and second.api_key.reveal() == environment["SECOND"]
+    assert first.max_concurrency == 3 and second.max_concurrency is None
+    assert [(w.requests, w.period_seconds) for w in first.rate_policy.windows] == [(4, 60)]
+    assert first.rate_policy.min_interval_seconds == 0.25
+    assert second.rate_policy.windows == () and second.rate_policy.min_interval_seconds is None
+
+
+@pytest.mark.parametrize("switch", ["enable_search", "enable_fetch"])
+@pytest.mark.parametrize("field", ["search_api_url", "fetch_api_url"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "",
+        9,
+        "private.invalid",
+        "ftp://private.invalid",
+        "https:///private.invalid",
+        "https://private.invalid:99999",
+        pytest.param("https://member:fixture@private.invalid/", id="userinfo"),
+        pytest.param("https://private.invalid/a\nb", id="embedded-newline"),
+        pytest.param("https://☃.private.invalid/", id="invalid-idna"),
+        pytest.param(" https://private.invalid/", id="leading-space"),
+        pytest.param("https://private.invalid/path ", id="trailing-space"),
+        pytest.param("https://private.invalid/path\n", id="trailing-newline"),
+        pytest.param("https://private.invalid/path?q=ok#fixture", id="fragment"),
+    ],
+)
+def test_apify_credential_endpoints(switch: str, field: str, value: object) -> None:
+    valid = {
+        "api_key_env": "KEY",
+        "search_api_url": "https://s.example",
+        "fetch_api_url": "https://f.example",
+    }
+    invalid: dict[str, object] = dict(valid)
+    if value is None:
+        del invalid[field]
+    else:
+        invalid[field] = value
+    table = {switch: True, "credentials": [valid, invalid]}
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config(
+            {"web_providers": {"apify": table}}, build_default_registry(), {"KEY": "fixture"}
+        )
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    message = str(caught.value)
+    assert "web_providers.apify.credentials[1]" in message
+    assert field in message
+    assert "private.invalid" not in message
+    assert "fixture" not in message
+
+
+@pytest.mark.parametrize("key_env", [None, "", "MISSING", "EMPTY"])
+def test_apify_requires_member_key(key_env: str | None) -> None:
+    member = {"search_api_url": "https://s.example", "fetch_api_url": "https://f.example"}
+    if key_env is not None:
+        member["api_key_env"] = key_env
+    table = {"enable_fetch": True, "credentials": [member]}
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config(
+            {"web_providers": {"apify": table}}, build_default_registry(), {"EMPTY": ""}
+        )
+    assert "web_providers.apify.credentials[0]" in str(caught.value)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    ("extra", "member", "reason"),
+    [
+        ({"actor": "unknown"}, {}, "unknown config key"),
+        ({}, {"actor": "unknown"}, "unknown credential option"),
+        ({}, {"api_url": "invalid"}, "unknown credential option"),
+        ({}, {"max_concurrency": 0}, "max_concurrency"),
+        ({}, {"rate_limits": 0}, "rate_limits"),
+        ({}, {"min_interval_seconds": 0}, "min_interval_seconds"),
+    ],
+)
+def test_apify_rejects_unknown_options_and_invalid_limits(
+    enabled: bool, extra: dict[str, object], member: dict[str, object], reason: str
+) -> None:
+    table = {"enable_search": enabled, "credentials": [member], **extra}
+    with pytest.raises(ConfigFailure, match=reason):
+        resolve_web_provider_config(
+            {"web_providers": {"apify": table}}, build_default_registry(), {}
+        )
 
 
 def _factory() -> object:
