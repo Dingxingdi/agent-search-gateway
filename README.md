@@ -201,7 +201,9 @@ agent-search-gateway url-fetch https://example.org/
 
 Search discovers URLs, titles and snippets. To retrieve a body, call `url-fetch` on a discovered URL or directly on a known URL. The daemon chooses among enabled Fetch providers using `web_providers.fetch_order`. Enable Fetch only for Apify to require it. An accepted Markdown candidate follows the gateway's usual content judgment and safety checks.
 
-Each Apify credential specifies two complete synchronous endpoints. Search posts `{"query":"example"}` to `search_api_url`. Fetch posts `{"url":"https://example.org/","formats":["markdown"]}` to `fetch_api_url`. Both receive the member's Bearer token, so configure only trusted endpoints. Actor event pricing can charge for converting a target error page even when the gateway rejects its content. Check your account allowances before setting a member rate or concurrency limit. [Actor sources and rate reference](docs/provider-rate-limits.md)
+Each Apify credential specifies two complete synchronous endpoints. Search posts `{"query":"example"}` to `search_api_url`. Fetch posts `{"url":"https://example.org/","formats":["markdown"]}` to `fetch_api_url`. Both receive the member's Bearer token, so use trusted HTTPS endpoints for remote services. Plain HTTP exposes the credential to anyone who can observe the connection. Use it only when you independently protect the entire route, including any proxy.
+
+Apify can charge for converting a target error page or for running an Actor again after its response is lost. The shared `[retry]` setting `max_attempts = 1` limits each credential to one HTTP attempt and applies gateway-wide. Additional Apify credentials can still start another Actor run through fallback. Check your account allowances before setting a member rate or concurrency limit. [Actor sources and rate reference](docs/provider-rate-limits.md)
 
 #### Using a third-party Actor with an existing adapter
 

@@ -35,15 +35,17 @@ _TARGET = "https://example.org/"
 
 
 @pytest.mark.parametrize(
-    ("stage", "request_seen", "payload", "verified"),
+    ("stage", "request_count", "payload", "verified"),
     [
-        ("search", True, {"results": [{"url": _TARGET}]}, True),
-        ("search", True, {"results": []}, False),
-        ("search", False, {"results": [{"url": _TARGET}]}, False),
-        ("fetch", True, {"url": _TARGET, "fetch": {"httpStatusCode": 200}, "markdown": "ok"}, True),
+        ("search", 1, {"results": [{"url": _TARGET}]}, True),
+        ("search", 2, {"results": [{"url": _TARGET}]}, False),
+        ("search", 1, {"results": []}, False),
+        ("search", 0, {"results": [{"url": _TARGET}]}, False),
+        ("fetch", 1, {"url": _TARGET, "fetch": {"httpStatusCode": 200}, "markdown": "ok"}, True),
+        ("fetch", 2, {"url": _TARGET, "fetch": {"httpStatusCode": 200}, "markdown": "ok"}, False),
         (
             "fetch",
-            True,
+            1,
             {
                 "url": "https://other.test/",
                 "fetch": {"httpStatusCode": 200, "loadedUrl": _TARGET},
@@ -51,25 +53,27 @@ _TARGET = "https://example.org/"
             },
             False,
         ),
-        ("fetch", True, {"url": _TARGET, "fetch": {}, "markdown": "ok"}, False),
+        ("fetch", 1, {"url": _TARGET, "fetch": {}, "markdown": "ok"}, False),
         (
             "fetch",
-            True,
+            1,
             {"url": _TARGET, "fetch": {"httpStatusCode": 403}, "markdown": "ok"},
             False,
         ),
         (
             "fetch",
-            True,
+            1,
             {"url": _TARGET, "fetch": {"httpStatusCode": 200}, "markdown": "  "},
             False,
         ),
     ],
     ids=[
         "search",
+        "duplicate-search",
         "empty",
         "no-request",
         "fetch",
+        "duplicate-fetch",
         "identity",
         "missing-status",
         "bad-status",
@@ -77,10 +81,10 @@ _TARGET = "https://example.org/"
     ],
 )
 async def test_evidence_criteria(
-    stage: str, request_seen: bool, payload: dict[str, object], verified: bool
+    stage: str, request_count: int, payload: dict[str, object], verified: bool
 ) -> None:
     probe = _Probe(stage)
-    if request_seen:
+    for _ in range(request_count):
         body = {"query": _QUERY} if stage == "search" else {"url": _TARGET, "formats": ["markdown"]}
         await probe.request(
             httpx.Request(
@@ -181,9 +185,12 @@ class _Probe:
     def upstream_outcome(self) -> str:
         if not self.attempts:
             return "no_request"
-        a = self.attempts[-1]
+        expected_calls = (1, 0) if self.stage == "search" else (0, 1)
+        if (self.search_calls, self.fetch_calls) != expected_calls:
+            return "request_count"
         if not all(attempt.contract for attempt in self.attempts):
             return "request_contract"
+        a = self.attempts[0]
         if a.outer_status is None:
             return a.transport_failure or "no_http_response"
         if not 200 <= a.outer_status < 300:
@@ -215,7 +222,7 @@ def _verified_output(
         return "cli_failure", 0
     if probe.stage == "search":
         count = _admitted(Path(stdout.strip()), paths, runtime)
-        hits = probe.attempts[-1].hits
+        hits = probe.attempts[0].hits
         return (
             "verified" if hits is not None and 0 < count <= hits else "admission_mismatch"
         ), count

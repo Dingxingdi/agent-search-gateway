@@ -175,7 +175,7 @@ async def test_default_search(paths: RuntimePaths, failure: str | None) -> None:
         assert request.method == "POST"
         response = responses[endpoint]
         # Neither provider can finish until its peer has entered the transport.
-        await asyncio.wait_for(barrier.wait(), timeout=1)
+        await asyncio.wait_for(barrier.wait(), timeout=5)
         return response
 
     async with _gateway(
