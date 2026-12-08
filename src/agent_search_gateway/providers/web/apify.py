@@ -1,11 +1,21 @@
 """Native Apify Web Search and Web Fetch adapter."""
 
+import logging
 from collections.abc import Mapping
+from functools import partial
 
 from ...errors import ConfigFailure, ErrorCode, InputFailure
 from ...observability import SecretValue
 from ...url_normalization import normalize_url
-from .common import JsonRequester
+from ..contracts import KeywordSearchHit
+from .common import (
+    JsonRequester,
+    failure,
+    json_search_response_diagnostics,
+    keyword_hits_from_results,
+    require_list,
+    require_object,
+)
 
 
 class ApifyAdapter:
@@ -36,3 +46,22 @@ class ApifyAdapter:
         self._fetch_api_url = fetch_api_url
         self._secret = secret
         self._http = http_executor
+
+    @property
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._secret.reveal()}"}
+
+    async def search(self, query: str) -> list[KeywordSearchHit]:
+        payload = await self._http.request_json(
+            "POST",
+            self._search_api_url,
+            stage="search",
+            headers=self._headers,
+            json_body={"query": query},
+            response_diagnostics=partial(json_search_response_diagnostics, results_key="results"),
+        )
+        root = require_object(payload, self.name, "search", "response")
+        if root.get("error") is not None:
+            raise failure(self.name, "search", "provider reported failure")
+        results = require_list(root.get("results"), self.name, "search", "results")
+        return keyword_hits_from_results(results, self.name, logger=logging.getLogger(__name__))
