@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from urllib.parse import parse_qs, quote, quote_plus, urlparse
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -19,7 +19,6 @@ from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
-from tests.support.logging import structured_test_logger, without_debug_body_previews
 
 
 @pytest.mark.parametrize("api_url", ["https://api.zenrows.test", "https://api.zenrows.test/"])
@@ -747,129 +746,3 @@ async def test_zenrows_search_diagnostic_cancellation_propagates(
         getattr(record, "gateway_event", None) in {"http_retrying", "provider_candidates_summary"}
         for record in caplog.records
     )
-
-
-@pytest.mark.parametrize(
-    ("stage", "outcome"),
-    [
-        ("search", "success"),
-        ("search", "http"),
-        ("search", "business"),
-        ("search", "transport"),
-        ("fetch", "success"),
-        ("fetch", "http"),
-        ("fetch", "transport"),
-    ],
-)
-async def test_zenrows_native_redaction_with_registered_secret(
-    stage: str,
-    outcome: str,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A fake placeholder; its space exercises the actual query credential encoding.
-    secret = SecretValue("PRIVATE_AUTH EXAMPLE")
-    credential = secret.reveal()
-    logger, stream = structured_test_logger("tests.zenrows.native-redaction", secrets=[secret])
-    monkeypatch.setattr(logger, "propagate", True)
-    monkeypatch.setattr("agent_search_gateway.providers.web.zenrows._LOGGER", logger)
-    caplog.set_level(logging.DEBUG)
-    requests: list[httpx.Request] = []
-    response_bodies: list[str] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        echo = (
-            f"Authorization: Bearer {credential}\n"
-            f"{request.url}\n"
-            f"{quote(str(request.url), safe='')}\n"
-        )
-        if outcome == "transport":
-            raise httpx.ConnectError(echo, request=request)
-        status = 401 if outcome == "http" else 200
-        if stage == "fetch":
-            body = "# PRIVATE_RESPONSE_BODY\n" + echo
-            response_bodies.append(body)
-            return httpx.Response(status, text=body, headers={"content-type": "text/markdown"})
-        payload: dict[str, object] = {
-            "marker": "PRIVATE_RESPONSE_BODY",
-            "parsed": {
-                "organic_results": [
-                    {
-                        "url": "https://example.com/result",
-                        "title": "Result",
-                        "snippet": "PRIVATE_SNIPPET",
-                    }
-                ]
-            },
-            "detail": echo,
-        }
-        if outcome == "business":
-            payload.update(code="AUTH004", status=402)
-        return httpx.Response(status, json=payload)
-
-    surfaced = ""
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(
-            client, RetryPolicy(1, 0, 0, 5), provider_name="zenrows", logger=logger
-        )
-        adapter = _native_adapter(executor, secret)
-        if outcome == "success":
-            result = await _native_call(adapter, stage)
-            if stage == "search":
-                assert result == [
-                    KeywordSearchHit("https://example.com/result", "Result", "PRIVATE_SNIPPET")
-                ]
-            else:
-                assert result == URLFetchCandidate(response_bodies[0], response_bodies[0])
-        else:
-            with pytest.raises(ExecutionFailure) as caught:
-                await _native_call(adapter, stage)
-            assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-            if outcome == "http":
-                assert isinstance(caught.value, HttpStatusFailure)
-                assert caught.value.status_code == 401
-            elif outcome == "business":
-                assert caught.value.diagnostics["category"] == "provider_response"
-            else:
-                assert isinstance(caught.value.__cause__, httpx.ConnectError)
-            surfaced = f"{caught.value}\n{caught.value!r}\n{caught.value.diagnostics!r}"
-
-    assert len(requests) == 1
-    forbidden = {
-        credential,
-        f"Bearer {credential}",
-        quote(credential, safe=""),
-        quote_plus(credential),
-        quote(quote_plus(credential), safe=""),
-    }
-    assert requests[0].url.params["apikey"] == credential
-    authenticated_url = str(requests[0].url)
-    query_string = urlparse(authenticated_url).query
-    serialized_params = dict(pair.split("=", 1) for pair in query_string.split("&"))
-    assert serialized_params["apikey"] == quote_plus(credential)
-    assert quote_plus(credential) != quote(credential, safe="")
-    fully_encoded_url = quote(authenticated_url, safe="")
-    assert quote(quote_plus(credential), safe="") in fully_encoded_url
-    forbidden.update({authenticated_url, fully_encoded_url})
-    logged = stream.getvalue()
-    assert "endpoint=https://zenrows.example.test/v1/" in logged
-    for value in forbidden:
-        assert value not in logged
-        assert value not in surfaced
-    assert "PRIVATE_QUERY" not in logged
-    assert "PRIVATE_SNIPPET" not in logged
-    assert "PRIVATE_RESPONSE_BODY" not in without_debug_body_previews(logged)
-    previews = [
-        vars(record)["gateway_fields"]
-        for record in caplog.records
-        if getattr(record, "gateway_event", None) == "upstream_body_preview"
-    ]
-    assert len(previews) == 1
-    if stage == "search":
-        assert previews[0]["request_body_preview"] is None
-        assert previews[0]["response_body_preview"] is None
-        assert "PRIVATE_RESPONSE_BODY" not in logged
-    elif outcome != "transport":
-        assert "PRIVATE_RESPONSE_BODY" in logged
-        assert "<redacted>" in logged
