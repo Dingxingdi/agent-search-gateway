@@ -102,7 +102,7 @@ def build_default_registry() -> ProviderRegistry:
         ),
         WebProviderRegistration(
             "zenrows",
-            ProviderCapabilities(search=False, fetch=True),
+            ProviderCapabilities(search=True, fetch=True),
             ZenRowsAdapter,
             frozenset({"api_url"}),
         ),

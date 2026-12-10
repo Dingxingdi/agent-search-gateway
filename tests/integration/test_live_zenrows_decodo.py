@@ -1,0 +1,762 @@
+"""Opt-in native ZenRows/Decodo operations and independently checked safe evidence."""
+
+import asyncio
+import hashlib
+import io
+import json
+import logging
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qsl, urlsplit
+
+import httpx
+import pytest
+
+from agent_search_gateway import cli
+from agent_search_gateway.concurrency import join_cleanup
+from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.errors import InputFailure
+from agent_search_gateway.models import StageDecision, URLStatus
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.runtime import HttpClientFactory, Runtime
+from agent_search_gateway.search_result_urls import (
+    InvalidSearchResultRedirect,
+    unwrap_search_result_url,
+)
+from agent_search_gateway.url_normalization import normalize_url
+from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown
+from tests.runtime.test_new_web_runtime_assembly import _config
+
+_BASE = {"zenrows": "https://api.zenrows.com", "decodo": "https://data.decodo.com"}
+_KEYS = {"zenrows": "ZENROWS_API_KEY", "decodo": "DECODO_API_KEY"}
+_QUERY = "Python asyncio documentation"
+_TARGET = str(normalize_url("https://example.org"))
+_REQUEST_TIMEOUT = {"zenrows": 200, "decodo": 170}
+_BUDGET = {"zenrows": 240, "decodo": 210}
+
+
+@dataclass
+class _Attempt:
+    contract: bool = False
+    status: int | None = None
+    outcome: str = "no_http_response"
+    shape: str | None = None
+    variant: str | None = None
+    received: int | None = None
+    admissible: int | None = None
+    body_chars: int | None = None
+    body_digest: str | None = None
+    vendor_status: int | None = None
+    transport_failure: str | None = None
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate_fields")
+    return dict(pairs)
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _pair_digest(url: str, abstract: str) -> str:
+    return _digest(json.dumps([url, abstract], ensure_ascii=False, separators=(",", ":")))
+
+
+class _Probe:
+    def __init__(self, provider: str, stage: str) -> None:
+        if provider not in _BASE or stage not in {"search", "fetch"}:
+            raise ValueError("unknown_case")
+        self.provider = provider
+        self.stage = stage
+        self.endpoint = _BASE[provider] + (
+            "/v1/" if provider == "zenrows" else "/v1/search" if stage == "search" else "/v1/scrape"
+        )
+        self.attempts: list[_Attempt] = []
+        self.search_pairs: dict[str, str] = {}
+        self.markdown_digest: str | None = None
+        self.uncached_before: bool | None = None
+        self.links: dict[str, int] = {}
+
+    async def request(self, request: httpx.Request, key: str) -> None:
+        """Reject unintended dispatch before transport sends it; retain no request data."""
+        self.search_pairs.clear()
+        self.markdown_digest = None
+        self.links.clear()
+        attempt = _Attempt()
+        self.attempts.append(attempt)
+        if len(self.attempts) != 1:
+            attempt.outcome = "request_count"
+            raise ValueError("request_count")
+        try:
+            address = urlsplit(str(request.url))
+            endpoint_ok = (
+                address.scheme + "://" + address.netloc + address.path == self.endpoint
+                and not address.fragment
+            )
+            if self.provider == "zenrows":
+                pairs = parse_qsl(address.query, keep_blank_values=True, errors="strict")
+                expected = {
+                    "apikey": key,
+                    "mode": "auto",
+                    "extract" if self.stage == "search" else "response_type": "auto"
+                    if self.stage == "search"
+                    else "markdown",
+                }
+                names = [name for name, _ in pairs]
+                contract = (
+                    endpoint_ok
+                    and request.method == "GET"
+                    and not request.content
+                    and not request.headers.get_list("authorization")
+                    and len(pairs) == 4
+                    and len(set(names)) == 4
+                    and set(names) == {*expected, "url"}
+                )
+                if contract:
+                    fields = dict(pairs)
+                    contract = all(fields[name] == value for name, value in expected.items())
+                    if self.stage == "search":
+                        nested = urlsplit(fields["url"])
+                        contract = contract and (
+                            nested.scheme == "https"
+                            and nested.netloc == "www.google.com"
+                            and nested.path == "/search"
+                            and not nested.fragment
+                            and parse_qsl(nested.query, keep_blank_values=True, errors="strict")
+                            == [("q", _QUERY)]
+                        )
+                    else:
+                        contract = contract and fields["url"] == _TARGET
+            else:
+                body = json.loads(request.content, object_pairs_hook=_unique_object)
+                body_ok = isinstance(body, dict)
+                if self.stage == "search":
+                    body_ok = body_ok and set(body) == {"query"} and body["query"] == _QUERY
+                else:
+                    body_ok = (
+                        body_ok
+                        and set(body) == {"url", "markdown"}
+                        and body["url"] == _TARGET
+                        and body["markdown"] is True
+                    )
+                contract = (
+                    endpoint_ok
+                    and not address.query
+                    and request.method == "POST"
+                    and request.headers.get_list("authorization") == [f"Bearer {key}"]
+                    and body_ok
+                )
+        except (ValueError, TypeError, UnicodeError):
+            contract = False
+        attempt.contract = contract
+        if not contract:
+            attempt.outcome = "request_contract"
+            raise ValueError("request_contract")
+
+        async def trace(event: str, info: dict[str, Any]) -> None:
+            failures = {
+                "connection.connect_tcp.failed": "tcp_connect",
+                "connection.start_tls.failed": "tls_handshake",
+                "proxy.start_tls.failed": "proxy_tls_handshake",
+                "http11.receive_response_headers.failed": "http_headers",
+            }
+            if event in failures:
+                attempt.transport_failure = failures[event]
+
+        request.extensions["trace"] = trace
+
+    async def response(self, response: httpx.Response) -> None:
+        """Inspect independently of the adapters; never retain raw response fields."""
+        self.search_pairs.clear()
+        self.markdown_digest = None
+        self.links.clear()
+        if not self.attempts:
+            raise ValueError("response_without_request")
+        attempt = self.attempts[-1]
+        attempt.status = response.status_code
+        attempt.shape = attempt.variant = attempt.body_digest = None
+        attempt.received = attempt.admissible = attempt.body_chars = attempt.vendor_status = None
+        attempt.outcome = "response_read"
+        try:
+            await response.aread()
+        except asyncio.CancelledError:
+            attempt.outcome = "cancelled"
+            raise
+        except Exception:
+            # A failed aread is a real transport/read failure, not a diagnostics failure.
+            raise
+        if not response.is_success:
+            attempt.outcome = {
+                401: "authentication",
+                402: "credit",
+                403: "access_or_quota",
+                429: "rate_limit",
+                422: "unprocessable",
+            }.get(response.status_code, "http_error")
+            return
+        if (
+            self.provider == "decodo"
+            and self.stage == "fetch"
+            and response.status_code in {202, 204}
+        ):
+            # Official status codes describe accepted/incomplete work, not completed Markdown.
+            # help.decodo.com/docs/web-data-api-status-codes; observer only, no production change.
+            attempt.outcome = "unfinished_response"
+            attempt.shape = "unfinished"
+            return
+        if self.stage == "search":
+            try:
+                payload = response.json()
+            except ValueError:
+                attempt.outcome = "search_decode"
+                return
+            self._search(payload, attempt)
+        else:
+            self._fetch(response.text, attempt)
+
+    def _zenrows_problem(self, payload: object, attempt: _Attempt) -> bool:
+        if self.provider != "zenrows" or not isinstance(payload, dict):
+            return False
+        code = payload.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return False
+        attempt.outcome = "provider_error"
+        attempt.shape = "problem_object"
+        status = payload.get("status")
+        attempt.vendor_status = status if type(status) is int else None
+        return True
+
+    def _search(self, payload: object, attempt: _Attempt) -> None:
+        attempt.outcome = "search_schema"
+        if not isinstance(payload, dict):
+            attempt.shape = "non_object"
+            return
+        attempt.shape = "object"
+        if self._zenrows_problem(payload, attempt):
+            return
+        if self.provider == "zenrows":
+            parsed = payload.get("parsed")
+            if not isinstance(parsed, dict):
+                return
+            rows = parsed.get("organic_results")
+            attempt.variant = "parsed.organic_results"
+            url_field, snippet_field = "url", "snippet"
+        else:
+            if payload.get("status") != "done":
+                if payload.get("status") == "failed":
+                    attempt.outcome = "provider_error"
+                return
+            variant = "search_results" if "search_results" in payload else "organic"
+            rows = payload.get(variant)
+            attempt.variant = variant
+            url_field, snippet_field = "link", "description"
+        if not isinstance(rows, list):
+            return
+        attempt.received = len(rows)
+        self.links = {
+            "ordinary": 0,
+            "relative_goto": 0,
+            "absolute_goto": 0,
+            "opaque": 0,
+            "invalid_redirect": 0,
+        }
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            url = row.get(url_field)
+            title, snippet = row.get("title"), row.get(snippet_field)
+            if (
+                not isinstance(url, str)
+                or not url.strip()
+                or (title is not None and not isinstance(title, str))
+                or (snippet is not None and not isinstance(snippet, str))
+            ):
+                continue
+            # The adapter checks the exact original prefix, before whitespace trimming.
+            relative = self.provider == "zenrows" and url.startswith("/goto?")
+            if relative:
+                url = "https://www.google.com" + url
+            try:
+                unwrapped = unwrap_search_result_url(url)
+            except InvalidSearchResultRedirect:
+                self.links["invalid_redirect"] += 1
+                continue
+            try:
+                parsed_url = urlsplit(url)
+                goto = (
+                    parsed_url.scheme in {"http", "https"}
+                    and parsed_url.hostname in {"google.com", "www.google.com"}
+                    and parsed_url.path == "/goto"
+                )
+            except ValueError:
+                goto = False
+            self.links[
+                "relative_goto" if relative else "absolute_goto" if goto else "ordinary"
+            ] += 1
+            if goto and unwrapped == url:
+                self.links["opaque"] += 1
+            abstract = (snippet or "").strip() or (title or "").strip()
+            if not abstract:
+                continue
+            try:
+                normalized = str(normalize_url(unwrapped))
+            except InputFailure:
+                # Ordinary invalid URLs with usable metadata fail provider staging.
+                self.search_pairs.clear()
+                attempt.outcome = "invalid_search_url"
+                return
+            self.search_pairs.setdefault(_digest(normalized), _pair_digest(normalized, abstract))
+        attempt.admissible = len(self.search_pairs)
+        attempt.outcome = (
+            "success" if self.search_pairs else "empty_results" if not rows else "unusable_results"
+        )
+
+    def _fetch(self, text: str, attempt: _Attempt) -> None:
+        attempt.outcome = "empty_markdown"
+        if not text.strip():
+            return
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = None
+        if self._zenrows_problem(payload, attempt):
+            return
+        attempt.shape = "direct_text"
+        if self.provider == "decodo" and isinstance(payload, dict):
+            records = payload.get("results")
+            # Identify the vendor metadata before validating its schema. A damaged marked
+            # envelope must not become an ordinary JSON page, while unmarked JSON still can.
+            # help.decodo.com/docs/web-data-api-scrape-real-time-requests.
+            marked = (
+                isinstance(records, list)
+                and any(isinstance(row, dict) and "task_id" in row for row in records)
+            ) or (isinstance(records, dict) and "task_id" in records)
+            if marked:
+                attempt.outcome = "scrape_schema"
+                attempt.shape = "scrape_object"
+                attempt.received = len(records) if isinstance(records, list) else None
+                if not isinstance(records, list) or len(records) != 1:
+                    return
+                row = records[0]
+                if not isinstance(row, dict):
+                    return
+                status, task_id = row.get("status_code"), row.get("task_id")
+                attempt.vendor_status = status if type(status) is int else None
+                if not isinstance(task_id, str) or not task_id.strip() or type(status) is not int:
+                    return
+                if status in {202, 204}:
+                    attempt.outcome = "unfinished_response"
+                    return
+                if not 200 <= status < 300:
+                    attempt.outcome = "provider_error"
+                    return
+                content = row.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    return
+                # Preserve the inner text byte-for-byte after JSON decoding; do not inspect
+                # nested JSON examples as another vendor response.
+                text = content
+                attempt.shape = "scrape_markdown"
+        self.markdown_digest = _digest(text)
+        attempt.body_digest = self.markdown_digest
+        attempt.body_chars = len(text)
+        attempt.outcome = "success"
+
+    def upstream_outcome(self) -> str:
+        if not self.attempts:
+            return "no_request"
+        if len(self.attempts) != 1:
+            return "request_count"
+        attempt = self.attempts[0]
+        if not attempt.contract:
+            return "request_contract"
+        if attempt.status is None:
+            return attempt.transport_failure or attempt.outcome
+        return attempt.outcome
+
+
+def _verified_output(
+    probe: _Probe, paths: RuntimePaths, runtime: Runtime, cli_ok: bool, stdout: str
+) -> tuple[str, int]:
+    outcome = probe.upstream_outcome()
+    if outcome != "success":
+        return outcome, 0
+    if probe.stage == "fetch" and probe.uncached_before is not True:
+        return "preexisting_record", 0
+    if not cli_ok:
+        return "cli_failure", 0
+    if probe.stage == "search":
+        try:
+            path = Path(stdout.strip())
+            count = _admitted(path, paths, runtime)
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            pairs = [
+                (_digest(row["url"]), _pair_digest(row["url"], row["abstract"])) for row in rows
+            ]
+        except Exception:
+            return "admission_mismatch", 0
+        if count == 0 or pairs != list(probe.search_pairs.items()):
+            return "admission_mismatch", 0
+        return "verified", count
+    record = runtime.store.get(normalize_url(_TARGET))
+    if record is None or record.status is not URLStatus.READY:
+        return "fetch_not_ready", 0
+    printed = record.content if record.content.endswith("\n") else record.content + "\n"
+    if (
+        record.raw_content != record.content
+        or not record.content.strip()
+        or _digest(record.content) != probe.markdown_digest
+        or stdout != printed
+    ):
+        return "fetch_content_mismatch", 0
+    return "verified", 1
+
+
+def _resolved(provider: str, stage: str, key: str) -> ResolvedConfig:
+    raw = _config(
+        {
+            provider: {
+                "enable_search": stage == "search",
+                "enable_fetch": stage == "fetch",
+                "credentials": [{"api_key_env": _KEYS[provider], "api_url": _BASE[provider]}],
+            },
+        }
+    )
+    raw.pop("search_llm")
+    llms = raw["llm_providers"]
+    if isinstance(llms, dict):
+        llms.pop("secondary")
+    raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": _REQUEST_TIMEOUT[provider]}
+    return resolve_config(
+        raw,
+        build_default_registry(),
+        {
+            _KEYS[provider]: key,
+            "TEST_LLM": "fixture",
+        },
+    )
+
+
+@asynccontextmanager
+async def _private_daemon(
+    runtime: Runtime,
+    paths: RuntimePaths,
+    *,
+    stop_deadline: float,
+    deadline: float,
+    on_timeout: Callable[[], None],
+    on_failure: Callable[[], None],
+) -> AsyncIterator[None]:
+    """Reuse the private ownership pattern, including failure before ready is signalled."""
+    transferred = False
+
+    def hand_over() -> Runtime:
+        nonlocal transferred
+        transferred = True
+        return runtime
+
+    try:
+        daemon = ForegroundDaemon(
+            paths, runtime_factory=hand_over, environ={}, shutdown_waiter=_cancel_on_shutdown
+        )
+        stop, coordinate = daemon.stop_for_test, daemon._shutdown_coordinator
+
+        async def bounded(operation: Callable[[], Awaitable[None]], until: float) -> None:
+            try:
+                async with asyncio.timeout_at(until):
+                    await operation()
+            except TimeoutError:
+                on_timeout()
+            except Exception:
+                on_failure()
+
+        async def bounded_coordinator() -> None:
+            try:
+                # Bound the actual task: stop_for_test shields this coordinator.
+                await bounded(coordinate, stop_deadline)
+            finally:
+                try:
+                    active = tuple(daemon._active_workflows)
+                    for task in active:
+                        if not task.done():
+                            task.cancel()
+
+                    async def join_active() -> None:
+                        if active:
+                            await asyncio.gather(*active, return_exceptions=True)
+
+                    await bounded(join_active, deadline)
+                    # Its only asynchronous dependency is Runtime.aclose; every owned
+                    # client's actual close already has this same hard deadline.
+                    server = await daemon._cleanup_before_response()
+                    if server is not None:
+                        await bounded(server.wait_closed, deadline)
+                finally:
+                    daemon._shutdown_response_ready.set()
+                    daemon.stopped.set()
+
+        async def bounded_stop() -> None:
+            # Start real resource cleanup even if a stop wrapper stalls before doing so.
+            shutdown = await daemon._begin_shutdown()
+            try:
+                await bounded(stop, stop_deadline)
+            finally:
+                # Cleanup records fixed flags instead of masking caller cancellation.
+                await join_cleanup(shutdown)
+
+        with (
+            patch.object(daemon, "_shutdown_coordinator", bounded_coordinator),
+            patch.object(daemon, "stop_for_test", bounded_stop),
+        ):
+            try:
+                async with asyncio.TaskGroup() as group:
+                    startup = group.create_task(daemon.start())
+                    try:
+                        await daemon.ready.wait()
+                        yield
+                    finally:
+                        # Join startup before the outer stop: no later resource acquisition.
+                        startup.cancel()
+            finally:
+                await daemon.stop_for_test()
+    finally:
+        if not transferred:
+            await runtime.aclose()
+
+
+def _timed_out(error: BaseException) -> bool:
+    return isinstance(error, TimeoutError) or (
+        isinstance(error, BaseExceptionGroup)
+        and any(_timed_out(child) for child in error.exceptions)
+    )
+
+
+async def _run_case(
+    provider: str,
+    stage: str,
+    env: Mapping[str, str],
+    paths: RuntimePaths,
+    client_factory: HttpClientFactory = httpx.AsyncClient,
+    *,
+    transport: httpx.MockTransport | None = None,
+    budget: float | None = None,
+) -> dict[str, Any]:
+    probe = _Probe(provider, stage)
+    clients: list[httpx.AsyncClient] = []
+    runtime: Runtime | None = None
+    commands, accepted = 0, 0
+    cli_ok = False
+    category, phase = "unverified", "setup"
+    close_failed = close_overdue = False
+    deadline = asyncio.get_running_loop().time() + (
+        budget if budget is not None else _BUDGET[provider]
+    )
+    duration = budget if budget is not None else float(_BUDGET[provider])
+    work_deadline = deadline - min(5.0, duration * 0.2)
+    stop_deadline = deadline - min(1.0, duration * 0.1)
+    setup_deadline = min(deadline - duration * 0.75, work_deadline)
+    key = env.get(_KEYS[provider], "")
+
+    def report() -> dict[str, Any]:
+        return {
+            "provider": provider,
+            "stage": stage,
+            "endpoint": probe.endpoint,
+            "category": category,
+            "commands": commands,
+            "attempts": [asdict(attempt) for attempt in probe.attempts],
+            "accepted": accepted,
+            "links": probe.links,
+            "cli_success": cli_ok,
+            "uncached_before_fetch": probe.uncached_before,
+            "llm_stages_mocked": stage == "fetch",
+            "vendor_transport_mocked": transport is not None
+            or client_factory is not httpx.AsyncClient,
+            "cleanup": (
+                not close_failed
+                and not close_overdue
+                and not paths.socket_file.exists()
+                and all(client.is_closed for client in clients)
+            ),
+            "clients_closed": all(client.is_closed for client in clients),
+            "socket_removed": not paths.socket_file.exists(),
+        }
+
+    if not key.strip():
+        category = "missing_key"
+        print(json.dumps(report(), sort_keys=True))
+        pytest.fail(f"{provider} {stage} missing_key (zero attempts)", pytrace=False)
+
+    async def request(req: httpx.Request) -> None:
+        await probe.request(req, key)
+
+    def cleanup_timeout() -> None:
+        nonlocal close_overdue
+        close_overdue = True
+
+    def cleanup_failure() -> None:
+        nonlocal close_failed
+        close_failed = True
+
+    with ExitStack() as patches:
+
+        def factory(**kwargs: Any) -> httpx.AsyncClient:
+            nonlocal close_failed, close_overdue
+            if transport is not None:
+                kwargs["transport"] = transport
+            client = client_factory(**kwargs)
+            clients.append(client)
+            close = client.aclose
+
+            async def bounded_close() -> None:
+                nonlocal close_failed, close_overdue
+                try:
+                    # Runtime shields its own cleanup: bound the actual close, not its caller.
+                    async with asyncio.timeout_at(deadline):
+                        await close()
+                except TimeoutError:
+                    close_overdue = True
+                    raise
+                except (asyncio.CancelledError, Exception):
+                    close_failed = True
+                    raise
+
+            patches.enter_context(patch.object(client, "aclose", bounded_close))
+            client.event_hooks["request"].append(request)
+            client.event_hooks["response"].append(probe.response)
+            return client
+
+        async def close_remaining() -> None:
+            nonlocal close_failed
+            if runtime is not None:
+                await runtime.aclose()
+            # Also handle a client allocated before factory hook installation failed.
+            for client in clients:
+                if not client.is_closed:
+                    try:
+                        await client.aclose()
+                    except (asyncio.CancelledError, Exception):
+                        close_failed = True
+
+        try:
+            try:
+                async with asyncio.timeout_at(deadline), AsyncExitStack() as lifecycle:
+                    async with asyncio.timeout_at(setup_deadline):
+                        runtime = await Runtime.build(
+                            _resolved(provider, stage, key), paths, http_client_factory=factory
+                        )
+                        await lifecycle.enter_async_context(
+                            _private_daemon(
+                                runtime,
+                                paths,
+                                stop_deadline=stop_deadline,
+                                deadline=deadline,
+                                on_timeout=cleanup_timeout,
+                                on_failure=cleanup_failure,
+                            )
+                        )
+                    phase = "request"
+                    async with asyncio.timeout_at(work_deadline):
+                        if stage == "fetch":
+                            probe.uncached_before = (
+                                runtime.store.get(normalize_url(_TARGET)) is None
+                            )
+                            if not probe.uncached_before:
+                                category = "preexisting_record"
+                            else:
+                                for name in ("judge", "safety"):
+                                    lifecycle.enter_context(
+                                        patch.object(
+                                            runtime.fetch_orchestrator._stages,
+                                            name,
+                                            AsyncMock(return_value=StageDecision(ok=True)),
+                                        )
+                                    )
+                        if category != "preexisting_record":
+                            argv = (
+                                ["keyword-search", _QUERY, "--provider", provider]
+                                if stage == "search"
+                                else ["url-fetch", _TARGET]
+                            )
+                            stdout, stderr = io.StringIO(), io.StringIO()
+                            commands += 1
+                            code = await cli.run_command(
+                                cli.build_parser().parse_args(argv),
+                                paths,
+                                stdout=stdout,
+                                stderr=stderr,
+                            )
+                            cli_ok = code == 0 and not stderr.getvalue()
+                            category, accepted = _verified_output(
+                                probe, paths, runtime, cli_ok, stdout.getvalue()
+                            )
+                    phase = "cleanup"
+            finally:
+                # Join only our cleanup task; never cancel or inspect unrelated processes.
+                await join_cleanup(asyncio.create_task(close_remaining()))
+        except asyncio.CancelledError:
+            category = "cancelled"
+            raise
+        except TimeoutError:
+            category = f"{phase}_timeout"
+        except Exception as error:
+            upstream = probe.upstream_outcome()
+            if _timed_out(error):
+                # The private daemon's TaskGroup wraps a deadline raised inside its body.
+                category = f"{phase}_timeout"
+            else:
+                category = (
+                    upstream
+                    if phase == "request"
+                    and upstream not in {"no_request", "success", "no_http_response"}
+                    else f"{phase}_failure"
+                )
+        finally:
+            if category != "cancelled":
+                if close_overdue:
+                    category = "cleanup_timeout"
+                elif close_failed:
+                    category = "cleanup_failure"
+            evidence = report()
+            print(json.dumps(evidence, sort_keys=True))
+    if category != "verified" or not evidence["cleanup"]:
+        pytest.fail(f"{provider} {stage} {category} cleanup={evidence['cleanup']}", pytrace=False)
+    return evidence
+
+
+_opt_in = pytest.mark.skipif(
+    os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1", reason="live provider tests are opt-in"
+)
+
+
+@_opt_in
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_live_search(provider: str, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.CRITICAL + 1)
+    await _run_case(
+        provider,
+        "search",
+        os.environ,
+        RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results"),
+    )
+
+
+@_opt_in
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_live_fetch(provider: str, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.CRITICAL + 1)
+    await _run_case(
+        provider,
+        "fetch",
+        os.environ,
+        RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results"),
+    )

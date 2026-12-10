@@ -138,7 +138,7 @@ def test_default_registry_preserves_existing_provider_contracts() -> None:
             frozenset({"api_url", "search_zone", "fetch_zone"}),
         ),
         ("scrape_do", ProviderCapabilities(True, True), ScrapeDoAdapter, frozenset({"api_url"})),
-        ("zenrows", ProviderCapabilities(False, True), ZenRowsAdapter, frozenset({"api_url"})),
+        ("zenrows", ProviderCapabilities(True, True), ZenRowsAdapter, frozenset({"api_url"})),
         ("decodo", ProviderCapabilities(True, True), DecodoAdapter, frozenset({"api_url"})),
         (
             "scrapingdog",
@@ -169,6 +169,11 @@ def test_default_registry_preserves_existing_provider_contracts() -> None:
         (item.name, item.capabilities, item.factory, item.allowed_config_keys)
         for item in registrations
     ] == expected
+    for name in ("zenrows", "decodo"):
+        registration = registry.require(name)
+        assert registration.requires_api_key is True
+        assert registration.supports_optional_api_key is False
+        assert registration.validate_config is None
 
 
 @pytest.mark.parametrize(

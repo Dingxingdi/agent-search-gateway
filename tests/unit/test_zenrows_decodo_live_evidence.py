@@ -1,0 +1,1222 @@
+"""Offline checks that live evidence cannot accept unrelated or fabricated results."""
+
+import asyncio
+import hashlib
+import json
+import logging
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+import httpx
+import pytest
+
+from agent_search_gateway import cli
+from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.models import URLStatus
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.url_normalization import normalize_url
+from agent_search_gateway.url_store import URLStore
+from tests.integration.test_live_zenrows_decodo import (
+    _BASE,
+    _KEYS,
+    _QUERY,
+    _TARGET,
+    _Probe,
+    _run_case,
+    _verified_output,
+)
+
+_SECRET = "[REDACTED_SECRET]"
+_CASES = [(p, s) for p in ("zenrows", "decodo") for s in ("search", "fetch")]
+
+
+def _request(provider: str, stage: str) -> httpx.Request:
+    if provider == "zenrows":
+        fields = {
+            "apikey": _SECRET,
+            "url": (
+                "https://www.google.com/search?" + urlencode({"q": _QUERY})
+                if stage == "search"
+                else _TARGET
+            ),
+            "mode": "auto",
+            "extract" if stage == "search" else "response_type": "auto"
+            if stage == "search"
+            else "markdown",
+        }
+        return httpx.Request("GET", _BASE[provider] + "/v1/?" + urlencode(fields))
+    return httpx.Request(
+        "POST",
+        _BASE[provider] + ("/v1/search" if stage == "search" else "/v1/scrape"),
+        headers={"Authorization": f"Bearer {_SECRET}"},
+        json={"query": _QUERY} if stage == "search" else {"url": _TARGET, "markdown": True},
+    )
+
+
+def _row(
+    provider: str, url: Any = _TARGET, title: Any = "Example", snippet: Any = "Public abstract"
+) -> dict[str, Any]:
+    return {
+        "url" if provider == "zenrows" else "link": url,
+        "title": title,
+        "snippet" if provider == "zenrows" else "description": snippet,
+    }
+
+
+def _payload(provider: str, rows: list[Any]) -> dict[str, Any]:
+    return (
+        {"parsed": {"organic_results": rows}}
+        if provider == "zenrows"
+        else {"status": "done", "search_results": rows}
+    )
+
+
+def _scrape(content: Any = "article", status: Any = 200, task_id: Any = _SECRET) -> dict[str, Any]:
+    return {"results": [{"content": content, "status_code": status, "task_id": task_id}]}
+
+
+_SCRAPE_BODIES = [
+    "# Example\n\nA public page.\n",
+    "  \n# Example\n\nPreserve whitespace.\t\n\n",
+    ' {"status":"failed","task_id":"article-example"} \n',
+    json.dumps(
+        {"results": [{"content": "Documented example", "status_code": 503, "task_id": "example"}]}
+    ),
+]
+
+
+async def _observed(provider: str, stage: str, response: httpx.Response) -> _Probe:
+    probe = _Probe(provider, stage)
+    await probe.request(_request(provider, stage), _SECRET)
+    await probe.response(response)
+    return probe
+
+
+async def test_request_guard_rejects_wrong_dispatch() -> None:
+    probe = _Probe("zenrows", "search")
+    with pytest.raises(ValueError, match="request_contract"):
+        await probe.request(httpx.Request("GET", "https://unrelated.test/v1/"), "fixture")
+
+
+def test_no_request_cannot_be_positive_evidence() -> None:
+    assert _Probe("decodo", "fetch").upstream_outcome() == "no_request"
+
+
+@pytest.mark.parametrize(("provider", "stage"), _CASES)
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "method",
+        "origin",
+        "path",
+        "auth",
+        "duplicate",
+        "extra",
+        "input",
+        "stage",
+    ],
+)
+async def test_request_guard_checks_exact_contract(
+    provider: str, stage: str, mutation: str
+) -> None:
+    request = _request(provider, stage)
+    if mutation == "method":
+        request.method = "DELETE"
+    elif mutation == "origin":
+        request.url = request.url.copy_with(host="unrelated.test")
+    elif mutation == "path":
+        request.url = request.url.copy_with(path="/legacy")
+    elif mutation == "stage":
+        request = _request(provider, "fetch" if stage == "search" else "search")
+    elif provider == "zenrows":
+        pairs = list(request.url.params.multi_items())
+        if mutation == "auth":
+            pairs = [(name, "wrong" if name == "apikey" else value) for name, value in pairs]
+        elif mutation == "duplicate":
+            pairs.append(pairs[0])
+        elif mutation == "extra":
+            pairs.append(("extra", "unapproved"))
+        else:
+            pairs = [
+                (name, "https://wrong.test" if name == "url" else value) for name, value in pairs
+            ]
+        request.url = request.url.copy_with(query=urlencode(pairs).encode())
+    else:
+        fields = json.loads(request.content)
+        headers = request.headers
+        if mutation == "auth":
+            del headers["authorization"]
+        elif mutation == "duplicate":
+            headers = httpx.Headers([("authorization", f"Bearer {_SECRET}")] * 2)
+        elif mutation == "extra":
+            fields["extra"] = "unapproved"
+        else:
+            fields["query" if stage == "search" else "url"] = "wrong"
+        request = httpx.Request(request.method, request.url, headers=headers, json=fields)
+    probe = _Probe(provider, stage)
+    with pytest.raises(ValueError, match="request_contract"):
+        await probe.request(request, _SECRET)
+    assert probe.upstream_outcome() == "request_contract"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"url":"https://example.org","markdown":1}',
+        '{"url":"https://example.org","markdown":true,"markdown":true}',
+    ],
+)
+async def test_decodo_fetch_requires_boolean_and_unique_json_fields(body: str) -> None:
+    request = _request("decodo", "fetch")
+    malformed = httpx.Request(request.method, request.url, headers=request.headers, content=body)
+    with pytest.raises(ValueError, match="request_contract"):
+        await _Probe("decodo", "fetch").request(malformed, _SECRET)
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_search_response_records_independent_pair_evidence(provider: str) -> None:
+    probe = await _observed(
+        provider, "search", httpx.Response(200, json=_payload(provider, [_row(provider)]))
+    )
+    assert probe.upstream_outcome() == "success"
+    url_digest = hashlib.sha256(_TARGET.encode()).hexdigest()
+    pair_digest = hashlib.sha256(
+        json.dumps([_TARGET, "Public abstract"], ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert probe.search_pairs == {url_digest: pair_digest}
+
+
+@pytest.mark.parametrize(
+    ("provider", "payload", "outcome"),
+    [
+        ("zenrows", {}, "search_schema"),
+        ("zenrows", {"parsed": {"organic_results": None}}, "search_schema"),
+        ("zenrows", {"code": "AUTH004", "status": 402}, "provider_error"),
+        ("zenrows", {"parsed": {"organic_results": []}}, "empty_results"),
+        ("zenrows", {"parsed": {"organic_results": [{"url": " "}, None]}}, "unusable_results"),
+        ("decodo", {}, "search_schema"),
+        ("decodo", {"status": "pending", "search_results": []}, "search_schema"),
+        ("decodo", {"status": "failed", "message": _SECRET}, "provider_error"),
+        ("decodo", {"status": "done", "search_results": []}, "empty_results"),
+        ("decodo", {"status": "done", "search_results": None, "organic": []}, "search_schema"),
+        ("decodo", {"status": "done", "search_results": [{"link": 3}]}, "unusable_results"),
+    ],
+)
+async def test_search_rejects_wrong_empty_or_unusable_response(
+    provider: str, payload: Any, outcome: str
+) -> None:
+    probe = await _observed(provider, "search", httpx.Response(200, json=payload))
+    assert probe.upstream_outcome() == outcome
+    assert not probe.search_pairs
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "# Example\n",
+        "article",
+        '{"status":"failed","message":"an example in an article"}',
+        '\x60\x60\x60json\n{"error":true}\n\x60\x60\x60',
+    ],
+)
+async def test_fetch_direct_text_including_json_page_is_allowed(provider: str, body: str) -> None:
+    probe = await _observed(provider, "fetch", httpx.Response(200, text=body))
+    assert probe.upstream_outcome() == "success"
+    assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("provider", "payload", "outcome"),
+    [
+        ("zenrows", {"code": "AUTH004"}, "provider_error"),
+        ("zenrows", {"code": "RESP001", "status": True}, "provider_error"),
+    ],
+)
+async def test_fetch_rejects_confirmed_vendor_representations(
+    provider: str, payload: dict[str, Any], outcome: str
+) -> None:
+    probe = await _observed(provider, "fetch", httpx.Response(200, json=payload))
+    assert probe.upstream_outcome() == outcome
+    assert probe.markdown_digest is None
+
+
+@pytest.mark.parametrize("body", _SCRAPE_BODIES)
+@pytest.mark.parametrize("status", [200, 201, 203, 205, 206, 299])
+async def test_decodo_scrape_envelope_records_exact_inner_markdown(body: str, status: int) -> None:
+    probe = await _observed("decodo", "fetch", httpx.Response(200, json=_scrape(body, status)))
+    assert probe.upstream_outcome() == "success"
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    assert probe.markdown_digest == digest
+    attempt = probe.attempts[0]
+    assert attempt.shape == "scrape_markdown"
+    assert attempt.received == 1 and attempt.vendor_status == status
+    assert attempt.body_digest == digest and attempt.body_chars == len(body)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"results": {"content": "article", "status_code": 200, "task_id": _SECRET}},
+        {"results": [_scrape()["results"][0], _scrape()["results"][0]]},
+        {"results": [None, _scrape()["results"][0]]},
+        {"results": [{"content": "article", "status_code": 200}, {"task_id": None}]},
+        {"results": [{"task_id": _SECRET}]},
+        _scrape(status=True),
+        _scrape(status=False),
+        _scrape(status="200"),
+        _scrape(status=200.0),
+        _scrape(status=None),
+        _scrape(content=[]),
+        _scrape(content=None),
+        _scrape(content=17),
+        _scrape(content=""),
+        _scrape(content=" \n\t "),
+        _scrape(task_id=None),
+        _scrape(task_id=False),
+        _scrape(task_id=17),
+        _scrape(task_id=[]),
+        _scrape(task_id={}),
+        _scrape(task_id=""),
+        _scrape(task_id=" \n\t "),
+    ],
+)
+async def test_decodo_identified_malformed_envelope_cannot_fall_back_to_page(
+    payload: dict[str, Any],
+) -> None:
+    probe = await _observed("decodo", "fetch", httpx.Response(200, json=payload))
+    assert probe.upstream_outcome() == "scrape_schema"
+    assert probe.markdown_digest is None
+    attempt = probe.attempts[0]
+    assert attempt.shape == "scrape_object"
+    assert attempt.body_digest is None and attempt.body_chars is None
+    rows = payload["results"]
+    assert attempt.received == (len(rows) if isinstance(rows, list) else None)
+    status = rows[0].get("status_code") if isinstance(rows, list) and len(rows) == 1 else None
+    assert attempt.vendor_status == (status if type(status) is int else None)
+
+
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [
+        (199, "provider_error"),
+        (300, "provider_error"),
+        (301, "provider_error"),
+        (401, "provider_error"),
+        (403, "provider_error"),
+        (429, "provider_error"),
+        (500, "provider_error"),
+        (599, "provider_error"),
+        (612, "provider_error"),
+        (202, "unfinished_response"),
+        (204, "unfinished_response"),
+    ],
+)
+async def test_decodo_failed_or_unfinished_inner_status_has_no_markdown(
+    status: int, category: str
+) -> None:
+    probe = await _observed("decodo", "fetch", httpx.Response(200, json=_scrape(status=status)))
+    assert probe.upstream_outcome() == category
+    assert probe.markdown_digest is None
+    attempt = probe.attempts[0]
+    assert attempt.received == 1 and attempt.vendor_status == status
+    assert attempt.body_digest is None and attempt.body_chars is None
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_duplicate_request_discards_stale_response_evidence(provider: str) -> None:
+    probe = await _observed(
+        provider, "search", httpx.Response(200, json=_payload(provider, [_row(provider)]))
+    )
+    assert probe.search_pairs
+    with pytest.raises(ValueError, match="request_count"):
+        await probe.request(_request(provider, "search"), _SECRET)
+    assert probe.upstream_outcome() == "request_count"
+    assert not probe.search_pairs and probe.markdown_digest is None
+
+
+def _paths(directory: Path) -> RuntimePaths:
+    return RuntimePaths(directory / "config.toml", directory / "daemon.sock", directory / "results")
+
+
+def _metadata(
+    paths: RuntimePaths, rows: list[tuple[str, str]], *, admit: bool = True
+) -> tuple[Runtime, str]:
+    store = URLStore()
+    paths.results_dir.mkdir(exist_ok=True)
+    result = paths.results_dir / "keyword-evidence.jsonl"
+    result.write_text(
+        "".join(json.dumps({"url": url, "abstract": abstract}) + "\n" for url, abstract in rows),
+        encoding="utf-8",
+    )
+    if admit:
+        for url, abstract in rows:
+            store.admit(normalize_url(url), abstract)
+    return cast(Runtime, SimpleNamespace(store=store)), str(result) + "\n"
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+@pytest.mark.parametrize(
+    "mutation", ["url", "abstract", "order", "missing_metadata", "missing_row", "duplicate"]
+)
+async def test_search_output_requires_exact_ordered_url_abstract_provenance(
+    provider: str, mutation: str, tmp_path: Path
+) -> None:
+    source = [
+        _row(provider, "https://one.test", snippet="One"),
+        _row(provider, "https://two.test", snippet="Two"),
+    ]
+    probe = await _observed(
+        provider, "search", httpx.Response(200, json=_payload(provider, source))
+    )
+    rows = [("https://one.test", "One"), ("https://two.test", "Two")]
+    if mutation == "url":
+        rows[0] = ("https://substituted.test", "One")
+    elif mutation == "abstract":
+        rows = [("https://one.test", "Two"), ("https://two.test", "One")]
+    elif mutation == "order":
+        rows.reverse()
+    elif mutation == "missing_row":
+        rows.pop()
+    elif mutation == "duplicate":
+        rows[1] = rows[0]
+    paths = _paths(tmp_path)
+    runtime, stdout = _metadata(paths, rows, admit=mutation != "missing_metadata")
+    assert _verified_output(probe, paths, runtime, True, stdout) == ("admission_mismatch", 0)
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_first_usable_duplicate_owns_abstract(provider: str, tmp_path: Path) -> None:
+    source = [
+        _row(provider, snippet=17),
+        _row(provider, snippet="First"),
+        _row(provider, snippet="Later"),
+    ]
+    probe = await _observed(
+        provider, "search", httpx.Response(200, json=_payload(provider, source))
+    )
+    paths = _paths(tmp_path)
+    runtime, stdout = _metadata(paths, [(_TARGET, "Later")])
+    assert _verified_output(probe, paths, runtime, True, stdout) == ("admission_mismatch", 0)
+
+
+async def test_decodo_provenance_uses_preferred_array(tmp_path: Path) -> None:
+    payload = {
+        "status": "done",
+        "search_results": [_row("decodo", "https://selected.test", snippet="Selected")],
+        "organic": [_row("decodo", "https://other.test", snippet="Other")],
+    }
+    probe = await _observed("decodo", "search", httpx.Response(200, json=payload))
+    paths = _paths(tmp_path)
+    runtime, stdout = _metadata(paths, [("https://other.test", "Other")])
+    assert _verified_output(probe, paths, runtime, True, stdout) == ("admission_mismatch", 0)
+
+
+@pytest.mark.parametrize(("provider", "stage"), _CASES)
+async def test_private_workflow_evidence(
+    provider: str, stage: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if stage == "search":
+            return httpx.Response(200, json=_payload(provider, [_row(provider)]))
+        return httpx.Response(200, text="# Example\n\nA public page.\n")
+
+    paths = _paths(tmp_path)
+    report = await _run_case(
+        provider,
+        stage,
+        {_KEYS[provider]: _SECRET},
+        paths,
+        transport=httpx.MockTransport(respond),
+    )
+    assert report.get("category") == "verified"
+    assert report["cleanup"] and report["accepted"] == len(requests) == 1
+    assert report["commands"] == len(report["attempts"]) == 1
+    assert report["llm_stages_mocked"] is (stage == "fetch")
+    assert report["vendor_transport_mocked"] is True
+    assert not paths.socket_file.exists()
+    assert _SECRET not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("body", _SCRAPE_BODIES)
+async def test_decodo_envelope_private_workflow_persists_only_inner_markdown(
+    body: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = Runtime.build
+    built: list[Runtime] = []
+
+    async def capture_runtime(*args: Any, **kwargs: Any) -> Runtime:
+        runtime = await original(*args, **kwargs)
+        built.append(runtime)
+        return runtime
+
+    payload = _scrape(body)
+    payload["results"][0].update({"headers": {"x-fixture": _SECRET}, "cookies": [_SECRET]})
+    paths = _paths(tmp_path)
+    with (
+        patch.object(Runtime, "build", side_effect=capture_runtime),
+        patch.object(cli, "run_command", wraps=cli.run_command) as command,
+    ):
+        report = await _run_case(
+            "decodo",
+            "fetch",
+            {_KEYS["decodo"]: _SECRET},
+            paths,
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+        )
+    assert report["category"] == "verified" and report["accepted"] == 1
+    assert report["commands"] == command.await_count == len(report["attempts"]) == 1
+    assert report["cli_success"] and report["llm_stages_mocked"]
+    assert report["vendor_transport_mocked"] and report["cleanup"]
+    attempt = report["attempts"][0]
+    assert attempt["shape"] == "scrape_markdown"
+    assert attempt["received"] == 1 and attempt["vendor_status"] == 200
+    assert attempt["body_chars"] == len(body)
+    assert attempt["body_digest"] == hashlib.sha256(body.encode()).hexdigest()
+    assert len(built) == 1
+    record = built[0].store.get(normalize_url(_TARGET))
+    assert record is not None and record.status is URLStatus.READY
+    assert record.raw_content == record.content == body
+    output = capsys.readouterr().out
+    assert _SECRET not in output and body not in output
+    assert "task_id" not in output and "headers" not in output and "cookies" not in output
+    assert not paths.socket_file.exists()
+
+
+@pytest.mark.parametrize(("provider", "stage"), _CASES)
+async def test_missing_key_is_early_failure(
+    provider: str, stage: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clients = 0
+
+    def forbidden(**kwargs: Any) -> httpx.AsyncClient:
+        nonlocal clients
+        clients += 1
+        raise AssertionError("client must not be created")
+
+    with pytest.raises(pytest.fail.Exception, match="missing_key"):
+        await _run_case(provider, stage, {}, _paths(tmp_path), forbidden)
+    assert clients == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["attempts"] == [] and report["commands"] == 0
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_mixed_search_matches_real_admission(provider: str, tmp_path: Path) -> None:
+    wrapper = "/goto?url=https%3A%2F%2Fwrapped.test%2Farticle"
+    if provider == "decodo":
+        wrapper = "https://www.google.com" + wrapper
+    opaque = "https://www.google.com/goto?url=CAESopaque_fixture"
+    rows = [
+        None,
+        _row(provider, url=" "),
+        _row(provider, snippet=17),
+        _row(provider, url="invalid but blank abstract", title=None, snippet=None),
+        _row(provider, url=" https://EXAMPLE.org ", title="  Title fallback  ", snippet=None),
+        _row(provider, url=_TARGET, snippet="Later duplicate"),
+        _row(provider, url=wrapper, title=None, snippet=" Wrapped "),
+        _row(provider, url=opaque, title=None, snippet=" Opaque "),
+        _row(provider, url="https://www.google.com/goto?url=", snippet="Rejected redirect"),
+    ]
+    paths = _paths(tmp_path)
+    report = await _run_case(
+        provider,
+        "search",
+        {_KEYS[provider]: _SECRET},
+        paths,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=_payload(provider, rows))
+        ),
+    )
+    assert report["accepted"] == 3
+    assert report["links"]["opaque"] == 1 and report["links"]["invalid_redirect"] == 1
+    (result,) = paths.results_dir.glob("keyword-*.jsonl")
+    actual = [json.loads(line) for line in result.read_text().splitlines()]
+    assert actual == [
+        {"url": _TARGET, "abstract": "Title fallback"},
+        {"url": "https://wrapped.test/article", "abstract": "Wrapped"},
+        {"url": opaque, "abstract": "Opaque"},
+    ]
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_ordinary_invalid_url_fails_entire_search_staging(provider: str) -> None:
+    rows = [_row(provider), _row(provider, url="ftp://invalid.test", snippet="Nonblank")]
+    probe = await _observed(provider, "search", httpx.Response(200, json=_payload(provider, rows)))
+    assert probe.upstream_outcome() == "invalid_search_url"
+    assert not probe.search_pairs
+
+
+async def test_zenrows_does_not_promote_whitespace_prefixed_relative_goto() -> None:
+    rows = [_row("zenrows", url=" /goto?url=https%3A%2F%2Fexample.org")]
+    probe = await _observed(
+        "zenrows", "search", httpx.Response(200, json=_payload("zenrows", rows))
+    )
+    assert probe.upstream_outcome() == "invalid_search_url"
+
+
+@pytest.mark.parametrize("variant", ["organic", "search_results"])
+async def test_decodo_current_variant_is_reported(variant: str, tmp_path: Path) -> None:
+    report = await _run_case(
+        "decodo",
+        "search",
+        {_KEYS["decodo"]: _SECRET},
+        _paths(tmp_path),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"status": "done", variant: [_row("decodo")]})
+        ),
+    )
+    assert report["attempts"][0]["variant"] == variant
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"results": []},
+        {"results": [{"content": "article", "status_code": 200}]},
+        {"results": {"content": "article", "status_code": 200}},
+        {"results": [{"content": "article", "status_code": True}]},
+        {"task_id": _SECRET, "results": []},
+    ],
+)
+async def test_decodo_envelope_discriminator_is_narrow(payload: dict[str, Any]) -> None:
+    response = httpx.Response(200, json=payload)
+    probe = await _observed("decodo", "fetch", response)
+    assert probe.upstream_outcome() == "success"
+    assert probe.attempts[0].shape == "direct_text"
+    assert probe.markdown_digest == hashlib.sha256(response.text.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(("provider", "stage"), _CASES)
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [
+        (401, "authentication"),
+        (402, "credit"),
+        (403, "access_or_quota"),
+        (429, "rate_limit"),
+        (500, "http_error"),
+        (612, "http_error"),
+    ],
+)
+async def test_outer_status_is_not_success(
+    provider: str, stage: str, status: int, category: str
+) -> None:
+    probe = await _observed(provider, stage, httpx.Response(status, text="nonblank"))
+    assert probe.upstream_outcome() == category
+    assert not probe.search_pairs and probe.markdown_digest is None
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+@pytest.mark.parametrize("status", [200, 204])
+async def test_empty_fetch_is_not_evidence(provider: str, status: int) -> None:
+    probe = await _observed(provider, "fetch", httpx.Response(status, text=" \n\t "))
+    expected = "unfinished_response" if provider == "decodo" and status == 204 else "empty_markdown"
+    assert probe.upstream_outcome() == expected
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_response_read_failure_clears_old_evidence(stage: str, cancel: bool) -> None:
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"partial"
+            if cancel:
+                raise asyncio.CancelledError
+            raise httpx.ReadError("private response marker")
+
+    initial = (
+        httpx.Response(200, json=_payload("zenrows", [_row("zenrows")]))
+        if stage == "search"
+        else httpx.Response(200, text="Accepted body")
+    )
+    probe = await _observed("zenrows", stage, initial)
+    assert probe.upstream_outcome() == "success"
+    with pytest.raises(asyncio.CancelledError if cancel else httpx.ReadError):
+        await probe.response(httpx.Response(200, stream=BrokenStream()))
+    assert probe.upstream_outcome() == ("cancelled" if cancel else "response_read")
+    assert not probe.search_pairs and probe.markdown_digest is None
+    assert probe.attempts[0].body_digest is None
+
+
+@pytest.mark.parametrize(
+    ("mutation", "category"),
+    [
+        ("cached", "preexisting_record"),
+        ("no_request", "no_request"),
+        ("not_ready", "fetch_not_ready"),
+        ("different_body", "fetch_content_mismatch"),
+        ("different_pair", "fetch_content_mismatch"),
+        ("stdout", "fetch_content_mismatch"),
+        ("cli_failed", "cli_failure"),
+    ],
+)
+async def test_fetch_output_rejects_false_positive(
+    mutation: str, category: str, tmp_path: Path
+) -> None:
+    body = "# Accepted\n"
+    probe = await _observed("zenrows", "fetch", httpx.Response(200, text=body))
+    if mutation == "no_request":
+        probe = _Probe("zenrows", "fetch")
+    probe.uncached_before = mutation != "cached"
+    # Synthetic store state is used only to prove rejection, never as a positive workflow.
+    store = URLStore()
+    target = normalize_url(_TARGET)
+    store.get_or_create(target)
+    if mutation != "not_ready":
+        content = "Substituted content" if mutation == "different_body" else body
+        store.accept_candidate(
+            target,
+            raw_content="Different raw" if mutation == "different_pair" else content,
+            content=content,
+        )
+        store.mark_ready(target)
+    runtime = cast(Runtime, SimpleNamespace(store=store))
+    stdout = body + "\n" if mutation == "stdout" else body
+    assert _verified_output(probe, _paths(tmp_path), runtime, mutation != "cli_failed", stdout) == (
+        category,
+        0,
+    )
+
+
+async def test_decodo_whole_envelope_ready_is_not_verified_with_cli_success(
+    tmp_path: Path,
+) -> None:
+    body = "  # Inner document\n\nArticle.\n"
+    response = httpx.Response(200, json=_scrape(body))
+    probe = await _observed("decodo", "fetch", response)
+    probe.uncached_before = True
+    assert probe.upstream_outcome() == "success"
+    # Reproduce the rejected state: the entire wrapper was accepted by mocked LLM stages,
+    # persisted as READY, and printed by a successful CLI. Synthetic state proves rejection only.
+    store = URLStore()
+    target = normalize_url(_TARGET)
+    store.get_or_create(target)
+    store.accept_candidate(target, raw_content=response.text, content=response.text)
+    store.mark_ready(target)
+    runtime = cast(Runtime, SimpleNamespace(store=store))
+    assert _verified_output(probe, _paths(tmp_path), runtime, True, response.text + "\n") == (
+        "fetch_content_mismatch",
+        0,
+    )
+
+
+@pytest.mark.parametrize(
+    "body", ["no final newline", "one final newline\n", "two final newlines\n\n"]
+)
+async def test_fetch_cli_newline_rule_is_exact(body: str, tmp_path: Path) -> None:
+    report = await _run_case(
+        "decodo",
+        "fetch",
+        {_KEYS["decodo"]: _SECRET},
+        _paths(tmp_path),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)),
+    )
+    assert report["category"] == "verified"
+    assert report["attempts"][0]["body_chars"] == len(body)
+
+
+async def test_cached_fetch_blocks_command_and_transport(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = Runtime.build
+    calls = 0
+
+    async def cached(*args: Any, **kwargs: Any) -> Runtime:
+        runtime = await original(*args, **kwargs)
+        target = normalize_url(_TARGET)
+        runtime.store.get_or_create(target)
+        runtime.store.accept_candidate(target, raw_content="cached", content="cached")
+        runtime.store.mark_ready(target)
+        return runtime
+
+    def forbidden(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("unexpected transport")
+
+    with (
+        patch.object(Runtime, "build", side_effect=cached),
+        pytest.raises(pytest.fail.Exception, match="preexisting_record"),
+    ):
+        await _run_case(
+            "decodo",
+            "fetch",
+            {_KEYS["decodo"]: _SECRET},
+            _paths(tmp_path),
+            transport=httpx.MockTransport(forbidden),
+        )
+    report = json.loads(capsys.readouterr().out)
+    assert report["commands"] == calls == 0 and not report["attempts"]
+    assert report["cleanup"]
+
+
+async def test_guard_rejects_before_transport(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = 0
+
+    def forbidden(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("transport must not run")
+
+    class WrongDispatch(httpx.AsyncClient):
+        def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
+            return super().build_request("DELETE", url, **kwargs)
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        return WrongDispatch(**kwargs, transport=httpx.MockTransport(forbidden))
+
+    with pytest.raises(pytest.fail.Exception, match="request_contract"):
+        await _run_case("zenrows", "search", {_KEYS["zenrows"]: _SECRET}, _paths(tmp_path), factory)
+    report = json.loads(capsys.readouterr().out)
+    assert calls == 0 and report["cleanup"] and len(report["attempts"]) == 1
+
+
+_PRIVATE_URL = "https://sensitive.example.test/account?private_probe=hidden"
+
+
+@pytest.mark.parametrize("allocated", [0, 1])
+async def test_setup_failure_closes_allocated_clients_without_sensitive_output(
+    allocated: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clients: list[httpx.AsyncClient] = []
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        if len(clients) == allocated:
+            raise RuntimeError(_SECRET + _PRIVATE_URL)
+        client = httpx.AsyncClient(
+            **kwargs, transport=httpx.MockTransport(lambda request: httpx.Response(500))
+        )
+        clients.append(client)
+        return client
+
+    paths = _paths(tmp_path)
+    with pytest.raises(pytest.fail.Exception, match="setup_failure") as failure:
+        await _run_case("zenrows", "search", {_KEYS["zenrows"]: _SECRET}, paths, factory)
+    output = capsys.readouterr().out
+    assert all(client.is_closed for client in clients) and not paths.socket_file.exists()
+    assert _SECRET not in output + str(failure.value) and _PRIVATE_URL not in output + str(
+        failure.value
+    )
+    report = json.loads(output)
+    assert report["cleanup"] and report["commands"] == 0 and not report["attempts"]
+
+
+async def test_failure_before_daemon_adopts_runtime_closes_clients(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clients: list[httpx.AsyncClient] = []
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(
+            **kwargs, transport=httpx.MockTransport(lambda request: httpx.Response(500))
+        )
+        clients.append(client)
+        return client
+
+    with (
+        patch(
+            "tests.integration.test_live_zenrows_decodo.ForegroundDaemon",
+            side_effect=RuntimeError(_PRIVATE_URL),
+        ),
+        pytest.raises(pytest.fail.Exception, match="setup_failure"),
+    ):
+        await _run_case("decodo", "search", {_KEYS["decodo"]: _SECRET}, _paths(tmp_path), factory)
+    assert clients and all(client.is_closed for client in clients)
+    assert json.loads(capsys.readouterr().out)["cleanup"]
+
+
+async def test_setup_deadline_is_bounded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entered, stopped = asyncio.Event(), asyncio.Event()
+
+    async def blocked(*args: Any, **kwargs: Any) -> Runtime:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+        raise AssertionError("unreachable")
+
+    with (
+        patch.object(Runtime, "build", side_effect=blocked),
+        pytest.raises(pytest.fail.Exception, match="setup_timeout"),
+    ):
+        await asyncio.wait_for(
+            _run_case(
+                "zenrows", "search", {_KEYS["zenrows"]: _SECRET}, _paths(tmp_path), budget=0.2
+            ),
+            timeout=2,
+        )
+    report = json.loads(capsys.readouterr().out)
+    assert entered.is_set() and stopped.is_set() and report["cleanup"]
+    assert report["commands"] == 0 and not report["attempts"]
+
+
+@pytest.mark.parametrize("kind", ["transport", "body_read"])
+async def test_request_failure_is_safe_and_does_not_retry(
+    kind: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.CRITICAL + 1)
+    calls = 0
+
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"partial"
+            raise httpx.ReadError(_SECRET + _PRIVATE_URL)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if kind == "transport":
+            raise httpx.ConnectError(str(request.url) + _PRIVATE_URL)
+        return httpx.Response(200, stream=BrokenStream())
+
+    expected = "no_http_response" if kind == "transport" else "response_read"
+    with pytest.raises(pytest.fail.Exception, match=expected) as failure:
+        await _run_case(
+            "zenrows",
+            "search",
+            {_KEYS["zenrows"]: _SECRET},
+            _paths(tmp_path),
+            transport=httpx.MockTransport(respond),
+        )
+    captured = capsys.readouterr()
+    public = captured.out + captured.err + caplog.text + str(failure.value)
+    assert _SECRET not in public and _PRIVATE_URL not in public and _QUERY not in public
+    report = json.loads(captured.out)
+    assert report["cleanup"] and report["accepted"] == 0 and len(report["attempts"]) == calls == 1
+
+
+async def test_request_deadline_cancels_only_owned_workflows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entered, cancelled, release_other = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    other = asyncio.create_task(release_other.wait())
+    before = set(asyncio.all_tasks())
+
+    async def blocked(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+        raise AssertionError("unreachable")
+
+    try:
+        with pytest.raises(pytest.fail.Exception, match="request_timeout"):
+            await asyncio.wait_for(
+                _run_case(
+                    "decodo",
+                    "search",
+                    {_KEYS["decodo"]: _SECRET},
+                    _paths(tmp_path),
+                    transport=httpx.MockTransport(blocked),
+                    budget=0.4,
+                ),
+                timeout=2,
+            )
+        assert entered.is_set() and cancelled.is_set() and not other.done()
+        assert not [task for task in asyncio.all_tasks() - before if not task.done()]
+    finally:
+        release_other.set()
+        await other
+    report = json.loads(capsys.readouterr().out)
+    assert report["cleanup"] and len(report["attempts"]) == 1
+
+
+@pytest.mark.parametrize("slow", [False, True])
+async def test_client_cleanup_failure_and_deadline_are_reported(
+    slow: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    closing, released = asyncio.Event(), asyncio.Event()
+    clients: list[httpx.AsyncClient] = []
+
+    class BrokenClose(httpx.AsyncClient):
+        async def aclose(self) -> None:
+            closing.set()
+            try:
+                if slow:
+                    await released.wait()
+                else:
+                    raise RuntimeError(_SECRET + _PRIVATE_URL)
+            finally:
+                await super().aclose()
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        client = BrokenClose(
+            **kwargs,
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=_payload("zenrows", [_row("zenrows")]))
+            ),
+        )
+        clients.append(client)
+        return client
+
+    paths = _paths(tmp_path)
+    category = "cleanup_timeout" if slow else "cleanup_failure"
+    with pytest.raises(pytest.fail.Exception, match=category):
+        await asyncio.wait_for(
+            _run_case("zenrows", "search", {_KEYS["zenrows"]: _SECRET}, paths, factory, budget=0.4),
+            timeout=2,
+        )
+    assert closing.is_set() and all(client.is_closed for client in clients)
+    report = json.loads(capsys.readouterr().out)
+    assert not report["cleanup"] and report["clients_closed"] and report["socket_removed"]
+    assert not paths.socket_file.exists()
+
+
+@pytest.mark.parametrize("during_cleanup", [False, True])
+async def test_external_cancellation_propagates_and_releases_owned_resources(
+    during_cleanup: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    clients: list[httpx.AsyncClient] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if not during_cleanup:
+            entered.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, json=_payload("decodo", [_row("decodo")]))
+
+    class Client(httpx.AsyncClient):
+        async def aclose(self) -> None:
+            if during_cleanup:
+                entered.set()
+                await release.wait()
+            await super().aclose()
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        client = Client(**kwargs, transport=httpx.MockTransport(respond))
+        clients.append(client)
+        return client
+
+    paths = _paths(tmp_path)
+    before = set(asyncio.all_tasks())
+    task = asyncio.create_task(
+        _run_case("decodo", "search", {_KEYS["decodo"]: _SECRET}, paths, factory, budget=2)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert all(client.is_closed for client in clients) and not paths.socket_file.exists()
+    assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == "cancelled" and report["cleanup"]
+
+
+@pytest.mark.parametrize(("provider", "stage"), _CASES)
+async def test_configuration_is_isolated_and_uses_one_attempt(
+    provider: str, stage: str, tmp_path: Path
+) -> None:
+    original = Runtime.build
+    built: list[Runtime] = []
+
+    async def inspected(*args: Any, **kwargs: Any) -> Runtime:
+        config = args[0]
+        assert config.retry.max_attempts == 1
+        assert config.retry.request_timeout_seconds == (200 if provider == "zenrows" else 170)
+        runtime = await original(*args, **kwargs)
+        built.append(runtime)
+        return runtime
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return (
+            httpx.Response(200, json=_payload(provider, [_row(provider)]))
+            if stage == "search"
+            else httpx.Response(200, text="Native page")
+        )
+
+    with (
+        patch.object(Runtime, "build", side_effect=inspected),
+        patch.object(cli, "run_command", wraps=cli.run_command) as command,
+    ):
+        await _run_case(
+            provider,
+            stage,
+            {_KEYS[provider]: _SECRET},
+            _paths(tmp_path),
+            transport=httpx.MockTransport(respond),
+        )
+    assert built and command.await_count == 1
+    assert command.await_args is not None
+    args = command.await_args.args[0]
+    assert args.command == ("keyword-search" if stage == "search" else "url-fetch")
+    if stage == "search":
+        assert args.provider == provider
+
+
+@pytest.mark.parametrize("status", [202, 204])
+async def test_decodo_unfinished_status_is_not_completed_markdown(status: int) -> None:
+    probe = await _observed("decodo", "fetch", httpx.Response(status, text="nonblank pending body"))
+    assert probe.upstream_outcome() == "unfinished_response"
+    assert probe.markdown_digest is None
+
+
+@pytest.mark.parametrize("fault", ["failure", "timeout"])
+async def test_post_bind_setup_failure_removes_owned_listener(
+    fault: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    daemons: list[ForegroundDaemon] = []
+    original = ForegroundDaemon.__init__
+
+    def initialize(self: ForegroundDaemon, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        daemons.append(self)
+
+        def fail_ready() -> None:
+            if fault == "failure":
+                raise RuntimeError(_PRIVATE_URL)
+
+        self.ready.set = fail_ready  # type: ignore[method-assign]
+
+    paths = _paths(tmp_path)
+    before = set(asyncio.all_tasks())
+    try:
+        with patch.object(ForegroundDaemon, "__init__", initialize):
+            category = "setup_failure" if fault == "failure" else "setup_timeout"
+            with pytest.raises(pytest.fail.Exception, match=category):
+                await _run_case(
+                    "zenrows",
+                    "search",
+                    {_KEYS["zenrows"]: _SECRET},
+                    paths,
+                    transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+                    budget=0.4,
+                )
+        output = capsys.readouterr().out
+        report = json.loads(output)
+        assert _PRIVATE_URL not in output
+        assert report["cleanup"] and report["socket_removed"]
+        assert daemons and all(daemon.stopped.is_set() for daemon in daemons)
+        assert all(daemon._server is None or not daemon._server.is_serving() for daemon in daemons)
+        assert not [task for task in asyncio.all_tasks() - before if not task.done()]
+    finally:
+        for daemon in daemons:
+            await daemon.stop_for_test()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://www.google.com/search?q=other",
+        "https://www.google.com/search?" + urlencode([("q", _QUERY), ("q", _QUERY)]),
+        "https://www.google.com/other?" + urlencode({"q": _QUERY}),
+        "https://unrelated.test/search?" + urlencode({"q": _QUERY}),
+    ],
+)
+async def test_nested_google_query_contract_is_exact(target: str) -> None:
+    request = _request("zenrows", "search")
+    pairs = [
+        (key, target if key == "url" else value) for key, value in request.url.params.multi_items()
+    ]
+    request.url = request.url.copy_with(query=urlencode(pairs).encode())
+    with pytest.raises(ValueError, match="request_contract"):
+        await _Probe("zenrows", "search").request(request, _SECRET)
+
+
+@pytest.mark.parametrize("method", ["stop_for_test", "_shutdown_coordinator"])
+async def test_daemon_stop_is_bounded_by_remaining_case_deadline(
+    method: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = getattr(ForegroundDaemon, method)
+    clients: list[httpx.AsyncClient] = []
+
+    async def blocked(self: ForegroundDaemon) -> None:
+        entered.set()
+        await release.wait()
+        await original(self)
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(
+            **kwargs,
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=_payload("decodo", [_row("decodo")]))
+            ),
+        )
+        clients.append(client)
+        return client
+
+    paths = _paths(tmp_path)
+    before = set(asyncio.all_tasks())
+    outcome: object
+    with patch.object(ForegroundDaemon, method, blocked):
+        task = asyncio.create_task(
+            _run_case("decodo", "search", {_KEYS["decodo"]: _SECRET}, paths, factory, budget=0.4)
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            done, _ = await asyncio.wait({task}, timeout=0.7)
+        finally:
+            # The observer must never strand the deliberately blocked owned fixture.
+            release.set()
+            (outcome,) = await asyncio.gather(task, return_exceptions=True)
+    assert done, "daemon stop exceeded the smoke deadline"
+    assert isinstance(outcome, pytest.fail.Exception) and "cleanup_timeout" in str(outcome)
+    report = json.loads(capsys.readouterr().out)
+    assert report["clients_closed"] and report["socket_removed"]
+    assert clients and all(client.is_closed for client in clients)
+    assert not paths.socket_file.exists()
+    assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
+
+
+async def test_external_cancellation_survives_shutdown_deadline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = ForegroundDaemon._shutdown_coordinator
+
+    async def blocked(self: ForegroundDaemon) -> None:
+        entered.set()
+        await release.wait()
+        await original(self)
+
+    paths = _paths(tmp_path)
+    before = set(asyncio.all_tasks())
+    outcome: object
+    with patch.object(ForegroundDaemon, "_shutdown_coordinator", blocked):
+        task = asyncio.create_task(
+            _run_case(
+                "zenrows",
+                "search",
+                {_KEYS["zenrows"]: _SECRET},
+                paths,
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(200, json=_payload("zenrows", [_row("zenrows")]))
+                ),
+                budget=0.4,
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.7)
+        finally:
+            release.set()
+            (outcome,) = await asyncio.gather(task, return_exceptions=True)
+    assert done and isinstance(outcome, asyncio.CancelledError)
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == "cancelled"
+    assert report["clients_closed"] and report["socket_removed"]
+    assert not paths.socket_file.exists()
+    assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
