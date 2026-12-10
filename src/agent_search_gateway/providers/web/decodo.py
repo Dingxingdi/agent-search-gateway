@@ -62,7 +62,7 @@ def _fetch_content(text: str, provider: str) -> str:
         )
     try:
         payload = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return text
     if not isinstance(payload, dict):
         return text
@@ -146,11 +146,21 @@ class DecodoAdapter:
             "POST",
             endpoint(self._api_url, "/v1/scrape"),
             stage="fetch",
+            response_diagnostics=self._fetch_response_diagnostics,
             headers=self._headers,
             json_body={"url": str(url), "markdown": True},
         )
         markdown = _fetch_content(text, self.name)
         return URLFetchCandidate(markdown, markdown)
+
+    def _fetch_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+        if not response.is_success:
+            return {}
+        try:
+            _fetch_content(response.text, self.name)
+        except ExecutionFailure as exc:
+            return exc.diagnostics
+        return {"semantic_result": "success", "response_kind": "text"}
 
     def _search_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
         try:

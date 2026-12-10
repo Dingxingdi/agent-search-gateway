@@ -669,8 +669,9 @@ async def test_decodo_native_transport_cancellation_has_no_later_call(
     )
 
 
-async def test_decodo_search_diagnostic_cancellation_propagates(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+async def test_decodo_diagnostic_cancellation_propagates(
+    stage: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
     cancellation = asyncio.CancelledError("cancelled response diagnostics")
@@ -681,13 +682,15 @@ async def test_decodo_search_diagnostic_cancellation_propagates(
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return _native_response("search")
+        return _native_response(stage)
 
-    monkeypatch.setattr(DecodoAdapter, "_search_response_diagnostics", cancel_diagnostics)
+    monkeypatch.setattr(
+        DecodoAdapter, f"_{stage}_response_diagnostics", cancel_diagnostics, raising=False
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         with pytest.raises(asyncio.CancelledError) as caught:
-            await _native_adapter(executor).search("PRIVATE_QUERY")
+            await _native_call(_native_adapter(executor), stage)
 
     assert caught.value is cancellation
     assert len(requests) == 1
@@ -828,6 +831,7 @@ async def test_decodo_fetch_accepts_completed_inner_status(status: int) -> None:
         '{"status":"failed","message":"an example in an article"}',
         '["task_id", {"task_id":"ordinary array element"}]',
         '"JSON page string"',
+        pytest.param("[" * 10_000 + "0" + "]" * 10_000, id="deep-json"),
         '\x60\x60\x60json\n{"results":[{"task_id":"example","status_code":403}]}\n\x60\x60\x60',
     ],
 )
@@ -838,9 +842,90 @@ async def test_decodo_fetch_preserves_unmarked_json_pages(body: str) -> None:
     )
 
 
-@pytest.mark.parametrize("status", [200, 403, 202])
+@pytest.mark.parametrize("mode", ["direct", "envelope", "failed", "malformed", "empty"])
+async def test_decodo_fetch_validation_survives_diagnostic_callback_failure(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    markdown = "# Native Markdown\n"
+    row = _scrape_result(
+        content=None if mode == "malformed" else markdown,
+        status_code=403 if mode == "failed" else 200,
+    )
+    response = (
+        httpx.Response(200, text=markdown if mode == "direct" else " \n\t")
+        if mode in {"direct", "empty"}
+        else httpx.Response(200, json={"results": [row]})
+    )
+    diagnostic_calls = 0
+    requests: list[httpx.Request] = []
+
+    def broken_diagnostics(_self: DecodoAdapter, _response: httpx.Response) -> dict[str, object]:
+        nonlocal diagnostic_calls
+        diagnostic_calls += 1
+        raise RuntimeError("PRIVATE_DIAGNOSTIC_FAILURE")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return response
+
+    monkeypatch.setattr(
+        DecodoAdapter, "_fetch_response_diagnostics", broken_diagnostics, raising=False
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        adapter = _native_adapter(executor)
+        target = normalize_url("https://example.com/article")
+        if mode in {"direct", "envelope"}:
+            assert await adapter.fetch(target) == URLFetchCandidate(markdown, markdown)
+        else:
+            with pytest.raises(ExecutionFailure) as caught:
+                await adapter.fetch(target)
+            if mode == "empty":
+                assert caught.value.diagnostics["semantic_result"] == "empty"
+            else:
+                assert caught.value.diagnostics["category"] == (
+                    "provider_response" if mode == "failed" else "invalid_envelope"
+                )
+
+    assert diagnostic_calls == len(requests) == 1
+
+
+@pytest.mark.parametrize("status", [403, 503])
+async def test_decodo_fetch_keeps_outer_http_failure_diagnostics(
+    status: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json={"results": [_scrape_result(status_code=None)]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="decodo")
+        with pytest.raises(HttpStatusFailure) as caught:
+            await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+
+    assert caught.value.status_code == status
+    assert caught.value.diagnostics["semantic_result"] == "error"
+    assert caught.value.diagnostics.get("category") not in {"provider_response", "invalid_envelope"}
+    assert len(requests) == (2 if status == 503 else 1)
+    diagnostics = [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == "provider_response_diagnostic"
+    ]
+    assert len(diagnostics) == len(requests)
+    for fields in diagnostics:
+        assert fields["http_status"] == status and fields["semantic_result"] == "error"
+        assert fields["response_kind"] == "text"
+        assert fields.get("category") not in {"provider_response", "invalid_envelope"}
+        assert "upstream_status" not in fields
+
+
+@pytest.mark.parametrize("status", [200, 403, 202, None])
 async def test_decodo_native_envelope_real_executor_and_safe_failure(
-    status: int, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    status: int | None, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     secret = SecretValue("[REDACTED_SECRET]")
     credential = secret.reveal()
@@ -881,13 +966,35 @@ async def test_decodo_native_envelope_real_executor_and_safe_failure(
         else:
             with pytest.raises(ExecutionFailure) as caught:
                 await adapter.fetch(normalize_url("https://example.com/article"))
-            assert caught.value.diagnostics["category"] == "provider_response"
-            selected = caught.value.diagnostics["upstream_status"]
-            assert isinstance(selected, DiagnosticText) and selected.text == str(status)
+            category = "invalid_envelope" if status is None else "provider_response"
+            assert caught.value.diagnostics["category"] == category
+            if status is None:
+                assert "upstream_status" not in caught.value.diagnostics
+            else:
+                selected = caught.value.diagnostics["upstream_status"]
+                assert isinstance(selected, DiagnosticText) and selected.text == str(status)
             surfaced = f"{caught.value}\n{caught.value!r}\n{caught.value.diagnostics!r}"
     assert len(calls) == 1
     assert calls[0].method == "POST" and calls[0].url.path == "/v1/scrape"
     assert json.loads(calls[0].content) == {"url": "https://example.com/article", "markdown": True}
+    response_diagnostics = [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == "provider_response_diagnostic"
+    ]
+    assert len(response_diagnostics) == 1
+    diagnostic = response_diagnostics[0]
+    assert diagnostic["http_status"] == 200
+    assert diagnostic["semantic_result"] == (
+        "success" if status == 200 else "unknown" if status is None else "error"
+    )
+    if status != 200:
+        assert diagnostic["category"] == category
+        assert diagnostic["response_kind"] == "object"
+        if status is None:
+            assert "upstream_status" not in diagnostic
+        else:
+            assert diagnostic["upstream_status"].text == str(status)
     logged = stream.getvalue()
     assert credential not in logged + surfaced
     assert quote(credential, safe="") not in logged + surfaced

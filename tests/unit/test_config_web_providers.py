@@ -359,13 +359,21 @@ def test_web_credentials_must_be_a_nonempty_array_of_tables(
 def test_web_credentials_reject_unregistered_overrides(
     name: str, field: str, enabled: bool
 ) -> None:
-    config = {
-        "web_providers": {
-            name: {"enable_fetch": enabled, "credentials": [{field: "private.invalid"}]}
-        }
-    }
-    with pytest.raises(ConfigFailure) as error:
-        resolve_web_provider_config(config, build_default_registry(), {})
+    member: dict[str, object] = (
+        {"search_api_url": "https://search.example", "fetch_api_url": "https://fetch.example"}
+        if name == "tinyfish"
+        else {"api_url": "https://provider.example"}
+    )
+    if name not in {"jina", "open_websearch"}:
+        member["api_key_env"] = "KEY"
+    config = {"web_providers": {name: {"enable_fetch": enabled, "credentials": [member]}}}
+    registry = build_default_registry()
+    environment = {"KEY": "synthetic-key"}
+    resolve_web_provider_config(config, registry, environment)
+
+    member[field] = "private.invalid"
+    with pytest.raises(ConfigFailure, match="contains an unknown credential option") as error:
+        resolve_web_provider_config(config, registry, environment)
     assert f"web_providers.{name}.credentials[0]" in str(error.value)
     assert "private.invalid" not in str(error.value)
 

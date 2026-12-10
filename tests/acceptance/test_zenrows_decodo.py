@@ -398,7 +398,7 @@ async def test_default_search_and_central_urls(paths: RuntimePaths) -> None:
         provider = {f"{name}.test": name for name in _PROVIDERS}[request.url.host]
         assert _assert_web_request(request, provider) == "search"
         entered[provider].set()
-        await asyncio.wait_for(release.wait(), timeout=1)
+        await release.wait()
         return responses[provider]
 
     async with _gateway(paths, httpx.MockTransport(respond), web=_PROVIDERS) as runtime:
@@ -412,7 +412,12 @@ async def test_default_search_and_central_urls(paths: RuntimePaths) -> None:
         finally:
             release.set()
             # Join the command before shutting down its private daemon, including on failure.
-            await asyncio.wait_for(asyncio.shield(search), timeout=2)
+            try:
+                await asyncio.wait_for(asyncio.shield(search), timeout=2)
+            except TimeoutError:
+                search.cancel()
+                await asyncio.gather(search, return_exceptions=True)
+                raise
 
         results = search.result()
         assert len(results) == 2
@@ -937,7 +942,7 @@ async def test_shared_member_gate(paths: RuntimePaths, provider: str) -> None:
         if stage == "search":
             assert request.url.host == f"{provider}.test"
             search_entered.set()
-            await asyncio.wait_for(release_search.wait(), timeout=1)
+            await release_search.wait()
             return _search_response(provider, [])
         assert request.url.host == f"{provider}-backup.test"
         fetch_gate_states.append((gates[0].in_use, gates[1].in_use))
@@ -975,7 +980,12 @@ async def test_shared_member_gate(paths: RuntimePaths, provider: str) -> None:
         finally:
             release_search.set()
             # Join the pending CLI while its private daemon is still alive.
-            await asyncio.wait_for(asyncio.shield(search), timeout=2)
+            try:
+                await asyncio.wait_for(asyncio.shield(search), timeout=2)
+            except TimeoutError:
+                search.cancel()
+                await asyncio.gather(search, return_exceptions=True)
+                raise
             assert tuple(gate.in_use for gate in gates) == (0, 0)
 
         assert search.result() == []

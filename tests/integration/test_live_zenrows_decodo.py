@@ -229,9 +229,17 @@ class _Probe:
         code = payload.get("code")
         if not isinstance(code, str) or not code.strip():
             return False
+        status = payload.get("status")
+        # Fetch can itself be a JSON page. Require the documented ZenRows problem
+        # type/code reference and error status, not just a page's ordinary code field.
+        if self.stage == "fetch" and (
+            payload.get("type") != f"https://docs.zenrows.com/api-error-codes#{code}"
+            or type(status) is not int
+            or not 400 <= status < 600
+        ):
+            return False
         attempt.outcome = "provider_error"
         attempt.shape = "problem_object"
-        status = payload.get("status")
         attempt.vendor_status = status if type(status) is int else None
         return True
 
@@ -326,7 +334,7 @@ class _Probe:
             return
         try:
             payload = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             payload = None
         if self._zenrows_problem(payload, attempt):
             return
@@ -456,7 +464,7 @@ async def _private_daemon(
     on_timeout: Callable[[], None],
     on_failure: Callable[[], None],
 ) -> AsyncIterator[None]:
-    """Reuse the private ownership pattern, including failure before ready is signalled."""
+    """Observe cooperative deadlines and join owned cleanup, including startup failure."""
     transferred = False
 
     def hand_over() -> Runtime:
@@ -471,6 +479,8 @@ async def _private_daemon(
         stop, coordinate = daemon.stop_for_test, daemon._shutdown_coordinator
 
         async def bounded(operation: Callable[[], Awaitable[None]], until: float) -> None:
+            # Record expiry even when cancellation is delayed by an owned cleanup join.
+            alarm = asyncio.get_running_loop().call_at(until, on_timeout)
             try:
                 async with asyncio.timeout_at(until):
                     await operation()
@@ -478,10 +488,12 @@ async def _private_daemon(
                 on_timeout()
             except Exception:
                 on_failure()
+            finally:
+                alarm.cancel()
 
         async def bounded_coordinator() -> None:
             try:
-                # Bound the actual task: stop_for_test shields this coordinator.
+                # Cancel the actual task cooperatively: stop_for_test shields it.
                 await bounded(coordinate, stop_deadline)
             finally:
                 try:
@@ -496,7 +508,7 @@ async def _private_daemon(
 
                     await bounded(join_active, deadline)
                     # Its only asynchronous dependency is Runtime.aclose; every owned
-                    # client's actual close already has this same hard deadline.
+                    # client's close already observes this same cooperative deadline.
                     server = await daemon._cleanup_before_response()
                     if server is not None:
                         await bounded(server.wait_closed, deadline)
@@ -550,6 +562,7 @@ async def _run_case(
     transport: httpx.MockTransport | None = None,
     budget: float | None = None,
 ) -> dict[str, Any]:
+    """Request cooperative cancellation at deadlines, then finish all owned cleanup."""
     probe = _Probe(provider, stage)
     clients: list[httpx.AsyncClient] = []
     runtime: Runtime | None = None
@@ -619,8 +632,9 @@ async def _run_case(
 
             async def bounded_close() -> None:
                 nonlocal close_failed, close_overdue
+                alarm = asyncio.get_running_loop().call_at(deadline, cleanup_timeout)
                 try:
-                    # Runtime shields its own cleanup: bound the actual close, not its caller.
+                    # Runtime shields cleanup; observe expiry before cooperative cancellation.
                     async with asyncio.timeout_at(deadline):
                         await close()
                 except TimeoutError:
@@ -629,6 +643,8 @@ async def _run_case(
                 except (asyncio.CancelledError, Exception):
                     close_failed = True
                     raise
+                finally:
+                    alarm.cancel()
 
             patches.enter_context(patch.object(client, "aclose", bounded_close))
             client.event_hooks["request"].append(request)

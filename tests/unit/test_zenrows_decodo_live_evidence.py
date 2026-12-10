@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,6 +16,7 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
+from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.models import URLStatus
 from agent_search_gateway.paths import RuntimePaths
@@ -26,6 +28,7 @@ from tests.integration.test_live_zenrows_decodo import (
     _KEYS,
     _QUERY,
     _TARGET,
+    _private_daemon,
     _Probe,
     _run_case,
     _verified_output,
@@ -79,6 +82,8 @@ def _payload(provider: str, rows: list[Any]) -> dict[str, Any]:
 def _scrape(content: Any = "article", status: Any = 200, task_id: Any = _SECRET) -> dict[str, Any]:
     return {"results": [{"content": content, "status_code": status, "task_id": task_id}]}
 
+
+_DEEP_JSON_PAGE = "[" * 10_000 + "0" + "]" * 10_000
 
 _SCRAPE_BODIES = [
     "# Example\n\nA public page.\n",
@@ -222,6 +227,9 @@ async def test_search_rejects_wrong_empty_or_unusable_response(
         "# Example\n",
         "article",
         '{"status":"failed","message":"an example in an article"}',
+        '{"code":"USD"}',
+        '{"code":"AUTH004"}',
+        '{"code":"AUTH004","status":402}',
         '\x60\x60\x60json\n{"error":true}\n\x60\x60\x60',
     ],
 )
@@ -231,19 +239,46 @@ async def test_fetch_direct_text_including_json_page_is_allowed(provider: str, b
     assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
 
 
+@pytest.mark.parametrize(("code", "status"), [("AUTH004", 402), ("RESP001", 422)])
+async def test_fetch_rejects_confirmed_vendor_representations(code: str, status: int) -> None:
+    payload = {
+        "code": code,
+        "status": status,
+        "type": f"https://docs.zenrows.com/api-error-codes#{code}",
+    }
+    probe = await _observed("zenrows", "fetch", httpx.Response(200, json=payload))
+    assert probe.upstream_outcome() == "provider_error"
+    assert probe.markdown_digest is None
+    assert probe.attempts[0].vendor_status == status
+
+
 @pytest.mark.parametrize(
-    ("provider", "payload", "outcome"),
+    ("status", "reference"),
     [
-        ("zenrows", {"code": "AUTH004"}, "provider_error"),
-        ("zenrows", {"code": "RESP001", "status": True}, "provider_error"),
+        (True, "https://docs.zenrows.com/api-error-codes#AUTH004"),
+        (200, "https://docs.zenrows.com/api-error-codes#AUTH004"),
+        (402, "https://docs.zenrows.com/api-error-codes#RESP001"),
+        (402, "https://example.org/api-error-codes#AUTH004"),
     ],
 )
-async def test_fetch_rejects_confirmed_vendor_representations(
-    provider: str, payload: dict[str, Any], outcome: str
+async def test_zenrows_fetch_requires_matching_problem_reference_and_error_status(
+    status: int, reference: str
 ) -> None:
-    probe = await _observed(provider, "fetch", httpx.Response(200, json=payload))
-    assert probe.upstream_outcome() == outcome
-    assert probe.markdown_digest is None
+    body = json.dumps({"code": "AUTH004", "status": status, "type": reference})
+    probe = await _observed("zenrows", "fetch", httpx.Response(200, text=body))
+    assert probe.upstream_outcome() == "success"
+    assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_fetch_json_depth_failure_preserves_direct_text(provider: str) -> None:
+    with pytest.raises(RecursionError):
+        json.loads(_DEEP_JSON_PAGE)
+    probe = await _observed(provider, "fetch", httpx.Response(200, text=_DEEP_JSON_PAGE))
+    assert probe.upstream_outcome() == "success"
+    assert probe.attempts[0].shape == "direct_text"
+    assert probe.attempts[0].body_chars == len(_DEEP_JSON_PAGE)
+    assert probe.markdown_digest == hashlib.sha256(_DEEP_JSON_PAGE.encode()).hexdigest()
 
 
 @pytest.mark.parametrize("body", _SCRAPE_BODIES)
@@ -444,6 +479,35 @@ async def test_private_workflow_evidence(
     assert report["vendor_transport_mocked"] is True
     assert not paths.socket_file.exists()
     assert _SECRET not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param('{"code":"USD"}', id="ordinary-code"),
+        pytest.param('{"code":"AUTH004","status":402}', id="code-and-status"),
+        pytest.param(_DEEP_JSON_PAGE, id="deep-json"),
+    ],
+)
+async def test_zenrows_json_page_private_workflow_preserves_cli_body(
+    body: str, tmp_path: Path
+) -> None:
+    with patch.object(cli, "run_command", wraps=cli.run_command) as command:
+        report = await _run_case(
+            "zenrows",
+            "fetch",
+            {_KEYS["zenrows"]: _SECRET},
+            _paths(tmp_path),
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)),
+        )
+    assert report["category"] == "verified" and report["accepted"] == 1
+    assert report["commands"] == command.await_count == len(report["attempts"]) == 1
+    assert report["cli_success"] and report["cleanup"]
+    assert report["uncached_before_fetch"] is True
+    attempt = report["attempts"][0]
+    assert attempt["shape"] == "direct_text" and attempt["body_chars"] == len(body)
+    assert attempt["body_digest"] == hashlib.sha256(body.encode()).hexdigest()
+    assert command.call_args.kwargs["stdout"].getvalue() == body + "\n"
 
 
 @pytest.mark.parametrize("body", _SCRAPE_BODIES)
@@ -934,6 +998,66 @@ async def test_request_deadline_cancels_only_owned_workflows(
         await other
     report = json.loads(capsys.readouterr().out)
     assert report["cleanup"] and len(report["attempts"]) == 1
+
+
+async def test_slow_workflow_unwind_records_deadline_before_joining_cleanup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unwinding, release = asyncio.Event(), asyncio.Event()
+    overdue, finished = asyncio.Event(), asyncio.Event()
+
+    async def cleanup() -> None:
+        unwinding.set()
+        await release.wait()
+        finished.set()
+
+    async def blocked(request: httpx.Request) -> httpx.Response:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await join_cleanup(asyncio.create_task(cleanup()))
+        raise AssertionError("unreachable")
+
+    @asynccontextmanager
+    async def observed_daemon(*args: Any, **kwargs: Any) -> AsyncIterator[None]:
+        on_timeout = kwargs["on_timeout"]
+
+        def record_timeout() -> None:
+            on_timeout()
+            overdue.set()
+
+        kwargs["on_timeout"] = record_timeout
+        async with _private_daemon(*args, **kwargs):
+            yield
+
+    paths = _paths(tmp_path)
+    before = set(asyncio.all_tasks())
+    outcome: object
+    with patch("tests.integration.test_live_zenrows_decodo._private_daemon", observed_daemon):
+        task = asyncio.create_task(
+            _run_case(
+                "decodo",
+                "search",
+                {_KEYS["decodo"]: _SECRET},
+                paths,
+                transport=httpx.MockTransport(blocked),
+                budget=0.4,
+            )
+        )
+        try:
+            await asyncio.wait_for(unwinding.wait(), timeout=1)
+            await asyncio.wait_for(overdue.wait(), timeout=1)
+            # The deadline is already a failure while our owned cleanup is still joined.
+            assert not release.is_set() and not task.done()
+        finally:
+            release.set()
+            (outcome,) = await asyncio.gather(task, return_exceptions=True)
+    assert isinstance(outcome, pytest.fail.Exception) and "cleanup_timeout" in str(outcome)
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == "cleanup_timeout" and not report["cleanup"]
+    assert finished.is_set() and report["clients_closed"] and report["socket_removed"]
+    assert not paths.socket_file.exists()
+    assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
 
 
 @pytest.mark.parametrize("slow", [False, True])
