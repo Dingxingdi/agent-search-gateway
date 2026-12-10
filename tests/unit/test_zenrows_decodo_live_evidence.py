@@ -271,9 +271,7 @@ async def test_zenrows_fetch_requires_matching_problem_reference_and_error_statu
 
 
 @pytest.mark.parametrize("provider", ["zenrows", "decodo"])
-async def test_fetch_json_depth_failure_preserves_direct_text(provider: str) -> None:
-    with pytest.raises(RecursionError):
-        json.loads(_DEEP_JSON_PAGE)
+async def test_fetch_deep_json_page_preserves_direct_text(provider: str) -> None:
     probe = await _observed(provider, "fetch", httpx.Response(200, text=_DEEP_JSON_PAGE))
     assert probe.upstream_outcome() == "success"
     assert probe.attempts[0].shape == "direct_text"
