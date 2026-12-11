@@ -299,6 +299,7 @@ async def test_fetch_rejects_confirmed_vendor_representations(code: str, status:
     assert probe.attempts[0].vendor_status == status
 
 
+@pytest.mark.parametrize("depth_limited", [False, True])
 @pytest.mark.parametrize(
     ("status", "reference"),
     [
@@ -309,12 +310,58 @@ async def test_fetch_rejects_confirmed_vendor_representations(code: str, status:
     ],
 )
 async def test_zenrows_fetch_requires_matching_problem_reference_and_error_status(
-    status: int, reference: str
+    status: int, reference: str, depth_limited: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     body = json.dumps({"code": "AUTH004", "status": status, "type": reference})
+    if depth_limited:
+        body = body[:-1] + ',"extra":' + _DEEP_JSON_PAGE + "}"
+        _force_response_depth_limit(monkeypatch, body)
     probe = await _observed("zenrows", "fetch", httpx.Response(200, text=body))
     assert probe.upstream_outcome() == "success"
     assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("problem_position", ["before", "after"])
+@pytest.mark.parametrize("force_limit", [False, True])
+async def test_zenrows_deep_problem_cannot_be_verified(
+    problem_position: str,
+    force_limit: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    problem = json.dumps(
+        {
+            "code": "AUTH004",
+            "status": 402,
+            "type": "https://docs.zenrows.com/api-error-codes#AUTH004",
+        }
+    )[1:-1]
+    extra = '"extra":' + _DEEP_JSON_PAGE
+    fields = [problem, extra] if problem_position == "before" else [extra, problem]
+    body = "{" + ",".join(fields) + "}"
+    if force_limit:
+        _force_response_depth_limit(monkeypatch, body)
+    # The real adapter returns the HTTP 200 body; the independent evidence must
+    # still reject the canonical problem, even when the CLI and store agree.
+    with (
+        patch.object(cli, "run_command", wraps=cli.run_command) as command,
+        pytest.raises(pytest.fail.Exception, match="provider_error"),
+    ):
+        await _run_case(
+            "zenrows",
+            "fetch",
+            {_KEYS["zenrows"]: _SECRET},
+            _paths(tmp_path),
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)),
+        )
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == "provider_error" and report["accepted"] == 0
+    assert report["cli_success"] is True and report["cleanup"] is True
+    assert command.call_args.kwargs["stdout"].getvalue() == body + "\n"
+    attempt = report["attempts"][0]
+    assert attempt["shape"] == "problem_object" and attempt["vendor_status"] == 402
+    assert attempt["body_digest"] is None and attempt["body_chars"] is None
 
 
 @pytest.mark.parametrize("provider", ["zenrows", "decodo"])
@@ -400,15 +447,18 @@ async def test_decodo_probe_preserves_unmarked_deep_json(
     assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
 
 
-async def test_decodo_probe_rejects_undetermined_deep_json(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_fetch_probe_rejects_undetermined_deep_json(
+    provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     body = '{"page":' + _DEEP_JSON_PAGE
     _force_response_depth_limit(monkeypatch, body)
-    probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+    probe = await _observed(provider, "fetch", httpx.Response(200, text=body))
     assert probe.upstream_outcome() == "scrape_decode"
     assert probe.markdown_digest is None
-    assert probe.attempts[0].body_digest is None
+    attempt = probe.attempts[0]
+    assert attempt.shape == "unparsed"
+    assert attempt.body_digest is None and attempt.body_chars is None
 
 
 @pytest.mark.parametrize("status", [403, 202, 200])
@@ -491,6 +541,7 @@ async def test_decodo_unmarked_long_integer_page_preserves_original_text(
     assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
 
 
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
 @pytest.mark.parametrize(
     "body",
     [
@@ -502,8 +553,8 @@ async def test_decodo_unmarked_long_integer_page_preserves_original_text(
         pytest.param("# Example\n", id="markdown"),
     ],
 )
-async def test_decodo_nonobject_page_does_not_require_json_decoding(
-    body: str, monkeypatch: pytest.MonkeyPatch
+async def test_fetch_nonobject_page_does_not_require_json_decoding(
+    provider: str, body: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     original_loads = json.loads
 
@@ -512,7 +563,7 @@ async def test_decodo_nonobject_page_does_not_require_json_decoding(
         return original_loads(text, **kwargs)
 
     monkeypatch.setattr(json, "loads", decode)
-    probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+    probe = await _observed(provider, "fetch", httpx.Response(200, text=body))
     assert probe.upstream_outcome() == "success"
     assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
 
@@ -807,11 +858,15 @@ async def test_private_workflow_evidence(
         pytest.param('{"code":"USD"}', id="ordinary-code"),
         pytest.param('{"code":"AUTH004","status":402}', id="code-and-status"),
         pytest.param(_DEEP_JSON_PAGE, id="deep-json"),
+        pytest.param('{"code":"USD","extra":' + _DEEP_JSON_PAGE + "}", id="deep-object"),
+        pytest.param("[Example](https://example.org)\n" + _DEEP_JSON_PAGE, id="bracket-prose"),
     ],
 )
 async def test_zenrows_json_page_private_workflow_preserves_cli_body(
-    body: str, tmp_path: Path
+    body: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if _DEEP_JSON_PAGE in body:
+        _force_response_depth_limit(monkeypatch, body)
     with patch.object(cli, "run_command", wraps=cli.run_command) as command:
         report = await _run_case(
             "zenrows",

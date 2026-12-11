@@ -338,7 +338,7 @@ class _Probe:
             return
         depth_limited = False
         try:
-            if self.provider == "decodo" and not text.lstrip().startswith("{"):
+            if not text.lstrip().startswith("{"):
                 payload = None
             else:
                 payload = json.loads(text, parse_int=parse_json_integer)
@@ -349,15 +349,13 @@ class _Probe:
             attempt.shape = "unparsed"
             return
         except RecursionError:
-            payload = None
-            if self.provider == "decodo":
-                depth_limited = True
-                try:
-                    payload = shallow_json_projection(text)
-                except ValueError:
-                    attempt.outcome = "scrape_decode"
-                    attempt.shape = "unparsed"
-                    return
+            depth_limited = True
+            try:
+                payload = shallow_json_projection(text)
+            except ValueError:
+                attempt.outcome = "scrape_decode"
+                attempt.shape = "unparsed"
+                return
         if self._zenrows_problem(payload, attempt):
             return
         attempt.shape = "direct_text"
