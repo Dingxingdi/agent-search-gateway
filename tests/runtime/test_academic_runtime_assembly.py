@@ -13,7 +13,7 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from tests.runtime.conftest import configured_capacity
@@ -171,7 +171,7 @@ async def test_valyu_categories_select_independent_members(
                 assert w.rate.next_available_in_seconds() > 0
                 assert a.rate.next_available_in_seconds() == 0
                 assert isinstance(a.adapter, ValyuProvider)
-                assert isinstance(a.adapter._executor, HttpJsonExecutor)
+                assert isinstance(a.adapter._executor, HttpExecutor)
                 assert a.adapter._executor._rate_gate is a.rate
                 reservation = await fetch.try_reserve_fetch()
                 assert reservation is not None

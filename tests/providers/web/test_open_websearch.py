@@ -13,7 +13,7 @@ from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor, ProviderResponseFailure
+from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -205,7 +205,7 @@ async def _search_response(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
             ),
             engines=["bing", "duckduckgo"],
@@ -379,7 +379,7 @@ async def test_search_does_not_retry_unknown_daemon_error(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
             ),
         )
@@ -444,7 +444,7 @@ async def test_search_failure_fixtures_use_executor(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
             ),
         )
@@ -466,7 +466,7 @@ async def test_search_leaves_non_200_error_to_http_executor() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="open_websearch"
             ),
             engines=["bing", "duckduckgo"],
@@ -597,7 +597,7 @@ async def test_fetch_browser_unavailable_is_terminal_and_redacts_details(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
             ),
         )
@@ -631,7 +631,7 @@ async def test_fetch_reports_response_diagnostics(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
             ),
         )
@@ -660,7 +660,7 @@ async def test_connection_refusal_uses_shared_retry_budget(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(max_attempts, 0, 0, 5), provider_name="open_websearch"
             ),
         )
@@ -690,7 +690,7 @@ async def test_fetch_cancellation_propagates() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
             ),
         )
@@ -729,7 +729,7 @@ async def test_fetch_leaves_non_200_error_to_http_executor() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = OpenWebSearchAdapter(
             name="open_websearch",
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="open_websearch"
             ),
             engines=["bing", "duckduckgo"],

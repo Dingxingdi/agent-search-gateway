@@ -49,7 +49,7 @@ from .providers.contracts import (
     WebAdapter,
 )
 from .providers.defaults import build_default_registry
-from .providers.http import HttpJsonExecutor
+from .providers.http import HttpExecutor
 from .providers.llm.anthropic_messages import AnthropicMessagesClient
 from .providers.llm.common import ProtocolLLMClient
 from .providers.llm.gemini_interactions import GeminiInteractionsClient
@@ -171,7 +171,7 @@ class _HTTPAssembly:
         self,
         namespace: str,
         provider: ProviderConfig,
-        create_adapter: Callable[[ResolvedCredential, HttpJsonExecutor], Adapter],
+        create_adapter: Callable[[ResolvedCredential, HttpExecutor], Adapter],
     ) -> tuple[CredentialPool[Adapter], Adapter]:
         error_code = (
             ErrorCode.LLM_STAGE_FAILED if namespace == "llm" else ErrorCode.ALL_PROVIDERS_FAILED
@@ -195,7 +195,7 @@ class _HTTPAssembly:
                     label=f"{namespace} provider {provider.name}",
                 )
             )
-            executor = HttpJsonExecutor(
+            executor = HttpExecutor(
                 client,
                 self.retry,
                 provider_name=provider.name,
@@ -244,7 +244,7 @@ def _vendor_adapter(
 def _web_adapter(
     registration: WebProviderRegistration,
     credential: ResolvedCredential,
-    executor: HttpJsonExecutor,
+    executor: HttpExecutor,
 ) -> WebAdapter:
     kwargs: dict[str, object] = {"name": registration.name, "http_executor": executor}
     if credential.api_key is not None and (
@@ -269,7 +269,7 @@ def _web_adapter(
 
 def _llm_adapter(
     provider: LLMProviderConfig, config: ResolvedConfig
-) -> Callable[[ResolvedCredential, HttpJsonExecutor], PreparedLLMClient]:
+) -> Callable[[ResolvedCredential, HttpExecutor], PreparedLLMClient]:
     factories: dict[tuple[str, str], type[ProtocolLLMClient]] = {
         ("anthropic", "messages"): AnthropicMessagesClient,
         ("gemini", "interactions"): GeminiInteractionsClient,
@@ -280,7 +280,7 @@ def _llm_adapter(
     if factory is None:
         raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported LLM protocol and endpoint")
 
-    def create(credential: ResolvedCredential, executor: HttpJsonExecutor) -> PreparedLLMClient:
+    def create(credential: ResolvedCredential, executor: HttpExecutor) -> PreparedLLMClient:
         api_url = credential.options.get("api_url")
         if not isinstance(api_url, str) or credential.api_key is None:
             raise ConfigFailure(
@@ -302,7 +302,7 @@ def _academic_adapter(
     factory: Callable[..., object],
     label: str,
     credential: ResolvedCredential,
-    executor: HttpJsonExecutor,
+    executor: HttpExecutor,
 ) -> object:
     kwargs: dict[str, object] = {"executor": executor}
     if credential.api_key is not None:
@@ -530,9 +530,7 @@ class Runtime:
             pool, _ = await assembly.build_pool(
                 "academic",
                 provider,
-                cast(
-                    Callable[[ResolvedCredential, HttpJsonExecutor], AcademicSearchProvider], create
-                ),
+                cast(Callable[[ResolvedCredential, HttpExecutor], AcademicSearchProvider], create),
             )
             search.append(PooledAcademicProvider(pool))
         return tuple(search)
@@ -554,7 +552,7 @@ class Runtime:
         pool, _ = await assembly.build_pool(
             "oa",
             provider,
-            cast(Callable[[ResolvedCredential, HttpJsonExecutor], OAResolver], create),
+            cast(Callable[[ResolvedCredential, HttpExecutor], OAResolver], create),
         )
         return PooledOAResolver(pool)
 

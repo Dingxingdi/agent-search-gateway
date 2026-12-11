@@ -21,7 +21,7 @@ from agent_search_gateway.observability import (
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.contracts import KeywordSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
@@ -471,7 +471,7 @@ async def test_concurrent_workflows_isolate_terminal_counts_and_private_rotated_
                 name=name,
                 api_url=f"https://{name}.example.test",
                 secret=credential,
-                http_executor=HttpJsonExecutor(
+                http_executor=HttpExecutor(
                     client,
                     RetryPolicy(3, 0.01, 2, 1),
                     provider_name=name,
@@ -633,9 +633,7 @@ async def test_preview_fault_preserves_keyword_workflow_result_and_error_code(
                 name="tavily",
                 api_url="https://tavily.test",
                 secret=SecretValue("offline"),
-                http_executor=HttpJsonExecutor(
-                    client, RetryPolicy(1, 0, 0, 1), provider_name="tavily"
-                ),
+                http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="tavily"),
             )
             invocation = LLMInvocation("chat", "model")
             stages = make_llm_stages(

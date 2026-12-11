@@ -40,7 +40,7 @@ from agent_search_gateway.providers.contracts import (
     PaperSearchHit,
     URLFetchCandidate,
 )
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
@@ -450,7 +450,7 @@ async def test_fetch_singleflight_cancellation_stops_pending_attempt(
     )
     caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.fetch")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 1, 1, 30),
             provider_name="tavily",
@@ -508,7 +508,7 @@ async def test_cli_waits_for_example_http_retry_budget(
     import httpx
 
     from agent_search_gateway.config import load_toml, resolve_retry_policy
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     paths = RuntimePaths(
         config_file=tmp_path / "config.toml",
@@ -541,7 +541,7 @@ async def test_cli_waits_for_example_http_retry_budget(
         return httpx.Response(200, json={"ok": True})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, policy, provider_name="slow", sleep=advance_time)
+        executor = HttpExecutor(client, policy, provider_name="slow", sleep=advance_time)
 
         async def slow_keyword_search(
             query: str, *, request_id: str, provider: str | None = None
@@ -894,7 +894,7 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
                 search_zone="search",
                 fetch_zone="fetch",
                 secret=SecretValue("[REDACTED_SECRET]"),
-                http_executor=HttpJsonExecutor(
+                http_executor=HttpExecutor(
                     client, RetryPolicy(1, 0, 1, 0), provider_name="brightdata"
                 ),
             )
@@ -902,7 +902,7 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
                 name="scraperapi",
                 api_url="https://scraperapi.example.test",
                 secret=SecretValue("[REDACTED_SECRET]"),
-                http_executor=HttpJsonExecutor(
+                http_executor=HttpExecutor(
                     client, RetryPolicy(1, 0, 1, 0), provider_name="scraperapi"
                 ),
             )
@@ -1017,9 +1017,7 @@ async def test_zhihu_cli_selection_deduplicates_both_branch_urls(
                 name="zhihu",
                 api_url="https://zhihu.example.test",
                 secret=SecretValue("synthetic-zhihu-key"),
-                http_executor=HttpJsonExecutor(
-                    client, RetryPolicy(1, 0, 1, 0), provider_name="zhihu"
-                ),
+                http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="zhihu"),
             )
             providers: list[KeywordSearchProvider] = [zhihu, other]
             runtime = build_acceptance_runtime(paths)
@@ -1115,9 +1113,7 @@ async def test_zhihu_terminal_event_matches_branch_outcomes(
                 name="zhihu",
                 api_url="https://zhihu.example.test",
                 secret=SecretValue("synthetic-zhihu-key"),
-                http_executor=HttpJsonExecutor(
-                    client, RetryPolicy(1, 0, 1, 0), provider_name="zhihu"
-                ),
+                http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="zhihu"),
             )
             runtime = build_acceptance_runtime(paths)
             runtime.search_orchestrator = SearchOrchestrator(
@@ -1235,9 +1231,7 @@ async def test_yuanbao_summary_does_not_skip_url_fetch(tmp_path: Path) -> None:
             name="yuanbao",
             api_url="https://yuanbao.example.test",
             secret=SecretValue("synthetic-yuanbao-key"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(1, 0, 1, 0), provider_name="yuanbao"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="yuanbao"),
         )
         search = SearchOrchestrator(
             keyword_providers=[yuanbao],
@@ -1359,7 +1353,7 @@ class _NewWebWorkflow:
             focus_summary=LLMInvocation("llm", "focus"),
         )
         policy = RetryPolicy(1, 0, 1, 5) if free_mcp else RetryPolicy(1, 0, 1, 0)
-        executor = HttpJsonExecutor(client, policy, provider_name=name)
+        executor = HttpExecutor(client, policy, provider_name=name)
         api_url = f"https://{name}.example.test"
         provider: DoubaoAdapter | YouComAdapter | KeenableAdapter | OpenWebSearchAdapter
         if free_mcp:
@@ -1391,7 +1385,7 @@ class _NewWebWorkflow:
             name="tavily",
             api_url="https://tavily.example.test",
             secret=SecretValue("test-credential"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="tavily"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="tavily"),
         )
         facades = [
             pooled_web(provider, self.capacities[name]),

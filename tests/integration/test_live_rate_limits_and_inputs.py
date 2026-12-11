@@ -29,7 +29,7 @@ from agent_search_gateway.providers.academic.semantic_scholar import SemanticSch
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.agent.antigravity_cli import run_antigravity
 from agent_search_gateway.providers.contracts import AcademicSearchProvider
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.rate_limit import RateGate
 
@@ -239,7 +239,7 @@ async def test_live_academic(provider: str) -> None:
             limits=httpx.Limits(max_connections=None),
             event_hooks={"request": [obs.request], "response": [obs.response]},
         ) as client:
-            executor = HttpJsonExecutor(
+            executor = HttpExecutor(
                 client,
                 _POLICY,
                 provider_name=provider,
@@ -274,7 +274,7 @@ async def test_live_llm_large_input() -> None:
             limits=httpx.Limits(max_connections=None),
             event_hooks={"request": [obs.request], "response": [obs.response]},
         ) as client:
-            executor = HttpJsonExecutor(client, _POLICY, provider_name="live_llm")
+            executor = HttpExecutor(client, _POLICY, provider_name="live_llm")
             llm = OpenAIChatCompletionsClient(
                 name="live_llm",
                 api_url=base.rstrip("/").removesuffix("/v1"),

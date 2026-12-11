@@ -18,7 +18,7 @@ async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -
 
     from agent_search_gateway.config import ResolvedRateWindow
     from agent_search_gateway.models import RetryPolicy
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     clock = ManualClock()
     attempts = 1 if failure in (401, 402, 403) else 3
@@ -52,7 +52,7 @@ async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -
                     transport=httpx.MockTransport(respond),
                 )
             )
-            executor = HttpJsonExecutor(
+            executor = HttpExecutor(
                 client,
                 RetryPolicy(3, 1, 1, 2),
                 provider_name="example",
@@ -64,7 +64,7 @@ async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -
             gates.append(gate)
         pool = CredentialPool("web", "example", members)
 
-        async def request(executor: HttpJsonExecutor) -> object:
+        async def request(executor: HttpExecutor) -> object:
             return await executor.request_json("GET", "", stage="search")
 
         async with asyncio.timeout(2):
@@ -79,7 +79,7 @@ async def test_selection_and_first_http_permit_share_budget_but_retry_has_its_ow
     import httpx
 
     from agent_search_gateway.models import RetryPolicy
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     clock = ManualClock()
     sends: list[float] = []
@@ -97,7 +97,7 @@ async def test_selection_and_first_http_permit_share_budget_but_retry_has_its_ow
     await gate.permit(timeout_seconds=0)
     budget = SelectionBudget(2)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0, 0, 1),
             provider_name="example",
@@ -113,7 +113,7 @@ async def test_selection_and_first_http_permit_share_budget_but_retry_has_its_ow
             sleep=sleep,
         )
 
-        async def fetch(executor: HttpJsonExecutor) -> object:
+        async def fetch(executor: HttpExecutor) -> object:
             assert budget == SelectionBudget(1, 1)
             # Another operation takes the available slot between selection and dispatch.
             await gate.permit(timeout_seconds=0)

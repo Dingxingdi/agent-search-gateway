@@ -38,7 +38,7 @@ from agent_search_gateway.providers.contracts import (
     URLFetchCandidate,
     WebAdapter,
 )
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.pooled import (
@@ -356,7 +356,7 @@ async def test_apify_pool_fallback(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         members: list[CredentialMember[WebAdapter]] = []
         for host in hosts:
-            executor = HttpJsonExecutor(
+            executor = HttpExecutor(
                 http, RetryPolicy(2, 0, 0, 1), provider_name="apify", rate_gate=rates[host]
             )
             adapter = ApifyAdapter(
@@ -442,7 +442,7 @@ async def test_langsearch_pool_falls_back_only_after_member_failure(
                     name="langsearch",
                     api_url=f"https://{host}",
                     secret=SecretValue("fixture"),
-                    http_executor=HttpJsonExecutor(http, retry, provider_name="langsearch"),
+                    http_executor=HttpExecutor(http, retry, provider_name="langsearch"),
                 )
             )
             for host in ("a.test", "b.test")
@@ -494,7 +494,7 @@ async def test_valyu_member_fallback_and_physical_retry(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         members: list[CredentialMember[WebAdapter]] = []
         for host, gate in zip(("first.test", "second.test"), gates, strict=True):
-            executor = HttpJsonExecutor(
+            executor = HttpExecutor(
                 client, RetryPolicy(2, 0.01, 0.02, 1.0), provider_name="valyu", rate_gate=gate
             )
             adapter = ValyuAdapter(
@@ -527,7 +527,7 @@ def _physical_client(
         name=alias,
         api_url=f"https://{host}.example.test",
         secret=SecretValue(f"fixture-{host}"),
-        executor=HttpJsonExecutor(http, policy, provider_name=alias, rate_gate=rate_gate),
+        executor=HttpExecutor(http, policy, provider_name=alias, rate_gate=rate_gate),
         retry_policy=policy,
         request_body_bytes=request_body_bytes,
     )
@@ -759,7 +759,7 @@ async def test_native_fetch_preflight_releases_lease_without_permit_or_fallback(
             name="A",
             api_url="https://a.example.test",
             secret=SecretValue("fixture"),
-            executor=HttpJsonExecutor(http, policy, provider_name="A", rate_gate=rate),
+            executor=HttpExecutor(http, policy, provider_name="A", rate_gate=rate),
             retry_policy=policy,
         )
         primary = CredentialPool[PreparedLLMClient](

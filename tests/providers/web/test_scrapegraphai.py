@@ -5,7 +5,7 @@ from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.scrapegraphai import ScrapeGraphAIAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -134,7 +134,7 @@ async def test_scrapegraphai_selects_only_known_error_fields(
             name="scrapegraphai",
             api_url="https://scrapegraph.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="scrapegraphai", logger=logger
             ),
         )

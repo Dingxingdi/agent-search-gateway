@@ -5,7 +5,7 @@ import pytest
 
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.url_normalization import normalize_url
 
@@ -24,7 +24,7 @@ async def test_live_parallel_search_response_shape() -> None:
         pytest.skip(f"{_PARALLEL_ENV} is not set")
 
     async with httpx.AsyncClient(limits=httpx.Limits(max_connections=None)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             _POLICY,
             provider_name="parallel",
@@ -51,7 +51,7 @@ async def test_live_parallel_extract_response_shape() -> None:
         pytest.skip(f"{_PARALLEL_ENV} is not set")
 
     async with httpx.AsyncClient(limits=httpx.Limits(max_connections=None)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             _POLICY,
             provider_name="parallel",

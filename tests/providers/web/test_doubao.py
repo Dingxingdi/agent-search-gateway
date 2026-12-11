@@ -13,7 +13,7 @@ from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor, ProviderResponseFailure
+from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -59,7 +59,7 @@ async def test_falsey_metadata_errors_are_terminal_with_safe_diagnostics(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="doubao", logger=logger
         )
         adapter = DoubaoAdapter(
@@ -97,7 +97,7 @@ async def test_absent_or_null_metadata_error_preserves_success(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="doubao", logger=logger
         )
         adapter = DoubaoAdapter(
@@ -218,7 +218,7 @@ async def test_search_retries_documented_business_codes(error: dict[str, object]
         return httpx.Response(200, json=_fixture("search_success.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
         adapter = DoubaoAdapter(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
@@ -259,7 +259,7 @@ async def test_search_does_not_retry_permanent_or_unknown_business_error(error: 
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
         adapter = DoubaoAdapter(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
@@ -290,7 +290,7 @@ async def test_search_emits_safe_response_diagnostics(
             lambda _request: httpx.Response(200, json=_fixture(fixture_name))
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="doubao", logger=logger
         )
         adapter = DoubaoAdapter(
@@ -390,7 +390,7 @@ async def test_fetch_rejects_failed_origin_status(status_code: int) -> None:
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
         adapter = DoubaoAdapter(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
@@ -460,7 +460,7 @@ async def test_fetch_retries_documented_temporary_errors(error: dict[str, object
         return httpx.Response(200, json=_fixture("fetch_success.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
         adapter = DoubaoAdapter(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
@@ -488,7 +488,7 @@ async def test_fetch_rejects_subscription_key_error_without_retry(error: dict[st
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
         adapter = DoubaoAdapter(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
@@ -512,7 +512,7 @@ async def test_fetch_business_retries_share_http_attempt_budget() -> None:
         return httpx.Response(200, json={"ResponseMetadata": {"Error": {"Code": "10502"}}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
         adapter = DoubaoAdapter(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
@@ -589,7 +589,7 @@ async def test_fetch_response_diagnostics_match_parser(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="doubao", logger=logger
         )
         adapter = DoubaoAdapter(
@@ -646,7 +646,7 @@ async def test_fetch_does_not_retry_unknown_business_errors(error: object) -> No
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="doubao", logger=logger
         )
         adapter = DoubaoAdapter(
@@ -679,7 +679,7 @@ async def test_fetch_invalid_json_uses_shared_decode_failure() -> None:
         return httpx.Response(200, text="PRIVATE_INVALID_JSON")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="doubao", logger=logger
         )
         adapter = DoubaoAdapter(
@@ -701,7 +701,7 @@ async def test_fetch_propagates_cancellation_without_retry() -> None:
         raise asyncio.CancelledError
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
         adapter = DoubaoAdapter(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )

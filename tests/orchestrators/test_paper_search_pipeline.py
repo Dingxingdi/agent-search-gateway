@@ -367,7 +367,7 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
     from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
     from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
     from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
     from agent_search_gateway.rate_limit import RateGate
 
     caplog.set_level(logging.DEBUG)
@@ -404,8 +404,8 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
 
-        def executor(name: str) -> HttpJsonExecutor:
-            return HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name)
+        def executor(name: str) -> HttpExecutor:
+            return HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name)
 
         providers: list[object] = [
             CrossrefProvider(executor("crossref"), api_url="https://crossref.test"),
@@ -422,7 +422,7 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
             SemanticScholarProvider(executor("semantic_scholar"), api_url="https://semantic.test"),
         ]
         resolver = UnpaywallResolver(
-            HttpJsonExecutor(
+            HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 0.02), provider_name="unpaywall", rate_gate=gate
             ),
             contact_email=SecretValue("offline@example.test"),
@@ -474,7 +474,7 @@ async def test_oa_outage_keeps_paper_search_completion_and_all_papers(
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
     from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     provider = FakeAcademicSearchProvider(
@@ -493,7 +493,7 @@ async def test_oa_outage_keeps_paper_search_completion_and_all_papers(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         resolver = UnpaywallResolver(
-            HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="unpaywall"),
+            HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="unpaywall"),
             contact_email=SecretValue("PRIVATE_EMAIL@example.test"),
         )
         target = await _orchestrator(tmp_path, [provider], resolver=resolver).paper_search(

@@ -18,7 +18,7 @@ from ...observability import SecretValue, log_event
 from ...retry import retry_async
 from ..contracts import ChatMessage
 from ..diagnostics import best_effort_diagnostics, diagnostic_fields_from_failure
-from ..http import HttpJsonExecutor
+from ..http import HttpExecutor
 
 _Result = TypeVar("_Result")
 
@@ -34,7 +34,7 @@ class ProtocolLLMClient(ABC):
         name: str,
         api_url: str,
         secret: SecretValue,
-        executor: HttpJsonExecutor,
+        executor: HttpExecutor,
         retry_policy: RetryPolicy,
         request_body_bytes: int = ResolvedInputLimits().llm_request_body_bytes,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,

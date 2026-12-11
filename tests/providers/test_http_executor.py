@@ -12,7 +12,7 @@ from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.http import (
-    HttpJsonExecutor,
+    HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
@@ -48,7 +48,7 @@ async def test_client_redirect_setting_cannot_bypass_rate_gate_and_preview() -> 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), follow_redirects=True
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0, 0, 0.1),
             provider_name="test",
@@ -107,7 +107,7 @@ async def test_preview_logging_time_is_excluded_from_http_attempt_elapsed(mode: 
         return {}
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0, 0, 1),
             provider_name="test",
@@ -164,9 +164,7 @@ async def test_http_preview_pairs_each_retry_with_its_own_response() -> None:
         return httpx.Response(429 if len(bodies) == 1 else 200, json={"round": len(bodies)})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
-            client, RetryPolicy(2, 0, 0, 1), provider_name="web", logger=logger
-        )
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="web", logger=logger)
         with bind_request_id("01ab23cd"):
             assert await executor.request_json(
                 "POST",
@@ -250,9 +248,7 @@ async def test_get_preview_covers_each_terminal_transport_outcome(mode: str) -> 
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
-            client, RetryPolicy(1, 0, 0, 1), provider_name="web", logger=logger
-        )
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="web", logger=logger)
         url = "https://example.test/path"
         if mode == "text":
             assert await executor.request_text("GET", url, stage="search") == "visible"
@@ -324,7 +320,7 @@ async def test_one_hundred_attempts_pair_responses_without_stale_content() -> No
         return httpx.Response(200 if count == 100 else 429, text=f"visible-{count}")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(100, 0, 0, 1), provider_name="web", logger=logger, sleep=_no_sleep
         )
         assert (
@@ -351,7 +347,7 @@ async def test_retry_rate_timeout_has_only_the_first_real_send_preview() -> None
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(429, text="first"))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0, 0, 0.5),
             provider_name="web",
@@ -393,9 +389,7 @@ async def test_preview_helper_failure_keeps_original_http_outcome(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: httpx.Response(status, text="ok"))
     ) as client:
-        executor = HttpJsonExecutor(
-            client, RetryPolicy(1, 0, 0, 1), provider_name="web", logger=logger
-        )
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="web", logger=logger)
         if status == 200:
             assert await executor.request_text("GET", "https://example.test", stage="fetch") == "ok"
         else:
@@ -414,7 +408,7 @@ async def test_prepared_and_ordinary_json_bodies_are_mutually_exclusive() -> Non
         return httpx.Response(200, json={})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="test")
         with pytest.raises(ValueError, match="json_body.*prepared_body"):
             await executor.request_json(
                 "POST",
@@ -437,7 +431,7 @@ async def test_prepared_json_is_sent_verbatim_with_json_content_type_for_text_re
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), headers={"content-type": "text/plain"}
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="test")
         assert (
             await executor.request_text(
                 "POST",
@@ -461,7 +455,7 @@ async def test_invalid_json_request_consumes_no_rate_permit() -> None:
         pytest.fail("invalid JSON should fail before sending")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 1), provider_name="test", rate_gate=gate
         )
         with pytest.raises(TypeError):
@@ -486,7 +480,7 @@ async def test_rate_wait_timeout_is_terminal_without_an_http_attempt(
 
     caplog.set_level(logging.DEBUG)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 0.5), provider_name="test", rate_gate=gate
         )
         task = asyncio.create_task(
@@ -537,7 +531,7 @@ async def test_rate_policy_spaces_dispatches_after_slow_attempt_logging(
     logger.addHandler(SlowFirstWrite())
     gate = RateGate(policy, monotonic=clock.monotonic, sleep=clock.sleep)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 2), provider_name="test", rate_gate=gate, logger=logger
         )
         await executor.request_json("GET", "https://example.test", stage="search")
@@ -585,7 +579,7 @@ async def test_rate_wait_ends_before_network_timer_and_dynamic_headers(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), headers={"X-Client": "default"}
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0, 0, 2),
             provider_name="test",
@@ -659,7 +653,7 @@ async def test_every_http_retry_reserves_a_rate_permit(failure: str) -> None:
         return None
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 5), provider_name="test", rate_gate=gate, sleep=clock.sleep
         )
         task = asyncio.create_task(
@@ -699,7 +693,7 @@ async def test_rate_permit_cancellation_counts_only_dispatched_attempts(phase: s
         return httpx.Response(200)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="test", rate_gate=gate
         )
         task = asyncio.create_task(
@@ -765,7 +759,7 @@ async def test_retry_after_logs_actual_delay_and_source(
 
     logger, stream = structured_test_logger("tests.http.retry-delay-source")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -814,7 +808,7 @@ async def test_large_finite_retry_after_keeps_retry_event() -> None:
 
     logger, stream = structured_test_logger("tests.http.large-retry-delay")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -851,7 +845,7 @@ async def test_retry_after_exhaustion_uses_one_attempt_budget(
 
     logger, stream = structured_test_logger("tests.http.retry-after-exhaustion")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -888,7 +882,7 @@ async def test_retry_after_does_not_expand_retryable_failures(status: int) -> No
 
     logger, stream = structured_test_logger("tests.http.retry-after-terminal")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -933,7 +927,7 @@ async def test_retry_after_cancellation_propagates_without_later_request(phase: 
 
     logger, stream = structured_test_logger("tests.http.retry-after-cancellation")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -976,7 +970,7 @@ async def test_retry_after_http_date_uses_fixed_clock(monkeypatch: pytest.Monkey
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0.25, 2.0, 30.0), provider_name="fake", sleep=sleep
         )
         result = await executor.request_json(
@@ -1016,7 +1010,7 @@ async def test_malformed_retry_after_date_falls_back_to_backoff(
 
     logger, stream = structured_test_logger("tests.http.malformed-retry-date")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1055,7 +1049,7 @@ async def test_retry_after_past_date_is_zero(monkeypatch: pytest.MonkeyPatch) ->
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0.25, 2.0, 30.0), provider_name="fake", sleep=sleep
         )
         result = await executor.request_json(
@@ -1125,7 +1119,7 @@ async def test_retry_after_delta_seconds_overrides_backoff() -> None:
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1169,7 +1163,7 @@ async def test_retry_after_delta_seconds_uses_exact_server_delay(
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, base_delay, 2.0, 30.0),
             provider_name="fake",
@@ -1219,7 +1213,7 @@ async def test_invalid_retry_after_falls_back_to_backoff(retry_after: str | None
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1257,7 +1251,7 @@ async def test_every_received_response_has_bounded_diagnostics() -> None:
 
     logger, stream = structured_test_logger("tests.http.response-diagnostics")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1300,7 +1294,7 @@ async def test_response_diagnostics_cover_accepted_success_statuses(mode: str, s
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: response)
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0.25, 2.0, 30.0), provider_name="fake", logger=logger
         )
         request = executor.request_json if mode == "json" else executor.request_text
@@ -1332,7 +1326,7 @@ async def test_http_status_exhaustion_carries_last_response_diagnostics() -> Non
 
     logger, stream = structured_test_logger("tests.http.last-status-diagnostics")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1398,7 +1392,7 @@ async def test_http_status_overrides_successful_content_diagnostics(
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0.25, 2.0, 30.0), provider_name=provider, sleep=sleep
         )
         request = executor.request_json if provider == "json" else executor.request_text
@@ -1469,7 +1463,7 @@ async def test_transport_failure_does_not_inherit_response_metadata(first_respon
 
     logger, stream = structured_test_logger("tests.http.no-stale-response")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1508,7 +1502,7 @@ async def test_json_decode_failure_carries_response_diagnostics_without_retry() 
 
     logger, stream = structured_test_logger("tests.http.decode-diagnostics")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1555,7 +1549,7 @@ async def test_response_diagnostic_callback_renders_only_bounded_selected_fields
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: response)
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1609,7 +1603,7 @@ async def test_inspector_failure_merges_response_diagnostics_despite_callback_er
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: response)
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1679,7 +1673,7 @@ async def test_diagnostic_callback_cannot_override_context_or_transport(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: response)
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1741,7 +1735,7 @@ async def test_status_retry_and_final_failure_keep_each_attempt_diagnostics() ->
 
     logger, stream = structured_test_logger("tests.http.retry-diagnostics")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1788,7 +1782,7 @@ async def test_diagnostic_callback_error_cannot_change_success(mode: str) -> Non
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: response)
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1820,7 +1814,7 @@ async def test_callback_cancellation_propagates_after_received_response(mode: st
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"ok": True}))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1855,7 +1849,7 @@ async def test_diagnostic_callback_error_does_not_swallow_raised_business_inspec
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1892,7 +1886,7 @@ async def test_sink_failure_does_not_change_http_retry_or_payload() -> None:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: responses.pop(0))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -1921,7 +1915,7 @@ async def test_large_unknown_payloads_do_not_invent_upstream_errors(mode: str) -
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: response)
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0.25, 2.0, 30.0), provider_name="fake", logger=logger
         )
         request = executor.request_json if mode == "json" else executor.request_text
@@ -1964,7 +1958,7 @@ async def test_reused_inspector_failure_does_not_retain_earlier_callback_fields(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: responses.pop(0))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -2007,7 +2001,7 @@ async def test_terminal_inspector_diagnostics_are_isolated_across_calls() -> Non
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0.25, 2.0, 30.0), provider_name="fake", logger=logger
         )
         for code in ("FIRST_CALL", None):
@@ -2055,7 +2049,7 @@ async def test_json_response_inspector_runs_before_decode() -> None:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: response)
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0.25, 2.0, 30.0), provider_name="fake", sleep=_no_sleep
         )
         result = await executor.request_json(
@@ -2086,7 +2080,7 @@ async def test_json_response_failure_preempts_invalid_json() -> None:
 
     logger, stream = structured_test_logger("tests.http.inspected-failure")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -2136,7 +2130,7 @@ async def test_json_response_failure_retries_only_when_marked_retryable(retryabl
 
     logger, stream = structured_test_logger("tests.http.inspected-retry")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -2196,7 +2190,7 @@ async def test_json_response_failures_share_http_attempt_budget() -> None:
         sleeps.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 37.0),
             provider_name="fake",
@@ -2240,7 +2234,7 @@ async def test_json_response_inspection_is_per_call() -> None:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: responses.pop(0))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -2312,7 +2306,7 @@ async def test_provider_diagnostics_cannot_override_http_event_fields(retryable:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -2378,7 +2372,7 @@ async def test_http_inspection_preserves_cancellation(origin: str) -> None:
 
     logger, stream = structured_test_logger("tests.http.inspection-cancellation")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="fake",
@@ -2423,7 +2417,7 @@ async def test_http_executor_retries_retryable_status_and_hides_sensitive_payloa
     logger.addHandler(handler_stream)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2470,7 +2464,7 @@ async def test_request_text_returns_body_without_json_decode_or_payload_logging(
         return httpx.Response(200, text=body, request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2514,7 +2508,7 @@ async def test_http_executor_request_text_retries_retryable_statuses() -> None:
 
     logger, stream = structured_test_logger("tests.http.text-retry-status")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2550,7 +2544,7 @@ async def test_http_executor_request_text_maps_non_retryable_status_without_retr
 
     logger, stream = structured_test_logger("tests.http.text-terminal-status")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2585,7 +2579,7 @@ async def test_http_executor_request_text_retries_transport_failure() -> None:
 
     logger, stream = structured_test_logger("tests.http.text-transport")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2614,7 +2608,7 @@ async def test_http_executor_request_text_redacts_userinfo_query_and_fragment() 
         return httpx.Response(200, text="ok", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2638,7 +2632,7 @@ async def test_http_executor_request_text_allows_empty_success_body() -> None:
         return httpx.Response(200, text="", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2669,7 +2663,7 @@ async def test_http_executor_classifies_invalid_json_as_protocol_failure_without
 
     logger, stream = structured_test_logger("tests.http.invalid-json")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2706,7 +2700,7 @@ async def test_http_executor_maps_non_retryable_http_error_to_execution_failure(
 
     logger, stream = structured_test_logger("tests.http.terminal-status")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2740,7 +2734,7 @@ async def test_http_executor_classifies_redirect_as_status_failure_before_json_d
 
     logger, stream = structured_test_logger("tests.http.redirect-status")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2770,7 +2764,7 @@ async def test_http_executor_terminal_transport_failure_includes_elapsed_time() 
 
     logger, stream = structured_test_logger("tests.http.terminal-transport")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2803,7 +2797,7 @@ async def test_http_executor_logs_transport_retry_without_exception_or_payload_t
 
     logger, stream = structured_test_logger("tests.http.transport")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2840,7 +2834,7 @@ async def test_http_executor_passes_query_params_without_logging_values() -> Non
 
     logger, stream = structured_test_logger("tests.http.params")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2875,7 +2869,7 @@ async def test_http_executor_text_mode_retries_without_json_decoding() -> None:
 
     logger, stream = structured_test_logger("tests.http.text")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2900,7 +2894,7 @@ async def test_http_executor_status_failure_carries_terminal_status_code() -> No
         return httpx.Response(404, text="DO_NOT_EXPOSE_BODY", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -2945,7 +2939,7 @@ async def test_http_executor_logs_safe_transport_subtypes(
 
     logger, stream = structured_test_logger("tests.http.transport-subtypes")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -3020,7 +3014,7 @@ async def test_http_status_failures_do_not_claim_a_transport_subtype(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(status, request=request))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.01, 0.02, 1.0),
             provider_name="fake",
@@ -3049,7 +3043,7 @@ async def test_request_text_preserves_explicit_business_diagnostics_and_actual_b
             )
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="xml")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="xml")
 
         def diagnostics(response: httpx.Response) -> dict[str, object]:
             return {
@@ -3097,7 +3091,7 @@ async def test_request_text_diagnostic_error_preserves_default_classification(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, text="PRIVATE_BODY"))
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="text")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="text")
         assert (
             await executor.request_text(
                 "GET", "https://text.example.test", stage="fetch", response_diagnostics=broken
@@ -3127,7 +3121,7 @@ async def test_retry_uses_a_fresh_rate_budget_after_the_scoped_first_attempt(
         return httpx.Response(503 if len(sends) == 1 else 200, text="body")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 0.5), provider_name="test", rate_gate=gate
         )
 
@@ -3165,7 +3159,7 @@ async def test_zero_remaining_first_attempt_budget_rejects_a_contended_permit_im
         return httpx.Response(200, text="body")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 0.5), provider_name="test", rate_gate=gate
         )
         with initial_rate_budget(gate, SelectionBudget(0, 0.5)):

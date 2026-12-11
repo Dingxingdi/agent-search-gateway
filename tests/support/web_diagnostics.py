@@ -17,10 +17,10 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.contracts import URLFetchCandidate, URLFetchProvider
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.url_normalization import normalize_url
 
-FetchAdapterFactory = Callable[[HttpJsonExecutor], URLFetchProvider]
+FetchAdapterFactory = Callable[[HttpExecutor], URLFetchProvider]
 
 
 @asynccontextmanager
@@ -33,7 +33,7 @@ async def _diagnostic_adapter(
     caplog.set_level(logging.DEBUG)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
         yield make_adapter(
-            HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider_name)
+            HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider_name)
         )
 
 

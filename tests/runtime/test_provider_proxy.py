@@ -27,7 +27,7 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
@@ -298,7 +298,7 @@ def _mixed_config() -> ResolvedConfig:
     )
 
 
-def _mixed_executors(runtime: Runtime) -> dict[str, HttpJsonExecutor]:
+def _mixed_executors(runtime: Runtime) -> dict[str, HttpExecutor]:
     zhihu, firecrawl = runtime.web_search_providers
     (arxiv,) = runtime.academic_search_providers
     zhihu, firecrawl = only_member(zhihu).adapter, only_member(firecrawl).adapter
@@ -309,10 +309,10 @@ def _mixed_executors(runtime: Runtime) -> dict[str, HttpJsonExecutor]:
     assert isinstance(arxiv, ArxivProvider)
     assert isinstance(resolver, UnpaywallResolver)
     executors = {
-        "web:zhihu": cast(HttpJsonExecutor, zhihu._http),
-        "web:firecrawl": cast(HttpJsonExecutor, firecrawl._http),
-        "academic:arxiv": cast(HttpJsonExecutor, arxiv._executor),
-        "oa:unpaywall": cast(HttpJsonExecutor, resolver._executor),
+        "web:zhihu": cast(HttpExecutor, zhihu._http),
+        "web:firecrawl": cast(HttpExecutor, firecrawl._http),
+        "academic:arxiv": cast(HttpExecutor, arxiv._executor),
+        "oa:unpaywall": cast(HttpExecutor, resolver._executor),
     }
     for name, client in runtime.llm_clients.items():
         client = only_member(client).adapter

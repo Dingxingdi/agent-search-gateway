@@ -11,7 +11,7 @@ from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, KeywordSearchProvider
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web import yuanbao
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter, _response_diagnostics
 from tests.support.http import RecordingJsonExecutor
@@ -38,9 +38,7 @@ async def test_yuanbao_search_uses_service_key_and_maps_pages() -> None:
         adapter = registration.factory(
             name="yuanbao",
             secret=SecretValue("service-key"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(1, 0, 0, 5), provider_name="yuanbao"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="yuanbao"),
         )
         assert isinstance(adapter, KeywordSearchProvider)
         hits = await adapter.search(query)
@@ -140,9 +138,7 @@ async def test_yuanbao_business_error_precedes_pages_validation(
         adapter = YuanbaoAdapter(
             name="yuanbao",
             secret=SecretValue("service-key"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(3, 0, 0, 5), provider_name="yuanbao"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="yuanbao"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.search("query")
@@ -304,9 +300,7 @@ async def test_yuanbao_keeps_valid_pages_and_counts_rejections(
         adapter = YuanbaoAdapter(
             name="yuanbao",
             secret=SecretValue("synthetic-yuanbao-key"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(3, 0, 0, 5), provider_name="yuanbao"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="yuanbao"),
         )
         hits = await adapter.search("query")
 
@@ -369,7 +363,7 @@ async def test_yuanbao_success_logs_omit_query_pages_and_request_id(
         adapter = YuanbaoAdapter(
             name="yuanbao",
             secret=credential,
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="yuanbao", logger=logger
             ),
         )
@@ -416,7 +410,7 @@ async def test_yuanbao_error_logs_bound_and_redact_selected_vendor_fields() -> N
         adapter = YuanbaoAdapter(
             name="yuanbao",
             secret=credential,
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="yuanbao", logger=logger
             ),
         )
@@ -463,9 +457,7 @@ async def test_yuanbao_diagnostic_callback_failure_does_not_change_success(
         adapter = YuanbaoAdapter(
             name="yuanbao",
             secret=SecretValue("synthetic-yuanbao-callback-key"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(3, 0, 0, 5), provider_name="yuanbao"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="yuanbao"),
         )
         assert await adapter.search("query") == []
 
@@ -508,7 +500,7 @@ async def test_yuanbao_http_429_retries_only_through_shared_executor(
         adapter = YuanbaoAdapter(
             name="yuanbao",
             secret=SecretValue("synthetic-yuanbao-retry-key"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0.1, 1, 5), provider_name="yuanbao", sleep=sleep
             ),
         )

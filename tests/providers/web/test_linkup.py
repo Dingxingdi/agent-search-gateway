@@ -8,7 +8,7 @@ from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.linkup import LinkupAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -93,7 +93,7 @@ async def test_linkup_counts_malformed_name_and_content_without_logging_them(
             name="linkup",
             api_url="https://linkup.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="linkup", logger=logger
             ),
         )

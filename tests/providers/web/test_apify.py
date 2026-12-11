@@ -13,7 +13,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFai
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
@@ -230,7 +230,7 @@ async def _http_attempts(
         return response
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 1), provider_name="apify", logger=logger
         )
         yield _adapter(executor), urls, stream

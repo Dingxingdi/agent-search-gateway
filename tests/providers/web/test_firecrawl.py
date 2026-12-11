@@ -16,7 +16,7 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -299,9 +299,7 @@ async def test_firecrawl_search_failure_carries_selected_safe_diagnostics(
             name="firecrawl",
             api_url="https://fire.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(1, 0, 0, 5), provider_name="firecrawl"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="firecrawl"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.search("query")
@@ -533,7 +531,7 @@ async def test_firecrawl_preserves_executor_failure_contracts(
             name="firecrawl",
             api_url="https://fire.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="firecrawl", sleep=sleep
             ),
         )
@@ -578,7 +576,7 @@ async def test_firecrawl_retry_after_is_handled_only_by_executor(stage: str) -> 
             name="firecrawl",
             api_url="https://fire.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client,
                 RetryPolicy(3, 0, 0, 5),
                 provider_name="firecrawl",

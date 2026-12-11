@@ -31,7 +31,7 @@ from agent_search_gateway.models import (
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.contracts import AgentTextRunner, ChatMessage
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
@@ -493,7 +493,7 @@ async def test_shared_limits_gate_cli_stdio_and_http(
     for name, factory in (
         ("make_rate_gate", make_rate_gate),
         ("CredentialPool", CredentialPool),
-        ("HttpJsonExecutor", HttpJsonExecutor),
+        ("HttpExecutor", HttpExecutor),
     ):
         monkeypatch.setattr(
             runtime_module, name, partial(factory, monotonic=clock.monotonic, sleep=window_sleep)

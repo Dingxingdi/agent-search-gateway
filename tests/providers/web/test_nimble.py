@@ -14,7 +14,7 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web import nimble
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
@@ -177,7 +177,7 @@ async def test_nimble_search_classifies_http_response(
     caplog.set_level(logging.DEBUG)
     transport, requests = recording_response_transport(status, body)
     async with httpx.AsyncClient(transport=transport) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="nimble")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="nimble")
         if code is None:
             assert await _adapter(executor).search("query") == []
         else:
@@ -205,7 +205,7 @@ async def test_nimble_search_diagnostic_exception_preserves_success(
     url = "https://example.test/"
     response = httpx.Response(200, json={"results": [{"url": url}]})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
         assert await _adapter(executor).search("query") == [KeywordSearchHit(url, "", "")]
 
 
@@ -222,7 +222,7 @@ async def test_nimble_search_keeps_unselected_text_out_of_diagnostics(
     }
     response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
         assert await _adapter(executor).search("PRIVATE_QUERY") == [
             KeywordSearchHit("https://example.test/", "PRIVATE_TITLE", "")
         ]
@@ -264,9 +264,7 @@ async def test_nimble_fetch_diagnostic_exception_preserves_success(
     monkeypatch.setattr(nimble, "fetch_response_diagnostics", unavailable)
     response = httpx.Response(200, content=_EXTRACT_FIXTURE.read_bytes())
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        adapter = _adapter(
-            HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
-        )
+        adapter = _adapter(HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble"))
         assert (await adapter.fetch(_TARGET)).content == "# Guide\n\n  Example code.\n"
 
 
@@ -278,9 +276,7 @@ async def test_nimble_fetch_propagates_exhausted_transport_failure() -> None:
         raise httpx.ConnectError("unavailable", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(disconnected)) as client:
-        adapter = _adapter(
-            HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="nimble")
-        )
+        adapter = _adapter(HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="nimble"))
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.fetch(_TARGET)
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
@@ -311,9 +307,7 @@ async def test_nimble_fetch_classifies_http_response(
         body = _EXTRACT_FIXTURE.read_bytes()
     response = httpx.Response(status, content=body)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        adapter = _adapter(
-            HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
-        )
+        adapter = _adapter(HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble"))
         if code is None:
             assert (await adapter.fetch(_TARGET)).content == "# Guide\n\n  Example code.\n"
         else:

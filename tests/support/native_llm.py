@@ -19,7 +19,7 @@ from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import ChatMessage, PreparedLLMClient
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
 from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.rate_limit import RateGate
@@ -61,7 +61,7 @@ class NativeContract:
                 name="proxy",
                 api_url="https://llm.test" + slash,
                 secret=secret or SecretValue("fixture"),
-                executor=HttpJsonExecutor(
+                executor=HttpExecutor(
                     http_client,
                     policy,
                     provider_name="proxy",

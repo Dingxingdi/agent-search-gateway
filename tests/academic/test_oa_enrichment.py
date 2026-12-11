@@ -12,7 +12,7 @@ from agent_search_gateway.models import OAResolution, PaperIdentifiers, PaperRec
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.contracts import PaperSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
@@ -150,7 +150,7 @@ async def test_oa_rate_wait_timeout_retains_paper_and_logs_safe_reason(
     caplog.set_level(logging.DEBUG)
     async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
         resolver = UnpaywallResolver(
-            HttpJsonExecutor(
+            HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 0.5), provider_name="unpaywall", rate_gate=gate
             ),
             contact_email=SecretValue("user@example.test"),
@@ -229,7 +229,7 @@ async def test_oa_no_match_and_outage_have_distinct_terminal_diagnostics(
     with caplog.at_level(logging.DEBUG):
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             resolver = UnpaywallResolver(
-                HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="unpaywall"),
+                HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="unpaywall"),
                 contact_email=SecretValue("PRIVATE_EMAIL@example.test"),
             )
             enriched = await enrich_paper_records([original, original], resolver)

@@ -9,7 +9,7 @@ import pytest
 
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 
 
 @asynccontextmanager
@@ -18,12 +18,12 @@ async def academic_response(
     *,
     payload: object = None,
     response: httpx.Response | None = None,
-) -> AsyncIterator[HttpJsonExecutor]:
+) -> AsyncIterator[HttpExecutor]:
     """Exercise adapters through the production executor with a single offline response."""
     if response is None:
         response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        yield HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        yield HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
 
 
 def candidate_case(

@@ -20,7 +20,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.providers.contracts import PreparedLLMClient
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
@@ -546,7 +546,7 @@ async def test_first_http_permit_race_uses_remaining_budget_in_reserved_task(
         return httpx.Response(200, text="accepted")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             http,
             RetryPolicy(2, 0, 0, 2),
             provider_name="A",

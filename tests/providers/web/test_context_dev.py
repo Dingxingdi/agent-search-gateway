@@ -14,7 +14,7 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web import context_dev
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
@@ -154,7 +154,7 @@ async def test_context_dev_search_rejects_explicit_business_error(
     }
     response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         with pytest.raises(ExecutionFailure) as caught:
             await _adapter(executor).search("PRIVATE_QUERY")
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
@@ -196,7 +196,7 @@ async def test_context_dev_search_classifies_http_response(
     caplog.set_level(logging.DEBUG)
     response = httpx.Response(status, content=body)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         if code is None:
             assert await _adapter(executor).search("q") == []
         else:
@@ -225,7 +225,7 @@ async def test_context_dev_search_diagnostic_exception_preserves_success(
     url = "https://example.test/"
     response = httpx.Response(200, json={"results": [{"url": url}]})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         assert await _adapter(executor).search("q") == [KeywordSearchHit(url, "", "")]
 
 
@@ -238,7 +238,7 @@ async def test_context_dev_search_diagnostic_exception_preserves_business_failur
     monkeypatch.setattr(context_dev, "_error_fields", unavailable)
     response = httpx.Response(200, json={"error_code": "INVALID_INPUT", "message": "wrong input"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         with pytest.raises(ExecutionFailure) as caught:
             await _adapter(executor).search("q")
     assert caught.value.message == "context_dev/search: provider reported failure"
@@ -431,7 +431,7 @@ async def test_context_dev_fetch_classifies_http_response(
         status, content=body if body is not None else _SCRAPE_FIXTURE.read_bytes()
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         if code is None:
             assert (
                 await _adapter(executor).fetch(_TARGET)
@@ -478,7 +478,7 @@ async def test_context_dev_fetch_diagnostic_exception_preserves_outcome(
         monkeypatch.setattr(context_dev, "fetch_response_diagnostics", unavailable)
     response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         if invalid:
             with pytest.raises(ExecutionFailure) as caught:
                 await _adapter(executor).fetch(_TARGET)
@@ -500,7 +500,7 @@ async def test_context_dev_fetch_leaves_retry_to_http_executor() -> None:
         raise httpx.ConnectError("temporarily unavailable", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(unavailable)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="context_dev")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="context_dev")
         with pytest.raises(ExecutionFailure) as caught:
             await _adapter(executor).fetch(_TARGET)
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED

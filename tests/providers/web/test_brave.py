@@ -8,7 +8,7 @@ import pytest
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.brave import BraveAdapter
 from tests.support.http import RecordingJsonExecutor
 
@@ -67,7 +67,7 @@ async def test_brave_empty_branches_report_zero_candidates_without_invented_erro
             name="brave",
             api_url="https://brave.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brave"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brave"),
         )
         assert await adapter.search("query") == []
     summaries = [

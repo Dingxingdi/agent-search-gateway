@@ -14,7 +14,7 @@ from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, KeywordSearchProvider
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web import zhihu
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.rate_limit import RateGate
@@ -61,7 +61,7 @@ async def test_zhihu_search_combines_both_official_endpoints(
         adapter = registration.factory(
             name="zhihu",
             secret=SecretValue("access-secret"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         assert isinstance(adapter, KeywordSearchProvider)
         hits = await adapter.search(query)
@@ -113,7 +113,7 @@ async def test_zhihu_rate_gate_spaces_branches_and_refreshes_queued_timestamp(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu", rate_gate=gate
             ),
         )
@@ -147,7 +147,7 @@ async def test_zhihu_starts_both_branches_before_either_finishes() -> None:
         adapter = registration.factory(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         assert isinstance(adapter, KeywordSearchProvider)
         search = asyncio.create_task(adapter.search("query"))
@@ -262,7 +262,7 @@ async def test_zhihu_caller_cancellation_awaits_asynchronous_branch_cleanup(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
         search = asyncio.create_task(adapter.search("query"))
         try:
@@ -334,7 +334,7 @@ async def test_zhihu_retry_after_sleep_cancellation_stops_later_requests(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu", sleep=sleep
             ),
         )
@@ -408,7 +408,7 @@ async def test_zhihu_refreshes_timestamp_after_retry_after(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("synthetic-zhihu-key"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0.1, 1, 5), provider_name="zhihu", sleep=sleep
             ),
         )
@@ -441,7 +441,7 @@ async def test_zhihu_refreshes_timestamp_immediately_before_each_branch_and_sear
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         now[0] += 10
         await adapter.search("first")
@@ -471,7 +471,7 @@ async def test_zhihu_encodes_query_without_changing_its_meaning(query: str) -> N
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         await adapter.search(query)
 
@@ -504,7 +504,7 @@ async def test_zhihu_appends_both_paths_to_default_or_custom_base(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
             **options,
         )
         await adapter.search("query")
@@ -527,7 +527,7 @@ async def test_zhihu_accepts_both_successful_empty_lists(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         assert await adapter.search("query") == []
 
@@ -573,7 +573,7 @@ async def test_zhihu_defaults_absent_optional_title_and_summary_to_empty_strings
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         hits = await adapter.search("query")
 
@@ -598,7 +598,7 @@ async def test_zhihu_preserves_duplicate_urls_from_both_branches() -> None:
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         hits = await adapter.search("query")
 
@@ -628,7 +628,7 @@ async def test_zhihu_preserves_successful_branch_after_sibling_failure(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="zhihu"),
         )
         hits = await adapter.search("query")
 
@@ -675,7 +675,7 @@ async def test_zhihu_aggregates_two_failures_using_fixed_first_branch(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.search("query")
@@ -717,7 +717,7 @@ async def test_zhihu_rejects_non_success_codes_even_with_items(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
         assert await adapter.search("query") == []
 
@@ -772,7 +772,7 @@ async def test_zhihu_invalid_envelope_is_a_branch_failure(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
         assert await adapter.search("query") == []
 
@@ -823,7 +823,7 @@ async def test_zhihu_keeps_valid_siblings_and_counts_each_branch(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
         hits = await adapter.search("query")
 
@@ -904,7 +904,7 @@ async def test_zhihu_response_diagnostics_classifies_only_known_envelope(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
         if semantic_result == "success":
             assert await adapter.search("query") == []
@@ -961,7 +961,7 @@ async def test_zhihu_success_logs_omit_query_items_and_unaudited_fields(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=credential,
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu", logger=logger
             ),
         )
@@ -1008,7 +1008,7 @@ async def test_zhihu_partial_logs_redact_and_bound_selected_vendor_text(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=credential,
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu", logger=logger
             ),
         )
@@ -1058,7 +1058,7 @@ async def test_zhihu_double_failure_logs_keep_safe_diagnostics(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=credential,
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu", logger=logger
             ),
         )
@@ -1150,7 +1150,7 @@ async def test_zhihu_diagnostic_callback_failure_does_not_change_success(
         adapter = ZhihuAdapter(
             name="zhihu",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
         hits = await adapter.search("query")
 

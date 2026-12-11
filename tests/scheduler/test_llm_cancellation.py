@@ -19,7 +19,7 @@ from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import ChatMessage, PreparedLLMClient
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget
@@ -493,7 +493,7 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
         for alias, members in (("A", ("a1", "a2")), ("B", ("b",))):
             adapters = []
             for host in members:
-                executor = HttpJsonExecutor(
+                executor = HttpExecutor(
                     http,
                     policy,
                     provider_name=alias,

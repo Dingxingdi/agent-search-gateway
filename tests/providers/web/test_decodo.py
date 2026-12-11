@@ -12,7 +12,7 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
@@ -142,7 +142,7 @@ async def test_decodo_search_preserves_bounded_selected_error_diagnostics(
             name="decodo",
             api_url="https://decodo.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.search("PRIVATE_QUERY")
@@ -190,7 +190,7 @@ async def test_decodo_search_keeps_inner_status_failure_policy(
             name="decodo",
             api_url="https://decodo.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.search("query")
@@ -258,7 +258,7 @@ async def test_decodo_search_never_expands_unknown_error_objects(
             name="decodo",
             api_url="https://decodo.example.test",
             secret=SecretValue("x"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.search("query")

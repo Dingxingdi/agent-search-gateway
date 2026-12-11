@@ -188,7 +188,7 @@ async def test_fetch_reports_safe_response_diagnostics(
 
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     target = normalize_url("https://example.com/a?target=PRIVATE_QUERY")
@@ -201,7 +201,7 @@ async def test_fetch_reports_safe_response_diagnostics(
             name="tavily",
             api_url="https://tavily.example.test",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="tavily"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="tavily"),
         )
         if reason is None:
             candidate = await adapter.fetch(target)

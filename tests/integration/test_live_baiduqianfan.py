@@ -15,7 +15,7 @@ import pytest
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.rate_limit import RateGate
 
@@ -110,7 +110,7 @@ async def _run(env: Mapping[str, str], client_factory: Callable[[], httpx.AsyncC
         async with client_factory() as client:
             client.event_hooks["request"].append(evidence.request)
             client.event_hooks["response"].append(evidence.response)
-            executor = HttpJsonExecutor(
+            executor = HttpExecutor(
                 client,
                 RetryPolicy(3, 0.25, 2.0, 30.0),
                 provider_name="baiduqianfan",
