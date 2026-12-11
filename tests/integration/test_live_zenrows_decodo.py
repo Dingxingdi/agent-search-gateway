@@ -25,6 +25,7 @@ from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.web._json_projection import shallow_json_projection
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
@@ -332,10 +333,21 @@ class _Probe:
         attempt.outcome = "empty_markdown"
         if not text.strip():
             return
+        depth_limited = False
         try:
             payload = json.loads(text)
-        except (ValueError, RecursionError):
+        except ValueError:
             payload = None
+        except RecursionError:
+            payload = None
+            if self.provider == "decodo":
+                depth_limited = True
+                try:
+                    payload = shallow_json_projection(text)
+                except ValueError:
+                    attempt.outcome = "scrape_decode"
+                    attempt.shape = "unparsed"
+                    return
         if self._zenrows_problem(payload, attempt):
             return
         attempt.shape = "direct_text"
@@ -352,6 +364,9 @@ class _Probe:
                 attempt.outcome = "scrape_schema"
                 attempt.shape = "scrape_object"
                 attempt.received = len(records) if isinstance(records, list) else None
+                if depth_limited:
+                    # A shallow projection cannot prove that native Markdown was completed.
+                    return
                 if not isinstance(records, list) or len(records) != 1:
                     return
                 row = records[0]
@@ -565,6 +580,8 @@ async def _run_case(
     """Request cooperative cancellation at deadlines, then finish all owned cleanup."""
     probe = _Probe(provider, stage)
     clients: list[httpx.AsyncClient] = []
+    completed_closes: set[httpx.AsyncClient] = set()
+    client_closers: list[Callable[[], Awaitable[None]]] = []
     runtime: Runtime | None = None
     commands, accepted = 0, 0
     cli_ok = False
@@ -580,6 +597,7 @@ async def _run_case(
     key = env.get(_KEYS[provider], "")
 
     def report() -> dict[str, Any]:
+        clients_closed = all(client in completed_closes and client.is_closed for client in clients)
         return {
             "provider": provider,
             "stage": stage,
@@ -598,9 +616,9 @@ async def _run_case(
                 not close_failed
                 and not close_overdue
                 and not paths.socket_file.exists()
-                and all(client.is_closed for client in clients)
+                and clients_closed
             ),
-            "clients_closed": all(client.is_closed for client in clients),
+            "clients_closed": clients_closed,
             "socket_removed": not paths.socket_file.exists(),
         }
 
@@ -623,30 +641,38 @@ async def _run_case(
     with ExitStack() as patches:
 
         def factory(**kwargs: Any) -> httpx.AsyncClient:
-            nonlocal close_failed, close_overdue
             if transport is not None:
                 kwargs["transport"] = transport
             client = client_factory(**kwargs)
             clients.append(client)
             close = client.aclose
+            close_task: asyncio.Task[None] | None = None
 
-            async def bounded_close() -> None:
+            async def close_once() -> None:
                 nonlocal close_failed, close_overdue
                 alarm = asyncio.get_running_loop().call_at(deadline, cleanup_timeout)
                 try:
-                    # Runtime shields cleanup; observe expiry before cooperative cancellation.
-                    async with asyncio.timeout_at(deadline):
-                        await close()
+                    # HTTPX marks is_closed before transport cleanup; never cancel that cleanup.
+                    await close()
                 except TimeoutError:
                     close_overdue = True
                     raise
                 except (asyncio.CancelledError, Exception):
                     close_failed = True
                     raise
+                else:
+                    completed_closes.add(client)
                 finally:
                     alarm.cancel()
 
-            patches.enter_context(patch.object(client, "aclose", bounded_close))
+            async def join_close() -> None:
+                nonlocal close_task
+                if close_task is None:
+                    close_task = asyncio.create_task(close_once())
+                await join_cleanup(close_task)
+
+            client_closers.append(join_close)
+            patches.enter_context(patch.object(client, "aclose", join_close))
             client.event_hooks["request"].append(request)
             client.event_hooks["response"].append(probe.response)
             return client
@@ -655,13 +681,13 @@ async def _run_case(
             nonlocal close_failed
             if runtime is not None:
                 await runtime.aclose()
-            # Also handle a client allocated before factory hook installation failed.
-            for client in clients:
-                if not client.is_closed:
-                    try:
-                        await client.aclose()
-                    except (asyncio.CancelledError, Exception):
-                        close_failed = True
+            # Rejoin the original close even if hook installation failed or HTTPX is_closed.
+            # Retain failures; a repeated HTTPX aclose could otherwise return without cleanup.
+            for join_close in client_closers:
+                try:
+                    await join_close()
+                except (asyncio.CancelledError, Exception):
+                    close_failed = True
 
         try:
             try:

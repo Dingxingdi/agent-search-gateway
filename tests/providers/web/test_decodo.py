@@ -700,6 +700,21 @@ async def test_decodo_diagnostic_cancellation_propagates(
     )
 
 
+_DEEP_JSON_PAGE = "[" * 10_000 + "0" + "]" * 10_000
+
+
+def _force_fetch_decoder_depth_limit(monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    original_loads = json.loads
+
+    def depth_limited_loads(text: str) -> object:
+        if text == body:
+            raise RecursionError("synthetic decoder depth limit")
+        return original_loads(text)
+
+    # Only the full response fails; the projection still uses the real JSON decoder.
+    monkeypatch.setattr(json, "loads", depth_limited_loads)
+
+
 def _scrape_result(**changes: object) -> dict[str, object]:
     return {
         "task_id": "PRIVATE_TASK_MARKER",
@@ -823,6 +838,93 @@ async def test_decodo_fetch_accepts_completed_inner_status(status: int) -> None:
 
 
 @pytest.mark.parametrize(
+    ("status", "location"),
+    [
+        (403, "root-before"),
+        (202, "root-after"),
+        (200, "row-after"),
+        (403, "row-before"),
+        (403, "escaped-keys"),
+        (403, "duplicate-results"),
+        (403, "results-object"),
+        (403, "deep-task-id"),
+    ],
+)
+async def test_decodo_fetch_never_returns_deep_native_envelope(
+    status: int, location: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    markdown = "  # Inner Markdown\n\n"
+    row = json.dumps(_scrape_result(status_code=status, content=markdown))
+    extra = '"ignored":' + _DEEP_JSON_PAGE
+    if location == "row-before":
+        row = "{" + extra + "," + row[1:]
+    elif location == "row-after":
+        row = row[:-1] + "," + extra + "}"
+    elif location == "deep-task-id":
+        row = row.replace('"PRIVATE_TASK_MARKER"', _DEEP_JSON_PAGE)
+    body = '{"results":[' + row + "]}"
+    if location in {"root-before", "duplicate-results"}:
+        body = "{" + extra + "," + body[1:]
+        if location == "duplicate-results":
+            body = '{"results":[],' + body[1:]
+    elif location in {"root-after", "escaped-keys", "results-object"}:
+        body = body[:-1] + "," + extra + "}"
+        if location == "escaped-keys":
+            body = body.replace('"results"', r'"res\u0075lts"').replace(
+                '"task_id"', r'"task\u005fid"'
+            )
+        elif location == "results-object":
+            body = '{"results":' + row + "," + extra + "}"
+
+    for force_limit in (False, True):
+        if force_limit:
+            _force_fetch_decoder_depth_limit(monkeypatch, body)
+        executor = RecordingHttpExecutor(text_responses=[body])
+        adapter = _native_adapter(executor)
+        try:
+            candidate = await adapter.fetch(normalize_url("https://example.com/article"))
+        except ExecutionFailure as exc:
+            # A decoder that can parse this depth may report the native status directly.
+            assert exc.diagnostics["category"] in {"invalid_envelope", "provider_response"}
+            assert exc.diagnostics["semantic_result"] in {"unknown", "error"}
+            if force_limit:
+                assert exc.diagnostics["category"] == "invalid_envelope"
+            assert "PRIVATE_TASK_MARKER" not in str(exc) + repr(exc.diagnostics)
+            fields = adapter._fetch_response_diagnostics(httpx.Response(200, text=body))
+            assert fields["category"] == exc.diagnostics["category"]
+            assert fields["semantic_result"] != "success"
+        else:
+            # Python versions differ in decoder depth limits: native success must still
+            # expose only the inner Markdown, never the entire JSON response.
+            assert not force_limit, "a projection must never supply successful content"
+            assert status == 200, "failed or unfinished native envelope became page text"
+            assert len(candidate.content) == len(markdown)
+            assert candidate == URLFetchCandidate(markdown, markdown)
+        assert len(executor.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        pytest.param("", id="unclosed-object"),
+        pytest.param(',"example":"unfinished}', id="unclosed-string"),
+        pytest.param("]}", id="mismatched-bracket"),
+    ],
+)
+async def test_decodo_fetch_rejects_inconclusive_depth_projection(
+    ending: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = '{"page":' + _DEEP_JSON_PAGE + ending
+    # Exercise the fallback even if this interpreter reaches the malformed suffix.
+    _force_fetch_decoder_depth_limit(monkeypatch, body)
+    executor = RecordingHttpExecutor(text_responses=[body])
+    with pytest.raises(ExecutionFailure) as caught:
+        await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+    assert caught.value.diagnostics["category"] == "invalid_envelope"
+    assert caught.value.diagnostics["semantic_result"] == "unknown"
+
+
+@pytest.mark.parametrize(
     "body",
     [
         ' {"results":[]} \n',
@@ -831,15 +933,44 @@ async def test_decodo_fetch_accepts_completed_inner_status(status: int) -> None:
         '{"status":"failed","message":"an example in an article"}',
         '["task_id", {"task_id":"ordinary array element"}]',
         '"JSON page string"',
-        pytest.param("[" * 10_000 + "0" + "]" * 10_000, id="deep-json"),
+        pytest.param(_DEEP_JSON_PAGE, id="deep-json"),
+        pytest.param('{"page":' + _DEEP_JSON_PAGE + "}", id="deep-object"),
+        pytest.param(
+            json.dumps(
+                {
+                    "example": '{"results":[{"task_id":"quoted"}]}',
+                    "escape": r"\"}][{",
+                }
+            )[:-1]
+            + ',"page":'
+            + _DEEP_JSON_PAGE
+            + "}",
+            id="deep-quoted-marker",
+        ),
+        pytest.param(
+            '{"example":{"results":[{"task_id":"nested"}]},"page":' + _DEEP_JSON_PAGE + "}",
+            id="deep-nested-marker",
+        ),
+        pytest.param(
+            '{"results":[{"metadata":{"task_id":"nested"}}],"page":' + _DEEP_JSON_PAGE + "}",
+            id="deep-nested-row-marker",
+        ),
+        pytest.param(
+            '{"results":[{"task_id":"earlier"}],"page":' + _DEEP_JSON_PAGE + ',"results":[]}',
+            id="deep-duplicate-final-unmarked",
+        ),
         '\x60\x60\x60json\n{"results":[{"task_id":"example","status_code":403}]}\n\x60\x60\x60',
     ],
 )
-async def test_decodo_fetch_preserves_unmarked_json_pages(body: str) -> None:
-    executor = RecordingHttpExecutor(text_responses=[body])
-    assert await _native_adapter(executor).fetch(normalize_url("https://example.com/article")) == (
-        URLFetchCandidate(body, body)
-    )
+async def test_decodo_fetch_preserves_unmarked_json_pages(
+    body: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = normalize_url("https://example.com/article")
+    for force_limit in (False, True) if _DEEP_JSON_PAGE in body else (False,):
+        if force_limit:
+            _force_fetch_decoder_depth_limit(monkeypatch, body)
+        executor = RecordingHttpExecutor(text_responses=[body])
+        assert await _native_adapter(executor).fetch(target) == URLFetchCandidate(body, body)
 
 
 @pytest.mark.parametrize("mode", ["direct", "envelope", "failed", "malformed", "empty"])

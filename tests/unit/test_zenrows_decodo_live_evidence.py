@@ -85,6 +85,40 @@ def _scrape(content: Any = "article", status: Any = 200, task_id: Any = _SECRET)
 
 _DEEP_JSON_PAGE = "[" * 10_000 + "0" + "]" * 10_000
 
+
+def _force_response_depth_limit(monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    original_loads = json.loads
+
+    def decode(text: str | bytes | bytearray, **kwargs: Any) -> Any:
+        if text == body:
+            raise RecursionError("synthetic full-response decoder depth limit")
+        return original_loads(text, **kwargs)
+
+    # Requests and shallow projections still use the real JSON decoder.
+    monkeypatch.setattr(json, "loads", decode)
+
+
+def _deep_scrape(status: int, location: str) -> str:
+    row = json.dumps(_scrape(status=status)["results"][0])
+    extra = '"ignored":' + _DEEP_JSON_PAGE
+    if location == "row-before":
+        row = "{" + extra + "," + row[1:]
+    elif location == "row-after":
+        row = row[:-1] + "," + extra + "}"
+    body = '{"results":[' + row + "]}"
+    if location == "root-before":
+        body = "{" + extra + "," + body[1:]
+    elif location in {"root-after", "escaped-keys", "results-object"}:
+        body = body[:-1] + "," + extra + "}"
+        if location == "escaped-keys":
+            body = body.replace('"results"', r'"res\u0075lts"').replace(
+                '"task_id"', r'"task\u005fid"'
+            )
+        elif location == "results-object":
+            body = '{"results":' + row + "," + extra + "}"
+    return body
+
+
 _SCRAPE_BODIES = [
     "# Example\n\nA public page.\n",
     "  \n# Example\n\nPreserve whitespace.\t\n\n",
@@ -277,6 +311,120 @@ async def test_fetch_deep_json_page_preserves_direct_text(provider: str) -> None
     assert probe.attempts[0].shape == "direct_text"
     assert probe.attempts[0].body_chars == len(_DEEP_JSON_PAGE)
     assert probe.markdown_digest == hashlib.sha256(_DEEP_JSON_PAGE.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("status", "location"),
+    [
+        (403, "root-before"),
+        (202, "root-after"),
+        (200, "row-before"),
+        (403, "row-after"),
+        (403, "escaped-keys"),
+        (403, "results-object"),
+    ],
+)
+async def test_decodo_deep_native_envelope_is_not_direct_text_evidence(
+    status: int, location: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = _deep_scrape(status, location)
+    for force_limit in (False, True):
+        if force_limit:
+            _force_response_depth_limit(monkeypatch, body)
+        probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+        if probe.upstream_outcome() == "success":
+            # Some Python decoders can parse the actual deep response in full.
+            assert not force_limit and status == 200
+            assert probe.attempts[0].shape == "scrape_markdown"
+            assert probe.markdown_digest == hashlib.sha256(b"article").hexdigest()
+        else:
+            assert probe.upstream_outcome() in {
+                "scrape_schema",
+                "provider_error",
+                "unfinished_response",
+            }
+            if force_limit:
+                assert probe.upstream_outcome() == "scrape_schema"
+            assert probe.markdown_digest is None
+            attempt = probe.attempts[0]
+            assert attempt.body_digest is None and attempt.body_chars is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(_DEEP_JSON_PAGE, id="array"),
+        pytest.param('{"page":' + _DEEP_JSON_PAGE + "}", id="object"),
+        pytest.param(
+            '{"example":'
+            + json.dumps('{"results":[{"task_id":"quoted"}]}')
+            + ',"page":'
+            + _DEEP_JSON_PAGE
+            + "}",
+            id="quoted-marker",
+        ),
+        pytest.param(
+            '{"example":{"results":[{"task_id":"nested"}]},"page":' + _DEEP_JSON_PAGE + "}",
+            id="nested-marker",
+        ),
+        pytest.param(
+            '{"results":[{"metadata":{"task_id":"nested"}}],"page":' + _DEEP_JSON_PAGE + "}",
+            id="nested-row-marker",
+        ),
+        pytest.param(
+            '{"results":[{"task_id":"earlier"}],"page":' + _DEEP_JSON_PAGE + ',"results":[]}',
+            id="duplicate-final-unmarked",
+        ),
+    ],
+)
+async def test_decodo_probe_preserves_unmarked_deep_json(
+    body: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_response_depth_limit(monkeypatch, body)
+    probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+    assert probe.upstream_outcome() == "success"
+    assert probe.attempts[0].shape == "direct_text"
+    assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
+
+
+async def test_decodo_probe_rejects_undetermined_deep_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = '{"page":' + _DEEP_JSON_PAGE
+    _force_response_depth_limit(monkeypatch, body)
+    probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+    assert probe.upstream_outcome() == "scrape_decode"
+    assert probe.markdown_digest is None
+    assert probe.attempts[0].body_digest is None
+
+
+@pytest.mark.parametrize("status", [403, 202, 200])
+async def test_decodo_deep_envelope_evidence_rejects_broken_adapter(
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    body = _deep_scrape(status, "root-after")
+    _force_response_depth_limit(monkeypatch, body)
+    # Restore the original bug deliberately: transport still runs, but the adapter
+    # accepts the whole envelope. The independent observer must reject its evidence.
+    monkeypatch.setattr(
+        "agent_search_gateway.providers.web.decodo._fetch_content", lambda text, provider: text
+    )
+    with pytest.raises(pytest.fail.Exception, match="scrape_schema"):
+        await _run_case(
+            "decodo",
+            "fetch",
+            {_KEYS["decodo"]: _SECRET},
+            _paths(tmp_path),
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)),
+        )
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == "scrape_schema"
+    assert report["cli_success"] is True and report["accepted"] == 0
+    assert report["cleanup"] is True
+    assert report["attempts"][0]["body_digest"] is None
 
 
 @pytest.mark.parametrize("body", _SCRAPE_BODIES)
@@ -1058,45 +1206,125 @@ async def test_slow_workflow_unwind_records_deadline_before_joining_cleanup(
     assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
 
 
-@pytest.mark.parametrize("slow", [False, True])
-async def test_client_cleanup_failure_and_deadline_are_reported(
-    slow: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("cancelled_close", [False, True])
+async def test_transport_close_failure_cannot_be_reported_as_closed(
+    cancelled_close: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    closing, released = asyncio.Event(), asyncio.Event()
-    clients: list[httpx.AsyncClient] = []
+    class BrokenTransport(httpx.MockTransport):
+        def __init__(self) -> None:
+            super().__init__(
+                lambda request: httpx.Response(200, json=_payload("zenrows", [_row("zenrows")]))
+            )
+            self.close_calls = 0
 
-    class BrokenClose(httpx.AsyncClient):
         async def aclose(self) -> None:
-            closing.set()
-            try:
-                if slow:
-                    await released.wait()
-                else:
-                    raise RuntimeError(_SECRET + _PRIVATE_URL)
-            finally:
-                await super().aclose()
+            self.close_calls += 1
+            if cancelled_close:
+                raise asyncio.CancelledError(_SECRET + _PRIVATE_URL)
+            raise RuntimeError(_SECRET + _PRIVATE_URL)
+
+    clients: list[httpx.AsyncClient] = []
+    transports: list[BrokenTransport] = []
 
     def factory(**kwargs: Any) -> httpx.AsyncClient:
-        client = BrokenClose(
-            **kwargs,
-            transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, json=_payload("zenrows", [_row("zenrows")]))
-            ),
-        )
+        transport = BrokenTransport()
+        transports.append(transport)
+        client = httpx.AsyncClient(**kwargs, transport=transport)
         clients.append(client)
         return client
 
     paths = _paths(tmp_path)
-    category = "cleanup_timeout" if slow else "cleanup_failure"
-    with pytest.raises(pytest.fail.Exception, match=category):
-        await asyncio.wait_for(
-            _run_case("zenrows", "search", {_KEYS["zenrows"]: _SECRET}, paths, factory, budget=0.4),
-            timeout=2,
-        )
-    assert closing.is_set() and all(client.is_closed for client in clients)
-    report = json.loads(capsys.readouterr().out)
-    assert not report["cleanup"] and report["clients_closed"] and report["socket_removed"]
+    with pytest.raises(pytest.fail.Exception, match="cleanup_failure") as failure:
+        await _run_case("zenrows", "search", {_KEYS["zenrows"]: _SECRET}, paths, factory)
+    assert clients and all(client.is_closed for client in clients)
+    assert all(transport.close_calls == 1 for transport in transports)
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert not report["cleanup"] and not report["clients_closed"] and report["socket_removed"]
+    assert _SECRET not in output + str(failure.value)
+    assert _PRIVATE_URL not in output + str(failure.value)
     assert not paths.socket_file.exists()
+
+
+@pytest.mark.parametrize("cancel_caller", [False, True])
+async def test_slow_transport_close_finishes_owned_resources_after_deadline(
+    cancel_caller: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entered, release, overdue = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class HeldTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.resource = (tmp_path / f"transport-{len(transports)}").open("w+b")
+            self.close_calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=_payload("decodo", [_row("decodo")]))
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+            entered.set()
+            await release.wait()
+            self.resource.close()
+
+    clients: list[httpx.AsyncClient] = []
+    transports: list[HeldTransport] = []
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        transport = HeldTransport()
+        transports.append(transport)
+        client = httpx.AsyncClient(**kwargs, transport=transport)
+        clients.append(client)
+        return client
+
+    @asynccontextmanager
+    async def observed_daemon(*args: Any, **kwargs: Any) -> AsyncIterator[None]:
+        on_timeout = kwargs["on_timeout"]
+
+        def record_timeout() -> None:
+            on_timeout()
+            overdue.set()
+
+        kwargs["on_timeout"] = record_timeout
+        async with _private_daemon(*args, **kwargs):
+            yield
+
+    paths = _paths(tmp_path)
+    before = set(asyncio.all_tasks())
+    outcome: object
+    with patch("tests.integration.test_live_zenrows_decodo._private_daemon", observed_daemon):
+        task = asyncio.create_task(
+            _run_case("decodo", "search", {_KEYS["decodo"]: _SECRET}, paths, factory, budget=0.4)
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            if cancel_caller:
+                task.cancel()
+            await asyncio.wait_for(overdue.wait(), timeout=1)
+            if cancel_caller:
+                task.cancel()
+            # Observe beyond the case deadline without cancelling the owned close.
+            done, _ = await asyncio.wait({task}, timeout=0.2)
+            assert not done and not release.is_set()
+            assert any(
+                client.is_closed and not transport.resource.closed
+                for client, transport in zip(clients, transports, strict=True)
+            )
+        finally:
+            release.set()
+            (outcome,) = await asyncio.gather(task, return_exceptions=True)
+            resources_closed = all(transport.resource.closed for transport in transports)
+            for transport in transports:
+                transport.resource.close()
+    if cancel_caller:
+        assert isinstance(outcome, asyncio.CancelledError)
+    else:
+        assert isinstance(outcome, pytest.fail.Exception) and "cleanup_timeout" in str(outcome)
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == ("cancelled" if cancel_caller else "cleanup_timeout")
+    assert not report["cleanup"] and report["clients_closed"] and report["socket_removed"]
+    assert resources_closed and all(transport.close_calls == 1 for transport in transports)
+    assert not paths.socket_file.exists()
+    assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
 
 
 @pytest.mark.parametrize("during_cleanup", [False, True])

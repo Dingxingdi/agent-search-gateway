@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
 import pytest
 
+from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
 from agent_search_gateway.models import (
     ErrorResponse,
@@ -204,6 +206,21 @@ async def _search_rows(paths: RuntimePaths, *options: str) -> list[dict[str, str
     return rows
 
 
+async def _join_search(search: asyncio.Task[list[dict[str, str]]]) -> None:
+    try:
+        await asyncio.wait_for(asyncio.shield(search), timeout=2)
+    except (TimeoutError, asyncio.CancelledError):
+        search.cancel()
+
+        async def drain() -> None:
+            await asyncio.gather(search, return_exceptions=True)
+
+        # Preserve the initial failure after the owned task has finished unwinding.
+        with suppress(asyncio.CancelledError):
+            await join_cleanup(asyncio.create_task(drain()))
+        raise
+
+
 def _assert_metadata(runtime: Runtime, rows: list[dict[str, str]]) -> None:
     for result in rows:
         record = runtime.store.get(normalize_url(result["url"]))
@@ -243,6 +260,56 @@ def _decodo_native_response(content: object, *, status_code: int = 200) -> httpx
             ]
         },
     )
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "repeat-cancel"])
+async def test_search_join_waits_for_cleanup_before_propagating_failure(failure: str) -> None:
+    entered, unwinding = asyncio.Event(), asyncio.Event()
+    release, finished = asyncio.Event(), asyncio.Event()
+
+    async def command() -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            unwinding.set()
+            await release.wait()
+            finished.set()
+
+    command_task = asyncio.create_task(command())
+
+    async def search_rows() -> list[dict[str, str]]:
+        # Match the CLI wrapper's nested wait without racing the join's deadline.
+        await asyncio.wait_for(command_task, timeout=10)
+        return []
+
+    search = asyncio.create_task(search_rows())
+    caller = asyncio.create_task(_join_search(search))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if failure != "timeout":
+            caller.cancel("first-cancellation")
+        await asyncio.wait_for(unwinding.wait(), timeout=3 if failure == "timeout" else 1)
+        if failure == "repeat-cancel":
+            caller.cancel("second-cancellation")
+            await asyncio.sleep(0)
+        assert not caller.done() and not search.done() and not command_task.done()
+        assert not finished.is_set()
+
+        release.set()
+        expected = TimeoutError if failure == "timeout" else asyncio.CancelledError
+        with pytest.raises(expected) as error:
+            await asyncio.wait_for(caller, timeout=1)
+        if failure != "timeout":
+            assert error.value.args == ("first-cancellation",)
+        assert finished.is_set()
+        assert search.done() and command_task.done()
+    finally:
+        release.set()
+        for task in (caller, search, command_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(caller, search, command_task, return_exceptions=True)
 
 
 async def test_decodo_native_envelope_reaches_ready_without_metadata(paths: RuntimePaths) -> None:
@@ -412,12 +479,7 @@ async def test_default_search_and_central_urls(paths: RuntimePaths) -> None:
         finally:
             release.set()
             # Join the command before shutting down its private daemon, including on failure.
-            try:
-                await asyncio.wait_for(asyncio.shield(search), timeout=2)
-            except TimeoutError:
-                search.cancel()
-                await asyncio.gather(search, return_exceptions=True)
-                raise
+            await _join_search(search)
 
         results = search.result()
         assert len(results) == 2
@@ -980,12 +1042,7 @@ async def test_shared_member_gate(paths: RuntimePaths, provider: str) -> None:
         finally:
             release_search.set()
             # Join the pending CLI while its private daemon is still alive.
-            try:
-                await asyncio.wait_for(asyncio.shield(search), timeout=2)
-            except TimeoutError:
-                search.cancel()
-                await asyncio.gather(search, return_exceptions=True)
-                raise
+            await _join_search(search)
             assert tuple(gate.in_use for gate in gates) == (0, 0)
 
         assert search.result() == []

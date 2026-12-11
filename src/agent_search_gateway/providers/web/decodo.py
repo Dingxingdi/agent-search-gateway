@@ -11,6 +11,7 @@ from ...observability import SecretValue
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import best_effort_diagnostics
+from ._json_projection import shallow_json_projection
 from .common import (
     HttpRequester,
     configured_string,
@@ -60,10 +61,22 @@ def _fetch_content(text: str, provider: str) -> str:
             "page body is empty",
             diagnostics={"semantic_result": "empty", "response_kind": "text"},
         )
+    depth_limited = False
     try:
         payload = json.loads(text)
-    except (ValueError, RecursionError):
+    except ValueError:
         return text
+    except RecursionError:
+        depth_limited = True
+        try:
+            payload = shallow_json_projection(text)
+        except ValueError:
+            raise failure(
+                provider,
+                "fetch",
+                "response structure cannot be determined after decoder depth limit",
+                diagnostics={"category": "invalid_envelope", "semantic_result": "unknown"},
+            ) from None
     if not isinstance(payload, dict):
         return text
     results = payload.get("results")
@@ -80,6 +93,9 @@ def _fetch_content(text: str, provider: str) -> str:
         "response_kind": "object",
     }
     try:
+        if depth_limited:
+            # Projection recognizes framing only; its discarded values are unvalidated.
+            raise failure(provider, "fetch", "native response exceeds decoder depth limit")
         rows = require_list(results, provider, "fetch", "results")
         if len(rows) != 1:
             raise failure(provider, "fetch", "results must contain exactly one result")
