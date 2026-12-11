@@ -8,6 +8,12 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [6.0.1] - 2026-12-11
+
+### Changed
+
+- Rename the internal shared HTTP executor from `HttpJsonExecutor` to `HttpExecutor` to reflect its existing JSON and text support, preserving public interfaces and request behavior (#136).
+
 ## [6.0.0] - 2026-12-11
 
 ### Added

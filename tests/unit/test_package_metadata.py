@@ -5,7 +5,7 @@ from agent_search_gateway import __version__
 
 
 def test_package_exposes_version() -> None:
-    assert __version__ == "6.0.0"
+    assert __version__ == "6.0.1"
 
 
 def test_console_scripts_share_cli_entrypoint() -> None:
