@@ -8,7 +8,7 @@ from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -64,7 +64,7 @@ async def test_anysearch_diagnoses_failure_without_changing_code_validation(code
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="anysearch", logger=logger
         )
         adapter = AnySearchAdapter(

@@ -10,7 +10,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor, ProviderResponseFailure
+from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
@@ -37,7 +37,7 @@ async def test_brightdata_reports_successful_candidate_summary(
             )
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
         assert await _brightdata_adapter(executor).search("query") == [
             KeywordSearchHit("https://example.com", "", "PRIVATE_BODY")
         ]
@@ -81,7 +81,7 @@ async def test_brightdata_reports_mixed_candidate_rejections(
             lambda _request: httpx.Response(200, json={"organic": results})
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
         assert await _brightdata_adapter(executor).search("query") == [
             KeywordSearchHit("https://example.com", "", "")
         ]
@@ -102,7 +102,7 @@ async def test_brightdata_reports_all_invalid_candidates(caplog: pytest.LogCaptu
             lambda _request: httpx.Response(200, json={"organic": [None, {}, {"link": ""}]})
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
         assert await _brightdata_adapter(executor).search("query") == []
     summaries = _events(caplog, "provider_candidates_summary")
     assert len(summaries) == 1
@@ -116,7 +116,7 @@ async def test_brightdata_reports_empty_candidate_summary(caplog: pytest.LogCapt
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"organic": []}))
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
         assert await _brightdata_adapter(executor).search("query") == []
     summaries = _events(caplog, "provider_candidates_summary")
     assert len(summaries) == 1
@@ -144,7 +144,7 @@ async def test_brightdata_json_error_diagnostics_use_only_known_fields() -> None
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="brightdata", logger=logger
         )
         with pytest.raises(ExecutionFailure) as caught:
@@ -179,7 +179,7 @@ async def test_brightdata_invalid_organic_reports_invalid_envelope(
             )
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata")
         with pytest.raises(ExecutionFailure, match="organic must be an array"):
             await _brightdata_adapter(executor).search("query")
     diagnostics = _events(caplog, "provider_response_diagnostic")
@@ -347,7 +347,7 @@ async def test_brightdata_untrusted_explanation_keeps_only_safe_reason(explanati
             )
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -370,7 +370,7 @@ async def test_brightdata_payload_failures_do_not_gain_header_retries(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -392,7 +392,7 @@ async def test_brightdata_auth_status_without_headers_preserves_http_failure(sta
         return httpx.Response(status)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -430,7 +430,7 @@ async def test_brightdata_header_retry_uses_adjusted_delay(
         sleeps.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, cap, 30.0),
             provider_name="brightdata",
@@ -466,7 +466,7 @@ async def test_brightdata_mixed_failures_keep_one_budget_and_only_header_jitter(
         sleeps.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -508,7 +508,7 @@ async def test_brightdata_generic_failures_preserve_exact_backoff(
         sleeps.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -579,7 +579,7 @@ async def test_brightdata_header_events_expose_safe_metadata(
 
     message = ""
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1 if outcome == "one-attempt" else 3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -650,7 +650,7 @@ async def test_brightdata_header_events_expose_safe_metadata(
 
 
 def _brightdata_adapter(
-    executor: HttpJsonExecutor, *, secret: SecretValue | None = None
+    executor: HttpExecutor, *, secret: SecretValue | None = None
 ) -> BrightDataAdapter:
     return BrightDataAdapter(
         name="brightdata",
@@ -687,7 +687,7 @@ async def test_brightdata_unknown_header_code_remains_terminal_and_is_redacted()
         pytest.fail("Unknown header code must retain its terminal policy")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0, 0, 5),
             provider_name="brightdata",
@@ -733,7 +733,7 @@ async def test_brightdata_duplicate_headers_keep_classification_without_raw_meta
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200, headers=headers))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="brightdata", logger=logger
         )
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -762,7 +762,7 @@ async def test_brightdata_status_only_responses_preserve_inner_status_with_http_
         sleeps.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2, 5),
             provider_name="brightdata",
@@ -800,7 +800,7 @@ async def test_brightdata_malformed_header_messages_keep_only_classification(mes
             )
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata", logger=logger
         )
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -824,7 +824,7 @@ async def test_brightdata_header_diagnostics_override_body_error_in_one_event() 
             )
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata", logger=logger
         )
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -855,7 +855,7 @@ async def test_brightdata_long_header_message_redacts_before_truncation() -> Non
             )
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="brightdata", logger=logger
         )
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -896,7 +896,7 @@ async def test_brightdata_response_diagnostic_preserves_outer_and_upstream_statu
 
     logger, stream = structured_test_logger("tests.brightdata.canonical-header")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -939,7 +939,7 @@ async def test_brightdata_search_classifies_masked_captcha_before_json_decode() 
 
     logger, stream = structured_test_logger("tests.brightdata.response-diagnostic")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -1004,7 +1004,7 @@ async def test_brightdata_recoverable_headers_retry_and_preserve_mapping(
         sleeps.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -1040,7 +1040,7 @@ async def test_brightdata_status_only_http_failure_preserves_generic_retries(
         sleeps.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -1108,7 +1108,7 @@ async def test_brightdata_terminal_header_failures_do_not_retry(
         sleeps.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -1169,7 +1169,7 @@ async def test_brightdata_malformed_or_ambiguous_headers_are_terminal(
         pytest.fail("Invalid header classification must not schedule retries")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -1199,7 +1199,7 @@ async def test_brightdata_benign_headers_preserve_success(headers: dict[str, str
             lambda _request: httpx.Response(200, headers=headers, json={"organic": []})
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(1, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -1222,7 +1222,7 @@ async def test_brightdata_without_header_failure_preserves_decode_errors(
         return httpx.Response(200, headers=headers, text=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",
@@ -1249,7 +1249,7 @@ async def test_brightdata_fetch_does_not_inherit_search_header_inspection() -> N
         pytest.fail("Fetch must not inherit Search header retries")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(3, 0.25, 2.0, 30.0),
             provider_name="brightdata",

@@ -9,7 +9,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFai
 from agent_search_gateway.llm.prompts import focus_summary_messages, judge_messages
 from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -33,7 +33,7 @@ async def test_llm_sends_serialized_json_within_configured_body_limit() -> None:
             name="openai",
             api_url="https://llm.example.test",
             secret=SecretValue("key"),
-            executor=HttpJsonExecutor(http_client, policy, provider_name="openai"),
+            executor=HttpExecutor(http_client, policy, provider_name="openai"),
             retry_policy=policy,
         )
         await client.complete_text(LLMInvocation("openai", "model", {}), messages)
@@ -60,7 +60,7 @@ def _input_client(
         name="openai",
         api_url="https://llm.example.test",
         secret=SecretValue("key"),
-        executor=HttpJsonExecutor(
+        executor=HttpExecutor(
             http_client, policy, provider_name="openai", logger=logger, sleep=_no_sleep
         ),
         retry_policy=policy,
@@ -159,7 +159,7 @@ async def test_llm_retry_reuses_prepared_body_with_selected_auth(mode: str) -> N
                     name="openai",
                     api_url=f"https://{label}.example.test",
                     secret=SecretValue(f"[REDACTED_SECRET]-{label}"),
-                    executor=HttpJsonExecutor(transport, policy, provider_name="openai"),
+                    executor=HttpExecutor(transport, policy, provider_name="openai"),
                     retry_policy=policy,
                     request_body_bytes=512,
                 )
@@ -285,9 +285,7 @@ async def test_preview_uses_the_transport_logger_for_credentials_crossing_input_
             name="openai",
             api_url="https://llm.test",
             secret=SecretValue("[REDACTED_SECRET]"),
-            executor=HttpJsonExecutor(
-                http_client, policy, provider_name="openai", logger=http_logger
-            ),
+            executor=HttpExecutor(http_client, policy, provider_name="openai", logger=http_logger),
             retry_policy=policy,
             request_body_bytes=600,
             logger=protocol_logger,
@@ -444,7 +442,7 @@ async def test_openai_chat_builds_request_retries_invalid_shape_and_parses_text_
 
     policy = RetryPolicy(3, 0.01, 0.02, 1.0)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             http_client,
             policy,
             provider_name="openai-main",
@@ -501,7 +499,7 @@ async def test_openai_protocol_debug_events_exclude_messages_responses_and_crede
         secrets=[secret],
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             http_client,
             policy,
             provider_name="openai-main",
@@ -572,7 +570,7 @@ async def test_physical_client_allows_overlapping_prepared_requests() -> None:
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             http_client,
             policy,
             provider_name="openai-main",
@@ -625,7 +623,7 @@ async def test_openai_chat_exhausts_invalid_response_as_protocol_execution_failu
 
     policy = RetryPolicy(2, 0.01, 0.02, 1.0)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             http_client,
             policy,
             provider_name="openai-main",
@@ -672,7 +670,7 @@ async def test_openai_root_api_error_diagnostics_survive_protocol_failure() -> N
             name="openai",
             api_url="https://llm.example.test",
             secret=secret,
-            executor=HttpJsonExecutor(http_client, policy, provider_name="openai", logger=logger),
+            executor=HttpExecutor(http_client, policy, provider_name="openai", logger=logger),
             retry_policy=policy,
             sleep=_no_sleep,
             logger=logger,
@@ -733,7 +731,7 @@ async def test_openai_stage_failures_keep_safe_stage_and_category(
             name="openai",
             api_url="https://llm.example.test",
             secret=SecretValue("secret"),
-            executor=HttpJsonExecutor(http_client, policy, provider_name="openai", logger=logger),
+            executor=HttpExecutor(http_client, policy, provider_name="openai", logger=logger),
             retry_policy=policy,
             sleep=_no_sleep,
             logger=logger,
@@ -794,7 +792,7 @@ async def test_openai_model_content_error_keys_are_never_api_diagnostics() -> No
             name="openai",
             api_url="https://llm.example.test",
             secret=SecretValue("secret"),
-            executor=HttpJsonExecutor(http_client, policy, provider_name="openai", logger=logger),
+            executor=HttpExecutor(http_client, policy, provider_name="openai", logger=logger),
             retry_policy=policy,
             sleep=_no_sleep,
             logger=logger,

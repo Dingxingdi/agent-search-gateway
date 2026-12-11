@@ -132,7 +132,7 @@ ResponseInspector = Callable[[httpx.Response], ProviderResponseFailure | None]
 ResponseDiagnosticExtractor = Callable[[httpx.Response], Mapping[str, object]]
 
 
-class HttpJsonExecutor:
+class HttpExecutor:
     """Execute JSON or text HTTP requests with one retry and logging policy."""
 
     def __init__(

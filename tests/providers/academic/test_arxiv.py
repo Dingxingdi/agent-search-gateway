@@ -8,7 +8,7 @@ import pytest
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_candidate_counts,
@@ -86,7 +86,7 @@ async def test_arxiv_query_compiler(query: str, fields: tuple[str, ...], expecte
         return httpx.Response(200, text='<feed xmlns="http://www.w3.org/2005/Atom"/>')
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
         await ArxivProvider(executor, query_fields=fields).search(query)
 
     [request] = requests
@@ -151,7 +151,7 @@ async def test_arxiv_rejects_oversized_encoded_query_before_transport() -> None:
 
     query = " ".join(["a", "b", "c"] * 900)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
         with pytest.raises(ProtocolFailure) as caught:
             await ArxivProvider(executor).search(query)
 
@@ -174,7 +174,7 @@ async def test_arxiv_uses_configured_search_options(empty_response: bool) -> Non
         return httpx.Response(200, text=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
         provider = ArxivProvider(
             executor,
             query_fields=["abs"],
@@ -318,7 +318,7 @@ async def test_arxiv_honors_shared_retry_after() -> None:
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="arxiv",

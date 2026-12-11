@@ -37,7 +37,7 @@ async def test_openalex_sends_bearer_header_without_key_in_url(
 
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     secret = SecretValue("[REDACTED_SECRET]")
@@ -49,7 +49,7 @@ async def test_openalex_sends_bearer_header_without_key_in_url(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAlexProvider(
-            HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="openalex"),
+            HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="openalex"),
             api_key=secret,
             contact_email=SecretValue("research@example.test") if with_contact else None,
         )
@@ -83,7 +83,7 @@ async def test_openalex_auth_failure_has_no_anonymous_fallback(
     from agent_search_gateway.errors import ExecutionFailure
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     secret = SecretValue("[REDACTED_SECRET]")
@@ -95,7 +95,7 @@ async def test_openalex_auth_failure_has_no_anonymous_fallback(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAlexProvider(
-            HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="openalex"),
+            HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="openalex"),
             api_key=secret,
         )
         with pytest.raises(ExecutionFailure) as caught:
@@ -114,7 +114,7 @@ async def test_openalex_honors_shared_retry_after_with_bearer_on_every_attempt()
     import httpx
 
     from agent_search_gateway.models import RetryPolicy
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     secret = SecretValue("[REDACTED_SECRET]")
     requests: list[httpx.Request] = []
@@ -131,9 +131,7 @@ async def test_openalex_honors_shared_retry_after_with_bearer_on_every_attempt()
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = OpenAlexProvider(
-            HttpJsonExecutor(
-                client, RetryPolicy(2, 0.25, 2, 5), provider_name="openalex", sleep=sleep
-            ),
+            HttpExecutor(client, RetryPolicy(2, 0.25, 2, 5), provider_name="openalex", sleep=sleep),
             api_key=secret,
         )
         hits = await provider.search("open science")

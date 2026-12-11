@@ -11,7 +11,7 @@ from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor, ProviderResponseFailure
+from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -106,9 +106,7 @@ async def test_search_rejects_embedded_keyed_error(caplog: pytest.LogCaptureFixt
         adapter = KeenableAdapter(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
         )
         with pytest.raises(ProviderResponseFailure) as caught:
             await adapter.search("PRIVATE_QUERY")
@@ -239,9 +237,7 @@ async def test_search_business_errors_are_terminal_and_safe(
         adapter = KeenableAdapter(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
         )
         with pytest.raises(ProviderResponseFailure) as caught:
             await adapter.search("PRIVATE_QUERY")
@@ -269,9 +265,7 @@ async def test_search_never_falls_back_to_public_endpoint(status: int) -> None:
         adapter = KeenableAdapter(
             name="keenable",
             secret=SecretValue("synthetic-key"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.search("合成查询")
@@ -309,9 +303,7 @@ async def test_search_response_diagnostics(
         adapter = KeenableAdapter(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(1, 0, 0, 5), provider_name="keenable"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="keenable"),
         )
         if failure_type is None:
             await adapter.search("PRIVATE_QUERY")
@@ -447,9 +439,7 @@ async def test_fetch_business_errors_are_terminal_and_safe(
         adapter = KeenableAdapter(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
         )
         with pytest.raises(ProviderResponseFailure) as caught:
             await adapter.fetch(normalize_url("https://example.com/a?secret=PRIVATE_TARGET"))
@@ -511,9 +501,7 @@ async def test_fetch_fixture_failures_have_safe_diagnostics(
         adapter = KeenableAdapter(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.fetch(normalize_url("https://example.com/a?secret=PRIVATE_TARGET"))
@@ -538,9 +526,7 @@ async def test_fetch_uses_shared_http_attempt_budget(status: int, attempts: int)
         adapter = KeenableAdapter(
             name="keenable",
             secret=SecretValue("synthetic-key"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.fetch(normalize_url("https://example.com/a"))

@@ -37,7 +37,7 @@ from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.contracts import ChatMessage, KeywordSearchHit, PaperSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
@@ -214,7 +214,7 @@ async def test_provider_terminal_event_preserves_upstream_code_after_retries(
                 name=name,
                 api_url=f"https://{name}.example.test",
                 secret=SecretValue("CREDENTIAL_SENTINEL"),
-                http_executor=HttpJsonExecutor(
+                http_executor=HttpExecutor(
                     client, RetryPolicy(3, 0.01, 2, 1), provider_name=name, sleep=sleep
                 ),
             )
@@ -607,7 +607,7 @@ async def test_concurrent_credential_attempts_have_safe_independent_identity(
                 name="logical",
                 api_url=f"https://{host}.example.test",
                 secret=SecretValue("fixture"),
-                executor=HttpJsonExecutor(http, policy, provider_name="logical"),
+                executor=HttpExecutor(http, policy, provider_name="logical"),
                 retry_policy=policy,
             )
             for host in ("a", "b")

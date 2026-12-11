@@ -16,7 +16,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web import _json_projection, decodo
 from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
@@ -146,7 +146,7 @@ async def test_decodo_search_requires_done_status(
         return response
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         with pytest.raises(ExecutionFailure) as caught:
             await _search_adapter(executor).search("PRIVATE_QUERY")
 
@@ -180,7 +180,7 @@ async def test_decodo_search_reports_only_safe_documented_failure_message(
         },
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
         with pytest.raises(ExecutionFailure, match="provider reported failure") as caught:
             await _search_adapter(executor).search("PRIVATE_QUERY")
 
@@ -244,7 +244,7 @@ async def test_decodo_search_does_not_truncate_query() -> None:
         return httpx.Response(200, json={"status": "failed", "message": "query too long"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         with pytest.raises(ExecutionFailure, match="provider reported failure") as caught:
             await _search_adapter(executor).search(query)
 
@@ -328,7 +328,7 @@ async def test_decodo_search_validation_survives_diagnostic_callback_failure(
         return httpx.Response(200, json=payloads[mode])
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         adapter = _search_adapter(executor)
         if mode in ("valid", "empty"):
             expected = [KeywordSearchHit("https://example.com")] if mode == "valid" else []
@@ -365,7 +365,7 @@ async def test_decodo_search_preserves_outer_http_failures(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
         with pytest.raises(ExecutionFailure, match=f"HTTP status {status}") as caught:
             await _search_adapter(executor).search("PRIVATE_QUERY")
 
@@ -458,7 +458,7 @@ async def test_decodo_fetch_rejects_empty_body(body: str, status: int) -> None:
             name="decodo",
             api_url="https://decodo.example.test",
             secret=SecretValue("synthetic-native-key"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo"),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo"),
         )
         with pytest.raises(ExecutionFailure, match="page body is empty") as caught:
             await adapter.fetch(normalize_url("https://example.com"))
@@ -523,7 +523,7 @@ def _native_adapter(executor: HttpRequester, secret: SecretValue | None = None) 
 @asynccontextmanager
 async def _fetch_http(
     body: str, status: int = 200
-) -> AsyncIterator[tuple[HttpJsonExecutor, list[httpx.Request]]]:
+) -> AsyncIterator[tuple[HttpExecutor, list[httpx.Request]]]:
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -531,7 +531,7 @@ async def _fetch_http(
         return httpx.Response(status, text=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        yield HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo"), requests
+        yield HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo"), requests
 
 
 def _assert_fetch_http_metadata(fields: Mapping[str, object], body: str, status: int = 200) -> None:
@@ -573,7 +573,7 @@ async def test_decodo_native_http_terminal_status_does_not_retry(
         return _native_response(stage, status)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         with pytest.raises(HttpStatusFailure) as caught:
             await _native_call(_native_adapter(executor), stage)
 
@@ -605,7 +605,7 @@ async def test_decodo_native_http_retry_uses_bounded_attempts(
         return _native_response(stage, 200 if recover and len(requests) == 2 else status)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         adapter = _native_adapter(executor)
         if recover:
             expected = (
@@ -649,7 +649,7 @@ async def test_decodo_native_transport_retry_preserves_outcome(
         return _native_response(stage)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         adapter = _native_adapter(executor)
         if recover:
             expected = (
@@ -683,7 +683,7 @@ async def test_decodo_native_transport_cancellation_has_no_later_call(
         raise cancellation
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         with pytest.raises(asyncio.CancelledError) as caught:
             await _native_call(_native_adapter(executor), stage)
 
@@ -714,7 +714,7 @@ async def test_decodo_diagnostic_cancellation_propagates(
         DecodoAdapter, f"_{stage}_response_diagnostics", cancel_diagnostics, raising=False
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         with pytest.raises(asyncio.CancelledError) as caught:
             await _native_call(_native_adapter(executor), stage)
 
@@ -1040,7 +1040,7 @@ async def test_decodo_fetch_validation_survives_diagnostic_callback_failure(
         DecodoAdapter, "_fetch_response_diagnostics", broken_diagnostics, raising=False
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         adapter = _native_adapter(executor)
         target = normalize_url("https://example.com/article")
         if mode in {"direct", "envelope"}:
@@ -1070,7 +1070,7 @@ async def test_decodo_fetch_keeps_outer_http_failure_diagnostics(
         return httpx.Response(status, json={"results": [_scrape_result(status_code=None)]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="decodo")
         with pytest.raises(HttpStatusFailure) as caught:
             await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
 
@@ -1287,7 +1287,7 @@ async def test_decodo_native_envelope_real_executor_and_safe_failure(
 
     surfaced = ""
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="decodo", logger=logger
         )
         adapter = _native_adapter(executor, secret)

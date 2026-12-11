@@ -28,7 +28,7 @@ async def test_semantic_scholar_honors_shared_retry_after() -> None:
     import httpx
 
     from agent_search_gateway.models import RetryPolicy
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     requests: list[httpx.Request] = []
     delays: list[float] = []
@@ -43,7 +43,7 @@ async def test_semantic_scholar_honors_shared_retry_after() -> None:
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0.25, 2.0, 30.0),
             provider_name="semantic_scholar",
@@ -172,7 +172,7 @@ async def test_scalar_error_diagnostics_preserve_public_envelope_failure(
 
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter, SecretRedactor
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     secret = SecretValue("PRIVATE_AUTH")
@@ -183,7 +183,7 @@ async def test_scalar_error_diagnostics_preserve_public_envelope_failure(
     ) as client:
         with pytest.raises(ExecutionFailure) as caught:
             await SemanticScholarProvider(
-                HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="semantic_scholar"),
+                HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="semantic_scholar"),
                 api_key=secret,
             ).search("query")
     if status == 200:

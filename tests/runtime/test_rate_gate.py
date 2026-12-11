@@ -11,7 +11,7 @@ from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import CredentialIdentity, SecretValue
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.rate_limit import (
     RateGate,
@@ -188,7 +188,7 @@ async def test_slow_acquisition_logging_preserves_physical_request_spacing(
         return httpx.Response(200, text="ok")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="test", rate_gate=gate
         )
         await executor.request_text("GET", "https://example.test", stage="fetch")
@@ -396,7 +396,7 @@ async def test_first_permit_charges_shared_budget_once() -> None:
         return httpx.Response(200, text="done")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 5), provider_name="test", rate_gate=gate, sleep=clock.sleep
         )
 
@@ -431,7 +431,7 @@ async def test_unsent_first_permit_accounts_for_wait_on_timeout_or_cancel(
         pytest.fail("a blocked first permit must not dispatch an HTTP request")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 5), provider_name="test", rate_gate=gate
         )
 
@@ -505,7 +505,7 @@ def _baidu_adapter(
     return BaiduQianfanAdapter(
         name="baiduqianfan",
         secret=SecretValue("synthetic"),
-        http_executor=HttpJsonExecutor(
+        http_executor=HttpExecutor(
             client,
             RetryPolicy(max_attempts, 0, 0, timeout),
             provider_name="baiduqianfan",

@@ -19,7 +19,7 @@ from agent_search_gateway.providers.contracts import (
     URLFetchProvider,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web import langsearch
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import without_debug_body_previews
@@ -395,9 +395,7 @@ async def test_langsearch_sends_json_content_type() -> None:
             name="langsearch",
             api_url="https://api.langsearch.com",
             secret=SecretValue("example"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(1, 0, 0, 5), provider_name="langsearch"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="langsearch"),
         )
         assert isinstance(adapter, KeywordSearchProvider)
         assert len(await adapter.search("query")) == 2
@@ -410,7 +408,7 @@ def _http_adapter(
         name="langsearch",
         api_url="https://langsearch.example.test",
         secret=SecretValue("PRIVATE_AUTH"),
-        http_executor=HttpJsonExecutor(
+        http_executor=HttpExecutor(
             client, RetryPolicy(max_attempts, 0, 0, 5), provider_name="langsearch"
         ),
     )

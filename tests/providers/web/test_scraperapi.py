@@ -8,7 +8,7 @@ from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
 from agent_search_gateway.url_normalization import normalize_url
@@ -29,7 +29,7 @@ async def _search_payload(payload: object) -> list[KeywordSearchHit]:
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
         return await _adapter(executor).search("query")
 
 
@@ -130,7 +130,7 @@ async def test_scraperapi_reports_root_error_with_original_public_failure() -> N
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi", logger=logger
         )
         with pytest.raises(ExecutionFailure) as caught:
@@ -153,7 +153,7 @@ async def test_scraperapi_classifies_invalid_root_envelope(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=[]))
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
         with pytest.raises(ExecutionFailure, match="response must be an object"):
             await _adapter(executor).search("query")
 
@@ -175,7 +175,7 @@ async def test_scraperapi_classifies_invalid_results_envelope(
             )
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
         with pytest.raises(ExecutionFailure, match="organic_results must be an array"):
             await _adapter(executor).search("query")
 
@@ -203,7 +203,7 @@ async def test_scraperapi_classifies_success_without_reading_candidate_error_fie
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
         assert await _adapter(executor).search("query") == [
             KeywordSearchHit("https://example.com/a", "", "")
         ]
@@ -223,7 +223,7 @@ async def test_scraperapi_classifies_invalid_json_without_logging_body(
             lambda request: httpx.Response(200, text="PRIVATE_INVALID_JSON")
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi")
         with pytest.raises(ExecutionFailure, match="response was not valid JSON"):
             await _adapter(executor).search("query")
     diagnostics = _events(caplog, "provider_response_diagnostic")
@@ -257,7 +257,7 @@ async def test_scraperapi_selects_only_known_error_children_and_preserves_failur
             lambda request: httpx.Response(200, json={"error": error, "organic_results": []})
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="scraperapi", logger=logger
         )
         with pytest.raises(ExecutionFailure) as caught:

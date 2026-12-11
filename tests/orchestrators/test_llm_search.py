@@ -11,7 +11,7 @@ from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import ChatMessage
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.request_ids import bind_request_id
 from agent_search_gateway.result_writer import ResultWriter
@@ -389,7 +389,7 @@ async def test_protocol_retry_has_one_provider_terminal_outcome(
             name="openai",
             api_url="https://llm.example.test",
             secret=SecretValue("secret"),
-            executor=HttpJsonExecutor(http_client, policy, provider_name="openai", logger=logger),
+            executor=HttpExecutor(http_client, policy, provider_name="openai", logger=logger),
             retry_policy=policy,
             sleep=no_sleep,
             logger=logger,

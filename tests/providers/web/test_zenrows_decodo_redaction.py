@@ -10,7 +10,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.url_normalization import normalize_url
@@ -99,7 +99,7 @@ async def test_native_redaction_with_registered_secret(
 
     surfaced = ""
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name=provider, logger=logger
         )
         adapter = adapter_type(

@@ -14,7 +14,7 @@ from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
 from agent_search_gateway.models import ErrorResponse, URLFetchRequest, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _successful_path
@@ -212,8 +212,8 @@ async def test_independent_member_windows_count_physical_retries(
     )
     monkeypatch.setattr(
         runtime_module,
-        "HttpJsonExecutor",
-        partial(HttpJsonExecutor, monotonic=clock.monotonic, sleep=retry_sleep),
+        "HttpExecutor",
+        partial(HttpExecutor, monotonic=clock.monotonic, sleep=retry_sleep),
     )
     urls = [f"{_TARGET}/{index}" for index in range(6)]
     sends: list[str] = []

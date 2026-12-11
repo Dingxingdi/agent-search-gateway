@@ -10,7 +10,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFai
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor, ProviderResponseFailure
+from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from tests.support.http import RecordingJsonExecutor
 
@@ -36,7 +36,7 @@ async def test_baiduqianfan_search_posts_both_official_payloads() -> None:
         adapter = BaiduQianfanAdapter(
             name="baiduqianfan",
             secret=SecretValue("fixture-key"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="baiduqianfan"
             ),
         )
@@ -279,7 +279,7 @@ async def _search_http_branch(
         adapter = BaiduQianfanAdapter(
             name="baiduqianfan",
             secret=SecretValue("fixture-key"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="baiduqianfan", sleep=sleep
             ),
         )
@@ -701,7 +701,7 @@ async def _search_both(
         adapter = BaiduQianfanAdapter(
             name="baiduqianfan",
             secret=SecretValue("fixture-key"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="baiduqianfan", sleep=sleep
             ),
         )
@@ -924,7 +924,7 @@ async def test_baiduqianfan_retry_sleep_cancellation_stops_later_requests(
         adapter = BaiduQianfanAdapter(
             name="baiduqianfan",
             secret=SecretValue("fixture-key"),
-            http_executor=HttpJsonExecutor(
+            http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="baiduqianfan", sleep=sleep
             ),
         )

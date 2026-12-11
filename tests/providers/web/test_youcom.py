@@ -13,7 +13,7 @@ from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import (
-    HttpJsonExecutor,
+    HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
@@ -210,7 +210,7 @@ async def test_search_rejects_defensive_200_error(caplog: pytest.LogCaptureFixtu
         adapter = YouComAdapter(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
         )
         with pytest.raises(ProviderResponseFailure) as caught:
             await adapter.search("PRIVATE_QUERY")
@@ -259,7 +259,7 @@ async def test_search_errors_are_terminal_and_safe(
         adapter = YouComAdapter(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
         )
         with pytest.raises(ProviderResponseFailure) as caught:
             await adapter.search("PRIVATE_QUERY")
@@ -352,7 +352,7 @@ async def test_search_does_not_misclassify_normal_metadata(
         adapter = YouComAdapter(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
         )
         assert await adapter.search("PRIVATE_QUERY") == []
     diagnostic, _ = assert_safe_response_diagnostic(caplog, "success")
@@ -387,7 +387,7 @@ async def test_search_classifies_response_diagnostics(
         adapter = YouComAdapter(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
         )
         if semantic == "success":
             await adapter.search("PRIVATE_QUERY")
@@ -411,7 +411,7 @@ async def test_search_leaves_non_200_status_to_executor() -> None:
         adapter = YouComAdapter(
             name="youcom",
             secret=SecretValue("synthetic-key"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
         )
         with pytest.raises(ExecutionFailure, match="HTTP status 401") as caught:
             await adapter.search("合成查询")
@@ -535,7 +535,7 @@ async def test_fetch_reports_array_success_diagnostics(caplog: pytest.LogCapture
         adapter = YouComAdapter(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
         )
         assert await adapter.fetch(target) == URLFetchCandidate("PRIVATE_BODY", "PRIVATE_BODY")
     diagnostic, _ = assert_safe_response_diagnostic(caplog, "success")
@@ -566,7 +566,7 @@ async def test_fetch_classifies_unsuccessful_payload_diagnostics(
         adapter = YouComAdapter(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
         )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.fetch(normalize_url("https://example.com/page"))
@@ -603,7 +603,7 @@ async def test_fetch_rejects_defensive_200_error(
         adapter = YouComAdapter(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
         )
         with pytest.raises(ProviderResponseFailure) as caught:
             await adapter.fetch(normalize_url("https://example.com/page?key=PRIVATE_QUERY"))
@@ -648,9 +648,7 @@ def _mcp_adapter(
     return YouComAdapter(
         name="youcom",
         api_url=api_url,
-        http_executor=HttpJsonExecutor(
-            client, RetryPolicy(attempts, 0, 0, 5), provider_name="youcom"
-        ),
+        http_executor=HttpExecutor(client, RetryPolicy(attempts, 0, 0, 5), provider_name="youcom"),
     )
 
 
@@ -756,7 +754,7 @@ async def test_mcp_requests_isolate_shared_client_defaults() -> None:
             name="youcom",
             api_url="https://api.you.com",
             secret=SecretValue("rest-key"),
-            http_executor=HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
         )
         await rest.search("neutral query")
 

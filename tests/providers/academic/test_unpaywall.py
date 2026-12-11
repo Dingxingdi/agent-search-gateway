@@ -202,13 +202,13 @@ async def test_unpaywall_response_diagnostics_classify_normal_404(
 
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     response = httpx.Response(404, text="PRIVATE_BODY", headers={"content-type": "text/plain"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
         resolver = UnpaywallResolver(
-            HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="unpaywall"),
+            HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="unpaywall"),
             contact_email=SecretValue("PRIVATE_EMAIL@example.test"),
         )
         assert await resolver.resolve("10.1000/missing") is None
@@ -244,7 +244,7 @@ async def test_unpaywall_response_diagnostics_count_location_skips_without_urls(
 
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     response = httpx.Response(
@@ -263,7 +263,7 @@ async def test_unpaywall_response_diagnostics_count_location_skips_without_urls(
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
         resolver = UnpaywallResolver(
-            HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="unpaywall"),
+            HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="unpaywall"),
             contact_email=SecretValue("PRIVATE_EMAIL@example.test"),
         )
         result = await resolver.resolve("10.1000/locations")
@@ -312,13 +312,13 @@ async def test_unpaywall_invalid_envelope_has_safe_diagnostics(
 
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
         resolver = UnpaywallResolver(
-            HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="unpaywall"),
+            HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="unpaywall"),
             contact_email=SecretValue("PRIVATE_EMAIL@example.test"),
         )
         with pytest.raises(ProtocolFailure) as caught:
@@ -345,7 +345,7 @@ async def test_unpaywall_invalid_json_has_decode_diagnostics(
     import httpx
 
     from agent_search_gateway.models import RetryPolicy
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)
     calls = 0
@@ -357,7 +357,7 @@ async def test_unpaywall_invalid_json_has_decode_diagnostics(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         resolver = UnpaywallResolver(
-            HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="unpaywall"),
+            HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="unpaywall"),
             contact_email=SecretValue("PRIVATE_EMAIL@example.test"),
         )
         with pytest.raises(ProtocolFailure) as caught:

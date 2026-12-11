@@ -5,7 +5,7 @@ import pytest
 
 from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
 
@@ -25,7 +25,7 @@ async def test_live_tavily_search_response_shape() -> None:
         pytest.skip(f"{_TAVILY_ENV} is not set")
 
     async with httpx.AsyncClient(limits=httpx.Limits(max_connections=None)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             _POLICY,
             provider_name="tavily",
@@ -51,7 +51,7 @@ async def test_live_openai_chat_response_shape() -> None:
         pytest.skip(f"{_OPENAI_ENV} is not set")
 
     client = httpx.AsyncClient(limits=httpx.Limits(max_connections=None))
-    executor = HttpJsonExecutor(
+    executor = HttpExecutor(
         client,
         _POLICY,
         provider_name="openai-live",

@@ -16,7 +16,7 @@ from agent_search_gateway.config import resolve_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
@@ -695,7 +695,7 @@ async def test_apify_members_share_search_and_fetch(
                 assert member.capacity is not None and member.capacity.limit == limit
                 assert member.rate is not None
                 assert isinstance(member.adapter, ApifyAdapter)
-                assert isinstance(member.adapter._http, HttpJsonExecutor)
+                assert isinstance(member.adapter._http, HttpExecutor)
                 assert member.adapter._http._rate_gate is member.rate
                 assert member.adapter._http._client in client_factory.clients
         if enable_search and enable_fetch:
@@ -758,7 +758,7 @@ async def test_rest_web_members_share_each_facade_and_respect_fetch_order(
                 adapter = member.adapter
                 assert isinstance(adapter, (NimbleAdapter, ContextDevAdapter, ValyuAdapter))
                 assert adapter._api_url == f"https://{prefix}-{provider.name}.test"
-                assert isinstance(adapter._http, HttpJsonExecutor)
+                assert isinstance(adapter._http, HttpExecutor)
                 assert adapter._http._rate_gate is member.rate
                 assert adapter._http._client in client_factory.clients
     finally:
@@ -790,7 +790,7 @@ async def test_langsearch_runtime_injects_the_member_executor_and_rate_gate(
         assert isinstance(adapter, LangSearchAdapter)
         assert adapter._api_url == endpoint
         assert adapter._secret.reveal() == "x"
-        assert isinstance(adapter._http, HttpJsonExecutor)
+        assert isinstance(adapter._http, HttpExecutor)
         assert adapter._http._provider_name == "langsearch"
         assert member.rate is not None
         assert adapter._http._rate_gate is member.rate

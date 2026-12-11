@@ -31,7 +31,7 @@ from agent_search_gateway.providers.contracts import (
     ProviderCapabilities,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledLLMClient, PooledWebProvider
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
@@ -543,7 +543,7 @@ async def test_runtime_assembles_service_key_search_provider_with_owned_resource
         assert provider.name == provider_name
         assert member.adapter._api_url == (default_api_url if api_url is None else api_url)
         assert runtime.web_fetch_providers == ()
-        assert isinstance(member.adapter._http, HttpJsonExecutor)
+        assert isinstance(member.adapter._http, HttpExecutor)
         assert member.adapter._http._client is clients[0]
         assert member.capacity is not None and member.capacity.limit == 7
         assert set(runtime.llm_clients) == {"primary", "secondary"}
@@ -593,7 +593,7 @@ async def test_runtime_assembles_credentialless_jina_fetch_provider(
     assert provider.name == "jina"
     assert member.adapter._api_url == "https://reader.example.test"
     assert member.capacity is not None and member.capacity.limit == 5
-    assert isinstance(member.adapter._http, HttpJsonExecutor)
+    assert isinstance(member.adapter._http, HttpExecutor)
     assert member.adapter._http._client is clients[0]
 
     await runtime.aclose()
@@ -648,7 +648,7 @@ async def test_runtime_assembles_brightdata_with_one_shared_dual_adapter(
     assert member.adapter._api_url == "https://bright.example.test"
     assert member.adapter._search_zone == "search-zone"
     assert member.adapter._fetch_zone == "fetch-zone"
-    assert isinstance(member.adapter._http, HttpJsonExecutor)
+    assert isinstance(member.adapter._http, HttpExecutor)
     assert member.adapter._http._client is clients[0]
     assert "BRIGHT_CREDENTIAL_SENTINEL" not in repr(runtime)
 
@@ -1261,7 +1261,7 @@ async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_
                 assert isinstance(adapter, adapter_type)
                 assert adapter._api_url == origin
                 assert adapter._secret.reveal() == key
-                assert isinstance(adapter._http, HttpJsonExecutor)
+                assert isinstance(adapter._http, HttpExecutor)
                 assert adapter._http._client is client
                 assert member.capacity is not None and member.capacity.limit == limit
             assert members[0].rate is not None

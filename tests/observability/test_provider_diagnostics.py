@@ -30,7 +30,7 @@ from agent_search_gateway.providers.diagnostics import (
     safe_failure_reason,
 )
 from agent_search_gateway.providers.http import (
-    HttpJsonExecutor,
+    HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
@@ -505,7 +505,7 @@ _NEW_WEB_MARKERS = (
 NewWebAdapter = DoubaoAdapter | YouComAdapter | KeenableAdapter | OpenWebSearchAdapter
 
 
-def _new_web_adapter(provider: str, executor: HttpJsonExecutor) -> NewWebAdapter:
+def _new_web_adapter(provider: str, executor: HttpExecutor) -> NewWebAdapter:
     if provider == "open_websearch":
         return OpenWebSearchAdapter(
             name=provider,
@@ -544,7 +544,7 @@ async def _new_web_http(
         delays.append(delay)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0.01, 0.02, 5), provider_name=provider, sleep=sleep
         )
         yield _new_web_adapter(provider, executor), requests, delays
@@ -1108,7 +1108,7 @@ async def _youcom_mcp_http(
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(send), follow_redirects=True
         ) as client:
-            executor = HttpJsonExecutor(
+            executor = HttpExecutor(
                 client,
                 RetryPolicy(3, 0.25, 0.5, 5),
                 provider_name="youcom",

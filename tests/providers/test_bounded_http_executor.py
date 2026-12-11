@@ -8,7 +8,7 @@ from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
@@ -20,7 +20,7 @@ async def test_response_decoder_receives_response_headers_and_content() -> None:
         return httpx.Response(200, headers={"x-format": "sample"}, content=b"123")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
         result = await executor.request_json(
             "GET",
             "https://example.test",
@@ -60,7 +60,7 @@ async def test_bounded_response_enforces_actual_byte_limit(
         return httpx.Response(200, headers={**headers, "x-format": "raw"}, stream=stream)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
         call = executor.request_json(
             "GET",
             "https://example.test",
@@ -111,7 +111,7 @@ async def test_partial_read_diagnostic_survives_successful_retry(
         return {"semantic_result": "success"}
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 1), provider_name="test", logger=logger, rate_gate=gate
         )
         assert (
@@ -175,7 +175,7 @@ async def test_exhausted_partial_read_retains_safe_response_fields(attempts: int
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(attempts, 0, 0, 1), provider_name="test", logger=logger
         )
         with pytest.raises(ExecutionFailure) as caught:
@@ -250,7 +250,7 @@ async def test_cancelled_partial_response_has_one_safe_diagnostic(
         return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=stream)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 1), provider_name="test", logger=logger
         )
         task = asyncio.create_task(
@@ -320,7 +320,7 @@ async def test_preheader_failure_has_no_response_or_stale_http_fields(
 
     attempts = 2 if after_partial else 1
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(attempts, 0, 0, 1), provider_name="test", logger=logger
         )
         with pytest.raises(ExecutionFailure) as caught:
@@ -353,7 +353,7 @@ async def test_bounded_response_requires_positive_limit(limit: int) -> None:
         pytest.fail("invalid bound consumed a send")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
         with pytest.raises(ValueError, match="max_response_bytes"):
             await executor.request_json(
                 "GET", "https://example.test", stage="search", max_response_bytes=limit
@@ -384,7 +384,7 @@ async def test_bounded_error_response_skips_body_and_preserves_status_policy(sta
         return httpx.Response(200, content=b"1")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 1), provider_name="test", sleep=sleep, logger=logger
         )
         async with asyncio.timeout(0.25):
@@ -419,7 +419,7 @@ async def test_private_body_preview_omits_nested_payloads(body: bytes, prepared:
         return httpx.Response(200, stream=RecordingStream(body))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 1), provider_name="test", logger=logger
         )
         raw = b'{"text":"PRIVATE_PREPARED"}'
@@ -455,7 +455,7 @@ async def test_private_body_preview_retains_input_truncation_metadata(bounded: b
         return httpx.Response(200, content=b"{}")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 1), provider_name="test", logger=logger
         )
         assert (
@@ -499,7 +499,7 @@ async def test_bounded_request_rejects_response_hooks_before_dispatch(status: in
         transport=httpx.MockTransport(respond),
         event_hooks={"request": [on_request], "response": [buffer_response]},
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
         with pytest.raises(ValueError, match="response hooks"):
             await executor.request_json(
                 "POST", "https://example.test", stage="search", max_response_bytes=2
@@ -553,7 +553,7 @@ async def test_bounded_request_finishes_synchronously_after_deadline(
         return httpx.Response(status, stream=stream)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 1), provider_name="test", logger=logger
         )
         with pytest.raises(ExecutionFailure) as caught:
@@ -598,7 +598,7 @@ async def test_bounded_response_deadline_covers_whole_attempt(phase: str) -> Non
         return httpx.Response(200, stream=stream)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 0.03), provider_name="test", logger=logger
         )
         async with asyncio.timeout(1):
@@ -655,7 +655,7 @@ async def test_bounded_response_preserves_read_failure_or_cancellation_during_cl
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="test")
         task = asyncio.create_task(
             executor.request_json(
                 "GET", "https://example.test", stage="search", max_response_bytes=8
@@ -699,7 +699,7 @@ async def test_stalled_close_preserves_read_outcome_within_budget(failure: str) 
         transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
     ) as client:
         timeout = 5 if failure == "cancel" else 0.02
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, timeout), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, timeout), provider_name="test")
         task = asyncio.create_task(
             executor.request_json(
                 "GET", "https://example.test", stage="search", max_response_bytes=8
@@ -739,7 +739,7 @@ async def test_bounded_response_rejects_compression_before_first_chunk() -> None
         return httpx.Response(200, json=True)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
         with pytest.raises(ProtocolFailure) as caught:
             await executor.request_json(
                 "GET",
@@ -801,7 +801,7 @@ async def test_custom_decoder_emits_one_post_decode_diagnostic(outcome: str) -> 
         outcome, "provider_response"
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 1), provider_name="test", logger=logger
         )
         call = executor.request_json(
@@ -854,7 +854,7 @@ async def test_bounded_read_failure_diagnostics_before_decoder(
             lambda request: httpx.Response(200, headers=headers, stream=stream)
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 1), provider_name="test", logger=logger
         )
         with pytest.raises(ProtocolFailure) as caught:
@@ -919,7 +919,7 @@ async def test_parallel_http_branches_take_separate_permits_without_spending_own
         return httpx.Response(200, stream=RecordingStream(b"1"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 2), provider_name="example", rate_gate=gate
         )
 
@@ -953,7 +953,7 @@ async def test_bounded_attempt_deadline_starts_after_rate_permit() -> None:
             lambda request: httpx.Response(200, stream=RecordingStream(b"1"))
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 0.01), provider_name="test", rate_gate=gate
         )
         with initial_rate_budget(gate, SelectionBudget(1, 0)):

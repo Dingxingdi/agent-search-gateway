@@ -11,7 +11,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFai
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
 from agent_search_gateway.providers.web.brave import BraveAdapter
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
@@ -587,7 +587,7 @@ async def test_serp_adapters_report_rejected_candidate_counts(
             lambda request: httpx.Response(200, json={"organic_results": candidates})
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="serp")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="serp")
         adapter = factory(executor)
         hits = await adapter.search("query")
     assert [hit.url for hit in hits] == expected_urls
@@ -634,7 +634,7 @@ async def test_serp_adapters_report_only_selected_top_level_error(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="serp", logger=logger
         )
         with pytest.raises(ExecutionFailure) as caught:
@@ -673,7 +673,7 @@ async def test_serp_adapters_classify_malformed_envelopes(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="serp")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="serp")
         with pytest.raises(ExecutionFailure):
             await factory(executor).search("query")
     diagnostics = [
@@ -715,7 +715,7 @@ async def test_serp_adapters_keep_urls_and_ignore_candidate_error_text(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="serp", logger=logger
         )
         assert await factory(executor).search("query") == [
@@ -740,7 +740,7 @@ async def test_serp_adapters_classify_decode_without_logging_body(
             lambda request: httpx.Response(200, text="PRIVATE_INVALID_JSON")
         )
     ) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="serp", logger=logger
         )
         with pytest.raises(ExecutionFailure, match="response was not valid JSON"):
@@ -794,7 +794,7 @@ async def test_json_search_adapters_report_response_and_candidate_diagnostics(
             lambda request: httpx.Response(200, json=envelope(candidates))
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="json")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="json")
         hits = await factory(executor).search("query")
     accepted = len(candidates) - sum(rejections.values())
     assert len(hits) == accepted
@@ -861,7 +861,7 @@ async def test_json_search_diagnostics_never_log_candidate_or_response_body(
         else httpx.Response(200, json=payload)
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="json", logger=logger
         )
         if mode == "success":
@@ -935,7 +935,7 @@ async def test_content_search_adapters_report_counts_without_logging_bodies(
         results.pop(0)
     response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
         hits = await factory(executor).search("query")
     accepted = 1 if candidate_mode == "mixed" else 0
     rejections = {} if candidate_mode == "empty" else {"missing_url": 1, "invalid_record": 2}
@@ -992,7 +992,7 @@ async def test_content_search_adapters_observe_only_explicit_api_errors(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="content")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="content")
         assert await factory(executor).search("query") == []
     diagnostics = [
         vars(record)["gateway_fields"]
@@ -1022,7 +1022,7 @@ async def test_content_search_adapters_classify_invalid_responses_without_loggin
         else httpx.Response(200, json=["PRIVATE_INVALID_ENVELOPE"])
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="content")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="content")
         with pytest.raises(ExecutionFailure):
             await factory(executor).search("query")
     diagnostics = [
@@ -1089,7 +1089,7 @@ async def test_nested_search_adapters_report_candidate_diagnostics(
         return response
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
         hits = await factory(executor).search("PRIVATE_QUERY")
     if provider == "tinyfish":
         assert requests[0].url.params["query"] == "PRIVATE_QUERY"
@@ -1221,7 +1221,7 @@ async def test_all_keyword_search_adapters_execute_candidate_count_contract(
             lambda request: httpx.Response(200, json=envelope(candidates)),
         )
     ) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="all")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="all")
         hits = await factory(executor).search("query")
     assert [hit.url for hit in hits] == ["https://example.com/good"]
     summaries = [
@@ -1282,7 +1282,7 @@ async def test_nested_search_adapters_classify_malformed_responses_without_loggi
         return response
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="nested")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="nested")
         with pytest.raises(ExecutionFailure) as caught:
             await factory(executor).search("PRIVATE_QUERY")
     assert len(requests) == 1
@@ -1354,7 +1354,7 @@ async def test_decodo_search_skips_only_invalid_records(
     response = httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
         hits = await _decodo(executor).search("PRIVATE_QUERY")
 
     expected = (

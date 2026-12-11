@@ -13,7 +13,7 @@ from agent_search_gateway.credential_pool import CredentialMember, CredentialPoo
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import FetchOutcome, LLMInvocation, RetryPolicy
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.scheduler.fetch import FetchScheduler
@@ -303,7 +303,7 @@ async def test_first_http_permit_uses_remaining_selection_budget(
         return httpx.Response(200, text="body")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpJsonExecutor(
+        executor = HttpExecutor(
             client,
             RetryPolicy(2, 0, 0, 0.5),
             provider_name="a",

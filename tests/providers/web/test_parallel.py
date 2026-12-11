@@ -706,7 +706,7 @@ async def test_fetch_reports_safe_response_diagnostics(
 
     from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import DiagnosticText
-    from agent_search_gateway.providers.http import HttpJsonExecutor
+    from agent_search_gateway.providers.http import HttpExecutor
     from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
     caplog.set_level(logging.DEBUG)
@@ -739,9 +739,7 @@ async def test_fetch_reports_safe_response_diagnostics(
             name="parallel",
             api_url="https://parallel.example.test",
             secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(1, 0, 0, 5), provider_name="parallel"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="parallel"),
         )
         if case == "success":
             assert (await adapter.fetch(normalize_url(target))).content == "PRIVATE_BODY"

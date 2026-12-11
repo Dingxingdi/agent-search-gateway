@@ -12,7 +12,7 @@ from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.http import (
-    HttpJsonExecutor,
+    HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
@@ -143,7 +143,7 @@ def _settings(provider: str) -> tuple[str, SecretValue | None]:
 
 
 def _adapter(
-    provider: str, root: str, secret: SecretValue | None, executor: HttpJsonExecutor
+    provider: str, root: str, secret: SecretValue | None, executor: HttpExecutor
 ) -> _Adapter:
     if provider == "open_websearch":
         return OpenWebSearchAdapter(
@@ -192,7 +192,7 @@ async def _run(provider: str, stage: str) -> None:
             limits=httpx.Limits(max_connections=None),
             event_hooks={"request": [observed.request], "response": [observed.response]},
         ) as client:
-            executor = HttpJsonExecutor(client, _POLICY, provider_name=provider)
+            executor = HttpExecutor(client, _POLICY, provider_name=provider)
             adapter = _adapter(provider, root, secret, executor)
             if stage == "search":
                 hits = await adapter.search("Python programming language official documentation")
@@ -329,9 +329,7 @@ async def _run_youcom_mcp(query: str, transport: httpx.AsyncBaseTransport | None
             follow_redirects=False,
             event_hooks={"request": [guard]},
         ) as client:
-            executor = HttpJsonExecutor(
-                client, RetryPolicy(1, 0.25, 2.0, 30.0), provider_name="youcom"
-            )
+            executor = HttpExecutor(client, RetryPolicy(1, 0.25, 2.0, 30.0), provider_name="youcom")
             adapter = YouComAdapter(
                 name="youcom", api_url=_MCP_ENDPOINT, secret=None, http_executor=executor
             )

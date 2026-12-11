@@ -14,7 +14,7 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.url_normalization import normalize_url
@@ -137,9 +137,7 @@ async def test_zenrows_fetch_rejects_empty_body(body: str, status: int) -> None:
             name="zenrows",
             api_url="https://zenrows.example.test",
             secret=SecretValue("synthetic-native-key"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows"),
         )
         with pytest.raises(ExecutionFailure, match="page body is empty") as caught:
             await adapter.fetch(normalize_url("https://example.com"))
@@ -443,9 +441,7 @@ async def test_zenrows_search_reports_safe_documented_failure_diagnostics(
             name="zenrows",
             api_url="https://api.zenrows.test",
             secret=SecretValue("secret"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(1, 0, 0, 5), provider_name="zenrows"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zenrows"),
         )
         with pytest.raises(ExecutionFailure, match="provider reported failure"):
             await adapter.search("PRIVATE_QUERY")
@@ -506,9 +502,7 @@ async def test_zenrows_search_keeps_validation_when_diagnostics_fail(
             name="zenrows",
             api_url="https://api.zenrows.test",
             secret=SecretValue("secret"),
-            http_executor=HttpJsonExecutor(
-                client, RetryPolicy(1, 0, 0, 5), provider_name="zenrows"
-            ),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zenrows"),
         )
         if failure_reason is None:
             assert await adapter.search("query") == [
@@ -601,7 +595,7 @@ async def test_zenrows_native_http_terminal_status_does_not_retry(
         return _native_response(stage, status)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
         with pytest.raises(HttpStatusFailure) as caught:
             await _native_call(_native_adapter(executor), stage)
 
@@ -630,7 +624,7 @@ async def test_zenrows_native_http_retry_uses_bounded_attempts(
         return _native_response(stage, 200 if recover and len(requests) == 2 else status)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
         adapter = _native_adapter(executor)
         if recover:
             expected = (
@@ -674,7 +668,7 @@ async def test_zenrows_native_transport_retry_preserves_outcome(
         return _native_response(stage)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
         adapter = _native_adapter(executor)
         if recover:
             expected = (
@@ -708,7 +702,7 @@ async def test_zenrows_native_transport_cancellation_has_no_later_call(
         raise cancellation
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
         with pytest.raises(asyncio.CancelledError) as caught:
             await _native_call(_native_adapter(executor), stage)
 
@@ -736,7 +730,7 @@ async def test_zenrows_search_diagnostic_cancellation_propagates(
 
     monkeypatch.setattr(ZenRowsAdapter, "_search_response_diagnostics", cancel_diagnostics)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        executor = HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
         with pytest.raises(asyncio.CancelledError) as caught:
             await _native_adapter(executor).search("PRIVATE_QUERY")
 
