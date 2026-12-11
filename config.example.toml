@@ -137,6 +137,26 @@ max_concurrency = 5
 api_url = "https://api.scrape.do"
 api_key_env = "SCRAPE_DO_API_KEY"
 
+[web_providers.zenrows]
+enable_search = false
+enable_fetch = false
+
+[[web_providers.zenrows.credentials]]
+# Free-plan concurrency; check the account's current limits.
+api_url = "https://api.zenrows.com"
+api_key_env = "ZENROWS_API_KEY"
+max_concurrency = 5
+
+[web_providers.decodo]
+enable_search = false
+enable_fetch = false
+
+[[web_providers.decodo.credentials]]
+# Current Web Data API, not the legacy interface. Free-plan starting rate.
+api_url = "https://data.decodo.com"
+api_key_env = "DECODO_API_KEY"
+rate_limits = [{ requests = 10, period_seconds = 1 }]
+
 [web_providers.scraperapi]
 # Search may return google.com/goto wrappers instead of destination URLs (issue #74).
 # See README.md#known-provider-limitations; search can be disabled independently of fetch.

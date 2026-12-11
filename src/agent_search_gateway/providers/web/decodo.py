@@ -1,70 +1,128 @@
-"""Decodo Google Search template and Markdown scrape adapter."""
+"""Decodo Web Data API Search and Markdown Fetch adapter."""
 
+import json
 import logging
 from collections.abc import Mapping
 
 import httpx
 
 from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
+from ...observability import SecretValue
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
-from ..diagnostics import CandidateCounts, best_effort_diagnostics
+from ..diagnostics import best_effort_diagnostics
+from ._json_projection import parse_json_integer, shallow_json_projection
 from .common import (
     HttpRequester,
-    candidate_rejection_reason,
     configured_string,
     endpoint,
     failure,
+    keyword_hits_from_results,
     non_empty_string,
-    optional_string,
     require_list,
     require_object,
-    selected_error_fields,
+    require_string,
 )
 
-
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
-    try:
-        payload = response.json()
-    except ValueError:
-        return {"category": "decode", "semantic_result": "unknown"}
-    return _search_payload_diagnostics(payload)
+_LOGGER = logging.getLogger(__name__)
 
 
-def _search_payload_diagnostics(payload: object) -> dict[str, object]:
+def _search_results(payload: object, provider: str) -> list[object]:
     fields: dict[str, object] = {"category": "invalid_envelope", "semantic_result": "unknown"}
+    try:
+        root = require_object(payload, provider, "search", "response")
+        fields["response_kind"] = "object"
+        status = require_string(root.get("status"), provider, "search", "status")
+        fields["upstream_status"] = status
+        if status != "done":
+            if status == "failed":
+                fields.update(
+                    category="provider_response",
+                    semantic_result="error",
+                    upstream_message=root.get("message"),
+                )
+            raise failure(
+                provider,
+                "search",
+                "provider reported failure" if status == "failed" else "status must be done",
+            )
+        results_key = "search_results" if "search_results" in root else "organic"
+        return require_list(root.get(results_key), provider, "search", results_key)
+    except ExecutionFailure as exc:
+        exc.diagnostics = best_effort_diagnostics(lambda: fields)
+        raise
+
+
+def _fetch_content(text: str, provider: str) -> str:
+    if not text.strip():
+        raise failure(
+            provider,
+            "fetch",
+            "page body is empty",
+            diagnostics={"semantic_result": "empty", "response_kind": "text"},
+        )
+    if not text.lstrip().startswith("{"):
+        return text
+    depth_limited = False
+    try:
+        payload = json.loads(text, parse_int=parse_json_integer)
+    except json.JSONDecodeError:
+        return text
+    except ValueError:
+        raise failure(
+            provider,
+            "fetch",
+            "response JSON could not be decoded",
+            diagnostics={"category": "invalid_envelope", "semantic_result": "unknown"},
+        ) from None
+    except RecursionError:
+        depth_limited = True
+        try:
+            payload = shallow_json_projection(text)
+        except ValueError:
+            raise failure(
+                provider,
+                "fetch",
+                "response structure cannot be determined after decoder depth limit",
+                diagnostics={"category": "invalid_envelope", "semantic_result": "unknown"},
+            ) from None
     if not isinstance(payload, dict):
-        return fields
-    pages = payload.get("results")
-    if not isinstance(pages, list) or not pages or not isinstance(pages[0], dict):
-        return fields
-    page = pages[0]
-    fields["upstream_status"] = page.get("status_code")
-    if page.get("status_code") != 200 and type(page.get("status_code")) in (str, int):
-        fields.update(category="provider_response", semantic_result="error", response_kind="object")
-    content = page.get("content")
-    if not isinstance(content, dict):
-        return fields
-    errors = content.get("errors", [])
-    if not isinstance(errors, list):
-        return fields
-    if errors:
-        fields.update(category="provider_response", semantic_result="error", response_kind="object")
-        # Select only the first error's known scalar fields; never expand the list.
-        fields.update(selected_error_fields(errors[0]))
-        return fields
-    if page.get("status_code") != 200:
-        return fields
-    wrapper = content.get("results")
-    if not isinstance(wrapper, dict):
-        return fields
-    parsed = wrapper.get("results")
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("organic"), list):
-        return fields
-    fields.pop("category")
-    fields.update(semantic_result="success", response_kind="object")
-    return fields
+        return text
+    results = payload.get("results")
+    identified = (
+        isinstance(results, list)
+        and any(isinstance(row, dict) and "task_id" in row for row in results)
+    ) or (isinstance(results, dict) and "task_id" in results)
+    if not identified:
+        return text
+
+    fields: dict[str, object] = {
+        "category": "invalid_envelope",
+        "semantic_result": "unknown",
+        "response_kind": "object",
+    }
+    try:
+        if depth_limited:
+            # Projection recognizes framing only; its discarded values are unvalidated.
+            raise failure(provider, "fetch", "native response exceeds decoder depth limit")
+        rows = require_list(results, provider, "fetch", "results")
+        if len(rows) != 1:
+            raise failure(provider, "fetch", "results must contain exactly one result")
+        row = require_object(rows[0], provider, "fetch", "result")
+        non_empty_string(row.get("task_id"), provider, "fetch", "result.task_id")
+        status = row.get("status_code")
+        if type(status) is not int:
+            raise failure(provider, "fetch", "result.status_code must be an integer")
+        if not 200 <= status < 300 or status in {202, 204}:
+            fields.update(
+                category="provider_response", semantic_result="error", upstream_status=status
+            )
+            reason = "result is unfinished" if status in {202, 204} else "result reported failure"
+            raise failure(provider, "fetch", reason)
+        return non_empty_string(row.get("content"), provider, "fetch", "result.content")
+    except ExecutionFailure as exc:
+        exc.diagnostics = best_effort_diagnostics(lambda: fields)
+        raise
 
 
 class DecodoAdapter:
@@ -83,87 +141,57 @@ class DecodoAdapter:
 
     @property
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Basic {self._secret.reveal()}"}
+        return {"Authorization": f"Bearer {self._secret.reveal()}"}
 
     async def search(self, query: str) -> list[KeywordSearchHit]:
         payload = await self._http.request_json(
             "POST",
-            endpoint(self._api_url, "/v2/scrape"),
+            endpoint(self._api_url, "/v1/search"),
             stage="search",
-            response_diagnostics=_search_response_diagnostics,
+            response_diagnostics=self._search_response_diagnostics,
+            preview_bodies=False,
             headers=self._headers,
-            json_body={"target": "google_search", "query": query, "parse": True},
+            json_body={"query": query},
         )
-        try:
-            results = self._organic_results(payload)
-        except ExecutionFailure as exc:
-            exc.diagnostics = best_effort_diagnostics(lambda: _search_payload_diagnostics(payload))
-            raise
-        counts = CandidateCounts(len(results))
-        hits: list[KeywordSearchHit] = []
-        for item in results:
-            try:
-                result = require_object(item, self.name, "search", "result")
-                hits.append(
-                    KeywordSearchHit(
-                        url=non_empty_string(result.get("url"), self.name, "search", "result.url"),
-                        title=optional_string(
-                            result.get("title"), self.name, "search", "result.title"
-                        ),
-                        snippet=optional_string(
-                            result.get("desc"), self.name, "search", "result.desc"
-                        ),
-                    )
-                )
-            except ExecutionFailure:
-                counts.reject(candidate_rejection_reason(item, "url"))
-                continue
-            counts.accept()
-        log_event(
-            logging.getLogger(__name__),
-            logging.DEBUG,
-            "provider_candidates_summary",
-            provider=self.name,
-            stage="search",
-            phase="adapter",
-            exc_info=False,
-            **counts.as_fields(),
-        )
-        return hits
+        results = _search_results(payload, self.name)
+        projected = [
+            {
+                "link": item.get("link"),
+                "title": item.get("title"),
+                "snippet": item.get("description"),
+            }
+            if isinstance(item, dict)
+            else item
+            for item in results
+        ]
+        return keyword_hits_from_results(projected, self.name, logger=_LOGGER, url_key="link")
 
     async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
-        text = await self._http.request_text(
+        decoded = await self._http.request_json(
             "POST",
-            endpoint(self._api_url, "/v2/scrape"),
+            endpoint(self._api_url, "/v1/scrape"),
             stage="fetch",
+            response_decoder=lambda response: _fetch_content(response.text, self.name),
+            response_diagnostics=self._fetch_response_diagnostics,
             headers=self._headers,
             json_body={"url": str(url), "markdown": True},
         )
-        if not text.strip():
-            raise failure(
-                self.name,
-                "fetch",
-                "page body is empty",
-                diagnostics={"semantic_result": "empty", "response_kind": "text"},
-            )
-        return URLFetchCandidate(text, text)
+        markdown = require_string(decoded, self.name, "fetch", "response")
+        return URLFetchCandidate(markdown, markdown)
 
-    def _organic_results(self, payload: object) -> list[object]:
-        root = require_object(payload, self.name, "search", "response")
-        pages = require_list(root.get("results"), self.name, "search", "results")
-        if not pages:
-            raise failure(self.name, "search", "results must contain a parsed page")
-        page = require_object(pages[0], self.name, "search", "result page")
-        if page.get("status_code") != 200:
-            raise failure(self.name, "search", "provider reported failure")
-        content = require_object(page.get("content"), self.name, "search", "content")
-        errors = require_list(content.get("errors", []), self.name, "search", "content.errors")
-        if errors:
-            raise failure(self.name, "search", "provider reported failure")
-        parsed_wrapper = require_object(
-            content.get("results"), self.name, "search", "content.results"
-        )
-        parsed = require_object(
-            parsed_wrapper.get("results"), self.name, "search", "content.results.results"
-        )
-        return require_list(parsed.get("organic"), self.name, "search", "organic")
+    def _fetch_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+        fields: dict[str, object] = {"response_kind": "text"}
+        if not response.is_success:
+            fields["semantic_result"] = "error"
+        return fields
+
+    def _search_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+        try:
+            payload = response.json()
+        except ValueError:
+            return {"category": "decode", "semantic_result": "unknown"}
+        try:
+            _search_results(payload, self.name)
+        except ExecutionFailure as exc:
+            return exc.diagnostics
+        return {"semantic_result": "success", "response_kind": "object", "upstream_status": "done"}
