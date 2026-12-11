@@ -8,6 +8,8 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [6.0.0] - 2026-12-11
+
 ### Added
 
 - ZenRows supports keyword search through native Fetch + Extract. ZenRows and Decodo now have opt-in Search and Fetch examples in `config.example.toml`.
