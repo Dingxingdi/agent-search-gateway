@@ -138,12 +138,13 @@ def test_resolved_credential_snapshots_read_only_options_and_hides_sensitive_val
         assert sensitive not in repr(credential)
 
 
-def test_web_credentials_preserve_order_and_validate_every_member() -> None:
+@pytest.mark.parametrize("name", ["tavily", "zenrows", "decodo"])
+def test_web_credentials_preserve_order_and_validate_every_member(name: str) -> None:
     members = [
         {"api_url": "https://one.example", "api_key_env": "ONE"},
         {"api_url": "https://two.example", "api_key_env": "TWO"},
     ]
-    data = {"web_providers": {"tavily": {"enable_search": True, "credentials": members}}}
+    data = {"web_providers": {name: {"enable_search": True, "credentials": members}}}
     registry = build_default_registry()
     [provider] = resolve_web_provider_config(data, registry, {"ONE": "a", "TWO": "b"}).providers
     assert [(c.options, c.api_key_env) for c in provider.credentials] == [
@@ -152,7 +153,7 @@ def test_web_credentials_preserve_order_and_validate_every_member() -> None:
     ]
     assert [c.api_key.reveal() for c in provider.credentials if c.api_key] == ["a", "b"]
     assert dict(provider.options) == {}
-    with pytest.raises(ConfigFailure, match=r"tavily\.credentials\[1\]"):
+    with pytest.raises(ConfigFailure, match=rf"{name}\.credentials\[1\]"):
         resolve_web_provider_config(data, registry, {"ONE": "a"})
 
 
@@ -236,13 +237,18 @@ def test_legacy_default_max_concurrency_requires_migration() -> None:
         ({"credential_strategy": None}, None),
     ],
 )
-def test_web_credential_strategy(table: dict[str, object], expected: str | None) -> None:
-    config = {"web_providers": {"jina": {"enable_fetch": True, "credentials": [{}], **table}}}
+@pytest.mark.parametrize("name", ["jina", "zenrows", "decodo"])
+def test_web_credential_strategy(name: str, table: dict[str, object], expected: str | None) -> None:
+    member = {} if name == "jina" else {"api_key_env": "KEY"}
+    config = {"web_providers": {name: {"enable_fetch": True, "credentials": [member], **table}}}
+    environment = {"KEY": "fixture"}
     if expected is None:
-        with pytest.raises(ConfigFailure, match="web_providers.jina.credential_strategy"):
-            resolve_web_provider_config(config, build_default_registry(), {})
+        with pytest.raises(ConfigFailure, match=rf"web_providers\.{name}\.credential_strategy"):
+            resolve_web_provider_config(config, build_default_registry(), environment)
     else:
-        [provider] = resolve_web_provider_config(config, build_default_registry(), {}).providers
+        [provider] = resolve_web_provider_config(
+            config, build_default_registry(), environment
+        ).providers
         assert provider.credential_strategy == expected
 
 
@@ -301,9 +307,11 @@ def test_youcom_credentials_validate_each_endpoint_and_key_pair(
         ("tinyfish", "fetch_api_url"),
         ("brightdata", "search_zone"),
         ("brightdata", "fetch_zone"),
+        ("zenrows", "api_url"),
+        ("decodo", "api_url"),
     ],
 )
-@pytest.mark.parametrize("value", [None, 42, "   ", {"private.invalid": 1}])
+@pytest.mark.parametrize("value", [None, 42, "", "   ", {"private.invalid": 1}])
 def test_web_credentials_validate_explicit_endpoint_and_zone_types(
     name: str, field: str, value: object
 ) -> None:
@@ -315,13 +323,16 @@ def test_web_credentials_validate_explicit_endpoint_and_zone_types(
     assert "private.invalid" not in str(error.value)
 
 
+@pytest.mark.parametrize("name", ["jina", "zenrows", "decodo"])
 @pytest.mark.parametrize(
     "fields",
     [{}, {"credentials": []}, {"credentials": {}}, {"credentials": "x"}, {"credentials": [False]}],
 )
-def test_web_credentials_must_be_a_nonempty_array_of_tables(fields: dict[str, object]) -> None:
-    config = {"web_providers": {"jina": {"enable_fetch": True, **fields}}}
-    with pytest.raises(ConfigFailure, match="web_providers.jina.credentials"):
+def test_web_credentials_must_be_a_nonempty_array_of_tables(
+    name: str, fields: dict[str, object]
+) -> None:
+    config = {"web_providers": {name: {"enable_fetch": True, **fields}}}
+    with pytest.raises(ConfigFailure, match=rf"web_providers\.{name}\.credentials"):
         resolve_web_provider_config(config, build_default_registry(), {})
 
 
@@ -337,14 +348,32 @@ def test_web_credentials_must_be_a_nonempty_array_of_tables(fields: dict[str, ob
         ("jina", "use_proxy"),
         ("jina", "credentials"),
         ("jina", "arbitrary_option"),
+        *(
+            (name, field)
+            for name in ("zenrows", "decodo")
+            for field in ("search_api_url", "fetch_api_url", "arbitrary_option")
+        ),
     ],
 )
-def test_web_credentials_reject_unregistered_overrides(name: str, field: str) -> None:
-    config = {
-        "web_providers": {name: {"enable_fetch": True, "credentials": [{field: "private.invalid"}]}}
-    }
-    with pytest.raises(ConfigFailure) as error:
-        resolve_web_provider_config(config, build_default_registry(), {})
+@pytest.mark.parametrize("enabled", [False, True])
+def test_web_credentials_reject_unregistered_overrides(
+    name: str, field: str, enabled: bool
+) -> None:
+    member: dict[str, object] = (
+        {"search_api_url": "https://search.example", "fetch_api_url": "https://fetch.example"}
+        if name == "tinyfish"
+        else {"api_url": "https://provider.example"}
+    )
+    if name not in {"jina", "open_websearch"}:
+        member["api_key_env"] = "KEY"
+    config = {"web_providers": {name: {"enable_fetch": enabled, "credentials": [member]}}}
+    registry = build_default_registry()
+    environment = {"KEY": "synthetic-key"}
+    resolve_web_provider_config(config, registry, environment)
+
+    member[field] = "private.invalid"
+    with pytest.raises(ConfigFailure, match="contains an unknown credential option") as error:
+        resolve_web_provider_config(config, registry, environment)
     assert f"web_providers.{name}.credentials[0]" in str(error.value)
     assert "private.invalid" not in str(error.value)
 
@@ -930,7 +959,6 @@ def test_disabled_parallel_still_rejects_unknown_top_level_option() -> None:
 @pytest.mark.parametrize(
     ("provider_name", "unsupported_flag"),
     [
-        ("zenrows", "enable_search"),
         ("scrapingant", "enable_search"),
         ("serpapi", "enable_fetch"),
         ("jina", "enable_search"),
@@ -1049,7 +1077,16 @@ def test_disabled_new_provider_needs_no_credential_or_constructor_validation() -
     }
 
 
-_NEW_KEYED_PROVIDERS = ("doubao", "youcom", "keenable", "nimble", "context_dev", "valyu")
+_NEW_KEYED_PROVIDERS = (
+    "doubao",
+    "youcom",
+    "keenable",
+    "nimble",
+    "context_dev",
+    "valyu",
+    "zenrows",
+    "decodo",
+)
 _NEW_PROVIDERS = (*_NEW_KEYED_PROVIDERS, "open_websearch")
 
 
@@ -1134,13 +1171,21 @@ def test_disabled_open_websearch_preserves_unvalidated_options() -> None:
 
 
 @pytest.mark.parametrize("provider_name", _NEW_PROVIDERS)
-def test_new_provider_options_preserve_shared_fields(provider_name: str) -> None:
+@pytest.mark.parametrize("use_proxy", [False, True])
+def test_new_provider_options_preserve_shared_fields(provider_name: str, use_proxy: bool) -> None:
     engines = ["google", "bing", "google"]
     table: dict[str, object] = {
         "enable_search": True,
         "enable_fetch": True,
+        "use_proxy": use_proxy,
+        "credential_strategy": "fill_first",
     }
-    member: dict[str, object] = {"api_url": "https://provider.example.test/", "max_concurrency": 7}
+    member: dict[str, object] = {
+        "api_url": "https://provider.example.test/",
+        "max_concurrency": 7,
+        "rate_limits": [{"requests": 10, "period_seconds": 2}],
+        "min_interval_seconds": 0.25,
+    }
     table["credentials"] = [member]
     expected: dict[str, object] = {"api_url": "https://provider.example.test/"}
     if provider_name in _NEW_KEYED_PROVIDERS:
@@ -1153,8 +1198,15 @@ def test_new_provider_options_preserve_shared_fields(provider_name: str) -> None
         build_default_registry(),
         {"KEY": "fixture-value"},
     ).providers
+    assert provider.use_proxy is use_proxy
+    assert provider.credential_strategy == "fill_first"
     assert dict(provider.credentials[0].options) == expected
     assert provider.credentials[0].max_concurrency == 7
+    assert [
+        (window.requests, window.period_seconds)
+        for window in provider.credentials[0].rate_policy.windows
+    ] == [(10, 2)]
+    assert provider.credentials[0].rate_policy.min_interval_seconds == 0.25
     if provider_name == "open_websearch":
         assert provider.options["engines"] is engines
         assert isinstance(provider.options["engines"], list)
@@ -1187,6 +1239,8 @@ def test_new_provider_independent_capability_switches(
     ).providers
     assert provider.enable_search is search
     assert provider.enable_fetch is fetch
+    assert provider.use_proxy is True
+    assert provider.credential_strategy == "round_robin"
     if not search and not fetch:
         assert provider.credentials == ()
     elif provider_name in _NEW_KEYED_PROVIDERS:
@@ -1245,7 +1299,7 @@ def test_new_keyed_provider_resolves_only_explicit_secret(provider_name: str) ->
 
 
 @pytest.mark.parametrize("provider_name", _NEW_KEYED_PROVIDERS)
-@pytest.mark.parametrize("credential", [None, "", "MISSING"])
+@pytest.mark.parametrize("credential", [None, "", "MISSING", "EMPTY"])
 def test_new_keyed_provider_requires_named_environment_value(
     provider_name: str,
     credential: str | None,
@@ -1256,17 +1310,26 @@ def test_new_keyed_provider_requires_named_environment_value(
         resolve_web_provider_config(
             {"web_providers": {provider_name: table}},
             build_default_registry(),
-            {"OTHER": "unused"},
+            {"OTHER": "unused", "EMPTY": ""},
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"web_providers.{provider_name}.credentials[0]" in str(caught.value)
 
 
-@pytest.mark.parametrize("name", ["nimble", "context_dev", "valyu"])
+@pytest.mark.parametrize("name", ["nimble", "context_dev", "valyu", "zenrows", "decodo"])
 @pytest.mark.parametrize(
-    "option", [{"api_url": "  "}, {"api_url": 9}, {"min_interval_seconds": -1}]
+    ("option", "field"),
+    [
+        ({"api_url": "  "}, "api_url"),
+        ({"api_url": 9}, "api_url"),
+        ({"max_concurrency": 0}, "max_concurrency"),
+        ({"min_interval_seconds": -1}, "min_interval_seconds"),
+        ({"rate_limits": {}}, "rate_limits"),
+        ({"rate_limits": [{"requests": 0, "period_seconds": 1}]}, "rate_limits[0].requests"),
+    ],
 )
 def test_rest_web_rejects_invalid_member_endpoint_or_interval(
-    name: str, option: dict[str, object]
+    name: str, option: dict[str, object], field: str
 ) -> None:
     table = {"enable_search": True, "credentials": [{"api_key_env": "KEY", **option}]}
     with pytest.raises(ConfigFailure) as caught:
@@ -1274,6 +1337,7 @@ def test_rest_web_rejects_invalid_member_endpoint_or_interval(
             {"web_providers": {name: table}}, build_default_registry(), {"KEY": "fixture"}
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"web_providers.{name}.credentials[0].{field}" in str(caught.value)
 
 
 def test_web_provider_resolves_multiple_rate_windows_without_adapter_options() -> None:
@@ -1629,7 +1693,7 @@ def test_web_provider_use_proxy_defaults_and_boolean_values(
         assert provider.credentials == ()
 
 
-@pytest.mark.parametrize("name", ["firecrawl", "jina", "unknown_disabled"])
+@pytest.mark.parametrize("name", ["firecrawl", "jina", "zenrows", "decodo", "unknown_disabled"])
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("value", ["false", "do-not-echo-proxy", 0, 1, None, [], {}, ()])
 def test_web_provider_use_proxy_is_strict_boolean(name: str, enabled: bool, value: object) -> None:

@@ -7,7 +7,7 @@ from typing import Protocol
 import httpx
 import pytest
 
-from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit
@@ -28,8 +28,10 @@ from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
 from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
+from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 
 class _SearchAdapter(Protocol):
@@ -292,6 +294,15 @@ def _decodo(executor: HttpRequester) -> _SearchAdapter:
     )
 
 
+def _zenrows(executor: HttpRequester) -> _SearchAdapter:
+    return ZenRowsAdapter(
+        name="zenrows",
+        api_url="https://zenrows.example.test",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+
+
 def _scrapingdog(executor: HttpRequester) -> _SearchAdapter:
     return ScrapingDogAdapter(
         name="scrapingdog",
@@ -328,18 +339,12 @@ def _serpapi(executor: HttpRequester) -> _SearchAdapter:
     )
 
 
+def _zenrows_payload(results: list[object]) -> dict[str, object]:
+    return {"parsed": {"organic_results": results}}
+
+
 def _decodo_payload(results: list[object]) -> object:
-    return {
-        "results": [
-            {
-                "status_code": 200,
-                "content": {
-                    "errors": [],
-                    "results": {"results": {"organic": results}},
-                },
-            }
-        ]
-    }
+    return {"status": "done", "search_results": results}
 
 
 @pytest.mark.parametrize(
@@ -373,10 +378,22 @@ def _decodo_payload(results: list[object]) -> object:
             _decodo,
             _decodo_payload(
                 [
+                    {"link": "https://example.com/a", "title": "A"},
+                    None,
+                    {"link": 1},
+                    {"link": "https://example.com/bad", "description": []},
+                    {"link": "https://example.com/b", "title": "B"},
+                ]
+            ),
+        ),
+        (
+            _zenrows,
+            _zenrows_payload(
+                [
                     {"url": "https://example.com/a", "title": "A"},
                     None,
                     {"url": 1},
-                    {"url": "https://example.com/bad", "desc": []},
+                    {"url": "https://example.com/bad", "snippet": []},
                     {"url": "https://example.com/b", "title": "B"},
                 ]
             ),
@@ -434,6 +451,7 @@ def _decodo_payload(results: list[object]) -> object:
         "brightdata",
         "scrape_do",
         "decodo",
+        "zenrows",
         "scrapingdog",
         "scrapegraphai",
         "scraperapi",
@@ -468,21 +486,21 @@ async def test_new_search_adapters_skip_only_isolated_malformed_results(
             [
                 [],
                 {},
-                {"results": {}},
-                {"results": []},
-                {
-                    "results": [
-                        {
-                            "status_code": 200,
-                            "content": {
-                                "errors": ["RAW_VENDOR_DIAGNOSTIC"],
-                                "results": {"results": {"organic": []}},
-                            },
-                        }
-                    ]
-                },
+                {"status": "done", "search_results": {}},
+                {"status": "done"},
+                {"status": "failed", "message": "RAW_VENDOR_DIAGNOSTIC"},
             ],
             _decodo_payload([]),
+        ),
+        (
+            _zenrows,
+            [
+                [],
+                {},
+                {"parsed": {"organic_results": {}}},
+                {"code": "AUTH004", "detail": "RAW_VENDOR_DIAGNOSTIC"},
+            ],
+            _zenrows_payload([]),
         ),
         (
             _scrapingdog,
@@ -509,6 +527,7 @@ async def test_new_search_adapters_skip_only_isolated_malformed_results(
         "brightdata",
         "scrape_do",
         "decodo",
+        "zenrows",
         "scrapingdog",
         "scrapegraphai",
         "scraperapi",
@@ -1022,8 +1041,8 @@ async def test_content_search_adapters_classify_invalid_responses_without_loggin
 
 @pytest.mark.parametrize(
     ("factory", "provider"),
-    [(_parallel, "parallel"), (_tinyfish, "tinyfish"), (_decodo, "decodo")],
-    ids=["parallel", "tinyfish", "decodo"],
+    [(_parallel, "parallel"), (_tinyfish, "tinyfish"), (_decodo, "decodo"), (_zenrows, "zenrows")],
+    ids=["parallel", "tinyfish", "decodo", "zenrows"],
 )
 @pytest.mark.parametrize("mode", ["mixed", "empty", "all-invalid"])
 async def test_nested_search_adapters_report_candidate_diagnostics(
@@ -1036,40 +1055,32 @@ async def test_nested_search_adapters_report_candidate_diagnostics(
     candidates: list[object] = [
         {
             "url": "https://www.google.com/goto?url=https%3A%2F%2Fexample.com",
+            "link": "https://www.google.com/goto?url=https%3A%2F%2Fexample.com",
             "title": "Title",
             "excerpts": ["PRIVATE_EXCERPT"],
             "snippet": "PRIVATE_SNIPPET",
-            "desc": "PRIVATE_DESCRIPTION",
+            "description": "PRIVATE_DESCRIPTION",
             "error": {"message": "PRIVATE_CANDIDATE_ERROR"},
         },
         None,
         {},
-        {"url": "https://example.com/bad", "excerpts": [1], "snippet": [], "desc": []},
+        {
+            "url": "https://example.com/bad",
+            "link": "https://example.com/bad",
+            "excerpts": [1],
+            "snippet": [],
+            "description": [],
+        },
     ]
     if mode == "empty":
         candidates.clear()
     elif mode == "all-invalid":
         candidates.pop(0)
-    payload = {"results": candidates}
-    if provider == "decodo":
-        payload = {
-            "results": [
-                {
-                    "status_code": 200,
-                    "content": {
-                        "errors": [],
-                        "results": {"results": {"organic": candidates}},
-                    },
-                },
-                {
-                    "status_code": 200,
-                    "content": {
-                        "errors": [],
-                        "results": {"results": {"organic": [{"url": "PRIVATE_SECOND_PAGE"}]}},
-                    },
-                },
-            ]
-        }
+    payload: object = {"results": candidates}
+    if provider == "zenrows":
+        payload = _zenrows_payload(candidates)
+    elif provider == "decodo":
+        payload = _decodo_payload(candidates)
     response = httpx.Response(200, json=payload)
     requests: list[httpx.Request] = []
 
@@ -1092,6 +1103,7 @@ async def test_nested_search_adapters_report_candidate_diagnostics(
                 "parallel": "PRIVATE_EXCERPT",
                 "tinyfish": "PRIVATE_SNIPPET",
                 "decodo": "PRIVATE_DESCRIPTION",
+                "zenrows": "PRIVATE_SNIPPET",
             }[provider]
         )
     summaries = [
@@ -1121,10 +1133,19 @@ async def test_nested_search_adapters_report_candidate_diagnostics(
     assert len(diagnostics) == 1
     assert diagnostics[0]["semantic_result"] == "success"
     assert diagnostics[0]["response_bytes"] == len(response.content)
+    if provider in {"zenrows", "decodo"}:
+        assert len(requests) == 1
+        assert diagnostics[0]["provider"] == provider
+        assert diagnostics[0]["stage"] == "search"
+        assert diagnostics[0]["http_status"] == 200
+        assert diagnostics[0]["response_kind"] == "object"
+        assert diagnostics[0]["content_type"] == "application/json"
+        expected_path = "/v1/" if provider == "zenrows" else "/v1/search"
+        assert diagnostics[0]["endpoint"] == f"https://{provider}.example.test{expected_path}"
     if provider == "tinyfish":
         assert diagnostics[0]["endpoint"] == "https://search.tiny.example.test"
     if provider == "decodo":
-        assert diagnostics[0]["upstream_status"].text == "200"
+        assert diagnostics[0]["upstream_status"].text == "done"
     formatter = KeyValueFormatter(SecretRedactor())
     assert "PRIVATE_" not in "\n".join(
         formatter.format(record) for record in caplog.records if hasattr(record, "gateway_event")
@@ -1145,6 +1166,7 @@ async def test_nested_search_adapters_report_candidate_diagnostics(
         (_brightdata, lambda results: {"organic": results}),
         (_scrape_do, lambda results: {"organic_results": results}),
         (_decodo, _decodo_payload),
+        (_zenrows, _zenrows_payload),
         (_scrapingdog, lambda results: {"organic_results": results}),
         (_scrapegraphai, lambda results: {"results": results}),
         (_scraperapi, lambda results: {"organic_results": results}),
@@ -1162,6 +1184,7 @@ async def test_nested_search_adapters_report_candidate_diagnostics(
         "brightdata",
         "scrape_do",
         "decodo",
+        "zenrows",
         "scrapingdog",
         "scrapegraphai",
         "scraperapi",
@@ -1223,7 +1246,9 @@ async def test_all_keyword_search_adapters_execute_candidate_count_contract(
 
 
 @pytest.mark.parametrize(
-    "factory", [_parallel, _tinyfish, _decodo], ids=["parallel", "tinyfish", "decodo"]
+    "factory",
+    [_parallel, _tinyfish, _decodo, _zenrows],
+    ids=["parallel", "tinyfish", "decodo", "zenrows"],
 )
 @pytest.mark.parametrize("mode", ["root", "missing-results", "invalid-results", "decode"])
 async def test_nested_search_adapters_classify_malformed_responses_without_logging_body(
@@ -1241,15 +1266,34 @@ async def test_nested_search_adapters_classify_malformed_responses_without_loggi
             "results": {"message": "PRIVATE_RESPONSE_BODY"},
         }
     )
+    if factory is _zenrows and mode == "invalid-results":
+        payload = {"parsed": {"organic_results": {"message": "PRIVATE_RESPONSE_BODY"}}}
+    if factory is _decodo and mode == "invalid-results":
+        payload = {"status": "done", "search_results": {"message": "PRIVATE_RESPONSE_BODY"}}
     response = (
         httpx.Response(200, text="PRIVATE_INVALID_JSON")
         if mode == "decode"
         else httpx.Response(200, json=payload)
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nested")
-        with pytest.raises(ExecutionFailure):
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="nested")
+        with pytest.raises(ExecutionFailure) as caught:
             await factory(executor).search("PRIVATE_QUERY")
+    assert len(requests) == 1
+    if factory in (_zenrows, _decodo):
+        if mode == "decode":
+            assert isinstance(caught.value, ProtocolFailure)
+            assert caught.value.code is ErrorCode.PROTOCOL_ERROR
+            assert caught.value.diagnostics["category"] == "decode"
+        else:
+            assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        assert "PRIVATE_" not in caught.value.message
     diagnostics = [
         vars(record)["gateway_fields"]
         for record in caplog.records
@@ -1258,6 +1302,12 @@ async def test_nested_search_adapters_classify_malformed_responses_without_loggi
     assert len(diagnostics) == 1
     assert diagnostics[0]["category"] == ("decode" if mode == "decode" else "invalid_envelope")
     assert diagnostics[0]["semantic_result"] == "unknown"
+    if factory in (_zenrows, _decodo):
+        assert diagnostics[0]["http_status"] == 200
+        assert diagnostics[0]["response_bytes"] == len(response.content)
+        assert diagnostics[0]["content_type"] == (
+            "text/plain" if mode == "decode" else "application/json"
+        )
     formatter = KeyValueFormatter(SecretRedactor())
     rendered = "\n".join(
         formatter.format(record) for record in caplog.records if hasattr(record, "gateway_event")
@@ -1265,3 +1315,78 @@ async def test_nested_search_adapters_classify_malformed_responses_without_loggi
     assert "PRIVATE_" not in rendered
     assert "upstream_message" not in rendered
     assert "provider_candidates_summary" not in rendered
+
+
+@pytest.mark.parametrize("results_key", ["search_results", "organic"])
+@pytest.mark.parametrize("mode", ["mixed", "empty", "all-invalid"])
+async def test_decodo_search_skips_only_invalid_records(
+    results_key: str, mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    invalid: list[object] = [
+        None,
+        {},
+        {"link": None},
+        {"link": "  "},
+        {"link": []},
+        {"link": 7},
+        {"link": {}},
+        {"link": "https://example.com/bad-title", "title": []},
+        {"link": "https://example.com/bad-title-bool", "title": False},
+        {"link": "https://example.com/bad-description", "description": {}},
+        {"link": "https://example.com/bad-description-number", "description": 7},
+        "PRIVATE_NON_OBJECT",
+    ]
+    candidates: list[object] = [
+        {"link": "https://example.com/b", "title": "B", "description": "PRIVATE_DESCRIPTION_B"},
+        *invalid,
+        {"link": "https://example.com/missing-metadata"},
+        {"link": "https://example.com/null-metadata", "title": None, "description": None},
+        {"link": "https://example.com/a", "title": "A", "description": "PRIVATE_DESCRIPTION_A"},
+    ]
+    if mode == "empty":
+        candidates = []
+    elif mode == "all-invalid":
+        candidates = invalid
+    payload: dict[str, object] = {"status": "done", results_key: candidates}
+    if results_key == "search_results":
+        payload["organic"] = [{"link": "https://example.com/ignored", "title": "PRIVATE_ORGANIC"}]
+    response = httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
+        hits = await _decodo(executor).search("PRIVATE_QUERY")
+
+    expected = (
+        [
+            KeywordSearchHit("https://example.com/b", "B", "PRIVATE_DESCRIPTION_B"),
+            KeywordSearchHit("https://example.com/missing-metadata"),
+            KeywordSearchHit("https://example.com/null-metadata"),
+            KeywordSearchHit("https://example.com/a", "A", "PRIVATE_DESCRIPTION_A"),
+        ]
+        if mode == "mixed"
+        else []
+    )
+    assert hits == expected
+    summaries = [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == "provider_candidates_summary"
+    ]
+    assert summaries == [
+        {
+            "provider": "decodo",
+            "stage": "search",
+            "phase": "adapter",
+            "received": len(candidates),
+            "accepted": len(expected),
+            "rejected": len(candidates) - len(expected),
+            "rejection_counts": {} if mode == "empty" else {"invalid_record": 9, "missing_url": 3},
+            "rewritten": 0,
+            "processed": len(candidates),
+            "unprocessed": 0,
+        }
+    ]
+    diagnostic, _ = assert_safe_response_diagnostic(caplog, "success")
+    assert diagnostic["response_bytes"] == len(response.content)
+    assert getattr(diagnostic["upstream_status"], "text", None) == "done"

@@ -4,7 +4,7 @@
 
 ## Supported user-facing interfaces
 
-The `5.x` compatibility policy covers these public interfaces.
+The `6.x` compatibility policy covers these public interfaces.
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -80,6 +80,35 @@ Nimble (`nimble`), Context.dev (`context_dev`) and Valyu (`valyu`) each support 
 Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--provider context_dev`, shorten an overlong query or select another enabled Search provider.
 
 Academic Valyu uses the separate `academic_providers.valyu` table. Paper search records can have sparse metadata. The actual Valyu result ID is retained internally as `source_id`, without a new public identifier; `sources` lists provider names. Whole-paper ID granularity and cross-query stability are not required. Missing DOI/arXiv identifiers and insufficient bibliographic evidence may leave duplicate papers. Only an explicitly supplied abstract populates `abstract`. The gateway discards descriptions and content excerpts. Web and Academic Valyu use independent credential pools even when configured with the same key. Standard Valyu Search can retrieve and charge for upstream content discarded by the gateway. The request bounds `response_length` and `max_num_results` do not enforce a shared billing cap. [Shared quota coordination (#119)](https://github.com/Dingxingdi/agent-search-gateway/issues/119)
+
+### ZenRows and Decodo
+
+Both `zenrows` and `decodo` support independent Search and Fetch stages. Their example tables set `enable_search = false` and `enable_fetch = false`; disabled entries do not require active secrets. Enable the desired stages, supply the selected environment variables to the daemon, and restart your daemon to apply changes.
+
+| Provider | Member `api_url` | Example `api_key_env` | Adapter paths |
+|---|---|---|---|
+| `zenrows` | `https://api.zenrows.com` | `ZENROWS_API_KEY` | `/v1/` for Search Extract and Markdown Fetch |
+| `decodo` | `https://data.decodo.com` | `DECODO_API_KEY` | `/v1/search` and `/v1/scrape` |
+
+The sole provider-specific option is `api_url`: configure an origin without an API suffix; adapters append the paths. Environment names are examples resolved through `api_key_env`, not hardcoded adapter lookups. Append another `[[web_providers.zenrows.credentials]]` or `[[web_providers.decodo.credentials]]` table to add a member, giving it its own endpoint, environment reference and optional gates. The existing provider-level `credential_strategy` and `use_proxy` controls retain their usual meaning.
+
+Search returns URL/title/snippet metadata only. An explicit `url-fetch` requests native Markdown and follows the existing Fetch pipeline. Use `--provider zenrows` or `--provider decodo` to select an enabled Search provider. Fetch has no `--provider` selector: set `enable_fetch` only for the intended provider to isolate it, or use `fetch_order` to prioritize multiple enabled providers. Native upstream contracts are documented by [ZenRows Search Extract](https://www.zenrows.com/scrape/google-search), [ZenRows Markdown](https://docs.zenrows.com/fetch/features/markdown.md), [Decodo Search](https://help.decodo.com/docs/web-data-api-search-parameters) and [Decodo Markdown](https://help.decodo.com/docs/web-data-api-markdown-response).
+
+#### Decodo Fetch response reconciliation (2026-12-10)
+
+An isolated live Markdown Fetch on 2026-12-10 returned HTTP 200 with the current native Decodo `results` envelope. That first observation established the envelope's presence; it did not establish its exact result count, inner status, or accepted inner body. This dated reconciliation replaces the earlier direct-response-only assumption. Historical design documents retain their original assumptions.
+
+The request remains `POST /v1/scrape` with the requested `url` and `markdown: true`. Fetch accepts direct nonblank text and extracts the native envelope's original `content` without changing its whitespace. A root `results` list containing any object with a `task_id` key identifies Decodo metadata, even when that marker's value is malformed. A `results` object with that key also identifies a malformed envelope. Once identified, the response must contain exactly one result object, a nonblank string `task_id`, an integer (not boolean) `status_code` in 200–299 excluding unfinished 202/204, and nonblank string `content`. Identified malformed, failed or unfinished responses fail through the existing provider/member fallback path. Only the inner content reaches body judgment, storage and output; headers, cookies and other response metadata are ignored. See the current [synchronous response envelope](https://help.decodo.com/docs/web-data-api-scrape-real-time-requests), [Markdown request parameters](https://help.decodo.com/docs/web-data-api-scrape-parameters), [response formats](https://help.decodo.com/docs/web-data-api-requesting-multiple-response-formats) and [status definitions](https://help.decodo.com/docs/web-data-api-status-codes).
+
+Recognition is deliberately narrow so ordinary JSON page content remains usable. Only root-object candidates are inspected for native task metadata; other nonblank bodies remain direct text. For example, `{"results":[]}` and `{"results":[{"content":"article","status_code":200}]}` contain no task marker and retain the direct-text path. Extracted content is not parsed recursively, so JSON examples inside it remain unchanged. Reconciliation based on the body cannot distinguish every malformed supplier response from arbitrary page text. It preserves the existing direct-text behavior for an unmarked, nonblank outer 202 response; the live evidence gate separately checks outer completion, and the adapter validates the documented inner status whenever the identified envelope supplies it. Public candidate fields remain the same Markdown in both body fields, with no new endpoint, option, format flag, polling or legacy fallback.
+
+If full JSON decoding reaches the parser's nesting limit, identified native envelopes and responses whose structure cannot be determined reliably fail through the existing fallback path. Valid unmarked deeply nested JSON page bodies remain unchanged. A shallow structural check may identify the task marker, but it never supplies accepted Markdown; a depth-limited native result is rejected even if its shallow status appears successful.
+
+Unrelated integer tokens beyond Python's conversion limit do not hide task metadata or cause unmarked JSON pages to be rejected. The required field types remain strict: numeric values cannot satisfy the string `task_id` or `content` requirements. Semantic response diagnostics come from the same functional decoding attempt; diagnostic extraction remains best effort.
+
+Existing Decodo users must manually move from the legacy origin and Basic token to `https://data.decodo.com` and a new Web Data API key for Bearer authentication. The old token is not interchangeable; the gateway supplies no automatic migration or legacy fallback. See the [migration guide](https://help.decodo.com/docs/web-data-api-migration-guide).
+
+The example's member gates are ZenRows concurrency 5 and Decodo 10 requests per second. They do not enforce combined account credits or throughput across keys or processes. See the [current rate, billing and time-budget reference](provider-rate-limits.md#zenrows-and-decodo-costs-and-time-budgets) for official sources and account-dependent limits.
 
 ### Apify Actor endpoints
 
@@ -264,7 +293,7 @@ adapter, and does not rewrite LLM, Agent, or paper-search URLs.
 
 Doctor validates every enabled or referenced credential separately, including later members, and reports namespace/provider/index labels. A successful member cannot hide another member's configuration or health failure. Existing applicable health checks do not perform paid Search or Fetch or measure balances.
 
-`doctor` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `5.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
+`doctor` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `6.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
 
 DEBUG diagnostics cover Web search/Fetch, academic/OA, HTTP, LLM, and Agent operations.
 HTTP attempts, received responses, scheduled retries, and terminal HTTP failures are

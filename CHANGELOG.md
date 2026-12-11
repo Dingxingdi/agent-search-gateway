@@ -8,6 +8,17 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [6.0.0] - 2026-12-11
+
+### Added
+
+- ZenRows supports keyword search through native Fetch + Extract. ZenRows and Decodo now have opt-in Search and Fetch examples in `config.example.toml`.
+
+### Changed
+
+- ZenRows Fetch uses adaptive mode with native Markdown output.
+- **Breaking Decodo provider migration.** Search and Fetch now use the Web Data API at `https://data.decodo.com` with Bearer authentication. Existing configurations must use the new origin and a Web Data API key; legacy endpoints and Basic tokens are no longer supported.
+
 ## [5.1.0] - 2026-12-08
 
 ### Added

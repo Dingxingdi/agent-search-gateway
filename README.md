@@ -63,7 +63,7 @@ Use the CLI and MCP only with callers in a single trust domain. They share cache
 
 ## Configuration and runtime paths
 
-`config.example.toml` contains a selection of supported providers. ZenRows, Decodo, ScrapingDog, and ScrapeGraphAI remain supported but are omitted from this template. Its request timeout is 180.0 seconds; the runtime fallback when that setting is omitted remains 30.0 seconds. Changes to the template do not rewrite an existing user configuration. The daemon loads configuration at startup; edit your existing file and restart it normally for changes to take effect.
+`config.example.toml` contains a selection of supported providers. ZenRows and Decodo are included as disabled, opt-in templates. Only ScrapingDog and ScrapeGraphAI remain supported but omitted from this template. Its request timeout is 180.0 seconds; the runtime fallback when that setting is omitted remains 30.0 seconds. Changes to the template do not rewrite an existing user configuration. The daemon loads configuration at startup; edit your existing file and restart it normally for changes to take effect.
 
 The daemon reads:
 
@@ -151,7 +151,7 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 | Parallel | yes | yes |
 | Bright Data | yes | yes |
 | Scrape.do | yes | yes |
-| ZenRows | no | yes |
+| ZenRows | yes | yes |
 | Decodo | yes | yes |
 | ScrapingDog | yes | yes |
 | ScrapeGraphAI | yes | yes |
@@ -177,6 +177,23 @@ Parallel accepts optional Search mode `turbo`, `fast`, `basic`, or `advanced`, p
 Jina Reader is a credential-free, fetch-only provider, so its configuration must omit `api_key_env`. Each actual Jina Reader request sends `X-No-Cache: true` to refresh Reader-side content. This does not bypass content already prepared by the gateway: a URL with a ready body still short-circuits before provider dispatch, and the gateway exposes no force-refresh option. Use `fetch_order` to give Jina priority when free-first behavior is desired.
 
 Search and Fetch share the same logical provider's credential pool; each member has its own optional gates. LLM aliases likewise share their pool across models and stages.
+
+#### ZenRows and Decodo
+
+Both providers support independent Search and Fetch. In `[web_providers.zenrows]` or `[web_providers.decodo]`, set `enable_search`, `enable_fetch`, or both to `true`; the examples disable both. Set the chosen environment variable in the daemon's environment and restart the daemon to apply your configuration.
+
+| Provider | Credential `api_url` | Example `api_key_env` | Example member limit |
+|---|---|---|---|
+| `zenrows` | `https://api.zenrows.com` | `ZENROWS_API_KEY` | `max_concurrency = 5` |
+| `decodo` | `https://data.decodo.com` | `DECODO_API_KEY` | `rate_limits = [{ requests = 10, period_seconds = 1 }]` |
+
+Use the origin without an API suffix; the adapter appends its endpoint paths. These environment names are examples resolved through `api_key_env`. Append another member to the provider's `credentials` array for additional keys, each with its own origin and optional limits. The existing provider-level `credential_strategy` and `use_proxy` settings apply.
+
+Search returns URL/title/snippet metadata only. Use `keyword-search "example" --provider zenrows` or `--provider decodo` to select the Search provider. Fetch uses the enabled Fetch providers and `fetch_order`; enable Fetch only for the intended provider to isolate it. Both request native Markdown and use the existing Fetch pipeline. Google goto links may remain opaque under the shared URL handling policy.
+
+Existing Decodo users must manually replace the old origin and Basic token with the current Web Data API origin and a Web Data API key. The old token is not interchangeable, and no automatic migration or legacy fallback is provided. See the [migration guide](https://help.decodo.com/docs/web-data-api-migration-guide).
+
+ZenRows uses adaptive mode; Decodo uses the API's default proxy and rendering settings. The example limits are account-dependent starting points, not shared billing or throughput caps. See [costs, time budgets and provider limits](docs/provider-rate-limits.md#zenrows-and-decodo-costs-and-time-budgets) and the [public interface](docs/public-interface.md#zenrows-and-decodo).
 
 #### Enabling Nimble, Context.dev and Valyu
 
@@ -953,7 +970,7 @@ Expected provider/retry/semantic failures are logged as concise events without t
 
 ## Public interface and compatibility
 
-The CLI commands, MCP command and tools, documented configuration, stdout contracts, result-file schemas, and runtime paths are the supported interfaces for the current `5.x` line. Python module imports and the local socket wire protocol remain internal implementation details. See [the public interface and compatibility policy](docs/public-interface.md) before building automation against the project.
+The CLI commands, MCP command and tools, documented configuration, stdout contracts, result-file schemas, and runtime paths are the supported interfaces for the current `6.x` line. Python module imports and the local socket wire protocol remain internal implementation details. See [the public interface and compatibility policy](docs/public-interface.md) before building automation against the project.
 
 A static documentation site and generated internal Python reference are built in CI and published from the default branch at the [project documentation address](https://dingxingdi.github.io/agent-search-gateway/).
 

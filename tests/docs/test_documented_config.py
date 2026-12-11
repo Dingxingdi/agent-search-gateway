@@ -329,12 +329,29 @@ def test_documented_rate_reference_covers_registered_non_llm_providers() -> None
             "context_dev": "2026-11-29",
             "valyu": "2026-11-29",
             "apify": "2026-12-08",
+            "zenrows": "2026-12-10",
+            "decodo": "2026-12-10",
         }.get(name.strip().strip("`"), "2026-11-19")
         assert checked.strip() == expected_date, name
 
 
+def test_optional_web_provider_appendix_contains_only_omitted_templates() -> None:
+    reference = (_ROOT / "docs/provider-rate-limits.md").read_text(encoding="utf-8")
+    appendix = reference.split("## Optional Web provider configurations", 1)[1]
+    blocks = re.findall(r"^```toml\n(.*?)^```", appendix, flags=re.MULTILINE | re.DOTALL)
+    assert len(blocks) == 1
+    assert set(tomllib.loads(blocks[0])["web_providers"]) == {"scrapingdog", "scrapegraphai"}
+
+
 def test_example_input_limits_and_provider_rate_policies() -> None:
     raw = load_toml(_ROOT / "config.example.toml")
+    # Enable only this in-memory copy so disabled example members are validated.
+    web_tables = raw["web_providers"]
+    assert isinstance(web_tables, dict)
+    for name in ("zenrows", "decodo"):
+        table = web_tables[name]
+        assert table["enable_search"] is False and table["enable_fetch"] is False
+        table["enable_search"] = True
     assert raw.get("input_limits") == {
         "llm_request_body_bytes": 131072,
         "agent_prompt_bytes": 98304,
@@ -354,6 +371,7 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
         "brightdata": [(1000, 60)],
         "core": [(1, 10)],
         "crossref": [(1, 1)],
+        "decodo": [(10, 1)],
         "doubao": [(10, 1)],
         "exa": [(10, 1)],
         "firecrawl": [(10, 60)],
@@ -371,7 +389,14 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
         "yuanbao": [(5, 1)],
     }
     intervals = {"arxiv": 3, "dblp": 2, "openalex": 0.5}
-    capacities = {"arxiv": 1, "crossref": 1, "scrape_do": 5, "scraperapi": 5, "scrapingant": 1}
+    capacities = {
+        "arxiv": 1,
+        "crossref": 1,
+        "scrape_do": 5,
+        "scraperapi": 5,
+        "scrapingant": 1,
+        "zenrows": 5,
+    }
     providers: list[ResolvedWebProviderConfig | ResolvedAcademicProviderConfig] = [
         *resolved.web.providers,
         *resolved.academic.providers,
@@ -789,8 +814,12 @@ def test_new_web_provider_examples_are_disabled_and_complete() -> None:
         "youcom": ("https://ydc-index.io", "YDC_" + "API_KEY"),
         "keenable": ("https://api.keenable.ai", "KEENABLE_" + "API_KEY"),
         "open_websearch": ("http://127.0.0.1:3210", None),
+        "zenrows": ("https://api.zenrows.com", "ZENROWS_API_KEY"),
+        "decodo": ("https://data.decodo.com", "DECODO_API_KEY"),
     }
     assert set(expected) <= set(web)
+    assert web["zenrows"]["credentials"][0]["max_concurrency"] == 5
+    assert web["decodo"]["credentials"][0]["rate_limits"] == [{"requests": 10, "period_seconds": 1}]
     for name, (root, key_env) in expected.items():
         table = web[name]
         assert isinstance(table, dict)
@@ -803,14 +832,22 @@ def test_new_web_provider_examples_are_disabled_and_complete() -> None:
             assert table["credentials"][0]["api_key_env"] == key_env
 
 
-@pytest.mark.parametrize("name", ["doubao", "youcom", "keenable", "open_websearch"])
+@pytest.mark.parametrize(
+    "name", ["doubao", "youcom", "keenable", "open_websearch", "zenrows", "decodo"]
+)
 def test_new_web_example_resolves_without_new_credentials_and_can_be_enabled(name: str) -> None:
     data = load_toml(_ROOT / "config.example.toml")
     web = data["web_providers"]
     assert isinstance(web, dict)
     assert name in web
     environment = _stub_environment(data)
-    for variable in ("DOUBAO_" + "API_KEY", "YDC_" + "API_KEY", "KEENABLE_" + "API_KEY"):
+    for variable in (
+        "DOUBAO_" + "API_KEY",
+        "YDC_" + "API_KEY",
+        "KEENABLE_" + "API_KEY",
+        "ZENROWS_API_KEY",
+        "DECODO_API_KEY",
+    ):
         environment.pop(variable, None)
     resolved = resolve_config(data, build_default_registry(), environment)
     configured = next(item for item in resolved.web.providers if item.name == name)
@@ -831,16 +868,23 @@ def test_new_web_example_resolves_without_new_credentials_and_can_be_enabled(nam
 
 
 @pytest.mark.parametrize(
-    ("name", "base", "key_env"),
+    ("name", "base", "key_env", "gates"),
     [
-        ("nimble", "https://sdk.nimbleway.com", "NIMBLE_API_KEY"),
-        ("context_dev", "https://api.context.dev", "CONTEXT_DEV_API_KEY"),
-        ("valyu", "https://api.valyu.ai", "VALYU_API_KEY"),
+        ("nimble", "https://sdk.nimbleway.com", "NIMBLE_API_KEY", {}),
+        ("context_dev", "https://api.context.dev", "CONTEXT_DEV_API_KEY", {}),
+        ("valyu", "https://api.valyu.ai", "VALYU_API_KEY", {}),
+        ("zenrows", "https://api.zenrows.com", "ZENROWS_API_KEY", {"max_concurrency": 5}),
+        (
+            "decodo",
+            "https://data.decodo.com",
+            "DECODO_API_KEY",
+            {"rate_limits": [{"requests": 10, "period_seconds": 1}]},
+        ),
     ],
 )
 @pytest.mark.parametrize("flag", ["enable_search", "enable_fetch"])
 def test_opt_in_web_example_enables_one_capability(
-    name: str, base: str, key_env: str, flag: str
+    name: str, base: str, key_env: str, gates: dict[str, object], flag: str
 ) -> None:
     data = load_toml(_ROOT / "config.example.toml")
     web = data["web_providers"]
@@ -849,7 +893,7 @@ def test_opt_in_web_example_enables_one_capability(
     assert table == {
         "enable_search": False,
         "enable_fetch": False,
-        "credentials": [{"api_url": base, "api_key_env": key_env}],
+        "credentials": [{"api_url": base, "api_key_env": key_env, **gates}],
     }
     without_key = _stub_environment(data)
     del without_key[key_env]
@@ -1083,9 +1127,44 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     assert requests == []
 
 
+@pytest.mark.parametrize(
+    ("relative_path", "heading"),
+    [
+        ("README.md", "#### ZenRows and Decodo"),
+        ("docs/public-interface.md", "### ZenRows and Decodo"),
+    ],
+)
+def test_zenrows_decodo_usage_documents_opt_in_and_manual_migration(
+    relative_path: str, heading: str
+) -> None:
+    document = (_ROOT / relative_path).read_text(encoding="utf-8")
+    assert heading in document
+    level = len(heading.split(" ", 1)[0])
+    section = re.split(
+        rf"^#{{1,{level}}} ", document.split(heading, 1)[1], maxsplit=1, flags=re.MULTILINE
+    )[0]
+    for token in (
+        "https://api.zenrows.com",
+        "https://data.decodo.com",
+        "ZENROWS_API_KEY",
+        "DECODO_API_KEY",
+        "api_key_env",
+        "credentials",
+        "credential_strategy",
+        "use_proxy",
+        "enable_search",
+        "enable_fetch",
+        "--provider",
+        "restart",
+        "Basic",
+        "Web Data API",
+    ):
+        assert token in section, (relative_path, token)
+
+
 def test_readme_documents_new_web_provider_configuration_contracts() -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
-    for name in ("Doubao", "You.com", "Keenable", "open-webSearch"):
+    for name in ("Doubao", "You.com", "Keenable", "open-webSearch", "ZenRows", "Decodo"):
         assert f"| {name} | yes | yes |" in readme
     for token in (
         "https://open.feedcoopapi.com/search_api",
@@ -1197,6 +1276,8 @@ def test_example_provider_selection_omits_only_requested_templates() -> None:
         "parallel",
         "brightdata",
         "scrape_do",
+        "zenrows",
+        "decodo",
         "scraperapi",
         "scrapingant",
         "serpapi",
@@ -1214,6 +1295,7 @@ def test_example_provider_selection_omits_only_requested_templates() -> None:
         "yuanbao",
         "zhihu",
     }
+    assert len(expected) == 28
     assert {name for name, table in web.items() if isinstance(table, dict)} == expected
     resolved = resolve_config(data, build_default_registry(), _stub_environment(data))
     assert {provider.name for provider in resolved.web.providers} == expected
@@ -1240,7 +1322,9 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         "yuanbao",
         "zhihu",
     }
-    example_names = registered_names - {"zenrows", "decodo", "scrapingdog", "scrapegraphai"}
+    omitted_names = {"scrapingdog", "scrapegraphai"}
+    example_names = registered_names - omitted_names
+    assert omitted_names.isdisjoint(web)
     assert example_names <= set(web)
     assert "apify" in web
     assert "scrape" not in web
@@ -1263,7 +1347,7 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     expected_capabilities = {
         "brightdata": (True, True),
         "scrape_do": (True, True),
-        "zenrows": (False, True),
+        "zenrows": (True, True),
         "decodo": (True, True),
         "scrapingdog": (True, True),
         "scrapegraphai": (True, True),
@@ -1277,7 +1361,8 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     for name, (search, fetch) in expected_capabilities.items():
         if name in example_names:
             configured = by_name[name]
-            assert (configured.enable_search, configured.enable_fetch) == (search, fetch)
+            flags = (False, False) if name in {"zenrows", "decodo"} else (search, fetch)
+            assert (configured.enable_search, configured.enable_fetch) == flags
         registration = registry.get(name)
         assert registration is not None
         assert (
@@ -1297,8 +1382,11 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         registration = registry.require(name)
         assert registration.requires_api_key is True
         configured = by_name[name]
-        assert configured.credentials[0].api_key_env == api_key_env
-        assert configured.credentials[0].api_key is not None
+        if name in {"zenrows", "decodo"}:
+            assert configured.credentials == ()
+        else:
+            assert configured.credentials[0].api_key_env == api_key_env
+            assert configured.credentials[0].api_key is not None
 
     jina_raw = web["jina"]
     assert isinstance(jina_raw, dict)
@@ -1314,7 +1402,7 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     expected_rows = {
         "Bright Data": ("yes", "yes"),
         "Scrape.do": ("yes", "yes"),
-        "ZenRows": ("no", "yes"),
+        "ZenRows": ("yes", "yes"),
         "Decodo": ("yes", "yes"),
         "ScrapingDog": ("yes", "yes"),
         "ScrapeGraphAI": ("yes", "yes"),

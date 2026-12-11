@@ -22,8 +22,8 @@ Limits apply independently per credential within one running gateway. The provid
 | `parallel` | Build API `/v1/search` and `/v1/extract` | Build API key, including free usage | 600/min for each endpoint. Launch MCP has variable limits. | Share 600/60 for Build API. | [Pricing](https://parallel.ai/pricing) | 2026-11-19 |
 | `brightdata` | `/request` with SERP Search or Web Unlocker Fetch zone | Free Tier account with no funds added, using applicable zones | Default shared 1,000/min for SERP, Web Unlocker and Proxy. Funding removes this Free Tier limit. | Share 1000/60 under these account and zone conditions. | [Free Tier](https://docs.brightdata.com/general/account/billing-and-pricing/free-tier) | 2026-11-19 |
 | `scrape_do` | Synchronous Google Search and scraping API | Free token, main synchronous API | 5 concurrent requests. The Async queue has its own limit. Fixed request frequency unknown. | Concurrency 5. Leave windows empty. | [Pricing](https://scrape.do/pricing/) | 2026-11-19 |
-| `zenrows` | Universal Scraper API `/v1` Fetch | Free API key | 5 concurrent requests | Concurrency 5. | [Pricing](https://www.zenrows.com/pricing) | 2026-11-19 |
-| `decodo` | Legacy Web Scraping API `/v2/scrape` | Free account with legacy Basic access | 10 requests/s under the listed free product terms. Confirm eligibility for the legacy interface. | 10/1 for matching accounts. | [Product](https://decodo.com/scraping/web), [Legacy endpoint](https://decodo.com/scraping/web/rss-scraper-api), [Legacy access](https://help.decodo.com/docs/web-scraping-api-introduction) | 2026-11-19 |
+| `zenrows` | Universal Scraper API `/v1/` Search Extract and Markdown Fetch | Free API key | 5 concurrent requests on Free. | Concurrency 5 shared by Search and Fetch per member. | [Pricing](https://www.zenrows.com/pricing), [Fetch reference](https://docs.zenrows.com/fetch/api-reference.md), [Adaptive Stealth Mode](https://docs.zenrows.com/fetch/features/adaptive-stealth-mode.md) | 2026-12-10 |
+| `decodo` | Web Data API `/v1/search` and `/v1/scrape` | Bearer Web Data API key | 10 requests/s under the published Free plan; verify account eligibility. | Share 10/1 per member as a starting point. | [Web plan](https://decodo.com/scraping/web), [Migration](https://help.decodo.com/docs/web-data-api-migration-guide), [Billing](https://help.decodo.com/docs/web-data-api-billing.md) | 2026-12-10 |
 | `scrapingdog` | Google `/google` and `/scrape` | Free API key | 1 concurrent request | Concurrency 1. | [Pricing](https://www.scrapingdog.com/pricing/) | 2026-11-19 |
 | `scrapegraphai` | `/api/search` and `/api/scrape` | Free API key | 10 requests/min. Crawl concurrency belongs to a different operation. | Share 10/60. | [Pricing](https://scrapegraphai.com/pricing) | 2026-11-19 |
 | `scraperapi` | Structured Google Search and synchronous Fetch | Free API key | 5 concurrent connections | Concurrency 5. | [FAQ](https://docs.scraperapi.com/resources/faq/plans-and-billing) | 2026-11-19 |
@@ -50,29 +50,20 @@ Limits apply independently per credential within one running gateway. The provid
 | `core` | API v3 `/search/works` | API key | 5 single requests or 1 batch request per 10 s. The published categories do not identify this endpoint unambiguously. | 1/10 is a conservative local choice. | [API](https://core.ac.uk/services/api) | 2026-11-19 |
 | `unpaywall` | DOI lookup `/v2/:doi` | Contact email required | 100,000 calls/day technical usage limit | 100000/86400 if enabled. The example leaves it disabled. | [API](https://unpaywall.org/api), [API overview](https://data.unpaywall.org/products/api) | 2026-11-19 |
 
+## ZenRows and Decodo costs and time budgets
+
+Reviewed 2026-12-10. Both providers are opt-in in the example configuration, with member limits as shown above. Their Search and Fetch share each member's gates; those gates do not enforce combined account credits or throughput across keys or processes. Account and endpoint limits remain authoritative.
+
+- **ZenRows:** Search Extract and Markdown Fetch use `mode=auto` without manual `js_render` or `premium_proxy`. The upstream adaptive mode may increase cost and latency for protected targets; successful Fetch/Extract requests can consume 1–25 credits. Free-plan concurrency 5 is a starting point, not a billing cap. ZenRows documents requests taking up to 180 seconds. See [Adaptive Stealth Mode](https://docs.zenrows.com/fetch/features/adaptive-stealth-mode.md), [pricing](https://docs.zenrows.com/first-steps/pricing.md), and [Fetch reference](https://docs.zenrows.com/fetch/api-reference.md).
+- **Decodo:** The adapter sends neither `headless` nor `proxy_pool` overrides. The API defaults to premium proxy pricing and the adapter does not explicitly enable JavaScript rendering; difficult pages can fail and use the normal Fetch fallback. Target or API error responses can still be billable under upstream rules; billing does not establish that a response is acceptable to the gateway. The synchronous connection budget is up to 150 seconds. Use the published Free-plan 10 requests/second as a starting point and check your account. See [scrape parameters](https://help.decodo.com/docs/web-data-api-scrape-parameters), [real-time requests](https://help.decodo.com/docs/web-data-api-scrape-real-time-requests), [billing](https://help.decodo.com/docs/web-data-api-billing.md), and [Web plan](https://decodo.com/scraping/web).
+
+These upstream budgets do not change the gateway's 30-second runtime fallback or the existing example's 180-second request timeout. Choose `[retry].request_timeout_seconds` for your deployment, noting that retry/backoff and other stages can add time. Client cancellation or disconnection can leave upstream work running, and retries or member/provider fallback can incur additional charges. Do not automatically retry an unknown outcome.
+
 ## Optional Web provider configurations
 
-The example file omits these four providers. To enable one, copy its table into your configuration and supply the named environment variable to the daemon. If the table already exists, edit its fields in place. The Decodo variable holds the credential for the legacy Basic authorization header.
+The example file omits these two providers. To enable one, copy its table into your configuration and supply the named environment variable to the daemon. If the table already exists, edit its fields in place.
 
 ```toml
-[web_providers.zenrows]
-enable_search = false
-enable_fetch = true
-
-[[web_providers.zenrows.credentials]]
-api_url = "https://api.zenrows.com"
-api_key_env = "ZENROWS_API_KEY"
-max_concurrency = 5
-
-[web_providers.decodo]
-enable_search = true
-enable_fetch = true
-
-[[web_providers.decodo.credentials]]
-api_url = "https://scraper-api.decodo.com"
-api_key_env = "DECODO_BASIC_CREDENTIAL"
-rate_limits = [{ requests = 10, period_seconds = 1 }]
-
 [web_providers.scrapingdog]
 enable_search = true
 enable_fetch = true

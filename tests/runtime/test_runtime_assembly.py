@@ -32,12 +32,14 @@ from agent_search_gateway.providers.contracts import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.pooled import PooledLLMClient
+from agent_search_gateway.providers.pooled import PooledLLMClient, PooledWebProvider
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
+from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.jina import JinaReaderAdapter
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
+from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.rate_limit import SelectionBudget, make_rate_gate
 from agent_search_gateway.runtime import Runtime
@@ -404,7 +406,7 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
         ("parallel", True, True),
         ("brightdata", True, True),
         ("scrape_do", True, True),
-        ("zenrows", False, True),
+        ("zenrows", True, True),
         ("decodo", True, True),
         ("scrapingdog", True, True),
         ("scrapegraphai", True, True),
@@ -1179,6 +1181,142 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
             await rebuilt.aclose()
 
     assert len(clients) == 4
+    assert all(client.is_closed and client.close_calls == 1 for client in clients)
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "adapter_type"),
+    [("zenrows", ZenRowsAdapter), ("decodo", DecodoAdapter)],
+)
+@pytest.mark.parametrize(
+    ("search", "fetch"), [(True, False), (False, True), (True, True), (False, False)]
+)
+async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_clients(
+    tmp_path: Path,
+    provider_name: str,
+    adapter_type: type[ZenRowsAdapter] | type[DecodoAdapter],
+    search: bool,
+    fetch: bool,
+) -> None:
+    raw = _config()
+    origins = ("http://first.example.test:8080/gateway", "https://second.example.test/native")
+    raw["web_providers"] = {
+        provider_name: {
+            "enable_search": search,
+            "enable_fetch": fetch,
+            "credential_strategy": "fill_first",
+            "use_proxy": False,
+            "credentials": [
+                {
+                    "api_key_env": "FIRST",
+                    "api_url": origins[0],
+                    "max_concurrency": 3,
+                    "rate_limits": [{"requests": 10, "period_seconds": 1}],
+                },
+                {"api_key_env": "SECOND", "api_url": origins[1], "max_concurrency": 5},
+            ],
+        }
+    }
+    environment = _environment()
+    if search or fetch:
+        environment.update(FIRST="first-fixture", SECOND="second-fixture")
+    registry = build_default_registry()
+    resolved = resolve_config(raw, registry, environment)
+    clients: list[_CountingAsyncClient] = []
+
+    def client_factory(**kwargs: object) -> httpx.AsyncClient:
+        client = _CountingAsyncClient()
+        clients.append(client)
+        return client
+
+    runtime = await Runtime.build(
+        resolved,
+        RuntimePaths.from_home(tmp_path),
+        registry=registry,
+        http_client_factory=client_factory,
+    )
+    try:
+        assert [provider.name for provider in runtime.web_search_providers] == (
+            [provider_name] if search else []
+        )
+        assert [provider.name for provider in runtime.web_fetch_providers] == (
+            [provider_name] if fetch else []
+        )
+        facades = (*runtime.web_search_providers, *runtime.web_fetch_providers)
+        if search or fetch:
+            provider = facades[0]
+            assert isinstance(provider, PooledWebProvider)
+            assert all(facade is provider for facade in facades)
+            members = provider._pool._members
+            assert len(members) == 2
+            for member, origin, client, limit, key in zip(
+                members,
+                origins,
+                clients[:2],
+                (3, 5),
+                ("first-fixture", "second-fixture"),
+                strict=True,
+            ):
+                adapter = member.adapter
+                assert isinstance(adapter, adapter_type)
+                assert adapter._api_url == origin
+                assert adapter._secret.reveal() == key
+                assert isinstance(adapter._http, HttpExecutor)
+                assert adapter._http._client is client
+                assert member.capacity is not None and member.capacity.limit == limit
+            assert members[0].rate is not None
+            assert members[1].rate is None
+        else:
+            assert resolved.web.providers[0].credentials == ()
+        assert set(runtime.llm_clients) == {"primary", "secondary"}
+        assert len(clients) == (2 if search or fetch else 0) + len(runtime.llm_clients)
+        assert len({id(client) for client in clients}) == len(clients)
+        assert all(not client.is_closed for client in clients)
+    finally:
+        await runtime.aclose()
+
+    await runtime.aclose()
+    assert all(client.is_closed and client.close_calls == 1 for client in clients)
+
+
+@pytest.mark.parametrize("provider_name", ["zenrows", "decodo"])
+@pytest.mark.parametrize("missing_member", [0, 1])
+async def test_runtime_native_missing_api_url_fails_at_startup_and_closes_clients(
+    tmp_path: Path, provider_name: str, missing_member: int
+) -> None:
+    members = [
+        {"api_key_env": "ENV_A", "api_url": "https://first.example.test"},
+        {"api_key_env": "ENV_A", "api_url": "https://second.example.test"},
+    ]
+    del members[missing_member]["api_url"]
+    raw = _config()
+    raw["web_providers"] = {
+        provider_name: {"enable_search": True, "enable_fetch": True, "credentials": members}
+    }
+    registry = build_default_registry()
+    resolved = resolve_config(raw, registry, _environment())
+    assert len(resolved.web.providers[0].credentials) == 2
+    clients: list[_CountingAsyncClient] = []
+
+    def client_factory(**kwargs: object) -> httpx.AsyncClient:
+        client = _CountingAsyncClient()
+        clients.append(client)
+        return client
+
+    with pytest.raises(
+        ConfigFailure, match=f"Invalid configuration for web provider {provider_name}"
+    ) as caught:
+        runtime = await Runtime.build(
+            resolved,
+            RuntimePaths.from_home(tmp_path),
+            registry=registry,
+            http_client_factory=client_factory,
+        )
+        await runtime.aclose()
+
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert isinstance(caught.value.__cause__, TypeError)
+    assert len(clients) == missing_member + 1
     assert all(client.is_closed and client.close_calls == 1 for client in clients)
 
 
