@@ -25,7 +25,10 @@ from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.web._json_projection import shallow_json_projection
+from agent_search_gateway.providers.web._json_projection import (
+    parse_json_integer,
+    shallow_json_projection,
+)
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
@@ -335,9 +338,16 @@ class _Probe:
             return
         depth_limited = False
         try:
-            payload = json.loads(text)
-        except ValueError:
+            if self.provider == "decodo" and not text.lstrip().startswith("{"):
+                payload = None
+            else:
+                payload = json.loads(text, parse_int=parse_json_integer)
+        except json.JSONDecodeError:
             payload = None
+        except ValueError:
+            attempt.outcome = "scrape_decode"
+            attempt.shape = "unparsed"
+            return
         except RecursionError:
             payload = None
             if self.provider == "decodo":
@@ -580,7 +590,7 @@ async def _run_case(
     """Request cooperative cancellation at deadlines, then finish all owned cleanup."""
     probe = _Probe(provider, stage)
     clients: list[httpx.AsyncClient] = []
-    completed_closes: set[httpx.AsyncClient] = set()
+    completed_closes: set[int] = set()
     client_closers: list[Callable[[], Awaitable[None]]] = []
     runtime: Runtime | None = None
     commands, accepted = 0, 0
@@ -597,7 +607,9 @@ async def _run_case(
     key = env.get(_KEYS[provider], "")
 
     def report() -> dict[str, Any]:
-        clients_closed = all(client in completed_closes and client.is_closed for client in clients)
+        clients_closed = all(
+            id(client) in completed_closes and client.is_closed for client in clients
+        )
         return {
             "provider": provider,
             "stage": stage,
@@ -661,7 +673,7 @@ async def _run_case(
                     close_failed = True
                     raise
                 else:
-                    completed_closes.add(client)
+                    completed_closes.add(id(client))
                 finally:
                     alarm.cancel()
 

@@ -1,6 +1,16 @@
-"""Shallow JSON structure recognition after a full decoder reaches its depth limit."""
+"""JSON structure recognition without confusing decoder limits with page content."""
 
 import json
+
+_OPAQUE_INTEGER = object()
+
+
+def parse_json_integer(token: str) -> object:
+    """Keep ordinary integers typed, and represent conversion-limited tokens opaquely."""
+    try:
+        return int(token)
+    except ValueError:
+        return _OPAQUE_INTEGER
 
 
 def shallow_json_projection(text: str) -> object:
@@ -12,12 +22,10 @@ def shallow_json_projection(text: str) -> object:
     """
     closing: list[str] = []
     retained: list[str] = []
+    start = 0
     quoted = escaped = False
-    for char in text:
-        visible = len(closing) <= 3
+    for index, char in enumerate(text):
         if quoted:
-            if visible:
-                retained.append(char)
             if escaped:
                 escaped = False
             elif char == "\\":
@@ -26,22 +34,17 @@ def shallow_json_projection(text: str) -> object:
                 quoted = False
         elif char == '"':
             quoted = True
-            if visible:
-                retained.append(char)
         elif char in "[{":
             closing.append("]" if char == "[" else "}")
-            if len(closing) <= 3:
-                retained.append(char)
-            elif len(closing) == 4:
-                retained.append("null")
+            if len(closing) == 4:
+                retained.extend((text[start:index], "null"))
         elif char in "]}":
             if not closing or closing[-1] != char:
                 raise ValueError("mismatched JSON container")
-            if visible:
-                retained.append(char)
             closing.pop()
-        elif visible:
-            retained.append(char)
+            if len(closing) == 3:
+                start = index + 1
     if quoted or closing:
         raise ValueError("unfinished JSON structure")
-    return json.loads("".join(retained))
+    retained.append(text[start:])
+    return json.loads("".join(retained), parse_int=parse_json_integer)

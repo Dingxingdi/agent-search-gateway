@@ -1,7 +1,12 @@
 import asyncio
 import json
 import logging
+import sys
+import tracemalloc
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from copy import deepcopy
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -12,6 +17,7 @@ from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpJsonExecutor, HttpStatusFailure
+from agent_search_gateway.providers.web import _json_projection, decodo
 from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.url_normalization import normalize_url
@@ -420,25 +426,23 @@ async def test_decodo_search_uses_web_data_api(api_url: str) -> None:
 @pytest.mark.parametrize("api_url", ["https://decodo.example.test", "https://decodo.example.test/"])
 async def test_decodo_fetch_uses_web_data_api_markdown(api_url: str) -> None:
     markdown = "  # 页面\n\nBody with [a link](https://example.com)\n\n  "
-    executor = RecordingHttpExecutor(text_responses=[markdown])
-    adapter = DecodoAdapter(
-        name="decodo",
-        api_url=api_url,
-        secret=SecretValue("synthetic-web-data-key"),
-        http_executor=executor,
-    )
     target = normalize_url("https://example.com/path?a=1&b=%26%2B#section")
+    async with _fetch_http(markdown) as (executor, requests):
+        adapter = DecodoAdapter(
+            name="decodo",
+            api_url=api_url,
+            secret=SecretValue("synthetic-web-data-key"),
+            http_executor=executor,
+        )
+        assert await adapter.fetch(target) == URLFetchCandidate(markdown, markdown)
 
-    assert await adapter.fetch(target) == URLFetchCandidate(markdown, markdown)
-    assert len(executor.requests) == 1
-    request = executor.requests[0]
+    assert len(requests) == 1
+    request = requests[0]
     assert request.method == "POST"
     assert request.url == "https://decodo.example.test/v1/scrape"
-    assert request.stage == "fetch"
-    assert request.headers == {"Authorization": "Bearer synthetic-web-data-key"}
-    assert request.json_body == {"url": str(target), "markdown": True}
-    assert request.params is None
-    assert request.response_mode == "text"
+    assert request.headers["authorization"] == "Bearer synthetic-web-data-key"
+    assert json.loads(request.content) == {"url": str(target), "markdown": True}
+    assert not request.url.query
 
 
 @pytest.mark.parametrize(("body", "status"), [("", 200), (" \n\t", 200), ("", 204)])
@@ -459,7 +463,9 @@ async def test_decodo_fetch_rejects_empty_body(body: str, status: int) -> None:
         with pytest.raises(ExecutionFailure, match="page body is empty") as caught:
             await adapter.fetch(normalize_url("https://example.com"))
 
-    assert caught.value.diagnostics == {"semantic_result": "empty", "response_kind": "text"}
+    assert caught.value.diagnostics["semantic_result"] == "empty"
+    assert caught.value.diagnostics["response_kind"] == "text"
+    _assert_fetch_http_metadata(caught.value.diagnostics, body, status)
     assert len(requests) == 1
 
 
@@ -512,6 +518,26 @@ def _native_adapter(executor: HttpRequester, secret: SecretValue | None = None) 
         secret=secret if secret is not None else SecretValue("synthetic-native-key"),
         http_executor=executor,
     )
+
+
+@asynccontextmanager
+async def _fetch_http(
+    body: str, status: int = 200
+) -> AsyncIterator[tuple[HttpJsonExecutor, list[httpx.Request]]]:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, text=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        yield HttpJsonExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo"), requests
+
+
+def _assert_fetch_http_metadata(fields: Mapping[str, object], body: str, status: int = 200) -> None:
+    assert fields["status"] == fields["http_status"] == status
+    assert fields["response_bytes"] == len(body.encode())
+    assert fields["content_type"] == "text/plain"
 
 
 def _native_response(stage: str, status: int = 200) -> httpx.Response:
@@ -706,10 +732,10 @@ _DEEP_JSON_PAGE = "[" * 10_000 + "0" + "]" * 10_000
 def _force_fetch_decoder_depth_limit(monkeypatch: pytest.MonkeyPatch, body: str) -> None:
     original_loads = json.loads
 
-    def depth_limited_loads(text: str) -> object:
+    def depth_limited_loads(text: str | bytes | bytearray, **kwargs: Any) -> Any:
         if text == body:
             raise RecursionError("synthetic decoder depth limit")
-        return original_loads(text)
+        return original_loads(text, **kwargs)
 
     # Only the full response fails; the projection still uses the real JSON decoder.
     monkeypatch.setattr(json, "loads", depth_limited_loads)
@@ -736,14 +762,14 @@ def _scrape_result(**changes: object) -> dict[str, object]:
 )
 async def test_decodo_fetch_extracts_native_envelope_content_exactly(markdown: str) -> None:
     serialized = json.dumps({"results": [_scrape_result(content=markdown)]})
-    executor = RecordingHttpExecutor(text_responses=[serialized])
-    result = await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+    async with _fetch_http(serialized) as (executor, requests):
+        result = await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
     assert result == URLFetchCandidate(markdown, markdown)
-    assert len(executor.requests) == 1
-    request = executor.requests[0]
+    assert len(requests) == 1
+    request = requests[0]
     assert request.method == "POST" and request.url == "https://decodo.example.test/v1/scrape"
-    assert request.json_body == {"url": "https://example.com/article", "markdown": True}
-    assert request.stage == "fetch" and request.response_mode == "text"
+    assert json.loads(request.content) == {"url": "https://example.com/article", "markdown": True}
+    assert not request.url.query
 
 
 @pytest.mark.parametrize(
@@ -770,15 +796,17 @@ async def test_decodo_fetch_extracts_native_envelope_content_exactly(markdown: s
 )
 async def test_decodo_fetch_rejects_identified_malformed_result(field: str, value: object) -> None:
     body = json.dumps({"results": [_scrape_result(**{field: value})]})
-    executor = RecordingHttpExecutor(text_responses=[body])
-    with pytest.raises(ExecutionFailure) as caught:
-        await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
-    assert caught.value.diagnostics == {
+    async with _fetch_http(body) as (executor, requests):
+        with pytest.raises(ExecutionFailure) as caught:
+            await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+    diagnostics = caught.value.diagnostics
+    assert {key: diagnostics[key] for key in ("category", "semantic_result", "response_kind")} == {
         "category": "invalid_envelope",
         "semantic_result": "unknown",
         "response_kind": "object",
     }
-    assert len(executor.requests) == 1
+    _assert_fetch_http_metadata(diagnostics, body)
+    assert len(requests) == 1
     assert "PRIVATE_TASK_MARKER" not in str(caught.value)
     assert "PRIVATE_HEADER_MARKER" not in str(caught.value)
 
@@ -787,10 +815,13 @@ async def test_decodo_fetch_rejects_identified_malformed_result(field: str, valu
 async def test_decodo_fetch_rejects_missing_identified_fields(missing: str) -> None:
     row = _scrape_result()
     row.pop(missing)
-    executor = RecordingHttpExecutor(text_responses=[json.dumps({"results": [row]})])
-    with pytest.raises(ExecutionFailure) as caught:
-        await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+    body = json.dumps({"results": [row]})
+    async with _fetch_http(body) as (executor, requests):
+        with pytest.raises(ExecutionFailure) as caught:
+            await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics["category"] == "invalid_envelope"
+    _assert_fetch_http_metadata(caught.value.diagnostics, body)
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -804,37 +835,41 @@ async def test_decodo_fetch_rejects_missing_identified_fields(missing: str) -> N
     ],
 )
 async def test_decodo_fetch_rejects_identified_container_or_count(results: object) -> None:
-    executor = RecordingHttpExecutor(text_responses=[json.dumps({"results": results})])
-    with pytest.raises(ExecutionFailure) as caught:
-        await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+    body = json.dumps({"results": results})
+    async with _fetch_http(body) as (executor, requests):
+        with pytest.raises(ExecutionFailure) as caught:
+            await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics["category"] == "invalid_envelope"
+    _assert_fetch_http_metadata(caught.value.diagnostics, body)
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("status", [0, 199, 202, 204, 300, 403, 500, 612])
 async def test_decodo_fetch_rejects_recognized_inner_status(status: int) -> None:
-    executor = RecordingHttpExecutor(
-        text_responses=[json.dumps({"results": [_scrape_result(status_code=status)]})]
-    )
-    with pytest.raises(ExecutionFailure) as caught:
-        await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+    body = json.dumps({"results": [_scrape_result(status_code=status)]})
+    async with _fetch_http(body) as (executor, requests):
+        with pytest.raises(ExecutionFailure) as caught:
+            await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
     diagnostics = caught.value.diagnostics
     selected = diagnostics["upstream_status"]
     assert isinstance(selected, DiagnosticText) and selected.text == str(status)
-    assert {key: value for key, value in diagnostics.items() if key != "upstream_status"} == {
+    assert {key: diagnostics[key] for key in ("category", "semantic_result", "response_kind")} == {
         "category": "provider_response",
         "semantic_result": "error",
         "response_kind": "object",
     }
-    assert len(executor.requests) == 1
+    _assert_fetch_http_metadata(diagnostics, body)
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("status", [200, 201, 206, 299])
 async def test_decodo_fetch_accepts_completed_inner_status(status: int) -> None:
     row = _scrape_result(status_code=status)
     body = json.dumps({"results": [row]})
-    executor = RecordingHttpExecutor(text_responses=[body])
-    result = await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+    async with _fetch_http(body) as (executor, requests):
+        result = await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
     assert result.raw_content == result.content == row["content"]
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -879,28 +914,27 @@ async def test_decodo_fetch_never_returns_deep_native_envelope(
     for force_limit in (False, True):
         if force_limit:
             _force_fetch_decoder_depth_limit(monkeypatch, body)
-        executor = RecordingHttpExecutor(text_responses=[body])
-        adapter = _native_adapter(executor)
-        try:
-            candidate = await adapter.fetch(normalize_url("https://example.com/article"))
-        except ExecutionFailure as exc:
-            # A decoder that can parse this depth may report the native status directly.
-            assert exc.diagnostics["category"] in {"invalid_envelope", "provider_response"}
-            assert exc.diagnostics["semantic_result"] in {"unknown", "error"}
-            if force_limit:
-                assert exc.diagnostics["category"] == "invalid_envelope"
-            assert "PRIVATE_TASK_MARKER" not in str(exc) + repr(exc.diagnostics)
-            fields = adapter._fetch_response_diagnostics(httpx.Response(200, text=body))
-            assert fields["category"] == exc.diagnostics["category"]
-            assert fields["semantic_result"] != "success"
-        else:
-            # Python versions differ in decoder depth limits: native success must still
-            # expose only the inner Markdown, never the entire JSON response.
-            assert not force_limit, "a projection must never supply successful content"
-            assert status == 200, "failed or unfinished native envelope became page text"
-            assert len(candidate.content) == len(markdown)
-            assert candidate == URLFetchCandidate(markdown, markdown)
-        assert len(executor.requests) == 1
+        async with _fetch_http(body) as (executor, requests):
+            try:
+                candidate = await _native_adapter(executor).fetch(
+                    normalize_url("https://example.com/article")
+                )
+            except ExecutionFailure as exc:
+                # A decoder that can parse this depth may report the native status directly.
+                assert exc.diagnostics["category"] in {"invalid_envelope", "provider_response"}
+                assert exc.diagnostics["semantic_result"] in {"unknown", "error"}
+                if force_limit:
+                    assert exc.diagnostics["category"] == "invalid_envelope"
+                assert "PRIVATE_TASK_MARKER" not in str(exc) + repr(exc.diagnostics)
+                _assert_fetch_http_metadata(exc.diagnostics, body)
+            else:
+                # Python versions differ in decoder depth limits: native success must still
+                # expose only the inner Markdown, never the entire JSON response.
+                assert not force_limit, "a projection must never supply successful content"
+                assert status == 200, "failed or unfinished native envelope became page text"
+                assert len(candidate.content) == len(markdown)
+                assert candidate == URLFetchCandidate(markdown, markdown)
+        assert len(requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -917,11 +951,13 @@ async def test_decodo_fetch_rejects_inconclusive_depth_projection(
     body = '{"page":' + _DEEP_JSON_PAGE + ending
     # Exercise the fallback even if this interpreter reaches the malformed suffix.
     _force_fetch_decoder_depth_limit(monkeypatch, body)
-    executor = RecordingHttpExecutor(text_responses=[body])
-    with pytest.raises(ExecutionFailure) as caught:
-        await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
+    async with _fetch_http(body) as (executor, requests):
+        with pytest.raises(ExecutionFailure) as caught:
+            await _native_adapter(executor).fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics["category"] == "invalid_envelope"
     assert caught.value.diagnostics["semantic_result"] == "unknown"
+    _assert_fetch_http_metadata(caught.value.diagnostics, body)
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -969,8 +1005,9 @@ async def test_decodo_fetch_preserves_unmarked_json_pages(
     for force_limit in (False, True) if _DEEP_JSON_PAGE in body else (False,):
         if force_limit:
             _force_fetch_decoder_depth_limit(monkeypatch, body)
-        executor = RecordingHttpExecutor(text_responses=[body])
-        assert await _native_adapter(executor).fetch(target) == URLFetchCandidate(body, body)
+        async with _fetch_http(body) as (executor, requests):
+            assert await _native_adapter(executor).fetch(target) == URLFetchCandidate(body, body)
+        assert len(requests) == 1
 
 
 @pytest.mark.parametrize("mode", ["direct", "envelope", "failed", "malformed", "empty"])
@@ -1052,6 +1089,170 @@ async def test_decodo_fetch_keeps_outer_http_failure_diagnostics(
         assert fields["response_kind"] == "text"
         assert fields.get("category") not in {"provider_response", "invalid_envelope"}
         assert "upstream_status" not in fields
+
+
+def test_shallow_json_projection_retains_large_unicode_by_slices() -> None:
+    note = "中" * (1 << 20)
+    body = '{"deep":' + _DEEP_JSON_PAGE + ',"note":"' + note + '"}'
+    tracemalloc.start()
+    try:
+        projected = _json_projection.shallow_json_projection(body)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert isinstance(projected, dict) and projected["note"] == note
+    # Leave room for sliced strings, joined JSON and the decoded result. A list
+    # holding a separately allocated Unicode object per character exceeds this.
+    assert peak < 16 * len(body)
+
+
+async def test_decodo_fetch_preserves_non_object_bracket_prose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = " \n" + "[" * 10_000 + "ordinary Markdown, not JSON"
+    for force_limit in (False, True):
+        if force_limit:
+            _force_fetch_decoder_depth_limit(monkeypatch, body)
+        async with _fetch_http(body) as (executor, requests):
+            result = await _native_adapter(executor).fetch(normalize_url("https://example.com"))
+        assert result == URLFetchCandidate(body, body)
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "status"),
+    [
+        ("ignored", 403),
+        ("ignored", 202),
+        ("ignored", 200),
+        ("task_id", 200),
+        ("content", 200),
+        ("status_code", 200),
+    ],
+)
+@pytest.mark.parametrize("negative", [False, True])
+async def test_decodo_fetch_giant_integer_preserves_native_contract(
+    field: str, status: int, negative: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digits = max(sys.get_int_max_str_digits(), sys.int_info.default_max_str_digits) + 1
+    number = ("-" if negative else "") + "9" * digits
+    markdown = "# Actual inner Markdown\n"
+    row = _scrape_result(content=markdown, status_code=status)
+    row[field] = "INTEGER_TOKEN"
+    body = json.dumps({"results": [row]}).replace('"INTEGER_TOKEN"', number)
+
+    def limited_integer(token: str) -> int:
+        if len(token.lstrip("-")) >= digits:
+            raise ValueError("synthetic local integer conversion limit")
+        return int(token)
+
+    for force_limit in (False, True):
+        if force_limit:
+            # Keep this branch covered if the interpreter's global digit limit is disabled.
+            monkeypatch.setattr(_json_projection, "int", limited_integer, raising=False)
+        async with _fetch_http(body) as (executor, requests):
+            adapter = _native_adapter(executor)
+            if field == "ignored" and status == 200:
+                result = await adapter.fetch(normalize_url("https://example.com"))
+                assert len(result.content) == len(markdown)
+                assert result == URLFetchCandidate(markdown, markdown)
+            else:
+                with pytest.raises(ExecutionFailure) as caught:
+                    await adapter.fetch(normalize_url("https://example.com"))
+                # With no conversion limit, a giant numeric status remains an int and
+                # fails the completed-status check. The forced opaque value fails schema.
+                numeric_status = (
+                    field == "status_code" and not force_limit and sys.get_int_max_str_digits() == 0
+                )
+                category = (
+                    "provider_response"
+                    if field == "ignored" or numeric_status
+                    else "invalid_envelope"
+                )
+                assert caught.value.diagnostics["category"] == category
+                _assert_fetch_http_metadata(caught.value.diagnostics, body)
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("negative", [False, True])
+async def test_decodo_fetch_preserves_deep_unmarked_giant_integer(
+    negative: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digits = max(sys.get_int_max_str_digits(), sys.int_info.default_max_str_digits) + 1
+    number = ("-" if negative else "") + "9" * digits
+    body = '{"page":' + _DEEP_JSON_PAGE + ',"counter":' + number + "}"
+    for force_limit in (False, True):
+        if force_limit:
+            _force_fetch_decoder_depth_limit(monkeypatch, body)
+        async with _fetch_http(body) as (executor, requests):
+            result = await _native_adapter(executor).fetch(normalize_url("https://example.com"))
+        assert result == URLFetchCandidate(body, body)
+        assert len(requests) == 1
+
+
+async def test_decodo_fetch_does_not_treat_plain_value_error_as_page_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = json.dumps({"results": [_scrape_result(status_code=403)]})
+    original_loads = json.loads
+
+    def broken_decode(text: str | bytes | bytearray, **kwargs: Any) -> Any:
+        if text == body:
+            raise ValueError("PRIVATE_DECODER_FAILURE")
+        return original_loads(text, **kwargs)
+
+    monkeypatch.setattr(json, "loads", broken_decode)
+    async with _fetch_http(body) as (executor, requests):
+        with pytest.raises(ExecutionFailure) as caught:
+            await _native_adapter(executor).fetch(normalize_url("https://example.com"))
+    assert caught.value.diagnostics["category"] == "invalid_envelope"
+    assert caught.value.diagnostics["semantic_result"] == "unknown"
+    _assert_fetch_http_metadata(caught.value.diagnostics, body)
+    assert "PRIVATE_DECODER_FAILURE" not in str(caught.value)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("status", [200, 403])
+async def test_decodo_fetch_decodes_once_before_response_diagnostics(
+    status: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    markdown = "# One functional decode\n"
+    body = json.dumps({"results": [_scrape_result(status_code=status, content=markdown)]})
+    original_decode = decodo._fetch_content
+    decodes = 0
+
+    def counted_decode(text: str, provider: str) -> str:
+        nonlocal decodes
+        decodes += 1
+        return original_decode(text, provider)
+
+    monkeypatch.setattr(decodo, "_fetch_content", counted_decode)
+    async with _fetch_http(body) as (executor, requests):
+        if status == 200:
+            assert await _native_adapter(executor).fetch(normalize_url("https://example.com")) == (
+                URLFetchCandidate(markdown, markdown)
+            )
+        else:
+            with pytest.raises(ExecutionFailure):
+                await _native_adapter(executor).fetch(normalize_url("https://example.com"))
+    assert decodes == len(requests) == 1
+    diagnostic, _ = assert_safe_response_diagnostic(caplog, "success" if status == 200 else "error")
+    _assert_fetch_http_metadata(diagnostic, body)
+
+
+async def test_decodo_fetch_retains_nonempty_outer_accepted_response(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    body = "# Direct synchronous body\n"
+    async with _fetch_http(body, 202) as (executor, requests):
+        assert await _native_adapter(executor).fetch(normalize_url("https://example.com")) == (
+            URLFetchCandidate(body, body)
+        )
+    assert len(requests) == 1
+    diagnostic, _ = assert_safe_response_diagnostic(caplog, "success")
+    _assert_fetch_http_metadata(diagnostic, body, 202)
 
 
 @pytest.mark.parametrize("status", [200, 403, 202, None])

@@ -86,6 +86,19 @@ def _scrape(content: Any = "article", status: Any = 200, task_id: Any = _SECRET)
 _DEEP_JSON_PAGE = "[" * 10_000 + "0" + "]" * 10_000
 
 
+def _force_integer_conversion_limit(monkeypatch: pytest.MonkeyPatch, number: str) -> None:
+    def parse_integer(token: str) -> int:
+        if token == number:
+            raise ValueError("synthetic integer conversion limit")
+        return int(token)
+
+    # Keep the real neutral parser and its opaque fallback; only the target token
+    # reaches a conversion limit, independently of process-wide Python settings.
+    monkeypatch.setattr(
+        "agent_search_gateway.providers.web._json_projection.int", parse_integer, raising=False
+    )
+
+
 def _force_response_depth_limit(monkeypatch: pytest.MonkeyPatch, body: str) -> None:
     original_loads = json.loads
 
@@ -425,6 +438,167 @@ async def test_decodo_deep_envelope_evidence_rejects_broken_adapter(
     assert report["cli_success"] is True and report["accepted"] == 0
     assert report["cleanup"] is True
     assert report["attempts"][0]["body_digest"] is None
+
+
+@pytest.mark.parametrize("sign", ["", "-"], ids=["positive", "negative"])
+@pytest.mark.parametrize("field", ["metadata", "status_code", "task_id", "content"])
+@pytest.mark.parametrize(
+    ("status", "outcome"), [(200, "success"), (202, "unfinished_response"), (403, "provider_error")]
+)
+async def test_decodo_long_integer_cannot_hide_native_response(
+    sign: str, field: str, status: int, outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    number = sign + "9" * 4301
+    _force_integer_conversion_limit(monkeypatch, number)
+    fields = {"task_id": '"fixture"', "status_code": str(status), "content": '"article"'}
+    fields[field] = number
+    body = '{"results":[{' + ",".join(f'"{key}":{value}' for key, value in fields.items()) + "}]}"
+    expected = (
+        "scrape_schema"
+        if field in {"status_code", "task_id"} or (field == "content" and status == 200)
+        else outcome
+    )
+    probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+    assert probe.upstream_outcome() == expected
+    attempt = probe.attempts[0]
+    if expected == "success":
+        assert attempt.shape == "scrape_markdown"
+        assert (
+            probe.markdown_digest == attempt.body_digest == hashlib.sha256(b"article").hexdigest()
+        )
+        assert attempt.body_chars == len("article")
+    else:
+        assert probe.markdown_digest is None
+        assert attempt.body_digest is None and attempt.body_chars is None
+
+
+@pytest.mark.parametrize("sign", ["", "-"], ids=["positive", "negative"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        '{"metric":NUMBER}',
+        '{"example":{"results":[{"task_id":"nested","status_code":403}]},"metric":NUMBER}',
+        '{"results":[{"metadata":{"task_id":"nested"}}],"metric":NUMBER}',
+    ],
+)
+async def test_decodo_unmarked_long_integer_page_preserves_original_text(
+    sign: str, template: str
+) -> None:
+    body = template.replace("NUMBER", sign + "9" * 4301)
+    probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+    assert probe.upstream_outcome() == "success"
+    assert probe.attempts[0].shape == "direct_text"
+    assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param('  \n[{"results":[{"task_id":"example","status_code":403}]}]', id="array"),
+        pytest.param(_DEEP_JSON_PAGE, id="deep-array"),
+        pytest.param("9" * 4301, id="positive-integer"),
+        pytest.param("-" + "9" * 4301, id="negative-integer"),
+        pytest.param("null", id="null"),
+        pytest.param("# Example\n", id="markdown"),
+    ],
+)
+async def test_decodo_nonobject_page_does_not_require_json_decoding(
+    body: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_loads = json.loads
+
+    def decode(text: str | bytes | bytearray, **kwargs: Any) -> Any:
+        assert text != body, "nonobject page should not enter the envelope decoder"
+        return original_loads(text, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+    probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+    assert probe.upstream_outcome() == "success"
+    assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("provider", ["zenrows", "decodo"])
+async def test_fetch_unknown_json_value_error_cannot_be_direct_text_evidence(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = json.dumps(_scrape(status=403))
+    original_loads = json.loads
+
+    def decode(text: str | bytes | bytearray, **kwargs: Any) -> Any:
+        if text == body:
+            raise ValueError("synthetic unexpected JSON value failure")
+        return original_loads(text, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+    probe = await _observed(provider, "fetch", httpx.Response(200, text=body))
+    assert probe.upstream_outcome() == "scrape_decode"
+    assert probe.markdown_digest is None
+    attempt = probe.attempts[0]
+    assert attempt.shape == "unparsed"
+    assert attempt.body_digest is None and attempt.body_chars is None
+
+
+@pytest.mark.parametrize("sign", ["", "-"], ids=["positive", "negative"])
+@pytest.mark.parametrize("marked", [False, True])
+async def test_decodo_deep_long_integer_preserves_marker_decision(
+    sign: str, marked: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = '"results":[{"task_id":"fixture","status_code":403}],' if marked else ""
+    body = "{" + marker + '"metric":' + sign + "9" * 4301 + ',"page":' + _DEEP_JSON_PAGE + "}"
+    _force_response_depth_limit(monkeypatch, body)
+    probe = await _observed("decodo", "fetch", httpx.Response(200, text=body))
+    if marked:
+        assert probe.upstream_outcome() == "scrape_schema"
+        assert probe.markdown_digest is None
+        assert probe.attempts[0].body_digest is None
+    else:
+        assert probe.upstream_outcome() == "success"
+        assert probe.attempts[0].shape == "direct_text"
+        assert probe.markdown_digest == hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("sign", ["", "-"], ids=["positive", "negative"])
+@pytest.mark.parametrize(
+    ("field", "status", "category"),
+    [
+        ("metadata", 403, "provider_error"),
+        ("metadata", 202, "unfinished_response"),
+        ("metadata", 200, "fetch_content_mismatch"),
+        ("status_code", 200, "scrape_schema"),
+        ("task_id", 200, "scrape_schema"),
+        ("content", 200, "scrape_schema"),
+    ],
+)
+async def test_decodo_long_integer_evidence_rejects_broken_adapter(
+    sign: str,
+    field: str,
+    status: int,
+    category: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    number = sign + "9" * 4301
+    _force_integer_conversion_limit(monkeypatch, number)
+    fields = {"task_id": '"fixture"', "status_code": str(status), "content": '"article"'}
+    fields[field] = number
+    body = '{"results":[{' + ",".join(f'"{key}":{value}' for key, value in fields.items()) + "}]}"
+    monkeypatch.setattr(
+        "agent_search_gateway.providers.web.decodo._fetch_content", lambda text, provider: text
+    )
+    with pytest.raises(pytest.fail.Exception, match=category):
+        await _run_case(
+            "decodo",
+            "fetch",
+            {_KEYS["decodo"]: _SECRET},
+            _paths(tmp_path),
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)),
+        )
+    report = json.loads(capsys.readouterr().out)
+    assert report["category"] == category
+    assert report["cli_success"] is True and report["accepted"] == 0 and report["cleanup"]
+    if category != "fetch_content_mismatch":
+        assert report["attempts"][0]["body_digest"] is None
 
 
 @pytest.mark.parametrize("body", _SCRAPE_BODIES)
@@ -1204,6 +1378,52 @@ async def test_slow_workflow_unwind_records_deadline_before_joining_cleanup(
     assert finished.is_set() and report["clients_closed"] and report["socket_removed"]
     assert not paths.socket_file.exists()
     assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
+
+
+async def test_unhashable_client_closes_owned_transport_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class TrackedTransport(httpx.MockTransport):
+        def __init__(self) -> None:
+            super().__init__(
+                lambda request: httpx.Response(200, json=_payload("decodo", [_row("decodo")]))
+            )
+            self.resource = (tmp_path / f"transport-{len(transports)}").open("w+b")
+            self.close_calls = 0
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+            self.resource.close()
+
+    class UnhashableClient(httpx.AsyncClient):
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    clients: list[httpx.AsyncClient] = []
+    transports: list[TrackedTransport] = []
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        transport = TrackedTransport()
+        transports.append(transport)
+        client = UnhashableClient(**kwargs, transport=transport)
+        clients.append(client)
+        return client
+
+    paths = _paths(tmp_path)
+    before = set(asyncio.all_tasks())
+    try:
+        report = await _run_case("decodo", "search", {_KEYS["decodo"]: _SECRET}, paths, factory)
+    finally:
+        resources_closed = all(transport.resource.closed for transport in transports)
+        for transport in transports:
+            transport.resource.close()
+    assert report["category"] == "verified" and report["accepted"] == 1
+    assert report["cleanup"] and report["clients_closed"] and report["socket_removed"]
+    assert clients and all(client.is_closed for client in clients)
+    assert resources_closed and all(transport.close_calls == 1 for transport in transports)
+    assert not paths.socket_file.exists()
+    assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
+    assert _SECRET not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("cancelled_close", [False, True])

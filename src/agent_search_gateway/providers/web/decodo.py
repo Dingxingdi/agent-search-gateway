@@ -11,7 +11,7 @@ from ...observability import SecretValue
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import best_effort_diagnostics
-from ._json_projection import shallow_json_projection
+from ._json_projection import parse_json_integer, shallow_json_projection
 from .common import (
     HttpRequester,
     configured_string,
@@ -61,11 +61,20 @@ def _fetch_content(text: str, provider: str) -> str:
             "page body is empty",
             diagnostics={"semantic_result": "empty", "response_kind": "text"},
         )
+    if not text.lstrip().startswith("{"):
+        return text
     depth_limited = False
     try:
-        payload = json.loads(text)
-    except ValueError:
+        payload = json.loads(text, parse_int=parse_json_integer)
+    except json.JSONDecodeError:
         return text
+    except ValueError:
+        raise failure(
+            provider,
+            "fetch",
+            "response JSON could not be decoded",
+            diagnostics={"category": "invalid_envelope", "semantic_result": "unknown"},
+        ) from None
     except RecursionError:
         depth_limited = True
         try:
@@ -158,25 +167,23 @@ class DecodoAdapter:
         return keyword_hits_from_results(projected, self.name, logger=_LOGGER, url_key="link")
 
     async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
-        text = await self._http.request_text(
+        decoded = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/scrape"),
             stage="fetch",
+            response_decoder=lambda response: _fetch_content(response.text, self.name),
             response_diagnostics=self._fetch_response_diagnostics,
             headers=self._headers,
             json_body={"url": str(url), "markdown": True},
         )
-        markdown = _fetch_content(text, self.name)
+        markdown = require_string(decoded, self.name, "fetch", "response")
         return URLFetchCandidate(markdown, markdown)
 
     def _fetch_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+        fields: dict[str, object] = {"response_kind": "text"}
         if not response.is_success:
-            return {}
-        try:
-            _fetch_content(response.text, self.name)
-        except ExecutionFailure as exc:
-            return exc.diagnostics
-        return {"semantic_result": "success", "response_kind": "text"}
+            fields["semantic_result"] = "error"
+        return fields
 
     def _search_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
         try:
