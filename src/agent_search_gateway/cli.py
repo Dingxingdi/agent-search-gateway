@@ -28,6 +28,7 @@ from .models import (
 from .observability import DebugLoggingSession, configure_debug_logging
 from .paths import RuntimePaths
 from .protocol import send_request
+from .status import run_status
 from .url_normalization import normalize_url
 
 EXIT_OK = 0
@@ -44,6 +45,7 @@ class DaemonLike(Protocol):
 DaemonFactory = Callable[..., DaemonLike]
 LoggingConfigurer = Callable[..., DebugLoggingSession]
 DoctorRunner = Callable[..., Awaitable[DoctorReport]]
+StatusRunner = Callable[..., Awaitable[int]]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -54,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--debug", action="store_true")
     subparsers.add_parser("stop")
     subparsers.add_parser("doctor")
+    subparsers.add_parser("status")
 
     keyword = subparsers.add_parser("keyword-search")
     keyword.add_argument("query")
@@ -150,6 +153,7 @@ async def run_command(
     daemon_factory: DaemonFactory = ForegroundDaemon,
     logging_configurer: LoggingConfigurer = configure_debug_logging,
     doctor_runner: DoctorRunner = run_doctor,
+    status_runner: StatusRunner = run_status,
     environ: Mapping[str, str] | None = None,
     stdout: TextIO,
     stderr: TextIO,
@@ -206,6 +210,13 @@ async def run_command(
             return EXIT_ERROR
         render_doctor(report, stdout)
         return report.exit_code
+
+    if args.command == "status":
+        try:
+            return await status_runner(paths.socket_file, stdout=stdout)
+        except Exception:
+            _write_text(stderr, "[fail] status internal error")
+            return EXIT_ERROR
 
     try:
         request = _request_from_args(args)

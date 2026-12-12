@@ -12,14 +12,14 @@ def test_doctor_report_exit_code_and_rendering_are_deterministic() -> None:
     healthy = DoctorReport(
         (
             DoctorCheck(DoctorStatus.OK, "configuration valid"),
-            DoctorCheck(DoctorStatus.INFO, "daemon not running"),
+            DoctorCheck(DoctorStatus.INFO, "synthetic configuration note"),
         )
     )
     stream = StringIO()
     render_doctor(healthy, stream)
 
     assert healthy.exit_code == 0
-    assert stream.getvalue() == "[ok] configuration valid\n[info] daemon not running\n"
+    assert stream.getvalue() == "[ok] configuration valid\n[info] synthetic configuration note\n"
 
     failing = DoctorReport(
         (

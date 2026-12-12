@@ -1,15 +1,29 @@
 from pathlib import Path
 
+import pytest
+
 _ROOT = Path(__file__).parents[2]
+
+
+def _section(document: str, heading: str) -> str:
+    _, marker, body = document.partition(f"{heading}\n")
+    assert marker, f"Missing documentation section: {heading}"
+    return body.partition("\n### ")[0].partition("\n## ")[0]
+
+
+def _prose(document: str, heading: str) -> str:
+    return " ".join(_section(document, heading).split())
 
 
 def test_readme_separates_end_user_tool_install_from_locked_development() -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    installation = _section(readme, "## Installation")
 
-    assert "uv tool install ." in readme
-    assert "agent-search-gateway doctor" in readme
-    assert "agent-search-gateway start" in readme
-    assert "agent-search-gateway start --debug" in readme
+    assert "uv tool install ." in installation
+    assert "agent-search-gateway doctor" in installation
+    assert "agent-search-gateway start" in installation
+    assert "agent-search-gateway start --debug" in installation
+    assert "\nagent-search-gateway status\n" in installation
 
     assert "uv sync --locked --all-groups --extra mcp" in readme
     assert "uv run --extra mcp ruff format --check src tests scripts" in readme
@@ -85,29 +99,180 @@ def test_pages_builds_api_docs_with_the_mcp_extra() -> None:
     assert "run: uv run --group docs --extra mcp python scripts/build_docs.py\n" in workflow
 
 
-def test_readme_documents_debug_and_doctor_operational_contract() -> None:
+def test_readme_documents_debug_operational_contract() -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    debug = _section(readme, "## DEBUG tracing")
 
-    assert "~/.cache/agent-search-gateway-cli/logs/debug.log" in readme
-    assert "5 MiB" in readme
-    assert "3 backups" in readme
-    assert "Target URL path/query/fragment values" in readme
-    assert "URI userinfo is stripped" in readme
-    assert "HTTP transport endpoint fields" in readme
-    assert "sensitive local artifacts" in readme
-    assert "upstream_body_preview" in readme
-    assert "request_input_truncated" in readme
-    assert "response_preview_truncated" in readme
-    assert "authentication values" in readme
-    assert "final-output-only" in readme
-    assert "no network requests when `open_websearch` is absent" in readme
-    assert "both Search and Fetch are disabled" in readme
-    assert "either capability enabled" in readme
-    assert "one credential-free `GET /health`" in readme
-    assert "failed probe gives exit code 1" in readme
-    assert "daemon liveness only" in readme
-    assert "daemon not running" in readme
-    assert "informational" in readme
+    for term in (
+        "~/.cache/agent-search-gateway-cli/logs/debug.log",
+        "5 MiB",
+        "3 backups",
+        "Target URL path/query/fragment values",
+        "URI userinfo is stripped",
+        "HTTP transport endpoint fields",
+        "sensitive local artifacts",
+        "upstream_body_preview",
+        "request_input_truncated",
+        "response_preview_truncated",
+        "authentication values",
+        "final-output-only",
+    ):
+        assert term in debug
+
+
+@pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
+def test_diagnostics_document_pre_start_doctor_and_separate_status_terminal(path: str) -> None:
+    document = (_ROOT / path).read_text(encoding="utf-8")
+    heading = "## Installation" if path == "README.md" else "## Diagnostic interfaces"
+    workflow = _prose(document, heading)
+
+    for term in (
+        "agent-search-gateway doctor",
+        "before starting the Gateway",
+        "agent-search-gateway start",
+        "foreground terminal",
+        "agent-search-gateway status",
+        "another terminal",
+    ):
+        assert term in workflow
+    assert (
+        workflow.index("agent-search-gateway doctor")
+        < workflow.index("agent-search-gateway start")
+        < workflow.index("agent-search-gateway status")
+    )
+
+
+@pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
+def test_diagnostics_document_doctor_configuration_and_dependency_scope(path: str) -> None:
+    document = (_ROOT / path).read_text(encoding="utf-8")
+    doctor = _prose(document, "### Configuration doctor")
+
+    for term in (
+        "configuration",
+        "environment variables",
+        "socket parent",
+        "results",
+        "log directories",
+        "writability",
+        "creatability",
+        "temporary",
+        "cleanup",
+        "no network requests",
+        "`open_websearch` is absent",
+        "both Search and Fetch are disabled",
+        "valid configuration",
+        "either capability enabled",
+        "one credential-free `GET /health`",
+        "per configured open-webSearch",
+        "failed probe gives exit code 1",
+        "open-webSearch daemon liveness only",
+        "does not inspect the Gateway socket",
+        "stale or invalid Gateway socket entry",
+        "parent directory is valid",
+        "invalid configuration still fails",
+        "live Gateway listener",
+        "fail `doctor`",
+        "`status` succeeds",
+        "only `[ok]` and `[info]` checks",
+        "exit code 0",
+    ):
+        assert term in doctor
+
+
+@pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
+def test_diagnostics_document_status_connection_only_scope(path: str) -> None:
+    document = (_ROOT / path).read_text(encoding="utf-8")
+    status = _prose(document, "### Gateway status")
+
+    for term in (
+        "normal runtime path",
+        "~/.cache/agent-search-gateway-cli/daemon.sock",
+        "once",
+        "connects and closes",
+        "sends no business frame",
+        "does not read",
+        "configuration or credentials",
+        "creates no directories",
+        "repairs nothing",
+        "point-in-time",
+        "accepting listener",
+        "Gateway identity",
+        "provider health",
+        "business readiness",
+        "future availability",
+        "two-second",
+        "connection establishment",
+        "end-to-end deadline",
+    ):
+        assert term in status
+
+
+@pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
+def test_diagnostics_document_status_exit_and_stream_contract(path: str) -> None:
+    document = (_ROOT / path).read_text(encoding="utf-8")
+    status = _section(document, "### Gateway status")
+    outcomes = (
+        ("LIVE", "[ok] daemon running", 0),
+        ("MISSING", "[info] daemon not running", 1),
+        ("REFUSED", "[fail] daemon socket is stale or refusing connections: <path>", 1),
+        ("NOT_SOCKET", "[fail] daemon socket path is not a Unix socket: <path>", 1),
+        ("TIMEOUT", "[fail] daemon socket did not respond in time: <path>", 1),
+        ("OS_ERROR", "[fail] unable to inspect daemon socket: <reason>", 1),
+    )
+    for state, message, exit_code in outcomes:
+        rows = [line for line in status.splitlines() if line.startswith(f"| `{state}` |")]
+        assert len(rows) == 1
+        assert f"`{message}`" in rows[0]
+        assert rows[0].endswith(f"| {exit_code} |")
+
+    assert "[fail] status internal error" in status
+    prose = " ".join(status.split())
+    for term in (
+        "valid invocation",
+        "classified outcomes",
+        "stdout",
+        "stderr empty",
+        "informational `[info]` prefix",
+        "still exits 1",
+        "to stderr",
+        "invalid syntax",
+        "argparse",
+        "exit code 2",
+        "use exit codes",
+        "human-readable wording",
+        "`stop` with an absent Gateway still exits 0",
+    ):
+        assert term in prose
+
+
+@pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
+def test_diagnostics_document_migration_from_doctor_socket_output(path: str) -> None:
+    document = (_ROOT / path).read_text(encoding="utf-8")
+    migration = _prose(document, "### Diagnostic migration")
+
+    for term in (
+        "`doctor`",
+        "no longer emits",
+        "Gateway socket status line",
+        "`agent-search-gateway status`",
+        "separately",
+        "compatibility-sensitive",
+    ):
+        assert term in migration
+
+
+def test_changelog_records_status_and_compatibility_sensitive_doctor_migration() -> None:
+    changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    unreleased = changelog.partition("## [Unreleased]\n")[2].partition("\n## ")[0]
+    added = _prose(unreleased, "### Added")
+    changed = _prose(unreleased, "### Changed")
+
+    assert "`agent-search-gateway status`" in added
+    assert "`LIVE`" in added
+    assert "`doctor`" in changed
+    assert "compatibility-sensitive" in changed
+    assert "socket status line" in changed
+    assert "`status`" in changed
 
 
 def test_ci_preserves_locked_verification_and_smokes_built_wheel() -> None:
