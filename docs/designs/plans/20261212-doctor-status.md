@@ -111,13 +111,13 @@ Classified outcomes leave stderr empty. Normalize OS reason to at most 300 chara
 
 The CLI catches ordinary `Exception` from status and writes exactly `[fail] status internal error\n` to stderr with exit 1. Do not echo the exception or traceback. Do not catch `BaseException`; cancellation/interruption propagates. Keep argparse usage errors at 2. Keep absent-daemon `stop` success at 0.
 
-### Observed specification gap: normalization is not secret redaction
+### Confirmed normalization scope
 
-The testing specification, section 2, asks for a sensitive-looking fragment recognized by the existing normalization helper and broad control-character removal. Actual `observability.normalize_log_reason` at lines 177–185 only folds whitespace using `split/join` and truncates text. It does not recognize secret patterns or remove every non-whitespace control character, such as ESC. The old doctor socket formatter has the same limitation.
+On 2026-12-12, the user confirmed that this change should preserve the existing normalization behavior and correct the inaccurate specification wording. Reuse `observability.normalize_log_reason` unchanged: it folds whitespace with `split/join` and truncates text. No general secret-pattern redaction or comprehensive filtering of non-whitespace control characters is added.
 
-This plan preserves the architecture's existing normalization contract and production scope. Test CR/LF/tab folding, the 300/1000 bounds, empty-reason fallback and one physical output line. Verify credential protection separately through status's absence of configuration/credential access and the CLI's fixed unexpected-error message. Do not place a marker beyond the truncation boundary and call its disappearance “redaction.”
+Task 1 verifies CR/LF/tab folding, the 300-character OS-reason bound, the 1000-character message-body bound, the `OS error` fallback for an empty reason, and one physical output line. These checks match the corrected error-handling section 5 and testing section 2.
 
-The literal sensitive-fragment/control-character acceptance item in testing section 2 is **PENDING**: the current helper cannot satisfy it. This is an identified spec gap, not an implemented or passing guarantee. A clarification has been requested from the user: retain the existing normalization contract and narrow that wording, or define an additional formatting policy. Until the user resolves it, do not report full specification acceptance, waive the item, or infer approval from the other tests passing. Independent implementation work and this planning-document commit can proceed. Do not silently invent a sanitizer, inspect environment secrets or modify shared observability behavior; record the eventual decision and align this plan's tests before declaring the feature complete.
+Keep credential access isolation and the CLI's fixed unexpected-error message as separate acceptance requirements in Tasks 2 and 4. Status must not read credentials, and unexpected exception details must not appear in its output. This clarification is resolved and adds no production changes beyond the three files already listed.
 
 ### Test execution discipline
 
@@ -450,7 +450,7 @@ Search current README/public-interface/changelog for doctor/socket/liveness clai
 
 - [ ] **Step 1: Use the completed acceptance suite as the gate**
 
-This is a verification task, not a request to invent another failing test. Check the coverage matrix below and the explicitly recorded normalization gap. Inspect actual changed files using LocalHost `show_changes`; do not assume the plan's file inventory still matches concurrent work.
+This is a verification task, not a request to invent another failing test. Check the coverage matrix below and the confirmed normalization scope. Inspect actual changed files using LocalHost `show_changes`; do not assume the plan's file inventory still matches concurrent work.
 
 Search `src` and `tests` for `run_doctor`, `socket_probe=`, `SocketProbe`, `_socket_check`, `daemon not running` and the old socket messages. Classify results: shared probe/daemon/status references are legitimate; doctor-specific seams and liveness expectations are not. Keep doctor INFO and open-webSearch daemon messages.
 
@@ -499,7 +499,7 @@ Confirm no status import of doctor/daemon, no runtime/config/provider/HTTP/busin
 
 - [ ] **Step 5: Record and commit only the reviewed implementation scope**
 
-Report commands, pass/fail/skip counts, real-socket evidence, changed files and unresolved issues. Explicitly keep the normalization acceptance item PENDING until the user approves its narrowed wording or an agreed stronger policy is implemented and verified; do not report all specifications satisfied while it remains pending. Distinguish local validation from CI jobs not run locally. Stage explicit intended paths, review the staged diff and run `git diff --cached --check` so newly added files are included. Commit only reviewed scope and accurately identify any remaining acceptance limitation. Do not include unrelated staged work, publish a PR, close the issue or operate the user's running service as part of these tasks.
+Report commands, pass/fail/skip counts, real-socket evidence, changed files and unresolved issues. Verify the confirmed normalization cases alongside the other acceptance requirements before declaring the implementation complete. Distinguish local validation from CI jobs not run locally. Stage explicit intended paths, review the staged diff and run `git diff --cached --check` so newly added files are included. Commit only reviewed scope after the required verification gates pass, and report any remaining blocker instead of claiming completion. Do not include unrelated staged work, publish a PR, close the issue or operate the user's running service as part of these tasks.
 
 ## Specification coverage and plan self-review
 
@@ -515,8 +515,8 @@ Report commands, pass/fail/skip counts, real-socket evidence, changed files and 
 | Doctor report INFO/OK/FAIL and environment/internal-error semantics retained | Task 3 rendering/CLI migration and existing tests. |
 | Shared probe and start/stop/business/MCP semantics preserved | Tasks 1, 2, 4 and 6; low-level disappearance regression, lifecycle suites and full deterministic suite. |
 | Current docs, migration, command parity and compatibility record | Task 5; README, public interface, changelog and both documentation-test files. |
-| Existing normalization limits | Task 1 formatting tests; observed gap above explicitly excludes unsupported generic redaction claims. |
-| Sensitive-fragment/control-character wording in testing spec | **PENDING user clarification.** The existing helper does not satisfy the literal item. Do not declare full specification acceptance until approved wording or an implemented/verified stronger policy resolves it. |
+| Existing normalization behavior | Task 1 verifies whitespace folding, 300/1000-character bounds and empty-reason fallback, using the unchanged helper and confirmed scope above. |
+| Credential access isolation and unexpected exception details | Tasks 2 and 4 verify that status does not read credentials and that unexpected exceptions produce only the fixed CLI message; these are separate from text normalization. |
 | Type/interface consistency | `run_status(Path, *, stdout, socket_probe) -> int`; `StatusRunner -> Awaitable[int]`; doctor loses only its obsolete socket seam. |
 
 Planning validation is limited to reading the specs/source/tests, checking this task/file/contract mapping and reviewing the plan. This document does not claim that implementation, automated tests, a daemon smoke or CI has already run.
