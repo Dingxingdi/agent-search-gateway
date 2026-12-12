@@ -440,10 +440,11 @@ async def _close_diagnostic_listener(
 ) -> None:
     if server is not None:
         server.close()
-        await server.wait_closed()
     for task in handlers:
         task.cancel()
     await asyncio.gather(*handlers, return_exceptions=True)
+    if server is not None:
+        await server.wait_closed()
 
 
 @pytest.mark.parametrize(
@@ -493,6 +494,8 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         assert task is not None
         handlers.append(task)
         try:
+            if server is None or not server.is_serving():
+                return
             received.append(await reader.read())
         finally:
             writer.close()
@@ -657,6 +660,8 @@ async def test_status_is_independent_of_invalid_configuration(
         assert task is not None
         handlers.append(task)
         try:
+            if server is None or not server.is_serving():
+                return
             received.append(await reader.read())
         finally:
             writer.close()
@@ -783,6 +788,8 @@ async def test_status_is_independent_of_open_websearch_health_failure(
         assert task is not None
         handlers.append(task)
         try:
+            if server is None or not server.is_serving():
+                return
             received.append(await reader.read())
         finally:
             writer.close()

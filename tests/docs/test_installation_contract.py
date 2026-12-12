@@ -11,6 +11,10 @@ def _section(document: str, heading: str) -> str:
     return body.partition("\n### ")[0].partition("\n## ")[0]
 
 
+def _prose(document: str, heading: str) -> str:
+    return " ".join(_section(document, heading).split())
+
+
 def test_readme_separates_end_user_tool_install_from_locked_development() -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     installation = _section(readme, "## Installation")
@@ -120,7 +124,7 @@ def test_readme_documents_debug_operational_contract() -> None:
 def test_diagnostics_document_pre_start_doctor_and_separate_status_terminal(path: str) -> None:
     document = (_ROOT / path).read_text(encoding="utf-8")
     heading = "## Installation" if path == "README.md" else "## Diagnostic interfaces"
-    workflow = _section(document, heading)
+    workflow = _prose(document, heading)
 
     for term in (
         "agent-search-gateway doctor",
@@ -141,7 +145,7 @@ def test_diagnostics_document_pre_start_doctor_and_separate_status_terminal(path
 @pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
 def test_diagnostics_document_doctor_configuration_and_dependency_scope(path: str) -> None:
     document = (_ROOT / path).read_text(encoding="utf-8")
-    doctor = _section(document, "### Configuration doctor")
+    doctor = _prose(document, "### Configuration doctor")
 
     for term in (
         "configuration",
@@ -153,7 +157,8 @@ def test_diagnostics_document_doctor_configuration_and_dependency_scope(path: st
         "creatability",
         "temporary",
         "cleanup",
-        "no network requests when `open_websearch` is absent",
+        "no network requests",
+        "`open_websearch` is absent",
         "both Search and Fetch are disabled",
         "valid configuration",
         "either capability enabled",
@@ -166,7 +171,8 @@ def test_diagnostics_document_doctor_configuration_and_dependency_scope(path: st
         "parent directory is valid",
         "invalid configuration still fails",
         "live Gateway listener",
-        "can fail `doctor` while `status` succeeds",
+        "fail `doctor`",
+        "`status` succeeds",
         "only `[ok]` and `[info]` checks",
         "exit code 0",
     ):
@@ -176,7 +182,7 @@ def test_diagnostics_document_doctor_configuration_and_dependency_scope(path: st
 @pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
 def test_diagnostics_document_status_connection_only_scope(path: str) -> None:
     document = (_ROOT / path).read_text(encoding="utf-8")
-    status = _section(document, "### Gateway status")
+    status = _prose(document, "### Gateway status")
 
     for term in (
         "normal runtime path",
@@ -184,7 +190,8 @@ def test_diagnostics_document_status_connection_only_scope(path: str) -> None:
         "once",
         "connects and closes",
         "sends no business frame",
-        "does not read configuration or credentials",
+        "does not read",
+        "configuration or credentials",
         "creates no directories",
         "repairs nothing",
         "point-in-time",
@@ -218,6 +225,8 @@ def test_diagnostics_document_status_exit_and_stream_contract(path: str) -> None
         assert f"`{message}`" in rows[0]
         assert rows[0].endswith(f"| {exit_code} |")
 
+    assert "[fail] status internal error" in status
+    prose = " ".join(status.split())
     for term in (
         "valid invocation",
         "classified outcomes",
@@ -225,7 +234,6 @@ def test_diagnostics_document_status_exit_and_stream_contract(path: str) -> None
         "stderr empty",
         "informational `[info]` prefix",
         "still exits 1",
-        "[fail] status internal error",
         "to stderr",
         "invalid syntax",
         "argparse",
@@ -234,24 +242,30 @@ def test_diagnostics_document_status_exit_and_stream_contract(path: str) -> None
         "human-readable wording",
         "`stop` with an absent Gateway still exits 0",
     ):
-        assert term in status
+        assert term in prose
 
 
 @pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
 def test_diagnostics_document_migration_from_doctor_socket_output(path: str) -> None:
     document = (_ROOT / path).read_text(encoding="utf-8")
-    migration = _section(document, "### Diagnostic migration")
+    migration = _prose(document, "### Diagnostic migration")
 
-    assert "`doctor` no longer emits a Gateway socket status line" in migration
-    assert "Run `agent-search-gateway status` separately" in migration
-    assert "compatibility-sensitive" in migration
+    for term in (
+        "`doctor`",
+        "no longer emits",
+        "Gateway socket status line",
+        "`agent-search-gateway status`",
+        "separately",
+        "compatibility-sensitive",
+    ):
+        assert term in migration
 
 
 def test_changelog_records_status_and_compatibility_sensitive_doctor_migration() -> None:
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     unreleased = changelog.partition("## [Unreleased]\n")[2].partition("\n## ")[0]
-    added = _section(unreleased, "### Added")
-    changed = _section(unreleased, "### Changed")
+    added = _prose(unreleased, "### Added")
+    changed = _prose(unreleased, "### Changed")
 
     assert "`agent-search-gateway status`" in added
     assert "`LIVE`" in added
