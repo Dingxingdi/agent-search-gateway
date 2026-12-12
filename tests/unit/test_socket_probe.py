@@ -6,6 +6,30 @@ from typing import cast
 from agent_search_gateway.socket_probe import SocketState, probe_unix_socket
 
 
+async def test_socket_probe_disappearing_socket_is_missing(tmp_path: Path) -> None:
+    socket_path = tmp_path / "s.sock"
+    bound = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    calls: list[Path] = []
+
+    async def disappearing_connector(
+        *, path: Path
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        calls.append(path)
+        raise FileNotFoundError("socket disappeared before connect")
+
+    try:
+        bound.bind(str(socket_path))
+
+        result = await probe_unix_socket(socket_path, connector=disappearing_connector)
+
+        assert result.state is SocketState.MISSING
+        assert result.identity is None
+        assert calls == [socket_path]
+    finally:
+        bound.close()
+        socket_path.unlink(missing_ok=True)
+
+
 async def test_socket_probe_classifies_missing_not_socket_and_refused(tmp_path: Path) -> None:
     missing = await probe_unix_socket(tmp_path / "missing.sock")
     assert missing.state is SocketState.MISSING

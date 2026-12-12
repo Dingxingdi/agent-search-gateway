@@ -1,8 +1,11 @@
+import asyncio
 import os
+from collections.abc import Iterator, Mapping
 from io import StringIO
 from pathlib import Path
-from typing import cast
+from typing import Never, TextIO, cast
 
+import httpx
 import pytest
 
 from agent_search_gateway import __version__
@@ -48,6 +51,8 @@ def test_cli_version_flags_exit_before_runtime(
         ["start", "--version"],
         ["stop", "-v"],
         ["doctor", "--version"],
+        ["status", "--version"],
+        ["status", "-v"],
         ["keyword-search", "query", "-v"],
         ["paper-search", "query", "--version"],
         ["llm-search", "prompt", "-v"],
@@ -56,6 +61,24 @@ def test_cli_version_flags_exit_before_runtime(
     ],
 )
 def test_cli_version_does_not_change_required_command_or_child_flags(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        build_parser().parse_args(argv)
+    assert caught.value.code == 2
+
+
+def test_status_parser_accepts_standalone_command() -> None:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(["status"])
+    except SystemExit:
+        pytest.fail("status must be registered as a standalone CLI command")
+
+    assert vars(args) == {"command": "status"}
+    assert "status" in parser.format_help()
+
+
+@pytest.mark.parametrize("argv", [["status", "extra"], ["status", "--json"]])
+def test_status_parser_rejects_unsupported_arguments(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         build_parser().parse_args(argv)
     assert caught.value.code == 2
@@ -173,6 +196,8 @@ async def test_empty_query_precedes_empty_selector(tmp_path: Path, command: str)
         ["stop", "--model", "m"],
         ["doctor", "--provider", "p"],
         ["doctor", "--model", "m"],
+        ["status", "--provider", "p"],
+        ["status", "--model", "m"],
         ["keyword-search", "query", "--model", "m"],
         ["paper-search", "query", "--model", "m"],
     ],
@@ -259,6 +284,7 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
         ["start"],
         ["stop"],
         ["doctor"],
+        ["status"],
         ["keyword-search", "query"],
         ["paper-search", "query"],
         ["llm-search", "prompt"],
@@ -425,12 +451,14 @@ def test_start_debug_is_scoped_to_start_parser() -> None:
     for argv in (
         ["stop", "--debug"],
         ["doctor", "--debug"],
+        ["status", "--debug"],
         ["keyword-search", "query", "--debug"],
         ["llm-search", "prompt", "--debug"],
         ["url-fetch", "https://example.com", "--debug"],
     ):
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as caught:
             parser.parse_args(argv)
+        assert caught.value.code == 2
 
 
 async def test_start_debug_configures_before_factory_and_always_closes(tmp_path: Path) -> None:
@@ -535,6 +563,196 @@ async def test_start_debug_bootstrap_failure_is_safe_and_normal_start_is_unaffec
     assert not paths.debug_log_file.exists()
 
 
+@pytest.mark.parametrize(
+    ("exit_code", "line"),
+    [(0, "[ok] daemon running\n"), (1, "[info] daemon not running\n")],
+)
+async def test_status_runs_locally_and_preserves_runner_result(
+    tmp_path: Path, exit_code: int, line: str
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    stdout, stderr = StringIO(), StringIO()
+    calls: list[tuple[Path, TextIO]] = []
+
+    async def status_runner(socket_file: Path, *, stdout: TextIO) -> int:
+        calls.append((socket_file, stdout))
+        stdout.write(line)
+        return exit_code
+
+    def forbidden(*args: object, **kwargs: object) -> Never:
+        pytest.fail("status must not call another CLI execution path")
+
+    code = await run_command(
+        build_parser().parse_args(["status"]),
+        paths,
+        client=forbidden,
+        daemon_factory=forbidden,
+        doctor_runner=forbidden,
+        logging_configurer=forbidden,
+        status_runner=status_runner,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert len(calls) == 1
+    socket_file, received_stdout = calls[0]
+    assert socket_file is paths.socket_file
+    assert received_stdout is stdout
+    assert (code, stdout.getvalue(), stderr.getvalue()) == (exit_code, line, "")
+
+
+@pytest.mark.parametrize("config_kind", ["missing", "malformed"])
+@pytest.mark.parametrize("environ_kind", ["empty", "unreadable", "default"])
+async def test_status_does_not_load_configuration_or_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_kind: str,
+    environ_kind: str,
+) -> None:
+    from agent_search_gateway import cli, config, daemon, doctor
+    from agent_search_gateway.runtime import Runtime
+
+    paths = RuntimePaths.from_home(tmp_path)
+    if config_kind == "malformed":
+        paths.config_file.parent.mkdir(parents=True)
+        paths.config_file.write_text("[malformed\n", encoding="utf-8")
+    entries_before = {
+        path: path.read_bytes() if path.is_file() else None for path in tmp_path.rglob("*")
+    }
+    args = build_parser().parse_args(["status"])
+    stdout, stderr = StringIO(), StringIO()
+
+    def forbidden(*args: object, **kwargs: object) -> Never:
+        pytest.fail("status must not access configuration, runtime, or another CLI execution path")
+
+    class UnreadableEnvironment(Mapping[str, str]):
+        def __getitem__(self, key: str) -> str:
+            pytest.fail("status must not read environment values")
+
+        def __iter__(self) -> Iterator[str]:
+            pytest.fail("status must not iterate the environment")
+
+        def __len__(self) -> int:
+            pytest.fail("status must not inspect the environment")
+
+    environ: Mapping[str, str] | None
+    if environ_kind == "empty":
+        environ = {}
+    elif environ_kind == "unreadable":
+        environ = UnreadableEnvironment()
+    else:
+        environ = None
+
+    monkeypatch.setattr(cli, "_request_from_args", forbidden)
+    for module in (config, daemon, doctor):
+        monkeypatch.setattr(module, "load_toml", forbidden)
+        monkeypatch.setattr(module, "resolve_config", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(httpx, "Client", forbidden)
+    monkeypatch.setattr(Runtime, "build", forbidden)
+    monkeypatch.setattr(doctor, "probe_directory_writable", forbidden)
+    monkeypatch.setattr(doctor, "_probe_open_websearch_health", forbidden)
+
+    with monkeypatch.context() as process_environment:
+        process_environment.setattr(os, "environ", UnreadableEnvironment())
+        code = await run_command(
+            args,
+            paths,
+            client=forbidden,
+            daemon_factory=forbidden,
+            doctor_runner=forbidden,
+            logging_configurer=forbidden,
+            environ=environ,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    assert (code, stdout.getvalue(), stderr.getvalue()) == (
+        1,
+        "[info] daemon not running\n",
+        "",
+    )
+    assert {
+        path: path.read_bytes() if path.is_file() else None for path in tmp_path.rglob("*")
+    } == entries_before
+    assert not paths.socket_file.parent.exists()
+    assert not paths.results_dir.exists()
+    assert not paths.logs_dir.exists()
+    assert not paths.debug_log_file.exists()
+
+
+async def test_status_internal_failure_is_concise(tmp_path: Path) -> None:
+    async def broken_runner(socket_file: Path, *, stdout: TextIO) -> int:
+        raise RuntimeError("synthetic-status-marker\nunexpected internal detail")
+
+    stdout, stderr = StringIO(), StringIO()
+    code = await run_command(
+        build_parser().parse_args(["status"]),
+        RuntimePaths.from_home(tmp_path),
+        status_runner=broken_runner,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert (code, stdout.getvalue(), stderr.getvalue()) == (
+        1,
+        "",
+        "[fail] status internal error\n",
+    )
+
+
+async def test_status_unsupported_probe_state_is_an_internal_failure(tmp_path: Path) -> None:
+    from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
+    from agent_search_gateway.status import run_status
+
+    paths = RuntimePaths.from_home(tmp_path)
+    calls: list[Path] = []
+
+    async def invalid_probe(socket_file: Path) -> SocketProbeResult:
+        calls.append(socket_file)
+        return SocketProbeResult(cast(SocketState, "unsupported"))
+
+    async def status_runner(socket_file: Path, *, stdout: TextIO) -> int:
+        return await run_status(socket_file, stdout=stdout, socket_probe=invalid_probe)
+
+    stdout, stderr = StringIO(), StringIO()
+    code = await run_command(
+        build_parser().parse_args(["status"]),
+        paths,
+        status_runner=status_runner,
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert calls == [paths.socket_file]
+    assert (code, stdout.getvalue(), stderr.getvalue()) == (
+        1,
+        "",
+        "[fail] status internal error\n",
+    )
+
+
+async def test_status_cancellation_propagates(tmp_path: Path) -> None:
+    cancellation = asyncio.CancelledError("synthetic-status-cancellation")
+
+    async def cancelled_runner(socket_file: Path, *, stdout: TextIO) -> int:
+        raise cancellation
+
+    stdout, stderr = StringIO(), StringIO()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await run_command(
+            build_parser().parse_args(["status"]),
+            RuntimePaths.from_home(tmp_path),
+            status_runner=cancelled_runner,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    assert caught.value is cancellation
+    assert stdout.getvalue() == ""
+    assert stderr.getvalue() == ""
+
+
 async def test_doctor_runs_locally_renders_all_checks_and_uses_report_exit_code(
     tmp_path: Path,
 ) -> None:
@@ -544,7 +762,7 @@ async def test_doctor_runs_locally_renders_all_checks_and_uses_report_exit_code(
     report = DoctorReport(
         (
             DoctorCheck(DoctorStatus.OK, "configuration valid"),
-            DoctorCheck(DoctorStatus.INFO, "daemon not running"),
+            DoctorCheck(DoctorStatus.INFO, "synthetic configuration note"),
             DoctorCheck(DoctorStatus.FAIL, "synthetic failure"),
         )
     )
@@ -583,7 +801,7 @@ async def test_doctor_runs_locally_renders_all_checks_and_uses_report_exit_code(
     assert runner_calls == 1
     assert code == 1
     assert stdout.getvalue() == (
-        "[ok] configuration valid\n[info] daemon not running\n[fail] synthetic failure\n"
+        "[ok] configuration valid\n[info] synthetic configuration note\n[fail] synthetic failure\n"
     )
     assert stderr.getvalue() == ""
 

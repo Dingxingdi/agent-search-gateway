@@ -8,6 +8,14 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Add standalone `agent-search-gateway status` (also `asg status`) for one local, connect-only Gateway Unix-socket probe. For valid invocations, `LIVE` exits 0 and every other classified state exits 1, including informational `MISSING`. Classified results use stdout; unexpected internal errors use stderr (#40).
+
+### Changed
+
+- **Intentional compatibility-sensitive change to `doctor`.** Remove its Gateway socket status line; use `status` separately for Gateway liveness. Preserve configuration/environment validation, directory writability/creatability probes and conditional per-member open-webSearch health checks. Stale or invalid Gateway socket entries no longer fail doctor when the parent directory is valid (#40).
+
 ## [6.0.1] - 2026-12-11
 
 ### Changed

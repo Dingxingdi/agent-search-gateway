@@ -6,12 +6,7 @@ from agent_search_gateway import doctor
 from agent_search_gateway.config import load_toml
 from agent_search_gateway.doctor import DoctorStatus, run_doctor
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
 from tests.doctor._support import environment_name, write_valid_config
-
-
-async def _missing_socket(_path: Path) -> SocketProbeResult:
-    return SocketProbeResult(SocketState.MISSING)
 
 
 async def test_doctor_reports_configured_and_unlimited_credential_limits(
@@ -36,9 +31,7 @@ async def test_doctor_reports_configured_and_unlimited_credential_limits(
     )
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
 
-    report = await run_doctor(
-        paths, environ={environment_name(): "present"}, socket_probe=_missing_socket
-    )
+    report = await run_doctor(paths, environ={environment_name(): "present"})
 
     assert report.exit_code == 0
     details = [check.message for check in report.checks if check.status is DoctorStatus.INFO]

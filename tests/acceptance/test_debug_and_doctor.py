@@ -1,9 +1,15 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import socket
+import stat
+from collections.abc import Iterator, Mapping
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Never
 from urllib.parse import quote
 
 import httpx
@@ -328,11 +334,19 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
     assert [(request.method, str(request.url)) for request in requests] == [
         ("GET", "http://127.0.0.1:3210/health")
     ]
-    health, socket = stdout.getvalue().splitlines()[-2:]
+    health = stdout.getvalue().splitlines()[-1]
     assert "web_providers.open_websearch.credentials[0]" in health
     assert health.startswith(line.split(" ", 1)[0])
     assert health.endswith(line.split(" ", 1)[1])
-    assert socket == "[info] daemon not running"
+    assert not any(
+        diagnostic in stdout.getvalue()
+        for diagnostic in (
+            "[ok] daemon running",
+            "[info] daemon not running",
+            "[fail] daemon socket",
+            "[fail] unable to inspect daemon socket",
+        )
+    )
     assert stderr.getvalue() == ""
     assert code == expected_code
 
@@ -361,7 +375,15 @@ async def test_doctor_cli_acceptance_is_local_aggregating_and_side_effect_free(
     assert "[ok] configuration valid" in output
     assert f"[ok] environment variable {environment_name()} is set" in output
     assert output.count("[ok] directory is creatable:") == 3
-    assert "[info] daemon not running" in output
+    assert not any(
+        diagnostic in output
+        for diagnostic in (
+            "[ok] daemon running",
+            "[info] daemon not running",
+            "[fail] daemon socket",
+            "[fail] unable to inspect daemon socket",
+        )
+    )
     assert "opaque-runtime-value-7391" not in output
     assert paths.config_file.read_text(encoding="utf-8") == config_before
     assert not paths.socket_file.parent.exists()
@@ -384,13 +406,476 @@ async def test_doctor_cli_acceptance_is_local_aggregating_and_side_effect_free(
     failed_output = failed_stdout.getvalue()
     assert "[fail] configuration invalid:" in failed_output
     assert failed_output.count("[ok] directory is creatable:") == 3
-    assert "[info] daemon not running" in failed_output
+    assert not any(
+        diagnostic in failed_output
+        for diagnostic in (
+            "[ok] daemon running",
+            "[info] daemon not running",
+            "[fail] daemon socket",
+            "[fail] unable to inspect daemon socket",
+        )
+    )
     assert paths.config_file.read_text(encoding="utf-8") == config_before
     assert not paths.socket_file.parent.exists()
     assert not paths.results_dir.exists()
     assert not paths.logs_dir.exists()
     assert not paths.debug_log_file.exists()
     assert not paths.socket_file.exists()
+
+
+@pytest.fixture
+def diagnostic_paths() -> Iterator[RuntimePaths]:
+    with TemporaryDirectory(dir="/tmp", prefix="asg-diagnostics-") as directory:
+        root = Path(directory)
+        yield RuntimePaths(root / "config.toml", root / "s.sock", root / "results")
+
+
+def _entry_identity(path: Path) -> tuple[int, int, int]:
+    entry = path.lstat()
+    return entry.st_dev, entry.st_ino, stat.S_IFMT(entry.st_mode)
+
+
+async def _close_diagnostic_listener(
+    server: asyncio.AbstractServer | None, handlers: list[asyncio.Task[None]]
+) -> None:
+    if server is not None:
+        server.close()
+        await server.wait_closed()
+    for task in handlers:
+        task.cancel()
+    await asyncio.gather(*handlers, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("entry_type", "expected_code", "expected_output"),
+    [
+        ("missing", 1, "[info] daemon not running\n"),
+        ("live", 0, "[ok] daemon running\n"),
+        ("stale", 1, "[fail] daemon socket is stale or refusing connections: {path}\n"),
+        ("regular", 1, "[fail] daemon socket path is not a Unix socket: {path}\n"),
+        ("directory", 1, "[fail] daemon socket path is not a Unix socket: {path}\n"),
+        ("symlink", 1, "[fail] daemon socket path is not a Unix socket: {path}\n"),
+    ],
+)
+async def test_doctor_and_status_are_independent_of_gateway_socket_state(
+    diagnostic_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_type: str,
+    expected_code: int,
+    expected_output: str,
+) -> None:
+    from agent_search_gateway.runtime import Runtime
+
+    paths = diagnostic_paths
+    write_valid_config(paths.config_file)
+    config_bytes = paths.config_file.read_bytes()
+    credential = "diagnostic-environment-sentinel"
+    parser = build_parser()
+    doctor_args, status_args = parser.parse_args(["doctor"]), parser.parse_args(["status"])
+    connections = 0
+    received: list[bytes] = []
+    disconnected = asyncio.Event()
+    handlers: list[asyncio.Task[None]] = []
+    server: asyncio.AbstractServer | None = None
+    target = paths.socket_file.with_name("target.sock")
+
+    def forbidden(*args: object, **kwargs: object) -> Never:
+        pytest.fail("diagnostic must not initialize runtime or invoke an unrelated operation")
+
+    monkeypatch.setattr(Runtime, "build", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(httpx, "Client", forbidden)
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.append(task)
+        try:
+            received.append(await reader.read())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            disconnected.set()
+
+    try:
+        if entry_type in {"live", "symlink"}:
+            listener_path = target if entry_type == "symlink" else paths.socket_file
+            server = await asyncio.start_unix_server(handler, path=listener_path)
+            if entry_type == "symlink":
+                paths.socket_file.symlink_to(target.name)
+        elif entry_type == "stale":
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+                stale.bind(str(paths.socket_file))
+        elif entry_type == "regular":
+            paths.socket_file.write_bytes(b"preserved regular entry\x00")
+        elif entry_type == "directory":
+            paths.socket_file.mkdir()
+            (paths.socket_file / "sentinel").write_bytes(b"preserved directory content\x00")
+        entries_before = {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        }
+        link_before = paths.socket_file.readlink() if entry_type == "symlink" else None
+
+        doctor_stdout, doctor_stderr = StringIO(), StringIO()
+        with monkeypatch.context() as doctor_guard:
+            doctor_guard.setattr(asyncio.get_running_loop(), "create_unix_connection", forbidden)
+            doctor_code = await run_command(
+                doctor_args,
+                paths,
+                environ={environment_name(): credential},
+                stdout=doctor_stdout,
+                stderr=doctor_stderr,
+            )
+
+        assert doctor_code == 0
+        assert doctor_stderr.getvalue() == ""
+        assert doctor_stdout.getvalue().splitlines() == [
+            "[ok] configuration valid",
+            "[ok] llm_providers.primary.credentials[0]: configuration valid",
+            "[info] llm_providers.primary.credentials[0]: max_concurrency=unlimited, "
+            "rate_limits=none, min_interval_seconds=none",
+            f"[ok] environment variable {environment_name()} is set",
+            f"[ok] directory writable: {paths.socket_file.parent}",
+            f"[ok] directory is creatable: {paths.results_dir}",
+            f"[ok] directory is creatable: {paths.logs_dir}",
+        ]
+        assert connections == 0
+        assert received == []
+        assert not disconnected.is_set()
+        assert {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        } == entries_before
+
+        status_stdout, status_stderr = StringIO(), StringIO()
+        with monkeypatch.context() as status_guard:
+            if entry_type == "symlink":
+                status_guard.setattr(
+                    asyncio.get_running_loop(), "create_unix_connection", forbidden
+                )
+            status_code = await run_command(
+                status_args, paths, stdout=status_stdout, stderr=status_stderr
+            )
+
+        assert (status_code, status_stdout.getvalue(), status_stderr.getvalue()) == (
+            expected_code,
+            expected_output.format(path=paths.socket_file),
+            "",
+        )
+        if entry_type == "live":
+            await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+            assert connections == 1
+            assert received == [b""]
+        else:
+            assert connections == 0
+            assert received == []
+            assert not disconnected.is_set()
+        assert {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        } == entries_before
+        if entry_type == "missing":
+            assert not paths.socket_file.exists()
+        elif entry_type == "regular":
+            assert paths.socket_file.read_bytes() == b"preserved regular entry\x00"
+        elif entry_type == "directory":
+            assert (
+                paths.socket_file / "sentinel"
+            ).read_bytes() == b"preserved directory content\x00"
+        elif entry_type == "symlink":
+            assert paths.socket_file.readlink() == link_before == Path(target.name)
+            assert _entry_identity(target) == entries_before[target]
+            assert entries_before[target][2] == stat.S_IFSOCK
+        if server is not None:
+            assert server.is_serving()
+        assert paths.config_file.read_bytes() == config_bytes
+        assert credential not in doctor_stdout.getvalue() + status_stdout.getvalue()
+        assert not paths.results_dir.exists()
+        assert not paths.logs_dir.exists()
+        assert not paths.debug_log_file.exists()
+    finally:
+        await _close_diagnostic_listener(server, handlers)
+
+
+@pytest.mark.parametrize(
+    ("config_kind", "failure_prefix"),
+    [
+        ("missing", "[fail] config file not found:"),
+        ("malformed", "[fail] config parse failed:"),
+        ("semantic", "[fail] configuration invalid:"),
+        ("missing_environment", "[fail] configuration invalid:"),
+    ],
+)
+async def test_status_is_independent_of_invalid_configuration(
+    diagnostic_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    config_kind: str,
+    failure_prefix: str,
+) -> None:
+    from agent_search_gateway import cli, config, daemon, doctor
+    from agent_search_gateway.runtime import Runtime
+
+    paths = diagnostic_paths
+    if config_kind == "malformed":
+        paths.config_file.write_text("invalid = [", encoding="utf-8")
+    elif config_kind != "missing":
+        write_valid_config(paths.config_file)
+        if config_kind == "semantic":
+            paths.config_file.write_text(
+                paths.config_file.read_text(encoding="utf-8").replace(
+                    'model = "test-model"', "model = 7"
+                ),
+                encoding="utf-8",
+            )
+    config_bytes = paths.config_file.read_bytes() if paths.config_file.exists() else None
+    credential = "diagnostic-environment-sentinel"
+    environ = {} if config_kind == "missing_environment" else {environment_name(): credential}
+    parser = build_parser()
+    doctor_args, status_args = parser.parse_args(["doctor"]), parser.parse_args(["status"])
+    connections = 0
+    received: list[bytes] = []
+    disconnected = asyncio.Event()
+    handlers: list[asyncio.Task[None]] = []
+
+    def forbidden(*args: object, **kwargs: object) -> Never:
+        pytest.fail("status must not access configuration, credentials, or another execution path")
+
+    class UnreadableEnvironment(Mapping[str, str]):
+        def __getitem__(self, key: str) -> str:
+            pytest.fail("status must not read environment values")
+
+        def __iter__(self) -> Iterator[str]:
+            pytest.fail("status must not iterate the environment")
+
+        def __len__(self) -> int:
+            pytest.fail("status must not inspect the environment")
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.append(task)
+        try:
+            received.append(await reader.read())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            disconnected.set()
+
+    server = await asyncio.start_unix_server(handler, path=paths.socket_file)
+    try:
+        entries_before = {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        }
+        doctor_stdout, doctor_stderr = StringIO(), StringIO()
+        with monkeypatch.context() as doctor_guard:
+            doctor_guard.setattr(asyncio.get_running_loop(), "create_unix_connection", forbidden)
+            doctor_code = await run_command(
+                doctor_args, paths, environ=environ, stdout=doctor_stdout, stderr=doctor_stderr
+            )
+
+        assert (doctor_code, doctor_stderr.getvalue()) == (1, "")
+        doctor_lines = doctor_stdout.getvalue().splitlines()
+        assert doctor_lines[0].startswith(failure_prefix)
+        if config_kind == "missing_environment":
+            assert f"environment variable {environment_name()} is required" in doctor_lines[0]
+        assert doctor_lines[1:] == [
+            f"[ok] directory writable: {paths.socket_file.parent}",
+            f"[ok] directory is creatable: {paths.results_dir}",
+            f"[ok] directory is creatable: {paths.logs_dir}",
+        ]
+        assert connections == 0
+        assert received == []
+        assert not disconnected.is_set()
+        assert {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        } == entries_before
+
+        status_stdout, status_stderr = StringIO(), StringIO()
+        with monkeypatch.context() as status_guard:
+            for module in (config, daemon, doctor):
+                status_guard.setattr(module, "load_toml", forbidden)
+                status_guard.setattr(module, "resolve_config", forbidden)
+            status_guard.setattr(os, "environ", UnreadableEnvironment())
+            status_guard.setattr(SecretValue, "reveal", forbidden)
+            status_guard.setattr(httpx, "AsyncClient", forbidden)
+            status_guard.setattr(httpx, "Client", forbidden)
+            status_guard.setattr(Runtime, "build", forbidden)
+            status_guard.setattr(doctor, "run_doctor", forbidden)
+            status_guard.setattr(doctor, "probe_directory_writable", forbidden)
+            status_guard.setattr(doctor, "_probe_open_websearch_health", forbidden)
+            status_guard.setattr(cli, "_request_from_args", forbidden)
+            status_code = await run_command(
+                status_args,
+                paths,
+                client=forbidden,
+                daemon_factory=forbidden,
+                doctor_runner=forbidden,
+                logging_configurer=forbidden,
+                environ=UnreadableEnvironment(),
+                stdout=status_stdout,
+                stderr=status_stderr,
+            )
+
+        assert (status_code, status_stdout.getvalue(), status_stderr.getvalue()) == (
+            0,
+            "[ok] daemon running\n",
+            "",
+        )
+        await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+        assert connections == 1
+        assert received == [b""]
+        assert server.is_serving()
+        assert {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        } == entries_before
+        if config_bytes is None:
+            assert not paths.config_file.exists()
+        else:
+            assert paths.config_file.read_bytes() == config_bytes
+        assert credential not in doctor_stdout.getvalue() + status_stdout.getvalue()
+        assert not paths.results_dir.exists()
+        assert not paths.logs_dir.exists()
+        assert not paths.debug_log_file.exists()
+    finally:
+        await _close_diagnostic_listener(server, handlers)
+
+
+async def test_status_is_independent_of_open_websearch_health_failure(
+    diagnostic_paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from functools import partial
+
+    from agent_search_gateway.runtime import Runtime
+
+    paths = diagnostic_paths
+    write_valid_config(paths.config_file)
+    with paths.config_file.open("a", encoding="utf-8") as target:
+        target.write(
+            "[web_providers.open_websearch]\nenable_search = true\n"
+            "[[web_providers.open_websearch.credentials]]\n"
+            'api_url = "http://127.0.0.1:3210?query=HEALTH_URL_SENTINEL#fragment"\n'
+        )
+    config_bytes = paths.config_file.read_bytes()
+    credential = "diagnostic-environment-sentinel"
+    parser = build_parser()
+    doctor_args, status_args = parser.parse_args(["doctor"]), parser.parse_args(["status"])
+    requests: list[httpx.Request] = []
+    connections = 0
+    received: list[bytes] = []
+    disconnected = asyncio.Event()
+    handlers: list[asyncio.Task[None]] = []
+
+    def forbidden(*args: object, **kwargs: object) -> Never:
+        pytest.fail("diagnostic must not initialize runtime or invoke an unrelated operation")
+
+    monkeypatch.setattr(Runtime, "build", forbidden)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(503, json={"status": "error", "detail": "HEALTH_RESPONSE_SENTINEL"})
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections
+        connections += 1
+        task = asyncio.current_task()
+        assert task is not None
+        handlers.append(task)
+        try:
+            received.append(await reader.read())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            disconnected.set()
+
+    server = await asyncio.start_unix_server(handler, path=paths.socket_file)
+    try:
+        entries_before = {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        }
+        doctor_stdout, doctor_stderr = StringIO(), StringIO()
+        with monkeypatch.context() as doctor_guard:
+            doctor_guard.setattr(asyncio.get_running_loop(), "create_unix_connection", forbidden)
+            doctor_guard.setattr(
+                httpx,
+                "AsyncClient",
+                partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)),
+            )
+            doctor_guard.setattr(httpx, "Client", forbidden)
+            doctor_code = await run_command(
+                doctor_args,
+                paths,
+                client=forbidden,
+                daemon_factory=forbidden,
+                logging_configurer=forbidden,
+                environ={environment_name(): credential},
+                stdout=doctor_stdout,
+                stderr=doctor_stderr,
+            )
+
+        assert (doctor_code, doctor_stderr.getvalue()) == (1, "")
+        assert doctor_stdout.getvalue().splitlines()[-1] == (
+            "[fail] web_providers.open_websearch.credentials[0]: "
+            "open-webSearch daemon unhealthy (503)"
+        )
+        assert doctor_stdout.getvalue().count("[fail]") == 1
+        assert [(request.method, str(request.url)) for request in requests] == [
+            ("GET", "http://127.0.0.1:3210/health")
+        ]
+        (request,) = requests
+        assert not {
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key",
+            "x-goog-api-key",
+        }.intersection(request.headers)
+        assert request.content == b""
+        assert credential not in str(request.headers)
+        assert connections == 0
+        assert received == []
+        assert not disconnected.is_set()
+        assert {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        } == entries_before
+
+        status_stdout, status_stderr = StringIO(), StringIO()
+        with monkeypatch.context() as status_guard:
+            status_guard.setattr(httpx, "AsyncClient", forbidden)
+            status_guard.setattr(httpx, "Client", forbidden)
+            status_code = await run_command(
+                status_args,
+                paths,
+                client=forbidden,
+                daemon_factory=forbidden,
+                doctor_runner=forbidden,
+                logging_configurer=forbidden,
+                stdout=status_stdout,
+                stderr=status_stderr,
+            )
+
+        assert (status_code, status_stdout.getvalue(), status_stderr.getvalue()) == (
+            0,
+            "[ok] daemon running\n",
+            "",
+        )
+        await asyncio.wait_for(disconnected.wait(), timeout=1.0)
+        assert connections == 1
+        assert received == [b""]
+        assert len(requests) == 1
+        assert server.is_serving()
+        assert {
+            path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
+        } == entries_before
+        assert paths.config_file.read_bytes() == config_bytes
+        for marker in (credential, "HEALTH_URL_SENTINEL", "HEALTH_RESPONSE_SENTINEL"):
+            assert marker not in doctor_stdout.getvalue() + status_stdout.getvalue()
+        assert not paths.results_dir.exists()
+        assert not paths.logs_dir.exists()
+        assert not paths.debug_log_file.exists()
+    finally:
+        await _close_diagnostic_listener(server, handlers)
 
 
 @pytest.mark.parametrize("debug", [True, False])

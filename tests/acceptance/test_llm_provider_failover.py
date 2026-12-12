@@ -1246,7 +1246,16 @@ async def test_legacy_disk_config_is_rejected_by_doctor_and_daemon_before_bindin
     monkeypatch.setenv(environment_name(), env[environment_name()])
     code, stdout, stderr = await _filtering_cli(paths, ["doctor"])
     assert (code, stderr) == (1, "")
-    assert "[fail] configuration invalid" in stdout and "[info] daemon not running" in stdout
+    assert "[fail] configuration invalid" in stdout
+    assert not any(
+        diagnostic in stdout
+        for diagnostic in (
+            "[ok] daemon running",
+            "[info] daemon not running",
+            "[fail] daemon socket",
+            "[fail] unable to inspect daemon socket",
+        )
+    )
     assert paths.config_file.read_bytes() == original
     assert not paths.socket_file.exists() and not paths.results_dir.exists()
     assert not paths.logs_dir.exists()

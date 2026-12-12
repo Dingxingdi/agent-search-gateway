@@ -8,32 +8,33 @@ from agent_search_gateway import doctor
 from agent_search_gateway.config import load_toml, resolve_config
 from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor, run_doctor
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
 from tests.doctor._support import environment_name, write_valid_config
-
-
-async def _missing_socket(_path: Path) -> SocketProbeResult:
-    return SocketProbeResult(SocketState.MISSING)
 
 
 async def test_doctor_reports_missing_and_invalid_config_without_stopping_other_checks(
     tmp_path: Path,
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    report = await run_doctor(paths, environ={}, socket_probe=_missing_socket)
+    report = await run_doctor(paths, environ={})
 
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     assert "config file not found" in report.checks[0].message
     assert any("directory is creatable" in check.message for check in report.checks)
-    assert report.checks[-1].status is DoctorStatus.INFO
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
 
     paths.config_file.parent.mkdir(parents=True, exist_ok=True)
     paths.config_file.write_text("not = [valid", encoding="utf-8")
-    malformed = await run_doctor(paths, environ={}, socket_probe=_missing_socket)
+    malformed = await run_doctor(paths, environ={})
     assert malformed.checks[0].status is DoctorStatus.FAIL
     assert "config parse failed" in malformed.checks[0].message
-    assert malformed.checks[-1].status is DoctorStatus.INFO
+    assert malformed.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
 
 
 async def test_doctor_resolves_real_config_and_mentions_only_environment_name(
@@ -47,7 +48,6 @@ async def test_doctor_resolves_real_config_and_mentions_only_environment_name(
     report = await run_doctor(
         paths,
         environ={env_name: opaque},
-        socket_probe=_missing_socket,
     )
 
     assert report.exit_code == 0
@@ -84,9 +84,7 @@ async def test_doctor_validates_mixed_native_protocols_locally(
                 target.write(f"extra_body = {{ max_tokens = {budget} }}\n")
     send = AsyncMock(side_effect=AssertionError("unexpected HTTP request"))
     monkeypatch.setattr("httpx.AsyncClient.send", send)
-    report = await run_doctor(
-        paths, environ={environment_name(): "synthetic-value"}, socket_probe=_missing_socket
-    )
+    report = await run_doctor(paths, environ={environment_name(): "synthetic-value"})
     send.assert_not_awaited()
     assert report.exit_code == int(invalid)
     if invalid:
@@ -169,11 +167,10 @@ async def test_doctor_skips_health_for_missing_disabled_or_invalid_config(
     probe.assert_not_awaited()
     assert report.checks[0].message.startswith(first_check)
     assert report.exit_code == (0 if first_check == "configuration valid" else 1)
-    assert [check.message for check in report.checks[-4:-1]] == [
+    assert [check.message for check in report.checks[-3:]] == [
         f"directory is creatable: {path}"
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     ]
-    assert report.checks[-1] == DoctorCheck(DoctorStatus.INFO, "daemon not running")
 
 
 @pytest.mark.parametrize(
@@ -201,7 +198,6 @@ async def test_doctor_checks_youcom_protocol_credentials(
     report = await run_doctor(
         paths,
         environ={environment_name(): "x", "[REDACTED_SECRET]": "x"},
-        socket_probe=_missing_socket,
     )
 
     assert report.checks[0].status is status
@@ -212,7 +208,7 @@ async def test_doctor_surfaces_real_config_resolution_failure_safely(tmp_path: P
     paths = RuntimePaths.from_home(tmp_path)
     write_valid_config(paths.config_file)
 
-    report = await run_doctor(paths, environ={}, socket_probe=_missing_socket)
+    report = await run_doctor(paths, environ={})
 
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
@@ -234,7 +230,6 @@ async def test_doctor_reports_invalid_agent_configuration(tmp_path: Path, model_
     report = await run_doctor(
         paths,
         environ={environment_name(): "[REDACTED_SECRET]"},
-        socket_probe=_missing_socket,
     )
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
@@ -274,15 +269,16 @@ async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
     resolve = Mock(wraps=resolve_config)
     monkeypatch.setattr(doctor, "resolve_config", resolve)
 
-    report = await run_doctor(
-        paths, environ={environment_name(): "synthetic-value"}, socket_probe=_missing_socket
-    )
+    report = await run_doctor(paths, environ={environment_name(): "synthetic-value"})
 
     resolve.assert_called_once()
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     assert "llm_providers.fetch_only.credentials[1]" in report.checks[0].message
-    assert report.checks[-1].status is DoctorStatus.INFO
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
     assert "synthetic-value" not in repr(report)
 
 
@@ -306,14 +302,15 @@ async def test_doctor_reports_invalid_second_credential(
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
     probe = AsyncMock(side_effect=AssertionError("unexpected health request"))
     monkeypatch.setattr(doctor, "_probe_open_websearch_health", probe)
-    report = await run_doctor(
-        paths, environ={environment_name(): "[REDACTED_SECRET]"}, socket_probe=_missing_socket
-    )
+    report = await run_doctor(paths, environ={environment_name(): "[REDACTED_SECRET]"})
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     assert "llm_providers.primary.credentials[1]" in report.checks[0].message
     assert "[REDACTED_SECRET]" not in repr(report)
-    assert report.checks[-1].status is DoctorStatus.INFO
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
     probe.assert_not_awaited()
 
 
@@ -333,9 +330,7 @@ async def test_doctor_reports_members_without_merging_shared_environment_referen
         "unpaywall": {"enabled": True, "credentials": [{"contact_email_env": environment_name()}]}
     }
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
-    report = await run_doctor(
-        paths, environ={environment_name(): "[REDACTED_SECRET]"}, socket_probe=_missing_socket
-    )
+    report = await run_doctor(paths, environ={environment_name(): "[REDACTED_SECRET]"})
     assert report.exit_code == 0
     messages = [check.message for check in report.checks]
     for identity in (
@@ -376,7 +371,6 @@ async def test_doctor_renders_member_checks_without_authentication_values(
     report = await run_doctor(
         paths,
         environ={environment_name(): first, second_name: second, email_name: email},
-        socket_probe=_missing_socket,
     )
     output = StringIO()
     render_doctor(report, output)
