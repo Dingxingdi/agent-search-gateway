@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from agent_search_gateway.doctor import (
     DoctorCheck,
     DoctorStatus,
@@ -7,11 +9,6 @@ from agent_search_gateway.doctor import (
     run_doctor,
 )
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
-
-
-async def _missing_socket(_path: Path) -> SocketProbeResult:
-    return SocketProbeResult(SocketState.MISSING)
 
 
 def test_directory_probe_is_transient_for_existing_and_missing_directories(tmp_path: Path) -> None:
@@ -77,7 +74,6 @@ async def test_doctor_aggregates_directory_failures_and_leaves_no_runtime_artifa
         paths,
         environ={},
         directory_probe=probe,
-        socket_probe=_missing_socket,
     )
 
     assert inspected == [paths.socket_file.parent, paths.results_dir, paths.logs_dir]
@@ -87,3 +83,35 @@ async def test_doctor_aggregates_directory_failures_and_leaves_no_runtime_artifa
     assert not paths.logs_dir.exists()
     assert not paths.debug_log_file.exists()
     assert not paths.socket_file.exists()
+
+
+def test_doctor_directory_probe_cleanup_failure_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "probe-directory"
+    directory.mkdir()
+    original_unlink = Path.unlink
+    owned_probes: set[Path] = set()
+
+    def fail_probe_unlink(path: Path, *, missing_ok: bool = False) -> None:
+        if path.parent == directory and path.name.startswith(".agent-search-gateway-doctor-"):
+            owned_probes.add(path)
+            raise PermissionError("synthetic cleanup\nfailure\t" + "x" * 400)
+        original_unlink(path, missing_ok=missing_ok)
+
+    try:
+        with monkeypatch.context() as guard:
+            guard.setattr(Path, "unlink", fail_probe_unlink)
+            check = probe_directory_writable(directory)
+
+        assert check.status is DoctorStatus.FAIL
+        prefix = f"directory probe cleanup failed: {directory}: "
+        assert check.message.startswith(prefix + "synthetic cleanup failure ")
+        assert "\n" not in check.message and "\t" not in check.message
+        assert len(check.message.removeprefix(prefix)) <= 300
+        (probe,) = owned_probes
+        assert probe.read_bytes() == b"probe"
+    finally:
+        for probe in owned_probes:
+            original_unlink(probe, missing_ok=True)
+    assert list(directory.iterdir()) == []

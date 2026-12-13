@@ -1,10 +1,10 @@
-"""Configuration, filesystem, and daemon diagnostics for the gateway CLI."""
+"""Configuration, filesystem, and dependency preflight checks for the gateway CLI."""
 
 import asyncio
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
@@ -23,7 +23,6 @@ from .providers.academic.defaults import (
     build_default_oa_resolver_registry,
 )
 from .providers.defaults import build_default_registry
-from .socket_probe import SocketProbeResult, SocketState, probe_unix_socket
 
 
 class DoctorStatus(StrEnum):
@@ -54,7 +53,6 @@ class _DoctorConfiguration:
 
 
 DirectoryProbe = Callable[[Path], DoctorCheck]
-SocketProbe = Callable[[Path], Awaitable[SocketProbeResult]]
 
 _OPEN_WEBSEARCH_HEALTH_TIMEOUT = 2.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
@@ -150,7 +148,6 @@ async def run_doctor(
     *,
     environ: Mapping[str, str],
     directory_probe: DirectoryProbe = lambda path: probe_directory_writable(path),
-    socket_probe: SocketProbe = probe_unix_socket,
 ) -> DoctorReport:
     config = _configuration_checks(paths.config_file, environ)
     checks = list(config.checks)
@@ -166,7 +163,6 @@ async def run_doctor(
                 f"web_providers.open_websearch.credentials[{index}]: {health.message}",
             )
         )
-    checks.append(_socket_check(paths.socket_file, await socket_probe(paths.socket_file)))
     return DoctorReport(tuple(checks))
 
 
@@ -331,30 +327,6 @@ def _probe_existing_directory(directory: Path, *, target: Path) -> DoctorCheck:
             f"directory is not writable: {target}: {_safe_os_reason(exc)}",
         )
     return DoctorCheck(DoctorStatus.OK, f"directory writable: {target}")
-
-
-def _socket_check(path: Path, result: SocketProbeResult) -> DoctorCheck:
-    if result.state is SocketState.MISSING:
-        return DoctorCheck(DoctorStatus.INFO, "daemon not running")
-    if result.state is SocketState.LIVE:
-        return DoctorCheck(DoctorStatus.OK, "daemon running")
-    if result.state is SocketState.REFUSED:
-        return DoctorCheck(
-            DoctorStatus.FAIL,
-            f"daemon socket is stale or refusing connections: {path}",
-        )
-    if result.state is SocketState.TIMEOUT:
-        return DoctorCheck(
-            DoctorStatus.FAIL,
-            f"daemon socket did not respond in time: {path}",
-        )
-    if result.state is SocketState.NOT_SOCKET:
-        return DoctorCheck(
-            DoctorStatus.FAIL,
-            f"daemon socket path is not a Unix socket: {path}",
-        )
-    reason = normalize_log_reason(result.reason or "OS error", max_chars=300)
-    return DoctorCheck(DoctorStatus.FAIL, f"unable to inspect daemon socket: {reason}")
 
 
 def _safe_os_reason(exc: OSError) -> str:

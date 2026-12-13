@@ -70,11 +70,11 @@ async def test_doctor_probes_enabled_open_websearch_once(
         if expected_url is not None
         else DoctorCheck(DoctorStatus.FAIL, "open-webSearch daemon unhealthy (invalid_health_url)")
     )
-    assert report.checks[-2] == _member_health(expected)
+    assert report.checks[-1] == _member_health(expected)
 
 
 @pytest.mark.parametrize("healthy", [False, True])
-async def test_doctor_health_failure_is_not_hidden_by_missing_gateway_socket(
+async def test_doctor_health_failure_determines_exit_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, healthy: bool
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
@@ -90,10 +90,7 @@ async def test_doctor_health_failure_is_not_hidden_by_missing_gateway_socket(
 
     report = await doctor.run_doctor(paths, environ={environment_name(): "present"})
 
-    assert report.checks[-2:] == (
-        _member_health(check),
-        DoctorCheck(DoctorStatus.INFO, "daemon not running"),
-    )
+    assert report.checks[-1] == _member_health(check)
     assert report.exit_code == (0 if healthy else 1)
 
 
@@ -134,11 +131,8 @@ async def test_doctor_reports_malformed_health_response_and_finishes(
     monkeypatch.setattr(httpx, "AsyncClient", create_client)
     report = await doctor.run_doctor(paths, environ={environment_name(): "present"})
 
-    assert report.checks[-2:] == (
-        _member_health(
-            DoctorCheck(DoctorStatus.FAIL, f"open-webSearch daemon unhealthy ({reason})")
-        ),
-        DoctorCheck(DoctorStatus.INFO, "daemon not running"),
+    assert report.checks[-1] == _member_health(
+        DoctorCheck(DoctorStatus.FAIL, f"open-webSearch daemon unhealthy ({reason})")
     )
     assert report.exit_code == 1
     handler.assert_called_once()
@@ -341,10 +335,7 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
         if extra
         else DoctorCheck(DoctorStatus.OK, "open-webSearch daemon healthy")
     )
-    assert report.checks[-2:] == (
-        _member_health(expected),
-        DoctorCheck(DoctorStatus.INFO, "daemon not running"),
-    )
+    assert report.checks[-1] == _member_health(expected)
     assert consumed_tail is (extra == 0)
     assert response.is_closed and client.is_closed
 
@@ -495,7 +486,7 @@ async def test_doctor_checks_each_open_websearch_endpoint(
         "https://failed.example.test/base/health",
     ]
     assert report.exit_code == 1
-    assert report.checks[-3:-1] == (
+    assert report.checks[-2:] == (
         DoctorCheck(
             DoctorStatus.OK,
             "web_providers.open_websearch.credentials[0]: open-webSearch daemon healthy",

@@ -20,7 +20,7 @@ The package installs `asg` as an alias for the same CLI main function. Help reta
 
 Changes to those interfaces require tests, documentation, and a changelog entry.
 
-The request-scoped `--provider` flag on `keyword-search`, `paper-search`, and `llm-search`, and the independent `--model` flag on `llm-search`, are supported CLI interfaces. Selection is exact and case-sensitive within the enabled search-provider or configured search-invocation namespace; LLM providers are configuration aliases, not protocol names. Both LLM filters select their intersection. Omitted filters preserve default behavior, and invalid selections fail without falling back to unselected backends. Filters do not apply to `url-fetch` or change normal post-search processing.
+The request-scoped `--provider` flag on `keyword-search`, `paper-search`, and `llm-search`, and the independent `--model` flag on `llm-search`, are supported CLI interfaces. Selection is exact and case-sensitive within the enabled search-provider or configured search-invocation namespace; LLM providers are configuration aliases, not protocol names. Both LLM filters select their intersection. Omitted filters preserve default behavior, and invalid selections fail without falling back to unselected backends. `url-fetch`, `start`, `stop`, `doctor`, and `status` do not accept these flags. Filters do not change normal post-search processing.
 
 ### MCP server
 
@@ -289,11 +289,46 @@ adapter, and does not rewrite LLM, Agent, or paper-search URLs.
 
 ## Diagnostic interfaces
 
-`doctor` makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch member. A healthy response confirms daemon liveness only. A failed probe produces a `[fail]` check and exit code 1. A missing gateway Unix socket is independently reported as `[info] daemon not running`. A report containing only `[ok]` and `[info]` checks exits with code 0.
+After configuration, run `agent-search-gateway doctor` before starting the Gateway. Run `agent-search-gateway start` in its own foreground terminal, then run `agent-search-gateway status` from another terminal while the Gateway runs. The `asg` alias uses the same entry point, including `asg status`, with the same exit and output contracts.
 
-Doctor validates every enabled or referenced credential separately, including later members, and reports namespace/provider/index labels. A successful member cannot hide another member's configuration or health failure. Existing applicable health checks do not perform paid Search or Fetch or measure balances.
+### Configuration doctor
 
-`doctor` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `6.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
+`doctor` validates TOML, resolved configuration and required environment variables, then checks the socket parent, results and log directories for writability or creatability. It uses temporary filesystem probes with cleanup, so it is not strictly filesystem-read-only. Directory checks still run when configuration fails. Each enabled or referenced HTTP credential member is diagnosed separately by namespace, provider and array index; a successful member cannot hide another member's configuration or health failure.
+
+It makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch member endpoint; one failed probe gives exit code 1. Invalid configuration skips these dependency requests. A healthy response confirms open-webSearch daemon liveness only. Search engine and browser readiness, cloud API key validity, permissions, quotas and service availability, and Agent executable availability and login remain unverified. These health checks do not perform paid Search or Fetch or measure balances. Some Web provider option values, including their types, are validated when the runtime is built.
+
+`doctor` does not inspect the Gateway socket. A stale or invalid Gateway socket entry alone does not fail doctor when its parent directory is valid; startup may still reject that entry. Conversely, invalid configuration still fails doctor even with a live Gateway listener. An unhealthy open-webSearch dependency can fail `doctor` while `status` succeeds.
+
+Normal doctor reports go to stdout. Any `[fail]` check gives exit code 1; a report with only `[ok]` and `[info]` checks gives exit code 0. An unexpected internal exception produces `[fail] doctor internal error` on stderr and exit code 1.
+
+### Gateway status
+
+`agent-search-gateway status` invokes the local Unix-socket probe once at the normal runtime path, `~/.cache/agent-search-gateway-cli/daemon.sock`. The successful probe connects and closes the connection; it sends no business frame. Status does not read configuration or credentials, initialize providers or runtime resources, or contact open-webSearch. It works even if the current configuration is missing or invalid. It creates no directories and repairs nothing: missing, stale and invalid socket entries remain unchanged, and no process is started or stopped.
+
+The result is a point-in-time check for an accepting listener. It does not establish Gateway identity, provider health, business readiness or future availability; another process listening at that path can also appear live. The existing two-second timeout bounds connection establishment only, not an end-to-end deadline for the command or connection close. No retry is made.
+
+| State | Meaning | stdout line | Exit code |
+|---|---|---|---:|
+| `LIVE` | The Unix socket accepts a connection and the probe completes | `[ok] daemon running` | 0 |
+| `MISSING` | The socket path is absent or disappears before connection | `[info] daemon not running` | 1 |
+| `REFUSED` | The socket refuses the connection | `[fail] daemon socket is stale or refusing connections: <path>` | 1 |
+| `NOT_SOCKET` | The path is a regular file, directory, symlink or other non-socket entry | `[fail] daemon socket path is not a Unix socket: <path>` | 1 |
+| `TIMEOUT` | Connection establishment times out | `[fail] daemon socket did not respond in time: <path>` | 1 |
+| `OS_ERROR` | Inspection or connection raises another OS error | `[fail] unable to inspect daemon socket: <reason>` | 1 |
+
+For a valid invocation, only `LIVE` exits 0; every other classified state exits 1. The informational `[info]` prefix for `MISSING` still exits 1. All classified outcomes write one line to stdout and leave stderr empty. Unexpected internal exceptions produce only `[fail] status internal error` followed by a newline to stderr and exit code 1, without a normal status line or traceback. Cancellation and interruption propagate. Ordinary argparse usage errors for invalid syntax retain exit code 2.
+
+Automation should use exit codes rather than parse human-readable wording. A timeout or inspection error does not prove that the Gateway has stopped, and refusal does not prove that a socket entry can safely be removed. `stop` with an absent Gateway still exits 0.
+
+Diagnostic normalization folds whitespace and truncates the OS reason to 300 characters and the message body to 1000 characters; an empty reason uses `OS error`. It does not perform general secret-pattern redaction.
+
+### Diagnostic migration
+
+`doctor` no longer emits a Gateway socket status line. Run `agent-search-gateway status` separately wherever a script or operator previously relied on that line. This is an intentional compatibility-sensitive change to the documented doctor output: doctor reports configuration and dependency readiness, while status supplies the independent Gateway liveness exit code.
+
+`doctor` and `status` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `6.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
+
+### DEBUG tracing
 
 DEBUG diagnostics cover Web search/Fetch, academic/OA, HTTP, LLM, and Agent operations.
 HTTP attempts, received responses, scheduled retries, and terminal HTTP failures are

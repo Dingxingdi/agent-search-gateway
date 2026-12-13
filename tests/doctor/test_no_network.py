@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 import httpx
@@ -9,6 +10,14 @@ from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.runtime import Runtime
 from tests.doctor._support import environment_name, write_valid_config
+
+
+@pytest.fixture(autouse=True)
+async def forbid_gateway_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("doctor must not open a Gateway Unix socket connection")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_unix_connection", forbidden)
 
 
 @pytest.mark.parametrize(
@@ -69,7 +78,6 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import asyncio
     import subprocess
 
     paths = RuntimePaths.from_home(tmp_path)

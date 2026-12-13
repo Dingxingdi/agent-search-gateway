@@ -781,7 +781,7 @@ def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_he
         re.findall(
             (
                 r"^agent-search-gateway "
-                r"(start|stop|doctor|keyword-search|paper-search|llm-search|agent-search|url-fetch)\b"
+                r"(start|stop|doctor|status|keyword-search|paper-search|llm-search|agent-search|url-fetch)\b"
             ),
             readme,
             flags=re.MULTILINE,
@@ -791,6 +791,7 @@ def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_he
         "start",
         "stop",
         "doctor",
+        "status",
         "keyword-search",
         "paper-search",
         "llm-search",

@@ -5,7 +5,7 @@
 
 `agent-search-gateway` is a local foreground daemon plus a thin CLI for aggregated keyword search, LLM and Agent search, academic discovery, and direct HTTP(S) URL fetching.
 
-The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks the local installation and, when enabled, the configured open-webSearch daemon.
+The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently.
 
 ## Installation
 
@@ -17,28 +17,70 @@ cd agent-search-gateway
 uv tool install .
 ```
 
-The package also installs `asg`. Both CLI names call `agent_search_gateway.cli:main` and share the daemon lifecycle, configuration and runtime paths, output, errors and exit codes. Help uses the canonical name `agent-search-gateway`, and `asg --version` prints `agent-search-gateway <version>`. The optional MCP entry point remains `agent-search-gateway-mcp`. There is no `asg-mcp` command.
+The package also installs `asg`. It provides the same subcommands, including `asg status`. Both CLI names call `agent_search_gateway.cli:main` and share the daemon lifecycle, configuration and runtime paths, output, errors and exit codes. Help uses the canonical name `agent-search-gateway`, and `asg --version` prints `agent-search-gateway <version>`. The optional MCP entry point remains `agent-search-gateway-mcp`. There is no `asg-mcp` command.
 
 For a reproducible installation, check out a specific release tag before running `uv tool install .`. Tagged GitHub Releases also contain a wheel and source distribution built by CI. The repository `uv.lock` controls development and CI; the installed tool environment is resolved independently. PyPI publishing is not configured yet.
 
 Create `~/.config/agent-search-gateway-cli/config.toml` from `config.example.toml` and adjust the enabled providers. Only providers that require credentials use `api_key_env` in the default template; providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only; credential values remain in the daemon process environment.
 
-After configuration, run the local health check before starting the foreground daemon:
+After configuration, run doctor before starting the Gateway:
 
 ```bash
 agent-search-gateway doctor
+```
+
+Start the Gateway in its own foreground terminal and leave that process running:
+
+```bash
 agent-search-gateway start
 ```
 
-For detailed daemon tracing, start it in DEBUG mode instead:
+Check the Gateway socket from another terminal:
+
+```bash
+agent-search-gateway status
+```
+
+For detailed Gateway daemon tracing, use `agent-search-gateway start --debug` in the foreground terminal instead:
 
 ```bash
 agent-search-gateway start --debug
 ```
 
-`doctor` validates the configuration and required environment variables, checks directory writability, and inspects the gateway Unix socket. It makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch credential endpoint. Each active or referenced HTTP member is diagnosed by namespace, provider and array index; one failed probe gives exit code 1. A missing gateway socket is informational (`[info] daemon not running`). A report with only `[ok]` and `[info]` checks gives exit code 0.
+### Configuration doctor
 
-A healthy response confirms daemon liveness only. Search engine and browser readiness, cloud API key validity, permissions, quotas and service availability, and Agent executable availability and login remain unverified. Some Web provider option values, including their types, are validated when the runtime is built.
+`doctor` validates TOML, resolved configuration and required environment variables, then checks the socket parent, results and log directories for writability or creatability. It uses temporary filesystem probes with cleanup, so it is not strictly filesystem-read-only. Directory checks still run when configuration fails. Each enabled or referenced HTTP credential member is diagnosed separately by namespace, provider and array index; a successful member cannot hide another member's configuration or health failure.
+
+It makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch member endpoint; one failed probe gives exit code 1. Invalid configuration skips these dependency requests. A healthy response confirms open-webSearch daemon liveness only. Search engine and browser readiness, cloud API key validity, permissions, quotas and service availability, and Agent executable availability and login remain unverified. These health checks do not perform paid Search or Fetch or measure balances. Some Web provider option values, including their types, are validated when the runtime is built.
+
+`doctor` does not inspect the Gateway socket. A stale or invalid Gateway socket entry alone does not fail doctor when its parent directory is valid; startup may still reject that entry. Conversely, invalid configuration still fails doctor even with a live Gateway listener. An unhealthy open-webSearch dependency can fail `doctor` while `status` succeeds.
+
+Normal doctor reports go to stdout. Any `[fail]` check gives exit code 1; a report with only `[ok]` and `[info]` checks gives exit code 0. An unexpected internal exception produces `[fail] doctor internal error` on stderr and exit code 1.
+
+### Gateway status
+
+`agent-search-gateway status` invokes the local Unix-socket probe once at the normal runtime path, `~/.cache/agent-search-gateway-cli/daemon.sock`. The successful probe connects and closes the connection; it sends no business frame. Status does not read configuration or credentials, initialize providers or runtime resources, or contact open-webSearch. It works even if the current configuration is missing or invalid. It creates no directories and repairs nothing: missing, stale and invalid socket entries remain unchanged, and no process is started or stopped.
+
+The result is a point-in-time check for an accepting listener. It does not establish Gateway identity, provider health, business readiness or future availability; another process listening at that path can also appear live. The existing two-second timeout bounds connection establishment only, not an end-to-end deadline for the command or connection close. No retry is made.
+
+| State | Meaning | stdout line | Exit code |
+|---|---|---|---:|
+| `LIVE` | The Unix socket accepts a connection and the probe completes | `[ok] daemon running` | 0 |
+| `MISSING` | The socket path is absent or disappears before connection | `[info] daemon not running` | 1 |
+| `REFUSED` | The socket refuses the connection | `[fail] daemon socket is stale or refusing connections: <path>` | 1 |
+| `NOT_SOCKET` | The path is a regular file, directory, symlink or other non-socket entry | `[fail] daemon socket path is not a Unix socket: <path>` | 1 |
+| `TIMEOUT` | Connection establishment times out | `[fail] daemon socket did not respond in time: <path>` | 1 |
+| `OS_ERROR` | Inspection or connection raises another OS error | `[fail] unable to inspect daemon socket: <reason>` | 1 |
+
+For a valid invocation, only `LIVE` exits 0; every other classified state exits 1. The informational `[info]` prefix for `MISSING` still exits 1. All classified outcomes write one line to stdout and leave stderr empty. Unexpected internal exceptions produce only `[fail] status internal error` followed by a newline to stderr and exit code 1, without a normal status line or traceback. Cancellation and interruption propagate. Ordinary argparse usage errors for invalid syntax retain exit code 2.
+
+Automation should use exit codes rather than parse human-readable wording. A timeout or inspection error does not prove that the Gateway has stopped, and refusal does not prove that a socket entry can safely be removed. `stop` with an absent Gateway still exits 0.
+
+Diagnostic normalization folds whitespace and truncates the OS reason to 300 characters and the message body to 1000 characters; an empty reason uses `OS error`. It does not perform general secret-pattern redaction.
+
+### Diagnostic migration
+
+`doctor` no longer emits a Gateway socket status line. Run `agent-search-gateway status` separately wherever a script or operator previously relied on that line. This is an intentional compatibility-sensitive change to the documented doctor output: doctor reports configuration and dependency readiness, while status supplies the independent Gateway liveness exit code.
 
 ### MCP client setup
 
@@ -453,10 +495,16 @@ Stop the daemon:
 agent-search-gateway stop
 ```
 
-Run the local diagnostic command:
+Check configuration and dependency readiness before starting the Gateway:
 
 ```bash
 agent-search-gateway doctor
+```
+
+Check whether the Gateway Unix socket accepts a connection:
+
+```bash
+agent-search-gateway status
 ```
 
 Run keyword search:
@@ -520,7 +568,7 @@ agent-search-gateway llm-search "prompt" --provider openai_main --model gpt-5 --
 
 An explicitly empty or whitespace-only selector is an input error. Unmatched selectors fail before provider work begins and never fall back to unselected backends. When both LLM flags are supplied, the error distinguishes a missing provider, a missing model, both names being absent, and both names existing separately without a matching provider/model pair. A runtime with no search providers retains its existing no-provider error; if every selected execution fails, the existing all-providers-failed error still applies.
 
-Filters affect search fan-out only. Normal paper OA enrichment can still run; keyword Search never invokes the Fetch body stages. `url-fetch`, `start`, `stop`, and `doctor` do not accept these flags. The daemon still validates and assembles all enabled providers at startup, so selecting one provider does not bypass startup validation for other enabled providers.
+Filters affect search fan-out only. Normal paper OA enrichment can still run; keyword Search never invokes the Fetch body stages. `url-fetch`, `start`, `stop`, `doctor`, and `status` do not accept these flags. The daemon still validates and assembles all enabled providers at startup, so selecting one provider does not bypass startup validation for other enabled providers.
 
 Selection lasts for one request; the next command without flags uses the full configured set. After installing a version with these flags, stop and restart an already-running older daemon once to load the new code. Subsequent selector changes do not require restarting.
 
