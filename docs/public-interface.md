@@ -4,7 +4,7 @@
 
 ## Supported user-facing interfaces
 
-The `6.x` compatibility policy covers these public interfaces.
+The `7.x` compatibility policy covers these public interfaces.
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -326,7 +326,7 @@ Diagnostic normalization folds whitespace and truncates the OS reason to 300 cha
 
 `doctor` no longer emits a Gateway socket status line. Run `agent-search-gateway status` separately wherever a script or operator previously relied on that line. This is an intentional compatibility-sensitive change to the documented doctor output: doctor reports configuration and dependency readiness, while status supplies the independent Gateway liveness exit code.
 
-`doctor` and `status` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `6.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
+`doctor` and `status` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `7.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
 
 ### DEBUG tracing
 

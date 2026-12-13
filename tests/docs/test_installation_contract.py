@@ -261,16 +261,16 @@ def test_diagnostics_document_migration_from_doctor_socket_output(path: str) -> 
         assert term in migration
 
 
-def test_changelog_records_status_and_compatibility_sensitive_doctor_migration() -> None:
+def test_changelog_records_status_and_breaking_doctor_migration() -> None:
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    unreleased = changelog.partition("## [Unreleased]\n")[2].partition("\n## ")[0]
-    added = _prose(unreleased, "### Added")
-    changed = _prose(unreleased, "### Changed")
+    release = changelog.partition("## [7.0.0]")[2].partition("\n## ")[0]
+    added = _prose(release, "### Added")
+    changed = _prose(release, "### Changed")
 
     assert "`agent-search-gateway status`" in added
     assert "`LIVE`" in added
     assert "`doctor`" in changed
-    assert "compatibility-sensitive" in changed
+    assert "Breaking" in changed
     assert "socket status line" in changed
     assert "`status`" in changed
 
