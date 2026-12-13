@@ -20,6 +20,7 @@ from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
+from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
@@ -715,6 +716,128 @@ async def test_apify_members_share_search_and_fetch(
                 assert candidate.content == _BODY
                 expected.append((fetch_url, auth))
         assert sends == expected
+    finally:
+        await runtime.aclose()
+        await runtime.aclose()
+    assert all(client.close_calls == 1 for client in client_factory.clients)
+
+
+@pytest.mark.parametrize(
+    "enable_search, enable_fetch", [(True, True), (True, False), (False, True), (False, False)]
+)
+async def test_deepseek_members_share_search_and_fetch(
+    tmp_path: Path,
+    client_factory: _ClientFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_search: bool,
+    enable_fetch: bool,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path.endswith("/v1/tools/search"):
+            return httpx.Response(200, json={"results": []})
+        assert request.url.path.endswith("/v1/tools/fetch")
+        return httpx.Response(200, json={"content": _BODY})
+
+    if not enable_search and not enable_fetch:
+
+        def forbidden_adapter(*args: object, **kwargs: object) -> None:
+            raise AssertionError("Disabled DeepSeek adapter must not be constructed")
+
+        monkeypatch.setattr(DeepSeekAdapter, "__init__", forbidden_adapter)
+
+    endpoints = ("https://first.example.test/gateway/", "https://second.example.test/prefix")
+    values = ("one", "two")
+    web: dict[str, object] = {
+        "open_websearch": _provider_config("open_websearch"),
+        "deepseek": {
+            "enable_search": enable_search,
+            "enable_fetch": enable_fetch,
+            "credential_strategy": "round_robin",
+            "credentials": [
+                {
+                    "api_key_env": key,
+                    "api_url": api_url,
+                    "max_concurrency": limit,
+                    "rate_limits": [{"requests": limit + 2, "period_seconds": 60}],
+                }
+                for api_url, key, limit in zip(endpoints, ("FIRST", "SECOND"), (1, 2), strict=True)
+            ],
+        },
+    }
+    if enable_fetch:
+        web["fetch_order"] = ["deepseek"]
+    client_factory.transport = httpx.MockTransport(respond)
+    environment = {"FIRST": values[0], "SECOND": values[1]} if enable_search or enable_fetch else {}
+    runtime = await _build_runtime(tmp_path, web, client_factory, **environment)
+    try:
+        searches, fetches = runtime.web_search_providers, runtime.web_fetch_providers
+        assert [provider.name for provider in searches] == (
+            ["open_websearch", "deepseek"] if enable_search else ["open_websearch"]
+        )
+        assert [provider.name for provider in fetches] == (
+            ["deepseek", "open_websearch"] if enable_fetch else ["open_websearch"]
+        )
+        assert len(client_factory.clients) == 3 + 2 * (enable_search or enable_fetch)
+        assert not any(client.close_calls for client in client_factory.clients)
+        if enable_search or enable_fetch:
+            facade = searches[-1] if enable_search else fetches[0]
+            assert isinstance(facade, PooledWebProvider)
+            first, second = facade._pool._members
+            assert first.capacity is not second.capacity
+            assert first.rate is not second.rate
+            assert isinstance(first.adapter, DeepSeekAdapter)
+            assert isinstance(second.adapter, DeepSeekAdapter)
+            assert isinstance(first.adapter._http, HttpExecutor)
+            assert isinstance(second.adapter._http, HttpExecutor)
+            assert first.adapter._http is not second.adapter._http
+            assert first.adapter._http._client is not second.adapter._http._client
+            for member, api_url, value, limit in zip(
+                (first, second), endpoints, values, (1, 2), strict=True
+            ):
+                assert member.capacity is not None and member.capacity.limit == limit
+                assert member.rate is not None
+                adapter = member.adapter
+                assert isinstance(adapter, DeepSeekAdapter)
+                assert adapter.name == "deepseek"
+                assert adapter._api_url == api_url
+                assert adapter._secret.reveal() == value
+                assert isinstance(adapter._http, HttpExecutor)
+                assert adapter._http._rate_gate is member.rate
+                assert adapter._http._client in client_factory.clients
+        if enable_search and enable_fetch:
+            assert searches[-1] is cast(object, fetches[0])
+        actions = ["search", "fetch", "fetch", "search"]
+        enabled = {"search": enable_search, "fetch": enable_fetch}
+        expected = []
+        for turn, stage in enumerate(stage for stage in actions if enabled[stage]):
+            index = turn % 2
+            if stage == "search":
+                assert await searches[-1].search("runtime query") == []
+                payload = {"query": "runtime query"}
+            else:
+                candidate = await fetches[0].fetch(_TARGET)
+                assert candidate.raw_content == candidate.content == _BODY
+                payload = {"url": str(_TARGET)}
+            expected.append(
+                (
+                    "POST",
+                    endpoints[index].rstrip("/") + f"/v1/tools/{stage}",
+                    f"Bearer {values[index]}",
+                    payload,
+                )
+            )
+        assert [
+            (
+                request.method,
+                str(request.url),
+                request.headers["Authorization"],
+                json.loads(request.content),
+            )
+            for request in requests
+        ] == expected
     finally:
         await runtime.aclose()
         await runtime.aclose()

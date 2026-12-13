@@ -426,6 +426,7 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
         ("context_dev", True, True),
         ("valyu", True, True),
         ("apify", True, True),
+        ("deepseek", True, True),
     ]
     parallel_registration = registry.get("parallel")
     assert parallel_registration is not None
@@ -1279,7 +1280,7 @@ async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_
     assert all(client.is_closed and client.close_calls == 1 for client in clients)
 
 
-@pytest.mark.parametrize("provider_name", ["zenrows", "decodo"])
+@pytest.mark.parametrize("provider_name", ["zenrows", "decodo", "deepseek"])
 @pytest.mark.parametrize("missing_member", [0, 1])
 async def test_runtime_native_missing_api_url_fails_at_startup_and_closes_clients(
     tmp_path: Path, provider_name: str, missing_member: int

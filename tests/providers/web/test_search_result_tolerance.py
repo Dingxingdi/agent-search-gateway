@@ -17,6 +17,7 @@ from agent_search_gateway.providers.web.brave import BraveAdapter
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.common import HttpRequester, JsonRequester
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
+from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.exa import ExaAdapter
 from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.providers.web.linkup import LinkupAdapter
@@ -55,6 +56,15 @@ def _tavily(executor: JsonRequester) -> _SearchAdapter:
     return TavilyAdapter(
         name="tavily",
         api_url="https://tavily.example.test",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+
+
+def _deepseek(executor: JsonRequester) -> _SearchAdapter:
+    return DeepSeekAdapter(
+        name="deepseek",
+        api_url="https://deepseek.example.test",
         secret=SecretValue("x"),
         http_executor=executor,
     )
@@ -191,8 +201,18 @@ def _parallel(executor: JsonRequester) -> _SearchAdapter:
             },
             "Excerpt",
         ),
+        (
+            _deepseek,
+            {
+                "results": [
+                    {"url": "https://example.com/bad", "summary": {}},
+                    {"url": "https://example.com/good", "summary": " ", "snippet": "Fallback"},
+                ]
+            },
+            "Fallback",
+        ),
     ],
-    ids=("firecrawl", "tavily", "exa", "brave", "anysearch", "tinyfish", "parallel"),
+    ids=("firecrawl", "tavily", "exa", "brave", "anysearch", "tinyfish", "parallel", "deepseek"),
 )
 async def test_search_adapters_keep_valid_hits_when_presentation_fields_are_malformed(
     factory: AdapterFactory,
@@ -446,6 +466,18 @@ def _decodo_payload(results: list[object]) -> object:
                 ]
             },
         ),
+        (
+            _deepseek,
+            {
+                "results": [
+                    {"url": "https://example.com/a", "title": "A"},
+                    None,
+                    {"url": 1},
+                    {"url": "https://example.com/bad", "content": []},
+                    {"url": "https://example.com/b", "title": "B"},
+                ]
+            },
+        ),
     ],
     ids=(
         "brightdata",
@@ -456,6 +488,7 @@ def _decodo_payload(results: list[object]) -> object:
         "scrapegraphai",
         "scraperapi",
         "serpapi",
+        "deepseek",
     ),
 )
 async def test_new_search_adapters_skip_only_isolated_malformed_results(
@@ -522,6 +555,17 @@ async def test_new_search_adapters_skip_only_isolated_malformed_results(
             [[], {}, {"organic_results": {}}, {"error": "RAW_VENDOR_DIAGNOSTIC"}],
             {"organic_results": []},
         ),
+        (
+            _deepseek,
+            [
+                [],
+                {},
+                {"results": {}},
+                {"error": {"message": "RAW_VENDOR_DIAGNOSTIC"}, "results": []},
+                {"error": False, "results": []},
+            ],
+            {"results": []},
+        ),
     ],
     ids=(
         "brightdata",
@@ -532,6 +576,7 @@ async def test_new_search_adapters_skip_only_isolated_malformed_results(
         "scrapegraphai",
         "scraperapi",
         "serpapi",
+        "deepseek",
     ),
 )
 async def test_new_search_adapters_fail_malformed_top_level_but_allow_empty_results(
@@ -758,8 +803,9 @@ async def test_serp_adapters_classify_decode_without_logging_body(
         (_brave, lambda results: {"web": {"results": results}}),
         (_linkup, lambda results: {"results": results}),
         (_scrapegraphai, lambda results: {"results": results}),
+        (_deepseek, lambda results: {"results": results}),
     ],
-    ids=["anysearch", "brave", "linkup", "scrapegraphai"],
+    ids=["anysearch", "brave", "linkup", "scrapegraphai", "deepseek"],
 )
 @pytest.mark.parametrize(
     ("candidates", "rejections"),
@@ -833,8 +879,9 @@ async def test_json_search_adapters_report_response_and_candidate_diagnostics(
         (_brave, lambda results: {"web": {"results": results}}),
         (_linkup, lambda results: {"results": results}),
         (_scrapegraphai, lambda results: {"results": results}),
+        (_deepseek, lambda results: {"results": results}),
     ],
-    ids=["anysearch", "brave", "linkup", "scrapegraphai"],
+    ids=["anysearch", "brave", "linkup", "scrapegraphai", "deepseek"],
 )
 @pytest.mark.parametrize("mode", ["success", "invalid-envelope", "decode"])
 async def test_json_search_diagnostics_never_log_candidate_or_response_body(
@@ -1171,6 +1218,7 @@ async def test_nested_search_adapters_report_candidate_diagnostics(
         (_scrapegraphai, lambda results: {"results": results}),
         (_scraperapi, lambda results: {"organic_results": results}),
         (_serpapi, lambda results: {"organic_results": results}),
+        (_deepseek, lambda results: {"results": results}),
     ],
     ids=[
         "firecrawl",
@@ -1189,6 +1237,7 @@ async def test_nested_search_adapters_report_candidate_diagnostics(
         "scrapegraphai",
         "scraperapi",
         "serpapi",
+        "deepseek",
     ],
 )
 async def test_all_keyword_search_adapters_execute_candidate_count_contract(

@@ -138,7 +138,7 @@ def test_resolved_credential_snapshots_read_only_options_and_hides_sensitive_val
         assert sensitive not in repr(credential)
 
 
-@pytest.mark.parametrize("name", ["tavily", "zenrows", "decodo"])
+@pytest.mark.parametrize("name", ["tavily", "zenrows", "decodo", "deepseek"])
 def test_web_credentials_preserve_order_and_validate_every_member(name: str) -> None:
     members = [
         {"api_url": "https://one.example", "api_key_env": "ONE"},
@@ -237,7 +237,7 @@ def test_legacy_default_max_concurrency_requires_migration() -> None:
         ({"credential_strategy": None}, None),
     ],
 )
-@pytest.mark.parametrize("name", ["jina", "zenrows", "decodo"])
+@pytest.mark.parametrize("name", ["jina", "zenrows", "decodo", "deepseek"])
 def test_web_credential_strategy(name: str, table: dict[str, object], expected: str | None) -> None:
     member = {} if name == "jina" else {"api_key_env": "KEY"}
     config = {"web_providers": {name: {"enable_fetch": True, "credentials": [member], **table}}}
@@ -309,6 +309,7 @@ def test_youcom_credentials_validate_each_endpoint_and_key_pair(
         ("brightdata", "fetch_zone"),
         ("zenrows", "api_url"),
         ("decodo", "api_url"),
+        ("deepseek", "api_url"),
     ],
 )
 @pytest.mark.parametrize("value", [None, 42, "", "   ", {"private.invalid": 1}])
@@ -323,7 +324,7 @@ def test_web_credentials_validate_explicit_endpoint_and_zone_types(
     assert "private.invalid" not in str(error.value)
 
 
-@pytest.mark.parametrize("name", ["jina", "zenrows", "decodo"])
+@pytest.mark.parametrize("name", ["jina", "zenrows", "decodo", "deepseek"])
 @pytest.mark.parametrize(
     "fields",
     [{}, {"credentials": []}, {"credentials": {}}, {"credentials": "x"}, {"credentials": [False]}],
@@ -350,7 +351,7 @@ def test_web_credentials_must_be_a_nonempty_array_of_tables(
         ("jina", "arbitrary_option"),
         *(
             (name, field)
-            for name in ("zenrows", "decodo")
+            for name in ("zenrows", "decodo", "deepseek")
             for field in ("search_api_url", "fetch_api_url", "arbitrary_option")
         ),
     ],
@@ -1086,6 +1087,7 @@ _NEW_KEYED_PROVIDERS = (
     "valyu",
     "zenrows",
     "decodo",
+    "deepseek",
 )
 _NEW_PROVIDERS = (*_NEW_KEYED_PROVIDERS, "open_websearch")
 
@@ -1299,7 +1301,7 @@ def test_new_keyed_provider_resolves_only_explicit_secret(provider_name: str) ->
 
 
 @pytest.mark.parametrize("provider_name", _NEW_KEYED_PROVIDERS)
-@pytest.mark.parametrize("credential", [None, "", "MISSING", "EMPTY"])
+@pytest.mark.parametrize("credential", [None, "", "   ", "MISSING", "EMPTY"])
 def test_new_keyed_provider_requires_named_environment_value(
     provider_name: str,
     credential: str | None,
@@ -1316,7 +1318,9 @@ def test_new_keyed_provider_requires_named_environment_value(
     assert f"web_providers.{provider_name}.credentials[0]" in str(caught.value)
 
 
-@pytest.mark.parametrize("name", ["nimble", "context_dev", "valyu", "zenrows", "decodo"])
+@pytest.mark.parametrize(
+    "name", ["nimble", "context_dev", "valyu", "zenrows", "decodo", "deepseek"]
+)
 @pytest.mark.parametrize(
     ("option", "field"),
     [
@@ -1693,7 +1697,9 @@ def test_web_provider_use_proxy_defaults_and_boolean_values(
         assert provider.credentials == ()
 
 
-@pytest.mark.parametrize("name", ["firecrawl", "jina", "zenrows", "decodo", "unknown_disabled"])
+@pytest.mark.parametrize(
+    "name", ["firecrawl", "jina", "zenrows", "decodo", "deepseek", "unknown_disabled"]
+)
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("value", ["false", "do-not-echo-proxy", 0, 1, None, [], {}, ()])
 def test_web_provider_use_proxy_is_strict_boolean(name: str, enabled: bool, value: object) -> None:
