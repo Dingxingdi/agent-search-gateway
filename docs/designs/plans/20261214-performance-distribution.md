@@ -717,7 +717,7 @@ Reuse safe private-daemon helpers without adding a general smoke framework. Comm
 - Read: pyproject.toml; src/agent_search_gateway/__init__.py; RELEASING.md.
 - Docs: architecture release decisions; R01–R04, R09; error-handling §4.1.
 
-- [ ] **Step 1: Write exact-ref and event-contract tests**
+- [x] **Step 1: Write exact-ref and event-contract tests**
 
 Keep existing version tests unchanged: vX.Y.Z → X.Y.Z; vX.Y.Z-rc.N → X.Y.ZrcN; vX.Y.Z-pre.N → X.Y.ZaN. Continue rejecting malformed tags, leading zeros, unsupported prerelease kinds and build metadata.
 
@@ -725,7 +725,7 @@ Use temporary Git repositories for lightweight and annotated tags, a branch shar
 
 Extend workflow contract tests for valid tag push and manual dispatch from refs/heads/main. Unauthorized dispatch refs must fail before checkout/build/privileged publication. Preserve release-tag concurrency and persist-credentials:false; reject interpolating untrusted tag text into executable run code.
 
-- [ ] **Step 2: Observe the missing identity/guard assertions**
+- [x] **Step 2: Observe the missing identity/guard assertions**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_verify_release_version.py tests/docs/test_open_source_contract.py
@@ -733,7 +733,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_ver
 
 Expected: new exact-tag/HEAD and workflow guard assertions fail; existing stable/rc/pre mapping passes.
 
-- [ ] **Step 3: Bind event, tag and package identity**
+- [x] **Step 3: Bind event, tag and package identity**
 
 Add verify_tag_commit(tag: str, *, root: Path = ROOT) -> str. Validate tag syntax first with expected_package_version, then invoke Git with subprocess argument arrays and no shell:
 
@@ -751,7 +751,7 @@ After checkout, independently compare the explicit peeled tag ref and HEAD in a 
 
 Keep the existing tag-pattern trigger, supported manual route, prerelease handling, and release-${{ inputs.tag_name || github.ref_name }} concurrency. No new public release command, tag movement or version automation.
 
-- [ ] **Step 4: Verify temporary refs and unchanged version contracts**
+- [x] **Step 4: Verify temporary refs and unchanged version contracts**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_verify_release_version.py tests/docs/test_open_source_contract.py
@@ -759,7 +759,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_ver
 
 Expected: exact tag/HEAD checks pass in valid test repositories and fail on wrong/missing/ambiguous refs; supported package mapping remains unchanged. Do not run the tag/HEAD CLI against this untagged implementation HEAD and label the expected mismatch a regression.
 
-- [ ] **Step 5: Refactor input handling and retain compatibility**
+- [x] **Step 5: Refactor input handling and retain compatibility**
 
 Keep reusable version parsing pure. All user/event input is validated data passed through env/argv, not shell fragments. Update the old assertion locking the ambiguous checkout expression to the approved exact-ref contract, while retaining the rest of the existing release gates.
 
@@ -771,7 +771,7 @@ Keep reusable version parsing pure. All user/event input is validated data passe
 - Read/reuse: scripts/verify_release_version.py; tests/scripts/test_verify_release_version.py.
 - Docs: error-handling §4.2; P01–P14; primary references below.
 
-- [ ] **Step 1: Write pure artifact and index-decision tests**
+- [x] **Step 1: Write pure artifact and index-decision tests**
 
 Use temporary synthetic wheel/sdist archives with independent known SHA-256 values and an injected index client. Cover one exact expected wheel plus one exact sdist, internal name/version metadata, missing/extra/malformed/symlink artifacts and changed bytes after initial verification.
 
@@ -779,7 +779,7 @@ For version-specific index data, test definitive absent version, valid empty fil
 
 Test missing-file staging retains exact bytes, a recheck detects a remote-state race, final verification requires the complete expected set, and post-upload index failure never claims a complete release. Simulate partial upload failure as a failed current run followed by a fresh compatibility decision; no real upload is invoked.
 
-- [ ] **Step 2: Run each missing decision before implementing it**
+- [x] **Step 2: Run each missing decision before implementing it**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_verify_pypi_distributions.py
@@ -787,7 +787,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_ver
 
 Expected: focused manifest/compatibility/staging/completion assertion failures, not network access or fixture errors.
 
-- [ ] **Step 3: Implement a standalone standard-library verifier**
+- [x] **Step 3: Implement a standalone standard-library verifier**
 
 Use these consistent boundaries:
 
@@ -824,7 +824,7 @@ The module uses no __file__, local package import or runtime gateway dependency,
 
 Define CLI modes preflight, stage and verify. preflight accepts the validated release tag and directory, emits expected version and filename/digest manifest as safe machine-readable output; stage accepts that expected identity, rechecks PyPI and prepares only missing files; verify rehashes local files and requires remote completeness. There is no upload subcommand. JSON identity and paths are treated as data, with strict allowed package/version/basename validation.
 
-- [ ] **Step 4: Verify decisions without production network access**
+- [x] **Step 4: Verify decisions without production network access**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_verify_pypi_distributions.py tests/scripts/test_verify_release_version.py
@@ -833,7 +833,7 @@ uv run --extra mcp mypy scripts/verify_pypi_distributions.py tests/scripts/test_
 
 Expected: P01–P14 decision cases pass; all mismatch/unverifiable paths fail closed; staging contains only genuinely missing compatible artifacts; tests make no real PyPI requests or uploads.
 
-- [ ] **Step 5: Refactor pure decisions away from side effects**
+- [x] **Step 5: Refactor pure decisions away from side effects**
 
 Keep response parsing, set/digest comparison and path validation independently testable. Read archives as data only. Keep safe evidence limited to version, expected filenames/digests and fixed outcome/error status.
 
@@ -846,7 +846,7 @@ Keep response parsing, set/digest comparison and path validation independently t
 - Read: .github/workflows/ci.yml; scripts/verify_pypi_distributions.py.
 - Docs: R03–R10, P07–P14; architecture release flow and error-handling §4.
 
-- [ ] **Step 1: Write privilege, artifact and partial-retry contract tests**
+- [x] **Step 1: Write privilege, artifact and partial-retry contract tests**
 
 Assert per-job boundaries rather than searching the whole YAML for a permission string:
 
@@ -863,7 +863,7 @@ Assert per-job boundaries rather than searching the whole YAML for a permission 
 
 Add a test that extracts the fixed workflow verifier block, dedents it and compares it exactly with scripts/verify_pypi_distributions.py. This is a deliberate mechanically checked duplicate necessitated by the no-project-code privileged boundary, not a second implementation.
 
-- [ ] **Step 2: Observe absent publisher and gate failures**
+- [x] **Step 2: Observe absent publisher and gate failures**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_open_source_contract.py tests/scripts/test_verify_pypi_distributions.py
@@ -871,7 +871,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_open_s
 
 Expected before workflow edits: job-local permission, fixed-verifier, compatibility ordering and partial-upload assertions fail.
 
-- [ ] **Step 3: Connect verified data to fixed publishing logic**
+- [x] **Step 3: Connect verified data to fixed publishing logic**
 
 Statically embed the standalone verifier source in a reviewed multiline workflow env block named PYPI_VERIFIER_SOURCE. Do not load it from artifacts, selected-tag checkout, network responses or build-generated outputs in the privileged job. A quoted python3 -c "$PYPI_VERIFIER_SOURCE" invocation executes this fixed workflow code. All tag/manifest/index inputs remain validated argv/env data.
 
@@ -932,7 +932,7 @@ If the project does not yet exist, document Pending Publisher; no API-token fall
 
 Describe both partial destination states, rerun of failed jobs with retained original artifacts, and the current one-day artifact retention. Do not assume same-version rebuilds are reproducible. If original compatible bytes are unavailable, a new version is required; do not delete remote files or move tags.
 
-- [ ] **Step 4: Verify contracts and fixed-code parity**
+- [x] **Step 4: Verify contracts and fixed-code parity**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_open_source_contract.py tests/scripts/test_verify_pypi_distributions.py tests/scripts/test_verify_release_version.py
@@ -940,7 +940,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_open_s
 
 Expected: exact code parity, event/ref/permission/job dependencies, compatible partial upload, final verification and failure paths pass. Review the workflow's job graph and run an already available workflow linter if present. No production job is run as a test.
 
-- [ ] **Step 5: Refactor documentation and preserve release behavior**
+- [x] **Step 5: Refactor documentation and preserve release behavior**
 
 Keep the normal CI verify job name/dependencies, Pages behavior and locked build flow unchanged. Ensure docs distinguish compatible GitHub update from immutable PyPI bytes and do not promise atomic two-destination rollback. Commit release automation only after focused contract tests pass.
 
@@ -1267,7 +1267,7 @@ The validation above checks the plan as a document. No production implementation
 
 ## Implementation acceptance record
 
-Status: executing. Tasks 1–9 complete; Task 10 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
+Status: executing. Tasks 1–12 complete; Task 13 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
 
 ### Task 1 — baseline and measurement infrastructure
 
@@ -1417,6 +1417,53 @@ Added opt-in private Runtime/daemon Search and Fetch probes and deterministic ev
 The dedicated edit tool rejected pre-existing secret-looking placeholder text in the two public documentation/configuration files with INVALID_ARGUMENT, not an access/approval denial. A narrow LocalHost replacement used the read SHA-256 and unique occurrence guards, changed only the public origin or inserted migration paragraph, and printed only hashes. The final diff confirms the one-line TOML change and documentation addition.
 
 A separate read-only preflight confirmed nonblank DeepSeek/Bright Data environment references and configured nonplaceholder Bright Data zones; single-stage copied configurations resolve with the new origin. No credential, zone or installed-origin value was printed and no network request was made. Actual separate new-origin Search and Fetch outcomes remain Task 14.
+
+### Task 10 — exact release refs and independent workflow guards
+
+Completed and self-reviewed. `verify_tag_commit` validates supported syntax before Git subprocess argument arrays, resolves the explicit peeled tag, compares HEAD and returns the verified commit. The positional CLI retains static AST/TOML package-version checks. Fixed workflow code validates the push/manual event and source ref before checkout, checks out the complete tag ref, then independently checks tag/HEAD before running checked-out project code, including historical tags with older verification scripts.
+
+The first RED demonstrated that an ambiguous same-named branch could otherwise pass: 1 failed, 20 passed. Workflow RED cases independently exposed absent event, exact-ref and post-checkout checks. Temporary Git cases cover lightweight/annotated tags, missing tag, wrong HEAD and same-named branch; supported stable/rc/pre mapping remains unchanged.
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_verify_release_version.py tests/docs/test_open_source_contract.py`: 46 passed.
+- `actionlint .github/workflows/release.yml`: passed, no report.
+- Ruff format --check --diff, Ruff check and mypy for the three changed Python files: passed.
+
+Existing action pins, scoped permissions, release concurrency and release behavior remain unchanged at this step. The manual source guard enforces refs/heads/main; actual branch protection remains an external repository prerequisite. No tag or workflow run was created. The Bright Data checkpoint is committed as `f190e69761c848e1ad539c68df6ff14e677b531d`.
+
+A real local `uv build --out-dir .performance-distribution-hLWve2/distribution-preflight` also succeeded for verifier preflight. uv 0.12.1 creates a regular .gitignore alongside the expected wheel/sdist. The wheel metadata is `agent_search_gateway-7.1.0.dist-info/METADATA`; the sdist's authoritative metadata is `agent_search_gateway-7.1.0/PKG-INFO`, with another legitimate nested egg-info/PKG-INFO. Both authoritative files declare agent-search-gateway 7.1.0. Tasks 11–12 will target exact metadata paths and handle the builder marker before strict distribution-directory verification.
+
+### Task 11 — standalone immutable PyPI distribution verification
+
+Completed, self-reviewed and corrected after root review. Added the stdlib-only verifier and its deterministic tests. It validates the exact pure-Python wheel/sdist names, regular-file/directory safety, unique authoritative archive metadata, static name/version and SHA-256. Invalid expected manifests, traversal and parent symlinks fail closed. Only the fixed normal-TLS HTTPS endpoint and exact nonredirected JSON 404 Not Found contract represent absence; malformed/truncated/ambiguous/error responses remain failures. JSON size/schema/duplicates/constants, filenames and lowercase digests are validated.
+
+Pure decisions cover compatible empty/partial/complete sets, incompatible remote bytes, changing index state, fresh-directory staging of missing files only, full-source identity rechecks, changed copy bytes, partial-upload retries and final complete verification. No metadata-provided URL is fetched. The CLI emits one safe JSON object with version, manifest, missing_files and explicit has_missing boolean; it has no upload operation.
+
+The initial SHA-only implementation failed 34 invalid-artifact scenarios. Self-review added eight RED-to-GREEN cases for invalid manifests, path/symlink handling and truncated 404. Root review then found a metadata/hash substitution window; two deterministic wheel/sdist replacement regressions reproduced it. Archive metadata and SHA now use the same in-memory byte snapshot, and later staging rejects a replacement. Snapshot memory is proportional to the compressed archive size and affects only the release verifier.
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_verify_pypi_distributions.py tests/scripts/test_verify_release_version.py`: 166 passed (147 new verifier cases, 19 version cases).
+- `uv run --extra mcp mypy scripts/verify_pypi_distributions.py tests/scripts/test_verify_pypi_distributions.py`: passed.
+- Ruff check --output-format concise and Ruff format --check on the two files: passed.
+
+Fixed-source execution uses `python3 -I -c "$PYPI_VERIFIER_SOURCE"`. All modes take --tag and --directory. preflight optionally takes both --expected-version and --manifest to preserve original build identity while allowing compatible absent/partial PyPI state; stage and verify require both, and stage additionally requires --destination. Only final verify requires remote completeness. Strict inspection rejects the uv-generated .gitignore, which Task 12 handles separately before verification. All tests were offline; workflow upload/failure propagation remains Task 12.
+
+### Task 12 — isolated Trusted Publishing and immutable partial retries
+
+Completed and self-reviewed. The release workflow contains the exact standalone verifier as fixed trusted multiline code, with an exact source/newline parity test. The read-only build retains locked quality gates, creates fresh dist, removes only the regular non-symlink uv marker, establishes version/tag commit/original filename-SHA identity and uploads the same two distributions. Provenance is preserved. GitHub publication rechecks the original identity and current compatible PyPI state before its existing create/update path.
+
+The separate pypi-publish job depends on build and provenance, uses environment pypi and only id-token:write, downloads the same artifact and runs fixed isolated stdlib verification. It has no checkout/project build/install/import or downloaded verifier. It rechecks/stages missing files, invokes the full-SHA official publisher only when has_missing is explicitly true, and then requires complete remote identity whether upload ran or was unnecessary. Upload and verification failures remain job failures, with no skip-existing workaround.
+
+RED: 7 failed/172 passed for the initial workflow requirements, plus the separately failing documentation requirement before its edit. Final commands:
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_open_source_contract.py tests/scripts/test_verify_pypi_distributions.py tests/scripts/test_verify_release_version.py`: 199 passed.
+- `actionlint .github/workflows/release.yml`: passed.
+- Ruff check, Ruff format --check and mypy on both changed test files and the standalone verifier: passed.
+
+RELEASING.md and repository-settings.md now document the exact Trusted Publisher tuple, precreated/protected pypi environment, protected main/tag/workflow governance, reviewed-action allowlist, Pending Publisher and first-release verification prerequisites. They cover either partial destination state, original compatible artifacts and the one-day retention window, fail-closed manual rebuilds, and new-version recovery if original compatible bytes are unavailable. A missing referenced GitHub environment may be automatically created without protection, so its absence is not represented as an enforcement guarantee.
+
+The delegated exact-commit source review covered action.yml, generated Docker action, Dockerfile, image build/smoke workflows, OIDC exchange, Twine upload, attestations, hash/package-name utilities and runtime requirements (including Twine upload source) at `7245906fb61fa33a13554f9d5fb856fe61758086` (v1.14.3). The action's image is commit-tagged GHCR rather than digest-pinned; this was a source review, not a production container/OIDC run. LocalHost lacks jq; workflow JSON extraction was checked by static contracts/actionlint, not locally executed jq. CI verify, Pages and the standalone verifier remain unchanged by Task 12. No production publication or account/protection change was performed.
+
+
+
 
 
 

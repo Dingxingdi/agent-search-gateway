@@ -47,7 +47,7 @@ Configuration in this section was verified through the GitHub API on 2026-09-03.
 - [x] Confirm that repository, Dependabot, Codespaces, and `github-pages` environment secret stores contain no secrets, and that the repository has no deploy keys or webhooks.
 - [ ] Review installed GitHub Apps and personal fine-grained tokens in the GitHub account settings; the authenticated OAuth CLI token cannot enumerate those account-level grants.
 - [x] Set the default `GITHUB_TOKEN` permission to read-only and prevent GitHub Actions from approving pull requests.
-- [x] Restrict Actions to GitHub-owned actions plus `astral-sh/setup-uv` and `trufflesecurity/trufflehog`, and require every action reference to use a full commit SHA.
+- [x] Restrict Actions to GitHub-owned actions plus `astral-sh/setup-uv` and `trufflesecurity/trufflehog`, and require every action reference to use a full commit SHA. The release publisher needs the additional approval below.
 
 The checked-in Dependabot configuration handles routine uv and GitHub Actions version updates. Repository-level alerts and automated security updates are enabled. The CI workflow also audits the locked dependency graph.
 
@@ -81,7 +81,26 @@ For a single-maintainer repository, the ruleset requires zero mandatory approvin
 - [x] Merge the open-source readiness pull request and verify `main` CI.
 - [x] Review `CHANGELOG.md` and create the first annotated `v0.1.0` tag.
 - [x] Confirm that the release workflow attaches the wheel, source distribution, and build-provenance attestations.
-- [x] Keep PyPI publishing disabled until a project and Trusted Publisher are configured; no PyPI token is stored in repository or environment secrets.
+
+### Activate PyPI Trusted Publishing
+
+Complete these steps **before the first release tag push or manual publishing run** with this workflow. The repository changes alone do not configure the accounts.
+
+- [ ] Confirm availability and authorized ownership of `agent-search-gateway` on PyPI. On 2026-12-14 the public project and version `7.1.0` JSON endpoints returned 404. Those responses establish neither name availability nor ownership.
+- [ ] Protect release tags against unauthorized creation, updates and deletion. Restrict changes to release workflows through protected `main` and review the workflow in the exact tagged commit.
+- [ ] Create and protect the [GitHub environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) named `pypi` in advance. GitHub can automatically create a missing environment without protection rules. Permit only release tags (`v*.*.*`) and the protected branch `main` for authorized manual retries. Configure deployment approvals appropriate to the maintainer team.
+- [ ] Add the reviewed `pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086` (v1.14.3) to the Actions allowlist while retaining full-SHA enforcement. The [publisher](https://github.com/pypa/gh-action-pypi-publish/tree/7245906fb61fa33a13554f9d5fb856fe61758086) generates a Docker action using a commit-tagged GHCR image. The workflow pin covers the action source, and the image is referenced by tag.
+- [ ] Configure a [Trusted Publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/) for the existing project. If it does not exist, configure a [Pending Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) for the first upload. Use these exact values.
+
+| PyPI setting | Value |
+| --- | --- |
+| Project | `agent-search-gateway` |
+| GitHub owner | `Dingxingdi` |
+| Repository | `agent-search-gateway` |
+| Workflow filename | `release.yml` |
+| Environment | `pypi` |
+
+Keep the publisher job limited to `id-token: write`. Never store a PyPI API token or password. An approval hold blocks publishing and a rejected OIDC exchange fails upload. Correct configuration through authorized controls and follow the [partial release procedure](../../RELEASING.md#recover-a-partial-release). Confirm both published files, attestations and clean installs after the first authorized release.
 
 ## Periodic review
 

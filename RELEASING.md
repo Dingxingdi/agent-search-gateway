@@ -1,6 +1,6 @@
 # Release process
 
-The project uses Semantic Versioning and publishes GitHub Releases containing a source distribution and wheel. PyPI publishing is intentionally not configured yet; it should be added only through PyPI Trusted Publishing, not a long-lived API token.
+The project uses Semantic Versioning. The release workflow targets GitHub Releases and PyPI with the same wheel and source distribution. Before pushing a release tag or starting a manual run, complete the [publisher setup checklist](docs/maintainers/repository-settings.md#releases). PyPI Trusted Publishing requires a protected `pypi` environment and a matching publisher on PyPI. There is no API-token fallback. Treat the first live upload and installation as pending until independently verified.
 
 ## Prepare a release
 
@@ -16,6 +16,7 @@ The project uses Semantic Versioning and publishes GitHub Releases containing a 
 
    ```bash
    uv sync --locked --all-groups --extra mcp
+   uv audit --locked --preview-features audit-command
    uv run --extra mcp ruff format --check src tests scripts
    uv run --extra mcp ruff check .
    uv run --extra mcp mypy src tests scripts
@@ -39,12 +40,31 @@ git push upstream v0.1.0
 
 Replace `0.1.0` with the prepared version. Release candidates may use `vX.Y.Z-rc.N` with a Python version of `X.Y.ZrcN`; early prereleases may use `vX.Y.Z-pre.N` with a Python version of `X.Y.ZaN`. The release workflow rejects unsupported tags and tags that do not match both version declarations.
 
-The workflow reruns formatting, linting, type checking, tests, and the documentation build in a read-only job. It then passes immutable distribution artifacts to a separate OIDC provenance job and finally to a minimal `contents: write` job that creates or updates the GitHub Release. Prerelease tags are marked as prereleases automatically.
+The read-only build checks out the exact tag, verifies its commit, runs the locked checks above and builds one wheel and one sdist. It validates their metadata, records the version, tag commit and filename-to-SHA-256 manifest, and compares the files with PyPI's version-specific JSON before uploading the `distributions` artifact. A conflicting hash, unexpected file, malformed response or failed lookup blocks both destinations.
+
+After provenance attestation, two jobs independently download the same artifact and recheck the files against the build manifest and current PyPI state.
+
+- **GitHub Release** uses `contents: write` to create a release with `--verify-tag` or replace compatible assets with `--clobber`. Prerelease tags are marked automatically.
+- **PyPI** uses only `id-token: write` for OIDC. It stages just the missing distributions for the official publisher, leaving matching files in place. If both files match, it skips upload. Either successful path ends with another check that both filenames and SHA-256 digests match on PyPI.
+
+## Recover a partial release
+
+Publication is not atomic. A failure at either destination fails the run. Check both destinations and record what is visible before retrying. A duplicate upload race, failed upload or stale index after upload can leave one or both files public even when verification failed.
+
+| Observed state | Recovery |
+| --- | --- |
+| GitHub only, or PyPI missing one file | Preserve GitHub assets. Resolve the PyPI error and retry the failed job. It checks the current index and uploads only missing compatible files. |
+| PyPI only | Preserve the immutable PyPI files. Repair the GitHub failure and retry with the same verified artifact. |
+| Both appear complete but verification failed | Confirm the index has settled, compare both hashes and retry verification through the failed job. Investigate any discrepancy before proceeding. |
+
+For environment approval, OIDC or action policy failures, resolve the [configuration issue](docs/maintainers/repository-settings.md#releases) with an authorized maintainer. Never bypass protection, supply a password or enable `skip-existing`.
+
+Prefer **Re-run failed jobs** on the original Actions run while its verified artifact is retained for **one day**. A manual `workflow_dispatch` from protected `main` with the exact existing `tag_name` rebuilds the distributions. The same version can produce different bytes. Compare against the original manifest and published assets before authorizing a rebuild. A mismatch with PyPI blocks publication, including GitHub asset replacement. If the original compatible bytes cannot be recovered or reproduced, prepare a new version. Never delete remote files, move a release tag or reuse it for another commit.
 
 ## After publishing
 
-- Verify that the release assets and provenance attestations are present.
-- Install the released wheel in a clean temporary tool directory and run `agent-search-gateway --help`.
+- Verify GitHub assets and provenance. Compare the wheel and sdist SHA-256 values with the build manifest and the `urls` entries at `https://pypi.org/pypi/agent-search-gateway/<PEP-440-version>/json`.
+- In fresh, isolated tool environments, install the exact published version from PyPI both with and without the `[mcp]` extra. Verify `agent-search-gateway --version`, `asg --help`, the optional MCP entry point and the configuration template from the exact tag.
 - Confirm the release notes accurately call out breaking changes and security fixes.
 - Open a follow-up pull request that restores a fresh `Unreleased` section when necessary.
 
