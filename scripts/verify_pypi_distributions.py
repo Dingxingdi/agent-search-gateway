@@ -18,6 +18,7 @@ from contextlib import closing
 from email.parser import BytesHeaderParser
 from pathlib import Path
 from typing import Never
+from urllib.parse import quote
 
 NAME = "agent-search-gateway"
 LIMIT = 1_048_576
@@ -118,15 +119,19 @@ def _invalid_constant(value: str) -> Never:
     raise ValueError("invalid JSON constant")
 
 
-def _json_object(body: bytes) -> dict[str, object]:
+def _parse_json(body: bytes) -> object:
     if len(body) > LIMIT:
         raise ValueError("oversized JSON")
     try:
-        obj = json.loads(
+        return json.loads(
             body.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant
         )
     except (ValueError, RecursionError):
         raise ValueError("invalid JSON") from None
+
+
+def _json_object(body: bytes) -> dict[str, object]:
+    obj = _parse_json(body)
     if not isinstance(obj, dict):
         raise ValueError("expected JSON object")
     return obj
@@ -206,7 +211,7 @@ def missing_distributions(
     if existing is None:
         existing = {}
     if not existing.items() <= expected.items():
-        raise ValueError("incompatible PyPI distribution")
+        raise ValueError("incompatible distribution")
     return tuple(sorted(expected.keys() - existing.keys()))
 
 
@@ -254,6 +259,87 @@ def fetch_index(version: str) -> dict[str, str] | None:
         raise ValueError("PyPI lookup failed") from None
 
 
+def _github_get(path: str) -> tuple[int, object]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "agent-search-gateway-release",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        with closing(http.client.HTTPSConnection("api.github.com", timeout=10)) as conn:
+            conn.request("GET", path, headers=headers)
+            with conn.getresponse() as reply:
+                (mime,) = reply.headers.get_all("Content-Type", [])
+                if (
+                    reply.status not in (200, 404)
+                    or mime.partition(";")[0].strip().lower() != "application/json"
+                    or "Link" in reply.headers
+                ):
+                    raise ValueError("unverified GitHub response")
+                body = reply.read(LIMIT + 1)
+                if reply.length or (reply.length is None and not reply.chunked):
+                    raise ValueError("incomplete GitHub response")
+                return reply.status, _parse_json(body)
+    except (http.client.HTTPException, OSError):
+        raise ValueError("GitHub lookup failed") from None
+
+
+def fetch_github(repository: str, tag: str) -> dict[str, str] | None:
+    """Inspect public releases only. Never follow asset, pagination or download URLs."""
+    allowed = _filenames(package_version(tag))
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repository):
+        raise ValueError("invalid GitHub repository")
+    root = f"/repos/{repository}"
+    # GitHub may also return 404 for an inaccessible repository.
+    status, repo = _github_get(root)
+    if (
+        status != 200
+        or not isinstance(repo, dict)
+        or repo.get("full_name") != repository
+        or repo.get("private") is not False
+    ):
+        raise ValueError("expected a public GitHub repository")
+
+    status, release = _github_get(f"{root}/releases/tags/{quote(tag, safe='')}")
+    if not isinstance(release, dict):
+        raise ValueError("invalid GitHub release")
+    if status == 404:
+        if (
+            release.get("message") != "Not Found"
+            or release.get("status", "404") != "404"
+            or release.keys() - {"message", "status", "documentation_url"}
+        ):
+            raise ValueError("ambiguous release absence")
+        return None
+    release_id = release.get("id")
+    if (
+        release.get("tag_name") != tag
+        or release.get("draft") is not False
+        or type(release_id) is not int
+        or release_id <= 0
+    ):
+        raise ValueError("invalid GitHub release identity")
+
+    status, assets = _github_get(f"{root}/releases/{release_id}/assets?per_page=100&page=1")
+    if status != 200 or not isinstance(assets, list):
+        raise ValueError("invalid GitHub assets")
+    result: dict[str, str] = {}
+    for asset in assets:
+        if not isinstance(asset, dict) or asset.get("state") != "uploaded":
+            raise ValueError("invalid GitHub asset state")
+        name, digest = asset.get("name"), asset.get("digest")
+        if (
+            not isinstance(name, str)
+            or name not in allowed
+            or name in result
+            or not isinstance(digest, str)
+            or not digest.startswith("sha256:")
+        ):
+            raise ValueError("invalid GitHub asset identity")
+        result[name] = _digest(digest.removeprefix("sha256:"))
+    return result
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> Never:
         # argparse's default error message echoes untrusted argv.
@@ -268,6 +354,7 @@ def main(
     parser = _Parser(allow_abbrev=False, add_help=False)
     parser.add_argument("mode", choices=("preflight", "stage", "verify"))
     parser.add_argument("--tag", required=True)
+    parser.add_argument("--repository", required=True)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--expected-version")
     parser.add_argument("--manifest")
@@ -295,6 +382,12 @@ def main(
                 or _json_object(args.manifest.encode()) != expected
             ):
                 raise ValueError(failure)
+
+        if args.mode != "verify":
+            failure = "GitHub release lookup failed"
+            published = fetch_github(args.repository, args.tag)
+            failure = "incompatible GitHub distributions"
+            missing_distributions(expected, published)
 
         failure = "PyPI lookup failed"
         existing = lookup(version)

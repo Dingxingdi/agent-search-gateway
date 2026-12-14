@@ -163,8 +163,9 @@ def test_release_job_privileges_and_success_dependencies() -> None:
 
 
 VERIFIER = 'python3 -I -c "$PYPI_VERIFIER_SOURCE"'
+REPOSITORY = '--repository "$GITHUB_REPOSITORY"'
 IDENTITY = '--tag "$TAG_NAME" --directory dist --expected-version "$EXPECTED_VERSION"'
-IDENTITY += ' --manifest "$EXPECTED_MANIFEST"'
+IDENTITY += f' {REPOSITORY} --manifest "$EXPECTED_MANIFEST"'
 
 
 def test_release_build_gates_and_artifact_identity() -> None:
@@ -182,7 +183,7 @@ def test_release_build_gates_and_artifact_identity() -> None:
         "uv build",
         "-f dist/.gitignore && ! -L dist/.gitignore",
         "rm -- dist/.gitignore",
-        f'{VERIFIER} preflight --tag "$TAG_NAME" --directory dist',
+        f'{VERIFIER} preflight --tag "$TAG_NAME" --directory dist {REPOSITORY}',
         'jq -r .version <<< "$result"',
         'jq -c .manifest <<< "$result"',
         "uses: actions/upload-artifact@",
@@ -216,6 +217,7 @@ def test_github_release_rechecks_the_original_bytes_before_create_or_update() ->
     assert "actions/download-artifact@" in download
     assert check.endswith(f"{VERIFIER} preflight {IDENTITY}")
     assert "if:" not in check
+    assert "GH_REPO: ${{ github.repository }}" in publish
     assert 'gh release upload "$TAG_NAME" dist/* --clobber' in publish
     assert 'gh release create "$TAG_NAME" dist/*' in publish
     assert "--verify-tag" in publish and "--prerelease" in publish

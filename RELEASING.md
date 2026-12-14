@@ -40,9 +40,11 @@ git push upstream v0.1.0
 
 Replace `0.1.0` with the prepared version. Release candidates may use `vX.Y.Z-rc.N` with a Python version of `X.Y.ZrcN`; early prereleases may use `vX.Y.Z-pre.N` with a Python version of `X.Y.ZaN`. The release workflow rejects unsupported tags and tags that do not match both version declarations.
 
-The read-only build checks out the exact tag, verifies its commit, runs the locked checks above and builds one wheel and one sdist. It validates their metadata, records the version, tag commit and filename-to-SHA-256 manifest, and compares the files with PyPI's version-specific JSON before uploading the `distributions` artifact. A conflicting hash, unexpected file, malformed response or failed lookup blocks both destinations.
+The read-only build checks out the exact tag, verifies its commit, runs the locked checks above and builds one wheel and one sdist. It validates their metadata, records the version, tag commit and filename-to-SHA-256 manifest, and compares the files with PyPI's version-specific JSON and the public GitHub release for the exact tag before uploading the `distributions` artifact. A conflicting hash, unexpected file, malformed response or failed lookup blocks both destinations.
 
-After provenance attestation, two jobs independently download the same artifact and recheck the files against the build manifest and current PyPI state.
+After provenance attestation, two jobs independently download the same artifact and recheck the files against the build manifest and both public destinations.
+
+The GitHub check uses unauthenticated API metadata. It confirms the repository is public before accepting a release lookup that returns `404 Not Found`. Every existing asset must be an expected, uploaded distribution with a matching SHA-256 digest. Missing digests, pagination and rate limits block the run. This check cannot see drafts or private assets. Inspect any unpublished draft left by an interrupted release before retrying. Concurrent changes can still race these checks.
 
 - **GitHub Release** uses `contents: write` to create a release with `--verify-tag` or replace compatible assets with `--clobber`. Prerelease tags are marked automatically.
 - **PyPI** uses only `id-token: write` for OIDC. It stages just the missing distributions for the official publisher, leaving matching files in place. If both files match, it skips upload. Either successful path ends with another check that both filenames and SHA-256 digests match on PyPI.
@@ -59,7 +61,7 @@ Publication is not atomic. A failure at either destination fails the run. Check 
 
 For environment approval, OIDC or action policy failures, resolve the [configuration issue](docs/maintainers/repository-settings.md#releases) with an authorized maintainer. Never bypass protection, supply a password or enable `skip-existing`.
 
-Prefer **Re-run failed jobs** on the original Actions run while its verified artifact is retained for **one day**. A manual `workflow_dispatch` from protected `main` with the exact existing `tag_name` rebuilds the distributions. The same version can produce different bytes. Compare against the original manifest and published assets before authorizing a rebuild. A mismatch with PyPI blocks publication, including GitHub asset replacement. If the original compatible bytes cannot be recovered or reproduced, prepare a new version. Never delete remote files, move a release tag or reuse it for another commit.
+Prefer **Re-run failed jobs** on the original Actions run while its verified artifact is retained for **one day**. A manual `workflow_dispatch` from protected `main` with the exact existing `tag_name` rebuilds the distributions. The same version can produce different bytes. Compare against the original manifest and published assets before authorizing a rebuild. A mismatch with either public destination blocks publication, including GitHub asset replacement. If the original compatible bytes cannot be recovered or reproduced, prepare a new version. Never delete remote files, move a release tag or reuse it for another commit.
 
 ## After publishing
 

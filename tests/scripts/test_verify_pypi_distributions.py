@@ -381,6 +381,7 @@ def test_fetch_refuses_redirects_ambiguous_headers_and_oversize(
 
 def command(source: Path, mode: str, *, build: bool = False, dest: str = "upload") -> list[str]:
     args = [mode, "--tag", f"v{VERSION}", "--directory", str(source)]
+    args += ["--repository", REPO]
     if not build:
         args += ["--expected-version", VERSION, "--manifest", json.dumps(hashes(source))]
     if mode == "stage":
@@ -388,6 +389,168 @@ def command(source: Path, mode: str, *, build: bool = False, dest: str = "upload
     return args
 
 
+REPO = f"Dingxingdi/{NAME}"
+PUBLIC = {"private": False, "full_name": REPO}
+RELEASE = {"id": 17, "tag_name": f"v{VERSION}", "draft": False, "assets_url": "https://invalid"}
+
+
+def asset(name: str, digest: str) -> dict[str, str]:
+    return {"name": name, "state": "uploaded", "digest": f"sha256:{digest}"}
+
+
+def github_reply(data: object, status: int = 200) -> Mock:
+    body = json.dumps(data).encode()
+    headers = Message()
+    headers["Content-Type"] = "application/json; charset=utf-8"
+    headers["Content-Length"] = str(len(body))
+    reply = Mock(status=status, length=0, headers=headers, chunked=False)
+    reply.read.return_value = body
+    return reply
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "build"), [("preflight", True), ("preflight", False), ("stage", False)]
+)
+def test_github_release_blocks_changed_rebuild_even_if_pypi_lacks_sdist(
+    source: Path, partial: bool, mode: str, build: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = hashes(source)
+    sdist(source / SDIST, META + b"\nchanged")
+    assert hashes(source)[SDIST] != original[SDIST]
+    index = Mock(return_value={WHEEL: original[WHEEL]} if partial else None)
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        connect.return_value.getresponse.return_value.__enter__.side_effect = [
+            github_reply(PUBLIC),
+            github_reply(RELEASE),
+            github_reply([asset(name, digest) for name, digest in original.items()]),
+        ]
+        assert verifier.main(command(source, mode, build=build), lookup=index) != 0
+        assert capsys.readouterr().err == "incompatible GitHub distributions\n"
+        assert not (source.parent / "upload").exists()
+
+
+@pytest.mark.parametrize("present", [None, (), (WHEEL,), (SDIST,), (WHEEL, SDIST)])
+def test_compatible_github_assets_do_not_change_what_pypi_needs(
+    source: Path, present: tuple[str, ...] | None
+) -> None:
+    expected = hashes(source)
+    replies = [github_reply(PUBLIC)]
+    root = f"/repos/{REPO}"
+    paths = [root, f"{root}/releases/tags/v{VERSION}"]
+    if present is None:
+        replies.append(github_reply({"message": "Not Found", "status": "404"}, 404))
+    else:
+        replies.append(github_reply(RELEASE))
+        replies.append(github_reply([asset(name, expected[name]) for name in present]))
+        paths.append(f"{root}/releases/17/assets?per_page=100&page=1")
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = replies
+        index = Mock(return_value={WHEEL: expected[WHEEL]})
+        assert verifier.main(command(source, "stage"), lookup=index) == 0
+        assert hashes(source.parent / "upload") == {SDIST: expected[SDIST]}
+        assert [call.args for call in conn.request.call_args_list] == [("GET", p) for p in paths]
+        for call in conn.request.call_args_list:
+            assert call.kwargs["headers"] == {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "agent-search-gateway-release",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+        assert len(connect.call_args_list) == len(paths)
+        for call in connect.call_args_list:
+            assert call.args == ("api.github.com",) and call.kwargs == {"timeout": 10}
+        for reply in replies:
+            reply.read.assert_called_once_with(1_048_577)
+
+
+_VALID = asset(WHEEL, EXPECTED[WHEEL])
+
+
+@pytest.mark.parametrize(
+    ("step", "data", "status"),
+    [
+        (0, {"message": "Not Found"}, 404),
+        (0, PUBLIC | {"private": True}, 200),
+        (0, PUBLIC | {"full_name": "other/repo"}, 200),
+        (1, {"message": "unavailable"}, 404),
+        (1, {"message": "Not Found", "status": "403"}, 404),
+        (1, RELEASE | {"tag_name": "v1.0.0"}, 200),
+        (1, RELEASE | {"id": True}, 200),
+        (1, RELEASE | {"id": 0}, 200),
+        (1, RELEASE | {"id": "../secret"}, 200),
+        (1, RELEASE | {"draft": True}, 200),
+        (2, {"message": "Not Found"}, 404),
+        (2, {}, 200),
+        (2, [None], 200),
+        (2, [_VALID, _VALID], 200),
+        (2, [_VALID, asset("../secret", "a" * 64)], 200),
+        (2, [_VALID | {"state": "starter"}], 200),
+        (2, [{"name": WHEEL, "state": "uploaded"}], 200),
+        (2, [_VALID | {"digest": None}], 200),
+        (2, [_VALID | {"digest": "sha512:" + "a" * 64}], 200),
+        (2, [asset(WHEEL, "a" * 63)], 200),
+        (2, [asset(WHEEL, "A" * 64)], 200),
+    ],
+)
+def test_github_refuses_unverified_release_or_asset(step: int, data: object, status: int) -> None:
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        replies = [github_reply(PUBLIC), github_reply(RELEASE)][:step]
+        replies.append(github_reply(data, status))
+        connect.return_value.getresponse.return_value.__enter__.side_effect = replies
+        with pytest.raises(ValueError):
+            verifier.fetch_github(REPO, f"v{VERSION}")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [301, 401, 403, 429, 503, "link", "timeout", "tls", "short", "type", "large", "duplicate"],
+)
+def test_github_lookup_failures_never_stage_or_disclose_input(
+    source: Path, failure: int | str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reply = github_reply([], failure if isinstance(failure, int) else 200)
+    if failure == "link":
+        reply.headers["Link"] = '<https://secret/>; rel="next"'
+    elif failure == "timeout":
+        reply.read.side_effect = TimeoutError("secret")
+    elif failure == "tls":
+        reply.read.side_effect = ssl.SSLError("secret")
+    elif failure == "short":
+        reply.length = 1
+    elif failure == "type":
+        reply.headers.replace_header("Content-Type", "text/html")
+    elif failure == "large":
+        reply.read.return_value = b"[]" + b" " * 1_048_576
+    elif failure == "duplicate":
+        reply.read.return_value = b'[{"name":"secret","name":"other"}]'
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = [
+            github_reply(PUBLIC),
+            github_reply(RELEASE),
+            reply,
+        ]
+        assert verifier.main(command(source, "stage"), lookup=Mock(return_value=None)) != 0
+        assert conn.request.call_count == 3
+    out, err = capsys.readouterr()
+    assert not out and err == "GitHub release lookup failed\n"
+    assert not (source.parent / "upload").exists()
+
+
+@pytest.mark.parametrize("repository", ["", "org", "a/..", "../x", "x/y?z", "x/y%2F", "a/b/c"])
+def test_github_rejects_unsafe_repository_before_any_request(repository: str) -> None:
+    with patch("http.client.HTTPSConnection") as connect, pytest.raises(ValueError):
+        verifier.fetch_github(repository, f"v{VERSION}")
+    connect.assert_not_called()
+
+
+@pytest.fixture
+def no_public_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(verifier, "fetch_github", lambda repo, tag: None)
+
+
+@pytest.mark.usefixtures("no_public_release")
 def test_partial_publisher_failure_and_fresh_retry(
     source: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -423,6 +586,7 @@ def test_partial_publisher_failure_and_fresh_retry(
 
 @pytest.mark.parametrize("mode", ["stage", "verify", "preflight"])
 @pytest.mark.parametrize("failure", ["race", "index", "version", "changed", "manifest", "unsafe"])
+@pytest.mark.usefixtures("no_public_release")
 def test_consumers_fail_closed_without_leaking_input(
     source: Path, mode: str, failure: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
