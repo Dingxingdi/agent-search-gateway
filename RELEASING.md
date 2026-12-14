@@ -64,7 +64,9 @@ Prefer **Re-run failed jobs** on the original Actions run while its verified art
 ## After publishing
 
 - Verify GitHub assets and provenance. Compare the wheel and sdist SHA-256 values with the build manifest and the `urls` entries at `https://pypi.org/pypi/agent-search-gateway/<PEP-440-version>/json`.
-- In fresh, isolated tool environments, install the exact published version from PyPI both with and without the `[mcp]` extra. Verify `agent-search-gateway --version`, `asg --help`, the optional MCP entry point and the configuration template from the exact tag.
+- Use the [installation matrix](README.md#choose-a-source) to install the exact published PEP 440 version from PyPI both with and without the `[mcp]` extra. For each variant use a temporary home, fresh `UV_TOOL_DIR` and `UV_TOOL_BIN_DIR`, and put the isolated bin directory first on PATH.
+- Check `agent-search-gateway --version`, `asg --version` and `asg --help`. Both names should report the published version. Check that `agent-search-gateway-mcp --help` works in the base install and exercise MCP server startup with the extra.
+- Run the [version-matched configuration example](README.md#version-matched-configuration) there. Compare the resulting file with the tagged source and confirm a second run preserves local changes. Advertise PyPI availability only after these checks and the distribution verification succeed.
 - Confirm the release notes accurately call out breaking changes and security fixes.
 - Open a follow-up pull request that restores a fresh `Unreleased` section when necessary.
 

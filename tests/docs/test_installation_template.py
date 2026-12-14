@@ -1,0 +1,214 @@
+"""Run the README's exact Python heredoc with isolated home, CLI and HTTPS responses."""
+
+import os
+import re
+import subprocess
+import tempfile
+import urllib.request
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from agent_search_gateway.paths import RuntimePaths
+
+_ROOT = Path(__file__).parents[2]
+_TEMPLATE = (_ROOT / "config.example.toml").read_bytes()
+_RAW = "https://raw.githubusercontent.com/Dingxingdi/agent-search-gateway/refs/tags"
+
+
+def _template_script() -> str:
+    guide = (_ROOT / "README.md").read_text(encoding="utf-8")
+    matches = re.findall(r"```bash\npython3 - <<'PY'\n(.*?)\nPY\n```", guide, re.S)
+    assert len(matches) == 1, "Expected one executable version-matched configuration example"
+    script: str = matches[0]
+    return script
+
+
+def _run() -> None:
+    exec(compile(_template_script(), "README.md", "exec"), {})
+
+
+class _Response(BytesIO):
+    def __init__(self, data: bytes, *, length: int | None = None, status: int = 200):
+        super().__init__(data)
+        self.headers = {"Content-Length": str(length)} if length is not None else {}
+        self.status = status
+
+
+def _project(version: str = "7.1.0", name: str = "agent-search-gateway") -> _Response:
+    return _Response(f'[project]\nname="{name}"\nversion="{version}"\n'.encode())
+
+
+@pytest.fixture
+def destination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return RuntimePaths.from_home(tmp_path).config_file
+
+
+@pytest.fixture(autouse=True)
+def cli(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    command = Mock(return_value="agent-search-gateway 7.1.0\n")
+    monkeypatch.setattr(subprocess, "check_output", command)
+    return command
+
+
+@pytest.fixture(autouse=True)
+def download(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    request = Mock(side_effect=[_project(), _Response(_TEMPLATE)])
+    monkeypatch.setattr(urllib.request, "urlopen", request)
+    return request
+
+
+@pytest.mark.parametrize(
+    ("version", "tag"),
+    [
+        ("7.1.0", "v7.1.0"),
+        ("0.10.2rc0", "v0.10.2-rc.0"),
+        ("12.0.0a14", "v12.0.0-pre.14"),
+    ],
+)
+def test_installs_matching_official_template(
+    destination: Path, cli: Mock, download: Mock, version: str, tag: str
+) -> None:
+    cli.return_value = f"agent-search-gateway {version}\n"
+    download.side_effect = [_project(version), _Response(_TEMPLATE, length=len(_TEMPLATE))]
+    _run()
+    assert cli.call_args.args[0] == ["agent-search-gateway", "--version"]
+    assert [call.args[0] for call in download.call_args_list] == [
+        f"{_RAW}/{tag}/pyproject.toml",
+        f"{_RAW}/{tag}/config.example.toml",
+    ]
+    assert list(destination.parent.iterdir()) == [destination]
+    assert destination.read_bytes() == _TEMPLATE
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "7.1.0.dev1",
+        "7.1.0.post1",
+        "7.1.0+local",
+        "7.1.0b1",
+        "1!7.1.0",
+        "07.1.0",
+        "7.01.0",
+        "7.1.00",
+        "7.1.0rc01",
+        "7.1.0a00",
+        "7.1.0\nother",
+    ],
+)
+def test_unsupported_versions_never_guess_a_tag(
+    destination: Path, cli: Mock, download: Mock, version: str
+) -> None:
+    cli.return_value = f"agent-search-gateway {version}\n"
+    with pytest.raises(ValueError):
+        _run()
+    download.assert_not_called()
+    assert not os.path.lexists(destination)
+
+
+@pytest.mark.parametrize("symlink", [True, False])
+def test_existing_config_skips_cli_and_download(
+    destination: Path, cli: Mock, download: Mock, symlink: bool
+) -> None:
+    destination.parent.mkdir(parents=True)
+    if symlink:
+        destination.symlink_to("absent")
+    else:
+        destination.write_bytes(b"custom")
+    _run()
+    cli.assert_not_called()
+    download.assert_not_called()
+    if symlink:
+        assert destination.readlink() == Path("absent") and not destination.exists()
+    else:
+        assert destination.read_bytes() == b"custom"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [_project("7.1.1"), _project(name="other"), _Response(b"[project"), _Response(b"project=0")],
+)
+def test_rejects_wrong_package_before_template_download(
+    destination: Path, download: Mock, metadata: _Response
+) -> None:
+    download.side_effect = [metadata]
+    with pytest.raises(ValueError):
+        _run()
+    assert download.call_count == 1
+    assert not os.path.lexists(destination)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        OSError("network unavailable"),
+        KeyboardInterrupt(),
+        _Response(_TEMPLATE, status=206),
+        _Response(_TEMPLATE, length=len(_TEMPLATE) + 1),
+        _Response(b"[invalid"),
+        _Response(_TEMPLATE.split(b"[retry]")[0]),
+        _Response(_TEMPLATE.split(b"request_timeout_seconds = 180.0")[0]),
+        _Response(_TEMPLATE.replace(b"[[fetch_llm.providers]]", b"[[other.providers]]")),
+        _Response(_TEMPLATE.replace(b"web_providers", b"other_providers")),
+        _Response(_TEMPLATE.replace(b"max_attempts = 3", b"max_attempts = []")),
+    ],
+)
+def test_failed_download_cannot_install_partial_config(
+    destination: Path, download: Mock, failure: BaseException | _Response
+) -> None:
+    download.side_effect = [_project(), failure]
+    with pytest.raises((OSError, ValueError, KeyboardInterrupt)):
+        _run()
+    assert download.call_count == 2
+    assert not destination.parent.exists() or not list(destination.parent.iterdir())
+
+
+def test_partial_write_is_cleaned_up(destination: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    destination.parent.mkdir(parents=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+        write = temporary.write
+
+        def partial(data: bytes) -> int:
+            write(data[:10])
+            raise OSError("disk full")
+
+        monkeypatch.setattr(temporary, "write", partial)
+        monkeypatch.setattr(tempfile, "NamedTemporaryFile", Mock(return_value=temporary))
+        with pytest.raises(OSError, match="disk full"):
+            _run()
+    assert temporary.closed and not Path(temporary.name).exists()
+    assert not os.path.lexists(destination)
+
+
+@pytest.mark.parametrize("race", [True, False])
+def test_link_only_after_complete_write_and_preserve_competitor(
+    destination: Path, monkeypatch: pytest.MonkeyPatch, race: bool
+) -> None:
+    destination.parent.mkdir(parents=True)
+    unrelated = destination.with_name("other.tmp")
+    unrelated.write_bytes(b"unrelated")
+    link = os.link
+
+    def compete(source: Path, target: Path) -> None:
+        assert Path(target) == destination and not os.path.lexists(destination)
+        assert Path(source).parent == destination.parent
+        assert Path(source).read_bytes() == _TEMPLATE
+        if not race:
+            raise OSError("no hard links")
+        destination.write_bytes(b"winner")
+        link(source, target)
+
+    monkeypatch.setattr(os, "link", compete)
+    if race:
+        _run()
+        assert destination.read_bytes() == b"winner"
+    else:
+        with pytest.raises(OSError, match="no hard links"):
+            _run()
+        assert not os.path.lexists(destination)
+    assert unrelated.read_bytes() == b"unrelated"
+    assert set(destination.parent.iterdir()) == ({unrelated, destination} if race else {unrelated})

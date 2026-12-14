@@ -100,7 +100,7 @@ Complete these steps **before the first release tag push or manual publishing ru
 | Workflow filename | `release.yml` |
 | Environment | `pypi` |
 
-Keep the publisher job limited to `id-token: write`. Never store a PyPI API token or password. An approval hold blocks publishing and a rejected OIDC exchange fails upload. Correct configuration through authorized controls and follow the [partial release procedure](../../RELEASING.md#recover-a-partial-release). Confirm both published files, attestations and clean installs after the first authorized release.
+Keep the publisher job limited to `id-token: write`. Never store a PyPI API token or password. An approval hold blocks publishing and a rejected OIDC exchange fails upload. Correct configuration through authorized controls and follow the [partial release procedure](../../RELEASING.md#recover-a-partial-release). Confirm both published files, attestations and clean installs after the first authorized release. Follow the [post-publication checks](../../RELEASING.md#after-publishing) for each release before recommending PyPI installation, including the exact-tag configuration check.
 
 ## Periodic review
 

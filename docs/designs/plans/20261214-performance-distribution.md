@@ -954,7 +954,7 @@ Keep the normal CI verify job name/dependencies, Pages behavior and locked build
 - Read/reuse: scripts/verify_release_version.py; src/agent_search_gateway/paths.py; tests/mcp/wheel_smoke.py.
 - Docs: I01–I08; error-handling §4.3; primary uv references below.
 
-- [ ] **Step 1: Write documentation and executable-template contract tests**
+- [x] **Step 1: Write documentation and executable-template contract tests**
 
 Retain existing checkout installs, CLI aliases, MCP independence, doctor/start/status and locked developer/CI assertions. Add commands for PyPI unpinned/pinned/base/MCP, tagged official Git base/MCP, GitHub distribution and checkout installs, source-aware version changes, upgrade and uninstall.
 
@@ -962,7 +962,7 @@ Test the exact documented template procedure with fake download bytes and tempor
 
 Execute the documented code block from the documentation in the test harness with dependencies/input isolated; do not test only an independently retyped implementation. Preserve the user's final path until a complete valid template can be installed without replacement.
 
-- [ ] **Step 2: Observe missing guidance and unsafe-template cases**
+- [x] **Step 2: Observe missing guidance and unsafe-template cases**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_installation_contract.py tests/docs/test_installation_template.py tests/docs/test_documented_config.py
@@ -970,7 +970,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_instal
 
 Expected: missing new installation/source/version/template guarantees fail. Existing instructions still pass unless explicitly superseded by the approved design.
 
-- [ ] **Step 3: Write commands and a no-overwrite template procedure**
+- [x] **Step 3: Write commands and a no-overwrite template procedure**
 
 Document PyPI commands as available only for a verified published release. The planning-time 7.1.0 endpoint was absent, so do not claim v7.1.0 is installable from PyPI. Use an explicitly selected published package version for pinned examples; current Git/local commands remain independently usable.
 
@@ -1032,7 +1032,7 @@ Keep doctor (configuration), foreground start, and status (running daemon) seman
 
 Adjust tests/docs/test_installation_contract.py::_section only as needed to correctly read nested Installation subsections: it currently truncates at the first ### even for a ## section. Do not weaken lifecycle assertions to work around new headings. Keep README/site instructions consistent; a generic main reference link must not be presented as the installed-version template.
 
-- [ ] **Step 4: Verify executable docs and build**
+- [x] **Step 4: Verify executable docs and build**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_installation_contract.py tests/docs/test_installation_template.py tests/docs/test_documented_config.py tests/docs/test_open_source_contract.py
@@ -1041,7 +1041,7 @@ uv run --group docs --extra mcp python scripts/build_docs.py
 
 Expected: all documented paths and mappings are consistent; the actual template snippet is non-overwriting and failure-safe; docs build succeeds. A mock download is not proof a future production PyPI version exists.
 
-- [ ] **Step 5: Refactor repeated instructions**
+- [x] **Step 5: Refactor repeated instructions**
 
 Keep one clear installation/source matrix and one exact-version template procedure. Cross-link maintainer prerequisites/recovery instead of duplicating divergent commands. Preserve locked developer instructions and no-TTL OA disclosure; commit maintained docs and their meaningful contract tests together.
 
@@ -1267,7 +1267,7 @@ The validation above checks the plan as a document. No production implementation
 
 ## Implementation acceptance record
 
-Status: executing. Tasks 1–12 complete; Task 13 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
+Status: executing. Tasks 1–13 complete; Task 14 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
 
 ### Task 1 — baseline and measurement infrastructure
 
@@ -1461,6 +1461,21 @@ RED: 7 failed/172 passed for the initial workflow requirements, plus the separat
 RELEASING.md and repository-settings.md now document the exact Trusted Publisher tuple, precreated/protected pypi environment, protected main/tag/workflow governance, reviewed-action allowlist, Pending Publisher and first-release verification prerequisites. They cover either partial destination state, original compatible artifacts and the one-day retention window, fail-closed manual rebuilds, and new-version recovery if original compatible bytes are unavailable. A missing referenced GitHub environment may be automatically created without protection, so its absence is not represented as an enforcement guarantee.
 
 The delegated exact-commit source review covered action.yml, generated Docker action, Dockerfile, image build/smoke workflows, OIDC exchange, Twine upload, attestations, hash/package-name utilities and runtime requirements (including Twine upload source) at `7245906fb61fa33a13554f9d5fb856fe61758086` (v1.14.3). The action's image is commit-tagged GHCR rather than digest-pinned; this was a source review, not a production container/OIDC run. LocalHost lacks jq; workflow JSON extraction was checked by static contracts/actionlint, not locally executed jq. CI verify, Pages and the standalone verifier remain unchanged by Task 12. No production publication or account/protection change was performed.
+
+### Task 13 — installation matrix and executable no-overwrite configuration
+
+Completed and self-reviewed; root reviewed the actual README snippet. README and the maintained site cover conditional verified PyPI availability, exact/base/MCP requirements, official tagged Git, local checkout and downloaded wheel/sdist routes, source-aware version changes, constraint-preserving upgrades and uninstall. CLI aliases, optional MCP dependency behavior, locked developer/CI setup and doctor/start/status order are retained. Existing configuration/results survive changes, and daemon restart/eviction freshness with no OA TTL is explicit. Maintainer docs link to the shared instructions and preserve Task 12 prerequisites.
+
+One actual README Python 3.11+ code block is extracted and executed by `tests/docs/test_installation_template.py::_template_script()`. It preserves an existing path including a dangling symlink before CLI/network work, validates the exact CLI stable/rc/alpha version and official refs/tags mapping, verifies tagged project name/version, checks complete downloads and TOML/provider/retry structure, closes a same-directory owned temporary file, and installs with os.link without replacing another creator's path. Finally cleanup removes only its own temporary file. Unsupported versions, invalid/incomplete downloads, write/link failures and interruption leave no partial config. The official v7.1.0 template is distinguished from the unreleased candidate with the same version; Bright Data manual origin migration remains documented.
+
+- Initial `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_installation_contract.py tests/docs/test_installation_template.py tests/docs/test_documented_config.py`: 35 intended failures, 88 passed.
+- Additional malformed-project-metadata and invalid-retry-shape tests produced two focused RED failures before correction.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_installation_contract.py tests/docs/test_installation_template.py tests/docs/test_documented_config.py tests/docs/test_open_source_contract.py`: 157 passed.
+- Ruff format --check, Ruff check and mypy on the three changed Python test files: passed.
+- `uv run --group docs --extra mcp python scripts/build_docs.py`: passed; site/index.html and site/api/agent_search_gateway.html verified present.
+
+The coherent Tasks 10–12 release change is committed as `f2216e9ac86a414ee698907a691fb756a987da46`. Task 13 validates executable documentation offline; actual isolated installs, official tag/template byte comparisons and real provider requests remain Task 14. No PyPI availability or first publication is inferred from these tests.
+
 
 
 

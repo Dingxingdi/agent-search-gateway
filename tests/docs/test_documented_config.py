@@ -31,6 +31,16 @@ from agent_search_gateway.url_normalization import normalize_url
 _ROOT = Path(__file__).parents[2]
 
 
+def test_installed_template_migration_keeps_existing_brightdata_settings() -> None:
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    installation = readme.split("## Installation\n")[1].split("\n## ")[0]
+    sample = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    origin = sample["web_providers"]["brightdata"]["credentials"][0]["api_url"]
+    assert "https://api.brightdata.com" in installation
+    assert origin == "https://ub.api.brightdata.com" and origin in installation
+    assert "api_url" in installation and "manually" in installation
+
+
 @pytest.mark.parametrize("enable_templates", [False, True])
 async def test_example_config_resolves_each_credential_with_stub_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enable_templates: bool
