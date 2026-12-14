@@ -24,6 +24,7 @@ from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.response_decoding import json_decode_calls
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 
@@ -1235,14 +1236,16 @@ async def test_decodo_fetch_decodes_once_before_response_diagnostics(
         return original_decode(text, provider)
 
     monkeypatch.setattr(decodo, "_fetch_content", counted_decode)
-    async with _fetch_http(body) as (executor, requests):
-        if status == 200:
-            assert await _native_adapter(executor).fetch(normalize_url("https://example.com")) == (
-                URLFetchCandidate(markdown, markdown)
-            )
-        else:
-            with pytest.raises(ExecutionFailure):
-                await _native_adapter(executor).fetch(normalize_url("https://example.com"))
+    with json_decode_calls() as calls:
+        async with _fetch_http(body) as (executor, requests):
+            if status == 200:
+                assert await _native_adapter(executor).fetch(
+                    normalize_url("https://example.com")
+                ) == (URLFetchCandidate(markdown, markdown))
+            else:
+                with pytest.raises(ExecutionFailure):
+                    await _native_adapter(executor).fetch(normalize_url("https://example.com"))
+    assert calls == []
     assert decodes == len(requests) == 1
     diagnostic, _ = assert_safe_response_diagnostic(caplog, "success" if status == 200 else "error")
     _assert_fetch_http_metadata(diagnostic, body)

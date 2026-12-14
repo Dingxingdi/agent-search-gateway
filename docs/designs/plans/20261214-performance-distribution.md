@@ -383,7 +383,7 @@ Remove now-unused raw-response imports and duplicate syntax parsing. Keep provid
 - Read/reuse: tests/acceptance/test_deepseek.py; tests/unit/test_deepseek_live_evidence.py; tests/doctor/test_deepseek_no_network.py.
 - Docs: H03–H25, D01–D09; error-handling §2.
 
-- [ ] **Step 1: Add focused failure and privacy assertions**
+- [x] **Step 1: Add focused failure and privacy assertions**
 
 Work through the H matrix without turning tests into one large scenario. Cover:
 
@@ -398,7 +398,7 @@ Work through the H matrix without turning tests into one large scenario. Cover:
 
 A narrow inventory assertion may compare the registered capability set to the exercised case set and inspect only migrated ordinary callback code for raw wire parsing. Document custom/nested/observer exceptions; do not globally ban json.loads or rewrite integration observers.
 
-- [ ] **Step 2: Run each added assertion before a fix**
+- [x] **Step 2: Run each added assertion before a fix**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_decoding.py tests/providers/test_provider_response_decoding.py
@@ -407,11 +407,11 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/web/te
 
 Expected: already-preserved invariants pass; any uncovered migration defect must fail at its independent count/output/exception/log assertion before a production correction. Do not change baseline expectations to accept the new behavior.
 
-- [ ] **Step 3: Correct only demonstrated migration defects**
+- [x] **Step 3: Correct only demonstrated migration defects**
 
 Use the smallest change in the owning executor/helper/adapter. Preserve existing native catch sets (notably Baidu Qianfan ValueError/RecursionError), callback status gates, default classifications and cleanup. Add no new logging field, exception family, retry budget or content transformation just to simplify a test.
 
-- [ ] **Step 4: Verify all HTTP and DeepSeek regressions**
+- [x] **Step 4: Verify all HTTP and DeepSeek regressions**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers tests/observability
@@ -421,7 +421,7 @@ uv run --extra mcp mypy src tests scripts
 
 Expected: complete provider/capability inventory covered; no secret/URL/prompt/body/exception leak; all existing acceptance contracts pass. Retain the measured baseline for Task 15.
 
-- [ ] **Step 5: Refactor tests and record HTTP coverage**
+- [x] **Step 5: Refactor tests and record HTTP coverage**
 
 Consolidate genuinely shared count/fixture setup without hiding native expectations. Record each inventory path's test and actual counts in the eventual acceptance table. A correctly preserved baseline invariant needs no additional production change.
 
@@ -1267,7 +1267,7 @@ The validation above checks the plan as a document. No production implementation
 
 ## Implementation acceptance record
 
-Status: executing. Tasks 1–3 complete; Task 4 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
+Status: executing. Tasks 1–4 complete; Task 5 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
 
 ### Task 1 — baseline and measurement infrastructure
 
@@ -1320,3 +1320,23 @@ The initial 84-case RED matrix had 70 count-only failures: 46 with [2], 16 with 
 - Targeted Ruff lint and format --check: passed on the 60 Task 3 files.
 
 No ordinary callback retains raw wire parsing and the audited native parsers do not mutate shared payload/root objects. Task 4 owns additional dedicated failure/privacy/inventory drift assertions. The Task 1 baseline measurements remain unchanged for final comparison.
+
+### Task 4 — HTTP fault, privacy and inventory regression
+
+Completed and self-reviewed on 2026-12-14; changes are limited to nine test/support files. The coherent Tasks 1–3 application change is committed as `00c91618ed86afcfdab351fcc834cb0210db930b` (`perf: reuse decoded HTTP response payloads`).
+
+Added actual decode counts for fresh attempts and concurrent calls, original JSON/XML exception identities and cause chains, inspector/status precedence, callback failure order, rate/transport/cancellation exits, rebuilt bounded responses, unread/rejected/oversize/invalid-encoding bodies, six text Fetch paths and both custom codecs. DeepSeek recovery/exhaustion and a safe 429 followed by malformed 503 verify exact retry delay, final-attempt metadata and DEBUG/WARNING privacy. Capability-to-case and scoped callback static audits cover the migrated inventory; independent nested/custom/preview parsing remains excluded.
+
+Final commands and results:
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_decoding.py tests/providers/test_provider_response_decoding.py`: 100 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/web/test_deepseek.py tests/providers/web/test_decodo.py tests/providers/web/test_youcom.py tests/providers/academic/test_arxiv.py tests/providers/academic/test_dblp.py`: 932 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_http_executor.py tests/providers/test_bounded_http_executor.py`: 244 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers tests/observability`: 4009 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/acceptance/test_deepseek.py tests/unit/test_deepseek_live_evidence.py tests/doctor/test_deepseek_no_network.py`: 261 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_benchmark_response_decoding.py`: 7 passed.
+- `uv run --extra mcp mypy src tests scripts`: passed, 320 files.
+- Targeted `ruff check --output-format concise` and `ruff format --check` on the nine changed files: passed.
+
+These preservation regressions passed against the completed migration; no production defect was found or production change required. Interpreter-dependent recursion behavior is tested using a real HTTPX delegate followed by a deterministic injected RecursionError. No live provider request or final whole-repository acceptance is claimed by this checkpoint.
+

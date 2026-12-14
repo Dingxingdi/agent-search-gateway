@@ -10,7 +10,9 @@ import httpx
 
 
 @contextmanager
-def wire_decode_counts(*responses: httpx.Response) -> Iterator[list[int]]:
+def wire_decode_counts(
+    *responses: httpx.Response, xml_errors: list[ET.ParseError] | None = None
+) -> Iterator[list[int]]:
     """Count only these response objects and their HTTPX-cached text strings.
 
     Pass distinct responses in transport order, built before entering the spy.
@@ -32,7 +34,26 @@ def wire_decode_counts(*responses: httpx.Response) -> Iterator[list[int]]:
             if text is target.text:
                 counts[index] += 1
                 break
-        return decode_xml(text, *args, **kwargs)
+        try:
+            return decode_xml(text, *args, **kwargs)
+        except ET.ParseError as exc:
+            if xml_errors is not None:
+                xml_errors.append(exc)
+            raise
 
     with patch.object(httpx.Response, "json", json), patch.object(ET, "fromstring", xml):
         yield counts
+
+
+@contextmanager
+def json_decode_calls() -> Iterator[list[httpx.Response]]:
+    """Track even newly buffered responses during one isolated executor call."""
+    calls: list[httpx.Response] = []
+    decode = httpx.Response.json
+
+    def json(response: httpx.Response, **kwargs: Any) -> object:
+        calls.append(response)
+        return decode(response, **kwargs)
+
+    with patch.object(httpx.Response, "json", json):
+        yield calls

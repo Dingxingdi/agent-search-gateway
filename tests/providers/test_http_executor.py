@@ -20,6 +20,7 @@ from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.response_decoding import json_decode_calls, wire_decode_counts
 
 
 def _rate_gate(clock: ManualClock, period: float) -> RateGate:
@@ -467,8 +468,9 @@ async def test_invalid_json_request_consumes_no_rate_permit() -> None:
 
 
 @pytest.mark.parametrize("period", [3600.0, 1e308])
+@pytest.mark.parametrize("mode", ["text", "json"])
 async def test_rate_wait_timeout_is_terminal_without_an_http_attempt(
-    period: float, caplog: pytest.LogCaptureFixture
+    mode: str, period: float, caplog: pytest.LogCaptureFixture
 ) -> None:
     clock = ManualClock()
     gate = _rate_gate(clock, period)
@@ -480,18 +482,21 @@ async def test_rate_wait_timeout_is_terminal_without_an_http_attempt(
         return httpx.Response(200, text="unexpected")
 
     caplog.set_level(logging.DEBUG)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpExecutor(
-            client, RetryPolicy(3, 0, 0, 0.5), provider_name="test", rate_gate=gate
-        )
-        task = asyncio.create_task(
-            executor.request_text("GET", "https://example.test/?private=query", stage="fetch")
-        )
-        await asyncio.sleep(0)
-        assert list(clock.sleepers.values()) == [0.5]
-        await clock.advance_to(0.5)
-        with pytest.raises(ExecutionFailure) as caught:
-            await asyncio.wait_for(task, 1)
+    with json_decode_calls() as calls:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            executor = HttpExecutor(
+                client, RetryPolicy(3, 0, 0, 0.5), provider_name="test", rate_gate=gate
+            )
+            request = executor.request_json if mode == "json" else executor.request_text
+            task = asyncio.create_task(
+                request("GET", "https://example.test/?private=query", stage="fetch")
+            )
+            await asyncio.sleep(0)
+            assert list(clock.sleepers.values()) == [0.5]
+            await clock.advance_to(0.5)
+            with pytest.raises(ExecutionFailure) as caught:
+                await asyncio.wait_for(task, 1)
+    assert calls == []
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.reason == "rate_limit_wait_timeout"
     assert sends == []
@@ -681,7 +686,10 @@ async def test_every_http_retry_reserves_a_rate_permit(failure: str) -> None:
 
 
 @pytest.mark.parametrize("phase", ["waiting", "transport"])
-async def test_rate_permit_cancellation_counts_only_dispatched_attempts(phase: str) -> None:
+@pytest.mark.parametrize("mode", ["text", "json"])
+async def test_rate_permit_cancellation_counts_only_dispatched_attempts(
+    mode: str, phase: str
+) -> None:
     clock = ManualClock()
     gate = _rate_gate(clock, 1)
     if phase == "waiting":
@@ -693,21 +701,22 @@ async def test_rate_permit_cancellation_counts_only_dispatched_attempts(phase: s
         await asyncio.Event().wait()
         return httpx.Response(200)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpExecutor(
-            client, RetryPolicy(3, 0, 0, 5), provider_name="test", rate_gate=gate
-        )
-        task = asyncio.create_task(
-            executor.request_text("GET", "https://example.test", stage="fetch")
-        )
-        await asyncio.sleep(0)
-        await clock.advance_to(0.5)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert not clock.sleepers
-        assert sends == ([] if phase == "waiting" else [0])
-        assert gate.next_available_in_seconds() == 0.5
+    with json_decode_calls() as calls:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            executor = HttpExecutor(
+                client, RetryPolicy(3, 0, 0, 5), provider_name="test", rate_gate=gate
+            )
+            request = executor.request_json if mode == "json" else executor.request_text
+            task = asyncio.create_task(request("GET", "https://example.test", stage="fetch"))
+            await asyncio.sleep(0)
+            await clock.advance_to(0.5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not clock.sleepers
+            assert sends == ([] if phase == "waiting" else [0])
+            assert gate.next_available_in_seconds() == 0.5
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -927,25 +936,27 @@ async def test_retry_after_cancellation_propagates_without_later_request(phase: 
         await blocked.wait()
 
     logger, stream = structured_test_logger("tests.http.retry-after-cancellation")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        executor = HttpExecutor(
-            client,
-            RetryPolicy(3, 0.25, 2.0, 30.0),
-            provider_name="fake",
-            logger=logger,
-            sleep=sleep,
-        )
-        task = asyncio.create_task(
-            executor.request_json("GET", "https://provider.example.test/search", stage="search")
-        )
-        try:
-            await asyncio.wait_for(reached.wait(), timeout=1)
-        finally:
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        await asyncio.sleep(0)
+    with json_decode_calls() as calls:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            executor = HttpExecutor(
+                client,
+                RetryPolicy(3, 0.25, 2.0, 30.0),
+                provider_name="fake",
+                logger=logger,
+                sleep=sleep,
+            )
+            task = asyncio.create_task(
+                executor.request_json("GET", "https://provider.example.test/search", stage="search")
+            )
+            try:
+                await asyncio.wait_for(reached.wait(), timeout=1)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await asyncio.sleep(0)
 
+    assert calls == []
     assert attempts == 1
     assert delays == ([] if phase == "attempt" else [5.0])
     assert task.cancelled()
@@ -1453,17 +1464,25 @@ async def test_http_status_overrides_successful_content_diagnostics(
 
 @pytest.mark.parametrize("first_response", [False, True])
 async def test_transport_failure_does_not_inherit_response_metadata(first_response: bool) -> None:
+    earlier = httpx.Response(
+        429, json={"code": "earlier_response", "message": "OLD_RESPONSE_MARKER"}
+    )
     requests: list[httpx.Request] = []
     delays: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if first_response and len(requests) == 1:
-            return httpx.Response(429, text="OLD_RESPONSE_MARKER")
+            return earlier
         raise httpx.ConnectError("TRANSPORT_MARKER", request=request)
 
     async def sleep(delay: float) -> None:
         delays.append(delay)
+
+    def diagnose(context: ResponseContext[object]) -> dict[str, object]:
+        payload = context.payload
+        assert isinstance(payload, dict)
+        return {"upstream_code": payload["code"]}
 
     logger, stream = structured_test_logger("tests.http.no-stale-response")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -1474,13 +1493,14 @@ async def test_transport_failure_does_not_inherit_response_metadata(first_respon
             logger=logger,
             sleep=sleep,
         )
-        with pytest.raises(ExecutionFailure) as caught:
+        with json_decode_calls() as calls, pytest.raises(ExecutionFailure) as caught:
             await executor.request_json(
                 "GET",
                 "https://provider.example.test/data",
                 stage="search",
-                response_diagnostics=lambda _response: {"upstream_code": "earlier_response"},
+                response_diagnostics=diagnose,
             )
+    assert calls == ([earlier] if first_response else [])
     assert type(caught.value) is ExecutionFailure
     assert caught.value.diagnostics == {}
     assert isinstance(caught.value.__cause__, httpx.ConnectError)
@@ -1780,33 +1800,41 @@ async def test_status_retry_and_final_failure_keep_each_attempt_diagnostics() ->
 
 
 @pytest.mark.parametrize("mode", ["json", "text"])
-async def test_diagnostic_callback_error_cannot_change_success(mode: str) -> None:
+@pytest.mark.parametrize("consume", [False, True])
+async def test_diagnostic_callback_error_cannot_change_success(mode: str, consume: bool) -> None:
     response = (
         httpx.Response(200, json={"ok": True}) if mode == "json" else httpx.Response(200, text="ok")
     )
 
-    def diagnostics(_response: ResponseContext[object]) -> dict[str, object]:
+    observed: list[object] = []
+
+    def diagnostics(context: ResponseContext[object]) -> dict[str, object]:
+        if consume:
+            observed.append(context.payload)
         raise ValueError("CALLBACK_ERROR_MARKER")
 
     logger, stream = structured_test_logger("tests.http.callback-error")
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _request: response)
-    ) as client:
-        executor = HttpExecutor(
-            client,
-            RetryPolicy(3, 0.25, 2.0, 30.0),
-            provider_name="fake",
-            logger=logger,
-            sleep=_no_sleep,
-        )
-        request = executor.request_json if mode == "json" else executor.request_text
-        assert await request(
-            "GET",
-            "https://provider.example.test/data",
-            stage="search",
-            response_diagnostics=diagnostics,
-        ) == ({"ok": True} if mode == "json" else "ok")
-    lines = stream.getvalue().splitlines()
+    with json_decode_calls() as calls:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: response)
+        ) as client:
+            executor = HttpExecutor(
+                client,
+                RetryPolicy(3, 0.25, 2.0, 30.0),
+                provider_name="fake",
+                logger=logger,
+                sleep=_no_sleep,
+            )
+            request = executor.request_json if mode == "json" else executor.request_text
+            assert await request(
+                "GET",
+                "https://provider.example.test/data",
+                stage="search",
+                response_diagnostics=diagnostics,
+            ) == ({"ok": True} if mode == "json" else "ok")
+        lines = stream.getvalue().splitlines()
+    assert calls == ([response] if mode == "json" else [])
+    assert observed == ([{"ok": True} if mode == "json" else "ok"] if consume else [])
     assert sum("event=provider_response_diagnostic " in line for line in lines) == 1
     assert sum("event=http_attempt_completed " in line for line in lines) == 1
     assert "event=http_retrying " not in stream.getvalue()
@@ -1849,10 +1877,14 @@ async def test_callback_cancellation_propagates_after_received_response(mode: st
 async def test_diagnostic_callback_error_does_not_swallow_raised_business_inspector_error() -> None:
     business_failure = ValueError("BUSINESS_FAILURE_MARKER")
 
+    order: list[str] = []
+
     def inspector(_response: ResponseContext[object]) -> None:
+        order.append("inspect")
         raise business_failure
 
     def diagnostics(_response: ResponseContext[object]) -> dict[str, object]:
+        order.append("diagnose")
         raise RuntimeError("DIAGNOSTIC_FAILURE_MARKER")
 
     logger, stream = structured_test_logger("tests.http.raised-inspector-error")
@@ -1874,6 +1906,7 @@ async def test_diagnostic_callback_error_does_not_swallow_raised_business_inspec
                 response_inspector=inspector,
                 response_diagnostics=diagnostics,
             )
+    assert order == ["inspect", "diagnose"]
     assert caught.value is business_failure
     assert stream.getvalue().count("event=provider_response_diagnostic ") == 1
     assert "category=decode" not in stream.getvalue()
@@ -2130,9 +2163,15 @@ async def test_json_response_failure_retries_only_when_marked_retryable(retryabl
     requests: list[httpx.Request] = []
     sleeps: list[float] = []
 
+    responses = [httpx.Response(200, text="invalid"), httpx.Response(200, json={"ok": True})]
+
+    def diagnose(context: ResponseContext[object]) -> dict[str, object]:
+        _ = context.payload
+        return {}
+
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"ok": True})
+        return responses[len(requests) - 1]
 
     async def sleep(delay: float) -> None:
         sleeps.append(delay)
@@ -2149,26 +2188,27 @@ async def test_json_response_failure_retries_only_when_marked_retryable(retryabl
             logger=logger,
             sleep=sleep,
         )
-        if retryable:
-            result = await executor.request_json(
+        with wire_decode_counts(*responses) as counts:
+            call = executor.request_json(
                 "GET",
                 "https://provider.example.test/search",
                 stage="search",
                 response_inspector=inspect_response,
+                response_diagnostics=diagnose,
             )
-            assert result == {"ok": True}
-        else:
-            with pytest.raises(ProviderResponseFailure) as caught:
-                await executor.request_json(
-                    "GET",
-                    "https://provider.example.test/search",
-                    stage="search",
-                    response_inspector=inspect_response,
-                )
-            assert caught.value is not failure
-            assert caught.value.__cause__ is failure
-            assert caught.value.message == failure.message
+            if retryable:
+                assert await call == {"ok": True}
+            else:
+                with pytest.raises(ProviderResponseFailure) as caught:
+                    await call
+                assert caught.value is not failure
+                assert caught.value.__cause__ is failure
+                assert caught.value.message == failure.message
+                assert caught.value.safe_reason == failure.safe_reason
+                assert caught.value.status_code == 200
+                assert caught.value.retryable is False
 
+    assert counts == [1, int(retryable)]
     assert len(requests) == (2 if retryable else 1)
     assert len(sleeps) == (1 if retryable else 0)
     assert "category=provider_header" in stream.getvalue()

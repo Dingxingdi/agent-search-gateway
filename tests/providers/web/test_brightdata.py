@@ -15,6 +15,7 @@ from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.response_decoding import json_decode_calls
 
 
 def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[dict[str, object]]:
@@ -946,9 +947,10 @@ async def test_brightdata_search_classifies_masked_captcha_before_json_decode() 
             logger=logger,
             sleep=sleep,
         )
-        with pytest.raises(ProviderResponseFailure) as caught:
+        with json_decode_calls() as calls, pytest.raises(ProviderResponseFailure) as caught:
             await _brightdata_adapter(executor).search("query")
 
+    assert calls == []
     failure = caught.value
     assert failure.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert failure.status_code == 200
@@ -1094,14 +1096,21 @@ async def test_brightdata_status_only_http_failure_preserves_generic_retries(
         (200, {"x-brd-status-code": "599"}, "missing", 599),
     ],
 )
+@pytest.mark.parametrize("malformed", [True, False])
 async def test_brightdata_terminal_header_failures_do_not_retry(
-    outer_status: int, headers: dict[str, str], safe_code: str, inner_status: int | None
+    malformed: bool,
+    outer_status: int,
+    headers: dict[str, str],
+    safe_code: str,
+    inner_status: int | None,
 ) -> None:
     requests: list[httpx.Request] = []
     sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if malformed:
+            return httpx.Response(outer_status, headers=headers, text="invalid")
         return httpx.Response(outer_status, headers=headers, json={"organic": []})
 
     async def sleep(delay: float) -> None:
@@ -1114,10 +1123,12 @@ async def test_brightdata_terminal_header_failures_do_not_retry(
             provider_name="brightdata",
             sleep=sleep,
         )
-        with pytest.raises(ProviderResponseFailure) as caught:
+        with json_decode_calls() as calls, pytest.raises(ProviderResponseFailure) as caught:
             await _brightdata_adapter(executor).search("query")
 
+    assert [raw.status_code for raw in calls] == [outer_status]
     failure = caught.value
+    assert failure.diagnostics["category"] == "provider_response"
     assert failure.status_code == outer_status
     assert failure.retryable is False
     assert failure.diagnostics["brightdata_error_code"] == safe_code

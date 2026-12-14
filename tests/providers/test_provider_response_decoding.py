@@ -1,7 +1,9 @@
 """Native response mapping and wire decode counts through the real executor."""
 
+import ast
 import json
 import logging
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -10,6 +12,7 @@ from uuid import UUID
 import httpx
 import pytest
 
+from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
@@ -31,6 +34,7 @@ from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.web import youcom
+from agent_search_gateway.providers.web._youcom_mcp import decode_tool_response
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import (
@@ -39,7 +43,7 @@ from tests.support.academic_diagnostics import (
     event_fields,
 )
 from tests.support.http import provider_response
-from tests.support.response_decoding import wire_decode_counts
+from tests.support.response_decoding import json_decode_calls, wire_decode_counts
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "providers"
@@ -121,7 +125,7 @@ def _web_adapter(name: str, executor: HttpExecutor) -> object:
         }
     if name == "brightdata":
         options.update(search_zone="search-zone", fetch_zone="fetch-zone")
-    if name != "open_websearch":
+    if name not in {"open_websearch", "jina"}:
         options["secret"] = SecretValue("PRIVATE_AUTH")
     return (
         build_default_registry().require(name).factory(name=name, http_executor=executor, **options)
@@ -159,90 +163,89 @@ def _assert_web_success(
     assert len(event_fields(caplog.records, "http_attempt_completed")) == 1
 
 
-_ORGANIC = {
+_ORGANIC: dict[str, object] = {
     "organic_results": [{"link": "https://example.com/a", "title": "A", "snippet": "Snippet A"}]
 }
 
 
+_WEB_SEARCH_CASES: list[tuple[str, str, str, str | dict[str, object], list[str]]] = [
+    ("anysearch", "POST", "/v1/search", "search", ["AnySearch result"]),
+    ("apify", "POST", "/custom-search", "search", ["First", "Second"]),
+    ("brave", "GET", "/res/v1/web/search", "search", ["Brave result"]),
+    (
+        "brightdata",
+        "POST",
+        "/request",
+        {"organic": [{"link": "https://example.com/a", "title": "A", "description": "Snippet A"}]},
+        ["A"],
+    ),
+    ("context_dev", "POST", "/v1/web/search", "search", ["First", "Second"]),
+    (
+        "decodo",
+        "POST",
+        "/v1/search",
+        {
+            "status": "done",
+            "search_results": [
+                {"link": "https://example.com/b", "title": "B", "description": "Snippet B"},
+                {"link": "https://example.com/a", "title": "A", "description": "Snippet A"},
+            ],
+        },
+        ["B", "A"],
+    ),
+    ("doubao", "POST", "/web_search", "search_success", ["First page", "Second page"]),
+    ("exa", "POST", "/search", "search", ["Exa result"]),
+    ("firecrawl", "POST", "/v2/search", "search", ["Firecrawl result"]),
+    ("keenable", "POST", "/v1/search", "search_success", ["First page", "Second page"]),
+    ("langsearch", "POST", "/v1/web-search", "search", ["First title", "Second title"]),
+    ("linkup", "POST", "/v1/search", "search", ["Linkup result"]),
+    ("nimble", "POST", "/v2/search", "search", ["First title", "Second title"]),
+    ("open_websearch", "POST", "/search", "search_success", ["First page", "Second page"]),
+    ("parallel", "POST", "/v1/search", "search", ["Parallel result"]),
+    ("scrape_do", "GET", "/plugin/google/search", _ORGANIC, ["A"]),
+    (
+        "scrapegraphai",
+        "POST",
+        "/api/search",
+        {
+            "id": "search-id",
+            "results": [
+                {"url": "https://example.com/a", "title": "A", "content": "# Full page\nbody"}
+            ],
+        },
+        ["A"],
+    ),
+    ("scraperapi", "GET", "/structured/google/search", _ORGANIC, ["A"]),
+    ("scrapingdog", "GET", "/google", _ORGANIC, ["A"]),
+    ("serpapi", "GET", "/search", _ORGANIC, ["A"]),
+    ("tavily", "POST", "/search", "search", ["Example result"]),
+    ("tinyfish", "GET", "/custom-search", "search", ["TinyFish result"]),
+    ("valyu", "POST", "/v1/search", "web_search", ["First", "Second"]),
+    ("youcom", "POST", "/v1/search", "search_success", ["First page", "Second page"]),
+    ("yuanbao", "POST", "/SearchPro", "search", ["示例标题", "另一篇示例"]),
+    (
+        "zenrows",
+        "GET",
+        "/v1/",
+        {
+            "parsed": {
+                "organic_results": [
+                    {
+                        "url": "https://example.com/asyncio",
+                        "title": "Asyncio",
+                        "snippet": "First result",
+                    }
+                ]
+            }
+        },
+        ["Asyncio"],
+    ),
+]
+
+
 @pytest.mark.parametrize(
     ("provider", "method", "path", "fixture", "titles"),
-    [
-        ("anysearch", "POST", "/v1/search", "search", ["AnySearch result"]),
-        ("apify", "POST", "/custom-search", "search", ["First", "Second"]),
-        ("brave", "GET", "/res/v1/web/search", "search", ["Brave result"]),
-        (
-            "brightdata",
-            "POST",
-            "/request",
-            {
-                "organic": [
-                    {"link": "https://example.com/a", "title": "A", "description": "Snippet A"}
-                ]
-            },
-            ["A"],
-        ),
-        ("context_dev", "POST", "/v1/web/search", "search", ["First", "Second"]),
-        (
-            "decodo",
-            "POST",
-            "/v1/search",
-            {
-                "status": "done",
-                "search_results": [
-                    {"link": "https://example.com/b", "title": "B", "description": "Snippet B"},
-                    {"link": "https://example.com/a", "title": "A", "description": "Snippet A"},
-                ],
-            },
-            ["B", "A"],
-        ),
-        ("doubao", "POST", "/web_search", "search_success", ["First page", "Second page"]),
-        ("exa", "POST", "/search", "search", ["Exa result"]),
-        ("firecrawl", "POST", "/v2/search", "search", ["Firecrawl result"]),
-        ("keenable", "POST", "/v1/search", "search_success", ["First page", "Second page"]),
-        ("langsearch", "POST", "/v1/web-search", "search", ["First title", "Second title"]),
-        ("linkup", "POST", "/v1/search", "search", ["Linkup result"]),
-        ("nimble", "POST", "/v2/search", "search", ["First title", "Second title"]),
-        ("open_websearch", "POST", "/search", "search_success", ["First page", "Second page"]),
-        ("parallel", "POST", "/v1/search", "search", ["Parallel result"]),
-        ("scrape_do", "GET", "/plugin/google/search", _ORGANIC, ["A"]),
-        (
-            "scrapegraphai",
-            "POST",
-            "/api/search",
-            {
-                "id": "search-id",
-                "results": [
-                    {"url": "https://example.com/a", "title": "A", "content": "# Full page\nbody"}
-                ],
-            },
-            ["A"],
-        ),
-        ("scraperapi", "GET", "/structured/google/search", _ORGANIC, ["A"]),
-        ("scrapingdog", "GET", "/google", _ORGANIC, ["A"]),
-        ("serpapi", "GET", "/search", _ORGANIC, ["A"]),
-        ("tavily", "POST", "/search", "search", ["Example result"]),
-        ("tinyfish", "GET", "/custom-search", "search", ["TinyFish result"]),
-        ("valyu", "POST", "/v1/search", "web_search", ["First", "Second"]),
-        ("youcom", "POST", "/v1/search", "search_success", ["First page", "Second page"]),
-        ("yuanbao", "POST", "/SearchPro", "search", ["示例标题", "另一篇示例"]),
-        (
-            "zenrows",
-            "GET",
-            "/v1/",
-            {
-                "parsed": {
-                    "organic_results": [
-                        {
-                            "url": "https://example.com/asyncio",
-                            "title": "Asyncio",
-                            "snippet": "First result",
-                        }
-                    ]
-                }
-            },
-            ["Asyncio"],
-        ),
-    ],
+    _WEB_SEARCH_CASES,
 )
 async def test_web_search_shares_one_decode(
     caplog: pytest.LogCaptureFixture,
@@ -267,124 +270,129 @@ async def test_web_search_shares_one_decode(
     assert counts == [1]
 
 
+_WEB_FETCH_CASES: list[
+    tuple[str, str, str, str | dict[str, object], str, str | URLFetchCandidate]
+] = [
+    ("apify", "POST", "/custom-fetch", "fetch", "origin.test/page", "  # Article\n\n正文。\n"),
+    (
+        "context_dev",
+        "POST",
+        "/v1/web/scrape",
+        "scrape",
+        "example.test/guide",
+        "# Guide\n\n  Context example.\n",
+    ),
+    (
+        "doubao",
+        "POST",
+        "/fetch",
+        "fetch_success",
+        "example.com/article?q=synthetic",
+        "  First synthetic paragraph.\n\nSecond synthetic paragraph.\n",
+    ),
+    ("exa", "POST", "/contents", "contents", "example.com/exa", "Fetched Exa text"),
+    (
+        "firecrawl",
+        "POST",
+        "/v2/scrape",
+        "scrape",
+        "example.com/fire",
+        URLFetchCandidate("<article>Fetched raw</article>", "Fetched markdown"),
+    ),
+    (
+        "keenable",
+        "GET",
+        "/v1/fetch",
+        "fetch_success",
+        "example.com/final",
+        "  # Synthetic page\n\nA neutral body.\n",
+    ),
+    (
+        "linkup",
+        "POST",
+        "/v1/fetch",
+        "fetch",
+        "example.com/linkup",
+        URLFetchCandidate("<article>Linkup raw</article>", "Linkup markdown"),
+    ),
+    (
+        "nimble",
+        "POST",
+        "/v2/extract",
+        "extract",
+        "example.test/guide",
+        "# Guide\n\n  Example code.\n",
+    ),
+    (
+        "open_websearch",
+        "POST",
+        "/fetch-web",
+        "fetch_success",
+        "example.com/page?key=value",
+        "  # Synthetic page\n\nNeutral content.\n",
+    ),
+    (
+        "parallel",
+        "POST",
+        "/v1/extract",
+        "extract",
+        "example.com/parallel",
+        "# Parallel page\n\nFull page content.",
+    ),
+    (
+        "scrapegraphai",
+        "POST",
+        "/api/scrape",
+        {"id": "scrape-id", "results": {"markdown": {"data": ["# page\nbody"]}}},
+        "example.com/path",
+        "# page\nbody",
+    ),
+    (
+        "scrapingant",
+        "GET",
+        "/v2/markdown",
+        {"url": "https://example.com/path", "markdown": "# page\nbody"},
+        "example.com/path",
+        "# page\nbody",
+    ),
+    (
+        "tavily",
+        "POST",
+        "/extract",
+        "extract",
+        "example.com/a",
+        URLFetchCandidate("Extracted raw body"),
+    ),
+    (
+        "tinyfish",
+        "POST",
+        "/custom-fetch",
+        "fetch",
+        "example.com/tiny",
+        "TinyFish fetched markdown",
+    ),
+    (
+        "valyu",
+        "POST",
+        "/v1/contents",
+        "contents",
+        "example.test/page",
+        " \n# Verified page\n\nOriginal text.\n ",
+    ),
+    (
+        "youcom",
+        "POST",
+        "/v1/contents",
+        "fetch_success",
+        "example.com/page",
+        "  # Page\n\nSelected body.\n",
+    ),
+]
+
+
 @pytest.mark.parametrize(
     ("provider", "method", "path", "fixture", "target", "expected"),
-    [
-        ("apify", "POST", "/custom-fetch", "fetch", "origin.test/page", "  # Article\n\n正文。\n"),
-        (
-            "context_dev",
-            "POST",
-            "/v1/web/scrape",
-            "scrape",
-            "example.test/guide",
-            "# Guide\n\n  Context example.\n",
-        ),
-        (
-            "doubao",
-            "POST",
-            "/fetch",
-            "fetch_success",
-            "example.com/article?q=synthetic",
-            "  First synthetic paragraph.\n\nSecond synthetic paragraph.\n",
-        ),
-        ("exa", "POST", "/contents", "contents", "example.com/exa", "Fetched Exa text"),
-        (
-            "firecrawl",
-            "POST",
-            "/v2/scrape",
-            "scrape",
-            "example.com/fire",
-            URLFetchCandidate("<article>Fetched raw</article>", "Fetched markdown"),
-        ),
-        (
-            "keenable",
-            "GET",
-            "/v1/fetch",
-            "fetch_success",
-            "example.com/final",
-            "  # Synthetic page\n\nA neutral body.\n",
-        ),
-        (
-            "linkup",
-            "POST",
-            "/v1/fetch",
-            "fetch",
-            "example.com/linkup",
-            URLFetchCandidate("<article>Linkup raw</article>", "Linkup markdown"),
-        ),
-        (
-            "nimble",
-            "POST",
-            "/v2/extract",
-            "extract",
-            "example.test/guide",
-            "# Guide\n\n  Example code.\n",
-        ),
-        (
-            "open_websearch",
-            "POST",
-            "/fetch-web",
-            "fetch_success",
-            "example.com/page?key=value",
-            "  # Synthetic page\n\nNeutral content.\n",
-        ),
-        (
-            "parallel",
-            "POST",
-            "/v1/extract",
-            "extract",
-            "example.com/parallel",
-            "# Parallel page\n\nFull page content.",
-        ),
-        (
-            "scrapegraphai",
-            "POST",
-            "/api/scrape",
-            {"id": "scrape-id", "results": {"markdown": {"data": ["# page\nbody"]}}},
-            "example.com/path",
-            "# page\nbody",
-        ),
-        (
-            "scrapingant",
-            "GET",
-            "/v2/markdown",
-            {"url": "https://example.com/path", "markdown": "# page\nbody"},
-            "example.com/path",
-            "# page\nbody",
-        ),
-        (
-            "tavily",
-            "POST",
-            "/extract",
-            "extract",
-            "example.com/a",
-            URLFetchCandidate("Extracted raw body"),
-        ),
-        (
-            "tinyfish",
-            "POST",
-            "/custom-fetch",
-            "fetch",
-            "example.com/tiny",
-            "TinyFish fetched markdown",
-        ),
-        (
-            "valyu",
-            "POST",
-            "/v1/contents",
-            "contents",
-            "example.test/page",
-            " \n# Verified page\n\nOriginal text.\n ",
-        ),
-        (
-            "youcom",
-            "POST",
-            "/v1/contents",
-            "fetch_success",
-            "example.com/page",
-            "  # Page\n\nSelected body.\n",
-        ),
-    ],
+    _WEB_FETCH_CASES,
 )
 async def test_web_fetch_shares_one_decode(
     caplog: pytest.LogCaptureFixture,
@@ -577,9 +585,16 @@ async def test_youcom_mcp_skips_standard_decode(
         body = f"event: message\ndata: {body}\n\n"
     response = httpx.Response(200, content=body.encode(), headers={"content-type": media_type})
     endpoint = "https://api.you.com/mcp/free"
+    custom_calls: list[str] = []
+
+    def track(raw: httpx.Response, request_id: str, name: str, operation: str) -> dict[str, object]:
+        custom_calls.append(operation)
+        return decode_tool_response(raw, request_id, name, operation)
+
+    monkeypatch.setattr(youcom, "decode_tool_response", track)
     async with provider_response("youcom", response) as executor:
         adapter = youcom.YouComAdapter(name="youcom", api_url=endpoint, http_executor=executor)
-        with wire_decode_counts(response) as counts:
+        with json_decode_calls() as calls:
             if stage == "search":
                 hits = await adapter.search("neutral query")
                 assert [hit.title for hit in hits] == [f"Example page {i}" for i in range(1, 11)]
@@ -595,7 +610,8 @@ async def test_youcom_mcp_skips_standard_decode(
     )
     diagnostic, _ = assert_safe_response_diagnostic(caplog, "success")
     assert diagnostic["response_kind"] == "object"
-    assert counts == [0]
+    assert calls == []
+    assert custom_calls == [stage]
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -620,3 +636,129 @@ async def test_decodo_fetch_skips_standard_decode(
     assert result == URLFetchCandidate(body, body)
     _assert_web_success(caplog, response, "POST", "/v1/scrape", "text")
     assert counts == [0]
+
+
+_TEXT_FETCH = ("brightdata", "jina", "scrape_do", "scraperapi", "scrapingdog", "zenrows")
+
+
+@pytest.mark.parametrize("provider", _TEXT_FETCH)
+async def test_text_fetch_does_not_infer_json(provider: str) -> None:
+    body = '{"page": "unchanged"}\n'
+    response = httpx.Response(200, content=body, headers={"content-type": "application/json"})
+    async with provider_response(provider, response) as executor:
+        adapter = _web_adapter(provider, executor)
+        assert isinstance(adapter, URLFetchProvider)
+        with wire_decode_counts(response) as counts:
+            result = await adapter.fetch(normalize_url("https://example.test/page"))
+    assert result == URLFetchCandidate(body, body)
+    assert counts == [0]
+
+
+def test_registered_web_capabilities_match_wire_cases() -> None:
+    registry = build_default_registry()
+    # Native dual searches live in test_baiduqianfan and test_zhihu. DeepSeek
+    # and the Decodo custom codec have dedicated real-executor tests above.
+    search = {case[0] for case in _WEB_SEARCH_CASES} | {"baiduqianfan", "zhihu", "deepseek"}
+    fetch = {case[0] for case in _WEB_FETCH_CASES} | {*_TEXT_FETCH, "deepseek", "decodo"}
+    assert {item.name for item in registry.for_stage("search")} == search
+    assert {item.name for item in registry.for_stage("fetch")} == fetch
+
+
+def test_standard_callbacks_do_not_parse_the_wire_body() -> None:
+    # Include shared helpers taking a context and inline callbacks. Custom codecs,
+    # nested Yuanbao pages, model output, preview scanning and event observers
+    # operate on other representations outside these functions.
+    root = Path(__file__).parents[2] / "src" / "agent_search_gateway" / "providers"
+    for group in ("web", "academic", "llm"):
+        checked = 0
+        for path in (root / group).glob("*.py"):
+            module = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(module):
+                if isinstance(node, ast.FunctionDef):
+                    if not any(
+                        arg.annotation and "ResponseContext" in ast.unparse(arg.annotation)
+                        for arg in node.args.args
+                    ):
+                        continue
+                elif isinstance(node, ast.keyword):
+                    if node.arg not in {"response_diagnostics", "response_inspector"}:
+                        continue
+                else:
+                    continue
+                checked += 1
+                for call in ast.walk(node):
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+                        assert call.func.attr not in {"json", "loads", "fromstring"}, (
+                            path.name,
+                            call.lineno,
+                        )
+        assert checked, group
+
+
+@pytest.mark.parametrize("provider", [ArxivProvider, DblpProvider])
+async def test_xml_decode_failure_chains_the_original_parse_error(
+    provider: type[ArxivProvider] | type[DblpProvider], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    response = httpx.Response(200, text="<broken>")
+    errors: list[ET.ParseError] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name=provider.name)
+        with (
+            wire_decode_counts(response, xml_errors=errors) as counts,
+            pytest.raises(ProtocolFailure) as caught,
+        ):
+            await provider(executor).search("graph")
+    assert counts == [1]
+    [error] = errors
+    assert caught.value.__cause__ is error
+    assert caught.value.code is ErrorCode.PROTOCOL_ERROR
+    assert caught.value.diagnostics == {
+        "category": "decode",
+        "semantic_result": "unknown",
+        "response_kind": "unknown",
+    }
+    assert_response_classification(caplog, response, "decode", response_kind="unknown")
+    assert not event_fields(caplog.records, "http_failed")
+    assert not event_fields(caplog.records, "http_retrying")
+
+
+@pytest.mark.parametrize(
+    ("provider", "empty_root"),
+    [
+        (ArxivProvider, '<feed xmlns="http://www.w3.org/2005/Atom"/>'),
+        (DblpProvider, "<result><hits/></result>"),
+    ],
+)
+@pytest.mark.parametrize("recover", [True, False])
+async def test_xml_http_retry_keeps_status_precedence_and_fresh_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+    provider: type[ArxivProvider] | type[DblpProvider],
+    empty_root: str,
+    recover: bool,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    first = httpx.Response(429, text="<wrong/>")
+    last = httpx.Response(200, text=empty_root) if recover else httpx.Response(503, text="<bad>")
+    replies = iter([first, last])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(replies))) as client:
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name=provider.name)
+        with wire_decode_counts(first, last) as counts:
+            call = provider(executor).search("graph")
+            if recover:
+                assert await call == []
+            else:
+                with pytest.raises(HttpStatusFailure) as caught:
+                    await call
+                assert caught.value.status_code == 503
+                assert caught.value.diagnostics["category"] == "decode"
+    assert counts == [1, 1]
+    initial, final = event_fields(caplog.records, "provider_response_diagnostic")
+    assert initial["category"] == "invalid_envelope"
+    assert initial["http_status"] == 429 and initial["response_kind"] == "xml"
+    assert final["http_status"] == last.status_code
+    assert final["response_kind"] == ("xml" if recover else "unknown")
+    assert final["semantic_result"] == ("success" if recover else "unknown")
+    assert final.get("category") == (None if recover else "decode")
+    assert len(event_fields(caplog.records, "http_retrying")) == 1
+    assert len(event_fields(caplog.records, "http_failed")) == int(not recover)

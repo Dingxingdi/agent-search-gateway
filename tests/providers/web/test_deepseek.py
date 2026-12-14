@@ -26,6 +26,7 @@ from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingJsonExecutor, json_response_context
 from tests.support.logging import structured_test_logger
+from tests.support.response_decoding import json_decode_calls
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 
@@ -1184,20 +1185,23 @@ async def test_deepseek_status_and_transport_retries_share_bounded_permits(
                 sleep=sleep,
             )
         )
-        if recover:
-            assert await _invoke_stage(adapter, stage) == _expected_result(stage)
-        else:
-            with pytest.raises(ExecutionFailure) as caught:
-                await _invoke_stage(adapter, stage)
-            assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-            if isinstance(failure, int):
-                assert isinstance(caught.value, HttpStatusFailure)
-                assert caught.value.status_code == failure
-                assert caught.value.diagnostics["category"] == "http_status"
+        with json_decode_calls() as calls:
+            if recover:
+                assert await _invoke_stage(adapter, stage) == _expected_result(stage)
             else:
-                assert caught.value.message == f"deepseek/{stage}: HTTP transport failure"
-                assert isinstance(caught.value.__cause__, failure)
+                with pytest.raises(ExecutionFailure) as caught:
+                    await _invoke_stage(adapter, stage)
+                assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+                if isinstance(failure, int):
+                    assert isinstance(caught.value, HttpStatusFailure)
+                    assert caught.value.status_code == failure
+                    assert caught.value.diagnostics["category"] == "http_status"
+                else:
+                    assert caught.value.message == f"deepseek/{stage}: HTTP transport failure"
+                    assert isinstance(caught.value.__cause__, failure)
 
+    expected = [failure] * (2 if recover else 3) if isinstance(failure, int) else []
+    assert [raw.status_code for raw in calls] == expected + ([200] if recover else [])
     assert len(requests) == 3
     assert sleep.await_count == 2
     assert [call.args for call in sleep.await_args_list] == [(0,), (0,)]
@@ -1286,9 +1290,11 @@ async def test_deepseek_decode_failures_are_protocol_errors_without_retry(
         adapter = _adapter(
             HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="deepseek", logger=logger)
         )
-        with pytest.raises(ProtocolFailure) as caught:
+        with json_decode_calls() as calls, pytest.raises(ProtocolFailure) as caught:
             await _invoke_stage(adapter, stage)
 
+    assert [raw.status_code for raw in calls] == [status]
+    assert isinstance(caught.value.__cause__, ValueError)
     assert caught.value.code is ErrorCode.PROTOCOL_ERROR
     assert caught.value.message == f"deepseek/{stage}: response was not valid JSON"
     assert caught.value.diagnostics["category"] == "decode"
@@ -1677,3 +1683,75 @@ async def test_deepseek_rejected_inputs_have_no_http_or_private_diagnostics(
     assert _event_fields(caplog, "http_attempt_started") == []
     assert _event_fields(caplog, "provider_response_diagnostic") == []
     assert _candidate_summaries(caplog) == []
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize("level", [logging.WARNING, logging.DEBUG])
+async def test_deepseek_retry_retains_only_current_safe_fields(
+    stage: str,
+    level: int,
+    caplog: pytest.LogCaptureFixture,
+    deepseek_log: tuple[logging.Logger, io.StringIO],
+) -> None:
+    logger, stream = deepseek_log
+    caplog.set_level(level, logger=logger.name)
+    first = httpx.Response(
+        429,
+        headers={"Retry-After": "2", "X-Private": "PRIVATE_HEADER"},
+        json={
+            "error": {
+                "code": "quota",
+                "type": "api_error",
+                "message": "PRIVATE_REASON",
+                "param": "PRIVATE_PARAMETER",
+            }
+        },
+    )
+    last = httpx.Response(503, text="PRIVATE_INVALID_JSON")
+    replies = iter([first, last])
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(replies))) as client:
+        adapter = _adapter(
+            HttpExecutor(
+                client,
+                RetryPolicy(2, 0, 0, 5),
+                provider_name="deepseek",
+                logger=logger,
+                sleep=sleep,
+            )
+        )
+        with json_decode_calls() as calls, pytest.raises(HttpStatusFailure) as caught:
+            await _invoke_stage(
+                adapter, stage, query="PRIVATE_QUERY", target="https://example.org/PRIVATE_TARGET"
+            )
+
+    assert calls == [first, last]
+    assert delays == [2]
+    [retry] = _event_fields(caplog, "http_retrying")
+    assert retry["category"] == "status" and retry["http_status"] == 429
+    assert retry["response_bytes"] == len(first.content)
+    assert retry["delay_source"] == "retry_after" and retry["delay_ms"] == 2000
+    assert {k: v.text for k, v in retry.items() if isinstance(v, DiagnosticText)} == {
+        "upstream_code": "quota",
+        "upstream_type": "api_error",
+    }
+    assert caught.value.status_code == 503
+    terminal = caught.value.diagnostics
+    assert terminal["category"] == "http_status" and terminal["semantic_result"] == "error"
+    assert terminal["response_bytes"] == len(last.content)
+    assert not any(key.startswith("upstream_") for key in terminal)
+    assert len(_event_fields(caplog, "provider_response_diagnostic")) == (
+        2 if level == logging.DEBUG else 0
+    )
+    assert len(_event_fields(caplog, "http_failed")) == int(level == logging.DEBUG)
+    [record] = [r for r in caplog.records if getattr(r, "gateway_event", None) == "http_retrying"]
+    assert record.levelno == logging.WARNING
+    rendered = stream.getvalue()
+    assert "PRIVATE_" not in rendered and "DEEPSEEK_TEST_KEY" not in rendered
+    assert "PRIVATE_" not in repr((caught.value, terminal))
+    if level == logging.WARNING:
+        assert "event=upstream_body_preview" not in rendered
