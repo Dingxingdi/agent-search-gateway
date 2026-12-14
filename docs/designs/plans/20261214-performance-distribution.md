@@ -1055,7 +1055,7 @@ Keep one clear installation/source matrix and one exact-version template procedu
 - Update after execution only: this plan's implementation acceptance record.
 - Docs: I01–I08; L01–L06; testing §§4.3, 6.
 
-- [ ] **Step 1: Define isolated operational acceptance assertions**
+- [x] **Step 1: Define isolated operational acceptance assertions**
 
 The installation helper owns a TemporaryDirectory, isolated UV_TOOL_DIR/UV_TOOL_BIN_DIR/UV_CACHE_DIR, task-specific variable names, subprocess environment and cleanup. Use the existing wheel_smoke/private-home pattern so Path.home()-based configuration/cache/socket paths cannot reach the user's daemon. Do not change parent HOME, CODEX_HOME, shell profiles, existing uv tools or installed config.
 
@@ -1065,7 +1065,7 @@ Add tagged Git/source/wheel route cases and version-change/upgrade/uninstall cas
 
 Template cases exercise the actual docs snippet in isolated destinations with an exact existing tag and compare it with that tag's source; existing config survives upgrade and uninstall.
 
-- [ ] **Step 2: Check the acceptance harness before real operations**
+- [x] **Step 2: Check the acceptance harness before real operations**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_installation_template.py tests/unit/test_brightdata_live_evidence.py tests/unit/test_deepseek_live_evidence.py tests/integration/test_installation_smoke.py tests/integration/test_live_brightdata.py
@@ -1073,7 +1073,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_instal
 
 Expected: deterministic validators pass and opt-in operations skip. Any new helper defect gets a focused failing assertion before correction. Do not create a failing real upload or consume vendor quota to manufacture a TDD red phase.
 
-- [ ] **Step 3: Run only the intended installations and live operations**
+- [x] **Step 3: Run only the intended installations and live operations**
 
 Build the completed implementation and use the isolated helper for the same base/MCP wheel commands exercised by CI:
 
@@ -1113,7 +1113,7 @@ WEB_SEARCH_RUN_INTEGRATION=1 uv run --extra mcp pytest -q -s 'tests/integration/
 
 A repeat-cache live probe is optional; deterministic tests already prove repeated physical request suppression. Do not perform bulk live OA queries or paid load tests.
 
-- [ ] **Step 4: Verify each operational result independently**
+- [x] **Step 4: Verify each operational result independently**
 
 For each provider/stage, record actual endpoint, HTTP attempt count/status, safe outcome, result/candidate count or body length/digest, native adapter acceptance, final gateway outcome and fixture-controlled downstream stages. Record cleanup. Never retain credentials, zones, raw fetched content, prompts, private URLs or unsanitized exception strings.
 
@@ -1123,7 +1123,7 @@ If credentials, balance, zone, network, throttling or an observed vendor contrac
 
 Production PyPI/OIDC publication remains a separate external gate. After a later authorized first release, verify exact files/hashes from PyPI, install the exact published base/MCP versions in new isolated environments and verify their corresponding config tag. This plan does not create that release or enable account settings.
 
-- [ ] **Step 5: Refactor only demonstrated harness problems and record evidence**
+- [x] **Step 5: Refactor only demonstrated harness problems and record evidence**
 
 Use existing private-daemon cleanup and safe evidence validators. Re-run only the affected operational case if a harness fix changes its proof. Preserve all known blockers and clearly separate local-wheel/Git mechanics from production PyPI installability.
 
@@ -1267,7 +1267,7 @@ The validation above checks the plan as a document. No production implementation
 
 ## Implementation acceptance record
 
-Status: executing. Tasks 1–13 complete; Task 14 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
+Status: executing. Tasks 1–14 complete; Task 15 acceptance-gap fixes and final gates next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
 
 ### Task 1 — baseline and measurement infrastructure
 
@@ -1475,6 +1475,37 @@ One actual README Python 3.11+ code block is extracted and executed by `tests/do
 - `uv run --group docs --extra mcp python scripts/build_docs.py`: passed; site/index.html and site/api/agent_search_gateway.html verified present.
 
 The coherent Tasks 10–12 release change is committed as `f2216e9ac86a414ee698907a691fb756a987da46`. Task 13 validates executable documentation offline; actual isolated installs, official tag/template byte comparisons and real provider requests remain Task 14. No PyPI availability or first publication is inferred from these tests.
+
+### Task 14 — isolated installation and separate actual provider operations
+
+Completed and self-reviewed, with the first Bright Data Search failure preserved separately from its successful bounded diagnostic recheck. Added isolated installation support and opt-in tests; extended only safe Bright Data evidence classification after the observed failure. All operations used owned temporary HOME/tool/bin/cache/runtime state and absolute isolated executables. Existing installations, configuration and daemons were not changed.
+
+- Final offline harness command `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/docs/test_installation_template.py tests/unit/test_brightdata_live_evidence.py tests/unit/test_deepseek_live_evidence.py tests/integration/test_installation_smoke.py tests/integration/test_live_brightdata.py`: 274 passed, 7 skipped (initial checkpoint before added diagnostics: 269/7).
+- `uv build --quiet`: passed.
+- `ASG_RUN_INSTALLATION_SMOKE=1 uv run --extra mcp pytest -q -s tests/integration/test_installation_smoke.py --tb=short`: 5 passed, 85.02 seconds.
+- Targeted Ruff check, Ruff format --check and mypy on both installation files and the two amended Bright Data evidence files: passed.
+- Safe header-classification regression: five intended missing-field RED failures, then `tests/unit/test_brightdata_live_evidence.py tests/integration/test_live_brightdata.py` offline: 37 passed, 2 skipped.
+
+Linux x86_64 / Python 3.12.3 / uv 0.12.1 actual tool installs passed candidate base and MCP wheel smoke, entry-point/alias and start/doctor/status help checks; base had no MCP SDK and the extra installed MCP 2.3.0. MCP sdist, checkout . and reinstall .[mcp] also passed. Official v7.0.0/v7.1.0 remote tag identities and installed PEP610 direct_url commits were verified as `000e144c5dbc42eb74841758aede99bec900de72` and `0474d8907898eac3ae765a790ee1cac22478927e`. Upgrade retained the 7.0.0 Git constraint; a complete new requirement selected 7.1.0[mcp]. Config/result sentinels remained byte-identical, and uninstall removed all three commands and the owned tool directory.
+
+The actual README snippet fetched the official v7.1.0 template and matched the verified tag archive: 18809 bytes, SHA-256 `0a857ff841f3146c02e0d8273c1e02cd3cf20acc0f032173cdef52aa5cfb2df0`. Candidate artifacts at this checkpoint were wheel SHA-256 `858e99219571b09604be6f21102f22e5abd9c9d11416ca8d31740f652d894dde` and sdist SHA-256 `18abff79e442035502ae6d253556f8a81e2bfd1c88740b8b8a0de5856a8d948b`; these identify this local build, not an official published 7.1.0 package.
+
+Each node below ran separately with `WEB_SEARCH_RUN_INTEGRATION=1 uv run --extra mcp pytest -q -s <node> --tb=no`, fresh private state and exactly one real POST/response per execution. All responses were HTTP 200; every execution verified owned cleanup and temporary-directory removal. Fetch cases had no prior URL cache and explicitly controlled Judge/Safety.
+
+| Node / operation | Actual public endpoint | Actual native and gateway outcome |
+|---|---|---|
+| test_live_deepseek.py::test_live_deepseek_search | https://api.deepseek.com/v1/tools/search | Passed: 10 received/admitted/accepted |
+| test_live_deepseek.py::test_live_deepseek_fetch | https://api.deepseek.com/v1/tools/fetch | Passed: one ready result, 1300 UTF-8 bytes, SHA-256 6e56168407ed6f4398226647bfa85a2803180f5be52c928ffc1f4424e8437b31 |
+| test_live_brightdata.py::test_live_brightdata_search — first run | https://ub.api.brightdata.com/request | Failed: native/gateway header_failure, zero accepted; original raw response was cleaned and its specific error cannot be reconstructed |
+| Same Bright Data Search — one diagnostic recheck | https://ub.api.brightdata.com/request | Passed with the unchanged query/member/protocol: 9 received/adapter/gateway accepted; native success and gateway verified |
+| test_live_brightdata.py::test_live_brightdata_fetch | https://ub.api.brightdata.com/request | Passed: one adapter/gateway candidate, 172 UTF-8 bytes, SHA-256 da93e777fe29814727ecf2baad106f40cc9a16b134b4fbb2ee8f76dfb4146773 |
+
+These are five actual vendor executions: four passing and the retained initial Search failure. Bright Data Search used the new endpoint twice, once failed and once successful; the cause of the first response remains unknown. The unchanged successful recheck proves native compatibility, not uninterrupted availability. No old-origin fallback, rule relaxation, other-provider fan-out or further live retry occurred. Safe evidence now records only inner-status/malformed/duplicate categories, allowlisted short codes and an error-message-presence boolean; no raw headers/messages/bodies/zones/keys are retained.
+
+Read-only public PyPI project and exact 7.1.0 JSON endpoints still returned 404 during this step. Production OIDC setup, publication and installation from verified production PyPI remain the explicit external gate. The Task 13 documentation checkpoint is `915e9edd0b6f1896a6bf153dc5b8413be4d7c274`.
+
+The independent final read-only review found no further HTTP/OA blocking issue, and identified two acceptance gaps for Task 15: preserve existing GitHub distribution bytes in GitHub-only/partial-PyPI recovery, and reject a no-length template response truncated inside the final numeric setting while remaining valid TOML. Final implementation acceptance awaits these fixes and the required repository gates.
+
 
 
 

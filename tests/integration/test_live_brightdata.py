@@ -24,7 +24,13 @@ from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
+from agent_search_gateway.providers.response import ResponseHeaders
+from agent_search_gateway.providers.web.brightdata import (
+    _RECOVERABLE_SEARCH_CODES,
+    BrightDataAdapter,
+    _bounded_header,
+    _search_upstream_status,
+)
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
@@ -49,6 +55,26 @@ _BASE = "https://ub.api.brightdata.com"
 _ENDPOINT = _BASE + "/request"
 _QUERY = "Python asyncio documentation"
 _TARGET = "https://example.org/"
+
+
+def _header_failure(headers: httpx.Headers) -> dict[str, int | str]:
+    """Classify a rejected search without retaining upstream messages or arbitrary codes."""
+    view = ResponseHeaders(headers)
+    status, invalid_status = _search_upstream_status(view)
+    code, invalid_code = _bounded_header(view, "x-brd-error-code", 64)
+    status_label = "missing" if not invalid_status else "invalid"
+    if len(view.get_list("x-brd-status-code")) > 1:
+        status_label = "duplicate"
+    safe_code = "missing" if not invalid_code else "invalid"
+    if len(view.get_list("x-brd-error-code")) > 1:
+        safe_code = "duplicate"
+    elif code is not None:
+        safe_code = code if code in _RECOVERABLE_SEARCH_CODES else "unknown"
+    return {
+        "upstream_status": status if status is not None else status_label,
+        "error_code": safe_code,
+        "error_present": any(view.get_list("x-brd-error")),
+    }
 
 
 def _pairs(rows: list[Any]) -> dict[str, str]:
@@ -80,6 +106,7 @@ class _Probe:
     endpoint: str | None = None
     status: int | None = None
     native: str = "no_native_dispatch"
+    header_failure: dict[str, int | str] | None = None
     received: int = 0
     pairs: dict[str, str] = field(default_factory=dict)
     body: _Body | None = None
@@ -140,6 +167,7 @@ class _Probe:
             or (statuses and (len(statuses) != 1 or not re.fullmatch(r"2[0-9]{2}", statuses[0])))
         ):
             self.native = "header_failure"
+            self.header_failure = _header_failure(headers)
             return
         self.native = "schema_mismatch"
         try:

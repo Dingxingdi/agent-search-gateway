@@ -216,3 +216,40 @@ async def test_rejected_http_status_is_safe_through_cli(
     assert report["gateway"] != "verified" and report["accepted"] == 0
     assert report["adapter_count"] == 0
     assert "synthetic-content" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("statuses", "codes", "status", "code"),
+    [
+        (["429"], ["captcha"], 429, "captcha"),
+        (["200", _KEY], ["timeout", _ZONE], "duplicate", "duplicate"),
+        ([_KEY], [_ZONE], "invalid", "unknown"),
+        ([], ["bad," + _KEY], "missing", "invalid"),
+        ([], [], "missing", "missing"),
+    ],
+)
+async def test_search_header_failure_reports_only_safe_categories(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    statuses: list[str],
+    codes: list[str],
+    status: int | str,
+    code: str,
+) -> None:
+    config = live._resolved("search", _source(), {"TEST_WEB": _KEY})
+    paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
+    headers = [("X-Brd-Status-Code", value) for value in statuses]
+    headers.extend(("X-Brd-Error-Code", value) for value in codes)
+    headers.append(("X-Brd-Error", _KEY + _ZONE))
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, headers=headers, text=_TEXT))
+    report = await live._run_case("search", config, paths, transport=transport)
+    assert report["native"] == report["gateway"] == "header_failure"
+    assert report["cleanup"] and report["accepted"] == report["adapter_count"] == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["header_failure"] == {
+        "upstream_status": status,
+        "error_code": code,
+        "error_present": True,
+    }
+    for marker in (_KEY, _ZONE, "synthetic-content"):
+        assert marker not in output
