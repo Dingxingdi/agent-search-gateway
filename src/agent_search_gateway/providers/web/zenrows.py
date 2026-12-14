@@ -4,13 +4,12 @@ import logging
 from collections.abc import Mapping
 from urllib.parse import urlencode
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
+from ..response import ResponseContext
 from .common import (
     HttpRequester,
     candidate_rejection_reason,
@@ -121,9 +120,11 @@ class ZenRowsAdapter:
             )
         return URLFetchCandidate(text, text)
 
-    def _search_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+    def _search_response_diagnostics(
+        self, response: ResponseContext[object]
+    ) -> Mapping[str, object]:
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return {"category": "decode", "semantic_result": "unknown"}
         try:

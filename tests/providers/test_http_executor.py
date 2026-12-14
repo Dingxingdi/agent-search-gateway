@@ -16,6 +16,7 @@ from agent_search_gateway.providers.http import (
     HttpStatusFailure,
     ProviderResponseFailure,
 )
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -102,7 +103,7 @@ async def test_preview_logging_time_is_excluded_from_http_attempt_elapsed(mode: 
         )
         return httpx.Response(status, json={"ok": True})
 
-    def diagnostics(response: httpx.Response) -> dict[str, object]:
+    def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
         clock.now += 0.25
         return {}
 
@@ -237,7 +238,7 @@ async def test_get_preview_covers_each_terminal_transport_outcome(mode: str) -> 
             await asyncio.Event().wait()
         return httpx.Response(int(mode) if mode.isdigit() else 200, content=body)
 
-    def inspect(response: httpx.Response) -> ProviderResponseFailure:
+    def inspect(response: ResponseContext[object]) -> ProviderResponseFailure:
         return ProviderResponseFailure(
             "web",
             "search",
@@ -640,7 +641,7 @@ async def test_every_http_retry_reserves_a_rate_permit(failure: str) -> None:
                 return httpx.Response(int(failure), headers={"Retry-After": "2"})
         return httpx.Response(200, json={})
 
-    def inspect(response: httpx.Response) -> ProviderResponseFailure | None:
+    def inspect(response: ResponseContext[object]) -> ProviderResponseFailure | None:
         if failure == "inspector" and len(sends) == 1:
             return ProviderResponseFailure(
                 "test",
@@ -742,7 +743,7 @@ async def test_retry_after_logs_actual_delay_and_source(
             return httpx.Response(429, headers=headers, request=request)
         return httpx.Response(200, json={"ok": True}, request=request)
 
-    def inspect(response: httpx.Response) -> ProviderResponseFailure | None:
+    def inspect(response: ResponseContext[object]) -> ProviderResponseFailure | None:
         if kind == "provider" and response.status_code == 429:
             return ProviderResponseFailure(
                 "fake",
@@ -1374,7 +1375,7 @@ async def test_http_status_overrides_successful_content_diagnostics(
     content_type = "application/json" if provider == "json" else "application/xml"
     response_kind = "object" if provider == "json" else "xml"
 
-    def json_diagnostics(_response: httpx.Response) -> dict[str, object]:
+    def json_diagnostics(_response: ResponseContext[object]) -> dict[str, object]:
         return {"semantic_result": "success", "response_kind": "object"}
 
     extractor = {"arxiv": arxiv_diagnostics, "dblp": dblp_diagnostics, "json": json_diagnostics}[
@@ -1395,18 +1396,21 @@ async def test_http_status_overrides_successful_content_diagnostics(
         executor = HttpExecutor(
             client, RetryPolicy(2, 0.25, 2.0, 30.0), provider_name=provider, sleep=sleep
         )
-        request = executor.request_json if provider == "json" else executor.request_text
         if recovers:
-            assert (
-                await request(
-                    "GET",
-                    "https://provider.example.test/data",
-                    stage="search",
-                    response_diagnostics=extractor,
-                )
-                == body
+            root = await executor.request_xml(
+                "GET",
+                "https://provider.example.test/data",
+                stage="search",
+                response_diagnostics=extractor,
             )
+            if provider == "arxiv":
+                assert root.tag == "{http://www.w3.org/2005/Atom}feed"
+                assert len(root) == 0
+            else:
+                assert root.tag == "result"
+                assert [child.tag for child in root] == ["hits"]
         else:
+            request = executor.request_json if provider == "json" else executor.request_xml
             with pytest.raises(HttpStatusFailure) as caught:
                 await request(
                     "GET",
@@ -1533,11 +1537,13 @@ async def test_response_diagnostic_callback_renders_only_bounded_selected_fields
         200,
         json={"error": {"code": "c" * 129, "message": "界" * 513}, "body": "BODY_MARKER" * 10000},
     )
-    inspected: list[httpx.Response] = []
+    inspected: list[ResponseContext[object]] = []
 
-    def diagnostics(value: httpx.Response) -> dict[str, object]:
+    def diagnostics(value: ResponseContext[object]) -> dict[str, object]:
         inspected.append(value)
-        error = value.json()["error"]
+        payload = value.payload
+        assert isinstance(payload, dict)
+        error = payload["error"]
         return {
             "upstream_code": error["code"],
             "upstream_message": error["message"],
@@ -1563,7 +1569,9 @@ async def test_response_diagnostic_callback_renders_only_bounded_selected_fields
             response_diagnostics=diagnostics,
         )
     assert result == response.json()
-    assert inspected == [response]
+    [context] = inspected
+    assert context.status_code == response.status_code
+    assert context.payload is result
     lines = stream.getvalue().splitlines()
     diagnostic = [line for line in lines if "event=provider_response_diagnostic " in line]
     assert len(diagnostic) == 1
@@ -1596,7 +1604,7 @@ async def test_inspector_failure_merges_response_diagnostics_despite_callback_er
     )
     response = httpx.Response(200, content=b"", headers={"Content-Type": "text/html"})
 
-    def diagnostics(_response: httpx.Response) -> dict[str, object]:
+    def diagnostics(_response: ResponseContext[object]) -> dict[str, object]:
         raise ValueError("DIAGNOSTIC_ERROR_MARKER")
 
     logger, stream = structured_test_logger("tests.http.inspector-diagnostics")
@@ -1651,7 +1659,7 @@ async def test_diagnostic_callback_cannot_override_context_or_transport(
     )
     logger, stream = structured_test_logger("tests.http.callback-overrides")
 
-    def diagnostics(_response: httpx.Response) -> dict[str, object]:
+    def diagnostics(_response: ResponseContext[object]) -> dict[str, object]:
         return {
             "provider": "OVERRIDE_MARKER",
             "stage": "OVERRIDE_MARKER",
@@ -1726,9 +1734,11 @@ async def test_status_retry_and_final_failure_keep_each_attempt_diagnostics() ->
     async def sleep(delay: float) -> None:
         delays.append(delay)
 
-    def diagnostics(response: httpx.Response) -> dict[str, object]:
+    def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
+        payload = response.payload
+        assert isinstance(payload, dict)
         return {
-            "upstream_code": response.json()["code"],
+            "upstream_code": payload["code"],
             "category": "decode",
             "semantic_result": "error",
         }
@@ -1775,7 +1785,7 @@ async def test_diagnostic_callback_error_cannot_change_success(mode: str) -> Non
         httpx.Response(200, json={"ok": True}) if mode == "json" else httpx.Response(200, text="ok")
     )
 
-    def diagnostics(_response: httpx.Response) -> dict[str, object]:
+    def diagnostics(_response: ResponseContext[object]) -> dict[str, object]:
         raise ValueError("CALLBACK_ERROR_MARKER")
 
     logger, stream = structured_test_logger("tests.http.callback-error")
@@ -1807,7 +1817,7 @@ async def test_diagnostic_callback_error_cannot_change_success(mode: str) -> Non
 async def test_callback_cancellation_propagates_after_received_response(mode: str) -> None:
     cancellation = asyncio.CancelledError()
 
-    def diagnostics(_response: httpx.Response) -> dict[str, object]:
+    def diagnostics(_response: ResponseContext[object]) -> dict[str, object]:
         raise cancellation
 
     logger, stream = structured_test_logger("tests.http.callback-cancellation")
@@ -1839,10 +1849,10 @@ async def test_callback_cancellation_propagates_after_received_response(mode: st
 async def test_diagnostic_callback_error_does_not_swallow_raised_business_inspector_error() -> None:
     business_failure = ValueError("BUSINESS_FAILURE_MARKER")
 
-    def inspector(_response: httpx.Response) -> None:
+    def inspector(_response: ResponseContext[object]) -> None:
         raise business_failure
 
-    def diagnostics(_response: httpx.Response) -> dict[str, object]:
+    def diagnostics(_response: ResponseContext[object]) -> dict[str, object]:
         raise RuntimeError("DIAGNOSTIC_FAILURE_MARKER")
 
     logger, stream = structured_test_logger("tests.http.raised-inspector-error")
@@ -1951,8 +1961,8 @@ async def test_reused_inspector_failure_does_not_retain_earlier_callback_fields(
     )
     responses = [httpx.Response(200, content=b"first"), httpx.Response(200, content=b"")]
 
-    def diagnostics(response: httpx.Response) -> dict[str, object]:
-        return {"upstream_code": "FIRST_ATTEMPT"} if response.content else {}
+    def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
+        return {"upstream_code": "FIRST_ATTEMPT"} if not response.body_empty else {}
 
     logger, stream = structured_test_logger("tests.http.reused-inspector")
     async with httpx.AsyncClient(
@@ -2007,7 +2017,7 @@ async def test_terminal_inspector_diagnostics_are_isolated_across_calls() -> Non
         for code in ("FIRST_CALL", None):
 
             def diagnostics(
-                _response: httpx.Response, selected_code: str | None = code
+                _response: ResponseContext[object], selected_code: str | None = code
             ) -> dict[str, object]:
                 return {"upstream_code": selected_code} if selected_code is not None else {}
 
@@ -2040,10 +2050,10 @@ async def test_terminal_inspector_diagnostics_are_isolated_across_calls() -> Non
 
 
 async def test_json_response_inspector_runs_before_decode() -> None:
-    inspected: list[httpx.Response] = []
+    inspected: list[ResponseContext[object]] = []
     response = httpx.Response(200, json={"ok": True})
 
-    def inspect_response(value: httpx.Response) -> None:
+    def inspect_response(value: ResponseContext[object]) -> None:
         inspected.append(value)
 
     async with httpx.AsyncClient(
@@ -2060,7 +2070,9 @@ async def test_json_response_inspector_runs_before_decode() -> None:
         )
 
     assert result == {"ok": True}
-    assert inspected == [response]
+    [context] = inspected
+    assert context.status_code == response.status_code
+    assert context.payload is result
 
 
 async def test_json_response_failure_preempts_invalid_json() -> None:
@@ -2125,7 +2137,7 @@ async def test_json_response_failure_retries_only_when_marked_retryable(retryabl
     async def sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    def inspect_response(_response: httpx.Response) -> ProviderResponseFailure | None:
+    def inspect_response(_response: ResponseContext[object]) -> ProviderResponseFailure | None:
         return failure if len(requests) == 1 else None
 
     logger, stream = structured_test_logger("tests.http.inspected-retry")
@@ -2172,7 +2184,7 @@ async def test_json_response_failures_share_http_attempt_budget() -> None:
         requests.append(request)
         return httpx.Response((200, 500, 200)[len(requests) - 1])
 
-    def inspect_response(response: httpx.Response) -> ProviderResponseFailure | None:
+    def inspect_response(response: ResponseContext[object]) -> ProviderResponseFailure | None:
         if response.status_code != 200:
             return None
         failure = ProviderResponseFailure(
@@ -2221,14 +2233,14 @@ async def test_json_response_failures_share_http_attempt_budget() -> None:
 
 
 async def test_json_response_inspection_is_per_call() -> None:
-    inspected: list[httpx.Response] = []
+    inspected: list[ResponseContext[object]] = []
     responses = [
         httpx.Response(200, json={"first": True}),
         httpx.Response(200, json={"second": True}),
         httpx.Response(200, text="plain text"),
     ]
 
-    def inspect_response(response: httpx.Response) -> None:
+    def inspect_response(response: ResponseContext[object]) -> None:
         inspected.append(response)
 
     async with httpx.AsyncClient(
@@ -2355,7 +2367,7 @@ async def test_http_inspection_preserves_cancellation(origin: str) -> None:
             raise cancellation
         return httpx.Response(200)
 
-    def inspect_response(_response: httpx.Response) -> ProviderResponseFailure:
+    def inspect_response(_response: ResponseContext[object]) -> ProviderResponseFailure:
         if origin == "inspector":
             raise cancellation
         return ProviderResponseFailure(
@@ -2657,7 +2669,7 @@ async def test_http_executor_classifies_invalid_json_as_protocol_failure_without
         clock.now += 1
         return httpx.Response(200, text="not-json", request=request)
 
-    def diagnostics(response: httpx.Response) -> dict[str, object]:
+    def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
         clock.now += 1
         return {}
 
@@ -3045,7 +3057,7 @@ async def test_request_text_preserves_explicit_business_diagnostics_and_actual_b
     ) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="xml")
 
-        def diagnostics(response: httpx.Response) -> dict[str, object]:
+        def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
             return {
                 "response_kind": "xml",
                 "semantic_result": "no_match",
@@ -3085,7 +3097,7 @@ async def test_request_text_diagnostic_error_preserves_default_classification(
 ) -> None:
     caplog.set_level(logging.DEBUG)
 
-    def broken(response: httpx.Response) -> dict[str, object]:
+    def broken(response: ResponseContext[object]) -> dict[str, object]:
         raise RuntimeError("diagnostic only")
 
     async with httpx.AsyncClient(

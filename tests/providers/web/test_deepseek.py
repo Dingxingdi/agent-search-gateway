@@ -24,7 +24,7 @@ from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
-from tests.support.http import RecordingJsonExecutor
+from tests.support.http import RecordingJsonExecutor, json_response_context
 from tests.support.logging import structured_test_logger
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
@@ -920,7 +920,7 @@ async def test_deepseek_fetch_attaches_parser_diagnostics_without_body_previews(
     )
     assert request_json.await_args is not None
     diagnostics = request_json.await_args.kwargs["response_diagnostics"]
-    assert diagnostics(httpx.Response(200, json=payload)) == expected
+    assert diagnostics(json_response_context(httpx.Response(200, json=payload))) == expected
 
 
 @pytest.fixture

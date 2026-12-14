@@ -17,6 +17,7 @@ from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import _json_projection, decodo
 from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
@@ -315,7 +316,9 @@ async def test_decodo_search_validation_survives_diagnostic_callback_failure(
     }
     diagnostic_calls = 0
 
-    def broken_diagnostics(self: DecodoAdapter, response: httpx.Response) -> dict[str, object]:
+    def broken_diagnostics(
+        self: DecodoAdapter, response: ResponseContext[object]
+    ) -> dict[str, object]:
         nonlocal diagnostic_calls
         diagnostic_calls += 1
         raise RuntimeError("PRIVATE_DIAGNOSTIC_FAILURE")
@@ -703,7 +706,9 @@ async def test_decodo_diagnostic_cancellation_propagates(
     cancellation = asyncio.CancelledError("cancelled response diagnostics")
     requests: list[httpx.Request] = []
 
-    def cancel_diagnostics(_self: DecodoAdapter, _response: httpx.Response) -> dict[str, object]:
+    def cancel_diagnostics(
+        _self: DecodoAdapter, _response: ResponseContext[object]
+    ) -> dict[str, object]:
         raise cancellation
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -1027,7 +1032,9 @@ async def test_decodo_fetch_validation_survives_diagnostic_callback_failure(
     diagnostic_calls = 0
     requests: list[httpx.Request] = []
 
-    def broken_diagnostics(_self: DecodoAdapter, _response: httpx.Response) -> dict[str, object]:
+    def broken_diagnostics(
+        _self: DecodoAdapter, _response: ResponseContext[object]
+    ) -> dict[str, object]:
         nonlocal diagnostic_calls
         diagnostic_calls += 1
         raise RuntimeError("PRIVATE_DIAGNOSTIC_FAILURE")

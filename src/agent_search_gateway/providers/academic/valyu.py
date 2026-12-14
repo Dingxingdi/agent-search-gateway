@@ -2,13 +2,12 @@
 
 import logging
 
-import httpx
-
 from ...academic.normalization import normalize_arxiv_id, normalize_doi
 from ...errors import InputFailure
 from ...observability import SecretValue
 from ...url_normalization import normalize_url
 from ..contracts import PaperSearchHit
+from ..response import ResponseContext
 from .common import (
     AcademicHttpExecutor,
     as_list,
@@ -30,11 +29,11 @@ def _results(payload: object) -> list[object] | None:
     return as_list(envelope.get("results"))
 
 
-def _response_diagnostics(response: httpx.Response) -> dict[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object]:
     if not response.is_success:
         return {"category": "http_status", "semantic_result": "error"}
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if isinstance(payload, dict) and payload.get("success") is False:

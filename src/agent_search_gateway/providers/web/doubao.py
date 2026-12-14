@@ -3,14 +3,13 @@
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     endpoint,
@@ -64,9 +63,9 @@ def _error_diagnostics(error: object) -> dict[str, object]:
     )
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     error = _metadata_error(payload)
@@ -183,7 +182,9 @@ class DoubaoAdapter:
         )
         return hits
 
-    def _inspect_search_response(self, response: httpx.Response) -> ProviderResponseFailure | None:
+    def _inspect_search_response(
+        self, response: ResponseContext[object]
+    ) -> ProviderResponseFailure | None:
         return self._inspect_response(response, "search", _SEARCH_RETRYABLE_CODES)
 
     async def fetch(self, target: NormalizedURL) -> URLFetchCandidate:
@@ -226,22 +227,26 @@ class DoubaoAdapter:
         content = non_empty_string(content, self.name, "fetch", "ContentText")
         return URLFetchCandidate(raw_content=content, content=content)
 
-    def _fetch_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+    def _fetch_response_diagnostics(
+        self, response: ResponseContext[object]
+    ) -> Mapping[str, object]:
         return {
             "response_kind": "object",
             **fetch_response_diagnostics(response, self._parse_fetch),
         }
 
-    def _inspect_fetch_response(self, response: httpx.Response) -> ProviderResponseFailure | None:
+    def _inspect_fetch_response(
+        self, response: ResponseContext[object]
+    ) -> ProviderResponseFailure | None:
         return self._inspect_response(response, "fetch", _FETCH_RETRYABLE_CODES)
 
     def _inspect_response(
-        self, response: httpx.Response, stage: str, retryable_codes: frozenset[str]
+        self, response: ResponseContext[object], stage: str, retryable_codes: frozenset[str]
     ) -> ProviderResponseFailure | None:
         if response.status_code != 200:
             return None
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return None
         error = _metadata_error(payload)

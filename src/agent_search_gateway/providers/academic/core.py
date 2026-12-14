@@ -5,11 +5,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...academic.normalization import normalize_core_id
 from ...observability import SecretValue
 from ..contracts import PaperSearchHit
+from ..response import ResponseContext
 from .common import (
     AcademicHttpExecutor,
     as_list,
@@ -26,7 +25,7 @@ from .common import (
 _DEFAULT_API_URL = "https://api.core.ac.uk/v3"
 
 
-def _response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     return json_candidates_diagnostics(response, "results")
 
 

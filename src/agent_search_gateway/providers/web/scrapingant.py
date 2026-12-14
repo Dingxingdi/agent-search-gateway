@@ -3,13 +3,12 @@
 from collections.abc import Mapping
 from urllib.parse import urlencode
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue
 from ...providers.contracts import URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import best_effort_diagnostics
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     configured_string,
@@ -48,9 +47,11 @@ class ScrapingAntAdapter:
         )
         return self._parse_fetch(payload)
 
-    def _fetch_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+    def _fetch_response_diagnostics(
+        self, response: ResponseContext[object]
+    ) -> Mapping[str, object]:
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return {"category": "decode", "semantic_result": "unknown"}
         try:

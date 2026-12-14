@@ -15,6 +15,7 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import nimble
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
@@ -198,7 +199,7 @@ async def test_nimble_search_classifies_http_response(
 async def test_nimble_search_diagnostic_exception_preserves_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def unavailable(response: httpx.Response) -> dict[str, object]:
+    def unavailable(response: ResponseContext[object]) -> dict[str, object]:
         raise ValueError("diagnostics unavailable")
 
     monkeypatch.setattr(nimble, "_search_response_diagnostics", unavailable)

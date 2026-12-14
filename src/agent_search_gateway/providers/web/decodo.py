@@ -4,13 +4,12 @@ import json
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import best_effort_diagnostics
+from ..response import ResponseContext
 from ._json_projection import parse_json_integer, shallow_json_projection
 from .common import (
     HttpRequester,
@@ -179,15 +178,19 @@ class DecodoAdapter:
         markdown = require_string(decoded, self.name, "fetch", "response")
         return URLFetchCandidate(markdown, markdown)
 
-    def _fetch_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+    def _fetch_response_diagnostics(
+        self, response: ResponseContext[object]
+    ) -> Mapping[str, object]:
         fields: dict[str, object] = {"response_kind": "text"}
         if not response.is_success:
             fields["semantic_result"] = "error"
         return fields
 
-    def _search_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+    def _search_response_diagnostics(
+        self, response: ResponseContext[object]
+    ) -> Mapping[str, object]:
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return {"category": "decode", "semantic_result": "unknown"}
         try:

@@ -13,6 +13,7 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic import valyu
 from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.contracts import PaperSearchHit
+from agent_search_gateway.providers.response import ResponseContext
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_candidate_counts,
@@ -338,14 +339,16 @@ async def test_diagnostic_extractor_failure(
     caplog: pytest.LogCaptureFixture,
     exception_type: type[BaseException],
 ) -> None:
-    def broken_extractor(response: httpx.Response) -> dict[str, object]:
+    def broken_extractor(response: ResponseContext[object]) -> dict[str, object]:
         raise exception_type("PRIVATE_EXCEPTION")
 
     monkeypatch.setattr(valyu, "_response_diagnostics", broken_extractor)
     caplog.set_level(logging.DEBUG)
     paper = {"source_type": "paper", "id": "native-id", "url": PAPER_URL, "title": "PRIVATE_TITLE"}
     async with academic_response(
-        "valyu", payload={"success": True, "results": [paper]}
+        "valyu",
+        payload={"success": True, "results": [paper]},
+        expected_decodes=0 if exception_type is asyncio.CancelledError else 1,
     ) as executor:
         provider = ValyuProvider(executor, api_key=API_KEY)
         if exception_type is asyncio.CancelledError:

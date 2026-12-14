@@ -15,6 +15,7 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.url_normalization import normalize_url
@@ -489,9 +490,11 @@ async def test_zenrows_search_reports_safe_documented_failure_diagnostics(
 async def test_zenrows_search_keeps_validation_when_diagnostics_fail(
     payload: object, failure_reason: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    callbacks: list[httpx.Response] = []
+    callbacks: list[ResponseContext[object]] = []
 
-    def broken_diagnostics(_self: ZenRowsAdapter, response: httpx.Response) -> dict[str, object]:
+    def broken_diagnostics(
+        _self: ZenRowsAdapter, response: ResponseContext[object]
+    ) -> dict[str, object]:
         callbacks.append(response)
         raise RuntimeError("diagnostic-only failure")
 
@@ -512,7 +515,9 @@ async def test_zenrows_search_keeps_validation_when_diagnostics_fail(
             with pytest.raises(ExecutionFailure, match=failure_reason):
                 await adapter.search("query")
 
-    assert callbacks == [response]
+    [context] = callbacks
+    assert context.status_code == response.status_code
+    assert context.payload == payload
 
 
 async def test_zenrows_search_propagates_record_cancellation(
@@ -721,7 +726,9 @@ async def test_zenrows_search_diagnostic_cancellation_propagates(
     cancellation = asyncio.CancelledError("cancelled response diagnostics")
     requests: list[httpx.Request] = []
 
-    def cancel_diagnostics(_self: ZenRowsAdapter, _response: httpx.Response) -> dict[str, object]:
+    def cancel_diagnostics(
+        _self: ZenRowsAdapter, _response: ResponseContext[object]
+    ) -> dict[str, object]:
         raise cancellation
 
     def handle(request: httpx.Request) -> httpx.Response:

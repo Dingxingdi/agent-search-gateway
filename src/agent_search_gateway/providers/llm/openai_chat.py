@@ -2,12 +2,11 @@
 
 from collections.abc import Mapping, Sequence
 
-import httpx
-
 from ...errors import ErrorCode, ExecutionFailure
 from ...models import LLMInvocation
 from ..contracts import ChatMessage
 from ..diagnostics import best_effort_diagnostics
+from ..response import ResponseContext
 from .common import ProtocolLLMClient
 
 _RESERVED_EXTRA_BODY_KEYS = frozenset({"model", "messages"})
@@ -36,9 +35,9 @@ def _payload_diagnostics(payload: object) -> Mapping[str, object]:
     return {"category": "invalid_envelope", "semantic_result": "unknown", "response_kind": "object"}
 
 
-def _response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     return _payload_diagnostics(payload)
@@ -73,7 +72,7 @@ class OpenAIChatCompletionsClient(ProtocolLLMClient):
         }
 
     def _response_diagnostics(
-        self, invocation: LLMInvocation, response: httpx.Response
+        self, invocation: LLMInvocation, response: ResponseContext[object]
     ) -> Mapping[str, object]:
         return _response_diagnostics(response)
 

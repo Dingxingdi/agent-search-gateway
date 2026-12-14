@@ -5,8 +5,6 @@ import logging
 import time
 from urllib.parse import urlencode
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ..contracts import KeywordSearchHit
@@ -17,6 +15,7 @@ from ..diagnostics import (
     safe_diagnostic_fields,
     safe_failure_reason,
 )
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     configured_string,
@@ -39,10 +38,10 @@ def _error_diagnostics(root: dict[str, object]) -> dict[str, object]:
     )
 
 
-def _response_diagnostics(response: httpx.Response) -> dict[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object]:
     """Classify known envelope fields without parsing hits or changing retry handling."""
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return safe_diagnostic_fields({"category": "decode", "semantic_result": "unknown"})
     invalid_envelope = {"category": "invalid_envelope", "semantic_result": "unknown"}

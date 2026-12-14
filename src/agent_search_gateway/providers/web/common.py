@@ -5,14 +5,13 @@ from collections.abc import Callable, Mapping
 from typing import Literal, Protocol
 from urllib.parse import urlsplit
 
-import httpx
-
 from ...errors import ErrorCode, ExecutionFailure
 from ...observability import log_event
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..http import RequestHeaders, ResponseDecoder, ResponseDiagnosticExtractor, ResponseInspector
+from ..response import ResponseContext
 
 
 class JsonRequester(Protocol):
@@ -148,14 +147,14 @@ def normalized_match(
 
 
 def json_search_response_diagnostics(
-    response: httpx.Response,
+    response: ResponseContext[object],
     *,
     results_key: str,
     include_invalid_results_kind: bool = True,
 ) -> Mapping[str, object]:
     """Classify a known JSON search envelope without affecting response handling."""
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if not isinstance(payload, dict):
@@ -249,11 +248,11 @@ def parse_fetch_with_diagnostics(
 
 
 def fetch_response_diagnostics(
-    response: httpx.Response, parse: Callable[[object], URLFetchCandidate]
+    response: ResponseContext[object], parse: Callable[[object], URLFetchCandidate]
 ) -> Mapping[str, object]:
     """Classify a JSON fetch response with the adapter's existing parser."""
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     try:

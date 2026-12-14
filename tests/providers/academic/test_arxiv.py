@@ -360,7 +360,7 @@ async def test_arxiv_maps_atom_feed_and_isolates_malformed_entry() -> None:
     [request] = executor.requests
     assert request.method == "GET"
     assert request.stage == "paper_search"
-    assert request.response_mode == "text"
+    assert request.response_mode == "xml"
     assert request.headers is None
     assert request.params == {
         "search_query": _GRAPH_TRANSFORMERS,

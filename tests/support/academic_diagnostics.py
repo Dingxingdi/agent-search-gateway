@@ -7,9 +7,10 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
 from agent_search_gateway.providers.http import HttpExecutor
+from tests.support.http import provider_response
+from tests.support.response_decoding import wire_decode_counts
 
 
 @asynccontextmanager
@@ -18,12 +19,15 @@ async def academic_response(
     *,
     payload: object = None,
     response: httpx.Response | None = None,
+    expected_decodes: int = 1,
 ) -> AsyncIterator[HttpExecutor]:
     """Exercise adapters through the production executor with a single offline response."""
     if response is None:
         response = httpx.Response(200, json=payload)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        yield HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+    async with provider_response(provider, response) as executor:
+        with wire_decode_counts(response) as counts:
+            yield executor
+    assert counts == [expected_decodes], counts
 
 
 def candidate_case(

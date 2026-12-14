@@ -158,7 +158,7 @@ All offline test commands run from the named worktree with integration disabled.
 - Read/reuse: tests/support/web_diagnostics.py; tests/support/academic_diagnostics.py; tests/support/native_llm.py; tests/providers/test_http_executor.py; tests/providers/test_bounded_http_executor.py.
 - Docs: testing spec §§2.1, 2.3, 2.5 and the provider inventory above.
 
-- [ ] **Step 1: Write the failing test and establish the oracle**
+- [x] **Step 1: Write the failing test and establish the oracle**
 
 Introduce test_standard_json_diagnostics_and_result_share_one_decode using a real HttpExecutor, native shared diagnostics and MockTransport. Construct fixture bytes before installing a spy that wraps and delegates to the real httpx.Response.json. Assert output/diagnostic fields independently and count one actual wire decode. Add the equivalent current arXiv/DBLP adapter fixture case counting ET.fromstring.
 
@@ -166,7 +166,7 @@ Capture baseline successes, malformed-body failures, status/inspector precedence
 
 Design the small benchmark's fixed workloads: Tavily Search small/large; body-bearing DeepSeek Fetch; one body-inspector Search; arXiv small/large XML; malformed accepted JSON and 429→success. Both DeepSeek operations still receive correctness coverage. The harness accepts --source-tree, --measure counts|timing|memory, --batches, --iterations and --output. It selects the requested source tree before importing any gateway module, uses actual adapters/executor, synthetic fixtures, and zero artificial retry sleeps.
 
-- [ ] **Step 2: Observe the real baseline failure**
+- [x] **Step 2: Observe the real baseline failure**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_decoding.py -k share_one_decode
@@ -174,7 +174,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_r
 
 Expected: correct native result and safe diagnostics, but assertion reports the observed duplicate actual decoder calls. Do not hardcode an invented baseline number into the report. Record failing JSON and XML examples before migrating production code.
 
-- [ ] **Step 3: Implement only test/measurement infrastructure**
+- [x] **Step 3: Implement only test/measurement infrastructure**
 
 The decoder spy delegates to the real decoder; it identifies each physical attempt and filters only the body under test. Separate fixture generation, nested JSON, custom codecs and DEBUG security projection from the count. Recording*Executor is not used to prove decoding.
 
@@ -194,7 +194,7 @@ uv run --extra mcp python scripts/benchmark_response_decoding.py --source-tree "
 
 Record the absolute evidence directory and interpreter/dependency versions for Task 15. The script being measured is the same harness for both trees; its production imports must resolve to the selected tree.
 
-- [ ] **Step 4: Verify the oracle and harness**
+- [x] **Step 4: Verify the oracle and harness**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_benchmark_response_decoding.py
@@ -203,7 +203,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_h
 
 Expected: baseline regression/harness checks pass. The new optimization assertions remain documented red until Task 3; do not commit a misleading passing expectation of duplicate parsing or claim this checkpoint is implementation completion.
 
-- [ ] **Step 5: Refactor test support without changing the oracle**
+- [x] **Step 5: Refactor test support without changing the oracle**
 
 Keep instrumentation small and shared, fixture bytes deterministic and transcripts safe. Verify the source-tree selector is effective. Carry the red optimization tests into Tasks 2–3; the first HTTP implementation commit is made only after they and the full affected suite pass.
 
@@ -216,13 +216,13 @@ Keep instrumentation small and shared, fixture bytes deterministic and transcrip
 - Read: src/agent_search_gateway/providers/http.py; src/agent_search_gateway/providers/web/brightdata.py.
 - Docs: architecture §§3, 6; error-handling §§2.1–2.4; H03–H06, H11–H12, H25.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Test the internal view directly with a real HTTPX response and a real-decoder delegate: two payload demands return the identical dict/root and execute one decode; JSON null and all falsey values remain VALUE, not UNDECODED; two accesses to a failing decode raise the original ordinary exception object once decoded. A CancelledError or other BaseException is not stored.
 
 The initial missing internal class is an explicit assertion inside the test before importing it, not an unhandled collection import error. Once the class exists, every subsequent cycle targets observable slot behavior. Test two contexts around the same raw response to prove their slots are independent, and check repr does not include body, headers, payload or exception text.
 
-- [ ] **Step 2: Run to verify the intended red assertion**
+- [x] **Step 2: Run to verify the intended red assertion**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_context.py
@@ -230,7 +230,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_r
 
 Expected: missing context contract, duplicate delegate calls, or missing value/error reuse, as appropriate for the current cycle; no syntax/fixture errors.
 
-- [ ] **Step 3: Implement the minimal internal view**
+- [x] **Step 3: Implement the minimal internal view**
 
 Use Python 3.11-compatible Generic/TypeVar syntax, not class ResponseContext[T] syntax requiring newer Python. Fix these names/types for subsequent tasks:
 
@@ -253,7 +253,7 @@ A metadata-only context for a custom codec has no standard decoder. Accidental p
 
 No HTTP callback is switched in this task. No new XML use is introduced until Task 3, keeping this focused unit independently testable.
 
-- [ ] **Step 4: Verify the new context and existing boundary**
+- [x] **Step 4: Verify the new context and existing boundary**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_context.py tests/providers/test_http_executor.py tests/providers/test_bounded_http_executor.py
@@ -262,7 +262,7 @@ uv run --extra mcp mypy src/agent_search_gateway/providers/response.py
 
 Expected: context behavior and old production paths pass. Task 1 optimization integration tests remain red until the atomic switch.
 
-- [ ] **Step 5: Refactor while green**
+- [x] **Step 5: Refactor while green**
 
 Keep response.py limited to metadata and decode lifetime. Retry, logging, HTTP status decisions and provider classification stay in their existing owners. Rerun the context suite after any cleanup; do not add provider caches, a generic codec registry or a raw-response compatibility shim.
 
@@ -277,7 +277,7 @@ Keep response.py limited to metadata and decode lifetime. Retry, logging, HTTP s
 - Test: tests/providers/test_response_decoding.py; tests/providers/test_provider_response_decoding.py; all tests/providers/ and the existing provider observability suites.
 - Docs: architecture HTTP/provider sections; error-handling §2; testing H01–H25, complete provider inventory and D01–D09.
 
-- [ ] **Step 1: Write the failing integration tests**
+- [x] **Step 1: Write the failing integration tests**
 
 Extend Task 1's real-executor tests to cover inspector → diagnostics → normal consumer identity, each falsey JSON value, and one complete native fixture per inventory wire path. Expectations come from existing native fixtures/tests, not from calling the production mapper to generate expected output.
 
@@ -285,7 +285,7 @@ Exercise both Baidu Qianfan branches and both Zhihu branches as distinct physica
 
 Before each family is changed, add the specific native regression assertions: method/endpoint/body, ordered output, candidate tolerance, safe event fields, exception/cause and physical/protocol/member attempt counts. Read any native parser called by diagnostics and confirm it does not mutate the shared object.
 
-- [ ] **Step 2: Run and observe duplicate decoding**
+- [x] **Step 2: Run and observe duplicate decoding**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_decoding.py tests/providers/test_provider_response_decoding.py
@@ -293,7 +293,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_r
 
 Expected on the baseline: optimization assertions fail with duplicate actual wire parsing; pre-existing native assertions pass. Status-only and plain-text zero-decode assertions may already pass and remain regression evidence.
 
-- [ ] **Step 3: Perform the coherent interface migration**
+- [x] **Step 3: Perform the coherent interface migration**
 
 Lock these internal contracts:
 
@@ -358,7 +358,7 @@ Migrate helpers and consumers in this coordinated sequence, keeping the change u
 
 Do not alter Search's request for content, provider validation, retries, result admission, nested string JSON, Antigravity stdout parsing, or the DEBUG redaction scanner.
 
-- [ ] **Step 4: Verify the complete boundary and affected suites**
+- [x] **Step 4: Verify the complete boundary and affected suites**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_context.py tests/providers/test_response_decoding.py tests/providers/test_provider_response_decoding.py
@@ -368,7 +368,7 @@ uv run --extra mcp mypy src tests scripts
 
 Expected: one actual decode per demanded standard representation and physical attempt; original native outputs/errors/diagnostics; zero default JSON decoding in custom/text paths; no callback typing failures. This is the first complete green checkpoint for Tasks 1–3.
 
-- [ ] **Step 5: Refactor and commit the coherent HTTP change**
+- [x] **Step 5: Refactor and commit the coherent HTTP change**
 
 Remove now-unused raw-response imports and duplicate syntax parsing. Keep provider business validation separate from standard syntax decoding. Re-run affected tests after cleanup. Commit all coupled HTTP context/executor/helper/provider/fake changes together once green; never leave a provider subset behind a new global contract.
 
@@ -1267,6 +1267,56 @@ The validation above checks the plan as a document. No production implementation
 
 ## Implementation acceptance record
 
-Status: pending execution. No application tests, benchmarks, live provider operations, isolated installation, CI run or production publication have been completed by creating this plan.
+Status: executing. Tasks 1–3 complete; Task 4 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
 
-When executing, replace this status with actual per-task results, commands, counts, commit ids and external blockers. Do not mark a task complete solely because its planned command or expected output is written above.
+### Task 1 — baseline and measurement infrastructure
+
+Completed on 2026-12-14. The five planned support/test/benchmark files are implemented and self-reviewed. The intended one-decode assertions fail on the baseline for Tavily, arXiv, DBLP, DeepSeek Search and DeepSeek Fetch: each actually decodes twice while native output and safe diagnostic assertions pass. These five optimization assertions remain intentionally red until Task 3; they are not a claimed green implementation checkpoint.
+
+Executed from this worktree:
+
+- `uv sync --locked --all-groups --extra mcp`: passed; Python 3.12.3, HTTPX 0.28.1.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_decoding.py -k share_one_decode` and the matching `test_provider_response_decoding.py -k share_one_decode --tb=line`: five intended red count assertions in total.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_benchmark_response_decoding.py`: 7 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_http_executor.py tests/providers/test_bounded_http_executor.py tests/observability/test_provider_diagnostics.py tests/observability/test_provider_event_logging.py`: 489 passed.
+- Targeted `ruff check`, `ruff format --check --diff` and strict `mypy` on all five new files: passed.
+
+The immutable base archive and three safe aggregate measurement files are in `/home/agent/agent-search-gateway/.worktrees/design-performance-distribution-20261213/.performance-distribution-hLWve2`. The same benchmark ran with `--source-tree <evidence>/base --measure counts|timing|memory`; timing and memory each used `--batches 5 --iterations 200`, after 10 warmups per workload. It checks independently expected native results, requests, retry delays and safe DEBUG/WARNING event transcripts before measuring. Timing/memory runs have no decode spy and DEBUG is disabled. No real provider requests were made.
+
+| Workload | Response bytes | Decodes per attempt | Median microseconds/op | Population SD microseconds | Median traced peak bytes/batch | Peak SD bytes |
+|---|---:|---|---:|---:|---:|---:|
+| tavily_small | 165 | 2 | 176.06 | 4.38 | 236387 | 1667 |
+| tavily_large | 7703 | 2 | 381.20 | 4.54 | 243080 | 504 |
+| arxiv_small | 205 | 2 | 298.96 | 6.68 | 282712 | 2702 |
+| arxiv_large | 7849 | 2 | 1226.06 | 70.36 | 476891 | 1831 |
+| deepseek_fetch | 79887 | 2 | 423.10 | 4.52 | 390150 | 630 |
+| keenable_inspector | 66 | 3 | 179.25 | 2.98 | 235137 | 516 |
+| malformed_json | 11 | 2 | 185.00 | 2.34 | 245055 | 368 |
+| retry_429 | 14, 165 | 1, 2 | 376.13 | 2.79 | 294162 | 350 |
+
+These offline measurements include response construction, executor and adapter work; they do not establish network speedup. Wire counts exclude fixture construction, nested JSON, custom codecs and the independent preview security scanner. No application production code is changed by Task 1.
+
+### Task 2 — attempt-local response context
+
+Completed and self-reviewed. Added `providers/response.py` and `test_response_context.py` only; no callback migration yet. Real JSON/XML delegates verify one decode and object identity, all falsey JSON values including null, original ordinary exception identity, BaseException/cancellation non-caching, independent contexts for the same raw response, case/repeated-header behavior, zero metadata decodes, unread-stream zero consumption, custom-mode guard, read-only interface and safe repr.
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_context.py tests/providers/test_http_executor.py tests/providers/test_bounded_http_executor.py`: 257 passed (20 context, 237 existing).
+- `uv run --extra mcp mypy src/agent_search_gateway/providers/response.py tests/providers/test_response_context.py`: passed, 2 files.
+- Targeted Ruff check and format --check for those files: passed.
+- Intended RED assertions were observed before the corresponding minimal implementation; Task 1's five integration count assertions remain for Task 3.
+
+The context constructor is keyword-only: status_code, is_success, HTTPX headers, buffered_body_size callback returning int or None, and optional decoder. None size means unavailable, not empty; decoder=None exposes metadata only.
+
+### Task 3 — coherent executor and provider migration
+
+Completed and self-reviewed. Fresh per-attempt contexts now span the private response boundary. Standard JSON/XML is shared by inspectors, diagnostics and the accepted consumer. Text keeps its previous semantics; Decodo and You.com MCP retain raw custom decoding only after HTTP acceptance. Native XML envelope/error mapping, exact custom diagnostic deferral, transport-field precedence, retries, callback eligibility and privacy are preserved. A parent review of the executor and arXiv/DBLP diff found no concrete contract deviation.
+
+The initial 84-case RED matrix had 70 count-only failures: 46 with [2], 16 with [3], and 8 with [2,2], against one decode per demanded attempt. Fourteen status/custom guard cases already passed. Native requests, values and diagnostics stayed independently asserted. The complete migrated inventory covers 29 Web Search capabilities, 17 JSON Fetch capabilities, six text Fetch capabilities, custom Decodo Fetch, four additional You.com MCP JSON/SSE operation cases, five Academic JSON providers, both XML providers, Unpaywall and four LLM envelopes. Shared helpers extend the existing native candidate/error tests without replacing their expected values.
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/test_response_context.py tests/providers/test_response_decoding.py tests/providers/test_provider_response_decoding.py`: 97 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers tests/observability/test_provider_diagnostics.py tests/observability/test_provider_event_logging.py`: 3728 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/scripts/test_benchmark_response_decoding.py`: 7 passed; unchanged baseline native/request/event oracle accepts the migrated tree.
+- `uv run --extra mcp mypy src tests scripts`: passed, 320 files.
+- Targeted Ruff lint and format --check: passed on the 60 Task 3 files.
+
+No ordinary callback retains raw wire parsing and the audited native parsers do not mutate shared payload/root objects. Task 4 owns additional dedicated failure/privacy/inventory drift assertions. The Task 1 baseline measurements remain unchanged for final comparison.

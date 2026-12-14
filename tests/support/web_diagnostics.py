@@ -9,7 +9,6 @@ import httpx
 import pytest
 
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import (
     DiagnosticText,
     KeyValueFormatter,
@@ -19,6 +18,8 @@ from agent_search_gateway.observability import (
 from agent_search_gateway.providers.contracts import URLFetchCandidate, URLFetchProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.http import provider_response
+from tests.support.response_decoding import wire_decode_counts
 
 FetchAdapterFactory = Callable[[HttpExecutor], URLFetchProvider]
 
@@ -31,10 +32,8 @@ async def _diagnostic_adapter(
     response: httpx.Response,
 ) -> AsyncIterator[URLFetchProvider]:
     caplog.set_level(logging.DEBUG)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        yield make_adapter(
-            HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider_name)
-        )
+    async with provider_response(provider_name, response) as executor:
+        yield make_adapter(executor)
 
 
 def assert_safe_response_diagnostic(
@@ -74,16 +73,17 @@ async def assert_text_fetch_diagnostics(
             "x-brd-error-code": "captcha",
         },
     )
-    async with _diagnostic_adapter(caplog, provider_name, make_adapter, response) as adapter:
-        target = normalize_url("https://example.com/page?key=PRIVATE_QUERY")
-        if semantic == "success":
-            assert await adapter.fetch(target) == URLFetchCandidate(body, body)
-        else:
-            with pytest.raises(ExecutionFailure) as caught:
-                await adapter.fetch(target)
-            expected = "page body is empty" if semantic == "empty" else "HTTP status 403"
-            assert caught.value.message == f"{provider_name}/fetch: {expected}"
-            assert caught.value.diagnostics["semantic_result"] == semantic
+    with wire_decode_counts(response) as counts:
+        async with _diagnostic_adapter(caplog, provider_name, make_adapter, response) as adapter:
+            target = normalize_url("https://example.com/page?key=PRIVATE_QUERY")
+            if semantic == "success":
+                assert await adapter.fetch(target) == URLFetchCandidate(body, body)
+            else:
+                with pytest.raises(ExecutionFailure) as caught:
+                    await adapter.fetch(target)
+                expected = "page body is empty" if semantic == "empty" else "HTTP status 403"
+                assert caught.value.message == f"{provider_name}/fetch: {expected}"
+                assert caught.value.diagnostics["semantic_result"] == semantic
     diagnostic, _ = assert_safe_response_diagnostic(caplog, semantic)
     assert diagnostic["response_kind"] == "text"
     assert diagnostic["http_status"] == status
@@ -91,6 +91,7 @@ async def assert_text_fetch_diagnostics(
     assert diagnostic["content_type"] == "text/markdown"
     assert "upstream_message" not in diagnostic
     assert "upstream_code" not in diagnostic
+    assert counts == [0]
 
 
 async def assert_json_fetch_diagnostics(
@@ -104,18 +105,19 @@ async def assert_json_fetch_diagnostics(
     check_provider_response_category: bool = False,
 ) -> None:
     response = httpx.Response(200, json=payload)
-    async with _diagnostic_adapter(caplog, provider_name, make_adapter, response) as adapter:
-        target = normalize_url("https://example.com/page?key=PRIVATE_QUERY")
-        if message is None:
-            assert (await adapter.fetch(target)).content == "PRIVATE_BODY"
-        else:
-            with pytest.raises(ExecutionFailure) as caught:
-                await adapter.fetch(target)
-            assert caught.value.message == f"{provider_name}/fetch: {message}"
-            if semantic == "error":
-                selected = caught.value.diagnostics["upstream_message"]
-                assert isinstance(selected, DiagnosticText)
-                assert selected.text == "target blocked"
+    with wire_decode_counts(response) as counts:
+        async with _diagnostic_adapter(caplog, provider_name, make_adapter, response) as adapter:
+            target = normalize_url("https://example.com/page?key=PRIVATE_QUERY")
+            if message is None:
+                assert (await adapter.fetch(target)).content == "PRIVATE_BODY"
+            else:
+                with pytest.raises(ExecutionFailure) as caught:
+                    await adapter.fetch(target)
+                assert caught.value.message == f"{provider_name}/fetch: {message}"
+                if semantic == "error":
+                    selected = caught.value.diagnostics["upstream_message"]
+                    assert isinstance(selected, DiagnosticText)
+                    assert selected.text == "target blocked"
     diagnostic, rendered = assert_safe_response_diagnostic(caplog, semantic)
     if semantic == "error":
         if check_provider_response_category:
@@ -123,3 +125,4 @@ async def assert_json_fetch_diagnostics(
         assert 'upstream_message="target blocked"' in rendered
     else:
         assert "target blocked" not in rendered
+    assert counts == [1]

@@ -6,6 +6,7 @@ import logging
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
+from typing import cast
 
 import httpx
 
@@ -14,6 +15,7 @@ from ...errors import ProtocolFailure
 from ...observability import log_event
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
+from ..response import ResponseContext
 from .common import AcademicHttpExecutor, parse_iso_date, protocol_failure, reject_item
 
 _ATOM = "http://www.w3.org/2005/Atom"
@@ -71,19 +73,19 @@ def _compile_query(query: str, fields: tuple[str, ...]) -> str:
     return " AND ".join(groups)
 
 
-def _parse_response(body: str) -> ET.Element:
-    try:
-        root = ET.fromstring(body)
-    except ET.ParseError as exc:
-        raise protocol_failure(
-            "arxiv",
-            "response was not valid Atom XML",
-            diagnostics={
-                "category": "decode",
-                "semantic_result": "unknown",
-                "response_kind": "unknown",
-            },
-        ) from exc
+def _xml_decode_failure() -> ProtocolFailure:
+    return protocol_failure(
+        "arxiv",
+        "response was not valid Atom XML",
+        diagnostics={
+            "category": "decode",
+            "semantic_result": "unknown",
+            "response_kind": "unknown",
+        },
+    )
+
+
+def _validate_response_root(root: ET.Element) -> None:
     if root.tag != f"{{{_ATOM}}}feed":
         raise protocol_failure(
             "arxiv",
@@ -94,12 +96,13 @@ def _parse_response(body: str) -> ET.Element:
                 "response_kind": "xml",
             },
         )
-    return root
 
 
-def _response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        _parse_response(response.text)
+        _validate_response_root(cast(ET.Element, response.payload))
+    except ET.ParseError:
+        return _xml_decode_failure().diagnostics
     except ProtocolFailure as exc:
         return exc.diagnostics
     return {"semantic_result": "success", "response_kind": "xml"}
@@ -127,7 +130,7 @@ class ArxivProvider:
 
     async def search(self, query: str) -> list[PaperSearchHit]:
         try:
-            body = await self._executor.request_text(
+            root = await self._executor.request_xml(
                 "GET",
                 self._api_url,
                 stage="paper_search",
@@ -141,7 +144,9 @@ class ArxivProvider:
             )
         except httpx.InvalidURL:
             raise protocol_failure("arxiv", "request URL could not be constructed") from None
-        root = _parse_response(body)
+        except ET.ParseError as exc:
+            raise _xml_decode_failure() from exc
+        _validate_response_root(root)
         entries = root.findall(f"{{{_ATOM}}}entry")
         counts = CandidateCounts(len(entries))
         hits: list[PaperSearchHit] = []

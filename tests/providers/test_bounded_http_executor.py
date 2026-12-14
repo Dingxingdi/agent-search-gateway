@@ -9,6 +9,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFai
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
@@ -106,7 +107,7 @@ async def test_partial_read_diagnostic_survives_successful_retry(
         calls.append("decode")
         return response.json()
 
-    def diagnostics(response: httpx.Response) -> dict[str, object]:
+    def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
         calls.append("diagnostics")
         return {"semantic_result": "success"}
 
@@ -787,7 +788,7 @@ async def test_custom_decoder_emits_one_post_decode_diagnostic(outcome: str) -> 
             )
         return result
 
-    def diagnostics(response: httpx.Response) -> dict[str, object]:
+    def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
         order.append("diagnostics")
         return {
             "semantic_result": "success",

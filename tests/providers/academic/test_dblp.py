@@ -34,7 +34,7 @@ async def test_dblp_maps_publication_xml_and_uses_stable_key() -> None:
     request = executor.requests[0]
     assert request.method == "GET"
     assert request.url == "https://dblp.org/search/publ/api"
-    assert request.response_mode == "text"
+    assert request.response_mode == "xml"
     assert request.params == {"q": "structured search", "format": "xml", "h": 10}
 
 

@@ -6,11 +6,12 @@ import math
 import random
 import re
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from datetime import UTC
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Literal, cast
 
 import httpx
 
@@ -34,6 +35,7 @@ from .diagnostics import (
     diagnostic_fields_from_failure,
     safe_diagnostic_fields,
 )
+from .response import ResponseContext
 
 
 def is_retryable_http_status(status_code: int) -> bool:
@@ -128,12 +130,41 @@ class ProviderResponseFailure(ExecutionFailure):
 
 RequestHeaders = Mapping[str, str] | Callable[[], Mapping[str, str]]
 ResponseDecoder = Callable[[httpx.Response], object]
-ResponseInspector = Callable[[httpx.Response], ProviderResponseFailure | None]
-ResponseDiagnosticExtractor = Callable[[httpx.Response], Mapping[str, object]]
+ResponseInspector = Callable[[ResponseContext[object]], ProviderResponseFailure | None]
+ResponseDiagnosticExtractor = Callable[[ResponseContext[object]], Mapping[str, object]]
+
+_ResponseMode = Literal["json", "xml", "text", "custom"]
+
+
+def _standard_decoder(response: httpx.Response, mode: _ResponseMode) -> Callable[[], object] | None:
+    if mode == "json":
+        return response.json
+    if mode == "xml":
+        return lambda: ET.fromstring(response.text)
+    if mode == "text":
+        return lambda: response.text
+    return None
+
+
+def _text_diagnostics(
+    response: httpx.Response,
+    response_context: ResponseContext[object],
+    extract: ResponseDiagnosticExtractor | None,
+) -> Mapping[str, object]:
+    # XML retains the same HTTP/text defaults before its provider-specific overlay.
+    fields: dict[str, object] = {
+        "response_kind": "text",
+        "semantic_result": (
+            "error" if not response.is_success else "success" if response.text.strip() else "empty"
+        ),
+    }
+    if extract is not None:
+        fields.update(best_effort_diagnostics(lambda: extract(response_context)))
+    return fields
 
 
 class HttpExecutor:
-    """Execute JSON or text HTTP requests with one retry and logging policy."""
+    """Execute JSON, XML or text HTTP requests with one retry and logging policy."""
 
     def __init__(
         self,
@@ -191,7 +222,13 @@ class HttpExecutor:
         a supplied transport or hook before the executor receives the response cannot
         be undone. This is not an unconditional memory bound on injected client code.
         """
-        response, attempt, attempt_started, diagnostics = await self._request_response(
+        (
+            response,
+            response_context,
+            attempt,
+            attempt_started,
+            diagnostics,
+        ) = await self._request_response(
             method,
             url,
             stage=stage,
@@ -203,14 +240,14 @@ class HttpExecutor:
             max_response_bytes=max_response_bytes,
             preview_bodies=preview_bodies,
             inherit_client_defaults=inherit_client_defaults,
-            defer_diagnostic=response_decoder is not None,
+            mode="custom" if response_decoder is not None else "json",
             response_inspector=response_inspector,
             response_diagnostics=response_diagnostics,
         )
         failure: ExecutionFailure | None
         try:
             if response_decoder is None:
-                return response.json()
+                return response_context.payload
             decoded = response_decoder(response)
         except ValueError as exc:
             failure = ProtocolFailure(
@@ -227,7 +264,7 @@ class HttpExecutor:
         endpoint = http_endpoint_for_log(url)
         if response_decoder is not None:
             fields = (
-                best_effort_diagnostics(lambda: response_diagnostics(response))
+                best_effort_diagnostics(lambda: response_diagnostics(response_context))
                 if response_diagnostics is not None
                 else {}
             )
@@ -276,22 +313,7 @@ class HttpExecutor:
         protocol_attempt: int | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
     ) -> str:
-        def text_diagnostics(response: httpx.Response) -> Mapping[str, object]:
-            fields: dict[str, object] = {
-                "response_kind": "text",
-                "semantic_result": (
-                    "error"
-                    if not response.is_success
-                    else "success"
-                    if response.text.strip()
-                    else "empty"
-                ),
-            }
-            if response_diagnostics is not None:
-                fields.update(best_effort_diagnostics(lambda: response_diagnostics(response)))
-            return fields
-
-        response, _, _, _ = await self._request_response(
+        _, response_context, _, _, _ = await self._request_response(
             method,
             url,
             stage=stage,
@@ -300,9 +322,37 @@ class HttpExecutor:
             json_body=json_body,
             prepared_body=prepared_body,
             protocol_attempt=protocol_attempt,
-            response_diagnostics=text_diagnostics,
+            mode="text",
+            response_diagnostics=response_diagnostics,
         )
-        return response.text
+        return cast(str, response_context.payload)
+
+    async def request_xml(
+        self,
+        method: str,
+        url: str,
+        *,
+        stage: str,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, object] | None = None,
+        json_body: object | None = None,
+        prepared_body: PreparedInput | None = None,
+        protocol_attempt: int | None = None,
+        response_diagnostics: ResponseDiagnosticExtractor | None = None,
+    ) -> ET.Element:
+        _, response_context, _, _, _ = await self._request_response(
+            method,
+            url,
+            stage=stage,
+            headers=headers,
+            params=params,
+            json_body=json_body,
+            prepared_body=prepared_body,
+            protocol_attempt=protocol_attempt,
+            mode="xml",
+            response_diagnostics=response_diagnostics,
+        )
+        return cast(ET.Element, response_context.payload)
 
     async def _request_response(
         self,
@@ -310,6 +360,7 @@ class HttpExecutor:
         url: str,
         *,
         stage: str,
+        mode: _ResponseMode,
         headers: RequestHeaders | None,
         params: Mapping[str, Any] | None,
         json_body: object | None,
@@ -320,8 +371,8 @@ class HttpExecutor:
         max_response_bytes: int | None = None,
         preview_bodies: bool = True,
         inherit_client_defaults: bool = True,
-        defer_diagnostic: bool = False,
-    ) -> tuple[httpx.Response, int, float, dict[str, object]]:
+    ) -> tuple[httpx.Response, ResponseContext[object], int, float, dict[str, object]]:
+        defer_diagnostic = mode == "custom"
         if max_response_bytes is not None and (
             type(max_response_bytes) is not int or max_response_bytes <= 0
         ):
@@ -404,7 +455,7 @@ class HttpExecutor:
                 exc_info=False,
             )
 
-        async def operation() -> httpx.Response:
+        async def operation() -> tuple[httpx.Response, ResponseContext[object]]:
             nonlocal attempt_started, response_fields
             timeout = self._retry_policy.request_timeout_seconds
             build_request = self._client.build_request if inherit_client_defaults else httpx.Request
@@ -582,19 +633,32 @@ class HttpExecutor:
                     diagnostics=response_fields,
                 )
                 raise read_failure
+            response_context = ResponseContext[object](
+                status_code=response.status_code,
+                is_success=response.is_success,
+                headers=response.headers,
+                buffered_body_size=lambda: received_bytes if body_complete else None,
+                decode=_standard_decoder(response, mode) if body_complete else None,
+            )
             failure: ProviderResponseFailure | None = None
             try:
                 if response_inspector is not None and (
                     max_response_bytes is None or response.is_success
                 ):
-                    failure = response_inspector(response)
+                    failure = response_inspector(response_context)
             finally:
                 if not (defer_diagnostic and response.is_success and failure is None):
                     extracted: dict[str, object] = {}
                     try:
-                        if response_diagnostics is not None:
+                        if mode in ("text", "xml"):
                             extracted = best_effort_diagnostics(
-                                lambda: response_diagnostics(response)
+                                lambda: _text_diagnostics(
+                                    response, response_context, response_diagnostics
+                                )
+                            )
+                        elif response_diagnostics is not None:
+                            extracted = best_effort_diagnostics(
+                                lambda: response_diagnostics(response_context)
                             )
                     finally:
                         inspector_fields = (
@@ -631,10 +695,10 @@ class HttpExecutor:
                     response_fields,
                     _parse_retry_after(response.headers.get("Retry-After"), now=time.time()),
                 )
-            return response
+            return response, response_context
 
         try:
-            response = await retry_async(
+            response, response_context = await retry_async(
                 self._retry_policy,
                 operation,
                 is_retryable=self._is_retryable,
@@ -701,7 +765,7 @@ class HttpExecutor:
                 diagnostics=response_fields,
             )
             raise self._status_failure(stage, response.status_code, response_fields)
-        return response, attempt, attempt_started, response_fields
+        return response, response_context, attempt, attempt_started, response_fields
 
     async def _read_bounded_response(
         self, response: httpx.Response, limit: int, stage: str, deadline: float

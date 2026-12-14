@@ -11,6 +11,7 @@ from ...observability import SecretValue
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import safe_diagnostic_fields
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     failure,
@@ -94,9 +95,11 @@ class ApifyAdapter:
             }
             raise
 
-    def _search_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+    def _search_response_diagnostics(
+        self, response: ResponseContext[object]
+    ) -> Mapping[str, object]:
         try:
-            self._search_results(response.json())
+            self._search_results(response.payload)
         except ValueError:
             return {"category": "decode", "semantic_result": "unknown"}
         except ExecutionFailure as exc:
