@@ -313,32 +313,33 @@ def _verify_output(
             ):
                 raise ValueError
             pairs: list[tuple[str, str]] = []
-            for line in path.read_text(encoding="utf-8").splitlines():
-                row = json.loads(line, object_pairs_hook=_unique_object)
-                if (
-                    not isinstance(row, dict)
-                    or set(row) != {"url", "abstract"}
-                    or not all(isinstance(value, str) for value in row.values())
-                    or not row["abstract"].strip()
-                ):
-                    raise ValueError
-                normalized = normalize_url(row["url"])
-                if str(normalized) != row["url"]:
-                    raise ValueError
-                identity = _digest(row["url"])
-                pairs.append((identity, _pair_digest(row["url"], row["abstract"])))
-                record = store.get(normalized)
-                body = probe.search_bodies.get(identity)
-                expected_status = URLStatus.NEED_JUDGE if body else URLStatus.NEED_FETCH
-                if (
-                    record is None
-                    or record.url != normalized
-                    or record.abstract != row["abstract"]
-                    or record.status is not expected_status
-                    or record.content != ""
-                    or (_body(record.raw_content) != body if body else record.raw_content != "")
-                ):
-                    raise ValueError
+            with path.open("r", encoding="utf-8", newline="\n") as result_file:
+                for line in result_file:
+                    row = json.loads(line, object_pairs_hook=_unique_object)
+                    if (
+                        not isinstance(row, dict)
+                        or set(row) != {"url", "abstract"}
+                        or not all(isinstance(value, str) for value in row.values())
+                        or not row["abstract"].strip()
+                    ):
+                        raise ValueError
+                    normalized = normalize_url(row["url"])
+                    if str(normalized) != row["url"]:
+                        raise ValueError
+                    identity = _digest(row["url"])
+                    pairs.append((identity, _pair_digest(row["url"], row["abstract"])))
+                    record = store.get(normalized)
+                    body = probe.search_bodies.get(identity)
+                    expected_status = URLStatus.NEED_JUDGE if body else URLStatus.NEED_FETCH
+                    if (
+                        record is None
+                        or record.url != normalized
+                        or record.abstract != row["abstract"]
+                        or record.status is not expected_status
+                        or record.content != ""
+                        or (_body(record.raw_content) != body if body else record.raw_content != "")
+                    ):
+                        raise ValueError
             if not pairs or pairs != list(probe.search_pairs.items()):
                 raise ValueError
         except (OSError, ValueError, TypeError, KeyError, InputFailure, RecursionError):
@@ -415,6 +416,11 @@ def _resolved(stage: str, key: str) -> ResolvedConfig:
     return resolve_config(raw, build_default_registry(), {_KEY_ENV: key, "TEST_LLM": "fixture"})
 
 
+def _phase_timeout(_phase: str, deadline: float) -> asyncio.Timeout:
+    """Expose phase scopes so offline tests can expire them after setup completes."""
+    return asyncio.timeout_at(deadline)
+
+
 async def _run_case(
     stage: str,
     env: Mapping[str, str],
@@ -423,6 +429,7 @@ async def _run_case(
     *,
     transport: httpx.MockTransport | None = None,
     budget: float = _BUDGET,
+    monotonic: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Run one native operation; injected transport is offline simulation only.
 
@@ -439,11 +446,14 @@ async def _run_case(
     stdout, stderr = io.StringIO(), io.StringIO()
     category, phase = "unverified", "setup"
     close_failed = close_overdue = daemon_entered = daemon_finished = False
-    deadline = asyncio.get_running_loop().time() + budget
+    clock = monotonic or asyncio.get_running_loop().time
+    deadline = clock() + budget
     work_deadline = deadline - min(5.0, budget * 0.2)
     stop_deadline = deadline - min(1.0, budget * 0.1)
     setup_deadline = min(deadline - budget * 0.75, work_deadline)
-    simulated = transport is not None or client_factory is not httpx.AsyncClient
+    simulated = (
+        transport is not None or client_factory is not httpx.AsyncClient or monotonic is not None
+    )
     key = env.get(_KEY_ENV, "")
 
     def cleanup_record() -> _Cleanup:
@@ -550,8 +560,8 @@ async def _run_case(
 
         try:
             try:
-                async with asyncio.timeout_at(deadline), AsyncExitStack() as lifecycle:
-                    async with asyncio.timeout_at(setup_deadline):
+                async with _phase_timeout("total", deadline), AsyncExitStack() as lifecycle:
+                    async with _phase_timeout("setup", setup_deadline):
                         runtime = await Runtime.build(
                             _resolved(stage, key), paths, http_client_factory=factory
                         )
@@ -567,7 +577,7 @@ async def _run_case(
                         )
                         daemon_entered = True
                     phase = "request"
-                    async with asyncio.timeout_at(work_deadline):
+                    async with _phase_timeout("request", work_deadline):
                         if stage == "fetch":
                             for name in ("judge", "safety"):
                                 lifecycle.enter_context(
@@ -605,6 +615,8 @@ async def _run_case(
         except Exception as error:
             if _timed_out(error):
                 category = f"{phase}_timeout"
+                if phase == "cleanup":
+                    cleanup_timeout()
             else:
                 outcome = probe.upstream_outcome()
                 category = (
@@ -627,7 +639,7 @@ async def _run_case(
                     cleanup_record(),
                 )
                 # Synchronous output validation can outlast the exited timeout context.
-                if asyncio.get_running_loop().time() >= deadline:
+                if clock() >= deadline:
                     raise _Rejected("verification_timeout")
                 accepted = count
                 category = "verified"

@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import runpy
-import time
 from collections.abc import AsyncIterator
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -16,8 +15,9 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from agent_search_gateway.models import URLStatus
+from agent_search_gateway.models import SearchRecord, URLStatus
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
@@ -103,6 +103,20 @@ async def _synthetic(
         store.mark_ready(target)
         stdout = _MARKDOWN
     return probe, paths, store, stdout
+
+
+@pytest.fixture
+def phase_timeouts(monkeypatch: pytest.MonkeyPatch) -> dict[str, asyncio.Timeout]:
+    scopes: dict[str, asyncio.Timeout] = {}
+    original = live._phase_timeout
+
+    def capture(phase: str, deadline: float) -> asyncio.Timeout:
+        scope = original(phase, deadline)
+        scopes[phase] = scope
+        return scope
+
+    monkeypatch.setattr(live, "_phase_timeout", capture)
+    return scopes
 
 
 def test_missing_native_dispatch_cannot_be_positive_evidence() -> None:
@@ -422,6 +436,22 @@ async def test_synthetic_positive_final_records(stage: str, tmp_path: Path) -> N
     assert _verify_final(probe, paths, store, 0, stdout, "", 1, _CLEANUP) == 1
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029"], ids=["line", "paragraph"])
+async def test_result_writer_preserves_unicode_line_separators(
+    separator: str, tmp_path: Path
+) -> None:
+    paths, store = _paths(tmp_path), URLStore()
+    target = normalize_url(_TARGET)
+    abstract = f"First paragraph{separator}Second paragraph"
+    probe = await _observed("search", {"results": [{"url": _TARGET, "summary": abstract}]})
+    store.admit(target, abstract)
+    path = ResultWriter(paths.results_dir).write_results(
+        "keyword", [SearchRecord(target, abstract)], request_id="a1b2c3d4"
+    )
+    assert separator in path.read_text(encoding="utf-8")
+    assert _verify_final(probe, paths, store, 0, f"{path}\n", "", 1, _CLEANUP) == 1
+
+
 async def test_synthetic_natural_search_body_may_remain_need_judge(tmp_path: Path) -> None:
     probe, paths, store, stdout = await _synthetic("search", tmp_path, search_body=_MARKDOWN)
     record = store.get(normalize_url(_TARGET))
@@ -457,7 +487,7 @@ async def test_search_validates_actual_result_file_and_store(mutation: str, tmp_
     line = path.read_text(encoding="utf-8")
     if mutation in {"outside", "wrong_name", "invalid_request_id"}:
         destination = (
-            tmp_path / "keyword-outside.jsonl"
+            tmp_path / path.name
             if mutation == "outside"
             else paths.results_dir
             / (
@@ -484,7 +514,10 @@ async def test_search_validates_actual_result_file_and_store(mutation: str, tmp_
             encoding="utf-8",
         )
     elif mutation == "duplicate_field":
-        path.write_text(line.rstrip()[:-1] + ',"abstract":"other"}\n', encoding="utf-8")
+        path.write_text(
+            line.rstrip()[:-1] + ',"abstract":' + json.dumps(_ABSTRACT) + "}\n",
+            encoding="utf-8",
+        )
     elif mutation in {"blank", "fabricated_pair", "fabricated_url"}:
         url = "https://fabricated.example.test/" if mutation == "fabricated_url" else _TARGET
         abstract = " " if mutation == "blank" else "Fabricated pair"
@@ -689,6 +722,22 @@ async def test_missing_key_fails_before_constructing_runtime(
     assert report["commands"] == 0 and report["attempts"] == []
 
 
+@pytest.mark.parametrize("injected_clock", [False, True], ids=["default", "injected"])
+async def test_clock_override_is_disclosed_before_runtime_construction(
+    injected_clock: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clock = asyncio.get_running_loop().time if injected_clock else None
+    with (
+        patch.object(Runtime, "build", side_effect=AssertionError("must not construct Runtime")),
+        pytest.raises(pytest.fail.Exception, match="missing_key"),
+    ):
+        await _run_case("search", {}, _paths(tmp_path), monotonic=clock)
+    report = json.loads(capsys.readouterr().out)
+    assert report["simulated"] is injected_clock
+    assert report["category"] == "missing_key"
+    assert report["commands"] == 0 and report["attempts"] == []
+
+
 @pytest.mark.parametrize(
     ("status", "payload", "category"),
     [
@@ -763,7 +812,9 @@ async def test_transport_failure_is_safe_and_never_retried(
 
 
 async def test_request_deadline_joins_owned_workflows_only(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    phase_timeouts: dict[str, asyncio.Timeout],
 ) -> None:
     entered, cancelled, release_other = asyncio.Event(), asyncio.Event(), asyncio.Event()
     other = asyncio.create_task(release_other.wait())
@@ -771,6 +822,7 @@ async def test_request_deadline_joins_owned_workflows_only(
 
     async def blocked(request: httpx.Request) -> httpx.Response:
         entered.set()
+        phase_timeouts["request"].reschedule(asyncio.get_running_loop().time())
         try:
             await asyncio.Event().wait()
         finally:
@@ -785,10 +837,10 @@ async def test_request_deadline_joins_owned_workflows_only(
                     {_KEY_ENV: _SECRET},
                     _paths(tmp_path),
                     transport=httpx.MockTransport(blocked),
-                    budget=0.5,
                 ),
-                timeout=2,
+                timeout=live._BUDGET,
             )
+        assert phase_timeouts["request"].expired()
         assert entered.is_set() and cancelled.is_set() and not other.done()
         assert not [task for task in asyncio.all_tasks() - before if not task.done()]
     finally:
@@ -800,7 +852,10 @@ async def test_request_deadline_joins_owned_workflows_only(
 
 @pytest.mark.parametrize("mode", ["delayed", "deadline", "cancelled"])
 async def test_original_transport_closes_are_joined_even_after_cancellation(
-    mode: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    mode: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    phase_timeouts: dict[str, asyncio.Timeout],
 ) -> None:
     started, release = asyncio.Event(), asyncio.Event()
     transports: list[httpx.MockTransport] = []
@@ -830,16 +885,16 @@ async def test_original_transport_closes_are_joined_even_after_cancellation(
             {_KEY_ENV: _SECRET},
             paths,
             factory,
-            budget=0.5 if mode == "deadline" else 5.0,
         )
     )
     outcome: object
     try:
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=live._BUDGET)
         assert any(client.is_closed for client in clients) and not closed and not task.done()
         if mode == "deadline":
-            await asyncio.sleep(0.6)
-            assert not task.done()
+            phase_timeouts["total"].reschedule(asyncio.get_running_loop().time())
+            await asyncio.sleep(0)
+            assert phase_timeouts["total"].expired() and not task.done()
         elif mode == "cancelled":
             task.cancel()
             await asyncio.sleep(0)
@@ -903,15 +958,21 @@ async def test_final_validation_cannot_overrun_total_budget(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     original = live._verify_final
+    loop = asyncio.get_running_loop()
+    verification_elapsed = 0.0
 
-    def slow_validation(*args: Any, **kwargs: Any) -> int:
+    def clock() -> float:
+        return loop.time() + verification_elapsed
+
+    def overrun_validation(*args: Any, **kwargs: Any) -> int:
+        nonlocal verification_elapsed
         count = original(*args, **kwargs)
-        # A synchronous file/hash phase cannot be interrupted by asyncio.timeout.
-        time.sleep(0.6)
+        # Advance only the harness clock after real verification; setup keeps its budget.
+        verification_elapsed += live._BUDGET
         return count
 
     with (
-        patch.object(live, "_verify_final", slow_validation),
+        patch.object(live, "_verify_final", overrun_validation),
         pytest.raises(pytest.fail.Exception, match="verification_timeout"),
     ):
         await _run_case(
@@ -919,7 +980,7 @@ async def test_final_validation_cannot_overrun_total_budget(
             {_KEY_ENV: _SECRET},
             _paths(tmp_path),
             transport=httpx.MockTransport(lambda request: _response(_payload("search"))),
-            budget=0.5,
+            monotonic=clock,
         )
     report = json.loads(capsys.readouterr().out)
     assert report["category"] == "verification_timeout" and report["cleanup"]
