@@ -191,7 +191,18 @@ async def test_brightdata_invalid_organic_reports_invalid_envelope(
     assert not _events(caplog, "provider_candidates_summary")
 
 
-async def test_brightdata_search_uses_serp_zone_and_maps_organic_results() -> None:
+_ORIGINS = [
+    "https://ub.api.brightdata.com",
+    "https://api.brightdata.com",
+    "https://custom.example.test:8443",
+]
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("suffix", ["", "/"])
+async def test_brightdata_search_uses_serp_zone_and_maps_organic_results(
+    origin: str, suffix: str
+) -> None:
     executor = RecordingHttpExecutor(
         json_responses=[
             {
@@ -209,7 +220,7 @@ async def test_brightdata_search_uses_serp_zone_and_maps_organic_results() -> No
     )
     adapter = BrightDataAdapter(
         name="brightdata",
-        api_url="https://api.brightdata.test/",
+        api_url=origin + suffix,
         search_zone="serp-zone",
         fetch_zone="fetch-zone",
         secret=SecretValue("secret"),
@@ -222,7 +233,7 @@ async def test_brightdata_search_uses_serp_zone_and_maps_organic_results() -> No
 
     request = executor.requests[0]
     assert request.method == "POST"
-    assert request.url == "https://api.brightdata.test/request"
+    assert request.url == f"{origin}/request"
     assert request.stage == "search"
     assert request.headers == {"Authorization": "Bearer secret"}
     assert isinstance(request.json_body, dict)
@@ -236,11 +247,15 @@ async def test_brightdata_search_uses_serp_zone_and_maps_organic_results() -> No
     assert params == {"q": ["hello world & docs"], "brd_json": ["1"]}
 
 
-async def test_brightdata_fetch_uses_fetch_zone_and_returns_markdown_text() -> None:
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("suffix", ["", "/"])
+async def test_brightdata_fetch_uses_fetch_zone_and_returns_markdown_text(
+    origin: str, suffix: str
+) -> None:
     executor = RecordingHttpExecutor(text_responses=["# fetched\nbody"])
     adapter = BrightDataAdapter(
         name="brightdata",
-        api_url="https://api.brightdata.test",
+        api_url=origin + suffix,
         search_zone="serp-zone",
         fetch_zone="fetch-zone",
         secret=SecretValue("secret"),
@@ -252,7 +267,7 @@ async def test_brightdata_fetch_uses_fetch_zone_and_returns_markdown_text() -> N
 
     request = executor.requests[0]
     assert request.method == "POST"
-    assert request.url == "https://api.brightdata.test/request"
+    assert request.url == f"{origin}/request"
     assert request.stage == "fetch"
     assert request.headers == {"Authorization": "Bearer secret"}
     assert request.json_body == {
@@ -1248,13 +1263,15 @@ async def test_brightdata_without_header_failure_preserves_decode_errors(
 
 
 async def test_brightdata_fetch_does_not_inherit_search_header_inspection() -> None:
+    from tests.support.response_decoding import wire_decode_counts
+
     requests: list[httpx.Request] = []
+    search = httpx.Response(200, json={"organic": []})
+    fetch = httpx.Response(200, headers=_CAPTCHA_HEADERS, text="# fetched\nbody")
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        if len(requests) == 1:
-            return httpx.Response(200, json={"organic": []})
-        return httpx.Response(200, headers=_CAPTCHA_HEADERS, text="# fetched\nbody")
+        return search if len(requests) == 1 else fetch
 
     async def no_retry(_delay: float) -> None:
         pytest.fail("Fetch must not inherit Search header retries")
@@ -1266,12 +1283,22 @@ async def test_brightdata_fetch_does_not_inherit_search_header_inspection() -> N
             provider_name="brightdata",
             sleep=no_retry,
         )
-        adapter = _brightdata_adapter(executor)
-        assert await adapter.search("query") == []
-        assert await adapter.fetch(normalize_url("https://example.com")) == URLFetchCandidate(
-            "# fetched\nbody", "# fetched\nbody"
+        adapter = BrightDataAdapter(
+            name="brightdata",
+            api_url="https://ub.api.brightdata.com",
+            search_zone="serp-zone",
+            fetch_zone="fetch-zone",
+            secret=SecretValue("test-credential"),
+            http_executor=executor,
         )
+        with wire_decode_counts(search, fetch) as counts:
+            assert await adapter.search("query") == []
+            assert await adapter.fetch(normalize_url("https://example.com")) == URLFetchCandidate(
+                "# fetched\nbody", "# fetched\nbody"
+            )
+    assert counts == [1, 0]
     assert len(requests) == 2
+    assert all(str(request.url) == "https://ub.api.brightdata.com/request" for request in requests)
 
 
 @pytest.mark.parametrize(

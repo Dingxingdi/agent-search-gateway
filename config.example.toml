@@ -120,7 +120,7 @@ enable_fetch = true
 [[web_providers.brightdata.credentials]]
 # Unfunded Free Tier sharing the SERP and Web Unlocker zones. Check your account.
 rate_limits = [{ requests = 1000, period_seconds = 60 }]
-api_url = "https://api.brightdata.com"
+api_url = "https://ub.api.brightdata.com"
 api_key_env = "BRIGHTDATA_API_KEY"
 search_zone = "example_serp_zone"
 fetch_zone = "example_unlocker_zone"

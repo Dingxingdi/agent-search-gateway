@@ -1446,8 +1446,9 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     assert "scrape" not in web
 
     by_name = {item.name: item for item in resolved.web.providers}
+    assert by_name["brightdata"].credentials[0].api_key_env == "BRIGHTDATA_API_KEY"
     assert dict(by_name["brightdata"].credentials[0].options) == {
-        "api_url": "https://api.brightdata.com",
+        "api_url": "https://ub.api.brightdata.com",
         "search_zone": "example_serp_zone",
         "fetch_zone": "example_unlocker_zone",
     }

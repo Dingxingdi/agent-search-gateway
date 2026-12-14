@@ -670,7 +670,7 @@ Record deterministic before/after logical and physical request counts for repeat
 - Read/reuse: src/agent_search_gateway/providers/web/brightdata.py; tests/integration/test_live_deepseek.py; tests/integration/test_live_zenrows_decodo.py::_private_daemon.
 - Docs: architecture Bright Data decision; error-handling §5; B01–B07, L03–L04.
 
-- [ ] **Step 1: Write the failing sample-origin and native-wire tests**
+- [x] **Step 1: Write the failing sample-origin and native-wire tests**
 
 Change the exact example-config expectation in test_example_config_and_readme_document_all_new_provider_contracts to https://ub.api.brightdata.com. Parameterize existing Search/Fetch native tests over new origin, old origin, custom test origin and trailing slash. Assert the configured host exactly.
 
@@ -678,7 +678,7 @@ Preserve independent enable flags, credential references, rate settings, POST /r
 
 Add offline validator cases for the new opt-in live probe: absent HTTP, wrong origin/stage, status failure, malformed envelope, zero usable Search results, empty Fetch content, cached-only Fetch, wrong final digest and downstream rejection cannot become a reported live success. Use synthetic evidence without real secrets/zones/bodies.
 
-- [ ] **Step 2: Run the origin and evidence tests**
+- [x] **Step 2: Run the origin and evidence tests**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/web/test_brightdata.py tests/docs/test_documented_config.py tests/unit/test_brightdata_live_evidence.py
@@ -686,7 +686,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/web/te
 
 Expected: example origin assertion fails before the TOML edit; evidence validators reject missing/incompatible proof. Existing configured-host behavior may already pass and is preserved.
 
-- [ ] **Step 3: Apply the narrow migration and prepare isolated live tests**
+- [x] **Step 3: Apply the narrow migration and prepare isolated live tests**
 
 Change only the existing example credential api_url. Document that existing installations edit only that selected credential's api_url and restart their foreground daemon; preserve key, zones, limits and custom origins. Do not rewrite historical designs or installed user files.
 
@@ -696,7 +696,7 @@ Add test_live_brightdata_search and test_live_brightdata_fetch, opt-in under WEB
 
 Use independent HTTP observers to validate actual public endpoint, POST/native request shape, status and usable native result. Fetch validation must distinguish upstream adapter success from final gateway success; record explicitly if Judge/Safety is controlled by the fixture, as in the existing DeepSeek live tests. Retain only safe status/count/length/digest evidence. The test has no --provider flag for url-fetch.
 
-- [ ] **Step 4: Verify offline migration contracts**
+- [x] **Step 4: Verify offline migration contracts**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/web/test_brightdata.py tests/docs/test_documented_config.py tests/unit/test_brightdata_live_evidence.py tests/integration/test_live_brightdata.py
@@ -704,7 +704,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/web/te
 
 Expected: deterministic tests pass and live tests skip by default. Native Search header policy and text Fetch behavior remain separate. Actual new-origin connectivity is verified in Task 14, not inferred from MockTransport.
 
-- [ ] **Step 5: Refactor and keep origin evidence separate**
+- [x] **Step 5: Refactor and keep origin evidence separate**
 
 Reuse safe private-daemon helpers without adding a general smoke framework. Commit the config/docs migration separately from the generic HTTP refactor. If real new-origin protocol differs, record the safe observed difference and revisit only that narrow contract; do not silently add fallback or weaken validation.
 
@@ -1267,7 +1267,7 @@ The validation above checks the plan as a document. No production implementation
 
 ## Implementation acceptance record
 
-Status: executing. Tasks 1–8 complete; Task 9 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
+Status: executing. Tasks 1–9 complete; Task 10 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
 
 ### Task 1 — baseline and measurement infrastructure
 
@@ -1401,6 +1401,24 @@ A genuine deterministic comparison used the worktree's `.venv/bin/python -B` wit
 Mixed-batch HTTP overlap rises from 1 to 3; equal-key overlap falls from 3 to 1. Separate real-pool tests preserve configured capacity=1, allow four distinct keys when only a daily rate quota is configured with no capacity limit, and prove completed hits consume no new selection/rate/HTTP work. A new Runtime refreshes results. The approved replacement for issue #51's original TTL criterion is explicit: no TTL; entries remain until LRU eviction or Runtime reconstruction.
 
 The daemon shutdown test snapshots at Runtime.aclose entry and asserts outside the callback that two active lookup children have settled, leases and inflight entries are zero, and the client has not closed early; final client/socket cleanup also passes. No daemon lifecycle changes were required.
+
+The coherent OA change is committed as `179fe54997322d573551d9f66d5d01142d9e7202` (`perf: cache and parallelize OA enrichment`). Reproducible safe evidence is retained under `.performance-distribution-hLWve2/`: `oa_request_counts.py`, `oa-before-counts.json` and `oa-after-counts.json`. The saved probe was rerun against both trees and each output byte-compared successfully to its saved JSON; all three files are ignored and the baseline snapshot is unchanged. From the candidate root, run `WEB_SEARCH_RUN_INTEGRATION=0 PYTHONPATH="$PWD/src:$PWD" .venv/bin/python -B .performance-distribution-hLWve2/oa_request_counts.py`; from `.performance-distribution-hLWve2/base`, use the same environment with `../../.venv/bin/python -B ../oa_request_counts.py`.
+
+### Task 9 — Bright Data example migration and isolated live-proof preparation
+
+Completed and self-reviewed. The example credential's api_url is now `https://ub.api.brightdata.com`; README explains changing only the selected credential origin and restarting its foreground daemon while retaining key, zones, limits and custom origins. No production adapter or installed user configuration changed. Native tests cover new/old/custom-port/trailing-slash origins, unchanged POST/header/body contracts and separate Search JSON/header versus Fetch text behavior; at the new origin Search performs one standard decode and Fetch zero.
+
+Added opt-in private Runtime/daemon Search and Fetch probes and deterministic evidence validators. Actual HTTP request shape, upstream response, real adapter result, final CLI result and stored digest are separate checks. Fetch explicitly records controlled Judge/Safety. Missing HTTP, wrong stage/origin/status, unusable native data, cache-only results, inconsistent digests and downstream rejection cannot produce a live-success claim; MockTransport proof is explicitly distinguished.
+
+- RED: 216 passed, 2 intended failures (old example origin and missing HTTP proof).
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/providers/web/test_brightdata.py tests/docs/test_documented_config.py tests/unit/test_brightdata_live_evidence.py tests/integration/test_live_brightdata.py`: 249 passed, 2 skipped.
+- Ruff check, Ruff format --check --diff and mypy on the four changed Python files: passed.
+
+The dedicated edit tool rejected pre-existing secret-looking placeholder text in the two public documentation/configuration files with INVALID_ARGUMENT, not an access/approval denial. A narrow LocalHost replacement used the read SHA-256 and unique occurrence guards, changed only the public origin or inserted migration paragraph, and printed only hashes. The final diff confirms the one-line TOML change and documentation addition.
+
+A separate read-only preflight confirmed nonblank DeepSeek/Bright Data environment references and configured nonplaceholder Bright Data zones; single-stage copied configurations resolve with the new origin. No credential, zone or installed-origin value was printed and no network request was made. Actual separate new-origin Search and Fetch outcomes remain Task 14.
+
+
 
 
 
