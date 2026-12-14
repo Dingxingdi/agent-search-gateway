@@ -31,9 +31,12 @@ def _run() -> None:
 
 
 class _Response(BytesIO):
-    def __init__(self, data: bytes, *, length: int | None = None, status: int = 200):
+    def __init__(
+        self, data: bytes, *, length: int | None = None, status: int = 200, chunked: bool = True
+    ):
         super().__init__(data)
         self.headers = {"Content-Length": str(length)} if length is not None else {}
+        self.chunked = length is None and chunked
         self.status = status
 
 
@@ -152,6 +155,10 @@ def test_rejects_wrong_package_before_template_download(
         _Response(b"[invalid"),
         _Response(_TEMPLATE.split(b"[retry]")[0]),
         _Response(_TEMPLATE.split(b"request_timeout_seconds = 180.0")[0]),
+        _Response(
+            _TEMPLATE.split(b"request_timeout_seconds = 180.0")[0] + b"request_timeout_seconds = 1",
+            chunked=False,
+        ),
         _Response(_TEMPLATE.replace(b"[[fetch_llm.providers]]", b"[[other.providers]]")),
         _Response(_TEMPLATE.replace(b"web_providers", b"other_providers")),
         _Response(_TEMPLATE.replace(b"max_attempts = 3", b"max_attempts = []")),

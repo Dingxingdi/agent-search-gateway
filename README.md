@@ -53,7 +53,9 @@ def fetch(url):
     with urlopen(url, timeout=30) as response:
         data = response.read()
         length = response.headers.get("Content-Length")
-        if response.status != 200 or (length is not None and len(data) != int(length)):
+        # read() must finish the chunked stream or match an explicit byte count.
+        complete = response.chunked if length is None else length == str(len(data))
+        if response.status != 200 or not complete:
             raise ValueError(f"Incomplete download: {url}")
         return data
 
