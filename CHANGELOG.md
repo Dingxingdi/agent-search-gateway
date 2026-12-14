@@ -8,6 +8,16 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Add PyPI Trusted Publishing to tagged releases with verified wheel/sdist identities for compatible partial retries. Document PyPI, Git-tag and checkout installation, optional MCP support, upgrades, uninstall, and version-matched configuration templates (#41).
+
+### Changed
+
+- Share decoded JSON/XML response payloads between diagnostics and normal provider processing within each HTTP attempt, including DeepSeek, while preserving retry and failure behavior (#96).
+- Reuse positive and negative DOI resolutions in a shared 10,000-entry daemon-lifetime LRU cache and enrich distinct incomplete DOIs concurrently. Cached results refresh on eviction or daemon restart; there is no TTL (#51).
+- Update the Bright Data example API origin to `https://ub.api.brightdata.com`. Existing installations must update the configured credential's `api_url` and restart the daemon to migrate.
+
 ## [7.1.0] - 2026-12-14
 
 ### Added
