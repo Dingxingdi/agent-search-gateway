@@ -118,9 +118,28 @@ Search returns URL metadata. A direct or subsequent `url-fetch` uses enabled Fet
 
 Other Actors can reuse an adapter when their method, URL construction, authentication, request and response fields, and error semantics match for each enabled operation. See the [third-party Actor compatibility guide](../README.md#using-a-third-party-actor-with-an-existing-adapter).
 
+### DeepSeek Search and Fetch
+
+`[web_providers.deepseek]` supports independent `enable_search` and `enable_fetch` flags, both false in the example. Each member of `credentials` supplies `api_url` and an `api_key_env` environment reference. `DEEPSEEK_API_KEY` is the example name; the resolver accepts another configured environment name and resolves no key while both stages are disabled. Enable the needed stages, supply the configured variable to the daemon and restart it. Existing installed configurations are not rewritten automatically.
+
+The official base is `https://api.deepseek.com`. Search posts to `/v1/tools/search` and Fetch to `/v1/tools/fetch`, using the same member's Bearer key. Endpoint joining preserves a configured path prefix and handles the boundary slash; configure the base without either operation suffix. There are no additional DeepSeek request knobs. The existing `credential_strategy` and `use_proxy` controls retain their meaning. See the official [Search](https://api-docs.deepseek.com/api/search/) and [Fetch](https://api-docs.deepseek.com/api/fetch/) contracts, reviewed 2026-12-13.
+
+```bash
+agent-search-gateway keyword-search "retrieval evaluation" --provider deepseek
+agent-search-gateway url-fetch https://example.org/
+```
+
+`--provider deepseek` selects enabled Search. `url-fetch` has no `--provider` flag: enabled Fetch providers and `web_providers.fetch_order` determine selection. To isolate DeepSeek Fetch, use a temporary configuration that enables Fetch only for DeepSeek. An order entry alone still allows other enabled Fetch providers.
+
+Search accepts nonblank queries of 1–128 characters after the normal outer-whitespace trim. It preserves the remaining text, including operators and internal whitespace, with no rewriting or truncation. Its JSON request contains exactly `query`; it does not request bodies or override `count`, `need_content`, `ori_question` or localization. A nonblank `summary` supplies the abstract before `snippet`; neither becomes a body. The documented Search default `need_content=false` leaves `content` empty. If an actual body arrives, defensive parsing passes it only through the existing deferred cache pipeline; this is not a guarantee that Search returns page content.
+
+Fetch sends exactly the normalized `url`, limited to 8192 characters with no userinfo. A nonblank, UTF-8-encodable Markdown `content` becomes a candidate for the normal Judge and Safety stages. The native Fetch response documents no URL field: acceptance creates no returned-URL identity guarantee or redirect alias. The gateway's fixed safe errors do not forward arbitrary upstream text. Both request and response body previews are suppressed; HTTP status, safe error identifiers and existing candidate diagnostics remain available.
+
+The example uses the existing shared member gate at 25 requests/1 second, including Search, Fetch and retries. It adds no account-wide limiter. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for the separate upstream quotas, per-domain Fetch throttling, successful-result billing and 402/429 meanings.
+
 ### Provider rate policies, credentials and input limits
 
-Each HTTP credential accepts independently optional `rate_limits`, `min_interval_seconds` and `max_concurrency`. Windows contain a positive integer `requests` count and positive `period_seconds`; minimum intervals space physical attempts. Every physical HTTP attempt counts, including parallel branches and retries. Search and Fetch share the same member's policy. Capacity counts a logical operation including internal retries. Omitted limits create no gates and inherit no global or provider cap. HTTPX has unlimited active connections; its 20 idle keepalive connections are not an active-work limit. Agent limits remain at the CLI alias and count invocations; Agent has no HTTP credentials or multi-account fallback. See the [provider rate reference](provider-rate-limits.md) for the 37 unique provider names across 38 registrations (30 Web, 7 Academic and 1 OA) and explicit example policies; these examples are not runtime defaults or live verification.
+Each HTTP credential accepts independently optional `rate_limits`, `min_interval_seconds` and `max_concurrency`. Windows contain a positive integer `requests` count and positive `period_seconds`; minimum intervals space physical attempts. Every physical HTTP attempt counts, including parallel branches and retries. Search and Fetch share the same member's policy. Capacity counts a logical operation including internal retries. Omitted limits create no gates and inherit no global or provider cap. HTTPX has unlimited active connections; its 20 idle keepalive connections are not an active-work limit. Agent limits remain at the CLI alias and count invocations; Agent has no HTTP credentials or multi-account fallback. See the [provider rate reference](provider-rate-limits.md) for the 38 unique provider names across 39 registrations (31 Web, 7 Academic and 1 OA) and explicit example policies; these examples are not runtime defaults or live verification.
 
 `[retry].request_timeout_seconds` bounds credential selection waiting across rate and capacity checks. Rechecks consume the same budget. The scheduler and first send share the selected candidate's remaining wait budget. Existing per-attempt HTTP timeouts and Retry-After handling remain in effect; no new whole-operation deadline is added.
 

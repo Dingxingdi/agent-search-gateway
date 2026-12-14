@@ -332,6 +332,16 @@ enable_fetch = false
 api_url = "https://developer.zhihu.com"
 api_key_env = "ZHIHU_ACCESS_SECRET"
 
+[web_providers.deepseek]
+enable_search = false
+enable_fetch = false
+
+[[web_providers.deepseek.credentials]]
+# Share the member window across Search, Fetch and retries; upstream account limits also apply.
+rate_limits = [{ requests = 25, period_seconds = 1 }]
+api_url = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+
 [academic_providers.arxiv]
 use_proxy = true
 query_fields = ["ti", "abs"]

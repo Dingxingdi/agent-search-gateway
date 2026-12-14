@@ -312,8 +312,10 @@ def test_documented_rate_reference_covers_registered_non_llm_providers() -> None
     ]
     names = [cells[0].strip().strip("`") for cells in rows]
     assert set(names) == expected
-    assert len(rows) == len(expected) == 37
-    assert [len(reg.list_in_registration_order()) for reg in registries] == [30, 7, 1]
+    assert len(rows) == len(expected) == 38
+    sizes = [len(reg.list_in_registration_order()) for reg in registries]
+    assert sizes == [31, 7, 1]
+    assert sum(sizes) == 39
     [valyu] = [cells for cells in rows if cells[0].strip() == "`valyu`"]
     assert "Web" in valyu[1] and "Academic" in valyu[1]
     [apify] = [cells for cells in rows if cells[0].strip() == "`apify`"]
@@ -331,6 +333,7 @@ def test_documented_rate_reference_covers_registered_non_llm_providers() -> None
             "apify": "2026-12-08",
             "zenrows": "2026-12-10",
             "decodo": "2026-12-10",
+            "deepseek": "2026-12-13",
         }.get(name.strip().strip("`"), "2026-11-19")
         assert checked.strip() == expected_date, name
 
@@ -348,7 +351,7 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
     # Enable only this in-memory copy so disabled example members are validated.
     web_tables = raw["web_providers"]
     assert isinstance(web_tables, dict)
-    for name in ("zenrows", "decodo"):
+    for name in ("zenrows", "decodo", "deepseek"):
         table = web_tables[name]
         assert table["enable_search"] is False and table["enable_fetch"] is False
         table["enable_search"] = True
@@ -372,6 +375,7 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
         "core": [(1, 10)],
         "crossref": [(1, 1)],
         "decodo": [(10, 1)],
+        "deepseek": [(25, 1)],
         "doubao": [(10, 1)],
         "exa": [(10, 1)],
         "firecrawl": [(10, 60)],
@@ -881,6 +885,12 @@ def test_new_web_example_resolves_without_new_credentials_and_can_be_enabled(nam
             "DECODO_API_KEY",
             {"rate_limits": [{"requests": 10, "period_seconds": 1}]},
         ),
+        (
+            "deepseek",
+            "https://api.deepseek.com",
+            "DEEPSEEK_API_KEY",
+            {"rate_limits": [{"requests": 25, "period_seconds": 1}]},
+        ),
     ],
 )
 @pytest.mark.parametrize("flag", ["enable_search", "enable_fetch"])
@@ -912,7 +922,12 @@ def test_opt_in_web_example_enables_one_capability(
         flag == "enable_search",
         flag == "enable_fetch",
     )
-    assert provider.credentials[0].api_key_env == key_env
+    member = provider.credentials[0]
+    assert member.api_key_env == key_env
+    assert [
+        {"requests": window.requests, "period_seconds": window.period_seconds}
+        for window in member.rate_policy.windows
+    ] == gates.get("rate_limits", [])
     assert next(p for p in config.academic.providers if p.name == "valyu").credentials == ()
 
 
@@ -949,6 +964,103 @@ def test_apify_example_is_opt_in(search: bool, fetch: bool) -> None:
         assert dict(member.options) == endpoints
     else:
         assert apify.credentials == ()
+
+
+@pytest.mark.parametrize("key_env", ["DEEPSEEK_API_KEY", "DOCS_DEEPSEEK_TOKEN"])
+def test_deepseek_example_accepts_configured_environment_reference(key_env: str) -> None:
+    data = load_toml(_ROOT / "config.example.toml")
+    web = data["web_providers"]
+    assert isinstance(web, dict) and "deepseek" in web
+    table = web["deepseek"]
+    environment = _stub_environment(data)
+    environment.pop("DEEPSEEK_API_KEY", None)
+    table["credentials"][0]["api_key_env"] = key_env
+    environment.pop(key_env, None)
+    registry = build_default_registry()
+    disabled = resolve_config(data, registry, environment)
+    provider = next(p for p in disabled.web.providers if p.name == "deepseek")
+    assert (provider.enable_search, provider.enable_fetch, provider.credentials) == (
+        False,
+        False,
+        (),
+    )
+
+    # Enable only the parsed copy; the checked-in template stays opt-in.
+    table.update(enable_search=True, enable_fetch=True)
+    environment[key_env] = "synthetic"
+    enabled = resolve_config(data, registry, environment)
+    provider = next(p for p in enabled.web.providers if p.name == "deepseek")
+    assert provider.enable_search and provider.enable_fetch
+    (member,) = provider.credentials
+    assert member.api_key_env == key_env and member.api_key is not None
+    assert dict(member.options) == {"api_url": "https://api.deepseek.com"}
+    assert [(w.requests, w.period_seconds) for w in member.rate_policy.windows] == [(25, 1)]
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "heading"),
+    [
+        ("README.md", "#### DeepSeek Search and Fetch"),
+        ("docs/public-interface.md", "### DeepSeek Search and Fetch"),
+    ],
+)
+def test_deepseek_usage_documents_configuration_and_native_contract(
+    relative_path: str, heading: str
+) -> None:
+    document = (_ROOT / relative_path).read_text(encoding="utf-8")
+    assert heading in document
+    level = len(heading.split(" ", 1)[0])
+    section = re.split(
+        rf"^#{{1,{level}}} ", document.split(heading, 1)[1], maxsplit=1, flags=re.MULTILINE
+    )[0]
+    for token in (
+        "[web_providers.deepseek]",
+        "enable_search",
+        "enable_fetch",
+        "api_key_env",
+        "DEEPSEEK_API_KEY",
+        "https://api.deepseek.com",
+        "/v1/tools/search",
+        "/v1/tools/fetch",
+        "fetch_order",
+        "128",
+        "8192",
+        "userinfo",
+        "summary",
+        "Markdown",
+        "Judge",
+        "Safety",
+        "provider-rate-limits.md#deepseek-rate-limits-and-billing",
+    ):
+        assert token in section, (relative_path, token)
+
+    commands = re.findall(r"^agent-search-gateway (.+)$", section, flags=re.MULTILINE)
+    parser = build_parser()
+    parsed = [parser.parse_args(shlex.split(command)) for command in commands]
+    assert any(
+        command.command == "keyword-search" and command.provider == "deepseek" for command in parsed
+    )
+    assert any(command.command == "url-fetch" for command in parsed)
+
+
+def test_deepseek_rate_reference_has_dated_native_sources() -> None:
+    reference = (_ROOT / "docs/provider-rate-limits.md").read_text(encoding="utf-8")
+    heading = "## DeepSeek rate limits and billing"
+    assert heading in reference
+    section = reference.split(heading, 1)[1].split("\n## ", 1)[0]
+    for token in (
+        "2026-12-13",
+        "100",
+        "25",
+        "domain",
+        "402",
+        "429",
+        "HTTP 200",
+        "https://api-docs.deepseek.com/api/search/",
+        "https://api-docs.deepseek.com/api/fetch/",
+        "https://api-docs.deepseek.com/guides/search/",
+    ):
+        assert token in section, token
 
 
 def test_academic_valyu_example_enables_paper_search_independently() -> None:
@@ -1293,10 +1405,13 @@ def test_example_provider_selection_omits_only_requested_templates() -> None:
         "context_dev",
         "valyu",
         "apify",
+        "deepseek",
         "yuanbao",
         "zhihu",
     }
-    assert len(expected) == 28
+    assert len(expected) == 29
+    registered = {p.name for p in build_default_registry().list_in_registration_order()}
+    assert registered - expected == {"scrapingdog", "scrapegraphai"}
     assert {name for name, table in web.items() if isinstance(table, dict)} == expected
     resolved = resolve_config(data, build_default_registry(), _stub_environment(data))
     assert {provider.name for provider in resolved.web.providers} == expected
@@ -1419,6 +1534,7 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         "Context.dev": ("yes", "yes"),
         "Valyu": ("yes", "yes"),
         "Apify": ("yes", "yes"),
+        "DeepSeek": ("yes", "yes"),
     }
     for display_name, (search_label, fetch_label) in expected_rows.items():
         assert f"| {display_name} | {search_label} | {fetch_label} |" in readme

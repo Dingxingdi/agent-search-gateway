@@ -253,7 +253,7 @@ def test_apify_registration_contract() -> None:
     registration = registry.get("apify")
     assert registration is not None
     names = [item.name for item in registry.list_in_registration_order()]
-    assert names.count("apify") == 1 and names[-2:] == ["valyu", "apify"]
+    assert names.count("apify") == 1 and names[-3:] == ["valyu", "apify", "deepseek"]
     assert registration.factory is ApifyAdapter
     assert registration.capabilities == ProviderCapabilities(search=True, fetch=True)
     assert registration.requires_api_key and not registration.supports_optional_api_key
@@ -267,13 +267,39 @@ def test_apify_registration_contract() -> None:
     )
 
 
+def test_deepseek_registration_contract() -> None:
+    registry = build_default_registry()
+    registration = registry.get("deepseek")
+    assert registration is not None
+
+    from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
+
+    names = [item.name for item in registry.list_in_registration_order()]
+    assert names.count("deepseek") == 1
+    assert names[-1] == "deepseek"
+    assert registration.factory is DeepSeekAdapter
+    assert registration.capabilities == ProviderCapabilities(search=True, fetch=True)
+    assert registration.requires_api_key is True
+    assert registration.supports_optional_api_key is False
+    assert registration.allowed_config_keys == registration.credential_option_keys == {"api_url"}
+    assert registration.validate_config is None
+
+
 def test_new_rest_providers_are_registered_in_approved_order() -> None:
     registrations = build_default_registry().list_in_registration_order()
     names = [item.name for item in registrations]
     factories = {"nimble": NimbleAdapter, "context_dev": ContextDevAdapter, "valyu": ValyuAdapter}
     assert not (missing := factories.keys() - set(names)), f"missing registrations: {missing}"
-    assert len(names) == 30
-    assert names[24:] == ["baiduqianfan", "langsearch", "nimble", "context_dev", "valyu", "apify"]
+    assert len(names) == 31
+    assert names[24:] == [
+        "baiduqianfan",
+        "langsearch",
+        "nimble",
+        "context_dev",
+        "valyu",
+        "apify",
+        "deepseek",
+    ]
     for entry in registrations[26:29]:
         assert entry.factory is factories[entry.name]
         assert entry.capabilities == ProviderCapabilities(search=True, fetch=True)

@@ -9,6 +9,7 @@ from .web.brave import BraveAdapter
 from .web.brightdata import BrightDataAdapter
 from .web.context_dev import ContextDevAdapter
 from .web.decodo import DecodoAdapter
+from .web.deepseek import DeepSeekAdapter
 from .web.doubao import DoubaoAdapter
 from .web.exa import ExaAdapter
 from .web.firecrawl import FirecrawlAdapter
@@ -225,6 +226,12 @@ def build_default_registry() -> ProviderRegistry:
             ApifyAdapter,
             frozenset({"search_api_url", "fetch_api_url"}),
             validate_config=ApifyAdapter.validate_config,
+        ),
+        WebProviderRegistration(
+            "deepseek",
+            ProviderCapabilities(search=True, fetch=True),
+            DeepSeekAdapter,
+            frozenset({"api_url"}),
         ),
     )
     for registration in registrations:

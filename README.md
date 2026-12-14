@@ -105,7 +105,7 @@ Use the CLI and MCP only with callers in a single trust domain. They share cache
 
 ## Configuration and runtime paths
 
-`config.example.toml` contains a selection of supported providers. ZenRows and Decodo are included as disabled, opt-in templates. Only ScrapingDog and ScrapeGraphAI remain supported but omitted from this template. Its request timeout is 180.0 seconds; the runtime fallback when that setting is omitted remains 30.0 seconds. Changes to the template do not rewrite an existing user configuration. The daemon loads configuration at startup; edit your existing file and restart it normally for changes to take effect.
+`config.example.toml` contains a selection of supported providers. ZenRows, Decodo and DeepSeek are included as disabled, opt-in templates. Only ScrapingDog and ScrapeGraphAI remain supported but omitted from this template. Its request timeout is 180.0 seconds; the runtime fallback when that setting is omitted remains 30.0 seconds. Changes to the template do not rewrite an existing user configuration. The daemon loads configuration at startup; edit your existing file and restart it normally for changes to take effect.
 
 The daemon reads:
 
@@ -175,7 +175,7 @@ For each HTTP credential, optionally set `rate_limits` to an array of `{ request
 
 Initial member selection and first-permit waiting share a per-provider `[retry].request_timeout_seconds` budget for capacity and rate. Subsequent physical attempts retain their normal rate-wait timeout. Execution, HTTP retries/backoff, and Judge are outside that selection budget. Fetch tries the first provider in priority order with an available member; when none is available it waits for availability rather than dispatching duplicate network requests. A returned body rejected by Judge advances to the next logical provider, not another member of the same provider.
 
-The [provider rate reference](docs/provider-rate-limits.md) gives account and endpoint conditions, sources and optional configurations for all 37 unique Web, academic and OA service names. Some limits are unpublished. The count describes source coverage and does not certify live success. Edit your existing credential entries to adopt the settings that fit your account.
+The [provider rate reference](docs/provider-rate-limits.md) gives account and endpoint conditions, sources and optional configurations for all 38 unique Web, academic and OA service names. Some limits are unpublished. The count describes source coverage and does not certify live success. Edit your existing credential entries to adopt the settings that fit your account.
 
 Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the complete serialized LLM JSON body, and `agent_prompt_bytes` defaults to **98304** for the single serialized Agent prompt argument. Both measure UTF-8 bytes. Token counts depend on the model. For oversized input the gateway keeps approximately 80% of the retained variable text from its head and 20% from its tail, with an omission marker. It preserves the system instructions, template and protected user focus. If the protected content and required framing cannot fit, preparation fails with `input_budget_unfit` before any send or spawn.
 
@@ -213,6 +213,7 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 | Zhihu | yes | no |
 | Baidu Qianfan | yes | no |
 | LangSearch | yes | no |
+| DeepSeek | yes | yes |
 
 Parallel accepts optional Search mode `turbo`, `fast`, `basic`, or `advanced`, plus independent Search and Extract fetch policies. Extract always requests full content internally, while Search result count is left to Parallel's provider default. When enabling Parallel, set `api_key_env` to the name of the environment variable that holds the credential.
 
@@ -239,7 +240,7 @@ ZenRows uses adaptive mode; Decodo uses the API's default proxy and rendering se
 
 #### Enabling Nimble, Context.dev and Valyu
 
-The gateway has 38 registrations across 30 Web providers, 7 Academic providers and 1 open-access resolver, covering 37 unique names because Valyu appears in both Web and Academic search.
+The gateway has 39 registrations across 31 Web providers, 7 Academic providers and 1 open-access resolver, covering 38 unique names because Valyu appears in both Web and Academic search.
 
 The example configuration disables all four entries. Edit `[web_providers.nimble]`, `[web_providers.context_dev]` or `[web_providers.valyu]` to enable `enable_search` and `enable_fetch` independently. Set `enabled = true` in `[academic_providers.valyu]` to include Valyu in paper discovery. Supply the environment variable named by each enabled entry to the daemon, then run `agent-search-gateway stop` and `agent-search-gateway start` to load the changes.
 
@@ -263,6 +264,21 @@ Search discovers URLs, titles and snippets. To retrieve a body, call `url-fetch`
 Each Apify credential specifies two complete synchronous endpoints. Search posts `{"query":"example"}` to `search_api_url`. Fetch posts `{"url":"https://example.org/","formats":["markdown"]}` to `fetch_api_url`. Both receive the member's Bearer token, so use trusted HTTPS endpoints for remote services. Plain HTTP exposes the credential to anyone who can observe the connection. Use it only when you independently protect the entire route, including any proxy.
 
 Apify can charge for converting a target error page or for running an Actor again after its response is lost. The shared `[retry]` setting `max_attempts = 1` limits each credential to one HTTP attempt and applies gateway-wide. Additional Apify credentials can still start another Actor run through fallback. Check your account allowances before setting a member rate or concurrency limit. [Actor sources and rate reference](docs/provider-rate-limits.md)
+
+#### DeepSeek Search and Fetch
+
+In `[web_providers.deepseek]`, set `enable_search`, `enable_fetch`, or both to `true`. Both are false in the example. Each credential uses `api_url = "https://api.deepseek.com"` and an `api_key_env` environment reference (example: `DEEPSEEK_API_KEY`). Supply the configured environment variable to the daemon and restart it. Existing user configurations are not rewritten automatically.
+
+Use the base URL without an operation suffix: the adapter appends `/v1/tools/search` or `/v1/tools/fetch`, preserving any configured path prefix and handling the boundary slash. Both POST requests use the same member's Bearer credential. The usual `credential_strategy` and `use_proxy` settings apply.
+
+```bash
+agent-search-gateway keyword-search "example" --provider deepseek
+agent-search-gateway url-fetch https://example.org/
+```
+
+Search accepts 1–128 characters after outer whitespace trimming and requests only the query. The returned `summary` (or fallback snippet) is metadata, not a page body. Search does not explicitly request content; any actual returned body follows the existing deferred cache pipeline. Fetch uses enabled Fetch providers and `fetch_order`, not `--provider`; enable Fetch only for DeepSeek to isolate it. DeepSeek Fetch accepts normalized URLs of at most 8192 characters without userinfo. Its Markdown candidate still goes through the normal Judge and Safety stages, and the response adds no URL identity guarantee. Both response-body previews are suppressed; failures use fixed safe messages and existing diagnostics.
+
+The example shares a 25-requests-per-second member window across Search, Fetch and retries. See [DeepSeek rate limits and billing](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and billing, and the [public interface](docs/public-interface.md#deepseek-search-and-fetch) for the request and response contracts.
 
 #### Using a third-party Actor with an existing adapter
 

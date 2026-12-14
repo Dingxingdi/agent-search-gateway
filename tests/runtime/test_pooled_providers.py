@@ -48,6 +48,7 @@ from agent_search_gateway.providers.pooled import (
     PooledWebProvider,
 )
 from agent_search_gateway.providers.web.apify import ApifyAdapter
+from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
@@ -385,6 +386,279 @@ async def test_apify_pool_fallback(
         assert rates[host].next_available_in_seconds() == 0
         await rates[host].permit(timeout_seconds=0)
         assert rates[host].next_available_in_seconds() == 60
+
+
+_DEEPSEEK_PAGE = "https://article.test/deepseek"
+
+
+def _deepseek_pool(
+    http: httpx.AsyncClient,
+    capacities: Mapping[str, CapacityGate],
+    rates: Mapping[str, RateGate],
+) -> PooledWebProvider:
+    members: list[CredentialMember[WebAdapter]] = []
+    for host in capacities:
+        executor = HttpExecutor(
+            http, RetryPolicy(2, 0, 0, 1), provider_name="deepseek", rate_gate=rates[host]
+        )
+        adapter = DeepSeekAdapter(
+            name="deepseek",
+            api_url=f"https://{host}",
+            secret=SecretValue(f"fixture-{host}"),
+            http_executor=executor,
+        )
+        members.append(CredentialMember(adapter, capacities[host], rates[host]))
+    return PooledWebProvider(CredentialPool("web", "deepseek", members, strategy="fill_first"))
+
+
+@pytest.mark.parametrize(
+    "payload, expected_hits",
+    [
+        pytest.param({"results": []}, [], id="empty"),
+        pytest.param({"results": [None, {}]}, [], id="all-rejected"),
+        pytest.param(
+            {
+                "results": [
+                    None,
+                    {
+                        "url": "https://first-result.test/page",
+                        "title": "First",
+                        "summary": "First summary",
+                        "snippet": "Unused snippet",
+                        "content": "# Search body",
+                    },
+                    {"url": ""},
+                    {
+                        "url": "https://second-result.test/page",
+                        "summary": " ",
+                        "snippet": "Second snippet",
+                    },
+                ]
+            },
+            [
+                KeywordSearchHit(
+                    "https://first-result.test/page",
+                    title="First",
+                    snippet="First summary",
+                    raw_content="# Search body",
+                ),
+                KeywordSearchHit("https://second-result.test/page", snippet="Second snippet"),
+            ],
+            id="partial-preserves-order",
+        ),
+    ],
+)
+async def test_deepseek_pool_preserves_successful_empty_and_partial_search(
+    payload: dict[str, object], expected_hits: list[KeywordSearchHit]
+) -> None:
+    hosts = ("a.test", "b.test")
+    sends: list[str] = []
+    capacities = {host: CapacityGate(1) for host in hosts}
+    rates = {host: _window(2 if host == "a.test" else 1) for host in hosts}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        sends.append(host)
+        assert host == "a.test"
+        assert capacities[host].in_use == 1
+        assert request.method == "POST"
+        assert request.url.path == "/v1/tools/search"
+        assert request.headers["Authorization"] == "Bearer fixture-a.test"
+        assert json.loads(request.content) == {"query": "fixture query"}
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        provider = _deepseek_pool(http, capacities, rates)
+        assert await provider.search("fixture query") == expected_hits
+    assert sends == ["a.test"]
+    for host in hosts:
+        assert capacities[host].in_use == 0
+        assert capacities[host].max_observed_in_use == int(host == "a.test")
+        assert rates[host].next_available_in_seconds() == 0
+        await rates[host].permit(timeout_seconds=0)
+        assert rates[host].next_available_in_seconds() == 60
+
+
+@pytest.mark.parametrize(
+    "stage, first_status, first_payload, expected_hosts",
+    [
+        pytest.param("search", 200, {}, ["a.test", "b.test"], id="missing-results"),
+        pytest.param(
+            "search",
+            200,
+            {"error": {"code": "failed"}, "results": [{"url": "https://failed.test/page"}]},
+            ["a.test", "b.test"],
+            id="search-error-with-results",
+        ),
+        pytest.param(
+            "search",
+            401,
+            {"results": [{"url": "https://failed.test/page"}]},
+            ["a.test", "b.test"],
+            id="http-401",
+        ),
+        pytest.param(
+            "search",
+            402,
+            {"results": [{"url": "https://failed.test/page"}]},
+            ["a.test", "b.test"],
+            id="http-402",
+        ),
+        pytest.param(
+            "fetch", 403, {"content": "Rejected body"}, ["a.test", "b.test"], id="http-403"
+        ),
+        pytest.param(
+            "fetch", 404, {"content": "Rejected body"}, ["a.test", "b.test"], id="http-404"
+        ),
+        pytest.param(
+            "search",
+            429,
+            {"results": [{"url": "https://failed.test/page"}]},
+            ["a.test", "a.test", "b.test"],
+            id="http-429-retries-exhausted",
+        ),
+        pytest.param(
+            "fetch",
+            503,
+            {"content": "Rejected body"},
+            ["a.test", "a.test", "b.test"],
+            id="http-503-retries-exhausted",
+        ),
+        pytest.param("fetch", 200, {"content": " \n\t"}, ["a.test", "b.test"], id="blank-fetch"),
+        pytest.param(
+            "fetch",
+            200,
+            {"content": ["Rejected body"]},
+            ["a.test", "b.test"],
+            id="malformed-fetch",
+        ),
+        pytest.param(
+            "fetch",
+            200,
+            {"error": {"code": "failed"}, "content": "Rejected body"},
+            ["a.test", "b.test"],
+            id="fetch-error-with-content",
+        ),
+    ],
+)
+async def test_deepseek_pool_falls_back_after_terminal_failure(
+    stage: str,
+    first_status: int,
+    first_payload: object,
+    expected_hosts: list[str],
+) -> None:
+    hosts = ("a.test", "b.test")
+    sends: list[str] = []
+    capacities = {host: CapacityGate(1) for host in hosts}
+    rates = {host: _window(expected_hosts.count(host) + 1) for host in hosts}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        sends.append(host)
+        assert capacities[host].in_use == 1
+        assert request.method == "POST"
+        assert request.url.path == f"/v1/tools/{stage}"
+        assert request.headers["Authorization"] == f"Bearer fixture-{host}"
+        assert json.loads(request.content) == (
+            {"query": "fixture query"} if stage == "search" else {"url": _DEEPSEEK_PAGE}
+        )
+        if host == "a.test":
+            return httpx.Response(first_status, json=first_payload)
+        assert host == "b.test"
+        if stage == "fetch":
+            return httpx.Response(200, json={"content": "# Backup body\n\nFetched."})
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://backup-result.test/page",
+                        "title": "Backup",
+                        "summary": "Accepted summary",
+                        "content": "# Accepted search body",
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        provider = _deepseek_pool(http, capacities, rates)
+        if stage == "search":
+            assert await provider.search("fixture query") == [
+                KeywordSearchHit(
+                    "https://backup-result.test/page",
+                    title="Backup",
+                    snippet="Accepted summary",
+                    raw_content="# Accepted search body",
+                )
+            ]
+        else:
+            first = await provider.try_reserve_fetch()
+            assert first is not None
+            assert capacities["a.test"].in_use == 1
+            result = await provider.fetch_reserved(
+                normalize_url(_DEEPSEEK_PAGE), first, SelectionBudget(1)
+            )
+            assert result == URLFetchCandidate(
+                raw_content="# Backup body\n\nFetched.", content="# Backup body\n\nFetched."
+            )
+    assert sends == expected_hosts
+    for host in hosts:
+        assert capacities[host].in_use == 0
+        assert capacities[host].max_observed_in_use == 1
+        # Initial selection and every physical send leave exactly one spare permit.
+        assert rates[host].next_available_in_seconds() == 0
+        await rates[host].permit(timeout_seconds=0)
+        assert rates[host].next_available_in_seconds() == 60
+
+
+async def test_deepseek_search_fetch_and_retry_share_physical_permits() -> None:
+    capacity, rate = CapacityGate(1), _window(4)
+    sends: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append((request.url.host, request.url.path))
+        assert capacity.in_use == 1
+        assert request.method == "POST"
+        assert request.headers["Authorization"] == "Bearer fixture-a.test"
+        if request.url.path == "/v1/tools/search":
+            assert json.loads(request.content) == {"query": "fixture query"}
+            if len(sends) == 1:
+                return httpx.Response(503, json={"results": [{"url": "https://failed.test/page"}]})
+            return httpx.Response(
+                200, json={"results": [{"url": _DEEPSEEK_PAGE, "summary": "Accepted summary"}]}
+            )
+        assert request.url.path == "/v1/tools/fetch"
+        assert json.loads(request.content) == {"url": _DEEPSEEK_PAGE}
+        return httpx.Response(200, json={"content": "# Fetched body"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        provider = _deepseek_pool(http, {"a.test": capacity}, {"a.test": rate})
+        assert await provider.search("fixture query") == [
+            KeywordSearchHit(_DEEPSEEK_PAGE, snippet="Accepted summary")
+        ]
+        assert capacity.in_use == 0
+        assert rate.next_available_in_seconds() == 0
+        first = await provider.try_reserve_fetch()
+        assert first is not None
+        assert capacity.in_use == 1
+        result = await provider.fetch_reserved(
+            normalize_url(_DEEPSEEK_PAGE), first, SelectionBudget(1)
+        )
+        assert result == URLFetchCandidate(raw_content="# Fetched body", content="# Fetched body")
+        assert sends == [
+            ("a.test", "/v1/tools/search"),
+            ("a.test", "/v1/tools/search"),
+            ("a.test", "/v1/tools/fetch"),
+        ]
+        assert capacity.in_use == 0
+        assert capacity.max_observed_in_use == 1
+        # Three sends consume three permits; selection does not double-charge either stage.
+        assert rate.next_available_in_seconds() == 0
+        await rate.permit(timeout_seconds=0)
+        assert rate.next_available_in_seconds() == 60
+        assert await provider.try_reserve_fetch() is None
+        assert capacity.in_use == 0
 
 
 def _langsearch_pages(*items: object) -> dict[str, object]:
