@@ -8,6 +8,8 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [7.1.0] - 2026-12-14
+
 ### Added
 
 - Add opt-in DeepSeek keyword search and Markdown URL fetch through its official standalone APIs, with independent Search/Fetch enable flags and existing credential pooling.
