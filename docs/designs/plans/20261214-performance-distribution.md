@@ -1136,13 +1136,13 @@ Use existing private-daemon cleanup and safe evidence validators. Re-run only th
 - Update: implementation checkboxes and acceptance record in docs/designs/plans/20261214-performance-distribution.md.
 - Docs: testing §§2.5, 3.3, 7 and blocking criteria.
 
-- [ ] **Step 1: Check remaining acceptance gaps**
+- [x] **Step 1: Check remaining acceptance gaps**
 
 Review every coverage row below against actual tests/evidence. Resolve missing behavior tests before calling implementation complete. Do not add a new test merely to assert a comment or the existence of an evidence file.
 
 Confirm the final application tree matches the same source/fixture/diagnostic contract used for Task 1 measurements. Record the baseline and candidate commit ids, Python/HTTPX versions and fixture sizes. Verify all artifacts are synthetic/safe.
 
-- [ ] **Step 2: Compare genuine baseline and completed measurements**
+- [x] **Step 2: Compare genuine baseline and completed measurements**
 
 Using Task 1's recorded task-owned evidence directory and the same environment/harness, repeat baseline if the harness or environment changed, then run the completed tree:
 
@@ -1156,7 +1156,7 @@ Expected hard gate: each demanded standard body is decoded once per attempt, inc
 
 Record OA deterministic call-count reduction, eligible skip counts, equal-key coalescing and distinct-key overlap alongside configured rate/capacity assumptions. State explicitly there is no TTL.
 
-- [ ] **Step 3: Correct concrete defects, then run the required gates**
+- [x] **Step 3: Correct concrete defects, then run the required gates**
 
 Do not weaken tests, alter dependency policy or add unrelated refactors to obtain a green result. Use focused red/green fixes for any remaining defect, then run:
 
@@ -1181,7 +1181,7 @@ uv run --extra mcp python scripts/check_sensitive_urls.py --base 0474d8907898eac
 
 Retain normal CI secret-scan and verify aggregation. At the eventual authorized PR, verify the existing Linux Python 3.11/3.12/3.13/3.14 and macOS Python 3.12 matrix and quality/docs/package/secret-scan jobs. Do not claim local platforms or remote CI results that were not run.
 
-- [ ] **Step 4: Verify scope, artifacts and real results**
+- [x] **Step 4: Verify scope, artifacts and real results**
 
 Use LocalHost show_changes for status/diff review. Confirm only intended source/tests/docs/workflow/measurement tools are tracked, and no dist/site/temp snapshot/cache/credentials or raw smoke results entered commits. Keep the original specs intact unless an independently approved design change occurs.
 
@@ -1195,7 +1195,7 @@ The implementation record must contain actual commands and pass/fail/skip counts
 | Bright Data | Config/docs assertion, custom-origin compatibility, unchanged native request/header behavior, separate real Search and Fetch outcomes at new origin. |
 | Repository | Exact final commits, local gates, platform limitations and later verified PR CI status. |
 
-- [ ] **Step 5: Final refactor, review and implementation handoff**
+- [x] **Step 5: Final refactor, review and implementation handoff**
 
 Apply only necessary cleanup and rerun evidence invalidated by it. Logically separate HTTP, OA, Bright Data and distribution/docs commits, while keeping the atomic HTTP switch coherent. One worktree and one eventual PR cover the approved combined scope.
 
@@ -1267,7 +1267,7 @@ The validation above checks the plan as a document. No production implementation
 
 ## Implementation acceptance record
 
-Status: executing. Tasks 1–14 complete; Task 15 acceptance-gap fixes and final gates next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
+Status: implementation complete. Tasks 1–15 passed local acceptance; production PyPI/OIDC, published-package installation and the remote CI matrix remain external gates. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
 
 ### Task 1 — baseline and measurement infrastructure
 
@@ -1505,6 +1505,102 @@ These are five actual vendor executions: four passing and the retained initial S
 Read-only public PyPI project and exact 7.1.0 JSON endpoints still returned 404 during this step. Production OIDC setup, publication and installation from verified production PyPI remain the explicit external gate. The Task 13 documentation checkpoint is `915e9edd0b6f1896a6bf153dc5b8413be4d7c274`.
 
 The independent final read-only review found no further HTTP/OA blocking issue, and identified two acceptance gaps for Task 15: preserve existing GitHub distribution bytes in GitHub-only/partial-PyPI recovery, and reject a no-length template response truncated inside the final numeric setting while remaining valid TOML. Final implementation acceptance awaits these fixes and the required repository gates.
+
+### Task 15 — completed local acceptance and measurements
+
+Completed on 2026-12-14 in the existing design-performance-distribution-20261213 worktree. All 113 design scenarios were checked against the implemented tests and evidence. The inventory includes standard JSON/XML, text and custom protocols, DeepSeek, diagnostic and native error behavior, cache admission/eviction, concurrency/cancellation, immutable distribution recovery, and installation lifecycle. Production release behavior and post-publication installation remain the explicitly deferred external gates; they are not counted as executed local or network tests.
+
+**Final acceptance fixes.** The final review identified two concrete gaps, fixed with regression tests before final acceptance:
+
+- `b26c5b1b73341c94e44cd86712f77e196b5e715f` adds public GitHub release asset identity checks at build preflight, GitHub publication preflight and PyPI staging. The fixed verifier first positively identifies the public repository and then compares existing published wheel/sdist SHA-256 values with the same local byte snapshots used for metadata validation. A different existing sdist is rejected before an upload directory is created; matching partial recovery remains possible. API paths are constructed from validated repository/tag/release identifiers; metadata URLs are not followed. GitHub and PyPI jobs retain their independent permissions and compatible recovery behavior. This check covers public published assets, not private or draft assets, and does not provide an atomic transaction across the two destinations.
+- `cd7fc460651d7845835ecb49fb4bfd744ede51b9` makes the actual README configuration downloader require an exact Content-Length or a completed chunked response. A truncated final numeric TOML value that remains syntactically valid is now rejected, with owned temporary files cleaned and existing configuration preserved.
+
+The combined focused suite passed 376 tests; actionlint and the affected Ruff/mypy checks passed. The official-tag upgrade/template/uninstall case was rerun after the README fix: 1 passed in 32.41 seconds. Its first attempt without the temporary configured proxy stopped at git ls-remote with exit 128 before downloading the template; the proxy-enabled rerun passed. The independent final reviewer confirmed both original findings closed without widening the scope.
+
+The first final full-suite run found one outdated credential-pool acceptance expectation: 1 failed, 10028 passed, 43 skipped in 80.47 seconds. The failure was reproduced in isolation (1 failed, 0.34 seconds). `64d6897b86d265fd891277e4d2315cd63fc25142` changes only that test to DOI A, A, B: Crossref still sends through members 1, 2, 1; the second A reuses the OA result without consuming a credential, and B uses OA member 2. The complete web/academic/OA/LLM send order, authorization checks, selected LLM alias and outputs remain asserted, with added DOI/request-path checks. The module passed 15 tests in 0.82 seconds; the changed file passed format, Ruff and mypy checks. A separate read-only review confirmed that this preserves the original credential scheduling proof and explicitly exercises cache behavior.
+
+**Comparable HTTP measurements.** Baseline: `0474d8907898eac3ae765a790ee1cac22478927e`. Measured completed application candidate: `cd7fc460651d7845835ecb49fb4bfd744ede51b9`; the later `64d6897` commit changes only the acceptance test, so application and harness behavior are unchanged. Python 3.12.3 and HTTPX 0.28.1 were unchanged. The benchmark harness remained unchanged since its initial implementation commit, and the original baseline count probe was rerun to `before-recheck-counts.json`: its entire JSON matched `before-counts.json`. The original timing and memory evidence was retained.
+
+All eight fixtures retained exactly the same byte sizes, expected native outputs, request/retry behavior and safe diagnostic transcripts. DEBUG was off (WARNING logging). Timing and tracemalloc measurements ran separately with 10 warmup operations and 5 batches of 200 iterations. Each table value is the median of the batches followed by their population standard deviation; peak bytes describe an entire batch, not a single operation.
+
+| Workload | Fixture bytes | Decodes per attempt, before → after | Time before, µs/op | Time after, µs/op | Peak before, B/batch | Peak after, B/batch |
+|---|---:|---|---:|---:|---:|---:|
+| tavily_small | 165 | 2 → 1 | 176.06 ± 4.38 | 185.76 ± 4.44 | 236387 ± 1667 | 211708 ± 1801 |
+| arxiv_small | 205 | 2 → 1 | 298.96 ± 6.68 | 320.23 ± 7.25 | 282712 ± 2702 | 253134 ± 5166 |
+| tavily_large | 7703 | 2 → 1 | 381.20 ± 4.54 | 375.95 ± 4.89 | 243080 ± 504 | 227426 ± 273 |
+| arxiv_large | 7849 | 2 → 1 | 1226.06 ± 70.36 | 1209.51 ± 17.39 | 476891 ± 1831 | 457517 ± 1348 |
+| deepseek_fetch | 79887 | 2 → 1 | 423.10 ± 4.52 | 321.02 ± 4.45 | 390150 ± 630 | 377190 ± 134 |
+| keenable_inspector | 66 | 3 → 1 | 179.25 ± 2.98 | 196.42 ± 7.83 | 235137 ± 516 | 209474 ± 656 |
+| malformed_json | 11 | 2 → 1 | 185.00 ± 2.34 | 211.17 ± 6.01 | 245055 ± 368 | 303907 ± 591 |
+| retry_429 | 14 + 165 | 1,2 → 1,1 | 376.13 ± 2.79 | 437.19 ± 11.11 | 294162 ± 350 | 268509 ± 436 |
+
+The hard decode-count gate passed: every demanded standard body, including failed decoding, is decoded once per physical attempt; the retry fixture is 1,1 rather than 1,2. Inventory tests continue to cover zero decoding on undemanded/text/custom-codec paths and the unchanged provider-specific exception/diagnostic contracts. Nested JSON/model-content/custom codecs and bounded diagnostic previews remain separate operations as designed.
+
+Timing is an observation rather than a universal speedup claim. Three medians decreased and five increased. The large DeepSeek Fetch fixture decreased by 24.1%; the increased medians ranged from 5.5% to 16.2%. Seven peak-memory medians decreased; malformed JSON increased from 245055 to 303907 bytes (+58852 bytes, 24.0%). No unmeasured end-to-end or network latency benefit is inferred from these synthetic results.
+
+The actual commands were:
+
+~~~bash
+uv run --extra mcp python scripts/benchmark_response_decoding.py --source-tree . --measure counts --output .performance-distribution-hLWve2/after-counts.json
+uv run --extra mcp python scripts/benchmark_response_decoding.py --source-tree . --measure timing --batches 5 --iterations 200 --output .performance-distribution-hLWve2/after-timing.json
+uv run --extra mcp python scripts/benchmark_response_decoding.py --source-tree . --measure memory --batches 5 --iterations 200 --output .performance-distribution-hLWve2/after-memory.json
+~~~
+
+All returned exit 0. The before/after JSON files contain the complete batch values.
+
+**OA request evidence.** Task 8's actual baseline/candidate probe was retained and checked. It uses the actual Runtime, pooled resolver and Unpaywall adapter with deterministic MockTransport responses, one configured credential, no rate limit, no capacity limit and HTTP max_attempts=2 (503 Retry-After=0). Three repeated mixed batches and three concurrent equal-DOI calls give:
+
+| Case | Baseline logical resolver calls / HTTP sends | Completed logical resolver calls / HTTP sends |
+|---|---:|---:|
+| Positive resolution | 3 / 3 | 1 / 1 |
+| Negative 404 resolution | 3 / 3 | 1 / 1 |
+| Four OA fields already complete | 3 / 3 | 0 / 0 |
+| Persistent retryable 503 | 3 / 6 | 3 / 6 |
+| Three concurrent calls for one new DOI | 3 / 3 | 1 / 1 |
+| Total | 15 / 18 | 6 / 9 |
+
+Distinct-key HTTP overlap rose from 1 to 3; equal-key overlap fell from 3 to 1. Complete-field eligibility avoided all three resolver calls. Failure results remain uncached and are retried on later calls. The cache is the approved bounded 10000-entry daemon-lifetime LRU, with no TTL; cached positive and negative results remain until eviction or Runtime restart. Existing per-credential capacity/rate and shutdown behavior are covered separately by the runtime tests.
+
+**Final repository gates.** The implementation tree through `64d6897b86d265fd891277e4d2315cd63fc25142` passed the following. The only change after the original all-repository format/lint/type run was the acceptance test above, which separately passed all three checks.
+
+| Command / check | Observed result |
+|---|---|
+| `uv sync --locked --all-groups --extra mcp` | Exit 0; resolved 50 packages and checked 47. |
+| `uv audit --locked --preview-features audit-command` | Exit 0; 49 packages, no known vulnerabilities or adverse project statuses. |
+| `uv run --extra mcp ruff format --check src tests scripts` | Exit 0; 334 files already formatted. |
+| `uv run --extra mcp ruff check .` | Exit 0. |
+| `uv run --extra mcp mypy src tests scripts` | Exit 0; no issues in 330 source files. |
+| `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -v` | Exit 0; 10029 passed, 43 skipped in 78.24 seconds. |
+| `uv run --group docs --extra mcp python scripts/build_docs.py` | Exit 0; required `site/index.html` and `site/api/agent_search_gateway.html` exist, and the existing homepage placeholder check found no unresolved PROJECT_VERSION token. |
+| `uv build` | Exit 0; generated `dist/agent_search_gateway-7.1.0-py3-none-any.whl` and `dist/agent_search_gateway-7.1.0.tar.gz`. |
+| `actionlint .github/workflows/release.yml` | Exit 0. |
+| `uv run --extra mcp python scripts/check_sensitive_urls.py --base 0474d8907898eac3ae765a790ee1cac22478927e --head HEAD` | At implementation HEAD `64d6897`, 12 commit snapshots scanned; no non-example credential-bearing HTTP URLs found. |
+
+Local checks ran on Linux x86_64 with Python 3.12.3. The final acceptance-record commit is followed by another sensitive-URL scan and a clean-worktree check at handoff; its exact HEAD and observed result are reported to the user. Remote Linux Python 3.11/3.12/3.13/3.14 and macOS Python 3.12 CI jobs have not been run by this local task.
+
+Task 14's five actual isolated installation cases remain valid: base and MCP wheel, MCP sdist, checkout reinstall, and official Git-tag upgrade/template/uninstall. Packaging policy, version and entry points did not change after those cases. The actual README template flow was additionally rerun as recorded above. The final locally built files remain version 7.1.0 candidate bytes; they are not represented as the existing official v7.1.0 release files.
+
+**Live evidence and deferred production gates.** Reuse Task 14's five separately recorded real vendor executions: DeepSeek Search, DeepSeek Fetch, Bright Data Search's initial failure, its one diagnostic recheck, and Bright Data Fetch. DeepSeek and both successful Bright Data endpoints passed native checks. The first Bright Data Search returned HTTP 200 but failed the native header contract; its cause remains unknown. The same request/protocol/new origin succeeded on the one recheck without relaxed rules. This initial failure remains visible in the evidence. Controlled downstream Judge/Safety fixtures are not represented as real LLM executions.
+
+The read-only PyPI project/version checks returned 404. Trusted Publisher/environment setup, production OIDC exchange/publication, exact published PyPI base/MCP installations and the remote CI platform matrix still require later authorized execution and evidence. No tag, PR, remote message, production publication or account/protection change was performed. Public GitHub release compatibility checks do not claim private/draft visibility or cross-destination atomicity.
+
+**Scope and delivery.** The work stayed in the authorized worktree. Original architecture/error-handling/testing specs are unchanged; no dependency-policy or version bump was introduced. The HTTP switch is coherent, with OA, Bright Data, release and documentation changes in separate logical commits. The implementation commits are:
+
+| Commit | Scope |
+|---|---|
+| `00c91618ed86afcfdab351fcc834cb0210db930b` | Shared per-attempt HTTP decoding and benchmark harness. |
+| `73a533198a78922c9a8c7875da05fa84ddefbdad` | Decode faults, native protocols and observability regression tests. |
+| `179fe54997322d573551d9f66d5d01142d9e7202` | Bounded OA caching, coalescing and concurrent enrichment. |
+| `f190e69761c848e1ad539c68df6ff14e677b531d` | Bright Data origin migration and compatibility evidence. |
+| `f2216e9ac86a414ee698907a691fb756a987da46` | Immutable distribution checks and trusted PyPI publishing workflow. |
+| `915e9edd0b6f1896a6bf153dc5b8413be4d7c274` | Installation and version-matched configuration documentation/tests. |
+| `8a28e648df39df4912fba91142bf930de85f1f6b` | Isolated installations and native provider smoke evidence. |
+| `b26c5b1b73341c94e44cd86712f77e196b5e715f` | Preserve public GitHub distribution identities during partial recovery. |
+| `cd7fc460651d7845835ecb49fb4bfd744ede51b9` | Reject incomplete configuration transfers. |
+| `64d6897b86d265fd891277e4d2315cd63fc25142` | Verify OA cache hits preserve credential rotation. |
+
+Generated site, dist, virtual environment and the task-owned performance evidence directory are ignored; no credentials, cache snapshots or raw live responses entered these commits. Safe before/after JSON, baseline snapshot and `task14-operational-summary.json` remain under `.performance-distribution-hLWve2/` in this worktree. This plan contains the committed acceptance record. Local implementation is complete; the authorized local task ends after the final commit, scan and clean-worktree verification.
+
 
 
 
