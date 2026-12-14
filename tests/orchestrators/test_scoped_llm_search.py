@@ -6,12 +6,14 @@ from pathlib import Path
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
+from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import LLMInvocation, LLMSearchScope
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import ChatMessage
+from agent_search_gateway.providers.contracts import ChatMessage, OAResolver
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
+from tests.support.fakes import FakeOAResolver
 from tests.support.llm_stages import make_llm_stages
 
 PAPER_BLOCK = """## Paper
@@ -87,6 +89,8 @@ class ScopedClient:
 def make_orchestrator(
     tmp_path: Path,
     clients: dict[str, ScopedClient],
+    *,
+    resolver: OAResolver | None = None,
 ) -> SearchOrchestrator:
     invocations = tuple(LLMInvocation(name, f"{name}-model", {}) for name in clients)
     fallback = invocations[0]
@@ -104,7 +108,7 @@ def make_orchestrator(
         store=URLStore(),
         result_writer=ResultWriter(tmp_path),
         paper_aggregator=PaperAggregator(tuple(f"llm:{name}" for name in clients)),
-        paper_resolver=None,
+        paper_resolver=resolver,
     )
 
 
@@ -180,7 +184,8 @@ async def test_all_scope_schedules_branches_concurrently_and_writes_web_then_pap
     tmp_path: Path,
 ) -> None:
     client = ScopedClient("one", synchronize_branches=True)
-    orchestrator = make_orchestrator(tmp_path, {"one": client})
+    resolver = FakeOAResolver()
+    orchestrator = make_orchestrator(tmp_path, {"one": client}, resolver=CachedOAResolver(resolver))
     path = Path(
         await asyncio.wait_for(
             orchestrator.llm_search("prompt", request_id="55555555", scope="all"),
@@ -190,6 +195,9 @@ async def test_all_scope_schedules_branches_concurrently_and_writes_web_then_pap
     payloads = [json.loads(line) for line in path.read_text().splitlines()]
     assert [payload["type"] for payload in payloads] == ["web", "paper"]
     assert client.web_started.is_set() and client.paper_started.is_set()
+    paper = await orchestrator.llm_search("again", request_id="66666666", scope="paper")
+    assert {"type": "paper", **json.loads(Path(paper).read_text())} == payloads[1]
+    assert resolver.calls == ["10.1000/shared"]
 
 
 @pytest.mark.parametrize(

@@ -434,13 +434,13 @@ Consolidate genuinely shared count/fixture setup without hiding native expectati
 - Read: src/agent_search_gateway/providers/contracts.py; src/agent_search_gateway/models.py; src/agent_search_gateway/academic/normalization.py; src/agent_search_gateway/providers/pooled.py; src/agent_search_gateway/providers/academic/unpaywall.py.
 - Docs: architecture OA state decisions; error-handling §3.1; O05–O15.
 
-- [ ] **Step 1: Write the failing cache behavior tests**
+- [x] **Step 1: Write the failing cache behavior tests**
 
 Construct the wrapper around a recording resolver and then a real pooled Unpaywall/HttpExecutor/MockTransport path. Test canonical DOI variants; successful immutable OAResolution including is_open_access=False; definitive 404→None; ordinary raised failures followed by a new successful call; and direct invalid DOI preserving the underlying ProtocolFailure.
 
 Use capacity=2: insert A/B, hit A, insert C, then query B. Prove eviction by underlying calls and repeat for negative entries. Check the default 10,000 boundary through eviction/hit behavior, separate instances, and lack of time-driven expiry. Do not rely only on a private dict length.
 
-- [ ] **Step 2: Run to verify missing reuse or wrong admission**
+- [x] **Step 2: Run to verify missing reuse or wrong admission**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_cached_oa_resolver.py
@@ -448,7 +448,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_ca
 
 Expected: the intended absence of cached reuse/bounded admission fails; after the class exists, new cases fail on actual call count/value/eviction behavior.
 
-- [ ] **Step 3: Implement completed-result storage**
+- [x] **Step 3: Implement completed-result storage**
 
 Fix the constructor and protocol:
 
@@ -471,7 +471,7 @@ return value
 
 Validate a positive internal capacity; no public config or clock. Do not store exceptions, PaperRecord, credentials, HTTP responses or per-call swallowed-failure None. Keep the wrapper outside the pool, though Runtime wiring waits for Task 8. No cleanup timer, persistence, or public cache-control method.
 
-- [ ] **Step 4: Verify cache behavior and native no-match**
+- [x] **Step 4: Verify cache behavior and native no-match**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_cached_oa_resolver.py tests/providers/academic/test_unpaywall.py
@@ -479,7 +479,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_ca
 
 Expected: repeated positive/negative resolutions avoid additional underlying calls; failures retry on later calls; invalid DOI error and 404 semantics remain native; bound and recency hold.
 
-- [ ] **Step 5: Refactor the value/miss distinction**
+- [x] **Step 5: Refactor the value/miss distinction**
 
 Keep explicit membership for negative hits, and make all cache writes go through one small normal-return path. Re-run the focused suite. State in the implementation record that refresh is eviction/new Runtime, not TTL.
 
@@ -492,7 +492,7 @@ Keep explicit membership for negative hits, and make all cache writes go through
 - Regression: tests/runtime/test_singleflight.py; tests/orchestrators/test_url_fetch_singleflight.py.
 - Docs: error-handling §3.2; C02–C05, C08–C12, C17.
 
-- [ ] **Step 1: Write deterministic coalescing and cancellation tests**
+- [x] **Step 1: Write deterministic coalescing and cancellation tests**
 
 Use Events/barriers and bounded waits. Concurrent normalized-equal misses share one underlying resolve for success, definitive None and ordinary failure. Stage a race where an outer cache miss precedes a previous leader's cache commit but leadership is acquired afterwards; the new leader must recheck the completed LRU.
 
@@ -500,7 +500,7 @@ Cancel one follower while a leader and another follower remain. Separately cance
 
 The wrapper-level leader-cancel test must assert a private ordinary failed-lookup exception for the still-live follower, not a successful None. Tests release gates and join their tasks in finally.
 
-- [ ] **Step 2: Observe duplicate calls or leaked cancellation**
+- [x] **Step 2: Observe duplicate calls or leaked cancellation**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_cached_oa_resolver.py -k 'singleflight or follower or leader or cancellation'
@@ -508,7 +508,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_ca
 
 Expected: without coalescing there are duplicate underlying calls; a naive shield-only implementation incorrectly cancels a live follower or returns a cacheable None.
 
-- [ ] **Step 3: Reuse the existing primitive and adapt only OA**
+- [x] **Step 3: Reuse the existing primitive and adapt only OA**
 
 ~~~text
 cache miss:
@@ -533,7 +533,7 @@ Bind task = asyncio.current_task(). Convert shared-future cancellation only when
 
 Commit the successful LRU value before the group resolves followers. Ordinary failures and cancelled attempts never enter the completed cache.
 
-- [ ] **Step 4: Verify OA and unchanged Fetch semantics**
+- [x] **Step 4: Verify OA and unchanged Fetch semantics**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_cached_oa_resolver.py tests/runtime/test_singleflight.py tests/orchestrators/test_url_fetch_singleflight.py
@@ -541,7 +541,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_ca
 
 Expected: one equal-key leader, safe follower cancellation isolation, later retries after failed/cancelled work, no cache pollution. Existing generic leader cancellation still cancels its generic followers as its current test requires.
 
-- [ ] **Step 5: Refactor without enlarging concurrency ownership**
+- [x] **Step 5: Refactor without enlarging concurrency ownership**
 
 Keep _SharedOALookupCancelled private to cached_resolver.py; do not add public errors or a daemon service. Re-run deterministic interleavings after cleanup. The resolver owns completed entries and the primitive, never detached network tasks.
 
@@ -555,7 +555,7 @@ Keep _SharedOALookupCancelled private to cached_resolver.py; do not add public e
 - Regression: tests/academic/test_paper_aggregator_identity.py; tests/academic/test_paper_aggregator_merge.py.
 - Docs: O01–O04, O09–O10, O16–O17; C01, C06–C13.
 
-- [ ] **Step 1: Write eligibility, ordering and ownership tests**
+- [x] **Step 1: Write eligibility, ordering and ownership tests**
 
 Test complete four-field records with OA True and False; each missing field individually; PDF-only and OA-only records; no resolver/no DOI; canonical-equivalent duplicates with mixed complete/incomplete records. Assert exact immutable record equality and unchanged landing URL, identifiers, sources and ordering.
 
@@ -563,7 +563,7 @@ Hold three distinct DOI lookups at Events and require all to enter before any is
 
 Using the real wrapper, cancel a leader enrichment while an unrelated follower enrichment also resolves another DOI. The follower retains the cancelled shared DOI's original record and finishes its other DOI. Cover own cancellation, resolver-origin CancelledError, repeated cancellation and unexpected orchestration exit with all owned children settled.
 
-- [ ] **Step 2: Observe serial/over-eager/cleanup failures**
+- [x] **Step 2: Observe serial/over-eager/cleanup failures**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_oa_enrichment.py tests/academic/test_oa_enrichment_concurrency.py
@@ -571,7 +571,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_oa
 
 Expected before modification: complete records still query, distinct DOI barrier cannot all enter, or cancellation ownership assertions fail. Use bounded liveness waits; never leave blocked tasks when a red assertion fires.
 
-- [ ] **Step 3: Implement stable groups and explicit child ownership**
+- [x] **Step 3: Implement stable groups and explicit child ownership**
 
 ~~~text
 if resolver is None: return a copy of records
@@ -602,7 +602,7 @@ Keep _apply_resolution's existing truthiness/null precedence. Do not trim OA sta
 
 Update the existing rate-wait test's scheduling assumption: test_oa_rate_wait_timeout_retains_paper_and_logs_safe_reason must wait for a controlled Event before advancing ManualClock, not assume one asyncio.sleep(0) reaches the gate.
 
-- [ ] **Step 4: Verify enrichment and immutable paper behavior**
+- [x] **Step 4: Verify enrichment and immutable paper behavior**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_oa_enrichment.py tests/academic/test_oa_enrichment_concurrency.py tests/academic/test_cached_oa_resolver.py tests/academic/test_paper_aggregator_identity.py tests/academic/test_paper_aggregator_merge.py
@@ -610,7 +610,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_oa
 
 Expected: no-op records skip, all distinct misses overlap, equal keys coalesce, failures stay local, original order and field precedence hold, and all owned children settle before cancellation leaves enrichment.
 
-- [ ] **Step 5: Refactor small local helpers**
+- [x] **Step 5: Refactor small local helpers**
 
 Separate eligibility, one logged lookup and child settlement only where they clarify ownership. Keep failure-to-no-enrichment conversion in enrichment, never in the cross-request cache. Do not add HTTP attempt events for cache hits/followers.
 
@@ -625,13 +625,13 @@ Separate eligibility, one logged lookup and child settlement only where they cla
 - Regression: tests/runtime/test_provider_proxy.py; tests/runtime/test_credential_pool.py; tests/runtime/test_rate_gate.py; tests/orchestrators/test_agent_search_deadline.py.
 - Docs: O14–O17; C13–C17; testing §3.3.
 
-- [ ] **Step 1: Write shared-lifetime and pool-boundary tests**
+- [x] **Step 1: Write shared-lifetime and pool-boundary tests**
 
 Assert Runtime.oa_resolver, PaperSearchOrchestrator.resolver and SearchOrchestrator._paper_resolver are the same wrapper; disabled remains None. Run direct Paper Search followed by generated LLM/Agent paper results through actual finalize_paper_hits, including scope=all. Repeat positive/negative DOIs and complete records; verify exact ordered paper JSONL/admission with one logical resolution across workflows.
 
 Use real pool/Unpaywall/MockTransport to prove a hit bypasses credential selection, rate permits and HTTP; misses retain existing fallback/retry counts. Exercise capacity=1 and capacity=None, rate exhaustion/timeout under ManualClock, new Runtime refresh and shutdown while multiple enrichment children are active.
 
-- [ ] **Step 2: Verify failure at the shared resolver boundary**
+- [x] **Step 2: Verify failure at the shared resolver boundary**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/runtime/test_academic_runtime_assembly.py tests/orchestrators/test_paper_search_pipeline.py tests/orchestrators/test_scoped_llm_search.py tests/orchestrators/test_agent_search.py tests/daemon/test_daemon_shutdown.py
@@ -639,7 +639,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/runtime/test_aca
 
 Expected before wiring: the configured resolver is still the unwrapped pool and repeated workflows make extra OA calls.
 
-- [ ] **Step 3: Wrap once and preserve existing assembly**
+- [x] **Step 3: Wrap once and preserve existing assembly**
 
 Change only Runtime._build_oa_resolver's enabled return to CachedOAResolver(PooledOAResolver(pool)). Keep existing injection and clients/shutdown flow.
 
@@ -649,7 +649,7 @@ Allow the local make_orchestrator helper in test_scoped_llm_search.py to accept 
 
 For shutdown, use the existing daemon test flow and assert enrichment children/leases/inflight have settled before Runtime.aclose. Change daemon production code only if a concrete demonstrated defect requires it; the expected implementation needs no new daemon lifecycle.
 
-- [ ] **Step 4: Verify both paper-producing paths and resource controls**
+- [x] **Step 4: Verify both paper-producing paths and resource controls**
 
 ~~~bash
 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/runtime tests/orchestrators/test_paper_search_pipeline.py tests/orchestrators/test_scoped_llm_search.py tests/orchestrators/test_agent_search.py tests/orchestrators/test_agent_search_deadline.py tests/orchestrators/test_url_fetch_singleflight.py tests/daemon/test_daemon_shutdown.py tests/observability/test_provider_event_logging.py
@@ -657,7 +657,7 @@ WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/runtime tests/or
 
 Expected: one daemon-lifetime cache, unchanged pool controls and Fetch single-flight, deterministic paper outputs, and no resources surviving shutdown. A daily quota is not represented as a concurrency cap.
 
-- [ ] **Step 5: Refactor and record OA request reduction**
+- [x] **Step 5: Refactor and record OA request reduction**
 
 Record deterministic before/after logical and physical request counts for repeated positives, negatives, complete records and failures. Note capacity/rate assumptions and the approved no-TTL policy. Commit the OA work once its shared integration checkpoint is green.
 
@@ -1267,7 +1267,7 @@ The validation above checks the plan as a document. No production implementation
 
 ## Implementation acceptance record
 
-Status: executing. Tasks 1–4 complete; Task 5 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
+Status: executing. Tasks 1–8 complete; Task 9 next. Application baseline is 0474d8907898eac3ae765a790ee1cac22478927e; starting plan HEAD is 66002a6fca559538ed8bec5d2c7a452974553882. No production release, external message or account change has been performed.
 
 ### Task 1 — baseline and measurement infrastructure
 
@@ -1339,4 +1339,70 @@ Final commands and results:
 - Targeted `ruff check --output-format concise` and `ruff format --check` on the nine changed files: passed.
 
 These preservation regressions passed against the completed migration; no production defect was found or production change required. Interpreter-dependent recursion behavior is tested using a real HTTPX delegate followed by a deterministic injected RecursionError. No live provider request or final whole-repository acceptance is claimed by this checkpoint.
+
+### Task 5 — bounded completed OA results
+
+Completed and self-reviewed. Added `academic/cached_resolver.py` and `test_cached_oa_resolver.py`. The wrapper uses canonical DOI keys, explicit negative-hit membership, exact immutable result reuse and MRU promotion on hit/write; invalid DOI inputs pass through unchanged and exceptions never enter the cache. Default capacity is 10,000 and nonpositive capacity is rejected. Refresh occurs through eviction or a new Runtime/resolver instance; there is no TTL, timer or public cache setting.
+
+The normalized pass-through RED implementation failed 15 intended reuse, bound/recency and capacity assertions; invalid-input passthrough and native Unpaywall ProtocolFailure already passed. Tests use observable underlying calls, including real pooled Unpaywall/HTTPX responses, positive/negative eviction, the default boundary, independent instances and later successful retry after failure.
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_cached_oa_resolver.py tests/providers/academic/test_unpaywall.py`: 31 passed.
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q`: 9689 passed, 36 skipped at this checkpoint.
+- `uv run --extra mcp ruff check src/agent_search_gateway/academic/cached_resolver.py tests/academic/test_cached_oa_resolver.py`: passed.
+- Matching `ruff format --check` and `mypy` for the two files: passed.
+
+Task 4's test checkpoint is committed as `73a533198a78922c9a8c7875da05fa84ddefbdad`. OA changes remain together for the Task 8 integration commit. Singleflight, concurrent enrichment and Runtime wiring are subsequent tasks, not claimed by this step.
+
+### Task 6 — OA singleflight and cancellation origins
+
+Completed and self-reviewed; only the two Task 5 files were extended. The existing generic SingleflightGroup is reused unchanged. A new leader rechecks completed storage, commits a normal result before followers resume, and keeps ordinary/ cancelled failures out of the LRU. Only a follower with a present current task and zero pending own cancellations translates shared cancellation into the private fixed-message ordinary exception; own, leader and unknown-role cancellation retain CancelledError.
+
+RED checks independently demonstrated duplicate physical requests for normalized-equal positives/404/failure, a missing leader cache recheck, leaked shared cancellation, and incorrect conversion of own/simultaneous cancellation. Event-controlled tests cover retries after cleanup and valid writes surviving later cancellation.
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_cached_oa_resolver.py tests/runtime/test_singleflight.py tests/orchestrators/test_url_fetch_singleflight.py`: 39 passed.
+- `PYTHONASYNCIODEBUG=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_cached_oa_resolver.py -k 'singleflight or follower or leader or cancellation'`: five consecutive runs, each 8 passed and 17 deselected.
+- Targeted Ruff check, Ruff format --check and mypy for the two files: passed.
+
+The root also reviewed the production wrapper. No generic concurrency, Fetch, logging, enrichment or Runtime code changed in this task. All test-owned blocked tasks are released and joined; no detached lookup or retry service was introduced.
+
+### Task 7 — concurrent eligible DOI enrichment with owned cleanup
+
+Completed and self-reviewed. Updated enrichment and its existing tests and added `test_oa_enrichment_concurrency.py`. Eligible canonical keys are deduplicated in first-occurrence order, then resolved in owned concurrent tasks. Complete True/False OA records skip; each missing field and mixed complete/incomplete duplicate preserve fill-only semantics. Ordinary failures remain local, output order and unchanged records remain intact, and `_apply_resolution` is unchanged.
+
+RED checks demonstrated both complete-record overqueries, two lookups for canonical-equivalent inputs, failure to reach a three-key concurrency barrier, and missing sibling cleanup on resolver-origin cancellation/unexpected orchestration exit. The completed implementation shields the batch, joins all owned children, consumes the original batch outcome and preserves the initiating cancellation, including repeated-cancellation cleanup. The existing ManualClock timeout test now synchronizes on a controlled sleep event.
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/academic/test_oa_enrichment.py tests/academic/test_oa_enrichment_concurrency.py tests/academic/test_cached_oa_resolver.py tests/academic/test_paper_aggregator_identity.py tests/academic/test_paper_aggregator_merge.py`: 57 passed.
+- `PYTHONASYNCIODEBUG=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q -W error tests/academic/test_oa_enrichment_concurrency.py`: five consecutive runs, each 6 passed.
+- Ruff check, Ruff format --check and mypy on the three changed files: passed.
+
+No Runtime wiring, generic concurrency change or new semaphore was introduced. The real wrapper cross-enrichment cancellation test preserves the live follower's original shared-DOI record while its other DOI completes; all owned tasks settle before cancellation escapes.
+
+### Task 8 — shared Runtime, pool boundaries and shutdown
+
+Completed and self-reviewed. Runtime now wraps the existing PooledOAResolver once; both paper-producing orchestrators share it, disabled OA stays None, and the only production change is the import and enabled return. Tests unwrap the real cache for pool assertions, retain endpoint/contact rotation using distinct DOIs, and verify repeated hits. Direct paper, mixed LLM and Agent results retain exact ordered JSONL and admission while sharing positive/404 results and skipping complete records.
+
+The first integration RED had 1 failed/41 passed (duplicate 404); the complete pre-wiring RED had 6 failed/43 passed, including six actual cross-workflow calls where two were expected. Final verification:
+
+- `WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q tests/runtime tests/orchestrators/test_paper_search_pipeline.py tests/orchestrators/test_scoped_llm_search.py tests/orchestrators/test_agent_search.py tests/orchestrators/test_agent_search_deadline.py tests/orchestrators/test_url_fetch_singleflight.py tests/daemon/test_daemon_shutdown.py tests/observability/test_provider_event_logging.py`: 502 passed.
+- `PYTHONASYNCIODEBUG=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --extra mcp pytest -q -W error tests/runtime/test_academic_runtime_assembly.py tests/daemon/test_daemon_shutdown.py --tb=short`: three runs, each 14 passed.
+- Targeted Ruff check, Ruff format --check --diff and mypy on all eight Task 8 files: passed.
+
+A genuine deterministic comparison used the worktree's `.venv/bin/python -B` with `PYTHONPATH` set to each source tree's src, asserting the imported runtime path, against the immutable 0474d89 archive and current application. The identical probe uses real Runtime/PooledOAResolver/Unpaywall with MockTransport, one credential, no configured capacity/rate limit, two maximum HTTP attempts and 503 Retry-After=0. It runs three mixed batches followed by three simultaneous calls for one new DOI. Logical counts are underlying PooledOAResolver.resolve invocations; HTTP counts are MockTransport requests.
+
+| Scenario | Baseline logical / HTTP | Candidate logical / HTTP |
+|---|---:|---:|
+| Positive | 3 / 3 | 1 / 1 |
+| Definitive 404 | 3 / 3 | 1 / 1 |
+| Four OA fields complete | 3 / 3 | 0 / 0 |
+| Persistent 503 | 3 / 6 | 3 / 6 |
+| Concurrent equal DOI | 3 / 3 | 1 / 1 |
+| Total | 15 / 18 | 6 / 9 |
+
+Mixed-batch HTTP overlap rises from 1 to 3; equal-key overlap falls from 3 to 1. Separate real-pool tests preserve configured capacity=1, allow four distinct keys when only a daily rate quota is configured with no capacity limit, and prove completed hits consume no new selection/rate/HTTP work. A new Runtime refreshes results. The approved replacement for issue #51's original TTL criterion is explicit: no TTL; entries remain until LRU eviction or Runtime reconstruction.
+
+The daemon shutdown test snapshots at Runtime.aclose entry and asserts outside the callback that two active lookup children have settled, leases and inflight entries are zero, and the client has not closed early; final client/socket cleanup also passes. No daemon lifecycle changes were required.
+
+
+
+
 

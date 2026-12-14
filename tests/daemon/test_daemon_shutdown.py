@@ -1,17 +1,24 @@
 import asyncio
 from pathlib import Path
 
+import httpx
+import pytest
+
+from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
     ErrorResponse,
     KeywordSearchRequest,
     LLMSearchRequest,
+    PaperSearchRequest,
     ShutdownRequest,
     SuccessResponse,
 )
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
+from tests.runtime.conftest import configured_capacity
+from tests.runtime.test_academic_runtime_assembly import build_oa_runtime, openalex_response
 
 
 class _SlowSearch:
@@ -159,3 +166,71 @@ async def test_shutdown_timeout_cancels_active_requests_and_cleans_up(
     assert timeout_runtime.search_orchestrator.cancelled.is_set()
     assert timeout_runtime.close_calls == 1
     assert not timeout_paths.socket_file.exists()
+
+
+async def test_shutdown_joins_oa_children_before_runtime_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths(
+        config_file=tmp_path / "g.toml",
+        socket_file=tmp_path / "g.sock",
+        results_dir=tmp_path / "results",
+    )
+    entered = asyncio.Event()
+    children: set[asyncio.Task[object]] = set()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/works":
+            return openalex_response("one", "two")
+        child = asyncio.current_task()
+        assert child is not None
+        children.add(child)
+        if len(children) == 2:
+            entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("shutdown should have cancelled the lookup")
+
+    runtime = await build_oa_runtime(
+        paths, httpx.MockTransport(respond), credentials=[{"max_concurrency": 2}]
+    )
+    resolver = runtime.oa_resolver
+    assert isinstance(resolver, CachedOAResolver)
+    capacity = configured_capacity(resolver)
+    clients = list(runtime._resources._clients.values())
+    inflight = resolver._singleflight._inflight
+    close = runtime.aclose
+    snapshots: list[tuple[int, int, int, bool]] = []
+
+    async def observe_close() -> None:
+        # The daemon catches close errors. Check this snapshot after shutdown.
+        snapshots.append(
+            (
+                sum(task.cancelled() for task in children),
+                capacity.in_use,
+                len(inflight),
+                any(client.is_closed for client in clients),
+            )
+        )
+        await close()
+
+    async def expire_grace(tasks: tuple[asyncio.Task[object], ...], timeout: float) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(runtime, "aclose", observe_close)
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime, shutdown_waiter=expire_grace)
+    async with asyncio.timeout(5):
+        daemon_task = asyncio.create_task(daemon.start())
+        await daemon.ready.wait()
+        search = asyncio.create_task(send_request(paths.socket_file, PaperSearchRequest("papers")))
+        try:
+            await entered.wait()
+            assert capacity.in_use == len(inflight) == 2
+        finally:
+            response = await send_request(paths.socket_file, ShutdownRequest())
+            results = await asyncio.gather(search, return_exceptions=True)
+            await daemon_task
+    assert response == SuccessResponse("Daemon stopped.")
+    assert isinstance(results[0], ProtocolFailure)
+    assert snapshots == [(2, 0, 0, False)]
+    assert clients and all(client.is_closed for client in clients)
+    assert not paths.socket_file.exists()
