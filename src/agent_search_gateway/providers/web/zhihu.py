@@ -7,6 +7,17 @@ from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    resolve_options,
+    validate_native,
+    validate_query_scalars,
+)
 from ..contracts import KeywordSearchHit
 from ..diagnostics import (
     CandidateCounts,
@@ -17,12 +28,14 @@ from ..diagnostics import (
 )
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     configured_string,
     endpoint,
     failure,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
     require_list,
     require_object,
     selected_error_fields,
@@ -30,6 +43,29 @@ from .common import (
 
 _LOGGER = logging.getLogger(__name__)
 _BRANCHES = ("zhihu_search", "global_search")
+_BRANCH_POLICY = OperationPolicy(
+    protected=(
+        ("Query",),
+        ("query",),
+        ("queries",),
+        ("q",),
+        ("X-Request-Timestamp",),
+        ("x-request-timestamp",),
+        ("Content-Type",),
+        ("content-type",),
+        ("format",),
+        ("output",),
+        *OUT_OF_BAND_ACTIONS,
+    ),
+    validate=validate_query_scalars,
+)
+
+
+def _validate_branches(fields: NativeOptions) -> None:
+    if fields.keys() - set(_BRANCHES):
+        raise OptionError("Unknown search branch")
+    for branch in _BRANCHES:
+        fields[branch] = resolve_options(_BRANCH_POLICY, {}, fields.get(branch, {}))
 
 
 def _error_diagnostics(root: dict[str, object]) -> dict[str, object]:
@@ -63,6 +99,8 @@ def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object
 
 
 class ZhihuAdapter:
+    search_policy = OperationPolicy(validate=_validate_branches)
+
     def __init__(
         self,
         *,
@@ -76,15 +114,24 @@ class ZhihuAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
-        async def run_branch(branch: str) -> list[KeywordSearchHit] | Exception:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
+        site_fields, global_fields = (validate_native(options.values[key]) for key in _BRANCHES)
+
+        async def run_branch(
+            branch: str, fields: NativeOptions
+        ) -> list[KeywordSearchHit] | Exception:
             try:
-                return await self._search_branch(query, branch)
+                with parser_diagnostics(private_options=options.private):
+                    branch_options = PreparedOptions(fields, options.private)
+                    return await self._search_branch(query, branch, branch_options)
             except Exception as exc:
                 return exc
 
-        site = asyncio.create_task(run_branch(_BRANCHES[0]))
-        global_search = asyncio.create_task(run_branch(_BRANCHES[1]))
+        site = asyncio.create_task(run_branch(_BRANCHES[0], site_fields))
+        global_search = asyncio.create_task(run_branch(_BRANCHES[1], global_fields))
         try:
             results = await asyncio.gather(site, global_search)
         except asyncio.CancelledError:
@@ -102,7 +149,7 @@ class ZhihuAdapter:
                 "both search branches failed",
                 reason_code=safe_failure_reason(first),
                 diagnostics=diagnostic_fields_from_failure(first),
-            ) from first
+            ) from (None if options.private else first)
         hits: list[KeywordSearchHit] = []
         for branch, result in zip(_BRANCHES, results, strict=True):
             if isinstance(result, Exception):
@@ -122,7 +169,9 @@ class ZhihuAdapter:
                 hits.extend(result)
         return hits
 
-    async def _search_branch(self, query: str, branch: str) -> list[KeywordSearchHit]:
+    async def _search_branch(
+        self, query: str, branch: str, options: PreparedOptions
+    ) -> list[KeywordSearchHit]:
         def request_headers() -> dict[str, str]:
             return {
                 "Authorization": f"Bearer {self._secret.reveal()}",
@@ -131,10 +180,12 @@ class ZhihuAdapter:
             }
 
         url = endpoint(self._api_url, f"/api/v1/content/{branch}")
+        parameters = compose_parameters({"Query": query}, options.values)
         payload = await self._http.request_json(
             "GET",
-            f"{url}?{urlencode({'Query': query})}",
+            f"{url}?{urlencode(parameters)}",
             stage=branch,
+            private_options=options.private,
             headers=request_headers,
             response_diagnostics=_response_diagnostics,
         )

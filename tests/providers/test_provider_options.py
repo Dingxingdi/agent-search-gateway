@@ -14,6 +14,7 @@ from agent_search_gateway import __version__, provider_options
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import (
     ResolvedRatePolicy,
+    resolve_academic_provider_config,
     resolve_config,
     resolve_web_provider_config,
 )
@@ -1215,6 +1216,218 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
     ]
 
 
+async def test_baidu_branches_receive_only_their_own_fields() -> None:
+    registration = build_default_registry().require("baiduqianfan")
+    assert "search" in registration.operation_policies
+    policy = registration.operation_policies["search"]
+    payloads: list[object] = [{"references": []}, {"web_page_result": {"web_pages": []}}]
+    http = RecordingJsonExecutor(payloads * 2)
+    adapter = registration.factory(
+        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    )
+    assert isinstance(adapter, KeywordSearchProvider)
+    for agentic in ({"marker": "agentic"}, {}):
+        fields: dict[str, object] = {"web_search": {"marker": "web"}}
+        if agentic:
+            fields["agentic_search"] = agentic
+        options = provider_options.prepare_options(policy, {}, fields)
+        assert await adapter.search("graph", effective_options=options) == []
+        web, other = http.requests
+        assert isinstance(web.json_body, dict) and web.json_body["marker"] == "web"
+        assert other.json_body == {"query": "graph", "count": 10, **agentic}
+        assert web.private_options and other.private_options
+        http.requests.clear()
+
+
+async def test_zhihu_branches_receive_only_their_own_fields() -> None:
+    registration = build_default_registry().require("zhihu")
+    assert "search" in registration.operation_policies
+    policy = registration.operation_policies["search"]
+    http = RecordingJsonExecutor([{"Code": 0, "Data": {"Items": []}}] * 4)
+    adapter = registration.factory(
+        name="zhihu", secret=SecretValue("fixture-key"), http_executor=http
+    )
+    assert isinstance(adapter, KeywordSearchProvider)
+    for site in ({"marker": "site"}, {}):
+        fields: dict[str, object] = {"global_search": {"marker": "global"}}
+        if site:
+            fields["zhihu_search"] = site
+        options = provider_options.prepare_options(policy, {}, fields)
+        assert await adapter.search("graph", effective_options=options) == []
+        local, other = http.requests
+        assert parse_qsl(urlsplit(local.url).query) == [("Query", "graph"), *site.items()]
+        assert parse_qsl(urlsplit(other.url).query) == [("Query", "graph"), ("marker", "global")]
+        assert local.private_options and other.private_options
+        http.requests.clear()
+
+
+_DUAL_SEARCH = {
+    "baiduqianfan": ("web_search", "agentic_search"),
+    "zhihu": ("zhihu_search", "global_search"),
+}
+
+
+@pytest.mark.parametrize("provider", _DUAL_SEARCH)
+def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> None:
+    first, second = _DUAL_SEARCH[provider]
+    registration = build_default_registry().require(provider)
+    http = RecordingJsonExecutor([])
+    adapter = _web_adapter(registration, http, CASES["web", provider, "search"])
+    assert isinstance(adapter, KeywordSearchProvider)
+    gateway = PooledWebProvider(
+        CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+        policies=registration.operation_policies,
+    )
+    invalid: list[dict[str, object]] = [
+        {"unknown": {}},
+        {first: False},
+        {second: None},
+        {second: []},
+        {second: "not an object"},
+    ]
+    for branch in (first, second):
+        protected = ["callback", "webhook", "actions", "provider", "authorization"]
+        if provider == "zhihu":
+            protected.extend(["Query", "X-Request-Timestamp", "Content-Type"])
+            invalid_scalars: tuple[object, ...] = (None, {}, [], [2])
+            invalid.extend({branch: {"future": value}} for value in invalid_scalars)
+        else:
+            protected.extend(["messages", "search_source", "query", "stream"])
+        invalid.extend({branch: {field: "other"}} for field in protected)
+    for bad in invalid:
+        fields: dict[str, object] = {first: {"future": True}, **bad}
+        with pytest.raises(provider_options.OptionError):
+            gateway.prepare_options("search", fields)
+        table = {"extra_body": {"search": fields}}
+        with pytest.raises(ConfigFailure, match="extra_body.search"):
+            resolve_web_provider_config(
+                {"web_providers": {provider: table}}, build_default_registry(), {}
+            )
+    assert not http.requests
+
+
+def test_baidu_depth_limit_counts_the_operation_and_branch_objects() -> None:
+    policy = build_default_registry().require("baiduqianfan").operation_policies["search"]
+    nested: object = 1
+    for _ in range(30):
+        nested = [nested]
+    provider_options.prepare_options(policy, {}, {"web_search": {"future": nested}})
+    with pytest.raises(provider_options.OptionError, match="nesting"):
+        provider_options.prepare_options(policy, {}, {"web_search": {"future": [nested]}})
+
+
+@pytest.mark.parametrize("provider", _DUAL_SEARCH)
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("both_fail", [False, True])
+async def test_private_branch_failures_keep_only_safe_diagnostics(
+    provider: str, pooled: bool, both_fail: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    first, second = _DUAL_SEARCH[provider]
+    registration = build_default_registry().require(provider)
+    case = CASES["web", provider, "search"]
+    sibling = case.second_branch
+    assert sibling is not None
+    success = sibling.response_bytes(_FIXTURES / provider)
+    fields: dict[str, object] = {first: {"marker": _REFLECTION}}
+    requests: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if not both_fail and request.url.path == sibling.path:
+            return httpx.Response(200, content=success)
+        if provider == "zhihu":
+            return httpx.Response(200, json={"Code": 17, "Message": _REFLECTION})
+        return httpx.Response(200, json={"code": "InvalidArgument", "message": _REFLECTION})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        adapter = _web_adapter(registration, executor, case)
+        assert isinstance(adapter, KeywordSearchProvider)
+        if pooled:
+            gateway = PooledWebProvider(
+                CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+                policies=registration.operation_policies,
+                extra_body={"search": fields},
+            )
+            search = gateway.search(case.target)
+        else:
+            policy = registration.operation_policies["search"]
+            prepared = provider_options.prepare_options(policy, {}, fields)
+            search = adapter.search(case.target, effective_options=prepared)
+        if both_fail:
+            with pytest.raises(ExecutionFailure) as caught:
+                await search
+            error = caught.value
+            assert _REFLECTION not in repr((vars(error), error.__cause__, error.__context__))
+            assert not {"upstream_code", "upstream_message"} & error.diagnostics.keys()
+            assert not event_fields(caplog.records, "provider_partial_failure")
+        else:
+            assert await search == sibling.result
+            [partial] = event_fields(caplog.records, "provider_partial_failure")
+            assert partial["branch"] == first
+            assert not {"upstream_code", "upstream_message"} & partial.keys()
+
+    assert sorted(requests) == sorted((case.path, sibling.path))
+    attempts = event_fields(caplog.records, "http_attempt_completed")
+    assert {attempt["stage"] for attempt in attempts} == {first, second}
+    assert all(attempt.get("endpoint") is None for attempt in attempts)
+    for record in caplog.records:
+        if record.name.startswith("agent_search_gateway."):
+            assert _REFLECTION not in repr(vars(record))
+
+
+@pytest.mark.parametrize("provider", _DUAL_SEARCH)
+async def test_cancelling_private_search_waits_for_both_branch_finalizers(provider: str) -> None:
+    first, second = _DUAL_SEARCH[provider]
+    registration = build_default_registry().require(provider)
+    case = CASES["web", provider, "search"]
+    policy = registration.operation_policies["search"]
+    prepared = provider_options.prepare_options(policy, {}, {first: {"marker": _REFLECTION}})
+    pending: set[str] = set()
+    cleaned: set[str] = set()
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        branch = request.url.path.rsplit("/", 1)[1]
+        pending.add(branch)
+        if len(pending) == 2:
+            started.set()
+        try:
+            await asyncio.Event().wait()
+            raise AssertionError("Expected cancellation")
+        finally:
+            pending.remove(branch)
+            if not pending:
+                cleaning.set()
+            await release.wait()
+            cleaned.add(branch)
+
+    async with (
+        asyncio.timeout(5),
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
+    ):
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        adapter = _web_adapter(registration, executor, case)
+        assert isinstance(adapter, KeywordSearchProvider)
+        task = asyncio.create_task(adapter.search(case.target, effective_options=prepared))
+        try:
+            await started.wait()
+            assert pending == {first, second}
+            task.cancel()
+            await cleaning.wait()
+            assert not task.done()
+        finally:
+            release.set()
+            if not task.done() and not task.cancelling():
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert cleaned == {first, second}
+
+
 async def test_tavily_search_forwards_only_native_fields() -> None:
     registration = build_default_registry().require("tavily")
     policies = registration.operation_policies
@@ -1251,6 +1464,77 @@ def test_existing_registrations_have_no_implicit_policies(
     registration = registration_type("legacy", object, frozenset({"api_url"}), "none", "required")
     assert registration.operation_policies == {}
     assert registration.credential_option_keys == {"api_url"}
+
+
+def test_operation_cases_equal_registered_capabilities() -> None:
+    registry = build_default_registry()
+    web = registry.list_in_registration_order()
+    academics = build_default_academic_registry()
+    academic = academics.list_in_registration_order()
+    assert len(web) == 31
+    assert sum(item.capabilities.search for item in web) == 29
+    assert sum(item.capabilities.fetch for item in web) == 24
+    assert len(academic) == 7
+
+    expected: set[CaseKey] = set()
+    for item in web:
+        supported = set()
+        if item.capabilities.search:
+            supported.add("search")
+        if item.capabilities.fetch:
+            supported.add("fetch")
+        assert set(item.operation_policies) == supported
+        expected.update(("web", item.name, operation) for operation in supported)
+        for operation in {"search", "fetch", "resolve"} - supported:
+            table: dict[str, object] = {"extra_body": {operation: {}}}
+            with pytest.raises(ConfigFailure, match="unsupported operation"):
+                resolve_web_provider_config({"web_providers": {item.name: table}}, registry, {})
+        assert (item in registry.for_stage("search")) == item.capabilities.search
+        assert (item in registry.for_stage("fetch")) == item.capabilities.fetch
+
+    for source in academic:
+        assert set(source.operation_policies) == {"search"}
+        expected.add(("academic", source.name, "search"))
+        for operation in ("fetch", "resolve"):
+            table = {"extra_body": {operation: {}}}
+            with pytest.raises(ConfigFailure, match="unsupported operation"):
+                resolve_academic_provider_config(
+                    {"academic_providers": {source.name: table}}, academics, {}
+                )
+
+    assert len(expected) == 60
+    assert set(CASES) == expected
+    branches = {
+        (key, case.path, case.second_branch.path)
+        for key, case in CASES.items()
+        if case.second_branch is not None
+    }
+    assert branches == {
+        (
+            ("web", "baiduqianfan", "search"),
+            "/v2/ai_search/web_search",
+            "/v2/ai_search/agentic_search",
+        ),
+        (
+            ("web", "zhihu", "search"),
+            "/api/v1/content/zhihu_search",
+            "/api/v1/content/global_search",
+        ),
+    }
+    you = registry.require("youcom")
+    classify = you.transport_kind
+    assert classify is not None
+    variants = {
+        (operation, classify(settings, has_key))
+        for operation in you.operation_policies
+        for settings, has_key in (({}, True), ({"api_url": _YOU_FREE}, False))
+    }
+    assert variants == {
+        ("search", "rest"),
+        ("search", "free_mcp"),
+        ("fetch", "rest"),
+        ("fetch", "free_mcp"),
+    }
 
 
 def test_synthetic_operation_uses_registration_constraints() -> None:
@@ -1386,6 +1670,79 @@ _SYNTHETIC_QUERY_BYTES = {
 }
 
 
+async def _check_search_branches(
+    registration: WebProviderRegistration,
+    first: OperationCase,
+    second: OperationCase,
+    probe: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = registration.name
+    policy = registration.operation_policies["search"]
+    branches = {case.path.rsplit("/", 1)[1]: case for case in (first, second)}
+    assert first.target == second.target
+    assert isinstance(first.result, list) and isinstance(second.result, list)
+    expected_hits = [*first.result, *second.result]
+    fixtures = {case.path: case.response_bytes(_FIXTURES / provider) for case in branches.values()}
+    requests: list[httpx.Request] = []
+    returned = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        # Force the second branch to complete first on each search.
+        if request.url.path == first.path:
+            await returned.wait()
+        requests.append(request)
+        returned.set()
+        return httpx.Response(200, content=fixtures[request.url.path])
+
+    def check_requests(mode: str) -> None:
+        assert [request.url.path for request in requests] == [second.path, first.path]
+        for request, case in zip(requests, (second, first), strict=True):
+            expected = case.baseline if mode == "omitted" else getattr(case, mode).expected
+            _assert_request(request, case, expected)
+            if provider == "zhihu":
+                [timestamp] = request.headers.get_list("X-Request-Timestamp")
+                assert timestamp.isdecimal()
+                if mode == "synthetic":
+                    marker = b"%E7%AB%99" if case is first else b"%E7%BD%91"
+                    assert request.url.query == (
+                        b"Query=%E9%9B%AA+%2B%25%26&future=" + marker + b"+%2B%25%26"
+                    )
+        attempts = event_fields(caplog.records, "http_attempt_completed")
+        assert len(attempts) == 2
+        assert all((attempt.get("endpoint") is None) == (mode != "omitted") for attempt in attempts)
+        requests.clear()
+        returned.clear()
+        caplog.clear()
+
+    async with (
+        asyncio.timeout(5),
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
+    ):
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        adapter = _web_adapter(registration, executor, first)
+        assert isinstance(adapter, KeywordSearchProvider)
+        if probe == "protected":
+            for branch, case in branches.items():
+                with pytest.raises(provider_options.OptionError):
+                    provider_options.prepare_options(policy, {}, {branch: case.protected})
+            assert not requests
+        elif probe != "omitted":
+            config: dict[str, object] = {}
+            override: dict[str, object] = {}
+            if probe in {"configured", "override"}:
+                config = {name: case.configured.fields for name, case in branches.items()}
+            if probe in {"override", "synthetic"}:
+                override = {name: getattr(case, probe).fields for name, case in branches.items()}
+            prepared = provider_options.prepare_options(policy, config, override)
+            snapshot = deepcopy(prepared.values)
+            assert await adapter.search(first.target, effective_options=prepared) == expected_hits
+            assert prepared.values == snapshot
+            check_requests(probe)
+        assert await adapter.search(first.target) == expected_hits
+        check_requests("omitted")
+
+
 @pytest.mark.parametrize("key", CASES, ids=["-".join(key) for key in CASES])
 @pytest.mark.parametrize("probe", ["omitted", "configured", "override", "synthetic", "protected"])
 async def test_operation_options(
@@ -1404,6 +1761,10 @@ async def test_operation_options(
         directory = _FIXTURES
     assert operation in registration.operation_policies
     policy = registration.operation_policies[operation]
+    if case.second_branch is not None:
+        assert isinstance(registration, WebProviderRegistration) and operation == "search"
+        await _check_search_branches(registration, case, case.second_branch, probe, caplog)
+        return
     fixture = case.response_bytes(directory / provider)
     transport, requests = recording_response_transport(200, fixture)
     async with httpx.AsyncClient(transport=transport) as client:

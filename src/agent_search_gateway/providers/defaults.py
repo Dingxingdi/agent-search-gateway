@@ -217,6 +217,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             ZhihuAdapter,
             frozenset({"api_url"}),
+            operation_policies={"search": ZhihuAdapter.search_policy},
         ),
         WebProviderRegistration(
             "doubao",
@@ -267,6 +268,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             BaiduQianfanAdapter,
             frozenset({"api_url"}),
+            operation_policies={"search": BaiduQianfanAdapter.search_policy},
         ),
         WebProviderRegistration(
             "langsearch",
