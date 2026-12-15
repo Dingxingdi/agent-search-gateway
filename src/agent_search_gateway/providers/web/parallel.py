@@ -18,6 +18,7 @@ from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
@@ -27,6 +28,7 @@ from .common import (
     normalized_match,
     optional_string,
     parse_fetch_with_diagnostics,
+    parser_diagnostics,
     require_list,
     require_object,
     require_string,
@@ -47,13 +49,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 _VALID_MODES = frozenset({"turbo", "fast", "basic", "advanced"})
 _FETCH_POLICY_KEYS = frozenset({"max_age_seconds", "timeout_seconds", "disable_cache_fallback"})
 _MIN_MAX_AGE_SECONDS = 600
-_OUT_OF_BAND_ACTIONS = (
-    ("webhook",),
-    ("webhook_url",),
-    ("callback",),
-    ("callback_url",),
-    ("actions",),
-)
 
 
 def _validate_search(fields: NativeOptions) -> None:
@@ -101,7 +96,7 @@ class ParallelAdapter:
             ("search_query",),
             ("query",),
             ("queries",),
-            *_OUT_OF_BAND_ACTIONS,
+            *OUT_OF_BAND_ACTIONS,
         ),
         validate=_validate_search,
         removed_config_keys={
@@ -114,7 +109,7 @@ class ParallelAdapter:
             ("urls",),
             ("url",),
             ("advanced_settings", "full_content"),
-            *_OUT_OF_BAND_ACTIONS,
+            *OUT_OF_BAND_ACTIONS,
         ),
         validate=_validate_fetch_policy,
         removed_config_keys={"extract_fetch_policy": "advanced_settings.fetch_policy"},
@@ -201,7 +196,8 @@ class ParallelAdapter:
             json_body=compose_parameters(core, options.values),
             private_options=options.private,
         )
-        return parse_fetch_with_diagnostics(payload, parse)
+        with parser_diagnostics(private_options=options.private):
+            return parse_fetch_with_diagnostics(payload, parse)
 
     def _parse_fetch(
         self, payload: object, url: NormalizedURL, *, private: bool

@@ -16,6 +16,7 @@ from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
@@ -64,18 +65,9 @@ def _fetch_payload_diagnostics(payload: object, target: NormalizedURL) -> Mappin
     return {"response_kind": "object", "semantic_result": "empty" if empty_match else "no_match"}
 
 
-_OUT_OF_BAND_ACTIONS = (
-    ("webhook",),
-    ("webhook_url",),
-    ("callback",),
-    ("callback_url",),
-    ("actions",),
-)
-
-
 class TavilyAdapter:
-    search_policy = OperationPolicy(protected=(("query",), ("queries",), *_OUT_OF_BAND_ACTIONS))
-    fetch_policy = OperationPolicy(protected=(("urls",), ("url",), *_OUT_OF_BAND_ACTIONS))
+    search_policy = OperationPolicy(protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS))
+    fetch_policy = OperationPolicy(protected=(("urls",), ("url",), *OUT_OF_BAND_ACTIONS))
 
     def __init__(
         self,

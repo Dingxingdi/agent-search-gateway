@@ -19,6 +19,7 @@ from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     configured_string,
@@ -77,17 +78,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
     return safe_diagnostic_fields(fields)
 
 
-_OUT_OF_BAND_ACTIONS = (
-    ("webhook",),
-    ("webhook_url",),
-    ("webhookUrl",),
-    ("callback",),
-    ("callback_url",),
-    ("callbackUrl",),
-    ("actions",),
-)
-
-
 def _validate_search(fields: NativeOptions) -> None:
     if "engines" not in fields:
         return
@@ -103,11 +93,11 @@ def _validate_search(fields: NativeOptions) -> None:
 
 class OpenWebSearchAdapter:
     search_policy = OperationPolicy(
-        protected=(("query",), ("queries",), *_OUT_OF_BAND_ACTIONS),
+        protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS),
         validate=_validate_search,
         removed_config_keys={"engines": "engines"},
     )
-    fetch_policy = OperationPolicy(protected=(("url",), ("urls",), *_OUT_OF_BAND_ACTIONS))
+    fetch_policy = OperationPolicy(protected=(("url",), ("urls",), *OUT_OF_BAND_ACTIONS))
 
     def __init__(
         self,

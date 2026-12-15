@@ -823,6 +823,15 @@ async def test_private_jina_fetch_retains_json_looking_text(
 
 
 _REFLECTION = "private-option-value"
+_OUT_OF_BAND_FIELDS = (
+    "webhook",
+    "webhook_url",
+    "webhookUrl",
+    "callback",
+    "callback_url",
+    "callbackUrl",
+    "actions",
+)
 _WEB_PARSER_ERRORS: dict[tuple[str, str], object] = {
     ("brightdata", "search"): {"error": {"message": _REFLECTION, "code": _REFLECTION}},
     ("scrape_do", "search"): {"error": _REFLECTION},
@@ -957,15 +966,7 @@ def test_web_protected_inputs(provider: str, operation: str, keys: tuple[str, ..
         for endpoint in ("search_api_url", "fetch_api_url", "searchApiUrl", "fetchApiUrl"):
             with pytest.raises(provider_options.OptionError):
                 provider_options.prepare_options(policy, {}, {endpoint: "https://other.test/"})
-    for key in (
-        *keys,
-        "actions",
-        "callback",
-        "callback_url",
-        "callbackUrl",
-        "webhook",
-        "webhookUrl",
-    ):
+    for key in (*keys, *_OUT_OF_BAND_FIELDS):
         fields = {key: "private-marker"}
         for configured, override in [(fields, {}), ({}, fields)]:
             with pytest.raises(provider_options.OptionError, match="Protected"):
@@ -1030,9 +1031,7 @@ def test_proxy_options_bind_target_and_parser(provider: str, operation: str) -> 
         "method",
         "body",
         "async",
-        "actions",
-        "webhook",
-        "callbackUrl",
+        *_OUT_OF_BAND_FIELDS,
     ):
         fields = {key: _REFLECTION}
         for configured, override in [(fields, {}), ({}, fields)]:
@@ -1080,21 +1079,37 @@ async def test_private_proxy_failure_hides_echoes(
         assert marker not in stream.getvalue()
 
 
-async def test_private_fetch_has_no_reflected_url_cause() -> None:
-    registration = build_default_registry().require("exa")
+_REFLECTED_URL = f"https://example.com:{_REFLECTION}/"
+
+
+@pytest.mark.parametrize(
+    ("provider", "payload"),
+    [
+        ("exa", {"statuses": [{"id": _REFLECTED_URL}]}),
+        ("parallel", {"results": [{"url": _REFLECTED_URL}], "errors": []}),
+        ("parallel", {"results": [], "errors": [{"url": _REFLECTED_URL}]}),
+    ],
+)
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_private_fetch_has_no_reflected_url_cause(
+    provider: str, payload: object, pooled: bool
+) -> None:
+    registration = build_default_registry().require(provider)
     options = provider_options.prepare_options(
         registration.operation_policies["fetch"], {}, {"future": _REFLECTION}
     )
-    http = RecordingJsonExecutor([{"statuses": [{"id": f"https://example.com:{_REFLECTION}/"}]}])
-    adapter = registration.factory(
-        name="exa",
-        api_url="https://api.example.test",
-        secret=SecretValue("PRIVATE_AUTH"),
-        http_executor=http,
-    )
+    http = RecordingJsonExecutor([payload])
+    adapter = _web_adapter(registration, http, CASES["web", provider, "fetch"])
     assert isinstance(adapter, URLFetchProvider)
-    with pytest.raises(ExecutionFailure) as caught:
+    if pooled:
+        adapter = PooledWebProvider(
+            CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+            policies=registration.operation_policies,
+        )
+    with pytest.raises(ExecutionFailure, match="result URL is invalid") as caught:
         await adapter.fetch(normalize_url("https://example.com/"), effective_options=options)
+    [request] = http.requests
+    assert request.private_options
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
 
@@ -1286,7 +1301,7 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
         {second: "not an object"},
     ]
     for branch in (first, second):
-        protected = ["callback", "webhook", "actions", "provider", "authorization"]
+        protected = [*_OUT_OF_BAND_FIELDS, "provider", "authorization"]
         if provider == "zhihu":
             protected.extend(["Query", "X-Request-Timestamp", "Content-Type"])
             invalid_scalars: tuple[object, ...] = (None, {}, [], [2])
@@ -1881,8 +1896,10 @@ def test_firecrawl_protects_targets_and_metadata_only_search(
 
 @pytest.mark.parametrize("provider", ["tavily", "parallel", "firecrawl", "open_websearch"])
 @pytest.mark.parametrize("operation", ["search", "fetch"])
-@pytest.mark.parametrize("field", ["webhook", "webhook_url", "callback", "callback_url", "actions"])
+@pytest.mark.parametrize("field", _OUT_OF_BAND_FIELDS)
 def test_rejects_out_of_band_actions(provider: str, operation: str, field: str) -> None:
     policy = build_default_registry().require(provider).operation_policies[operation]
-    with pytest.raises(provider_options.OptionError, match="Protected"):
-        provider_options.prepare_options(policy, {}, {field: "https://other.test/"})
+    fields = {field: "https://other.test/"}
+    for configured, override in [(fields, {}), ({}, fields)]:
+        with pytest.raises(provider_options.OptionError, match="Protected"):
+            provider_options.prepare_options(policy, configured, override)

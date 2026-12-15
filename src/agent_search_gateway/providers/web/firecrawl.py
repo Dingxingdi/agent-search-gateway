@@ -18,6 +18,7 @@ from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
@@ -86,17 +87,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
     return {"semantic_result": "success", "response_kind": "object"}
 
 
-_OUT_OF_BAND_ACTIONS = (
-    ("webhook",),
-    ("webhook_url",),
-    ("webhookUrl",),
-    ("callback",),
-    ("callback_url",),
-    ("callbackUrl",),
-    ("actions",),
-)
-
-
 def _validate_search(fields: NativeOptions) -> None:
     limit = fields["limit"]
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
@@ -129,14 +119,14 @@ class FirecrawlAdapter:
             ("fetchPageContent",),
             ("formats",),
             ("parsers",),
-            *_OUT_OF_BAND_ACTIONS,
+            *OUT_OF_BAND_ACTIONS,
         ),
         validate=_validate_search,
         removed_config_keys={"search_limit": "limit", "search_highlights": "highlights"},
     )
     fetch_policy = OperationPolicy(
         defaults={"formats": ["markdown"], "parsers": []},
-        protected=(("url",), ("urls",), *_OUT_OF_BAND_ACTIONS),
+        protected=(("url",), ("urls",), *OUT_OF_BAND_ACTIONS),
         validate=_validate_fetch,
         removed_config_keys={"scrape_formats": "formats", "scrape_parsers": "parsers"},
     )
