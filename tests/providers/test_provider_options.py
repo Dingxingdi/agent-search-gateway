@@ -45,6 +45,37 @@ from tests.support.response_decoding import wire_decode_counts
 _FIXTURES = Path(__file__).parents[1] / "fixtures/providers"
 
 
+async def test_brave_query_values_survive_one_encoding() -> None:
+    registration = build_default_registry().require("brave")
+    assert set(registration.operation_policies) == {"search"}
+    policy = registration.operation_policies["search"]
+    transport, requests = recording_response_transport(200, b'{"web":{"results":[]}}')
+    async with httpx.AsyncClient(transport=transport) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brave")
+        adapter = registration.factory(
+            name="brave",
+            api_url="https://api.example.test",
+            secret=SecretValue("PRIVATE_AUTH"),
+            http_executor=executor,
+        )
+        assert isinstance(adapter, KeywordSearchProvider)
+        options = provider_options.prepare_options(
+            policy, {"count": 3}, {"count": 4, "futureFilter": "雪 +%&", "blank": ""}
+        )
+        assert await adapter.search("雪 +%&", effective_options=options) == []
+    [request] = requests
+    assert request.headers.get_list("X-Subscription-Token") == ["PRIVATE_AUTH"]
+    assert request.url.query == (
+        b"q=%E9%9B%AA+%2B%25%26&count=4&futureFilter=%E9%9B%AA+%2B%25%26&blank="
+    )
+    assert request.url.params.multi_items() == [
+        ("q", "雪 +%&"),
+        ("count", "4"),
+        ("futureFilter", "雪 +%&"),
+        ("blank", ""),
+    ]
+
+
 async def test_semantic_scholar_limit_is_encoded_once() -> None:
     registration = build_default_academic_registry().require("semantic_scholar")
     assert set(registration.operation_policies) == {"search"}
@@ -93,10 +124,24 @@ def _academic_adapter(
     return adapter
 
 
-@pytest.mark.parametrize("provider", _ACADEMIC_QUERY_PROVIDERS)
+@pytest.mark.parametrize(
+    ("provider", "operation"),
+    [
+        *((name, "search") for name in _ACADEMIC_QUERY_PROVIDERS),
+        ("brave", "search"),
+        ("serpapi", "search"),
+        ("tinyfish", "search"),
+        ("keenable", "fetch"),
+    ],
+)
 @pytest.mark.parametrize("value", [None, [], ["one"], {"filter": 1}])
-def test_academic_query_requires_one_scalar(provider: str, value: object) -> None:
-    policy = build_default_academic_registry().require(provider).operation_policies["search"]
+def test_query_requires_one_scalar(provider: str, operation: str, value: object) -> None:
+    registration: AcademicProviderRegistration | WebProviderRegistration
+    if provider in _ACADEMIC_QUERY_PROVIDERS:
+        registration = build_default_academic_registry().require(provider)
+    else:
+        registration = build_default_registry().require(provider)
+    policy = registration.operation_policies[operation]
     fields = {"future": value}
     with pytest.raises(provider_options.OptionError, match="scalar"):
         provider_options.prepare_options(policy, fields, {"future": "repair"})
@@ -199,7 +244,7 @@ def _web_adapter(
     case: OperationCase,
 ) -> object:
     settings: dict[str, object] = {"api_url": case.api_url}
-    if registration.name == "apify":
+    if registration.name in {"apify", "tinyfish"}:
         settings = {
             "search_api_url": "https://api.example.test/custom-search",
             "fetch_api_url": "https://api.example.test/custom-fetch",
@@ -236,8 +281,18 @@ async def test_deepseek_native_fields_preserve_metadata_and_private_previews(
     assert marker not in repr([vars(record) for record in caplog.records])
 
 
-@pytest.mark.parametrize("provider", ["deepseek", "apify", "scrapegraphai"])
-@pytest.mark.parametrize("operation", ["search", "fetch"])
+@pytest.mark.parametrize(
+    ("provider", "operation"),
+    [
+        ("brave", "search"),
+        ("serpapi", "search"),
+        *(
+            (provider, operation)
+            for provider in ("deepseek", "apify", "scrapegraphai", "tinyfish", "keenable")
+            for operation in ("search", "fetch")
+        ),
+    ],
+)
 @pytest.mark.parametrize("malformed", [True, False], ids=["malformed", "partial"])
 async def test_private_json_payload_decodes_once(
     provider: str, operation: str, malformed: bool, caplog: pytest.LogCaptureFixture
@@ -251,7 +306,9 @@ async def test_private_json_payload_decodes_once(
         response = httpx.Response(200, content=b'{"results":')
     elif operation == "search":
         payload = json.loads(case.response_bytes(_FIXTURES / provider))
-        payload["results"].insert(0, {"title": "Missing URL"})
+        container = payload["web"] if provider == "brave" else payload
+        key = "organic_results" if provider == "serpapi" else "results"
+        container[key].insert(0, {"title": "Missing URL"})
         response = httpx.Response(200, json=payload)
     else:
         response = httpx.Response(200, json={"url": case.target})
@@ -317,6 +374,15 @@ async def test_private_jina_fetch_retains_json_looking_text(
 
 _REFLECTION = "private-option-value"
 _WEB_PARSER_ERRORS: dict[tuple[str, str], object] = {
+    ("keenable", "search"): {"error": _REFLECTION, "code": "query_rejected"},
+    ("keenable", "fetch"): {"error": _REFLECTION, "code": "target_timeout"},
+    ("tinyfish", "search"): {"results": _REFLECTION},
+    ("tinyfish", "fetch"): {
+        "results": [],
+        "errors": [{"url": "https://example.com/tiny", "error": {"message": _REFLECTION}}],
+    },
+    ("brave", "search"): {"web": _REFLECTION},
+    ("serpapi", "search"): {"error": {"message": _REFLECTION, "code": _REFLECTION}},
     ("deepseek", "search"): {"error": {"code": _REFLECTION, "type": _REFLECTION}},
     ("deepseek", "fetch"): {"error": {"code": _REFLECTION, "type": _REFLECTION}},
     ("apify", "search"): {"error": _REFLECTION, "code": _REFLECTION},
@@ -381,6 +447,16 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
 @pytest.mark.parametrize(
     ("provider", "operation", "keys"),
     [
+        ("tinyfish", "fetch", ("url", "urls", "format", "links", "image_links")),
+        ("keenable", "fetch", ("url", "urls", "format")),
+        ("keenable", "search", ("q", "query", "queries", "format")),
+        ("tinyfish", "search", ("q", "query", "queries", "format")),
+        ("brave", "search", ("q", "query", "queries", "result_filter")),
+        (
+            "serpapi",
+            "search",
+            ("engine", "q", "query", "queries", "output", "async", "json_restrictor"),
+        ),
         ("deepseek", "search", ("query", "queries", "need_content", "ori_question")),
         ("deepseek", "fetch", ("url", "urls")),
         ("apify", "search", ("query", "queries", "actorId", "actor_id", "unwrap")),
@@ -409,14 +485,14 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
         ("valyu", "fetch", ("url", "urls", "async", "summary", "screenshot")),
     ],
 )
-def test_web_json_protected_inputs(provider: str, operation: str, keys: tuple[str, ...]) -> None:
+def test_web_protected_inputs(provider: str, operation: str, keys: tuple[str, ...]) -> None:
     registration = build_default_registry().require(provider)
-    if provider in {"anysearch", "yuanbao", "langsearch"}:
+    if provider in {"anysearch", "yuanbao", "langsearch", "brave", "serpapi"}:
         assert set(registration.operation_policies) == {"search"}
     policy = registration.operation_policies[operation]
     if provider == "jina":
         assert set(registration.operation_policies) == {"fetch"}
-    if provider == "apify":
+    if provider in {"apify", "tinyfish"}:
         for endpoint in ("search_api_url", "fetch_api_url", "searchApiUrl", "fetchApiUrl"):
             with pytest.raises(provider_options.OptionError):
                 provider_options.prepare_options(policy, {}, {endpoint: "https://other.test/"})
@@ -697,6 +773,21 @@ def _prepare_probe(
     return options, case.synthetic.expected
 
 
+_SYNTHETIC_QUERY_BYTES = {
+    ("web", "serpapi", "search"): (
+        b"engine=google&q=%E9%9B%AA+%2B%25%26&api_key=PRIVATE_AUTH"
+        b"&futureSearch=%E9%9B%AA+%2B%25%26&blank="
+    ),
+    ("web", "tinyfish", "search"): (
+        b"query=%E9%9B%AA+%2B%25%26&futureSearch=%E9%9B%AA+%2B%25%26&blank=&futureFlag=False"
+    ),
+    ("web", "keenable", "fetch"): (
+        b"url=https%3A%2F%2Fexample.com%2Ffinal%3Ftag%3D%E9%9B%AA%2B%2525%26tag%3D"
+        b"&futureFetch=%E9%9B%AA+%2B%25%26&blank=&futureFlag=True"
+    ),
+}
+
+
 @pytest.mark.parametrize("key", CASES, ids=["-".join(key) for key in CASES])
 @pytest.mark.parametrize("probe", ["omitted", "configured", "override", "synthetic", "protected"])
 async def test_operation_options(
@@ -742,6 +833,8 @@ async def test_operation_options(
             assert result == case.result
             [request] = requests
             _assert_request(request, case, expected)
+            if probe == "synthetic" and key in _SYNTHETIC_QUERY_BYTES:
+                assert request.url.query == _SYNTHETIC_QUERY_BYTES[key]
             [attempt] = event_fields(caplog.records, "http_attempt_completed")
             assert (attempt.get("endpoint") is None) == (probe != "omitted")
             if provider in {"apify", "deepseek"}:

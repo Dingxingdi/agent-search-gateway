@@ -83,6 +83,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             BraveAdapter,
             frozenset({"api_url"}),
+            operation_policies={"search": BraveAdapter.search_policy},
         ),
         WebProviderRegistration(
             "anysearch",
@@ -96,6 +97,10 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             TinyFishAdapter,
             frozenset({"search_api_url", "fetch_api_url"}),
+            operation_policies={
+                "search": TinyFishAdapter.search_policy,
+                "fetch": TinyFishAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "parallel",
@@ -165,6 +170,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             SerpApiAdapter,
             frozenset({"api_url"}),
+            operation_policies={"search": SerpApiAdapter.search_policy},
         ),
         WebProviderRegistration(
             "jina",
@@ -211,6 +217,10 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             KeenableAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": KeenableAdapter.search_policy,
+                "fetch": KeenableAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "open_websearch",

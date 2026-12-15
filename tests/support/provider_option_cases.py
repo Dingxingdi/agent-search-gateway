@@ -149,10 +149,145 @@ _VALYU_CONTENTS = {
     "screenshot": False,
     "async": False,
 }
+_KEENABLE_URL = "https://example.com/final?tag=雪+%25&tag="
+_TINYFISH_FETCH = {
+    "urls": ["https://example.com/tiny"],
+    "format": "markdown",
+    "links": False,
+    "image_links": False,
+}
+_SERPAPI_QUERY = {"engine": "google", "q": "雪 +%&", "api_key": "PRIVATE_AUTH"}
 _PAPER_QUERY = {"query": "graph", "search_type": "proprietary", "included_sources": ["academic"]}
 
 
 CASES: dict[CaseKey, OperationCase] = {
+    ("web", "keenable", "fetch"): OperationCase(
+        target=_KEENABLE_URL,
+        fixture="fetch_success.json",
+        result=URLFetchCandidate(
+            "  # Synthetic page\n\nA neutral body.\n", "  # Synthetic page\n\nA neutral body.\n"
+        ),
+        method="GET",
+        path="/v1/fetch",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline={"url": _KEENABLE_URL},
+        configured=Probe(
+            {"language": "en", "limit": 3},
+            {"url": _KEENABLE_URL, "language": "en", "limit": "3"},
+        ),
+        override=Probe({"limit": 5}, {"url": _KEENABLE_URL, "language": "en", "limit": "5"}),
+        synthetic=Probe(
+            {"futureFetch": "雪 +%&", "blank": "", "futureFlag": True},
+            {"url": _KEENABLE_URL, "futureFetch": "雪 +%&", "blank": "", "futureFlag": "True"},
+        ),
+        protected={"url": "https://other.test/"},
+    ),
+    ("web", "keenable", "search"): OperationCase(
+        target="graph",
+        fixture="search_success.json",
+        result=[
+            KeywordSearchHit("https://EXAMPLE.com/one#section", "First page", "first"),
+            KeywordSearchHit("https://example.com/two", "Second page", "second"),
+        ],
+        method="POST",
+        path="/v1/search",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline={"query": "graph", "max_results": 10},
+        configured=Probe(
+            {"max_results": 3, "filters": {"language": "en"}},
+            {"query": "graph", "max_results": 3, "filters": {"language": "en"}},
+        ),
+        override=Probe(
+            {"max_results": 5},
+            {"query": "graph", "max_results": 5, "filters": {"language": "en"}},
+        ),
+        synthetic=Probe(
+            {"futureSearch": {"kinds": ["news", "docs"]}},
+            {"query": "graph", "max_results": 10, "futureSearch": {"kinds": ["news", "docs"]}},
+        ),
+        protected={"query": "other"},
+    ),
+    ("web", "tinyfish", "fetch"): OperationCase(
+        target="https://example.com/tiny",
+        fixture="fetch.json",
+        result=URLFetchCandidate("TinyFish fetched markdown", "TinyFish fetched markdown"),
+        method="POST",
+        path="/custom-fetch",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline=_TINYFISH_FETCH,
+        configured=Probe(
+            {"settings": {"language": "en", "render": True}},
+            {**_TINYFISH_FETCH, "settings": {"language": "en", "render": True}},
+        ),
+        override=Probe(
+            {"settings": {"render": False}},
+            {**_TINYFISH_FETCH, "settings": {"language": "en", "render": False}},
+        ),
+        synthetic=Probe(
+            {"futureFetch": {"flags": [False, None]}},
+            {**_TINYFISH_FETCH, "futureFetch": {"flags": [False, None]}},
+        ),
+        protected={"format": "html"},
+    ),
+    ("web", "tinyfish", "search"): OperationCase(
+        target="雪 +%&",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://example.com/tiny", "TinyFish result", "TinyFish snippet")
+        ],
+        method="GET",
+        path="/custom-search",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline={"query": "雪 +%&"},
+        configured=Probe(
+            {"page": 2, "country": "us"},
+            {"query": "雪 +%&", "page": "2", "country": "us"},
+        ),
+        override=Probe({"page": 0}, {"query": "雪 +%&", "page": "0", "country": "us"}),
+        synthetic=Probe(
+            {"futureSearch": "雪 +%&", "blank": "", "futureFlag": False},
+            {"query": "雪 +%&", "futureSearch": "雪 +%&", "blank": "", "futureFlag": "False"},
+        ),
+        protected={"query": "other"},
+    ),
+    ("web", "serpapi", "search"): OperationCase(
+        target="雪 +%&",
+        fixture=(
+            b'{"organic_results":[{"link":"https://example.com/a","title":"A",'
+            b'"snippet":"Snippet A"}]}'
+        ),
+        result=[KeywordSearchHit("https://example.com/a", "A", "Snippet A")],
+        method="GET",
+        path="/search",
+        headers={},
+        baseline={**_SERPAPI_QUERY},
+        configured=Probe({"num": 3, "gl": "us"}, {**_SERPAPI_QUERY, "num": "3", "gl": "us"}),
+        override=Probe({"num": 5}, {**_SERPAPI_QUERY, "num": "5", "gl": "us"}),
+        synthetic=Probe(
+            {"futureSearch": "雪 +%&", "blank": ""},
+            {**_SERPAPI_QUERY, "futureSearch": "雪 +%&", "blank": ""},
+        ),
+        protected={"api_key": "other"},
+    ),
+    ("web", "brave", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[KeywordSearchHit("https://example.com/brave", "Brave result", "Brave snippet")],
+        method="GET",
+        path="/res/v1/web/search",
+        headers={"X-Subscription-Token": "PRIVATE_AUTH"},
+        baseline={"q": "graph", "count": "10"},
+        configured=Probe(
+            {"count": 3, "country": "us"},
+            {"q": "graph", "count": "3", "country": "us"},
+        ),
+        override=Probe({"count": 5}, {"q": "graph", "count": "5", "country": "us"}),
+        synthetic=Probe(
+            {"futureSearch": "雪 +%&", "blank": ""},
+            {"q": "graph", "count": "10", "futureSearch": "雪 +%&", "blank": ""},
+        ),
+        protected={"q": "graph"},
+    ),
     ("web", "deepseek", "search"): OperationCase(
         target="graph",
         fixture=(
