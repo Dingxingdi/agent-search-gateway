@@ -5,6 +5,7 @@ import pytest
 from agent_search_gateway.config import resolve_web_provider_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.provider_options import OptionError, resolve_options
 from agent_search_gateway.providers.contracts import ProviderCapabilities
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
@@ -1725,28 +1726,26 @@ def test_web_provider_use_proxy_is_strict_boolean(name: str, enabled: bool, valu
     "options",
     [
         {},
-        {"search_limit": 1},
-        {"search_limit": 10},
-        {"search_limit": 100},
-        {"search_highlights": True},
-        {"search_highlights": False},
-        {"scrape_formats": ["markdown"]},
-        {"scrape_formats": ["rawHtml"]},
-        {"scrape_formats": ["rawHtml", "markdown"]},
-        {"scrape_parsers": []},
-        {"scrape_parsers": ["pdf"]},
-        {"scrape_parsers": ["image"]},
-        {"scrape_parsers": ["image", "pdf"]},
+        {"search": {"limit": 1}},
+        {"search": {"limit": 10}},
+        {"search": {"limit": 100}},
+        {"search": {"highlights": True}},
+        {"search": {"highlights": False}},
+        {"fetch": {"formats": ["markdown"]}},
+        {"fetch": {"formats": ["rawHtml"]}},
+        {"fetch": {"formats": ["rawHtml", "markdown"]}},
+        {"fetch": {"parsers": []}},
+        {"fetch": {"parsers": ["pdf"]}},
+        {"fetch": {"parsers": ["image"]}},
+        {"fetch": {"parsers": ["image", "pdf"]}},
         {
-            "search_limit": 12,
-            "search_highlights": False,
-            "scrape_formats": ["markdown", "rawHtml"],
-            "scrape_parsers": ["pdf", "image"],
+            "search": {"limit": 12, "highlights": False},
+            "fetch": {"formats": ["markdown", "rawHtml"], "parsers": ["pdf", "image"]},
         },
     ],
 )
 def test_firecrawl_options_are_validated_before_runtime(
-    options: dict[str, object], enabled: bool
+    options: dict[str, dict[str, object]], enabled: bool
 ) -> None:
     [provider] = resolve_web_provider_config(
         {
@@ -1756,16 +1755,19 @@ def test_firecrawl_options_are_validated_before_runtime(
                     "enable_fetch": enabled,
                     "credentials": [{"api_key_env": "TEST_KEY"}],
                     "use_proxy": False,
-                    **options,
+                    "extra_body": options,
                 }
             }
         },
         build_default_registry(),
         {"TEST_KEY": "x"} if enabled else {},
     ).providers
-    assert dict(provider.options) == {
-        key: tuple(value) if isinstance(value, list) else value for key, value in options.items()
-    }
+    assert provider.options == {}
+    assert provider.extra_body == options
+    registration = build_default_registry().require("firecrawl")
+    for operation, fields in options.items():
+        policy = registration.operation_policies[operation]
+        assert resolve_options(policy, {}, fields) == resolve_options(policy, fields, {})
     assert provider.use_proxy is False
     assert provider.enable_search is enabled
     assert provider.enable_fetch is enabled
@@ -1791,34 +1793,38 @@ _INVALID_FIRECRAWL_CHOICES: list[object] = [
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("operation", "field", "value"),
     [
-        *[("search_limit", value) for value in _INVALID_FIRECRAWL_LIMITS],
-        *[("search_highlights", value) for value in _INVALID_FIRECRAWL_HIGHLIGHTS],
+        *[("search", "limit", value) for value in _INVALID_FIRECRAWL_LIMITS],
+        *[("search", "highlights", value) for value in _INVALID_FIRECRAWL_HIGHLIGHTS],
         *[
-            (field, value)
-            for field in ("scrape_formats", "scrape_parsers")
+            ("fetch", field, value)
+            for field in ("formats", "parsers")
             for value in _INVALID_FIRECRAWL_CHOICES
         ],
-        ("scrape_formats", []),
-        ("scrape_formats", ["markdown", "markdown"]),
-        ("scrape_formats", ["markdown", {"do-not-echo": "value"}]),
-        ("scrape_parsers", ["pdf", "pdf"]),
-        ("scrape_parsers", ["pdf", ["do-not-echo"]]),
+        ("fetch", "formats", []),
+        ("fetch", "formats", ["rawhtml"]),
+        ("fetch", "formats", ["markdown", "markdown"]),
+        ("fetch", "formats", ["markdown", {"do-not-echo": "value"}]),
+        ("fetch", "parsers", ["PDF"]),
+        ("fetch", "parsers", ["pdf", "pdf"]),
+        ("fetch", "parsers", ["pdf", ["do-not-echo"]]),
     ],
 )
 def test_firecrawl_explicit_options_reject_invalid_values(
-    field: str, value: object, enabled: bool
+    operation: str, field: str, value: object, enabled: bool
 ) -> None:
+    fields = {field: value}
+    table = {"enable_search": enabled, "extra_body": {operation: fields}}
+    registry = build_default_registry()
     with pytest.raises(ConfigFailure) as caught:
-        resolve_web_provider_config(
-            {"web_providers": {"firecrawl": {"enable_search": enabled, field: value}}},
-            build_default_registry(),
-            {},
-        )
+        resolve_web_provider_config({"web_providers": {"firecrawl": table}}, registry, {})
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert f"web_providers.firecrawl.{field}" in str(caught.value)
+    assert f"web_providers.firecrawl.extra_body.{operation}" in str(caught.value)
     assert "do-not-echo" not in str(caught.value)
+    with pytest.raises(OptionError) as error:
+        resolve_options(registry.require("firecrawl").operation_policies[operation], {}, fields)
+    assert "do-not-echo" not in str(error.value)
 
 
 @pytest.mark.parametrize(

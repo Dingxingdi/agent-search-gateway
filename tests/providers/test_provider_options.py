@@ -233,7 +233,40 @@ async def test_tavily_private_parser_failure_does_not_echo_options(operation: st
         assert error.reason == "invalid_results_envelope"
 
 
-@pytest.mark.parametrize("provider", ["tavily", "parallel"])
+@pytest.mark.parametrize(
+    ("operation", "keys"),
+    [
+        (
+            "search",
+            [
+                "query",
+                "queries",
+                "sources",
+                "scrapeOptions",
+                "scrape_options",
+                "scrape",
+                "fetchPageContent",
+                "formats",
+                "parsers",
+                "webhookUrl",
+                "callbackUrl",
+            ],
+        ),
+        ("fetch", ["url", "urls", "webhookUrl", "callbackUrl"]),
+    ],
+)
+def test_firecrawl_protects_targets_and_metadata_only_search(
+    operation: str, keys: list[str]
+) -> None:
+    policy = build_default_registry().require("firecrawl").operation_policies[operation]
+    for key in keys:
+        fields = {key: {"formats": ["markdown"]}}
+        for configured, override in [(fields, {}), ({}, fields)]:
+            with pytest.raises(provider_options.OptionError, match="Protected"):
+                provider_options.prepare_options(policy, configured, override)
+
+
+@pytest.mark.parametrize("provider", ["tavily", "parallel", "firecrawl"])
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 @pytest.mark.parametrize("field", ["webhook", "webhook_url", "callback", "callback_url", "actions"])
 def test_rejects_out_of_band_actions(provider: str, operation: str, field: str) -> None:

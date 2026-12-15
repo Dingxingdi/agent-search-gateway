@@ -36,6 +36,16 @@ class MigrationCase:
 
 
 MIGRATIONS = (
+    MigrationCase("web_providers.firecrawl", "search_limit", "search.limit", "25", "10"),
+    MigrationCase(
+        "web_providers.firecrawl", "search_highlights", "search.highlights", "false", "true"
+    ),
+    MigrationCase(
+        "web_providers.firecrawl", "scrape_formats", "fetch.formats", '["rawHtml"]', '["markdown"]'
+    ),
+    MigrationCase(
+        "web_providers.firecrawl", "scrape_parsers", "fetch.parsers", '["pdf"]', '["image"]'
+    ),
     MigrationCase("web_providers.parallel", "mode", "search.mode", '"turbo"', '"advanced"'),
     MigrationCase(
         "web_providers.parallel",
@@ -152,6 +162,71 @@ CASES: dict[CaseKey, OperationCase] = {
             {"urls": ["https://example.com/a"], "futureExtract": {"values": [False, None]}},
         ),
         protected={"url": "https://other.test/"},
+    ),
+    ("web", "firecrawl", "search"): OperationCase(
+        target="query",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://example.com/fire", "Firecrawl result", "Firecrawl snippet")
+        ],
+        method="POST",
+        path="/v2/search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"query": "query", "sources": ["web"], "limit": 10, "highlights": True},
+        configured=Probe(
+            {"limit": 25, "highlights": False},
+            {"query": "query", "sources": ["web"], "limit": 25, "highlights": False},
+        ),
+        override=Probe(
+            {"limit": 1},
+            {"query": "query", "sources": ["web"], "limit": 1, "highlights": False},
+        ),
+        synthetic=Probe(
+            {"futureSearch": {"filters": ["new"]}},
+            {
+                "query": "query",
+                "sources": ["web"],
+                "limit": 10,
+                "highlights": True,
+                "futureSearch": {"filters": ["new"]},
+            },
+        ),
+        protected={"sources": ["web"]},
+    ),
+    ("web", "firecrawl", "fetch"): OperationCase(
+        target="https://example.com/fire",
+        fixture="scrape.json",
+        result=URLFetchCandidate("<article>Fetched raw</article>", "Fetched markdown"),
+        method="POST",
+        path="/v2/scrape",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"url": "https://example.com/fire", "formats": ["markdown"], "parsers": []},
+        configured=Probe(
+            {"formats": ["rawHtml", "markdown"], "parsers": ["image", "pdf"]},
+            {
+                "url": "https://example.com/fire",
+                "formats": ["rawHtml", "markdown"],
+                "parsers": ["image", "pdf"],
+            },
+        ),
+        override=Probe(
+            {"parsers": []},
+            {
+                "url": "https://example.com/fire",
+                "formats": ["rawHtml", "markdown"],
+                "parsers": [],
+            },
+        ),
+        synthetic=Probe(
+            {"futureScrape": {"preview": False}},
+            {
+                "url": "https://example.com/fire",
+                "formats": ["markdown"],
+                "parsers": [],
+                "futureScrape": {"preview": False},
+            },
+        ),
+        protected={"url": "https://example.com/fire"},
     ),
     ("web", "parallel", "search"): OperationCase(
         target="retrieval",

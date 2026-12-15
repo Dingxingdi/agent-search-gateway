@@ -235,7 +235,7 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
     [
         ("rawBase64", {}),
         ("markdown", {}),
-        ("rawHtml", {"scrape_formats": ["rawHtml"], "scrape_parsers": ["image"]}),
+        ("rawHtml", {"extra_body": {"fetch": {"formats": ["rawHtml"], "parsers": ["image"]}}}),
     ],
     ids=["raw-base64-only", "default-markdown", "raw-html-with-image-parser"],
 )

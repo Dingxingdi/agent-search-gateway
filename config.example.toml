@@ -23,13 +23,17 @@ api_key_env = "TAVILY_API_KEY"
 
 [web_providers.firecrawl]
 use_proxy = true
-# Search returns metadata; only explicit Fetch requests page content.
-search_limit = 10
-search_highlights = true
-scrape_formats = ["markdown"]
-scrape_parsers = []
 enable_search = true
 enable_fetch = true
+
+# Search returns metadata. Only explicit Fetch requests page content.
+[web_providers.firecrawl.extra_body.search]
+limit = 10
+highlights = true
+
+[web_providers.firecrawl.extra_body.fetch]
+formats = ["markdown"]
+parsers = []
 
 [[web_providers.firecrawl.credentials]]
 # Authenticated Free Search and Scrape, each 10/min. Browser workers use a separate queue.

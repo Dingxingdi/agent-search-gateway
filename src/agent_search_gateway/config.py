@@ -203,27 +203,6 @@ def _validate_choice_list(
     return tuple(value)
 
 
-def _validate_firecrawl_options(options: dict[str, object]) -> None:
-    label = "web_providers.firecrawl"
-    if "search_limit" in options:
-        limit = _positive_int(options["search_limit"], f"{label}.search_limit")
-        if limit > 100:
-            raise _config_error(f"{label}.search_limit must be at most 100")
-    if "search_highlights" in options and not isinstance(options["search_highlights"], bool):
-        raise _config_error(f"{label}.search_highlights must be a boolean")
-    if "scrape_formats" in options:
-        options["scrape_formats"] = _validate_choice_list(
-            options["scrape_formats"], f"{label}.scrape_formats", frozenset({"markdown", "rawHtml"})
-        )
-    if "scrape_parsers" in options:
-        options["scrape_parsers"] = _validate_choice_list(
-            options["scrape_parsers"],
-            f"{label}.scrape_parsers",
-            frozenset({"pdf", "image"}),
-            allow_empty=True,
-        )
-
-
 def _validate_options(
     registration: WebProviderRegistration,
     options: dict[str, object],
@@ -232,8 +211,6 @@ def _validate_options(
     if unknown:
         names = ", ".join(sorted(unknown))
         raise _config_error(f"unknown config key(s) for {registration.name}: {names}")
-    if registration.name == "firecrawl":
-        _validate_firecrawl_options(options)
 
 
 def _resolve_web_credentials(

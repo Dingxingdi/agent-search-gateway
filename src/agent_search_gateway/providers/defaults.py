@@ -52,9 +52,11 @@ def build_default_registry() -> ProviderRegistry:
             "firecrawl",
             ProviderCapabilities(search=True, fetch=True),
             FirecrawlAdapter,
-            frozenset(
-                {"api_url", "search_limit", "search_highlights", "scrape_formats", "scrape_parsers"}
-            ),
+            frozenset({"api_url"}),
+            operation_policies={
+                "search": FirecrawlAdapter.search_policy,
+                "fetch": FirecrawlAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "exa",

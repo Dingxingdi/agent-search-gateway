@@ -611,14 +611,9 @@ async def test_example_http_options_reach_runtime_requests(
     assert firecrawl["use_proxy"] is True
     assert zhihu["use_proxy"] is False
     assert arxiv["use_proxy"] is unpaywall["use_proxy"] is chat["use_proxy"] is True
-    assert {
-        key: firecrawl[key]
-        for key in ("search_limit", "search_highlights", "scrape_formats", "scrape_parsers")
-    } == {
-        "search_limit": 10,
-        "search_highlights": True,
-        "scrape_formats": ["markdown"],
-        "scrape_parsers": [],
+    assert firecrawl["extra_body"] == {
+        "search": {"limit": 10, "highlights": True},
+        "fetch": {"formats": ["markdown"], "parsers": []},
     }
     assert {
         key: arxiv[key] for key in ("query_fields", "max_results", "sort_by", "sort_order")
@@ -637,12 +632,10 @@ async def test_example_http_options_reach_runtime_requests(
         for table in (firecrawl, arxiv, unpaywall, chat):
             table["use_proxy"] = False
         zhihu["use_proxy"] = True
-        firecrawl.update(
-            search_limit=7,
-            search_highlights=False,
-            scrape_formats=["rawHtml", "markdown"],
-            scrape_parsers=["pdf", "image"],
-        )
+        firecrawl["extra_body"] = {
+            "search": {"limit": 7, "highlights": False},
+            "fetch": {"formats": ["rawHtml", "markdown"], "parsers": ["pdf", "image"]},
+        }
         arxiv.update(
             query_fields=["abs"],
             max_results=8,
