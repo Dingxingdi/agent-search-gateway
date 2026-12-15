@@ -258,6 +258,12 @@ def test_policy_additions_are_rechecked_without_leaking_conditional_defaults() -
         "SGAI-APIKEY",
         "token",
         "access.Token",
+        "X-Auth-Token",
+        "x_accessToken",
+        "ID_TOKEN",
+        "session-token",
+        "JWT",
+        "accessSecret",
         "authORIZATION",
         "ApiKeyEnv",
         "credential",
@@ -265,8 +271,16 @@ def test_policy_additions_are_rechecked_without_leaking_conditional_defaults() -
         "MAILTO",
         "api.Endpoint",
         "base_url",
+        "search_api_url",
+        "Fetch-API.Url",
         "use-Proxy",
         "HTTP_PROXY",
+        "allProxy",
+        "NO_PROXY",
+        "trust_env",
+        "proxyUsername",
+        "PROXY-password",
+        "proxy_auth",
         "cookies",
         "X_API_TOKEN",
         "requestHeaders",
@@ -274,7 +288,11 @@ def test_policy_additions_are_rechecked_without_leaking_conditional_defaults() -
         "env",
     ],
 )
-def test_restricted_names_are_checked_inside_array_members(name: str) -> None:
+def test_restricted_names_are_checked_at_root_and_inside_array_members(name: str) -> None:
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(), {name: "private-value"}, {})
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(), {}, {name: "private-value"})
     fields = {"private-fields": [[{name: "private-value"}]]}
     with pytest.raises(OptionError) as error:
         resolve_options(OperationPolicy(), fields, {"private-fields": []})
@@ -300,7 +318,24 @@ def test_restricted_names_are_checked_inside_array_members(name: str) -> None:
 )
 def test_gateway_controls_cannot_become_native_fields(name: str) -> None:
     with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(), {name: True}, {})
+    with pytest.raises(OptionError):
         resolve_options(OperationPolicy(), {}, {name: True})
+
+
+@pytest.mark.parametrize(
+    "name", ["fetch_order", "Input-Limits", "llmRequestBodyBytes", "AGENT.prompt_bytes"]
+)
+def test_gateway_order_and_input_limits_are_reserved_only_at_root(name: str) -> None:
+    policy = OperationPolicy()
+    fields = {name: 1}
+    with pytest.raises(OptionError):
+        resolve_options(policy, fields, {})
+    with pytest.raises(OptionError):
+        resolve_options(policy, {}, fields)
+    nested = {"tuning": [fields]}
+    assert resolve_options(policy, nested, {}) == nested
+    assert resolve_options(policy, {}, nested) == nested
 
 
 def test_restricted_spelling_checks_do_not_ban_substrings_or_rewrite_keys() -> None:
@@ -311,6 +346,9 @@ def test_restricted_spelling_checks_do_not_ban_substrings_or_rewrite_keys() -> N
         "header_summary": True,
         "apiKeyCount": 4,
         "proxy_region": "region",
+        "search_api_url_hint": "literal",
+        "continuation_token": "next",
+        "proxy_username_hint": "literal",
         "fetch_policy": {"disable_cache_fallback": False},
     }
     assert resolve_options(OperationPolicy(), {}, fields) == fields
