@@ -28,6 +28,7 @@ class JsonRequester(Protocol):
         response_decoder: ResponseDecoder | None = None,
         max_response_bytes: int | None = None,
         preview_bodies: bool = True,
+        private_options: bool = False,
         inherit_client_defaults: bool = True,
     ) -> object: ...
 
@@ -42,6 +43,8 @@ class TextRequester(Protocol):
         headers: Mapping[str, str] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> str: ...
 
 

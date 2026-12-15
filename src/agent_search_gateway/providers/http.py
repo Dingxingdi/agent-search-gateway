@@ -34,6 +34,7 @@ from .diagnostics import (
     best_effort_diagnostics,
     diagnostic_fields_from_failure,
     safe_diagnostic_fields,
+    safe_failure_reason,
 )
 from .response import ResponseContext
 
@@ -150,6 +151,8 @@ def _text_diagnostics(
     response: httpx.Response,
     response_context: ResponseContext[object],
     extract: ResponseDiagnosticExtractor | None,
+    *,
+    private_options: bool,
 ) -> Mapping[str, object]:
     # XML retains the same HTTP/text defaults before its provider-specific overlay.
     fields: dict[str, object] = {
@@ -159,7 +162,11 @@ def _text_diagnostics(
         ),
     }
     if extract is not None:
-        fields.update(best_effort_diagnostics(lambda: extract(response_context)))
+        fields.update(
+            best_effort_diagnostics(
+                lambda: extract(response_context), private_options=private_options
+            )
+        )
     return fields
 
 
@@ -207,6 +214,7 @@ class HttpExecutor:
         response_decoder: ResponseDecoder | None = None,
         max_response_bytes: int | None = None,
         preview_bodies: bool = True,
+        private_options: bool = False,
         inherit_client_defaults: bool = True,
     ) -> object:
         """Request JSON, optionally limiting successful response bytes before decoding.
@@ -239,6 +247,7 @@ class HttpExecutor:
             protocol_attempt=protocol_attempt,
             max_response_bytes=max_response_bytes,
             preview_bodies=preview_bodies,
+            private_options=private_options,
             inherit_client_defaults=inherit_client_defaults,
             mode="custom" if response_decoder is not None else "json",
             response_inspector=response_inspector,
@@ -255,16 +264,21 @@ class HttpExecutor:
                 f"{self._provider_name}/{stage}: response was not valid JSON",
                 diagnostics={"category": "decode"},
             )
-            failure.__cause__ = exc
+            if not private_options:
+                failure.__cause__ = exc
         except ExecutionFailure as exc:
-            failure = exc
+            failure = (
+                self._private_failure(stage, response.status_code, exc) if private_options else exc
+            )
         else:
             failure = None
 
-        endpoint = http_endpoint_for_log(url)
+        endpoint = None if private_options else http_endpoint_for_log(url)
         if response_decoder is not None:
             fields = (
-                best_effort_diagnostics(lambda: response_diagnostics(response_context))
+                best_effort_diagnostics(
+                    lambda: response_diagnostics(response_context), private_options=private_options
+                )
                 if response_diagnostics is not None
                 else {}
             )
@@ -312,6 +326,8 @@ class HttpExecutor:
         prepared_body: PreparedInput | None = None,
         protocol_attempt: int | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> str:
         _, response_context, _, _, _ = await self._request_response(
             method,
@@ -322,6 +338,8 @@ class HttpExecutor:
             json_body=json_body,
             prepared_body=prepared_body,
             protocol_attempt=protocol_attempt,
+            preview_bodies=preview_bodies,
+            private_options=private_options,
             mode="text",
             response_diagnostics=response_diagnostics,
         )
@@ -339,6 +357,8 @@ class HttpExecutor:
         prepared_body: PreparedInput | None = None,
         protocol_attempt: int | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> ET.Element:
         _, response_context, _, _, _ = await self._request_response(
             method,
@@ -349,6 +369,8 @@ class HttpExecutor:
             json_body=json_body,
             prepared_body=prepared_body,
             protocol_attempt=protocol_attempt,
+            preview_bodies=preview_bodies,
+            private_options=private_options,
             mode="xml",
             response_diagnostics=response_diagnostics,
         )
@@ -370,8 +392,10 @@ class HttpExecutor:
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
         max_response_bytes: int | None = None,
         preview_bodies: bool = True,
+        private_options: bool = False,
         inherit_client_defaults: bool = True,
     ) -> tuple[httpx.Response, ResponseContext[object], int, float, dict[str, object]]:
+        preview_bodies = preview_bodies and not private_options
         defer_diagnostic = mode == "custom"
         if max_response_bytes is not None and (
             type(max_response_bytes) is not int or max_response_bytes <= 0
@@ -381,7 +405,7 @@ class HttpExecutor:
             raise ValueError("json_body and prepared_body are mutually exclusive")
         attempt = 0
         attempt_started = self._monotonic()
-        log_endpoint = http_endpoint_for_log(url)
+        log_endpoint = None if private_options else http_endpoint_for_log(url)
         protocol_fields = (
             {"protocol_attempt": protocol_attempt} if protocol_attempt is not None else {}
         )
@@ -451,8 +475,8 @@ class HttpExecutor:
                 delay_source="backoff",
                 elapsed_ms=attempt_elapsed_ms,
                 category="transport",
-                transport_type=type(exc).__name__,
                 exc_info=False,
+                **({} if private_options else {"transport_type": type(exc).__name__}),
             )
 
         async def operation() -> tuple[httpx.Response, ResponseContext[object]]:
@@ -588,7 +612,8 @@ class HttpExecutor:
                             "http_status": response.status_code,
                             "response_bytes": received_bytes,
                             "content_type": response.headers.get("content-type"),
-                        }
+                        },
+                        private_options=private_options,
                     )
                     if max_response_bytes is not None and incomplete_category is not None:
                         response_fields.update(
@@ -645,7 +670,14 @@ class HttpExecutor:
                 if response_inspector is not None and (
                     max_response_bytes is None or response.is_success
                 ):
-                    failure = response_inspector(response_context)
+                    try:
+                        failure = response_inspector(response_context)
+                    except ProviderResponseFailure as exc:
+                        if not private_options:
+                            raise
+                        failure = exc
+                    if failure is not None and private_options:
+                        failure = self._private_inspection(stage, response.status_code, failure)
             finally:
                 if not (defer_diagnostic and response.is_success and failure is None):
                     extracted: dict[str, object] = {}
@@ -653,12 +685,16 @@ class HttpExecutor:
                         if mode in ("text", "xml"):
                             extracted = best_effort_diagnostics(
                                 lambda: _text_diagnostics(
-                                    response, response_context, response_diagnostics
+                                    response,
+                                    response_context,
+                                    response_diagnostics,
+                                    private_options=private_options,
                                 )
                             )
                         elif response_diagnostics is not None:
                             extracted = best_effort_diagnostics(
-                                lambda: response_diagnostics(response_context)
+                                lambda: response_diagnostics(response_context),
+                                private_options=private_options,
                             )
                     finally:
                         inspector_fields = (
@@ -697,6 +733,7 @@ class HttpExecutor:
                 )
             return response, response_context
 
+        terminal_error: ExecutionFailure | None = None
         try:
             response, response_context = await retry_async(
                 self._retry_policy,
@@ -716,8 +753,9 @@ class HttpExecutor:
                 safe_reason=exc.safe_reason,
                 diagnostics=response_fields,
             )
-            terminal.code, terminal.message, terminal.reason = exc.code, exc.message, exc.reason
-            terminal.args = exc.args
+            if not private_options:
+                terminal.code, terminal.message, terminal.reason = exc.code, exc.message, exc.reason
+                terminal.args = exc.args
             self._log_failed(
                 stage,
                 log_endpoint,
@@ -727,7 +765,9 @@ class HttpExecutor:
                 protocol_attempt=protocol_attempt,
                 provider_failure=terminal,
             )
-            raise terminal from exc
+            if not private_options:
+                raise terminal from exc
+            terminal_error = terminal
         except _RetryableStatus as exc:
             self._log_failed(
                 stage,
@@ -738,7 +778,9 @@ class HttpExecutor:
                 protocol_attempt=protocol_attempt,
                 diagnostics=exc.diagnostics,
             )
-            raise self._status_failure(stage, exc.status_code, exc.diagnostics) from exc
+            terminal_error = self._status_failure(stage, exc.status_code, exc.diagnostics)
+            if not private_options:
+                raise terminal_error from exc
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             self._log_failed(
                 stage,
@@ -747,12 +789,18 @@ class HttpExecutor:
                 attempt_started,
                 "transport",
                 protocol_attempt=protocol_attempt,
-                transport_type=type(exc).__name__,
+                transport_type=None if private_options else type(exc).__name__,
                 diagnostics=response_fields,
             )
-            failure = self._execution_failure(stage, "HTTP transport failure")
-            failure.diagnostics = response_fields
-            raise failure from exc
+            terminal_error = self._execution_failure(stage, "HTTP transport failure")
+            terminal_error.diagnostics = response_fields
+            if not private_options:
+                raise terminal_error from exc
+
+        # Raising inside an except block retains the reflected URL in __context__,
+        # even when the traceback is suppressed with "from None".
+        if terminal_error is not None:
+            raise terminal_error
 
         if response.status_code < 200 or response.status_code >= 300:
             self._log_failed(
@@ -766,6 +814,35 @@ class HttpExecutor:
             )
             raise self._status_failure(stage, response.status_code, response_fields)
         return response, response_context, attempt, attempt_started, response_fields
+
+    def _private_inspection(
+        self, stage: str, status: int, failure: ProviderResponseFailure
+    ) -> ProviderResponseFailure:
+        return ProviderResponseFailure(
+            self._provider_name,
+            stage,
+            status_code=status,
+            retryable=failure.retryable,
+            safe_reason="provider_response",
+            diagnostics=safe_diagnostic_fields(failure.diagnostics, private_options=True),
+        )
+
+    def _private_failure(
+        self, stage: str, status: int, failure: ExecutionFailure
+    ) -> ExecutionFailure:
+        """Rebuild decoder failures without messages, arbitrary args or exception chains."""
+        if isinstance(failure, ProviderResponseFailure):
+            return self._private_inspection(stage, status, failure)
+        fields = safe_diagnostic_fields(failure.diagnostics, private_options=True)
+        if isinstance(failure, HttpStatusFailure):
+            return self._status_failure(stage, status, fields)
+        kind = ProtocolFailure if isinstance(failure, ProtocolFailure) else ExecutionFailure
+        return kind(
+            failure.code,
+            f"{self._provider_name}/{stage}: response decoding failed",
+            reason=safe_failure_reason(failure) if failure.reason is not None else None,
+            diagnostics=fields,
+        )
 
     async def _read_bounded_response(
         self, response: httpx.Response, limit: int, stage: str, deadline: float
@@ -869,7 +946,7 @@ class HttpExecutor:
     def _log_response_diagnostic(
         self,
         stage: str,
-        endpoint: str,
+        endpoint: str | None,
         attempt: int,
         started: float,
         diagnostics: Mapping[str, object],
@@ -892,7 +969,7 @@ class HttpExecutor:
     def _log_failed(
         self,
         stage: str,
-        endpoint: str,
+        endpoint: str | None,
         attempt: int,
         started: float,
         category: str,

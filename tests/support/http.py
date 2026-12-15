@@ -3,6 +3,7 @@
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 
 import httpx
@@ -56,6 +57,15 @@ class RecordedRequest:
     params: Mapping[str, object] | None
     json_body: object | None
     response_mode: str
+    preview_bodies: bool = True
+    private_options: bool = False
+
+    def __post_init__(self) -> None:
+        if self.headers is not None:
+            object.__setattr__(self, "headers", dict(self.headers))
+        if self.params is not None:
+            object.__setattr__(self, "params", deepcopy(dict(self.params)))
+        object.__setattr__(self, "json_body", deepcopy(self.json_body))
 
 
 class RecordingJsonExecutor:
@@ -77,11 +87,22 @@ class RecordingJsonExecutor:
         response_decoder: ResponseDecoder | None = None,
         max_response_bytes: int | None = None,
         preview_bodies: bool = True,
+        private_options: bool = False,
         inherit_client_defaults: bool = True,
     ) -> object:
         request_headers = headers() if callable(headers) else headers
         self.requests.append(
-            RecordedRequest(method, url, stage, request_headers, params, json_body, "json")
+            RecordedRequest(
+                method,
+                url,
+                stage,
+                request_headers,
+                params,
+                json_body,
+                "json",
+                preview_bodies=preview_bodies,
+                private_options=private_options,
+            )
         )
         return self._pop_response()
 
@@ -95,9 +116,21 @@ class RecordingJsonExecutor:
         params: Mapping[str, object] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> str:
         self.requests.append(
-            RecordedRequest(method, url, stage, headers, params, json_body, "text")
+            RecordedRequest(
+                method,
+                url,
+                stage,
+                headers,
+                params,
+                json_body,
+                "text",
+                preview_bodies=preview_bodies,
+                private_options=private_options,
+            )
         )
         response = self._pop_response()
         if not isinstance(response, str):
@@ -114,8 +147,22 @@ class RecordingJsonExecutor:
         params: Mapping[str, object] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> ET.Element:
-        self.requests.append(RecordedRequest(method, url, stage, headers, params, json_body, "xml"))
+        self.requests.append(
+            RecordedRequest(
+                method,
+                url,
+                stage,
+                headers,
+                params,
+                json_body,
+                "xml",
+                preview_bodies=preview_bodies,
+                private_options=private_options,
+            )
+        )
         response = self._pop_response()
         if not isinstance(response, str):
             raise AssertionError("expected XML response")
@@ -145,9 +192,21 @@ class RecordingTextExecutor:
         params: Mapping[str, object] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> str:
         self.requests.append(
-            RecordedRequest(method, url, stage, headers, params, json_body, "text")
+            RecordedRequest(
+                method,
+                url,
+                stage,
+                headers,
+                params,
+                json_body,
+                "text",
+                preview_bodies=preview_bodies,
+                private_options=private_options,
+            )
         )
         if not self._responses:
             raise AssertionError("unexpected HTTP request")
@@ -182,11 +241,22 @@ class RecordingHttpExecutor:
         response_decoder: ResponseDecoder | None = None,
         max_response_bytes: int | None = None,
         preview_bodies: bool = True,
+        private_options: bool = False,
         inherit_client_defaults: bool = True,
     ) -> object:
         request_headers = headers() if callable(headers) else headers
         self.requests.append(
-            RecordedRequest(method, url, stage, request_headers, params, json_body, "json")
+            RecordedRequest(
+                method,
+                url,
+                stage,
+                request_headers,
+                params,
+                json_body,
+                "json",
+                preview_bodies=preview_bodies,
+                private_options=private_options,
+            )
         )
         if not self._json_responses:
             raise AssertionError("unexpected JSON HTTP request")
@@ -205,9 +275,21 @@ class RecordingHttpExecutor:
         params: Mapping[str, object] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> str:
         self.requests.append(
-            RecordedRequest(method, url, stage, headers, params, json_body, "text")
+            RecordedRequest(
+                method,
+                url,
+                stage,
+                headers,
+                params,
+                json_body,
+                "text",
+                preview_bodies=preview_bodies,
+                private_options=private_options,
+            )
         )
         return self._pop_text()
 
@@ -221,8 +303,22 @@ class RecordingHttpExecutor:
         params: Mapping[str, object] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> ET.Element:
-        self.requests.append(RecordedRequest(method, url, stage, headers, params, json_body, "xml"))
+        self.requests.append(
+            RecordedRequest(
+                method,
+                url,
+                stage,
+                headers,
+                params,
+                json_body,
+                "xml",
+                preview_bodies=preview_bodies,
+                private_options=private_options,
+            )
+        )
         return ET.fromstring(self._pop_text())
 
     def _pop_text(self) -> str:

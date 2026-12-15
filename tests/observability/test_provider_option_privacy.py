@@ -1,0 +1,428 @@
+"""Private provider options are excluded from transport events and failures."""
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Mapping
+from copy import deepcopy
+from urllib.parse import quote
+
+import httpx
+import pytest
+
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
+from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.providers.http import (
+    HttpExecutor,
+    HttpStatusFailure,
+    ProviderResponseFailure,
+)
+from agent_search_gateway.providers.response import ResponseContext
+from tests.support.http import RecordingHttpExecutor
+from tests.support.logging import structured_test_logger
+from tests.support.response_decoding import wire_decode_counts
+
+_MARK = "private/name + value"
+_URL = "https://service.test/private-path/" + quote(_MARK, safe="")
+_MEDIA = "application/private-media"
+
+
+def _assert_clean(value: object) -> None:
+    if isinstance(value, DiagnosticText):
+        _assert_clean(value.text)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            _assert_clean(key)
+            _assert_clean(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _assert_clean(item)
+    elif isinstance(value, str):
+        assert "private-" not in value.lower()
+        assert _MARK not in value
+        assert quote(_MARK, safe="") not in value
+
+
+class _Events(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[tuple[str, dict[str, object]]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        fields = vars(record)
+        self.events.append((fields["gateway_event"], deepcopy(fields["gateway_fields"])))
+
+    def fields(self, event: str) -> list[dict[str, object]]:
+        return [fields for name, fields in self.events if name == event]
+
+
+def _echo(response: ResponseContext[object]) -> dict[str, object]:
+    return {
+        "status": 418,
+        "response_bytes": 999,
+        "upstream_status": "private-status",
+        "upstream_code": DiagnosticText("private-code", 10),
+        "upstream_type": "private-type",
+        "upstream_message": _MARK,
+        "content_type": _MEDIA,
+        "response_kind": "object",
+        "semantic_result": "success" if response.is_success else "error",
+        "received": 2,
+    }
+
+
+async def test_private_attempt_discards_echo_before_first_event() -> None:
+    logger, stream = structured_test_logger("tests.options.transport")
+    events = _Events()
+    logger.addHandler(events)
+    throttled = httpx.Response(
+        429,
+        headers={"Content-Type": _MEDIA, "Retry-After": "3"},
+        json={"error": {"code": "private-code", "type": "private-type", "message": _MARK}},
+    )
+    success = httpx.Response(200, json={"result": "ok"})
+    responses = iter((throttled, success))
+    delays: list[float] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/public":
+            return httpx.Response(200, json={"result": "visible-response"})
+        assert request.url.params["q"] == "private-query"
+        assert request.headers["X-Test"] == "private-header"
+        assert b"private-key" in request.content
+        return next(responses)
+
+    def extract(response: ResponseContext[object]) -> dict[str, object]:
+        assert isinstance(response.payload, dict)
+        return _echo(response)
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        await ordinary()
+
+    async def ordinary() -> None:
+        await executor.request_json(
+            "POST",
+            "https://service.test/public",
+            stage="ordinary",
+            json_body={"input": "visible-request"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(2, 0, 0, 5), provider_name="sample", logger=logger, sleep=sleep
+        )
+        with wire_decode_counts(throttled, success) as counts:
+            result = await executor.request_json(
+                "POST",
+                _URL,
+                stage="search",
+                params={"q": "private-query"},
+                headers={"X-Test": "private-header"},
+                json_body={"nested": {"private-key": [_MARK, "private-array"]}},
+                response_diagnostics=extract,
+                private_options=True,
+            )
+        await ordinary()
+
+    assert result == {"result": "ok"}
+    assert counts == [1, 1]
+    assert delays == [3]
+    _assert_clean(events.events[0])
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+    assert stream.getvalue().count("visible-response") == 2
+    assert stream.getvalue().count("visible-request") == 2
+    [retry] = events.fields("http_retrying")
+    assert retry["attempt"] == 1
+    assert retry["category"] == "status"
+    assert retry["delay_source"] == "retry_after"
+    assert retry["received"] == 2
+    assert retry["status"] == retry["http_status"] == 429
+    assert retry["response_bytes"] == len(throttled.content)
+    completed = events.fields("http_attempt_completed")
+    assert [row["attempt"] for row in completed if row["stage"] == "search"] == [1, 2]
+
+
+def _assert_private_failure(error: ExecutionFailure) -> None:
+    _assert_clean((str(error), error.args, vars(error)))
+    assert error.__cause__ is error.__context__ is None
+
+
+@pytest.mark.parametrize("raised", [True, False])
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_private_inspection_takes_precedence_over_status(
+    retryable: bool, raised: bool
+) -> None:
+    logger, stream = structured_test_logger("tests.options.inspector")
+    events = _Events()
+    logger.addHandler(events)
+    status = 400 if retryable else 503
+    rejected = ProviderResponseFailure(
+        "private-provider",
+        "private-stage",
+        status_code=418,
+        retryable=retryable,
+        safe_reason="private-reason",
+        diagnostics={
+            "upstream_code": "private-code",
+            "brightdata_error_code": "timeout",
+            "upstream_message": DiagnosticText(_MARK, 64),
+            "rejected": 1,
+            "rejection_counts": {"missing_url": 1},
+        },
+    )
+    rejected.reason = "private-text"
+    rejected.args = ("private-args",)
+
+    def inspect(response: ResponseContext[object]) -> ProviderResponseFailure:
+        if raised:
+            raise rejected
+        return rejected
+
+    body = b'{"error":"private-error"}'
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(status, content=body))
+    ) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(2, 0, 0, 5), provider_name="sample", logger=logger
+        )
+        with pytest.raises(ProviderResponseFailure) as caught:
+            await executor.request_json(
+                "GET",
+                _URL,
+                stage="search",
+                private_options=True,
+                response_inspector=inspect,
+                response_diagnostics=_echo,
+            )
+    failure = caught.value
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+    _assert_private_failure(failure)
+    assert failure.status_code == failure.diagnostics["status"] == status
+    assert failure.retryable is retryable
+    assert failure.diagnostics["rejection_counts"] == {"missing_url": 1}
+    assert "brightdata_error_code" not in failure.diagnostics
+    assert failure.diagnostics["category"] == "provider_response"
+    assert failure.diagnostics["semantic_result"] == "error"
+    assert len(events.fields("http_retrying")) == int(retryable)
+    [terminal] = events.fields("http_failed")
+    assert terminal["attempt"] == (2 if retryable else 1)
+    assert terminal["retryable"] is retryable
+    assert rejected.reason == "private-text"
+
+
+@pytest.mark.parametrize("mode", ["transport", "status", "decode", "bounded"])
+async def test_private_failure_has_no_exception_chain(mode: str) -> None:
+    logger, stream = structured_test_logger("tests.options.failure")
+    events = _Events()
+    logger.addHandler(events)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if mode == "transport":
+            raise httpx.ReadTimeout(str(request.url), request=request)
+        return httpx.Response(
+            429 if mode == "status" else 200,
+            headers={"Content-Type": _MEDIA},
+            content=b"private-malformed",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(2, 0, 0, 5), provider_name="sample", logger=logger
+        )
+        with pytest.raises(ExecutionFailure) as caught:
+            await executor.request_json(
+                "GET",
+                _URL,
+                stage="search",
+                private_options=True,
+                max_response_bytes=2 if mode == "bounded" else None,
+                response_diagnostics=_echo,
+            )
+    error = caught.value
+    _assert_private_failure(error)
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+    [terminal] = events.fields("http_failed")
+    assert terminal["attempt"] == (2 if mode in {"status", "transport"} else 1)
+    if mode == "status":
+        assert isinstance(error, HttpStatusFailure)
+        assert error.status_code == 429
+    elif mode == "transport":
+        assert terminal["category"] == "transport"
+    else:
+        assert isinstance(error, ProtocolFailure)
+        assert error.diagnostics["response_bytes"] == len(b"private-malformed")
+
+
+@pytest.mark.parametrize("mode", ["protocol", "inspector", "value", "success"])
+async def test_private_deferred_decoder_preserves_classification(mode: str) -> None:
+    logger, stream = structured_test_logger("tests.options.decoder")
+    events = _Events()
+    logger.addHandler(events)
+    decoded: list[bytes] = []
+
+    def decode(response: httpx.Response) -> object:
+        decoded.append(response.content)
+        if mode == "protocol":
+            raise ProtocolFailure(
+                ErrorCode.PROTOCOL_ERROR,
+                "private-message",
+                reason="private-reason",
+                diagnostics={"category": "invalid_envelope", "upstream_code": _MARK},
+            ) from ValueError(_MARK)
+        if mode == "inspector":
+            raise ProviderResponseFailure(
+                "private-provider",
+                "private-stage",
+                status_code=418,
+                retryable=False,
+                safe_reason="private-reason",
+                diagnostics={"upstream_message": _MARK},
+            )
+        if mode == "value":
+            raise ValueError(_MARK)
+        return "ok"
+
+    response = httpx.Response(200, content=b"private-response")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: response)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(2, 0, 0, 5), provider_name="sample", logger=logger
+        )
+        call = executor.request_json(
+            "POST",
+            _URL,
+            stage="search",
+            private_options=True,
+            response_decoder=decode,
+            response_diagnostics=_echo,
+        )
+        if mode == "success":
+            assert await call == "ok"
+        else:
+            with pytest.raises(ExecutionFailure) as caught:
+                await call
+            _assert_private_failure(caught.value)
+            if mode == "inspector":
+                assert isinstance(caught.value, ProviderResponseFailure)
+                assert caught.value.status_code == 200
+            else:
+                assert isinstance(caught.value, ProtocolFailure)
+    assert decoded == [b"private-response"]
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+    [diagnostic] = events.fields("provider_response_diagnostic")
+    assert diagnostic["status"] == 200
+    assert diagnostic["response_bytes"] == len(decoded[0])
+    assert diagnostic["semantic_result"] == ("success" if mode == "success" else "error")
+    if mode == "protocol":
+        assert diagnostic["category"] == "invalid_envelope"
+
+
+async def test_private_cancelled_stream_closes_and_records_partial_size() -> None:
+    logger, stream = structured_test_logger("tests.options.cancelled")
+    events = _Events()
+    logger.addHandler(events)
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"private-partial"
+            started.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    response = httpx.Response(200, headers={"Content-Type": _MEDIA}, stream=Body())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: response)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(2, 0, 0, 5), provider_name="sample", logger=logger
+        )
+        task = asyncio.create_task(
+            executor.request_json(
+                "GET", _URL, stage="search", private_options=True, max_response_bytes=100
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert closed.is_set()
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+    [partial] = events.fields("provider_response_diagnostic")
+    assert partial["category"] == "cancelled"
+    assert partial["response_bytes"] == len(b"private-partial")
+    assert not events.fields("http_retrying")
+
+
+@pytest.mark.parametrize("mode", ["text", "xml"])
+async def test_private_text_and_xml_preserve_decoding_and_preview_opt_out(mode: str) -> None:
+    logger, stream = structured_test_logger("tests.options.text")
+    events = _Events()
+    logger.addHandler(events)
+    response = httpx.Response(200, text="<root>private-result</root>")
+    inspected: list[object] = []
+
+    def extract(context: ResponseContext[object]) -> dict[str, object]:
+        inspected.append(context.payload)
+        return _echo(context)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: response)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(1, 0, 0, 5), provider_name="sample", logger=logger
+        )
+        request = executor.request_text if mode == "text" else executor.request_xml
+        with wire_decode_counts(response) as counts:
+            result = await request(
+                "POST",
+                _URL,
+                stage="search",
+                private_options=True,
+                json_body={"input": _MARK},
+                response_diagnostics=extract,
+            )
+        assert inspected == [result]
+        assert counts == [int(mode == "xml")]
+        await request(
+            "POST",
+            "https://service.test/public",
+            stage="ordinary",
+            preview_bodies=False,
+            json_body={"input": _MARK},
+        )
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+
+
+async def test_recorders_snapshot_nested_values_and_private_flags() -> None:
+    executor = RecordingHttpExecutor(json_responses=[{}], text_responses=["text", "<root/>"])
+    body = {"field": ["before"]}
+    params = {"query": ["q"]}
+    headers = {"key": "header"}
+    for request in (executor.request_json, executor.request_text, executor.request_xml):
+        await request(
+            "POST",
+            _URL,
+            stage="search",
+            headers=headers,
+            params=params,
+            json_body=body,
+            private_options=True,
+            preview_bodies=False,
+        )
+    body["field"].clear()
+    params["query"].clear()
+    headers.clear()
+    assert [r.response_mode for r in executor.requests] == ["json", "text", "xml"]
+    for recorded in executor.requests:
+        assert recorded.private_options is True
+        assert recorded.preview_bodies is False
+        assert recorded.json_body == {"field": ["before"]}
+        assert recorded.headers == {"key": "header"}
+        assert recorded.params == {"query": ["q"]}

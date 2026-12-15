@@ -29,6 +29,8 @@ class AcademicHttpExecutor(Protocol):
         params: Mapping[str, Any] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> object: ...
 
     async def request_text(
@@ -41,6 +43,8 @@ class AcademicHttpExecutor(Protocol):
         params: Mapping[str, Any] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> str: ...
 
     async def request_xml(
@@ -53,6 +57,8 @@ class AcademicHttpExecutor(Protocol):
         params: Mapping[str, object] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> ET.Element: ...
 
 
