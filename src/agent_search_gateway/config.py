@@ -221,12 +221,13 @@ def _resolve_web_credentials(
     environ: Mapping[str, str],
     *,
     enabled: bool,
-) -> tuple[ResolvedCredential, ...]:
+) -> tuple[tuple[ResolvedCredential, ...], tuple[str, ...]]:
     label = f"web_providers.{name}.credentials"
     raw_members = table.get("credentials", [])
     if not isinstance(raw_members, list) or (enabled and not raw_members):
         raise _config_error(f"{label} must be a non-empty array of tables when enabled")
     credentials: list[ResolvedCredential] = []
+    transport_kinds: list[str] = []
     for index, raw_member in enumerate(raw_members):
         member_label = f"{label}[{index}]"
         member = _require_mapping(raw_member, member_label)
@@ -250,11 +251,13 @@ def _resolve_web_credentials(
         effective = {**options, **overrides}
         for key in registration.credential_option_keys & effective.keys():
             _required_string(effective, key, member_label)
-        if registration.validate_config is not None:
-            try:
+        try:
+            if registration.validate_config is not None:
                 registration.validate_config(effective, auth is not None)
-            except ConfigFailure as exc:
-                raise _config_error(f"{member_label}: {exc.message}") from exc
+            if registration.transport_kind is not None:
+                transport_kinds.append(registration.transport_kind(effective, auth is not None))
+        except ConfigFailure as exc:
+            raise _config_error(f"{member_label}: {exc.message}") from exc
         credentials.append(
             ResolvedCredential(
                 options=effective,
@@ -264,7 +267,7 @@ def _resolve_web_credentials(
                 rate_policy=rate_policy,
             )
         )
-    return tuple(credentials)
+    return tuple(credentials), tuple(transport_kinds)
 
 
 def _resolve_extra_body(
@@ -307,15 +310,11 @@ def _resolve_extra_body(
     return MappingProxyType(configured)
 
 
-def _web_transport_kinds(
+def _validate_web_transports(
     registration: WebProviderRegistration,
-    credentials: tuple[ResolvedCredential, ...],
+    kinds: tuple[str, ...],
     extra_body: Mapping[str, NativeOptions],
-) -> tuple[str, ...]:
-    classify = registration.transport_kind
-    if classify is None:
-        return ()
-    kinds = tuple(classify(member.options, member.api_key is not None) for member in credentials)
+) -> None:
     for operation, policy in registration.operation_policies.items():
         if policy.validate_transport is None:
             continue
@@ -324,7 +323,6 @@ def _web_transport_kinds(
         except OptionError:
             path = f"web_providers.{registration.name}.extra_body.{operation}"
             raise _config_error(f"Invalid provider options at {path}") from None
-    return kinds
 
 
 def _resolve_one_web_provider(
@@ -357,9 +355,11 @@ def _resolve_one_web_provider(
         raise _config_error("Unknown web provider cannot set extra_body")
 
     strategy = _resolve_credential_strategy(table, label)
-    credentials = _resolve_web_credentials(
+    credentials, transport_kinds = _resolve_web_credentials(
         name, table, registration, options, environ, enabled=enabled
     )
+    if registration is not None and transport_kinds:
+        _validate_web_transports(registration, transport_kinds, extra_body)
     return ResolvedWebProviderConfig(
         name=name,
         enable_search=enable_search,
@@ -368,9 +368,7 @@ def _resolve_one_web_provider(
         credential_strategy=strategy,
         credentials=credentials,
         use_proxy=use_proxy,
-        transport_kinds=(
-            _web_transport_kinds(registration, credentials, extra_body) if registration else ()
-        ),
+        transport_kinds=transport_kinds,
         extra_body=extra_body,
     )
 

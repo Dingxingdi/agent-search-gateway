@@ -235,7 +235,11 @@ def build_default_registry() -> ProviderRegistry:
             frozenset({"api_url"}),
             requires_api_key=False,
             supports_optional_api_key=True,
-            validate_config=YouComAdapter.validate_config,
+            transport_kind=YouComAdapter.transport_kind,
+            operation_policies={
+                "search": YouComAdapter.search_policy,
+                "fetch": YouComAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "keenable",

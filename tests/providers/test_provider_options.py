@@ -4,18 +4,24 @@ import logging
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 import pytest
 
-from agent_search_gateway import provider_options
+from agent_search_gateway import __version__, provider_options
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy, resolve_web_provider_config
+from agent_search_gateway.config import (
+    ResolvedRatePolicy,
+    resolve_config,
+    resolve_web_provider_config,
+)
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
@@ -26,15 +32,18 @@ from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
     KeywordSearchProvider,
     ProviderCapabilities,
+    URLFetchCandidate,
     URLFetchProvider,
     WebAdapter,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.web import youcom
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.rate_limit import RateGate
+from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
 from tests.support.controlled import ManualClock
@@ -48,6 +57,285 @@ from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
 from tests.support.response_decoding import wire_decode_counts
 
 _FIXTURES = Path(__file__).parents[1] / "fixtures/providers"
+_YOU_FREE = "https://api.you.com/mcp/free"
+_YOU_HITS = [
+    KeywordSearchHit(f"https://example.test/{i}", f"Example page {i}", f"Synthetic excerpt {i}.")
+    for i in range(1, 11)
+]
+
+
+def _assert_youcom_rpc(request: httpx.Request, tool: str, arguments: dict[str, object]) -> str:
+    assert request.method == "POST"
+    assert str(request.url) == _YOU_FREE
+    assert request.headers.get_list("content-type") == ["application/json"]
+    assert request.headers.get_list("accept") == ["application/json, text/event-stream"]
+    assert request.headers.get_list("mcp-protocol-version") == ["2026-07-28"]
+    assert request.headers.get_list("mcp-method") == ["tools/call"]
+    assert request.headers.get_list("mcp-name") == [tool]
+    assert not {"authorization", "x-api-key", "cookie", "mcp-session-id"} & request.headers.keys()
+    body = json.loads(request.content, object_pairs_hook=_unique_fields)
+    rpc_id = body["id"]
+    assert isinstance(rpc_id, str) and rpc_id
+    expected = {
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": arguments,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "agent-search-gateway",
+                    "version": __version__,
+                },
+            },
+        },
+    }
+    assert json.dumps(body, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    return rpc_id
+
+
+def _youcom_reply(
+    request: httpx.Request, operation: str, wire: str, *, error: bool = False
+) -> httpx.Response:
+    rpc_id = json.loads(request.content)["id"]
+    if error:
+        envelope = {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32602, "message": _REFLECTION},
+        }
+    else:
+        fixture = _FIXTURES / "youcom" / f"mcp_{operation}_structured.json"
+        envelope = json.loads(fixture.read_bytes())
+        envelope["id"] = rpc_id
+    if wire == "sse":
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(envelope)}\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+    return httpx.Response(200, json=envelope)
+
+
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+def test_youcom_validate_declared_options_and_free_transport_controls(operation: str) -> None:
+    registry = build_default_registry()
+    registration = registry.require("youcom")
+    policy = registration.operation_policies[operation]
+    marker = {"future": {"name": "ordinary sibling", "id": 2}}
+    table: dict[str, object] = {"extra_body": {operation: marker}}
+    raw = {"web_providers": {"youcom": table}}
+    [disabled] = resolve_web_provider_config(raw, registry, {}).providers
+    assert disabled.credentials == ()
+    assert disabled.transport_kinds == ()
+    assert disabled.extra_body == {operation: marker}
+    for key in (
+        "jsonrpc",
+        "method",
+        "id",
+        "tool",
+        "name",
+        "toolName",
+        "tool_name",
+        "params",
+        "arguments",
+        "_meta",
+        "metadata",
+        "headers",
+        "X-API-Key",
+    ):
+        fields = {key: _REFLECTION}
+        table["extra_body"] = {operation: fields}
+        with pytest.raises(ConfigFailure, match=f"youcom.extra_body.{operation}") as config:
+            resolve_web_provider_config(raw, registry, {})
+        with pytest.raises(provider_options.OptionError) as request:
+            provider_options.prepare_options(policy, {}, fields)
+        assert _REFLECTION not in str(config.value) + str(request.value)
+
+    table.update(
+        enable_search=True,
+        enable_fetch=True,
+        credentials=[{"api_key_env": "PAID"}, {"api_url": _YOU_FREE}],
+        extra_body={operation: marker},
+    )
+    env = {"PAID": "PRIVATE_AUTH"}
+    with patch.object(youcom, "_use_free_mcp", wraps=youcom._use_free_mcp) as classify:
+        [mixed] = resolve_web_provider_config(raw, registry, env).providers
+    assert classify.call_count == 2
+    assert mixed.transport_kinds == ("rest", "free_mcp")
+    for key in (
+        "Accept",
+        "Content-Type",
+        "Payment-Signature",
+        "MCP-Protocol-Version",
+        "mcp_session_id",
+        "Mcp-Name",
+        "mcpMethod",
+        "io.modelcontextprotocol/clientCapabilities",
+        "io.modelcontextprotocol/clientInfo",
+        "io.modelcontextprotocol/protocolVersion",
+    ):
+        table["extra_body"] = {operation: {key: _REFLECTION}}
+        with pytest.raises(ConfigFailure, match=f"youcom.extra_body.{operation}") as config:
+            resolve_web_provider_config(raw, registry, env)
+        assert _REFLECTION not in str(config.value)
+
+
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+@pytest.mark.parametrize("wire", ["json", "sse"])
+async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
+    operation: str, wire: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    registry = build_default_registry()
+    assert operation in registry.require("youcom").operation_policies
+    credentials = [{"api_key_env": "PAID"}, {"api_url": _YOU_FREE}]
+    if operation == "fetch":
+        credentials.reverse()
+    raw = {
+        "web_providers": {
+            "youcom": {
+                "enable_search": True,
+                "enable_fetch": True,
+                "credential_strategy": "fill_first",
+                "credentials": credentials,
+                "extra_body": {
+                    "search": {"count": 4, "marker": _REFLECTION},
+                    "fetch": {"trim": True, "marker": _REFLECTION},
+                },
+            }
+        },
+        "llm_providers": {
+            "llm": {
+                "protocol": "openai",
+                "api_endpoint": "chat_completions",
+                "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM"}],
+            }
+        },
+        "fetch_llm": {"providers": [{"provider": "llm", "model": "test"}]},
+        "retry": {"max_attempts": 2},
+    }
+    resolved = resolve_config(raw, registry, {"PAID": "PRIVATE_AUTH", "LLM": "other"})
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if str(request.url) == _YOU_FREE:
+            return _youcom_reply(request, operation, wire, error=operation == "fetch")
+        if operation == "search":
+            return httpx.Response(200, json={"error": {"message": _REFLECTION}})
+        return httpx.Response(200, json=[{"url": "https://example.test/page", "markdown": "ok"}])
+
+    runtime = await Runtime.build(
+        resolved,
+        RuntimePaths.from_home(tmp_path),
+        registry=registry,
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        provider = runtime.web_search_providers[0]
+        assert isinstance(provider, PooledWebProvider)
+        assert provider is runtime.web_fetch_providers[0]
+        with pytest.raises(provider_options.OptionError):
+            provider.prepare_options(operation, {"Mcp-Name": "other"})
+        assert not event_fields(caplog.records, "credential_selected")
+        assert not requests
+        override: dict[str, object] = {"count": 7} if operation == "search" else {"trim": False}
+        prepared = provider.prepare_options(operation, override)
+        target = normalize_url("https://example.test/page")
+        if operation == "search":
+            hits = await provider.search("graph", effective_options=prepared)
+            assert hits == _YOU_HITS
+            rest, mcp = requests
+            arguments = {"query": "graph", "count": 7, "marker": _REFLECTION}
+            _assert_youcom_rpc(mcp, "you-search", arguments)
+            expected = arguments
+            path = "/v1/search"
+        else:
+            result = await provider.fetch(target, effective_options=prepared)
+            assert result == URLFetchCandidate("ok", "ok")
+            mcp, rest = requests
+            fields = {"trim": False, "marker": _REFLECTION}
+            _assert_youcom_rpc(mcp, "you-extract", {"url": str(target), **fields})
+            expected = {"urls": [str(target)], "formats": ["markdown"], **fields}
+            path = "/v1/contents"
+        assert rest.method == "POST" and str(rest.url) == "https://ydc-index.io" + path
+        assert rest.headers.get_list("x-api-key") == ["PRIVATE_AUTH"]
+        assert "mcp-method" not in rest.headers
+        assert json.loads(rest.content, object_pairs_hook=_unique_fields) == expected
+        assert len(event_fields(caplog.records, "credential_fallback")) == 1
+        assert _REFLECTION not in repr([vars(record) for record in caplog.records])
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+@pytest.mark.parametrize("wire", ["json", "sse"])
+async def test_youcom_private_tool_arguments_and_plain_followup(
+    operation: str, wire: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _youcom_reply(request, operation, wire, error=len(requests) == 4)
+
+    registry = build_default_registry()
+    registration = registry.require("youcom")
+    assert operation in registration.operation_policies
+    policy = registration.operation_policies[operation]
+    case = CASES["web", "youcom", operation]
+    expected: list[KeywordSearchHit] | URLFetchCandidate
+    if operation == "search":
+        tool = "you-search"
+        target = "graph"
+        baseline = {"query": "graph", "count": 10}
+        expected = _YOU_HITS
+    else:
+        tool = "you-extract"
+        target = normalize_url("https://example.test/page")
+        baseline = {"url": str(target)}
+        markdown = "  # Synthetic page\n\nSynthetic full page body.\n "
+        expected = URLFetchCandidate(markdown, markdown)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), headers={"X-API-Key": "must-not-leak"}
+    ) as client:
+        adapter = registration.factory(
+            name="youcom",
+            api_url=_YOU_FREE,
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
+        )
+        invoke = getattr(adapter, operation)
+        with pytest.raises(provider_options.OptionError):
+            provider_options.prepare_options(policy, {}, case.protected)
+        assert not requests
+        ids = set()
+        for probe in ("configured", "override", "synthetic"):
+            options, fields = _prepare_probe(case, policy, probe)
+            assert await invoke(target, effective_options=options) == expected
+            fields = {k: v for k, v in fields.items() if k not in ("urls", "formats")}
+            ids.add(_assert_youcom_rpc(requests[-1], tool, {**baseline, **fields}))
+        private = provider_options.prepare_options(policy, {}, {"marker": _REFLECTION})
+        with pytest.raises(ProviderResponseFailure) as caught:
+            await invoke(target, effective_options=private)
+        assert not caught.value.retryable
+        assert caught.value.safe_reason == "provider_response"
+        ids.add(_assert_youcom_rpc(requests[-1], tool, {**baseline, "marker": _REFLECTION}))
+        assert _REFLECTION not in repr(vars(caught.value))
+        assert await invoke(target) == expected
+        ids.add(_assert_youcom_rpc(requests[-1], tool, baseline))
+    assert len(requests) == len(ids) == 5
+    attempts = event_fields(caplog.records, "http_attempt_completed")
+    assert [bool(event.get("endpoint")) for event in attempts] == [False] * 4 + [True]
+    previews = event_fields(caplog.records, "upstream_body_preview")
+    assert len(previews) == 5
+    for preview in previews:
+        assert preview["request_body_preview"] is preview["response_body_preview"] is None
+    assert _REFLECTION not in repr([vars(record) for record in caplog.records])
 
 
 async def test_brightdata_options_cannot_enter_embedded_google_url(
@@ -356,7 +644,7 @@ def _web_adapter(
         }
     if registration.name == "brightdata":
         settings.update(search_zone="search-zone", fetch_zone="fetch-zone")
-    if registration.requires_api_key:
+    if registration.requires_api_key or registration.name == "youcom":
         settings["secret"] = SecretValue("PRIVATE_AUTH")
     return registration.factory(name=registration.name, http_executor=executor, **settings)
 
@@ -393,6 +681,8 @@ async def test_deepseek_native_fields_preserve_metadata_and_private_previews(
     [
         ("brave", "search"),
         ("serpapi", "search"),
+        ("youcom", "search"),
+        ("youcom", "fetch"),
         *((name, op) for name, op in _PROXY_OPERATIONS if op == "search" or name == "scrapingant"),
         *(
             (provider, operation)
@@ -419,6 +709,8 @@ async def test_private_json_payload_decodes_once(
             container = payload["web"]
         elif provider == "zenrows":
             container = payload["parsed"]
+        elif provider == "youcom":
+            container = payload["results"]
         key = {
             "serpapi": "organic_results",
             "scrape_do": "organic_results",
@@ -427,6 +719,7 @@ async def test_private_json_payload_decodes_once(
             "scrapingdog": "organic_results",
             "brightdata": "organic",
             "decodo": "search_results",
+            "youcom": "web",
         }.get(provider, "results")
         container[key].insert(0, {"title": "Missing URL"})
         response = httpx.Response(200, json=payload)
@@ -572,6 +865,8 @@ _WEB_PARSER_ERRORS: dict[tuple[str, str], object] = {
         "url": "https://example.test/guide",
         "markdown": {"success": False, "error_code": _REFLECTION, "message": _REFLECTION},
     },
+    ("youcom", "search"): {"error": {"code": "unauthorized", "message": _REFLECTION}},
+    ("youcom", "fetch"): {"error": {"code": "unauthorized", "message": _REFLECTION}},
     ("valyu", "search"): {"success": False, "error": _REFLECTION},
     ("valyu", "fetch"): {"success": False, "error": _REFLECTION},
 }
@@ -610,6 +905,8 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
 @pytest.mark.parametrize(
     ("provider", "operation", "keys"),
     [
+        ("youcom", "search", ("query", "queries", "q")),
+        ("youcom", "fetch", ("url", "urls", "formats")),
         ("tinyfish", "fetch", ("url", "urls", "format", "links", "image_links")),
         ("keenable", "fetch", ("url", "urls", "format")),
         ("keenable", "search", ("q", "query", "queries", "format")),

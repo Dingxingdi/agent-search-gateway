@@ -228,7 +228,49 @@ def _proxy_json_case(
     )
 
 
+_YOU_CONTENTS: dict[str, object] = {"urls": ["https://example.com/page"], "formats": ["markdown"]}
+
+
 CASES: dict[CaseKey, OperationCase] = {
+    ("web", "youcom", "search"): OperationCase(
+        target="graph",
+        fixture="search_success.json",
+        result=[
+            KeywordSearchHit("https://EXAMPLE.com/one#section", "First page", "first\n\nsecond"),
+            KeywordSearchHit("https://example.com/two", "Second page", "third"),
+        ],
+        method="POST",
+        path="/v1/search",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline={"query": "graph", "count": 10},
+        configured=Probe(
+            {"count": 4, "country": "US"}, {"query": "graph", "count": 4, "country": "US"}
+        ),
+        override=Probe({"count": 7}, {"query": "graph", "count": 7, "country": "US"}),
+        synthetic=Probe(
+            {"future": {"values": [False, None]}},
+            {"query": "graph", "count": 10, "future": {"values": [False, None]}},
+        ),
+        protected={"queries": ["graph"]},
+    ),
+    ("web", "youcom", "fetch"): OperationCase(
+        target="https://example.com/page",
+        fixture="fetch_success.json",
+        result=URLFetchCandidate("  # Page\n\nSelected body.\n", "  # Page\n\nSelected body.\n"),
+        method="POST",
+        path="/v1/contents",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline=_YOU_CONTENTS,
+        configured=Probe(
+            {"trim": True, "language": "en"}, {**_YOU_CONTENTS, "trim": True, "language": "en"}
+        ),
+        override=Probe({"trim": False}, {**_YOU_CONTENTS, "trim": False, "language": "en"}),
+        synthetic=Probe(
+            {"future": {"values": [False, None]}},
+            {**_YOU_CONTENTS, "future": {"values": [False, None]}},
+        ),
+        protected={"url": "https://example.com/page"},
+    ),
     ("web", "brightdata", "search"): _proxy_json_case(
         "/request",
         {
