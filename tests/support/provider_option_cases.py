@@ -1,8 +1,13 @@
 """Independent fixture, option and wire expectations by registered operation."""
 
 from dataclasses import dataclass
+from datetime import date
 
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.providers.contracts import (
+    KeywordSearchHit,
+    PaperSearchHit,
+    URLFetchCandidate,
+)
 
 CaseKey = tuple[str, str, str]
 
@@ -36,6 +41,13 @@ class MigrationCase:
 
 
 MIGRATIONS = (
+    MigrationCase("academic_providers.arxiv", "max_results", "search.max_results", "8", "25"),
+    MigrationCase(
+        "academic_providers.arxiv", "sort_by", "search.sortBy", '"submittedDate"', '"relevance"'
+    ),
+    MigrationCase(
+        "academic_providers.arxiv", "sort_order", "search.sortOrder", '"ascending"', '"descending"'
+    ),
     MigrationCase("web_providers.firecrawl", "search_limit", "search.limit", "25", "10"),
     MigrationCase(
         "web_providers.firecrawl", "search_highlights", "search.highlights", "false", "true"
@@ -102,7 +114,7 @@ class Probe:
 class OperationCase:
     target: str
     fixture: str
-    result: list[KeywordSearchHit] | URLFetchCandidate
+    result: list[KeywordSearchHit] | list[PaperSearchHit] | URLFetchCandidate
     method: str
     path: str
     headers: dict[str, str]
@@ -111,9 +123,73 @@ class OperationCase:
     override: Probe
     synthetic: Probe
     protected: dict[str, object]
+    api_url: str = "https://api.example.test"
 
 
 CASES: dict[CaseKey, OperationCase] = {
+    ("academic", "arxiv", "search"): OperationCase(
+        target="graph",
+        fixture="search.xml",
+        result=[
+            PaperSearchHit(
+                source="arxiv",
+                source_id="2401.12345",
+                arxiv_id="2401.12345",
+                title="Example arXiv Paper",
+                authors=("Alice Example", "Bob Example"),
+                abstract="Example abstract.",
+                doi="10.1000/arxiv.example",
+                published_date=date(2024, 1, 2),
+                updated_date=date(2024, 2, 3),
+                topics=("cs.AI", "cs.LG"),
+                url="https://arxiv.org/abs/2401.12345v2",
+                pdf_url="https://arxiv.org/pdf/2401.12345v2.pdf",
+            )
+        ],
+        method="GET",
+        api_url="https://api.example.test/api/query",
+        path="/api/query",
+        headers={},
+        baseline={
+            "search_query": "(ti:graph OR abs:graph)",
+            "max_results": "10",
+            "sortBy": "relevance",
+            "sortOrder": "descending",
+        },
+        configured=Probe(
+            {"max_results": 8, "sortBy": "submittedDate", "sortOrder": "ascending"},
+            {
+                "search_query": "(ti:graph OR abs:graph)",
+                "max_results": "8",
+                "sortBy": "submittedDate",
+                "sortOrder": "ascending",
+            },
+        ),
+        override=Probe(
+            {"max_results": 1, "sortBy": "lastUpdatedDate"},
+            {
+                "search_query": "(ti:graph OR abs:graph)",
+                "max_results": "1",
+                "sortBy": "lastUpdatedDate",
+                "sortOrder": "ascending",
+            },
+        ),
+        synthetic=Probe(
+            {"futureFilter": "图 +%&q=2", "flag": False, "start": 0, "empty": "", "weight": 1.5},
+            {
+                "search_query": "(ti:graph OR abs:graph)",
+                "max_results": "10",
+                "sortBy": "relevance",
+                "sortOrder": "descending",
+                "futureFilter": "图 +%&q=2",
+                "flag": "false",
+                "start": "0",
+                "empty": "",
+                "weight": "1.5",
+            },
+        ),
+        protected={"search_query": "(ti:graph OR abs:graph)"},
+    ),
     ("web", "tavily", "search"): OperationCase(
         target="graph",
         fixture="search.json",

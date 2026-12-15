@@ -1,3 +1,4 @@
+import xml.etree.ElementTree as ET
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlencode
@@ -5,10 +6,14 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 
+from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_candidate_counts,
@@ -175,14 +180,13 @@ async def test_arxiv_uses_configured_search_options(empty_response: bool) -> Non
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
-        provider = ArxivProvider(
-            executor,
-            query_fields=["abs"],
-            max_results=25,
-            sort_by="submittedDate",
-            sort_order="ascending",
+        provider = ArxivProvider(executor, query_fields=["abs"])
+        options = prepare_options(
+            provider.search_policy,
+            {"max_results": 25, "sortBy": "submittedDate", "sortOrder": "ascending"},
+            {},
         )
-        hits = await provider.search('图谱 "neural networks" 50% %22')
+        hits = await provider.search('图谱 "neural networks" 50% %22', effective_options=options)
 
     assert len(hits) == (0 if empty_response else 1)
     [request] = requests
@@ -207,9 +211,12 @@ async def test_arxiv_preserves_upstream_results_without_client_sort_or_truncatio
     </feed>"""
     executor = RecordingJsonExecutor([body])
 
-    hits = await ArxivProvider(
-        executor, max_results=1, sort_by="submittedDate", sort_order="ascending"
-    ).search("graph")
+    options = prepare_options(
+        ArxivProvider.search_policy,
+        {},
+        {"max_results": 1, "sortBy": "submittedDate", "sortOrder": "ascending"},
+    )
+    hits = await ArxivProvider(executor).search("graph", effective_options=options)
 
     assert [hit.source_id for hit in hits] == ["2402.00002", "2401.00001"]
     assert [hit.title for hit in hits] == ["Z first", "A second"]
@@ -240,9 +247,9 @@ async def test_runtime_arxiv_options_reach_real_http_request(
     options: dict[str, object] = (
         {
             "query_fields": ["abs"],
-            "max_results": 25,
-            "sort_by": "submittedDate",
-            "sort_order": "ascending",
+            "extra_body": {
+                "search": {"max_results": 25, "sortBy": "submittedDate", "sortOrder": "ascending"}
+            },
         }
         if custom_options
         else {}
@@ -377,6 +384,57 @@ async def test_arxiv_malformed_xml_envelope_is_protocol_failure() -> None:
     assert caught.value.code is ErrorCode.PROTOCOL_ERROR
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "search_query",
+        "query_fields",
+        "query",
+        "id_list",
+        "format",
+        "response_mode",
+        "response_format",
+        "output",
+        "callback",
+        "callback_url",
+        "callbackUrl",
+        "webhook",
+        "webhook_url",
+        "webhookUrl",
+        "actions",
+    ],
+)
+def test_arxiv_protects_compiler_inputs_and_atom_response(key: str) -> None:
+    fields = {key: "private-marker"}
+    for configured, override in [(fields, {}), ({}, fields)]:
+        with pytest.raises(OptionError, match="Protected"):
+            prepare_options(ArxivProvider.search_policy, configured, override)
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_arxiv_private_parser_error_does_not_retain_reflected_detail(pooled: bool) -> None:
+    marker = "private-future-value"
+    fields: dict[str, object] = {"futureFilter": marker}
+    executor = RecordingJsonExecutor([ET.ParseError(marker)])
+    adapter = ArxivProvider(executor)
+    with pytest.raises(ProtocolFailure) as caught:
+        if pooled:
+            source = PooledAcademicProvider(
+                CredentialPool("academic", "arxiv", [CredentialMember(adapter, CapacityGate(1))]),
+                policies={"search": adapter.search_policy},
+                extra_body={"search": fields},
+            )
+            await source.search("query")
+        else:
+            options = prepare_options(adapter.search_policy, {}, fields)
+            await adapter.search("query", effective_options=options)
+    [request] = executor.requests
+    assert request.private_options
+    failure = caught.value
+    assert failure.message == "arxiv/paper_search: response was not valid Atom XML"
+    assert marker not in repr((vars(failure), failure.__cause__, failure.__context__))
+
+
 async def test_arxiv_http_failure_propagates_without_adapter_retry() -> None:
     failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "transport")
     executor = RecordingJsonExecutor([failure])
@@ -392,7 +450,6 @@ async def test_xml_provider_reports_response_and_candidate_diagnostics(
     caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
     import logging
-    import xml.etree.ElementTree as ET
 
     caplog.set_level(logging.DEBUG)
     body = (
@@ -465,9 +522,13 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
     options: dict[str, object] = (
         {
             "query_fields": ["abs", "ti"],
-            "max_results": 100,
-            "sort_by": "lastUpdatedDate",
-            "sort_order": "ascending",
+            "extra_body": {
+                "search": {
+                    "max_results": 100,
+                    "sortBy": "lastUpdatedDate",
+                    "sortOrder": "ascending",
+                }
+            },
         }
         if custom_options
         else {}
@@ -486,12 +547,11 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
     provider = registry.require("arxiv").factory(executor=executor, **config.credentials[0].options)
     assert isinstance(provider, ArxivProvider)
     assert provider._query_fields == (("abs", "ti") if custom_options else ("ti", "abs"))
-    assert provider._max_results == (100 if custom_options else 10)
-    assert provider._sort_by == ("lastUpdatedDate" if custom_options else "relevance")
-    assert provider._sort_order == ("ascending" if custom_options else "descending")
-
-    assert len(await provider.search("graph transformers")) == 1
-    request = executor.requests[0]
+    policy = registry.require("arxiv").operation_policies["search"]
+    prepared = prepare_options(policy, config.extra_body.get("search", {}), {})
+    assert len(await provider.search("graph transformers", effective_options=prepared)) == 1
+    [request] = executor.requests
+    assert request.private_options is custom_options
     assert request.url == (
         "https://arxiv.example.test/query"
         if custom_options

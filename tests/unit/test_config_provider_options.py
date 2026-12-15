@@ -1,6 +1,8 @@
+import tomllib
 from datetime import date
 from pathlib import Path
 
+import httpx
 import pytest
 
 from agent_search_gateway.config import (
@@ -12,8 +14,16 @@ from agent_search_gateway.config import (
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import NativeOptions, OperationPolicy, OptionError
+from agent_search_gateway.provider_options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    prepare_options,
+)
+from agent_search_gateway.providers.academic.arxiv import ArxivProvider
+from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     AcademicProviderRegistry,
@@ -22,8 +32,60 @@ from agent_search_gateway.providers.academic.registry import (
 )
 from agent_search_gateway.providers.contracts import ProviderCapabilities
 from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.runtime import Runtime
+from tests.support.response_decoding import wire_decode_counts
+
+
+async def test_migrated_arxiv_sorting_preserves_compiled_query() -> None:
+    # The v7.2.0 request for query_fields=["abs"] and the three provider-level options.
+    expected = [
+        ("search_query", '(abs:"graph neural networks") AND (abs:molecular)'),
+        ("max_results", "8"),
+        ("sortBy", "submittedDate"),
+        ("sortOrder", "ascending"),
+    ]
+    data = tomllib.loads("""
+        [academic_providers.arxiv]
+        enabled = true
+        query_fields = ["abs"]
+        [academic_providers.arxiv.extra_body.search]
+        max_results = 8
+        sortBy = "submittedDate"
+        sortOrder = "ascending"
+        [[academic_providers.arxiv.credentials]]
+        api_url = "https://arxiv.test/api/query"
+    """)
+    registry = build_default_academic_registry()
+    [source] = resolve_academic_provider_config(data, registry, {}).providers
+    [credential] = source.credentials
+    assert credential.options == {
+        "api_url": "https://arxiv.test/api/query",
+        "query_fields": ("abs",),
+    }
+    registration = registry.require("arxiv")
+    options = prepare_options(
+        registration.operation_policies["search"], source.extra_body["search"], {}
+    )
+    fixture = Path(__file__).parents[1] / "fixtures/providers/academic/arxiv/search.xml"
+    response = httpx.Response(200, content=fixture.read_bytes())
+    transport = httpx.MockTransport(lambda request: response)
+    async with httpx.AsyncClient(transport=transport) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
+        provider = registration.factory(executor=executor, **credential.options)
+        assert isinstance(provider, ArxivProvider)
+        with wire_decode_counts(response) as counts:
+            hits = await provider.search(
+                '"graph neural networks" molecular', effective_options=options
+            )
+
+    request = response.request
+    assert request.method == "GET"
+    assert request.url.copy_with(query=None) == "https://arxiv.test/api/query"
+    assert request.url.params.multi_items() == expected
+    assert counts == [1]
+    assert [(hit.source_id, hit.title) for hit in hits] == [("2401.12345", "Example arXiv Paper")]
 
 
 def test_disabled_supported_operation_validates_without_credentials() -> None:

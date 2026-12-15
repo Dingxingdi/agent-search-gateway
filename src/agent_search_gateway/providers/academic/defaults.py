@@ -24,9 +24,10 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
         AcademicProviderRegistration(
             "arxiv",
             ArxivProvider,
-            _ALLOWED_OPTIONS | {"query_fields", "max_results", "sort_by", "sort_order"},
+            _ALLOWED_OPTIONS | {"query_fields"},
             "none",
             "none",
+            operation_policies={"search": ArxivProvider.search_policy},
         ),
         AcademicProviderRegistration(
             "semantic_scholar",

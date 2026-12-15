@@ -352,11 +352,13 @@ api_key_env = "DEEPSEEK_API_KEY"
 
 [academic_providers.arxiv]
 use_proxy = true
-query_fields = ["ti", "abs"]
-max_results = 10
-sort_by = "relevance"
-sort_order = "descending"
 enabled = true
+query_fields = ["ti", "abs"]
+
+[academic_providers.arxiv.extra_body.search]
+max_results = 10
+sortBy = "relevance"
+sortOrder = "descending"
 
 [[academic_providers.arxiv.credentials]]
 # Legacy API courtesy rules: one connection and three seconds between requests.

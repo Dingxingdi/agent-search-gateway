@@ -13,6 +13,15 @@ import httpx
 from ...academic.normalization import normalize_arxiv_id, normalize_doi
 from ...errors import ProtocolFailure
 from ...observability import log_event
+from ...provider_options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_query_scalars,
+)
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
 from ..response import ResponseContext
@@ -108,8 +117,46 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
     return {"semantic_result": "success", "response_kind": "xml"}
 
 
+def _validate_search(fields: NativeOptions) -> None:
+    validate_query_scalars(fields)
+    limit = fields["max_results"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise OptionError("max_results must be an integer from 1 to 100")
+    if fields["sortBy"] not in ("relevance", "submittedDate", "lastUpdatedDate"):
+        raise OptionError("sortBy must be relevance, submittedDate or lastUpdatedDate")
+    if fields["sortOrder"] not in ("ascending", "descending"):
+        raise OptionError("sortOrder must be ascending or descending")
+
+
 class ArxivProvider:
     name = "arxiv"
+    search_policy = OperationPolicy(
+        defaults={"max_results": 10, "sortBy": "relevance", "sortOrder": "descending"},
+        protected=(
+            ("search_query",),
+            ("query_fields",),
+            ("query",),
+            ("id_list",),
+            ("format",),
+            ("response_mode",),
+            ("response_format",),
+            ("output",),
+            ("output_format",),
+            ("callback",),
+            ("callback_url",),
+            ("callbackUrl",),
+            ("webhook",),
+            ("webhook_url",),
+            ("webhookUrl",),
+            ("actions",),
+        ),
+        validate=_validate_search,
+        removed_config_keys={
+            "max_results": "max_results",
+            "sort_by": "sortBy",
+            "sort_order": "sortOrder",
+        },
+    )
 
     def __init__(
         self,
@@ -117,35 +164,37 @@ class ArxivProvider:
         *,
         api_url: str = _DEFAULT_API_URL,
         query_fields: Sequence[str] = ("ti", "abs"),
-        max_results: int = 10,
-        sort_by: str = "relevance",
-        sort_order: str = "descending",
     ) -> None:
         self._executor = executor
         self._api_url = api_url
         self._query_fields = tuple(query_fields)
-        self._max_results = max_results
-        self._sort_by = sort_by
-        self._sort_order = sort_order
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
+    async def _request_feed(self, query: str, options: PreparedOptions) -> ET.Element:
         try:
-            root = await self._executor.request_xml(
+            return await self._executor.request_xml(
                 "GET",
                 self._api_url,
                 stage="paper_search",
-                params={
-                    "search_query": _compile_query(query, self._query_fields),
-                    "max_results": self._max_results,
-                    "sortBy": self._sort_by,
-                    "sortOrder": self._sort_order,
-                },
+                params=compose_parameters(
+                    {"search_query": _compile_query(query, self._query_fields)}, options.values
+                ),
+                private_options=options.private,
                 response_diagnostics=_response_diagnostics,
             )
         except httpx.InvalidURL:
-            raise protocol_failure("arxiv", "request URL could not be constructed") from None
+            failure = protocol_failure("arxiv", "request URL could not be constructed")
         except ET.ParseError as exc:
-            raise _xml_decode_failure() from exc
+            failure = _xml_decode_failure()
+            if not options.private:
+                raise failure from exc
+        # Do not retain a URL or reflected XML detail in the exception context.
+        raise failure
+
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
+        root = await self._request_feed(query, options)
         _validate_response_root(root)
         entries = root.findall(f"{{{_ATOM}}}entry")
         counts = CandidateCounts(len(entries))

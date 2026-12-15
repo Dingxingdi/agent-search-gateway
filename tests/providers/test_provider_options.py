@@ -2,6 +2,7 @@ import json
 import logging
 from copy import deepcopy
 from pathlib import Path
+from urllib.parse import urlencode
 
 import httpx
 import pytest
@@ -10,6 +11,7 @@ from agent_search_gateway import provider_options
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     OAResolverRegistration,
@@ -119,12 +121,18 @@ def _assert_request(
     request: httpx.Request, case: OperationCase, expected: dict[str, object]
 ) -> None:
     assert request.method == case.method
-    assert request.url == "https://api.example.test" + case.path
+    assert request.url.copy_with(query=None) == "https://api.example.test" + case.path
     for name, value in case.headers.items():
         assert request.headers.get_list(name) == [value]
     if not case.headers:
         assert "authorization" not in request.headers
         assert "x-api-key" not in request.headers
+    if case.method == "GET":
+        assert request.content == b""
+        assert request.url.params.multi_items() == list(expected.items())
+        assert request.url.query == urlencode(expected).encode("ascii")
+        return
+    assert not request.url.query
     assert request.headers["content-type"] == "application/json"
     actual = json.loads(request.content, object_pairs_hook=_unique_fields)
     # Python equality alone cannot tell false from zero or an integer from a float.
@@ -155,21 +163,30 @@ async def test_operation_options(
     caplog.set_level(logging.DEBUG)
     category, provider, operation = key
     case = CASES[key]
-    assert category == "web"
-    registration = build_default_registry().require(provider)
+    registration: AcademicProviderRegistration | WebProviderRegistration
+    if category == "academic":
+        registration = build_default_academic_registry().require(provider)
+        directory = _FIXTURES / "academic"
+    else:
+        assert category == "web"
+        registration = build_default_registry().require(provider)
+        directory = _FIXTURES
     assert operation in registration.operation_policies
     policy = registration.operation_policies[operation]
-    fixture = (_FIXTURES / provider / case.fixture).read_bytes()
+    fixture = (directory / provider / case.fixture).read_bytes()
     transport, requests = recording_response_transport(200, fixture)
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
-        auth = {"secret": SecretValue("PRIVATE_AUTH")} if registration.requires_api_key else {}
-        adapter = registration.factory(
-            name=provider,
-            api_url="https://api.example.test",
-            http_executor=executor,
-            **auth,
-        )
+        if isinstance(registration, AcademicProviderRegistration):
+            adapter = registration.factory(executor=executor, api_url=case.api_url)
+        else:
+            auth = {"secret": SecretValue("PRIVATE_AUTH")} if registration.requires_api_key else {}
+            adapter = registration.factory(
+                name=provider,
+                api_url=case.api_url,
+                http_executor=executor,
+                **auth,
+            )
         invoke = getattr(adapter, operation)
         target = normalize_url(case.target) if operation == "fetch" else case.target
         if probe == "protected":

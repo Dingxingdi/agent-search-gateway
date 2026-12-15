@@ -133,6 +133,12 @@ def validate_native(value: object) -> NativeOptions:
     return _copy_object(value, 1)
 
 
+def validate_query_scalars(fields: NativeOptions) -> None:
+    """Require one non-null scalar per field after native JSON validation."""
+    if any(not isinstance(value, str | int | float | bool) for value in fields.values()):
+        raise OptionError("Expected a scalar query parameter")
+
+
 def validate_options_map(value: object) -> OptionsMap:
     """Validate a canonical alias map, counting depth from each native root."""
     if not isinstance(value, dict):

@@ -615,13 +615,9 @@ async def test_example_http_options_reach_runtime_requests(
         "search": {"limit": 10, "highlights": True},
         "fetch": {"formats": ["markdown"], "parsers": []},
     }
-    assert {
-        key: arxiv[key] for key in ("query_fields", "max_results", "sort_by", "sort_order")
-    } == {
-        "query_fields": ["ti", "abs"],
-        "max_results": 10,
-        "sort_by": "relevance",
-        "sort_order": "descending",
+    assert arxiv["query_fields"] == ["ti", "abs"]
+    assert arxiv["extra_body"] == {
+        "search": {"max_results": 10, "sortBy": "relevance", "sortOrder": "descending"}
     }
     # Retain the example's policies; only one arXiv request is made per case.
     data["web_providers"] = {"firecrawl": firecrawl, "zhihu": zhihu}
@@ -636,12 +632,12 @@ async def test_example_http_options_reach_runtime_requests(
             "search": {"limit": 7, "highlights": False},
             "fetch": {"formats": ["rawHtml", "markdown"], "parsers": ["pdf", "image"]},
         }
-        arxiv.update(
-            query_fields=["abs"],
-            max_results=8,
-            sort_by="lastUpdatedDate",
-            sort_order="ascending",
-        )
+        arxiv["query_fields"] = ["abs"]
+        arxiv["extra_body"]["search"] = {
+            "max_results": 8,
+            "sortBy": "lastUpdatedDate",
+            "sortOrder": "ascending",
+        }
     config = resolve_config(
         data,
         build_default_registry(),

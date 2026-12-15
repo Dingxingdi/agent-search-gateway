@@ -462,24 +462,14 @@ def _validate_academic_options(
         raise _config_error(f"unknown config key(s) for {name}: {names}")
     if "api_url" in options:
         _validate_http_url(options["api_url"], f"{label}.api_url")
-    if isinstance(registration, AcademicProviderRegistration) and name == "arxiv":
-        if "query_fields" in options:
-            options["query_fields"] = _validate_choice_list(
-                options["query_fields"], f"{label}.query_fields", frozenset({"ti", "abs"})
-            )
-        if "max_results" in options:
-            limit = _positive_int(options["max_results"], f"{label}.max_results")
-            if limit > 100:
-                raise _config_error(f"{label}.max_results must be at most 100")
-        for key, choices in (
-            ("sort_by", ("relevance", "submittedDate", "lastUpdatedDate")),
-            ("sort_order", ("ascending", "descending")),
-        ):
-            if key in options:
-                value = options[key]
-                if not isinstance(value, str) or value not in choices:
-                    allowed = ", ".join(choices)
-                    raise _config_error(f"{label}.{key} must be one of: {allowed}")
+    if (
+        isinstance(registration, AcademicProviderRegistration)
+        and name == "arxiv"
+        and "query_fields" in options
+    ):
+        options["query_fields"] = _validate_choice_list(
+            options["query_fields"], f"{label}.query_fields", frozenset({"ti", "abs"})
+        )
 
 
 def _resolve_environment_value(

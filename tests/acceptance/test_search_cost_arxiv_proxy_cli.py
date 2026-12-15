@@ -334,9 +334,9 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
     options: dict[str, object] = (
         {
             "query_fields": ["abs"],
-            "max_results": 25,
-            "sort_by": "submittedDate",
-            "sort_order": "ascending",
+            "extra_body": {
+                "search": {"max_results": 25, "sortBy": "submittedDate", "sortOrder": "ascending"}
+            },
         }
         if custom
         else {}
