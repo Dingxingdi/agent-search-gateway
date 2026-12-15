@@ -5,9 +5,10 @@ import asyncio
 import os
 import signal
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Never, Protocol, TextIO
+from typing import Any, Never, Protocol, TextIO
 
 from . import __version__
 from .daemon import ForegroundDaemon
@@ -50,9 +51,31 @@ StatusRunner = Callable[..., Awaitable[int]]
 
 
 class _ArgumentParser(argparse.ArgumentParser):
+    # The root and child parsers can both report errors for the same invocation.
+    _redact = ContextVar("redact_options", default=False)
+
+    def parse_args(self, args: Sequence[str] | None = None, namespace: Any = None) -> Any:
+        argv = sys.argv[1:] if args is None else list(args)
+        redact = False
+        for index, arg in enumerate(argv):
+            name = arg.partition("=")[0]
+            if name.startswith("--options"):
+                redact = True
+            elif name.startswith("--o") and "--options".startswith(name):
+                if "--" not in argv[:index]:
+                    self.error("Use the full --options flag.")
+                redact = True
+
+        token = self._redact.set(redact)
+        try:
+            return super().parse_args(argv, namespace)
+        finally:
+            self._redact.reset(token)
+
     def error(self, message: str) -> Never:
-        # Even the root parser may mistake a rejected option value for a command.
-        super().error("Invalid arguments. See --help for usage.")
+        if self._redact.get():
+            message = "Invalid arguments. See --help for usage."
+        super().error(message)
 
 
 class _OptionsOnce(argparse.Action):
@@ -108,7 +131,6 @@ def build_parser() -> argparse.ArgumentParser:
     fetch.add_argument("url")
     fetch.add_argument("focus", nargs="?")
     for command in (keyword, paper, llm, fetch):
-        command.allow_abbrev = False
         syntax = (
             "Fetch accepts a map only."
             if command is fetch

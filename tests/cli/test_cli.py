@@ -225,6 +225,11 @@ async def test_options_preserve_selection_and_positionals(
         ["llm-search", "prompt", "--options=private-marker", "--options", "{}"],
         ["url-fetch", "https://example.com", "--options"],
         ["paper-search", "query", "--opt=private-marker"],
+        ["keyword-search", "query", "--o", "private-marker"],
+        ["agent-search", "--option", "private-marker", "prompt"],
+        ["--opt=private-marker", "doctor"],
+        ["status", "--options-private-marker"],
+        ["stop", "--", "--options", "private-marker"],
         ["agent-search", "--options", "private-marker", "prompt"],
         ["agent-search", "prompt", "--options=private-marker"],
         ["start", "--options", "private-marker"],
@@ -240,6 +245,11 @@ async def test_options_preserve_selection_and_positionals(
         "repeat-first-attached",
         "missing",
         "abbreviation",
+        "shortest-prefix",
+        "agent-prefix",
+        "global-prefix",
+        "malformed-flag",
+        "after-separator",
         "agent-positional",
         "agent-attached",
         "start",
@@ -259,6 +269,45 @@ def test_options_usage_is_safe(argv: list[str], capsys: pytest.CaptureFixture[st
     assert captured.out == ""
     assert "usage:" in captured.err
     assert "private-marker" not in captured.err
+
+
+def test_parser_keeps_legacy_diagnostics_after_rejected_options(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = build_parser()
+    with pytest.raises(SystemExit) as caught:
+        parser.parse_args(["--options", "private-marker", "doctor"])
+    assert caught.value.code == 2
+    assert "private-marker" not in capsys.readouterr().err
+
+    for argv, detail in (
+        (["keyword-search"], "required: query"),
+        (["llm-search", "q", "--scope", "typo"], "invalid choice"),
+        (["status", "--json"], "unrecognized arguments: --json"),
+    ):
+        with pytest.raises(SystemExit) as caught:
+            parser.parse_args(argv)
+        assert caught.value.code == 2
+        assert detail in capsys.readouterr().err
+
+
+def test_parser_keeps_legacy_flag_abbreviations() -> None:
+    parser = build_parser()
+    for command in ("keyword-search", "paper-search"):
+        assert parser.parse_args([command, "q", "--prov", "p"]).provider == "p"
+    args = parser.parse_args(["llm-search", "q", "--prov=p", "--sc", "paper", "--mod", "m"])
+    assert (args.provider, args.scope, args.model) == ("p", "paper", "m")
+    assert parser.parse_args(["keyword-search", "--", "--opt"]).query == "--opt"
+
+
+def test_options_usage_is_safe_from_sys_argv(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.argv", ["asg", "status", "--options", "private-marker"])
+    with pytest.raises(SystemExit) as caught:
+        main()
+    assert caught.value.code == 2
+    assert "private-marker" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
