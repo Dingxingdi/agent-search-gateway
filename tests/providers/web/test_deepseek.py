@@ -918,6 +918,7 @@ async def test_deepseek_fetch_attaches_parser_diagnostics_without_body_previews(
         json_body={"url": str(target)},
         response_diagnostics=ANY,
         preview_bodies=False,
+        private_options=False,
     )
     assert request_json.await_args is not None
     diagnostics = request_json.await_args.kwargs["response_diagnostics"]

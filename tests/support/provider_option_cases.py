@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 
 from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
@@ -113,7 +114,7 @@ class Probe:
 @dataclass(frozen=True, kw_only=True)
 class OperationCase:
     target: str
-    fixture: str
+    fixture: str | bytes
     result: list[KeywordSearchHit] | list[PaperSearchHit] | URLFetchCandidate
     method: str
     path: str
@@ -124,6 +125,11 @@ class OperationCase:
     synthetic: Probe
     protected: dict[str, object]
     api_url: str = "https://api.example.test"
+
+    def response_bytes(self, directory: Path) -> bytes:
+        if isinstance(self.fixture, bytes):
+            return self.fixture
+        return (directory / self.fixture).read_bytes()
 
 
 _SCHOLAR_QUERY = {
@@ -147,6 +153,202 @@ _PAPER_QUERY = {"query": "graph", "search_type": "proprietary", "included_source
 
 
 CASES: dict[CaseKey, OperationCase] = {
+    ("web", "deepseek", "search"): OperationCase(
+        target="graph",
+        fixture=(
+            b'{"results":[{"url":"https://example.org/article",'
+            b'"summary":"Summary","snippet":"Fallback"}]}'
+        ),
+        result=[KeywordSearchHit("https://example.org/article", snippet="Summary")],
+        method="POST",
+        path="/v1/tools/search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"query": "graph"},
+        configured=Probe(
+            {"count": 3, "filters": {"language": "en", "recent": True}},
+            {"query": "graph", "count": 3, "filters": {"language": "en", "recent": True}},
+        ),
+        override=Probe(
+            {"filters": {"recent": False}},
+            {"query": "graph", "count": 3, "filters": {"language": "en", "recent": False}},
+        ),
+        synthetic=Probe(
+            {"future": {"labels": ["private-search-value"]}},
+            {"query": "graph", "future": {"labels": ["private-search-value"]}},
+        ),
+        protected={"query": "graph"},
+    ),
+    ("web", "deepseek", "fetch"): OperationCase(
+        target="https://example.org/article",
+        fixture=b'{"content":"# Native Markdown"}',
+        result=URLFetchCandidate("# Native Markdown", "# Native Markdown"),
+        method="POST",
+        path="/v1/tools/fetch",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"url": "https://example.org/article"},
+        configured=Probe(
+            {"language": "fr", "maxAge": 60},
+            {"url": "https://example.org/article", "language": "fr", "maxAge": 60},
+        ),
+        override=Probe(
+            {"maxAge": 0},
+            {"url": "https://example.org/article", "language": "fr", "maxAge": 0},
+        ),
+        synthetic=Probe(
+            {"future": {"labels": ["private-fetch-value"]}},
+            {"url": "https://example.org/article", "future": {"labels": ["private-fetch-value"]}},
+        ),
+        protected={"url": "https://example.org/article"},
+    ),
+    ("web", "apify", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://first.test/", "First", "First snippet"),
+            KeywordSearchHit("https://second.test/", "Second", "Second snippet"),
+        ],
+        method="POST",
+        path="/custom-search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"query": "graph"},
+        configured=Probe(
+            {"countryCode": "us", "languageCode": "en"},
+            {"query": "graph", "countryCode": "us", "languageCode": "en"},
+        ),
+        override=Probe(
+            {"languageCode": "fr"},
+            {"query": "graph", "countryCode": "us", "languageCode": "fr"},
+        ),
+        synthetic=Probe(
+            {"future": {"kinds": ["news", None]}},
+            {"query": "graph", "future": {"kinds": ["news", None]}},
+        ),
+        protected={"query": "graph"},
+    ),
+    ("web", "apify", "fetch"): OperationCase(
+        target="https://origin.test/page",
+        fixture="fetch.json",
+        result=URLFetchCandidate("  # Article\n\n正文。\n", "  # Article\n\n正文。\n"),
+        method="POST",
+        path="/custom-fetch",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"url": "https://origin.test/page", "formats": ["markdown"]},
+        configured=Probe(
+            {"render": True, "language": "de"},
+            {
+                "url": "https://origin.test/page",
+                "formats": ["markdown"],
+                "render": True,
+                "language": "de",
+            },
+        ),
+        override=Probe(
+            {"render": False},
+            {
+                "url": "https://origin.test/page",
+                "formats": ["markdown"],
+                "render": False,
+                "language": "de",
+            },
+        ),
+        synthetic=Probe(
+            {"future": {"offsets": [1, 2]}},
+            {
+                "url": "https://origin.test/page",
+                "formats": ["markdown"],
+                "future": {"offsets": [1, 2]},
+            },
+        ),
+        protected={"formats": ["markdown"]},
+    ),
+    ("web", "scrapegraphai", "search"): OperationCase(
+        target="graph",
+        fixture=(
+            b'{"id":"search-id","results":[{"url":"https://example.com/a",'
+            b'"title":"A","content":"# Full page\\nbody"}]}'
+        ),
+        result=[
+            KeywordSearchHit(
+                "https://example.com/a", "A", "", "# Full page\nbody", "# Full page\nbody"
+            )
+        ],
+        method="POST",
+        path="/api/search",
+        headers={"SGAI-APIKEY": "PRIVATE_AUTH"},
+        baseline={"query": "graph"},
+        configured=Probe(
+            {"limit": 7, "language": "en"},
+            {"query": "graph", "limit": 7, "language": "en"},
+        ),
+        override=Probe(
+            {"limit": 3},
+            {"query": "graph", "limit": 3, "language": "en"},
+        ),
+        synthetic=Probe(
+            {"future": {"labels": [1, False]}},
+            {"query": "graph", "future": {"labels": [1, False]}},
+        ),
+        protected={"query": "graph"},
+    ),
+    ("web", "scrapegraphai", "fetch"): OperationCase(
+        target="https://example.com/path",
+        fixture=b'{"id":"scrape-id","results":{"markdown":{"data":["# page\\nbody"]}}}',
+        result=URLFetchCandidate("# page\nbody", "# page\nbody"),
+        method="POST",
+        path="/api/scrape",
+        headers={"SGAI-APIKEY": "PRIVATE_AUTH"},
+        baseline={"url": "https://example.com/path", "formats": [{"type": "markdown"}]},
+        configured=Probe(
+            {"render": True, "wait": 250},
+            {
+                "url": "https://example.com/path",
+                "formats": [{"type": "markdown"}],
+                "render": True,
+                "wait": 250,
+            },
+        ),
+        override=Probe(
+            {"wait": 0},
+            {
+                "url": "https://example.com/path",
+                "formats": [{"type": "markdown"}],
+                "render": True,
+                "wait": 0,
+            },
+        ),
+        synthetic=Probe(
+            {"future": {"labels": ["a"]}},
+            {
+                "url": "https://example.com/path",
+                "formats": [{"type": "markdown"}],
+                "future": {"labels": ["a"]},
+            },
+        ),
+        protected={"formats": [{"type": "markdown"}]},
+    ),
+    ("web", "jina", "fetch"): OperationCase(
+        target="https://example.com/path",
+        fixture=b'{"page": "unchanged"}\n',
+        result=URLFetchCandidate('{"page": "unchanged"}\n', '{"page": "unchanged"}\n'),
+        method="POST",
+        api_url="https://api.example.test/reader/",
+        path="/reader",
+        headers={"X-No-Cache": "true"},
+        baseline={"url": "https://example.com/path"},
+        configured=Probe(
+            {"locale": "fr", "targetSelector": "main"},
+            {"url": "https://example.com/path", "locale": "fr", "targetSelector": "main"},
+        ),
+        override=Probe(
+            {"targetSelector": "article"},
+            {"url": "https://example.com/path", "locale": "fr", "targetSelector": "article"},
+        ),
+        synthetic=Probe(
+            {"future": {"labels": ["abc"]}},
+            {"url": "https://example.com/path", "future": {"labels": ["abc"]}},
+        ),
+        protected={"url": "https://example.com/path"},
+    ),
     ("web", "exa", "search"): OperationCase(
         target="graph",
         fixture="search.json",

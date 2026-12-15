@@ -143,6 +143,10 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ScrapeGraphAIAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": ScrapeGraphAIAdapter.search_policy,
+                "fetch": ScrapeGraphAIAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "scraperapi",
@@ -168,6 +172,7 @@ def build_default_registry() -> ProviderRegistry:
             JinaReaderAdapter,
             frozenset({"api_url"}),
             requires_api_key=False,
+            operation_policies={"fetch": JinaReaderAdapter.fetch_policy},
         ),
         WebProviderRegistration(
             "yuanbao",
@@ -267,12 +272,20 @@ def build_default_registry() -> ProviderRegistry:
             ApifyAdapter,
             frozenset({"search_api_url", "fetch_api_url"}),
             validate_config=ApifyAdapter.validate_config,
+            operation_policies={
+                "search": ApifyAdapter.search_policy,
+                "fetch": ApifyAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "deepseek",
             ProviderCapabilities(search=True, fetch=True),
             DeepSeekAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": DeepSeekAdapter.search_policy,
+                "fetch": DeepSeekAdapter.fetch_policy,
+            },
         ),
     )
     for registration in registrations:

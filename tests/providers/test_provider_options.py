@@ -181,7 +181,7 @@ async def test_academic_options_share_one_decode(
     registration = build_default_academic_registry().require(provider)
     case = CASES["academic", provider, "search"]
     directory = _FIXTURES if provider == "valyu" else _FIXTURES / "academic"
-    response = httpx.Response(200, content=(directory / provider / case.fixture).read_bytes())
+    response = httpx.Response(200, content=case.response_bytes(directory / provider))
     options, _ = _prepare_probe(case, registration.operation_policies["search"], "override")
     async with provider_response(provider, response) as executor:
         adapter = _academic_adapter(registration, executor, case)
@@ -193,8 +193,136 @@ async def test_academic_options_share_one_decode(
     assert diagnostic["response_kind"] == ("xml" if provider == "dblp" else "object")
 
 
+def _web_adapter(
+    registration: WebProviderRegistration,
+    executor: HttpExecutor | RecordingJsonExecutor,
+    case: OperationCase,
+) -> object:
+    settings: dict[str, object] = {"api_url": case.api_url}
+    if registration.name == "apify":
+        settings = {
+            "search_api_url": "https://api.example.test/custom-search",
+            "fetch_api_url": "https://api.example.test/custom-fetch",
+        }
+    if registration.requires_api_key:
+        settings["secret"] = SecretValue("PRIVATE_AUTH")
+    return registration.factory(name=registration.name, http_executor=executor, **settings)
+
+
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+async def test_deepseek_native_fields_preserve_metadata_and_private_previews(
+    operation: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    registration = build_default_registry().require("deepseek")
+    assert operation in registration.operation_policies
+    marker = f"private-{operation}-value"
+    case = CASES["web", "deepseek", operation]
+    options, expected = _prepare_probe(
+        case, registration.operation_policies[operation], "synthetic"
+    )
+    response = httpx.Response(200, content=case.response_bytes(_FIXTURES / "deepseek"))
+    async with provider_response("deepseek", response) as executor:
+        adapter = _web_adapter(registration, executor, case)
+        target = case.target if operation == "search" else normalize_url(case.target)
+        with wire_decode_counts(response) as counts:
+            invoke = getattr(adapter, operation)
+            assert await invoke(target, effective_options=options) == case.result
+    assert counts == [1]
+    _assert_request(response.request, case, expected)
+    assert marker in response.request.content.decode()
+    [preview] = event_fields(caplog.records, "upstream_body_preview")
+    assert preview["request_body_preview"] is preview["response_body_preview"] is None
+    assert marker not in repr([vars(record) for record in caplog.records])
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "apify", "scrapegraphai"])
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+@pytest.mark.parametrize("malformed", [True, False], ids=["malformed", "partial"])
+async def test_private_json_payload_decodes_once(
+    provider: str, operation: str, malformed: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    registration = build_default_registry().require(provider)
+    assert operation in registration.operation_policies
+    case = CASES["web", provider, operation]
+    options, _ = _prepare_probe(case, registration.operation_policies[operation], "override")
+    if malformed:
+        response = httpx.Response(200, content=b'{"results":')
+    elif operation == "search":
+        payload = json.loads(case.response_bytes(_FIXTURES / provider))
+        payload["results"].insert(0, {"title": "Missing URL"})
+        response = httpx.Response(200, json=payload)
+    else:
+        response = httpx.Response(200, json={"url": case.target})
+    async with provider_response(provider, response) as executor:
+        adapter = _web_adapter(registration, executor, case)
+        invoke = getattr(adapter, operation)
+        target = case.target if operation == "search" else normalize_url(case.target)
+        with wire_decode_counts(response) as counts:
+            if malformed:
+                with pytest.raises(ProtocolFailure):
+                    await invoke(target, effective_options=options)
+            elif operation == "search":
+                assert await invoke(target, effective_options=options) == case.result
+            else:
+                with pytest.raises(ExecutionFailure):
+                    await invoke(target, effective_options=options)
+    assert counts == [1]
+    [diagnostic] = event_fields(caplog.records, "provider_response_diagnostic")
+    if malformed:
+        assert diagnostic["category"] == "decode"
+    elif operation == "search":
+        assert diagnostic["semantic_result"] == "success"
+    else:
+        assert diagnostic["category"] == "invalid_envelope"
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_private_jina_fetch_retains_json_looking_text(
+    pooled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    registration = build_default_registry().require("jina")
+    assert set(registration.operation_policies) == {"fetch"}
+    case = CASES["web", "jina", "fetch"]
+    response = httpx.Response(
+        200,
+        content=case.response_bytes(_FIXTURES / "jina"),
+        headers={"content-type": "application/json"},
+    )
+    target = normalize_url(case.target)
+    async with provider_response("jina", response) as executor:
+        adapter = _web_adapter(registration, executor, case)
+        assert isinstance(adapter, URLFetchProvider)
+        with wire_decode_counts(response) as counts:
+            if pooled:
+                gateway = PooledWebProvider(
+                    CredentialPool("web", "jina", [CredentialMember(adapter, CapacityGate(1))]),
+                    policies=registration.operation_policies,
+                    extra_body={"fetch": case.configured.fields},
+                )
+                result = await gateway.fetch(target)
+            else:
+                options, _ = _prepare_probe(
+                    case, registration.operation_policies["fetch"], "configured"
+                )
+                result = await adapter.fetch(target, effective_options=options)
+    assert result == case.result
+    assert counts == [0]
+    _assert_request(response.request, case, case.configured.expected)
+    [preview] = event_fields(caplog.records, "upstream_body_preview")
+    assert preview["request_body_preview"] is preview["response_body_preview"] is None
+
+
 _REFLECTION = "private-option-value"
 _WEB_PARSER_ERRORS: dict[tuple[str, str], object] = {
+    ("deepseek", "search"): {"error": {"code": _REFLECTION, "type": _REFLECTION}},
+    ("deepseek", "fetch"): {"error": {"code": _REFLECTION, "type": _REFLECTION}},
+    ("apify", "search"): {"error": _REFLECTION, "code": _REFLECTION},
+    ("apify", "fetch"): {"error": _REFLECTION, "code": _REFLECTION},
+    ("scrapegraphai", "search"): {"detail": _REFLECTION},
+    ("scrapegraphai", "fetch"): {"error": _REFLECTION},
     ("exa", "search"): {"error": _REFLECTION},
     ("exa", "fetch"): {
         "statuses": [{"id": "https://example.com/exa", "status": _REFLECTION, "error": _REFLECTION}]
@@ -227,12 +355,7 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
     assert operation in registration.operation_policies
     http = RecordingJsonExecutor([_WEB_PARSER_ERRORS[provider, operation]])
     case = CASES["web", provider, operation]
-    adapter = registration.factory(
-        name=provider,
-        api_url=case.api_url,
-        secret=SecretValue("PRIVATE_AUTH"),
-        http_executor=http,
-    )
+    adapter = _web_adapter(registration, http, case)
     assert isinstance(adapter, KeywordSearchProvider)
     target = normalize_url(case.target) if operation == "fetch" else case.target
     fields: dict[str, object] = {"future": _REFLECTION}
@@ -258,6 +381,13 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
 @pytest.mark.parametrize(
     ("provider", "operation", "keys"),
     [
+        ("deepseek", "search", ("query", "queries", "need_content", "ori_question")),
+        ("deepseek", "fetch", ("url", "urls")),
+        ("apify", "search", ("query", "queries", "actorId", "actor_id", "unwrap")),
+        ("apify", "fetch", ("url", "urls", "formats", "actorId", "actor_id", "unwrap")),
+        ("scrapegraphai", "search", ("query", "queries")),
+        ("scrapegraphai", "fetch", ("url", "urls", "formats")),
+        ("jina", "fetch", ("url", "urls", "html", "pdf", "respondWith")),
         ("exa", "search", ("query", "queries", "additionalQueries", "contents")),
         ("exa", "fetch", ("url", "urls", "ids", "text")),
         ("linkup", "search", ("q", "query", "queries", "outputType")),
@@ -284,6 +414,12 @@ def test_web_json_protected_inputs(provider: str, operation: str, keys: tuple[st
     if provider in {"anysearch", "yuanbao", "langsearch"}:
         assert set(registration.operation_policies) == {"search"}
     policy = registration.operation_policies[operation]
+    if provider == "jina":
+        assert set(registration.operation_policies) == {"fetch"}
+    if provider == "apify":
+        for endpoint in ("search_api_url", "fetch_api_url", "searchApiUrl", "fetchApiUrl"):
+            with pytest.raises(provider_options.OptionError):
+                provider_options.prepare_options(policy, {}, {endpoint: "https://other.test/"})
     for key in (
         *keys,
         "actions",
@@ -322,7 +458,7 @@ async def test_concurrent_web_fetch_preserves_nested_options() -> None:
     case = CASES["web", "context_dev", "fetch"]
     registration = build_default_registry().require("context_dev")
     configured = deepcopy(case.configured.fields)
-    fixture = (_FIXTURES / "context_dev" / case.fixture).read_bytes()
+    fixture = case.response_bytes(_FIXTURES / "context_dev")
     arrived = [asyncio.Event(), asyncio.Event()]
     release = [asyncio.Event(), asyncio.Event()]
     requests: list[httpx.Request] = []
@@ -388,8 +524,7 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
     paper = CASES["academic", "valyu", "search"]
     fetch = CASES["web", "valyu", "fetch"]
     responses = [
-        json.loads((_FIXTURES / "valyu" / case.fixture).read_bytes())
-        for case in (search, paper, fetch)
+        json.loads(case.response_bytes(_FIXTURES / "valyu")) for case in (search, paper, fetch)
     ]
     http = RecordingJsonExecutor(responses * 2)
     adapter = web.factory(
@@ -531,7 +666,7 @@ def _assert_request(
     assert request.url.copy_with(query=None) == "https://api.example.test" + case.path
     for name, value in case.headers.items():
         assert request.headers.get_list(name) == [value]
-    if not case.headers:
+    if not case.headers or "X-No-Cache" in case.headers:
         assert "authorization" not in request.headers
         assert "x-api-key" not in request.headers
     if case.method == "GET":
@@ -580,7 +715,7 @@ async def test_operation_options(
         directory = _FIXTURES
     assert operation in registration.operation_policies
     policy = registration.operation_policies[operation]
-    fixture = (directory / provider / case.fixture).read_bytes()
+    fixture = case.response_bytes(directory / provider)
     transport, requests = recording_response_transport(200, fixture)
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
@@ -588,13 +723,7 @@ async def test_operation_options(
         if isinstance(registration, AcademicProviderRegistration):
             adapter = _academic_adapter(registration, executor, case)
         else:
-            auth = {"secret": SecretValue("PRIVATE_AUTH")} if registration.requires_api_key else {}
-            adapter = registration.factory(
-                name=provider,
-                api_url=case.api_url,
-                http_executor=executor,
-                **auth,
-            )
+            adapter = _web_adapter(registration, executor, case)
         invoke = getattr(adapter, operation)
         target = normalize_url(case.target) if operation == "fetch" else case.target
         if probe == "protected":
@@ -615,6 +744,9 @@ async def test_operation_options(
             _assert_request(request, case, expected)
             [attempt] = event_fields(caplog.records, "http_attempt_completed")
             assert (attempt.get("endpoint") is None) == (probe != "omitted")
+            if provider in {"apify", "deepseek"}:
+                [preview] = event_fields(caplog.records, "upstream_body_preview")
+                assert preview["request_body_preview"] is preview["response_body_preview"] is None
             requests.clear()
         # A fresh no-option call on the same instance must see only built-in defaults.
         assert await invoke(target) == case.result
