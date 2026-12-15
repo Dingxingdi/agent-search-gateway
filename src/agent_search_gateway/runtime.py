@@ -32,6 +32,7 @@ from .orchestrators.fetch import FetchOrchestrator
 from .orchestrators.paper import PaperSearchOrchestrator
 from .orchestrators.search import SearchOrchestrator
 from .paths import RuntimePaths
+from .provider_options import prepare_options
 from .providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -44,6 +45,7 @@ from .providers.contracts import (
     KeywordSearchProvider,
     LLMClient,
     OAResolver,
+    OAResolverMember,
     PreparedLLMClient,
     ReservableFetchProvider,
     ReservableLLMClient,
@@ -562,9 +564,15 @@ class Runtime:
         pool, _ = await assembly.build_pool(
             "oa",
             provider,
-            cast(Callable[[ResolvedCredential, HttpExecutor], OAResolver], create),
+            cast(Callable[[ResolvedCredential, HttpExecutor], OAResolverMember], create),
         )
-        return CachedOAResolver(PooledOAResolver(pool))
+        policy = registration.operation_policies.get("resolve")
+        options = (
+            prepare_options(policy, provider.extra_body.get("resolve", {}), {})
+            if policy is not None
+            else None
+        )
+        return CachedOAResolver(PooledOAResolver(pool, effective_options=options))
 
     @staticmethod
     def _build_agent_runners(

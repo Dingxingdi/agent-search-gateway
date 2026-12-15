@@ -114,6 +114,16 @@ class OAResolver(Protocol):
     async def resolve(self, doi: str) -> OAResolution | None: ...
 
 
+class OAResolverMember(Protocol):
+    """Physical OA adapter behind the DOI-only resolver facade."""
+
+    name: str
+
+    async def resolve(
+        self, doi: str, *, effective_options: PreparedOptions | None = None
+    ) -> OAResolution | None: ...
+
+
 @runtime_checkable
 class LLMClient(Protocol):
     name: str

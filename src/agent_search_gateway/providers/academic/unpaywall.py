@@ -9,11 +9,26 @@ from ...academic.normalization import normalize_doi
 from ...errors import InputFailure
 from ...models import OAResolution
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_query_scalars,
+)
 from ...url_normalization import NormalizedURL, normalize_url
 from ..diagnostics import CandidateCounts
 from ..http import HttpStatusFailure
 from ..response import ResponseContext
-from .common import AcademicHttpExecutor, as_list, as_mapping, join_url, protocol_failure, text
+from .common import (
+    SEARCH_RESPONSE_CONTROLS,
+    AcademicHttpExecutor,
+    as_list,
+    as_mapping,
+    join_url,
+    protocol_failure,
+    text,
+)
 
 _DEFAULT_API_URL = "https://api.unpaywall.org/v2"
 
@@ -57,6 +72,10 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 
 class UnpaywallResolver:
     name = "unpaywall"
+    resolve_policy = OperationPolicy(
+        protected=(("doi",), ("email",), *SEARCH_RESPONSE_CONTROLS),
+        validate=validate_query_scalars,
+    )
 
     def __init__(
         self,
@@ -69,7 +88,9 @@ class UnpaywallResolver:
         self._contact = contact_email
         self._api_url = api_url
 
-    async def resolve(self, doi: str) -> OAResolution | None:
+    async def resolve(
+        self, doi: str, *, effective_options: PreparedOptions | None = None
+    ) -> OAResolution | None:
         canonical_doi = normalize_doi(doi)
         if canonical_doi is None:
             raise protocol_failure(
@@ -77,6 +98,7 @@ class UnpaywallResolver:
                 "invalid DOI supplied to resolver",
                 stage="oa_resolve",
             )
+        options = effective_options or prepare_options(self.resolve_policy, {}, {})
         reveal = self._contact.reveal
         encoded_doi = quote(canonical_doi, safe="")
         try:
@@ -84,7 +106,8 @@ class UnpaywallResolver:
                 "GET",
                 join_url(self._api_url, encoded_doi),
                 stage="oa_resolve",
-                params={"email": reveal()},
+                params=compose_parameters({"email": reveal()}, options.values),
+                private_options=options.private,
                 response_diagnostics=_response_diagnostics,
             )
         except HttpStatusFailure as exc:

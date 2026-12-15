@@ -23,7 +23,7 @@ from .contracts import (
     ChatMessage,
     KeywordSearchHit,
     KeywordSearchProvider,
-    OAResolver,
+    OAResolverMember,
     PaperSearchHit,
     PreparedLLMClient,
     URLFetchCandidate,
@@ -153,12 +153,22 @@ class PooledAcademicProvider(_PooledProvider[AcademicSearchProvider]):
 
 
 class PooledOAResolver:
-    def __init__(self, pool: CredentialPool[OAResolver]) -> None:
+    def __init__(
+        self,
+        pool: CredentialPool[OAResolverMember],
+        *,
+        effective_options: PreparedOptions | None = None,
+    ) -> None:
         self.name = pool.name
         self._pool = pool
+        self._options = deepcopy(effective_options)
 
     async def resolve(self, doi: str) -> OAResolution | None:
-        return await self._pool.invoke(lambda adapter: adapter.resolve(doi))
+        if self._options is None:
+            return await self._pool.invoke(lambda adapter: adapter.resolve(doi))
+        return await self._pool.invoke(
+            lambda adapter: adapter.resolve(doi, effective_options=deepcopy(self._options))
+        )
 
 
 class PooledLLMClient:

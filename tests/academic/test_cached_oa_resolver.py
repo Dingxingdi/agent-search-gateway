@@ -13,11 +13,43 @@ from agent_search_gateway.credential_pool import CredentialMember, CredentialPoo
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import OAResolution, RetryPolicy
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-from agent_search_gateway.providers.contracts import OAResolver
+from agent_search_gateway.providers.contracts import OAResolverMember
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.pooled import PooledOAResolver
 from tests.support.controlled import ControlledProvider, ManualClock
+
+
+async def test_fixed_options_are_owned_per_member_attempt_and_cache_miss() -> None:
+    calls: list[tuple[str, object, bool]] = []
+
+    class MutatingResolver:
+        name = "recording"
+
+        async def resolve(
+            self, doi: str, *, effective_options: PreparedOptions | None = None
+        ) -> OAResolution | None:
+            assert effective_options is not None
+            calls.append((doi, effective_options.values.pop("fixture"), effective_options.private))
+            if len(calls) == 1:
+                raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "try another member")
+            return None
+
+    members = [CredentialMember[OAResolverMember](MutatingResolver()) for _ in range(2)]
+    options = PreparedOptions({"fixture": "original"}, private=True)
+    pool = CredentialPool("oa", "recording", members)
+    resolver = CachedOAResolver(PooledOAResolver(pool, effective_options=options))
+    options.values.clear()
+
+    assert await resolver.resolve("10.1000/ONE") is None
+    assert await resolver.resolve("10.1000/one") is None
+    assert await resolver.resolve("10.1000/two") is None
+    assert calls == [
+        ("10.1000/one", "original", True),
+        ("10.1000/one", "original", True),
+        ("10.1000/two", "original", True),
+    ]
 
 
 class RecordingResolver:
@@ -128,7 +160,7 @@ async def test_invalid_doi_bypasses_cache_with_original_input() -> None:
 
 
 def _pooled_unpaywall(client: httpx.AsyncClient, *, attempts: int = 1) -> PooledOAResolver:
-    members: list[CredentialMember[OAResolver]] = [
+    members: list[CredentialMember[OAResolverMember]] = [
         CredentialMember(
             UnpaywallResolver(
                 HttpExecutor(client, RetryPolicy(attempts, 0, 0, 5), provider_name="unpaywall"),

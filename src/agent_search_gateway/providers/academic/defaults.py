@@ -92,6 +92,7 @@ def build_default_oa_resolver_registry() -> OAResolverRegistry:
             _ALLOWED_OPTIONS,
             "none",
             "required",
+            operation_policies={"resolve": UnpaywallResolver.resolve_policy},
         )
     )
     return registry
