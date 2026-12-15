@@ -1,8 +1,9 @@
 import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 import httpx
 import pytest
@@ -11,14 +12,18 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import FetchOutcome, LLMInvocation, RetryPolicy
+from agent_search_gateway.models import FetchOutcome, LLMInvocation, RetryPolicy, URLStatus
+from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
+from agent_search_gateway.url_store import URLStore
 from tests.support.controlled import ManualClock
 from tests.support.fakes import pooled_web
 from tests.support.llm_stages import make_llm_stages
@@ -404,6 +409,74 @@ async def test_fetch_waits_for_first_relevant_signal_and_joins_all_waiters(
     assert capacity.in_use == capacities["b"].in_use == 0
     waits = [r for r in caplog.records if getattr(r, "gateway_event", "") == "scheduler_waiting"]
     assert len(waits) == 1
+
+
+@pytest.mark.parametrize("waiting", ["capacity", "backoff"])
+async def test_cancelled_optioned_fetch_releases_capacity_and_retries_fresh(waiting: str) -> None:
+    clock = ManualClock()
+    gate = CapacityGate(1)
+    store = URLStore()
+    url = normalize_url("https://example.test/article")
+    sent: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        marker = json.loads(request.content)["objective"]
+        sent.append(marker)
+        if marker == "cancel":
+            return httpx.Response(503)
+        return httpx.Response(
+            200, json={"results": [{"url": url, "full_content": "fresh"}], "errors": []}
+        )
+
+    invocation = LLMInvocation("judge", "model", {})
+    stages = make_llm_stages(
+        {"judge": _AlwaysAcceptJudge()},
+        judge=invocation,
+        safety=invocation,
+        content_clean=invocation,
+        focus_summary=invocation,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        executor = HttpExecutor(
+            http,
+            RetryPolicy(2, 1, 1, 5),
+            provider_name="p",
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+        )
+        adapter = ParallelAdapter(
+            name="p",
+            api_url="https://api.example.test",
+            secret=SecretValue("synthetic"),
+            http_executor=executor,
+        )
+        provider = pooled_web(
+            adapter,
+            gate,
+            policies={"fetch": adapter.fetch_policy},
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+        scheduler = FetchScheduler([provider], stages, monotonic=clock.monotonic)
+        fetch = FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
+        baseline = asyncio.all_tasks()
+        async with asyncio.timeout(3):
+            hold = gate.lease() if waiting == "capacity" else nullcontext()
+            async with hold, asyncio.TaskGroup() as tasks:
+                leader = tasks.create_task(
+                    fetch.url_fetch(str(url), options={"p": {"objective": "cancel"}})
+                )
+                await _until(lambda: bool(clock.sleepers))
+                assert gate.in_use == 1
+                leader.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await leader
+            assert not clock.sleepers and gate.in_use == 0 and asyncio.all_tasks() == baseline
+            assert sent == (["cancel"] if waiting == "backoff" else [])
+            record = store.get(url)
+            assert record is not None and record.status is URLStatus.NEED_FETCH
+            assert await fetch.url_fetch(str(url), options={"p": {"objective": "new"}}) == "fresh"
+            assert sent[-1] == "new" and gate.in_use == 0
 
 
 class _BudgetProvider(_ControlledFetchProvider):

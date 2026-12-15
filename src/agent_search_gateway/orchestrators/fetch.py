@@ -2,13 +2,14 @@
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from ..concurrency import SingleflightGroup
-from ..errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
+from ..errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure, InputFailure
 from ..llm.stages import LLMStages, cheap_check
 from ..models import URLRecord, URLStatus
 from ..observability import elapsed_ms, log_event, target_url_for_log
+from ..provider_options import OptionError, OptionsMap, PreparedOptions
 from ..scheduler.fetch import FetchScheduler
 from ..url_normalization import NormalizedURL, normalize_url
 from ..url_store import URLStore
@@ -33,15 +34,22 @@ class FetchOrchestrator:
             SingleflightGroup()
         )
 
-    async def url_fetch(self, url: str, focus: str | None = None) -> str:
+    async def url_fetch(
+        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
+    ) -> str:
         normalized_url = normalize_url(url)
         normalized_focus = focus.strip() if focus is not None and focus.strip() else None
+        try:
+            prepared = self._scheduler.prepare_fetch_options(options)
+        except OptionError:
+            raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options") from None
+
         key = (normalized_url, normalized_focus)
         focus_present = normalized_focus is not None
         focus_chars = len(normalized_focus or "")
         return await self._request_singleflight.do(
             key,
-            lambda: self._serialized_url_fetch(normalized_url, normalized_focus),
+            lambda: self._serialized_url_fetch(normalized_url, normalized_focus, prepared),
             on_leader=lambda: log_event(
                 self._logger,
                 logging.DEBUG,
@@ -64,6 +72,7 @@ class FetchOrchestrator:
         self,
         normalized_url: NormalizedURL,
         normalized_focus: str | None,
+        prepared: Mapping[str, PreparedOptions],
     ) -> str:
         lock_started = self._monotonic()
         async with self._store.serialization(normalized_url):
@@ -75,7 +84,7 @@ class FetchOrchestrator:
                 wait_ms=elapsed_ms(self._monotonic, lock_started),
             )
             snapshot = self._store.get_or_create(normalized_url)
-            final = await self._prepare_content(snapshot)
+            final = await self._prepare_content(snapshot, prepared)
             if final.status is URLStatus.UNAVAILABLE:
                 self._log_state(normalized_url, "stored_unavailable")
                 return UNAVAILABLE_MESSAGE
@@ -86,14 +95,16 @@ class FetchOrchestrator:
             self._log_final(normalized_url, summary, "focus_summary")
             return summary
 
-    async def _prepare_content(self, snapshot: URLRecord) -> URLRecord:
+    async def _prepare_content(
+        self, snapshot: URLRecord, prepared: Mapping[str, PreparedOptions]
+    ) -> URLRecord:
         url = snapshot.url
         while True:
             match snapshot.status:
                 case URLStatus.NEED_JUDGE:
                     snapshot = await self._judge_cached_candidate(snapshot)
                 case URLStatus.NEED_FETCH:
-                    snapshot = await self._fetch_candidate(url)
+                    snapshot = await self._fetch_candidate(url, prepared)
                 case URLStatus.NEED_CLEAN:
                     cleaned = await self._content_clean(snapshot.raw_content)
                     snapshot = self._store.set_clean_content(url, cleaned)
@@ -129,14 +140,16 @@ class FetchOrchestrator:
         self._log_rejected(snapshot.url, reason)
         return rejected
 
-    async def _fetch_candidate(self, url: NormalizedURL) -> URLRecord:
+    async def _fetch_candidate(
+        self, url: NormalizedURL, prepared: Mapping[str, PreparedOptions]
+    ) -> URLRecord:
         self._log_state(url, "provider_fetch_required")
         if not self._scheduler.provider_names:
             raise ExecutionFailure(
                 ErrorCode.NO_URL_FETCH_PROVIDERS,
                 "No URL fetch providers are enabled",
             )
-        outcome = await self._scheduler.fetch_until_accepted(url)
+        outcome = await self._scheduler.fetch_until_accepted(url, prepared=prepared)
         if outcome.kind == "execution_failure":
             cause = outcome.failures[-1] if outcome.failures else None
             raise ExecutionFailure(

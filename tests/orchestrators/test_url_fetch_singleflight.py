@@ -1,18 +1,24 @@
 import asyncio
+import json
 import logging
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from inspect import signature
 
+import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedLLMInvocationPool
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, URLStatus
+from agent_search_gateway.models import LLMInvocation, RetryPolicy, URLStatus
+from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.request_ids import bind_request_id, current_request_id
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
@@ -146,6 +152,96 @@ def _build(
         stages=stages,
         logger=logger,
     )
+
+
+async def test_invalid_override_cannot_join_a_valid_fetch_leader() -> None:
+    assert "options" in signature(FetchOrchestrator.url_fetch).parameters
+    store = URLStore()
+    url = normalize_url("https://example.com/page")
+    gate = CapacityGate(1)
+    logger, stream = structured_test_logger("tests.fetch.option-flight")
+    entered, release = asyncio.Event(), asyncio.Event()
+    joined = _event_signal(logger, "singleflight_joined")
+    bodies: list[object] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        entered.set()
+        await release.wait()
+        return httpx.Response(
+            200, json={"results": [{"url": url, "full_content": "article"}], "errors": []}
+        )
+
+    client = FakeLLMClient("llm", text_result="summary")
+    invocation = LLMInvocation("llm", "model", {})
+    stages = make_llm_stages(
+        {"llm": client},
+        judge=invocation,
+        safety=invocation,
+        content_clean=invocation,
+        focus_summary=invocation,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        adapter = ParallelAdapter(
+            name="p",
+            api_url="https://api.example.test",
+            secret=SecretValue("synthetic"),
+            http_executor=HttpExecutor(http, RetryPolicy(1, 0, 0, 5), provider_name="p"),
+        )
+        provider = pooled_web(adapter, gate, policies={"fetch": adapter.fetch_policy})
+        fetch = FetchOrchestrator(
+            store=store, scheduler=FetchScheduler([provider], stages), stages=stages, logger=logger
+        )
+
+        async def invoke(marker: str, focus: str = " pricing ") -> str:
+            return await fetch.url_fetch(
+                "https://EXAMPLE.com/page", focus, options={"p": {"objective": marker}}
+            )
+
+        async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            leader = tasks.create_task(invoke("leader-marker"))
+            await entered.wait()
+            follower = tasks.create_task(
+                fetch.url_fetch(str(url), "pricing", options={"p": {"objective": "other-marker"}})
+            )
+            await joined.wait()
+            pending = store.get(url)
+            with pytest.raises(InputFailure) as bad:
+                await fetch.url_fetch(str(url), "pricing", options={"missing-marker": {}})
+            assert bad.value.code is ErrorCode.BAD_REQUEST
+            assert "missing-marker" not in str(bad.value)
+            assert stream.getvalue().count("event=singleflight_joined ") == 1
+            assert store.get(url) is pending and gate.in_use == 1
+            assert not leader.done() and not follower.done()
+
+            joined.clear()
+            departing = tasks.create_task(invoke("cancelled-marker"))
+            await joined.wait()
+            departing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await departing
+            different = _event_signal(logger, "singleflight_leader")
+            other = tasks.create_task(invoke("focus-marker", "availability"))
+            await different.wait()
+            assert not other.done() and not client.text_calls
+            release.set()
+            assert await leader == await follower == await other == "summary"
+
+    assert bodies == [
+        {
+            "urls": [str(url)],
+            "advanced_settings": {"full_content": True},
+            "objective": "leader-marker",
+        }
+    ]
+    assert gate.in_use == 0
+    assert len(client.json_calls) == len(client.text_calls) == 2
+    assert [m[-1]["content"].splitlines()[0] for _, m in client.text_calls] == [
+        "Focus: pricing",
+        "Focus: availability",
+    ]
+    assert "-marker" not in repr((client.json_calls, client.text_calls, store.get(url)))
+    assert "-marker" not in stream.getvalue()
 
 
 async def test_url_fetch_singleflight_shares_exact_request_and_serializes_different_focus() -> None:
