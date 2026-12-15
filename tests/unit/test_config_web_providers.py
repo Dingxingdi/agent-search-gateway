@@ -1153,8 +1153,8 @@ def test_engines_are_not_a_shared_option(provider_name: str) -> None:
         )
 
 
-def test_disabled_open_websearch_preserves_unvalidated_options() -> None:
-    engines: list[str] = []
+def test_disabled_open_websearch_validates_engines_without_resolving_credentials() -> None:
+    engines = ["bing", "duckduckgo"]
     [provider] = resolve_web_provider_config(
         {
             "web_providers": {
@@ -1162,15 +1162,16 @@ def test_disabled_open_websearch_preserves_unvalidated_options() -> None:
                     "enable_search": False,
                     "enable_fetch": False,
                     "credentials": [{"api_url": " ", "api_key_env": "MISSING"}],
-                    "engines": engines,
+                    "extra_body": {"search": {"engines": engines}},
                 }
             }
         },
         build_default_registry(),
         {},
     ).providers
-    assert dict(provider.options) == {"engines": []}
-    assert provider.options["engines"] is engines
+    assert provider.options == {}
+    assert provider.extra_body == {"search": {"engines": engines}}
+    assert provider.extra_body["search"]["engines"] is not engines
     assert provider.credentials == ()
 
 
@@ -1195,8 +1196,7 @@ def test_new_provider_options_preserve_shared_fields(provider_name: str, use_pro
     if provider_name in _NEW_KEYED_PROVIDERS:
         member["api_key_env"] = "KEY"
     else:
-        table["engines"] = engines
-        expected["engines"] = engines
+        table["extra_body"] = {"search": {"engines": engines}}
     [provider] = resolve_web_provider_config(
         {"web_providers": {provider_name: table}},
         build_default_registry(),
@@ -1212,8 +1212,8 @@ def test_new_provider_options_preserve_shared_fields(provider_name: str, use_pro
     ] == [(10, 2)]
     assert provider.credentials[0].rate_policy.min_interval_seconds == 0.25
     if provider_name == "open_websearch":
-        assert provider.options["engines"] is engines
-        assert isinstance(provider.options["engines"], list)
+        assert provider.options == {}
+        assert provider.extra_body == {"search": {"engines": engines}}
 
 
 @pytest.mark.parametrize("provider_name", _NEW_PROVIDERS)

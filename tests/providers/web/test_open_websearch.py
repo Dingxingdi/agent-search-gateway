@@ -12,10 +12,12 @@ import pytest
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.provider_options import OptionError, PreparedOptions, prepare_options
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.fakes import pooled_web
 from tests.support.http import RecordingJsonExecutor
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
@@ -42,12 +44,15 @@ async def test_search_omits_engines_when_not_configured() -> None:
     assert request.json_body == {"query": "合成查询"}
 
 
-async def test_search_sends_configured_engines_with_max_total_limit() -> None:
+def _search_options(**fields: object) -> PreparedOptions:
+    return prepare_options(OpenWebSearchAdapter.search_policy, {}, fields)
+
+
+async def test_search_sends_engines_with_default_limit() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(
-        name="open_websearch", http_executor=http, engines=["bing", "duckduckgo"]
-    )
-    await adapter.search("query")
+    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    options = _search_options(engines=["bing", "duckduckgo"])
+    await adapter.search("query", effective_options=options)
     assert len(http.requests) == 1
     assert http.requests[0].json_body == {
         "query": "query",
@@ -57,41 +62,38 @@ async def test_search_sends_configured_engines_with_max_total_limit() -> None:
 
 
 @pytest.mark.parametrize(
-    "engines", [[], "bing,duckduckgo", {}, 1, True, [""], ["   "], ["bing", 1], [None]]
+    "engines", [[], "bing,duckduckgo", {}, 1, True, [""], ["   "], ["bing", 1], [None], None]
 )
-def test_engines_rejects_invalid_structure(engines: object) -> None:
-    http = RecordingJsonExecutor([])
-    with pytest.raises(
-        TypeError, match="^engines must be a non-empty list of non-blank strings or None$"
-    ):
-        OpenWebSearchAdapter(
-            name="open_websearch", http_executor=http, engines=cast(list[str], engines)
+def test_engines_rejects_invalid_override(engines: object) -> None:
+    with pytest.raises(OptionError, match="engines"):
+        prepare_options(
+            OpenWebSearchAdapter.search_policy, {"engines": ["bing"]}, {"engines": engines}
         )
-    assert http.requests == []
 
 
 async def test_search_preserves_opaque_engine_names_order_and_duplicates() -> None:
     engines = ["custom_z", "custom_a", "custom_z", "all", " custom_b "]
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http, engines=engines)
-    await adapter.search("query")
+    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    await adapter.search("query", effective_options=_search_options(engines=engines))
     assert http.requests[0].json_body == {"query": "query", "engines": engines, "limit": 50}
 
 
-async def test_engines_none_preserves_default_request() -> None:
+async def test_search_sends_limit_alone_without_adding_engines() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http, engines=None)
-    await adapter.search("query")
-    assert http.requests[0].json_body == {"query": "query"}
+    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    await adapter.search("query", effective_options=_search_options(limit=7))
+    assert http.requests[0].json_body == {"query": "query", "limit": 7}
 
 
 async def test_engines_snapshot_ignores_later_input_mutation() -> None:
     engines = ["bing", "duckduckgo"]
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http, engines=engines)
+    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    options = _search_options(engines=engines)
     engines[0] = "changed"
     engines.append("extra")
-    await adapter.search("query")
+    await adapter.search("query", effective_options=options)
     assert http.requests[0].json_body == {
         "query": "query",
         "engines": ["bing", "duckduckgo"],
@@ -101,17 +103,16 @@ async def test_engines_snapshot_ignores_later_input_mutation() -> None:
 
 async def test_search_builds_a_fresh_engines_list_each_time() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json"), _fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(
-        name="open_websearch", http_executor=http, engines=["bing", "duckduckgo"]
-    )
-    await adapter.search("first")
+    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    options = _search_options(engines=["bing", "duckduckgo"])
+    await adapter.search("first", effective_options=options)
     body = http.requests[0].json_body
     assert isinstance(body, dict)
     engines = body["engines"]
     assert isinstance(engines, list)
     engines[0] = "changed"
     engines.append("extra")
-    await adapter.search("second")
+    await adapter.search("second", effective_options=options)
     assert http.requests[1].json_body == {
         "query": "second",
         "engines": ["bing", "duckduckgo"],
@@ -208,7 +209,6 @@ async def _search_response(
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
             ),
-            engines=["bing", "duckduckgo"],
         )
         hits = await adapter.search("PRIVATE_QUERY")
     assert len(calls) == 1
@@ -469,9 +469,9 @@ async def test_search_leaves_non_200_error_to_http_executor() -> None:
             http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="open_websearch"
             ),
-            engines=["bing", "duckduckgo"],
         )
-        assert await adapter.search("query") == []
+        options = _search_options(engines=["bing", "duckduckgo"])
+        assert await adapter.search("query", effective_options=options) == []
     assert len(calls) == 2
     assert [json.loads(request.content) for request in calls] == [
         {"query": "query", "engines": ["bing", "duckduckgo"], "limit": 50},
@@ -499,19 +499,44 @@ async def test_fetch_maps_daemon_content() -> None:
 
 
 async def test_fetch_omits_search_options_when_engines_are_configured() -> None:
-    http = RecordingJsonExecutor([_fixture("fetch_success.json")])
+    http = RecordingJsonExecutor([_fixture("search_empty.json"), _fixture("fetch_success.json")])
     adapter = OpenWebSearchAdapter(
         name="open_websearch",
         api_url="https://daemon.example.test/base/",
         http_executor=http,
-        engines=["bing", "duckduckgo"],
     )
+    options = _search_options(engines=["bing", "duckduckgo"])
+    await adapter.search("query", effective_options=options)
     target = normalize_url("https://example.com/page")
     await adapter.fetch(target)
-    assert len(http.requests) == 1
-    assert http.requests[0].url == "https://daemon.example.test/base/fetch-web"
-    assert http.requests[0].json_body == {"url": str(target)}
-    assert http.requests[0].headers is None
+    search, fetch = http.requests
+    assert search.private_options is True and fetch.private_options is False
+    assert fetch.url == "https://daemon.example.test/base/fetch-web"
+    assert fetch.json_body == {"url": str(target)}
+    assert fetch.headers is None
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+async def test_private_parser_drops_even_known_reflected_codes(
+    operation: str, pooled: bool
+) -> None:
+    marker = "engine_error"
+    http = RecordingJsonExecutor([{"status": "error", "error": {"code": marker}}])
+    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    policies = {"search": adapter.search_policy, "fetch": adapter.fetch_policy}
+    provider = pooled_web(adapter, policies=policies) if pooled else adapter
+    with pytest.raises(ExecutionFailure) as caught:
+        if operation == "search":
+            await provider.search("query", effective_options=_search_options(engines=[marker]))
+        else:
+            options = prepare_options(adapter.fetch_policy, {}, {"future": marker})
+            await provider.fetch(
+                normalize_url("https://example.com/page"), effective_options=options
+            )
+    assert http.requests[0].private_options
+    assert caught.value.diagnostics["semantic_result"] == "error"
+    assert "upstream_code" not in caught.value.diagnostics
 
 
 @pytest.mark.parametrize(
@@ -732,7 +757,6 @@ async def test_fetch_leaves_non_200_error_to_http_executor() -> None:
             http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="open_websearch"
             ),
-            engines=["bing", "duckduckgo"],
         )
         candidate = await adapter.fetch(normalize_url("https://example.com/page"))
     assert candidate.raw_content == "  # Synthetic page\n\nNeutral content.\n"

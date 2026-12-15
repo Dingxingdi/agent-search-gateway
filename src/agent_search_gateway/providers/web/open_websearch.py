@@ -5,6 +5,14 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import log_event
+from ...provider_options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
@@ -29,7 +37,7 @@ _KNOWN_ERROR_CODES = frozenset(
 )
 
 
-def _error_diagnostics(payload: dict[str, object]) -> dict[str, object]:
+def _error_diagnostics(payload: dict[str, object], *, private: bool = False) -> dict[str, object]:
     error = payload.get("error")
     code = error.get("code") if isinstance(error, dict) else None
     return safe_diagnostic_fields(
@@ -40,7 +48,8 @@ def _error_diagnostics(payload: dict[str, object]) -> dict[str, object]:
             "upstream_code": code
             if isinstance(code, str) and code in _KNOWN_ERROR_CODES
             else "unknown",
-        }
+        },
+        private_options=private,
     )
 
 
@@ -68,40 +77,63 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
     return safe_diagnostic_fields(fields)
 
 
+_OUT_OF_BAND_ACTIONS = (
+    ("webhook",),
+    ("webhook_url",),
+    ("webhookUrl",),
+    ("callback",),
+    ("callback_url",),
+    ("callbackUrl",),
+    ("actions",),
+)
+
+
+def _validate_search(fields: NativeOptions) -> None:
+    if "engines" not in fields:
+        return
+    engines = fields["engines"]
+    if (
+        not isinstance(engines, list)
+        or not engines
+        or any(not isinstance(item, str) or not item.strip() for item in engines)
+    ):
+        raise OptionError("engines must be a non-empty list of non-blank strings")
+    fields.setdefault("limit", 50)
+
+
 class OpenWebSearchAdapter:
+    search_policy = OperationPolicy(
+        protected=(("query",), ("queries",), *_OUT_OF_BAND_ACTIONS),
+        validate=_validate_search,
+        removed_config_keys={"engines": "engines"},
+    )
+    fetch_policy = OperationPolicy(protected=(("url",), ("urls",), *_OUT_OF_BAND_ACTIONS))
+
     def __init__(
         self,
         *,
         name: str,
         api_url: str = "http://127.0.0.1:3210",
         http_executor: JsonRequester,
-        engines: list[str] | None = None,
     ) -> None:
         self.name = name
         self._api_url = configured_string(api_url, "api_url")
         self._http = http_executor
-        if engines is not None and (
-            not isinstance(engines, list)
-            or not engines
-            or any(not isinstance(item, str) or not item.strip() for item in engines)
-        ):
-            raise TypeError("engines must be a non-empty list of non-blank strings or None")
-        self._engines = tuple(engines) if engines is not None else None
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
-        body: dict[str, object] = {"query": query}
-        if self._engines is not None:
-            body["engines"] = list(self._engines)
-            body["limit"] = 50
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/search"),
             stage="search",
-            json_body=body,
+            json_body=compose_parameters({"query": query}, options.values),
+            private_options=options.private,
             response_inspector=lambda response: self._inspect_response(response, "search"),
             response_diagnostics=_search_response_diagnostics,
         )
-        data = self._response_data(payload, "search")
+        data = self._response_data(payload, "search", private=options.private)
         results = data.get("results")
         if not isinstance(results, list):
             raise failure(
@@ -142,21 +174,27 @@ class OpenWebSearchAdapter:
         )
         return hits
 
-    async def fetch(self, target: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, target: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
+
+        def parse(value: object) -> URLFetchCandidate:
+            return self._parse_fetch(value, private=options.private)
+
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/fetch-web"),
             stage="fetch",
-            json_body={"url": str(target)},
+            json_body=compose_parameters({"url": str(target)}, options.values),
+            private_options=options.private,
             response_inspector=lambda response: self._inspect_response(response, "fetch"),
-            response_diagnostics=lambda response: fetch_response_diagnostics(
-                response, self._parse_fetch
-            ),
+            response_diagnostics=lambda response: fetch_response_diagnostics(response, parse),
         )
-        return parse_fetch_with_diagnostics(payload, self._parse_fetch)
+        return parse_fetch_with_diagnostics(payload, parse)
 
-    def _parse_fetch(self, payload: object) -> URLFetchCandidate:
-        data = self._response_data(payload, "fetch")
+    def _parse_fetch(self, payload: object, *, private: bool) -> URLFetchCandidate:
+        data = self._response_data(payload, "fetch", private=private)
         content = data.get("content")
         if content is None or (isinstance(content, str) and not content.strip()):
             raise failure(
@@ -168,7 +206,7 @@ class OpenWebSearchAdapter:
         content = non_empty_string(content, self.name, "fetch", "data.content")
         return URLFetchCandidate(content, content)
 
-    def _response_data(self, payload: object, stage: str) -> dict[str, object]:
+    def _response_data(self, payload: object, stage: str, *, private: bool) -> dict[str, object]:
         invalid = {"category": "invalid_envelope", "semantic_result": "unknown"}
         if not isinstance(payload, dict):
             raise failure(self.name, stage, "response must be an object", diagnostics=invalid)
@@ -177,7 +215,7 @@ class OpenWebSearchAdapter:
                 self.name,
                 stage,
                 "provider reported failure",
-                diagnostics=_error_diagnostics(payload),
+                diagnostics=_error_diagnostics(payload, private=private),
             )
         if payload.get("status") != "ok":
             raise failure(self.name, stage, "response status must be ok", diagnostics=invalid)

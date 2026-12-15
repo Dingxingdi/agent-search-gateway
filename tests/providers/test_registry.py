@@ -218,7 +218,7 @@ def test_default_registry_adds_four_dual_capability_providers() -> None:
         ("doubao", DoubaoAdapter, frozenset({"api_url"}), True),
         ("youcom", YouComAdapter, frozenset({"api_url"}), False),
         ("keenable", KeenableAdapter, frozenset({"api_url"}), True),
-        ("open_websearch", OpenWebSearchAdapter, frozenset({"api_url", "engines"}), False),
+        ("open_websearch", OpenWebSearchAdapter, frozenset({"api_url"}), False),
     ]
     for name, factory, allowed_keys, requires_key in expected:
         matches = [item for item in registrations if item.name == name]

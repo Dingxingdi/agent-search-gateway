@@ -1350,11 +1350,12 @@ async def test_open_websearch_example_has_explicit_multi_engine_list(
         "juejin",
         "hackernews",
     ]
-    assert table["engines"] == engines
+    assert "engines" not in table
+    assert table["extra_body"] == {"search": {"engines": engines}}
     assert len(engines) == len(set(engines))
     assert table["enable_search"] is False and table["enable_fetch"] is False
     if not explicit:
-        table.pop("engines")
+        table["extra_body"]["search"].pop("engines")
     table["enable_search"] = True
     data["web_providers"] = {"open_websearch": table}
     resolved = resolve_config(data, build_default_registry(), _stub_environment(data))

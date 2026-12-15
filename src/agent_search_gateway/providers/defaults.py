@@ -197,8 +197,12 @@ def build_default_registry() -> ProviderRegistry:
             "open_websearch",
             ProviderCapabilities(search=True, fetch=True),
             OpenWebSearchAdapter,
-            frozenset({"api_url", "engines"}),
+            frozenset({"api_url"}),
             requires_api_key=False,
+            operation_policies={
+                "search": OpenWebSearchAdapter.search_policy,
+                "fetch": OpenWebSearchAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "baiduqianfan",

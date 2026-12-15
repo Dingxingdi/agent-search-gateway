@@ -61,6 +61,9 @@ MIGRATIONS = (
         "{ timeout_seconds = 30 }",
         "{ timeout_seconds = 15 }",
     ),
+    MigrationCase(
+        "web_providers.open_websearch", "engines", "search.engines", '["bing"]', '["duckduckgo"]'
+    ),
 )
 
 
@@ -339,5 +342,54 @@ CASES: dict[CaseKey, OperationCase] = {
             },
         ),
         protected={"advanced_settings": {"full_content": True}},
+    ),
+    ("web", "open_websearch", "search"): OperationCase(
+        target="query",
+        fixture="search_success.json",
+        result=[
+            KeywordSearchHit("https://EXAMPLE.com/one#section", "First page", "first"),
+            KeywordSearchHit("https://example.com/two", "Second page", "second"),
+        ],
+        method="POST",
+        path="/search",
+        headers={},
+        baseline={"query": "query"},
+        configured=Probe(
+            {"engines": ["bing", "duckduckgo"]},
+            {"query": "query", "engines": ["bing", "duckduckgo"], "limit": 50},
+        ),
+        override=Probe(
+            {"limit": 7},
+            {"query": "query", "engines": ["bing", "duckduckgo"], "limit": 7},
+        ),
+        synthetic=Probe(
+            {"futureSearch": {"include": ["a", "b"]}},
+            {"query": "query", "futureSearch": {"include": ["a", "b"]}},
+        ),
+        protected={"query": "query"},
+    ),
+    ("web", "open_websearch", "fetch"): OperationCase(
+        target="https://example.com/page",
+        fixture="fetch_success.json",
+        result=URLFetchCandidate(
+            "  # Synthetic page\n\nNeutral content.\n", "  # Synthetic page\n\nNeutral content.\n"
+        ),
+        method="POST",
+        path="/fetch-web",
+        headers={},
+        baseline={"url": "https://example.com/page"},
+        configured=Probe(
+            {"timeout": 10, "render": True},
+            {"url": "https://example.com/page", "timeout": 10, "render": True},
+        ),
+        override=Probe(
+            {"render": False},
+            {"url": "https://example.com/page", "timeout": 10, "render": False},
+        ),
+        synthetic=Probe(
+            {"futureFetch": {"flags": [0, False]}},
+            {"url": "https://example.com/page", "futureFetch": {"flags": [0, False]}},
+        ),
+        protected={"urls": ["https://example.com/other"]},
     ),
 }

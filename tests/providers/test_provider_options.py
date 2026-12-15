@@ -122,6 +122,9 @@ def _assert_request(
     assert request.url == "https://api.example.test" + case.path
     for name, value in case.headers.items():
         assert request.headers.get_list(name) == [value]
+    if not case.headers:
+        assert "authorization" not in request.headers
+        assert "x-api-key" not in request.headers
     assert request.headers["content-type"] == "application/json"
     actual = json.loads(request.content, object_pairs_hook=_unique_fields)
     # Python equality alone cannot tell false from zero or an integer from a float.
@@ -160,11 +163,12 @@ async def test_operation_options(
     transport, requests = recording_response_transport(200, fixture)
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        auth = {"secret": SecretValue("PRIVATE_AUTH")} if registration.requires_api_key else {}
         adapter = registration.factory(
             name=provider,
             api_url="https://api.example.test",
-            secret=SecretValue("PRIVATE_AUTH"),
             http_executor=executor,
+            **auth,
         )
         invoke = getattr(adapter, operation)
         target = normalize_url(case.target) if operation == "fetch" else case.target
@@ -266,7 +270,7 @@ def test_firecrawl_protects_targets_and_metadata_only_search(
                 provider_options.prepare_options(policy, configured, override)
 
 
-@pytest.mark.parametrize("provider", ["tavily", "parallel", "firecrawl"])
+@pytest.mark.parametrize("provider", ["tavily", "parallel", "firecrawl", "open_websearch"])
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 @pytest.mark.parametrize("field", ["webhook", "webhook_url", "callback", "callback_url", "actions"])
 def test_rejects_out_of_band_actions(provider: str, operation: str, field: str) -> None:

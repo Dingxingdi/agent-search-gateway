@@ -11,6 +11,7 @@ import pytest
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
+from agent_search_gateway.provider_options import prepare_options
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,
@@ -146,9 +147,7 @@ def _adapter(
     provider: str, root: str, secret: SecretValue | None, executor: HttpExecutor
 ) -> _Adapter:
     if provider == "open_websearch":
-        return OpenWebSearchAdapter(
-            name=provider, api_url=root, http_executor=executor, engines=list(_ENGINES)
-        )
+        return OpenWebSearchAdapter(name=provider, api_url=root, http_executor=executor)
     if secret is None:
         raise ValueError("credential prerequisite")
     if provider == "doubao":
@@ -195,7 +194,14 @@ async def _run(provider: str, stage: str) -> None:
             executor = HttpExecutor(client, _POLICY, provider_name=provider)
             adapter = _adapter(provider, root, secret, executor)
             if stage == "search":
-                hits = await adapter.search("Python programming language official documentation")
+                query = "Python programming language official documentation"
+                if isinstance(adapter, OpenWebSearchAdapter):
+                    options = prepare_options(
+                        adapter.search_policy, {"engines": list(_ENGINES)}, {}
+                    )
+                    hits = await adapter.search(query, effective_options=options)
+                else:
+                    hits = await adapter.search(query)
                 metrics["hits"] = len(hits)
                 valid = bool(hits) and all(
                     isinstance(hit.url, str)

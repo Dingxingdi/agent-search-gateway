@@ -21,6 +21,7 @@ from agent_search_gateway.observability import (
     SecretValue,
     log_event,
 )
+from agent_search_gateway.provider_options import prepare_options
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.diagnostics import (
     CandidateCounts,
@@ -511,7 +512,6 @@ def _new_web_adapter(provider: str, executor: HttpExecutor) -> NewWebAdapter:
             name=provider,
             api_url="https://provider.example.com",
             http_executor=executor,
-            engines=["bing", "duckduckgo", "bing"],
         )
     factories: dict[str, type[DoubaoAdapter] | type[YouComAdapter] | type[KeenableAdapter]] = {
         "doubao": DoubaoAdapter,
@@ -702,7 +702,14 @@ async def test_new_web_retryable_http_status_recovers_with_shared_budget(
         return httpx.Response(200, json=_new_web_success(provider, stage))
 
     async with _new_web_http(caplog, provider, respond) as (adapter, requests, delays):
-        result = await _new_web_call(adapter, stage)
+        result: list[KeywordSearchHit] | URLFetchCandidate
+        if isinstance(adapter, OpenWebSearchAdapter) and stage == "search":
+            options = prepare_options(
+                adapter.search_policy, {"engines": ["bing", "duckduckgo", "bing"]}, {}
+            )
+            result = await adapter.search(_NEW_WEB_QUERY, effective_options=options)
+        else:
+            result = await _new_web_call(adapter, stage)
     assert len(requests) == 2 and delays == [0.01]
     assert result
     _assert_new_web_attempts(caplog, provider, stage, attempts=2, retries=1, terminal_category=None)

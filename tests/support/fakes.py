@@ -9,7 +9,7 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import LLMInvocation, OAResolution
-from agent_search_gateway.provider_options import PreparedOptions
+from agent_search_gateway.provider_options import NativeOptions, OperationPolicy, PreparedOptions
 from agent_search_gateway.providers.contracts import (
     ChatMessage,
     KeywordSearchHit,
@@ -156,6 +156,8 @@ def pooled_web(
     capacity: CapacityGate | None = None,
     rate: RateGate | None = None,
     *,
+    policies: Mapping[str, OperationPolicy] | None = None,
+    extra_body: Mapping[str, NativeOptions] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> PooledWebProvider:
@@ -166,5 +168,7 @@ def pooled_web(
             [CredentialMember(adapter, capacity, rate)],
             monotonic=monotonic,
             sleep=sleep,
-        )
+        ),
+        policies=policies,
+        extra_body=extra_body,
     )

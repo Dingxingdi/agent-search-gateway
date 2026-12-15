@@ -1362,9 +1362,7 @@ class _NewWebWorkflow:
                 name=name, api_url="https://api.you.com/mcp/free", http_executor=executor
             )
         elif name == "open_websearch":
-            provider = OpenWebSearchAdapter(
-                name=name, api_url=api_url, http_executor=executor, engines=["bing", "duckduckgo"]
-            )
+            provider = OpenWebSearchAdapter(name=name, api_url=api_url, http_executor=executor)
         else:
             adapters: dict[
                 str, type[DoubaoAdapter] | type[YouComAdapter] | type[KeenableAdapter]
@@ -1387,8 +1385,17 @@ class _NewWebWorkflow:
             secret=SecretValue("test-credential"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="tavily"),
         )
+        if isinstance(provider, OpenWebSearchAdapter):
+            facade = pooled_web(
+                provider,
+                self.capacities[name],
+                policies={"search": provider.search_policy, "fetch": provider.fetch_policy},
+                extra_body={"search": {"engines": ["bing", "duckduckgo"]}},
+            )
+        else:
+            facade = pooled_web(provider, self.capacities[name])
         facades = [
-            pooled_web(provider, self.capacities[name]),
+            facade,
             pooled_web(tavily, self.capacities["tavily"]),
         ]
         self.search_orchestrator = SearchOrchestrator(

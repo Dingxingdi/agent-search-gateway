@@ -253,8 +253,10 @@ api_key_env = "KEENABLE_API_KEY"
 [web_providers.open_websearch]
 enable_search = false
 enable_fetch = false
-# User-editable example, not a built-in default or engine availability guarantee.
-# Omit engines to use the daemon's single default; explicit engines share limit=50.
+
+[web_providers.open_websearch.extra_body.search]
+# The daemon determines which engines are available.
+# Omit engines for the daemon default. With engines, limit defaults to 50 unless set here.
 engines = [
   "bing", "duckduckgo", "brave", "startpage", "baidu", "sogou",
   "exa", "keenable", "csdn", "juejin", "hackernews",
