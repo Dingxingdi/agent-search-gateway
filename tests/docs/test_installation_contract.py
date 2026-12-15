@@ -130,16 +130,17 @@ def test_public_mcp_tool_signatures_and_result_contract() -> None:
     contract = policy.partition("### MCP server")[2].partition("\n### ")[0]
     signatures = {line.split("`")[1] for line in contract.splitlines() if line.startswith("| `")}
     assert signatures == {
-        "keyword_search(query, provider=null)",
-        "paper_search(query, provider=null)",
-        'llm_search(prompt, scope="web", provider=null, model=null)',
+        "keyword_search(query, provider=null, options={})",
+        "paper_search(query, provider=null, options={})",
+        'llm_search(prompt, scope="web", provider=null, model=null, options={})',
         'agent_search(prompt, scope="web", provider=null, model=null)',
-        "url_fetch(url, focus=null)",
+        "url_fetch(url, focus=null, options={})",
     }
     for term in (
         "`web`",
         "`paper`",
         "`all`",
+        "optional object",
         "complete JSONL text",
         "empty string",
         "literal text",

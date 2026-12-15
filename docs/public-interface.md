@@ -28,13 +28,15 @@ The optional `agent-search-gateway-mcp` executable uses STDIO by default (`--tra
 
 | Tool and arguments | Operation |
 |---|---|
-| `keyword_search(query, provider=null)` | Search enabled web providers by keyword. |
-| `paper_search(query, provider=null)` | Search enabled academic providers. |
-| `llm_search(prompt, scope="web", provider=null, model=null)` | Search with configured LLM invocations. |
+| `keyword_search(query, provider=null, options={})` | Search enabled web providers by keyword. |
+| `paper_search(query, provider=null, options={})` | Search enabled academic providers. |
+| `llm_search(prompt, scope="web", provider=null, model=null, options={})` | Search with configured LLM invocations. |
 | `agent_search(prompt, scope="web", provider=null, model=null)` | Search with configured Agent invocations. |
-| `url_fetch(url, focus=null)` | Fetch an HTTP(S) URL directly, with an optional focus. |
+| `url_fetch(url, focus=null, options={})` | Fetch an HTTP(S) URL directly, with an optional focus. |
 
 Arguments are named JSON fields with strict types. The required `query`, `prompt`, or `url` must be a nonblank string. The allowed `scope` strings are `web` (default), `paper`, and `all`. Omit `provider`, `model`, or `focus` or pass JSON `null` to use the default. A supplied provider or model must be a string and is matched exactly and case-sensitively after trimming. A blank selector is rejected. Supplying both filters selects their intersection. Focus is trimmed, and a blank focus is equivalent to null.
+
+The `options={}` argument is an optional object. Omit it for configured defaults. JSON `null` is invalid. Use exact provider aliases as keys and put each provider's native fields in its own object. With an explicit `provider`, you can instead send those fields directly. If the object contains the selected alias, it must be the sole key and wrap the native object. Fetch and model-only searches always require an alias map. Options never select providers or translate fields between APIs. A cached Fetch result can be reused without applying overrides. Keep secrets out of options. Agent does not accept options.
 
 A successful call returns one `TextContent` with `isError` false. Each search returns the complete JSONL text, preserving row order, whitespace, and final newlines. An empty search returns the empty string. Fetch returns the daemon's literal text, including the successful unavailable message `URL unavailable: it may have failed content validation or been flagged as unsafe.` Fetch text is never interpreted as a filename.
 

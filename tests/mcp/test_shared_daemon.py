@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import re
 from collections import Counter
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -27,8 +28,10 @@ from agent_search_gateway.models import (
     LLMInvocation,
     Request,
     Response,
+    SuccessResponse,
 )
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.protocol import parse_response_frame
 from agent_search_gateway.providers.contracts import AgentTextRunner, ChatMessage
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
@@ -40,7 +43,13 @@ from tests.acceptance.test_gateway_workflows import (
     _running_daemon,
     _successful_path,
 )
-from tests.acceptance.test_search_cost_arxiv_proxy_cli import _gateway, _metadata
+from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
+    _CHAT,
+    _CROSSREF,
+    _completion,
+    _gateway,
+    _metadata,
+)
 from tests.mcp._support import Frontend, captured_stdio, http_frontend, http_session, running_http
 from tests.mcp.test_stdio import _text
 from tests.orchestrators.test_llm_provider_model_filtering import RecordingClient
@@ -50,7 +59,7 @@ from tests.support.acceptance import (
     build_acceptance_runtime,
     build_filtering_acceptance_runtime,
 )
-from tests.support.agent_search import agent_orchestrator
+from tests.support.agent_search import agent_orchestrator, web_markdown
 from tests.support.controlled import ManualClock
 
 _ARTICLE = "Clean article for public output."
@@ -132,7 +141,7 @@ async def web_daemon(mcp_home: Path) -> AsyncIterator[tuple[RuntimePaths, list[s
 
 
 async def _search_file_text(
-    client: Client, paths: RuntimePaths, kind: str, **arguments: str
+    client: Client, paths: RuntimePaths, kind: str, **arguments: object
 ) -> str:
     pattern = f"{kind}-*.jsonl"
     before = set(paths.results_dir.glob(pattern))
@@ -142,6 +151,250 @@ async def _search_file_text(
     text = files.pop().read_bytes().decode("utf-8")
     assert _text(response) == text
     return text
+
+
+_PARALLEL_SEARCH = "https://parallel.test/v1/search"
+_PARALLEL_FETCH = "https://parallel.test/v1/extract"
+
+
+@asynccontextmanager
+async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Request]]:
+    calls: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        endpoint = str(request.url.copy_with(query=None))
+        if endpoint == _PARALLEL_SEARCH:
+            hit = {"url": "https://example.test/search", "excerpts": ["Abstract"]}
+            return httpx.Response(200, json={"results": [hit]})
+        if endpoint == _PARALLEL_FETCH:
+            (url,) = json.loads(request.content)["urls"]
+            row = {"url": url, "full_content": "Article\n雪"}
+            return httpx.Response(200, json={"results": [row], "errors": []})
+        if endpoint == _CROSSREF:
+            item = {"DOI": "10.1000/example", "title": ["Crossref paper"]}
+            return httpx.Response(200, json={"message": {"items": [item]}})
+        assert endpoint == _CHAT
+        if json.loads(request.content)["model"] == "lookup":
+            return _completion(request, web_markdown("https://example.test/llm", "LLM result"))
+        return _completion(request)
+
+    defaults = {
+        "search": {
+            "mode": "turbo",
+            "advanced_settings": {
+                "fetch_policy": {
+                    "max_age_seconds": 3600,
+                    "timeout_seconds": 15,
+                    "disable_cache_fallback": True,
+                }
+            },
+        },
+        "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
+    }
+    academic = {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]}
+    models = [
+        {"provider": "chat", "model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}},
+        {"provider": "chat", "model": "other"},
+    ]
+    async with _gateway(
+        paths,
+        httpx.MockTransport(upstream),
+        web=("parallel",),
+        web_options={"parallel": {"extra_body": defaults}},
+        academic={"crossref": academic},
+        overrides={"search_llm": {"providers": models}},
+    ):
+        yield calls
+
+
+async def _socket_text(paths: RuntimePaths, tool: str, arguments: dict[str, object]) -> str:
+    reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+    try:
+        writer.write(json.dumps({"type": tool, **arguments}).encode() + b"\n")
+        await writer.drain()
+        line = await reader.readline()
+        assert line.endswith(b"\n")
+        response = parse_response_frame(line[:-1])
+        assert isinstance(response, SuccessResponse)
+        return response.text
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def _check_search_results(
+    paths: RuntimePaths,
+    clients: tuple[Client, Client],
+    kind: str,
+    provider: str,
+    native: dict[str, object],
+) -> dict[str, object]:
+    tool = f"{kind}_search"
+    argv = [f"{kind}-search", "retrieval", "--provider", provider, "--options", json.dumps(native)]
+    arguments: dict[str, object] = {"provider": provider, "options": {provider: native}}
+    if kind == "llm":
+        argv.extend(["--model", "lookup"])
+        arguments.update(prompt="retrieval", scope="web", model="lookup")
+    else:
+        arguments.update(query="retrieval")
+
+    cli = _successful_path(await _filtering_cli(paths, argv))
+    data = cli.read_bytes()
+    direct = Path(await _socket_text(paths, tool, arguments))
+    assert direct.read_bytes() == data
+    for client in clients:
+        text = await _search_file_text(client, paths, kind, **arguments)
+        assert text.encode() == data
+    files = set(paths.results_dir.glob(f"{kind}-*.jsonl"))
+    assert len(files) == 4 and {cli, direct} <= files
+    assert all(re.fullmatch(rf"{kind}-[0-9a-f]{{8}}\.jsonl", file.name) for file in files)
+    assert all(key not in data.decode() for key in ("options", "extra_body", *native))
+    row = json.loads(data)
+    assert isinstance(row, dict)
+    return row
+
+
+async def _check_fetch_results(
+    paths: RuntimePaths, clients: tuple[Client, Client], calls: list[httpx.Request]
+) -> None:
+    options = {"parallel": {"advanced_settings": {"fetch_policy": {"timeout_seconds": 6}}}}
+    text = "Article\n雪"
+    for source in ("cli", "socket", "stdio", "http"):
+        url = f"https://example.test/{source}"
+        arguments: dict[str, object] = {"url": url, "focus": None, "options": options}
+        if source == "cli":
+            argv = ["url-fetch", url, "--options", json.dumps(options)]
+            assert await _filtering_cli(paths, argv) == (0, text + "\n", "")
+        elif source == "socket":
+            assert await _socket_text(paths, "url_fetch", arguments) == text
+        else:
+            client = clients[0] if source == "stdio" else clients[1]
+            assert _text(await client.call_tool("url_fetch", arguments)) == text
+        fetch, judge, safety = calls
+        assert [(request.method, str(request.url)) for request in calls] == [
+            ("POST", _PARALLEL_FETCH),
+            ("POST", _CHAT),
+            ("POST", _CHAT),
+        ]
+        assert json.loads(fetch.content) == {
+            "urls": [url],
+            "advanced_settings": {
+                "full_content": True,
+                "fetch_policy": {"max_age_seconds": 7200, "timeout_seconds": 6},
+            },
+        }
+        assert [json.loads(r.content)["model"] for r in (judge, safety)] == ["judge", "safety"]
+        calls.clear()
+
+    warm = {"url": "https://example.test/cli", "options": {"parallel": {"objective": "other"}}}
+    for client in clients:
+        assert _text(await client.call_tool("url_fetch", warm)) == text
+        assert not calls
+
+
+async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    with captured_stdio(mcp_home) as capture:
+        async with (
+            asyncio.timeout(25),
+            _options_daemon(paths) as calls,
+            capture.client as stdio,
+            http_frontend(mcp_home) as http,
+        ):
+            clients = (stdio, http)
+            options: dict[str, object] = {
+                "objective": "Find benchmark reports",
+                "advanced_settings": {
+                    "fetch_policy": {"timeout_seconds": 8, "disable_cache_fallback": False}
+                },
+            }
+            hit = await _check_search_results(paths, clients, "keyword", "parallel", options)
+            assert hit == {"url": "https://example.test/search", "abstract": "Abstract"}
+            assert [(r.method, str(r.url)) for r in calls] == [("POST", _PARALLEL_SEARCH)] * 4
+            assert [json.loads(r.content) for r in calls] == [
+                {
+                    "search_queries": ["retrieval"],
+                    "mode": "turbo",
+                    "objective": "Find benchmark reports",
+                    "advanced_settings": {
+                        "fetch_policy": {
+                            "max_age_seconds": 3600,
+                            "timeout_seconds": 8,
+                            "disable_cache_fallback": False,
+                        }
+                    },
+                }
+            ] * 4
+            calls.clear()
+
+            paper = await _check_search_results(
+                paths, clients, "paper", "crossref", {"rows": 3, "filter": "type:journal-article"}
+            )
+            assert paper["title"] == "Crossref paper" and paper["sources"] == ["crossref"]
+            assert len(calls) == 4
+            for request in calls:
+                assert request.method == "GET"
+                assert str(request.url.copy_with(query=None)) == _CROSSREF
+                assert request.url.params.multi_items() == [
+                    ("query", "retrieval"),
+                    ("rows", "3"),
+                    ("sort", "relevance"),
+                    ("order", "desc"),
+                    ("filter", "type:journal-article"),
+                ]
+            calls.clear()
+
+            llm = await _check_search_results(paths, clients, "llm", "chat", {"temperature": 0})
+            assert llm == {"url": "https://example.test/llm", "abstract": "LLM result"}
+            assert [(r.method, str(r.url)) for r in calls] == [("POST", _CHAT)] * 4
+            assert [json.loads(r.content) for r in calls] == [
+                {
+                    "model": "lookup",
+                    "temperature": 0,
+                    "top_p": 0.9,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Find relevant web results. Return only repeated blocks in this "
+                                "exact restricted format:\n## Result\nURL: https://example.com/page\n"
+                                "Abstract: concise non-empty summary\n"
+                                "Do not use Markdown links or other result formats."
+                            ),
+                        },
+                        {"role": "user", "content": "retrieval"},
+                    ],
+                }
+            ] * 4
+            calls.clear()
+            await _check_fetch_results(paths, clients, calls)
+
+            for client in clients:
+                invalid = {"query": "q", "options": {"private-marker": {}}}
+                rejected = _text(await client.call_tool("keyword_search", invalid), error=True)
+                assert rejected == (
+                    "bad_request: Invalid request. Check the supplied selectors, scope and options."
+                )
+                assert not calls
+                await _search_file_text(client, paths, "keyword", query="retrieval")
+                (request,) = calls
+                assert json.loads(request.content) == {
+                    "search_queries": ["retrieval"],
+                    "mode": "turbo",
+                    "advanced_settings": {
+                        "fetch_policy": {
+                            "max_age_seconds": 3600,
+                            "timeout_seconds": 15,
+                            "disable_cache_fallback": True,
+                        },
+                    },
+                }
+                calls.clear()
+
+        capture.stderr.seek(0)
+        assert "private-marker" not in capture.stderr.read()
+        assert b"private-marker" not in capture.stdout and b"objective" not in capture.stdout
 
 
 async def test_keyword_admission_and_fetch_cache_across_cli_stdio_http(

@@ -88,7 +88,11 @@ def _assert_schemas(tools: list[types.Tool]) -> None:
         properties = schema["properties"]
         assert schema["type"] == "object" and schema["additionalProperties"] is False
         assert schema["required"] == [field] and properties[field]["type"] == "string"
-        assert set(properties) == {field} | nullable | ({"scope"} if field == "prompt" else set())
+        expected = {field} | nullable | ({"scope"} if field == "prompt" else set())
+        if tool.name != "agent_search":
+            expected.add("options")
+            assert properties["options"]["type"] == "object"
+        assert set(properties) == expected
         for name in nullable:
             assert properties[name]["default"] is None
             assert {option["type"] for option in properties[name]["anyOf"]} == {"string", "null"}
@@ -182,6 +186,17 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
             await client.call_tool("keyword_search", {"query": 1})
         assert rejected.value.code == types.INVALID_PARAMS
         assert connections.empty()
+        for invalid in (
+            {"query": "q", "options": ["private-marker"]},
+            {"query": "q", "options": None},
+            {"query": "q", "provider": "P", "options": {"P": {}, "private-marker": {}}},
+        ):
+            with pytest.raises(MCPError) as rejected:
+                await client.call_tool("keyword_search", invalid)
+            assert rejected.value.code == types.INVALID_PARAMS
+            assert rejected.value.message == "Invalid tool arguments."
+            assert rejected.value.data is None
+            assert connections.empty()
         for name, arguments, expected, text in cases:
             async with asyncio.TaskGroup() as tasks:
                 call = tasks.create_task(client.call_tool(name, arguments))

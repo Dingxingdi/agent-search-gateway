@@ -10,6 +10,7 @@ import uvicorn
 from mcp import types
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from starlette.applications import Starlette
 
 from agent_search_gateway.mcp import server as gateway_server
@@ -42,6 +43,13 @@ async def test_http_endpoint_discovers_tools_and_calls_without_daemon_probe(
                 "url_fetch",
             }
             assert not rpc.calls and not list(mcp_home.iterdir())
+            with pytest.raises(MCPError) as rejected:
+                await client.call_tool(
+                    "url_fetch", {"url": "https://example.test/item", "options": ["private-marker"]}
+                )
+            assert rejected.value.code == types.INVALID_PARAMS
+            assert rejected.value.message == "Invalid tool arguments."
+            assert rejected.value.data is None and not rpc.calls
             result = await client.call_tool("url_fetch", {"url": "https://example.test/item"})
             assert not result.is_error
             assert result.content == [types.TextContent(type="text", text="hello\n")]

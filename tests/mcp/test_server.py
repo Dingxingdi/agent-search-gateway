@@ -1,10 +1,12 @@
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
 from mcp import types
 from mcp.shared.exceptions import MCPError
 
+from agent_search_gateway.cli import _request_from_args, build_parser
 from agent_search_gateway.errors import DaemonUnavailable, ErrorCode
 from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.models import (
@@ -62,7 +64,15 @@ async def test_discovery_tool_contract(paths: RuntimePaths) -> None:
         expected = {required} | nullable
         if required == "prompt":
             expected.add("scope")
+        if tool.name != "agent_search":
+            expected.add("options")
         assert set(properties) == expected
+        if "options" in expected:
+            assert properties["options"]["type"] == "object"
+            assert properties["options"]["additionalProperties"] is True
+            assert "options" in description and "secrets" in description
+            if tool.name == "url_fetch":
+                assert "cache" in description
         for key in nullable:
             assert properties[key]["default"] is None
             assert {choice["type"] for choice in properties[key]["anyOf"]} == {"string", "null"}
@@ -71,6 +81,37 @@ async def test_discovery_tool_contract(paths: RuntimePaths) -> None:
 @pytest.mark.parametrize(
     ("name", "arguments"),
     [
+        pytest.param(
+            "keyword_search",
+            {"query": "q", "options": ["private-marker"]},
+            id="array",
+        ),
+        pytest.param("paper_search", {"query": "q", "options": None}, id="null"),
+        pytest.param(
+            "keyword_search",
+            {"query": "q", "provider": " P ", "options": {"P": {}, "private-marker": {}}},
+            id="mixed",
+        ),
+        pytest.param(
+            "llm_search",
+            {"prompt": "p", "provider": "P", "options": {"P": "private-marker"}},
+            id="wrapper",
+        ),
+        pytest.param(
+            "llm_search",
+            {"prompt": "p", "model": "m", "options": {"temperature": 0}},
+            id="model-only",
+        ),
+        pytest.param(
+            "url_fetch",
+            {"url": "https://example.org/", "options": {"value": "private-marker"}},
+            id="fetch-unwrapped",
+        ),
+        pytest.param(
+            "agent_search",
+            {"prompt": "p", "options": {"private-marker": {}}},
+            id="agent",
+        ),
         ("private-marker-tool", {}),
         ("keyword_search", {"query": "private-marker", "extra": True}),
         ("paper_search", {"query": 12}),
@@ -96,12 +137,11 @@ async def test_discovery_tool_contract(paths: RuntimePaths) -> None:
 async def test_schema_rejects_invalid_calls_before_rpc(
     paths: RuntimePaths, name: str, arguments: dict[str, object]
 ) -> None:
-    rpc = RecordingClient()
+    rpc = RecordingClient(SuccessResponse("recovered"))
     async with gateway_client(paths, rpc) as client:
         with pytest.raises(MCPError) as rejected:
             await client.call_tool(name, arguments)
         assert rpc.calls == []
-        rpc.response = SuccessResponse("recovered")
         recovered = await client.call_tool("url_fetch", {"url": "https://example.org/"})
 
     assert not recovered.is_error
@@ -158,6 +198,78 @@ async def test_literal_strings_and_exact_result_for_each_tool(
         "content": [{"type": "text", "text": text}],
         "isError": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("command", "selectors", "options", "expected"),
+    [
+        (
+            "keyword-search",
+            {"provider": " P "},
+            {"nested": {"flags": [False, 0, None]}},
+            KeywordSearchRequest("q", "P", {"P": {"nested": {"flags": [False, 0, None]}}}),
+        ),
+        (
+            "keyword-search",
+            {"provider": "P"},
+            {"P": {"nested": {"flags": [False, 0, None]}}},
+            KeywordSearchRequest("q", "P", {"P": {"nested": {"flags": [False, 0, None]}}}),
+        ),
+        (
+            "paper-search",
+            {"provider": " P "},
+            {"P": {"P": {"filter": "year"}}},
+            PaperSearchRequest("q", "P", {"P": {"P": {"filter": "year"}}}),
+        ),
+        (
+            "paper-search",
+            {},
+            {"P": {}, "p": {"sort": "date"}},
+            PaperSearchRequest("q", options={"P": {}, "p": {"sort": "date"}}),
+        ),
+        ("keyword-search", {}, {"P": {}}, KeywordSearchRequest("q", options={"P": {}})),
+        ("keyword-search", {"provider": "P"}, {}, KeywordSearchRequest("q", "P", {"P": {}})),
+        (
+            "llm-search",
+            {"model": " m "},
+            {"P": {"temperature": 0}},
+            LLMSearchRequest("q", "web", None, "m", {"P": {"temperature": 0}}),
+        ),
+        (
+            "llm-search",
+            {"provider": " P ", "model": " m "},
+            {"temperature": 0},
+            LLMSearchRequest("q", "web", "P", "m", {"P": {"temperature": 0}}),
+        ),
+        (
+            "url-fetch",
+            {},
+            {"P": {"fields": ["x"]}},
+            URLFetchRequest("https://example.org/", options={"P": {"fields": ["x"]}}),
+        ),
+    ],
+    ids=["short", "wrap", "nested-alias", "multiple", "single", "empty", "model", "llm", "fetch"],
+)
+async def test_options_match_cli_request(
+    paths: RuntimePaths,
+    command: str,
+    selectors: dict[str, str],
+    options: dict[str, object],
+    expected: Request,
+) -> None:
+    name = command.replace("-", "_")
+    field = {"url_fetch": "url", "llm_search": "prompt"}.get(name, "query")
+    value = "https://example.org/" if field == "url" else "q"
+    argv = [command, value, "--options", json.dumps(options)]
+    for key, selector in selectors.items():
+        argv.extend([f"--{key}", selector])
+    assert _request_from_args(build_parser().parse_args(argv)) == expected
+
+    rpc = RecordingClient(successful_response(paths, name, "ok"))
+    async with gateway_client(paths, rpc) as client:
+        result = await client.call_tool(name, {field: value, **selectors, "options": options})
+    assert not result.is_error
+    assert rpc.calls == [(paths.socket_file, expected)]
 
 
 _PRIVATE = "synthetic-secret /synthetic/private/path"
@@ -232,7 +344,9 @@ async def test_missing_result_and_subsequent_call(paths: RuntimePaths) -> None:
 async def test_unexpected_server_error_and_subsequent_call(
     paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    async def fail(self: GatewayAdapter, query: str, provider: str | None = None) -> str:
+    async def fail(
+        self: GatewayAdapter, query: str, provider: str | None = None, *, options: object = None
+    ) -> str:
         raise RuntimeError(_PRIVATE)
 
     monkeypatch.setattr(GatewayAdapter, "keyword_search", fail)
