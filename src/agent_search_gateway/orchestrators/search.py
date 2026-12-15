@@ -22,6 +22,7 @@ from ..models import (
 )
 from ..observability import elapsed_ms, log_event, target_url_for_log
 from ..paper_search_parser import parse_paper_markdown
+from ..provider_options import OptionError, OptionsMap, PreparedOptions, prepare_selected_options
 from ..providers.contracts import (
     KeywordSearchHit,
     KeywordSearchProvider,
@@ -95,7 +96,12 @@ class SearchOrchestrator:
         self._monotonic = monotonic
 
     async def keyword_search(
-        self, query: str, *, request_id: str, provider: str | None = None
+        self,
+        query: str,
+        *,
+        request_id: str,
+        provider: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         validate_request_id(request_id)
         normalized_query = query.strip()
@@ -118,8 +124,18 @@ class SearchOrchestrator:
                     f"No enabled keyword-search provider matches '{provider}'",
                 )
 
+        try:
+            prepared = prepare_selected_options(selected, "search", options)
+        except OptionError:
+            raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options") from None
+
         outcomes = await asyncio.gather(
-            *(self._run_keyword_pipeline(candidate, normalized_query) for candidate in selected),
+            *(
+                self._run_keyword_pipeline(
+                    candidate, normalized_query, prepared.get(candidate.name)
+                )
+                for candidate in selected
+            ),
             return_exceptions=True,
         )
         completed = [outcome for outcome in outcomes if isinstance(outcome, list)]
@@ -570,6 +586,7 @@ class SearchOrchestrator:
         self,
         provider: KeywordSearchProvider,
         query: str,
+        effective_options: PreparedOptions | None,
     ) -> list[_StagedKeyword]:
         started = self._monotonic()
         log_event(
@@ -579,18 +596,23 @@ class SearchOrchestrator:
             provider=provider.name,
             stage="search",
         )
+        private = effective_options is not None and effective_options.private
         try:
-            hits = await provider.search(query)
+            if effective_options is None:
+                hits = await provider.search(query)
+            else:
+                hits = await provider.search(query, effective_options=effective_options)
             if not isinstance(hits, list):
                 raise TypeError("provider search result must be a list")
-        except asyncio.CancelledError as exc:
-            self._log_provider_failure(provider.name, "search", started, exc)
-            raise
-        except ExecutionFailure as exc:
-            self._log_provider_failure(provider.name, "search", started, exc)
+        except (asyncio.CancelledError, ExecutionFailure) as exc:
+            self._log_provider_failure(
+                provider.name, "search", started, exc, private_options=private
+            )
             raise
         except Exception as exc:
-            self._log_provider_failure(provider.name, "search", started, exc)
+            self._log_provider_failure(
+                provider.name, "search", started, exc, private_options=private
+            )
             raise ExecutionFailure(
                 ErrorCode.ALL_PROVIDERS_FAILED,
                 f"Keyword provider {provider.name} returned invalid data",
@@ -605,10 +627,14 @@ class SearchOrchestrator:
                     counts.accept()
                     staged.append(staged_hit)
         except asyncio.CancelledError as exc:
-            self._log_provider_failure(provider.name, "hit_staging", started, exc)
+            self._log_provider_failure(
+                provider.name, "hit_staging", started, exc, private_options=private
+            )
             raise
         except Exception as exc:
-            self._log_provider_failure(provider.name, "hit_staging", started, exc)
+            self._log_provider_failure(
+                provider.name, "hit_staging", started, exc, private_options=private
+            )
             raise ExecutionFailure(
                 ErrorCode.ALL_PROVIDERS_FAILED,
                 f"Keyword provider {provider.name} returned invalid data",
@@ -708,6 +734,8 @@ class SearchOrchestrator:
         stage: str,
         started: float,
         exc: BaseException,
+        *,
+        private_options: bool,
     ) -> None:
         log_event(
             self._logger,
@@ -719,7 +747,7 @@ class SearchOrchestrator:
             elapsed_ms=elapsed_ms(self._monotonic, started),
             reason=safe_failure_reason(exc),
             exc_info=False,
-            **diagnostic_fields_from_failure(exc),
+            **diagnostic_fields_from_failure(exc, private_options=private_options),
         )
 
     def _record_from_store(self, url: NormalizedURL) -> SearchRecord:

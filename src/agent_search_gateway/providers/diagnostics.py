@@ -171,11 +171,13 @@ def best_effort_diagnostics(
         return {}
 
 
-def diagnostic_fields_from_failure(exc: BaseException) -> dict[str, object]:
+def diagnostic_fields_from_failure(
+    exc: BaseException, *, private_options: bool = False
+) -> dict[str, object]:
     """Read known failure metadata; category and other terminal-owner fields stay out."""
     if not isinstance(exc, ExecutionFailure):
         return {}
-    fields = best_effort_diagnostics(lambda: exc.diagnostics)
+    fields = best_effort_diagnostics(lambda: exc.diagnostics, private_options=private_options)
     return {name: value for name, value in fields.items() if name in _FAILURE_FIELDS}
 
 

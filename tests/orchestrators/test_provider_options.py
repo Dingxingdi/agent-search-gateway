@@ -1,0 +1,468 @@
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+
+from agent_search_gateway.config import resolve_config
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.provider_options import OptionsMap
+from agent_search_gateway.providers.academic.defaults import (
+    build_default_academic_registry,
+    build_default_oa_resolver_registry,
+)
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.url_normalization import normalize_url
+
+
+def _members(host: str, count: int = 2, **fields: str) -> list[dict[str, object]]:
+    return [
+        {
+            "api_url": f"https://{host}-{index}.test",
+            "max_concurrency": 1,
+            "rate_limits": [{"requests": 20, "period_seconds": 600}],
+            **fields,
+        }
+        for index in range(count)
+    ]
+
+
+@asynccontextmanager
+async def _runtime(
+    home: Path,
+    respond: Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
+    *,
+    web: dict[str, object] | None = None,
+    papers: dict[str, object] | None = None,
+) -> AsyncIterator[Runtime]:
+    raw = {
+        "web_providers": web or {},
+        "academic_providers": papers or {},
+        "oa_resolvers": {
+            "unpaywall": {
+                "enabled": True,
+                "credentials": _members("oa", 1, contact_email_env="CONTACT"),
+            }
+        },
+        "llm_providers": {
+            "llm": {
+                "protocol": "openai",
+                "api_endpoint": "chat_completions",
+                "credentials": [{"api_url": "https://llm.test", "api_key_env": "KEY"}],
+            }
+        },
+        "fetch_llm": {"providers": [{"provider": "llm", "model": "test"}]},
+        "retry": {"max_attempts": 2},
+    }
+    config = resolve_config(
+        raw,
+        build_default_registry(),
+        {"KEY": "test-key", "CONTACT": "contact@example.test"},
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(home),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        yield runtime
+    finally:
+        await runtime.aclose()
+
+
+def _web(count: int = 2) -> dict[str, object]:
+    return {
+        "tavily": {
+            "enable_search": True,
+            "credentials": _members("tavily", count, api_key_env="KEY"),
+        },
+        "parallel": {
+            "enable_search": True,
+            "credentials": _members("parallel", api_key_env="KEY"),
+        },
+        "firecrawl": {"enable_search": False},
+    }
+
+
+def _assert_idle(runtime: Runtime, home: Path) -> None:
+    for provider in (*runtime.web_search_providers, *runtime.academic_search_providers):
+        assert isinstance(provider, (PooledWebProvider, PooledAcademicProvider))
+        assert provider._pool._cursor == 0
+        for member in provider._pool._members:
+            assert member.capacity is not None and member.capacity.max_observed_in_use == 0
+            assert member.rate is not None and member.rate._last_sent is None
+    assert runtime.store._records == {}
+    assert not list(RuntimePaths.from_home(home).results_dir.glob("*"))
+
+
+async def test_invalid_last_target_prevents_first_provider_from_starting(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"results": []})
+
+    async with _runtime(tmp_path / "control", respond, web=_web()) as control:
+        await control.search_orchestrator.keyword_search("query", request_id="11111111")
+    assert calls == ["tavily-0.test", "parallel-0.test"]
+    expected = calls.copy()
+    calls.clear()
+    async with _runtime(tmp_path, respond, web=_web()) as runtime:
+        search = runtime.search_orchestrator.keyword_search
+        cases: list[tuple[str | None, OptionsMap]] = [
+            (None, {"parallel": {"query": "PRIVATE"}}),
+            (None, {"parallel": {"mode": "PRIVATE"}}),
+            (None, {"firecrawl": {}}),
+            (None, {"PRIVATE": {}}),
+            (None, {"Parallel": {}}),
+            ("tavily", {"parallel": {}}),
+        ]
+        for selector, invalid in cases:
+            with pytest.raises(InputFailure) as caught:
+                await search(
+                    "query",
+                    request_id="22222222",
+                    provider=selector,
+                    options={"tavily": {"max_results": 3}, **invalid},
+                )
+            assert caught.value.code is ErrorCode.BAD_REQUEST
+            assert "PRIVATE" not in str(caught.value)
+            assert calls == []
+            _assert_idle(runtime, tmp_path)
+        await search("query", request_id="33333333")
+        assert calls == expected
+
+
+async def test_web_options_preserve_selection_dedup_and_body(tmp_path: Path) -> None:
+    calls: list[tuple[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, json.loads(request.content)))
+        if request.url.host.startswith("tavily"):
+            hit = {"url": "https://hit.test/", "content": "first", "raw_content": "body"}
+            return httpx.Response(200, json={"results": [hit]})
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"url": "https://hit.test/", "excerpts": ["duplicate"]},
+                    {"url": "https://second.test/", "excerpts": ["second"]},
+                ]
+            },
+        )
+
+    async with _runtime(tmp_path, respond, web=_web()) as runtime:
+        search = runtime.search_orchestrator.keyword_search
+        path = await search(
+            " query ", request_id="11111111", options={"parallel": {"objective": "find paper"}}
+        )
+        assert calls == [
+            ("tavily-0.test", {"query": "query"}),
+            ("parallel-0.test", {"search_queries": ["query"], "objective": "find paper"}),
+        ]
+        assert Path(path).read_text() == (
+            '{"url":"https://hit.test/","abstract":"first"}\n'
+            '{"url":"https://second.test/","abstract":"second"}\n'
+        )
+        record = runtime.store.get(normalize_url("https://hit.test/"))
+        assert record is not None and record.raw_content == "body"
+        await search("query", request_id="22222222", provider="parallel")
+        assert calls[2:] == [("parallel-1.test", {"search_queries": ["query"]})]
+
+
+def _papers() -> dict[str, object]:
+    return {
+        "semantic_scholar": {
+            "enabled": True,
+            "credentials": _members("scholar"),
+            "extra_body": {"search": {"limit": 20}},
+        },
+        "crossref": {
+            "enabled": True,
+            "credentials": _members("crossref", contact_email_env="CONTACT"),
+            "extra_body": {"search": {"rows": 7}},
+        },
+        "arxiv": {"enabled": False},
+    }
+
+
+def _paper_response(request: httpx.Request) -> httpx.Response:
+    if request.url.host.startswith("scholar"):
+        hit = {"paperId": "paper1", "title": "First", "url": "https://paper.test/"}
+        return httpx.Response(200, json={"data": [hit]})
+    if request.url.host.startswith("crossref"):
+        item = {"DOI": "10.1234/example", "title": ["Second"]}
+        return httpx.Response(200, json={"message": {"items": [item]}})
+    assert request.url.host == "oa-0.test"
+    return httpx.Response(200, json={"is_oa": False, "oa_status": "closed"})
+
+
+async def test_paper_rejection_precedes_all_pool_and_oa_work(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return _paper_response(request)
+
+    async with _runtime(tmp_path / "control", respond, papers=_papers()) as control:
+        await control.paper_search_orchestrator.paper_search("query", request_id="11111111")
+    assert calls == ["scholar-0.test", "crossref-0.test", "oa-0.test"]
+    expected = calls.copy()
+    calls.clear()
+    async with _runtime(tmp_path, respond, papers=_papers()) as runtime:
+        search = runtime.paper_search_orchestrator.paper_search
+        cases: list[OptionsMap] = [
+            {"crossref": {"query": "PRIVATE"}},
+            {"crossref": {"filter": {"PRIVATE": True}}},
+            {"unpaywall": {}},
+            {"arxiv": {}},
+            {"tavily": {}},
+        ]
+        for invalid in cases:
+            with pytest.raises(InputFailure) as caught:
+                await search(
+                    "query",
+                    request_id="22222222",
+                    options={"semantic_scholar": {"limit": 5}, **invalid},
+                )
+            assert caught.value.code is ErrorCode.BAD_REQUEST
+            assert "PRIVATE" not in str(caught.value)
+            assert calls == []
+            _assert_idle(runtime, tmp_path)
+        await search("query", request_id="33333333")
+        assert calls == expected
+
+
+async def test_paper_options_apply_only_to_the_selected_source(tmp_path: Path) -> None:
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return _paper_response(request)
+
+    async with _runtime(tmp_path, respond, papers=_papers()) as runtime:
+        search = runtime.paper_search_orchestrator.paper_search
+        options: OptionsMap = {"semantic_scholar": {"limit": 5, "year": "2020-2024"}}
+        path = await search(" topic ", request_id="11111111", options=options)
+        plain = await search("topic", request_id="22222222")
+        await search("topic", request_id="33333333", provider="semantic_scholar", options=options)
+        assert [req.url.host for req in calls] == [
+            "scholar-0.test",
+            "crossref-0.test",
+            "oa-0.test",
+            "scholar-1.test",
+            "crossref-1.test",
+            "scholar-0.test",
+        ]
+        projection = (
+            "title,abstract,citationCount,authors,url,publicationDate,"
+            "externalIds,fieldsOfStudy,openAccessPdf"
+        )
+        core = [("query", "topic"), ("fields", projection)]
+        scholar = [*core, ("limit", "5"), ("year", "2020-2024")]
+        assert calls[0].url.params.multi_items() == calls[5].url.params.multi_items() == scholar
+        assert calls[3].url.params.multi_items() == [*core, ("limit", "20")]
+        crossref = [
+            ("query", "topic"),
+            ("mailto", "contact@example.test"),
+            ("rows", "7"),
+            ("sort", "relevance"),
+            ("order", "desc"),
+        ]
+        assert calls[1].url.params.multi_items() == calls[4].url.params.multi_items() == crossref
+        assert Path(path).read_bytes() == Path(plain).read_bytes()
+        first, second = [json.loads(line) for line in Path(path).read_text().splitlines()]
+        assert first["title"] == "First" and second["title"] == "Second"
+        assert second["oa_status"] == "closed"
+        for record in (first, second):
+            assert "options" not in record
+            assert runtime.store.get(normalize_url(record["url"])) is not None
+
+
+async def test_provider_failures_filter_reflected_diagnostics_per_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def fail(*args: object, **kwargs: object) -> None:
+        raise ExecutionFailure(
+            ErrorCode.ALL_PROVIDERS_FAILED,
+            "PRIVATE",
+            diagnostics={"http_status": 400, "upstream_message": "PRIVATE"},
+        )
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Unexpected HTTP request")
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.orchestrators")
+    async with _runtime(tmp_path, unexpected, web=_web(), papers=_papers()) as runtime:
+        for provider in (*runtime.web_search_providers, *runtime.academic_search_providers):
+            monkeypatch.setattr(provider, "search", fail)
+        with pytest.raises(ExecutionFailure) as web_error:
+            await runtime.search_orchestrator.keyword_search(
+                "query", request_id="11111111", options={"tavily": {"field": "PRIVATE"}}
+            )
+        with pytest.raises(ExecutionFailure) as paper_error:
+            await runtime.paper_search_orchestrator.paper_search("query", request_id="22222222")
+        assert web_error.value.code is paper_error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        failures = [
+            vars(record)["gateway_fields"]
+            for record in caplog.records
+            if getattr(record, "gateway_event", None) == "provider_failed"
+        ]
+        assert len(failures) == 4
+        for fields in failures:
+            assert fields["http_status"] == 400
+            # Parallel alone has neither configured defaults nor a request override.
+            assert ("upstream_message" in fields) == (fields["provider"] == "parallel")
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_bad_status_keeps_options_and_only_falls_back_to_other_members(
+    tmp_path: Path, count: int
+) -> None:
+    attempts: list[tuple[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append((request.url.host, json.loads(request.content)))
+        if request.url.host == "tavily-0.test":
+            return httpx.Response(400, json={"error": "PRIVATE"})
+        if request.url.host == "tavily-1.test":
+            hit = {"url": "https://hit.test/", "content": "success"}
+            return httpx.Response(200, json={"results": [hit]})
+        return httpx.Response(200, json={"results": []})
+
+    async with _runtime(tmp_path, respond, web=_web(count)) as runtime:
+        path = await runtime.search_orchestrator.keyword_search(
+            "query", request_id="11111111", options={"tavily": {"custom": "PRIVATE"}}
+        )
+        body = {"query": "query", "custom": "PRIVATE"}
+        assert sorted(attempts, key=lambda item: item[0]) == [
+            ("parallel-0.test", {"search_queries": ["query"]}),
+            *((f"tavily-{index}.test", body) for index in range(count)),
+        ]
+        expected = '{"url":"https://hit.test/","abstract":"success"}\n' if count == 2 else ""
+        assert Path(path).read_text() == expected
+
+
+@pytest.mark.parametrize("empty", [True, False])
+async def test_paper_search_retains_successful_sibling_on_rejection(
+    tmp_path: Path, empty: bool
+) -> None:
+    attempts: list[tuple[str, str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append((request.url.host, request.url.params.get("custom")))
+        if request.url.host.startswith("crossref"):
+            return httpx.Response(400, json={"message": "PRIVATE"})
+        return httpx.Response(200, json={"data": []}) if empty else _paper_response(request)
+
+    async with _runtime(tmp_path, respond, papers=_papers()) as runtime:
+        search = runtime.paper_search_orchestrator.paper_search
+        options: OptionsMap = {"crossref": {"custom": "PRIVATE"}}
+        path = await search("query", request_id="11111111", options=options)
+        assert attempts == [
+            ("scholar-0.test", None),
+            ("crossref-0.test", "PRIVATE"),
+            ("crossref-1.test", "PRIVATE"),
+        ]
+        if empty:
+            assert Path(path).read_text() == ""
+        else:
+            assert json.loads(Path(path).read_text())["title"] == "First"
+        with pytest.raises(ExecutionFailure) as caught:
+            await search("query", request_id="22222222", provider="crossref", options=options)
+        assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        assert attempts[3:] == attempts[1:3]
+
+
+async def test_valyu_overrides_do_not_cross_categories(tmp_path: Path) -> None:
+    calls: list[tuple[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, json.loads(request.content)))
+        return httpx.Response(200, json={"success": True, "results": []})
+
+    web = {"enable_search": True, "credentials": _members("web", 1, api_key_env="KEY")}
+    papers = {"enabled": True, "credentials": _members("papers", 1, api_key_env="KEY")}
+    async with _runtime(tmp_path, respond, web={"valyu": web}, papers={"valyu": papers}) as runtime:
+        await runtime.search_orchestrator.keyword_search(
+            "query", request_id="11111111", options={"valyu": {"max_num_results": 5}}
+        )
+        await runtime.paper_search_orchestrator.paper_search(
+            "query", request_id="22222222", options={"valyu": {"response_length": 200}}
+        )
+        assert calls == [
+            (
+                "web-0.test",
+                {
+                    "query": "query",
+                    "search_type": "web",
+                    "max_num_results": 5,
+                    "response_length": 1000,
+                },
+            ),
+            (
+                "papers-0.test",
+                {
+                    "query": "query",
+                    "search_type": "proprietary",
+                    "included_sources": ["academic"],
+                    "max_num_results": 10,
+                    "response_length": 200,
+                },
+            ),
+        ]
+
+
+async def test_concurrent_overrides_are_isolated_across_credential_fallback(tmp_path: Path) -> None:
+    calls: list[dict[str, object]] = []
+    entered = {key: asyncio.Event() for key in ("first", "second")}
+    release = {key: asyncio.Event() for key in entered}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        query = body["query"]
+        if query in entered and not entered[query].is_set():
+            entered[query].set()
+            await release[query].wait()
+            return httpx.Response(400)
+        return httpx.Response(200, json={"results": []})
+
+    web: dict[str, object] = {
+        "tavily": {
+            "enable_search": True,
+            "credentials": _members("tavily", 3, api_key_env="KEY"),
+            "extra_body": {"search": {"nested": {"base": True, "items": [0]}}},
+        }
+    }
+    async with _runtime(tmp_path, respond, web=web) as runtime:
+        search = runtime.search_orchestrator.keyword_search
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            tasks = {}
+            for index, query in enumerate(entered, 1):
+                tasks[query] = group.create_task(
+                    search(
+                        query,
+                        request_id=f"{index:08d}",
+                        options={"tavily": {"nested": {"items": [index]}}},
+                    )
+                )
+                await entered[query].wait()
+            for query in reversed(entered):
+                release[query].set()
+                await tasks[query]
+        await search("plain", request_id="33333333")
+        first = {"query": "first", "nested": {"base": True, "items": [1]}}
+        second = {"query": "second", "nested": {"base": True, "items": [2]}}
+        plain = {"query": "plain", "nested": {"base": True, "items": [0]}}
+        assert calls == [first, second, second, first, plain]

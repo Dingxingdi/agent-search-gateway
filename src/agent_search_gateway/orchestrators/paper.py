@@ -12,6 +12,7 @@ from ..academic.enrichment import enrich_paper_records
 from ..errors import ErrorCode, ExecutionFailure, InputFailure
 from ..models import PaperRecord
 from ..observability import elapsed_ms, log_event
+from ..provider_options import OptionError, OptionsMap, PreparedOptions, prepare_selected_options
 from ..providers.contracts import AcademicSearchProvider, OAResolver, PaperSearchHit
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..request_ids import validate_request_id
@@ -57,7 +58,12 @@ class PaperSearchOrchestrator:
         self._monotonic = monotonic
 
     async def paper_search(
-        self, query: str, *, request_id: str, provider: str | None = None
+        self,
+        query: str,
+        *,
+        request_id: str,
+        provider: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         validate_request_id(request_id)
         normalized_query = query.strip()
@@ -80,8 +86,16 @@ class PaperSearchOrchestrator:
                     f"No enabled paper-search provider matches '{provider}'",
                 )
 
+        try:
+            prepared = prepare_selected_options(selected, "search", options)
+        except OptionError:
+            raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options") from None
+
         outcomes = await asyncio.gather(
-            *(self._run_provider(candidate, normalized_query) for candidate in selected),
+            *(
+                self._run_provider(candidate, normalized_query, prepared.get(candidate.name))
+                for candidate in selected
+            ),
             return_exceptions=True,
         )
         if not any(isinstance(outcome, list) for outcome in outcomes):
@@ -119,6 +133,7 @@ class PaperSearchOrchestrator:
         self,
         provider: AcademicSearchProvider,
         query: str,
+        effective_options: PreparedOptions | None,
     ) -> list[PaperSearchHit]:
         started = self._monotonic()
         log_event(
@@ -128,20 +143,21 @@ class PaperSearchOrchestrator:
             provider=provider.name,
             stage="paper_search",
         )
+        private = effective_options is not None and effective_options.private
         try:
-            hits = await provider.search(query)
+            if effective_options is None:
+                hits = await provider.search(query)
+            else:
+                hits = await provider.search(query, effective_options=effective_options)
             if not isinstance(hits, list):
                 raise TypeError("academic provider search result must be a list")
             if any(not isinstance(hit, PaperSearchHit) for hit in hits):
                 raise TypeError("academic provider search result contains an invalid item")
-        except asyncio.CancelledError as exc:
-            self._log_provider_failure(provider.name, started, exc)
-            raise
-        except ExecutionFailure as exc:
-            self._log_provider_failure(provider.name, started, exc)
+        except (asyncio.CancelledError, ExecutionFailure) as exc:
+            self._log_provider_failure(provider.name, started, exc, private_options=private)
             raise
         except Exception as exc:
-            self._log_provider_failure(provider.name, started, exc)
+            self._log_provider_failure(provider.name, started, exc, private_options=private)
             raise ExecutionFailure(
                 ErrorCode.ALL_PROVIDERS_FAILED,
                 f"Academic provider {provider.name} returned invalid data",
@@ -162,6 +178,8 @@ class PaperSearchOrchestrator:
         provider: str,
         started: float,
         exc: BaseException,
+        *,
+        private_options: bool,
     ) -> None:
         log_event(
             self._logger,
@@ -173,5 +191,5 @@ class PaperSearchOrchestrator:
             elapsed_ms=elapsed_ms(self._monotonic, started),
             reason=safe_failure_reason(exc),
             exc_info=False,
-            **diagnostic_fields_from_failure(exc),
+            **diagnostic_fields_from_failure(exc, private_options=private_options),
         )
