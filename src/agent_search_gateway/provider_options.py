@@ -348,6 +348,14 @@ def _checked_layer(policy: OperationPolicy, value: object) -> NativeOptions:
     return fields
 
 
+def merge_request_options(
+    policy: OperationPolicy, owned_defaults: NativeOptions, override: NativeOptions
+) -> NativeOptions:
+    """Overlay a checked request on an owned copy of prevalidated legacy defaults."""
+    _overlay(owned_defaults, _checked_layer(policy, override))
+    return validate_native(owned_defaults)
+
+
 def _query_objects(policy: OperationPolicy, fields: NativeOptions) -> Iterable[NativeOptions]:
     for path in policy.query_paths:
         current = fields

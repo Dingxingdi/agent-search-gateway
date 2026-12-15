@@ -10,7 +10,7 @@ from typing import TypeVar
 
 import httpx
 
-from ...config import ResolvedInputLimits, native_llm_option_error
+from ...config import ResolvedInputLimits
 from ...errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ...input_limits import InputBudgetUnfit, PreparedInput, fit_messages_to_budget
 from ...models import LLMInvocation, RetryPolicy
@@ -20,6 +20,7 @@ from ..contracts import ChatMessage
 from ..diagnostics import best_effort_diagnostics, diagnostic_fields_from_failure
 from ..http import HttpExecutor
 from ..response import ResponseContext
+from .options import native_llm_option_error
 
 _Result = TypeVar("_Result")
 

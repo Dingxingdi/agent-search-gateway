@@ -81,7 +81,8 @@ class OAResolution:
 class LLMInvocation:
     provider: str
     model: str
-    extra_body: Mapping[str, object] = field(default_factory=dict)
+    extra_body: Mapping[str, object] = field(default_factory=dict, repr=False)
+    options_supplied: bool = field(default=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

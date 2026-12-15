@@ -29,6 +29,8 @@ from .providers.academic.registry import (
     OAResolverRegistry,
     Requirement,
 )
+from .providers.llm.options import LLM_PROTOCOL_PAIRS
+from .providers.llm.options import native_llm_option_error as native_llm_option_error
 from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry, WebProviderRegistration
 
 _WEB_PROVIDER_KEYS = frozenset(
@@ -798,49 +800,6 @@ def _fetch_pool(table: Mapping[str, object], label: str) -> ResolvedLLMInvocatio
     )
 
 
-_NATIVE_FORBIDDEN_FIELDS = {
-    ("openai", "responses"): (
-        "model",
-        "input",
-        "instructions",
-        "conversation",
-        "previous_response_id",
-        "background_options",
-    ),
-    ("anthropic", "messages"): ("model", "messages", "system"),
-    ("gemini", "interactions"): (
-        "model",
-        "input",
-        "system_instruction",
-        "previous_interaction_id",
-        "continuation_token",
-        "agent",
-    ),
-}
-_LLM_PROTOCOL_PAIRS = {("openai", "chat_completions"), *_NATIVE_FORBIDDEN_FIELDS}
-
-
-def native_llm_option_error(
-    protocol: str, endpoint: str, extra_body: Mapping[str, object]
-) -> str | None:
-    """Return a safe field-specific diagnostic for a resolved protocol pair."""
-    forbidden = _NATIVE_FORBIDDEN_FIELDS.get((protocol, endpoint))
-    if forbidden is None:
-        return None
-    for field_name in forbidden:
-        if field_name in extra_body:
-            return f"{field_name} cannot be supplied"
-    flags = ("stream",) if protocol == "anthropic" else ("stream", "store", "background")
-    for field_name in flags:
-        if field_name in extra_body and extra_body[field_name] is not False:
-            return f"{field_name} must be false"
-    if endpoint == "messages":
-        budget = extra_body.get("max_tokens")
-        if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
-            return "max_tokens must be a positive integer"
-    return None
-
-
 def _resolve_referenced_llm_providers(
     llm_table: Mapping[str, object],
     referenced: Mapping[str, str],
@@ -867,7 +826,7 @@ def _resolve_referenced_llm_providers(
         use_proxy = _resolve_use_proxy(table, f"llm_providers.{name}")
         protocol = _required_string(table, "protocol", f"llm_providers.{name}")
         endpoint = _required_string(table, "api_endpoint", f"llm_providers.{name}")
-        if (protocol, endpoint) not in _LLM_PROTOCOL_PAIRS:
+        if (protocol, endpoint) not in LLM_PROTOCOL_PAIRS:
             raise _config_error(f"{label}: unsupported LLM provider protocol/endpoint")
         raw_members = table.get("credentials")
         if not isinstance(raw_members, list) or not raw_members:
