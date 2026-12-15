@@ -160,7 +160,182 @@ _SERPAPI_QUERY = {"engine": "google", "q": "雪 +%&", "api_key": "PRIVATE_AUTH"}
 _PAPER_QUERY = {"query": "graph", "search_type": "proprietary", "included_sources": ["academic"]}
 
 
+_PROXY_QUERY = "雪 +%&"
+_PROXY_URL = "https://example.test/page?tag=雪+%25&tag="
+_PROXY_TEXT = '{"page": "unchanged"}\n'
+_PROXY_PAGE = URLFetchCandidate(_PROXY_TEXT, _PROXY_TEXT)
+_PROXY_ORGANIC = (
+    b'{"organic_results":[{"link":"https://example.com/a","title":"A","snippet":"Snippet A"}]}'
+)
+_PROXY_HIT = KeywordSearchHit("https://example.com/a", "A", "Snippet A")
+
+
+def _proxy_query_case(
+    path: str,
+    baseline: dict[str, object],
+    protected: dict[str, object],
+    *,
+    target: str = _PROXY_URL,
+    fixture: bytes = _PROXY_TEXT.encode(),
+    result: list[KeywordSearchHit] | URLFetchCandidate = _PROXY_PAGE,
+) -> OperationCase:
+    return OperationCase(
+        target=target,
+        fixture=fixture,
+        result=result,
+        method="GET",
+        api_url="https://api.example.test/custom/",
+        path="/custom" + path,
+        headers={},
+        baseline=baseline,
+        configured=Probe(
+            {"country": "us", "limit": 3}, {**baseline, "country": "us", "limit": "3"}
+        ),
+        override=Probe({"limit": 5}, {**baseline, "country": "us", "limit": "5"}),
+        synthetic=Probe(
+            {"future": "雪 +%&", "blank": "", "futureFlag": False},
+            {**baseline, "future": "雪 +%&", "blank": "", "futureFlag": "False"},
+        ),
+        protected=protected,
+    )
+
+
+def _proxy_json_case(
+    path: str,
+    baseline: dict[str, object],
+    protected: dict[str, object],
+    *,
+    target: str,
+    fixture: bytes,
+    result: list[KeywordSearchHit] | URLFetchCandidate,
+) -> OperationCase:
+    return OperationCase(
+        target=target,
+        fixture=fixture,
+        result=result,
+        method="POST",
+        api_url="https://api.example.test/custom/",
+        path="/custom" + path,
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline=baseline,
+        configured=Probe({"country": "us", "limit": 3}, {**baseline, "country": "us", "limit": 3}),
+        override=Probe({"limit": 5}, {**baseline, "country": "us", "limit": 5}),
+        synthetic=Probe(
+            {"future": {"keys": ["雪 +%&", False, None]}},
+            {**baseline, "future": {"keys": ["雪 +%&", False, None]}},
+        ),
+        protected=protected,
+    )
+
+
 CASES: dict[CaseKey, OperationCase] = {
+    ("web", "brightdata", "search"): _proxy_json_case(
+        "/request",
+        {
+            "zone": "search-zone",
+            "url": "https://www.google.com/search?q=%E9%9B%AA+%2B%25%26&brd_json=1",
+            "format": "raw",
+        },
+        {"zone": "other"},
+        target=_PROXY_QUERY,
+        fixture=(
+            b'{"organic":[{"link":"https://example.com/a","title":"A","description":"Snippet A"}]}'
+        ),
+        result=[_PROXY_HIT],
+    ),
+    ("web", "brightdata", "fetch"): _proxy_json_case(
+        "/request",
+        {"zone": "fetch-zone", "url": _PROXY_URL, "format": "raw", "data_format": "markdown"},
+        {"data_format": "other"},
+        target=_PROXY_URL,
+        fixture=_PROXY_TEXT.encode(),
+        result=_PROXY_PAGE,
+    ),
+    ("web", "decodo", "search"): _proxy_json_case(
+        "/v1/search",
+        {"query": _PROXY_QUERY},
+        {"query": "other"},
+        target=_PROXY_QUERY,
+        fixture=(
+            b'{"status":"done","search_results":['
+            b'{"link":"https://example.com/b","title":"B","description":"Snippet B"},'
+            b'{"link":"https://example.com/a","title":"A","description":"Snippet A"}]}'
+        ),
+        result=[KeywordSearchHit("https://example.com/b", "B", "Snippet B"), _PROXY_HIT],
+    ),
+    ("web", "decodo", "fetch"): _proxy_json_case(
+        "/v1/scrape",
+        {"url": _PROXY_URL, "markdown": True},
+        {"markdown": False},
+        target=_PROXY_URL,
+        fixture=(
+            b'{"results":[{"task_id":"task","status_code":200,"content":"# Extracted body\\n"}]}'
+        ),
+        result=URLFetchCandidate("# Extracted body\n", "# Extracted body\n"),
+    ),
+    ("web", "scrape_do", "search"): _proxy_query_case(
+        "/plugin/google/search",
+        {"token": "PRIVATE_AUTH", "q": _PROXY_QUERY},
+        {"q": "other"},
+        target=_PROXY_QUERY,
+        fixture=_PROXY_ORGANIC,
+        result=[_PROXY_HIT],
+    ),
+    ("web", "scrape_do", "fetch"): _proxy_query_case(
+        "",
+        {"token": "PRIVATE_AUTH", "url": _PROXY_URL, "output": "markdown"},
+        {"output": "other"},
+    ),
+    ("web", "zenrows", "search"): _proxy_query_case(
+        "/v1/",
+        {
+            "apikey": "PRIVATE_AUTH",
+            "url": "https://www.google.com/search?q=%E9%9B%AA+%2B%25%26",
+            "mode": "auto",
+            "extract": "auto",
+        },
+        {"extract": "other"},
+        target=_PROXY_QUERY,
+        fixture=(
+            b'{"parsed":{"organic_results":[{"url":"https://example.com/asyncio",'
+            b'"title":"Asyncio","snippet":"First result"}]}}'
+        ),
+        result=[KeywordSearchHit("https://example.com/asyncio", "Asyncio", "First result")],
+    ),
+    ("web", "zenrows", "fetch"): _proxy_query_case(
+        "/v1/",
+        {"apikey": "PRIVATE_AUTH", "url": _PROXY_URL, "mode": "auto", "response_type": "markdown"},
+        {"response_type": "other"},
+    ),
+    ("web", "scrapingdog", "search"): _proxy_query_case(
+        "/google",
+        {"api_key": "PRIVATE_AUTH", "query": _PROXY_QUERY},
+        {"query": "other"},
+        target=_PROXY_QUERY,
+        fixture=_PROXY_ORGANIC,
+        result=[_PROXY_HIT],
+    ),
+    ("web", "scrapingdog", "fetch"): _proxy_query_case(
+        "/scrape", {"api_key": "PRIVATE_AUTH", "url": _PROXY_URL}, {"url": "other"}
+    ),
+    ("web", "scraperapi", "search"): _proxy_query_case(
+        "/structured/google/search",
+        {"api_key": "PRIVATE_AUTH", "query": _PROXY_QUERY},
+        {"query": "other"},
+        target=_PROXY_QUERY,
+        fixture=_PROXY_ORGANIC,
+        result=[_PROXY_HIT],
+    ),
+    ("web", "scraperapi", "fetch"): _proxy_query_case(
+        "", {"api_key": "PRIVATE_AUTH", "url": _PROXY_URL}, {"url": "other"}
+    ),
+    ("web", "scrapingant", "fetch"): _proxy_query_case(
+        "/v2/markdown",
+        {"url": _PROXY_URL, "x-api-key": "PRIVATE_AUTH"},
+        {"url": "other"},
+        fixture=b'{"url":"https://example.test/page","markdown":"# page\\nbody"}',
+        result=URLFetchCandidate("# page\nbody", "# page\nbody"),
+    ),
     ("web", "keenable", "fetch"): OperationCase(
         target=_KEENABLE_URL,
         fixture="fetch_success.json",

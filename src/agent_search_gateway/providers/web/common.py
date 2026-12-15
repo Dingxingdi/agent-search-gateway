@@ -25,6 +25,30 @@ OUT_OF_BAND_ACTIONS = (
 )
 
 
+# Proxy adapters bind a single target and a synchronous response parser.
+PROXY_CONTROLS = (
+    ("url",),
+    ("urls",),
+    ("target_url",),
+    ("targetUrl",),
+    ("q",),
+    ("query",),
+    ("queries",),
+    ("method",),
+    ("body",),
+    ("format",),
+    ("output",),
+    ("output_format",),
+    ("outputFormat",),
+    ("response_type",),
+    ("responseType",),
+    ("response_format",),
+    ("responseFormat",),
+    ("async",),
+    *OUT_OF_BAND_ACTIONS,
+)
+
+
 @contextmanager
 def parser_diagnostics(*, private_options: bool) -> Iterator[None]:
     """Keep parser classifications but discard reflected fields before pool handling."""

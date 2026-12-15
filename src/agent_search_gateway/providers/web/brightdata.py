@@ -6,12 +6,19 @@ from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..http import ProviderResponseFailure, is_retryable_http_status
 from ..response import ResponseContext, ResponseHeaders
 from .common import (
+    PROXY_CONTROLS,
     HttpRequester,
     candidate_rejection_reason,
     configured_string,
@@ -19,6 +26,7 @@ from .common import (
     failure,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
     require_list,
     require_object,
     selected_error_fields,
@@ -86,6 +94,24 @@ def _search_body_diagnostics(response: ResponseContext[object]) -> Mapping[str, 
 
 
 class BrightDataAdapter:
+    search_policy = OperationPolicy(
+        protected=(
+            ("zone",),
+            ("search_zone",),
+            ("fetch_zone",),
+            ("searchZone",),
+            ("fetchZone",),
+            ("brd_json",),
+            ("brdJson",),
+            ("data_format",),
+            ("dataFormat",),
+            ("js_instructions",),
+            ("jsInstructions",),
+            *PROXY_CONTROLS,
+        ),
+    )
+    fetch_policy = search_policy
+
     def __init__(
         self,
         *,
@@ -103,17 +129,27 @@ class BrightDataAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         google_url = "https://www.google.com/search?" + urlencode({"q": query, "brd_json": "1"})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/request"),
             stage="search",
+            private_options=options.private,
             headers={"Authorization": f"Bearer {self._secret.reveal()}"},
-            json_body={"zone": self._search_zone, "url": google_url, "format": "raw"},
+            json_body=compose_parameters(
+                {"zone": self._search_zone, "url": google_url, "format": "raw"}, options.values
+            ),
             response_inspector=self._inspect_search_response,
             response_diagnostics=_search_response_diagnostics,
         )
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_search(payload)
+
+    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
         root = require_object(payload, self.name, "search", "response")
         if root.get("error") is not None:
             raise failure(
@@ -221,18 +257,25 @@ class BrightDataAdapter:
             diagnostics=diagnostics,
         )
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         text = await self._http.request_text(
             "POST",
             endpoint(self._api_url, "/request"),
             stage="fetch",
+            private_options=options.private,
             headers={"Authorization": f"Bearer {self._secret.reveal()}"},
-            json_body={
-                "zone": self._fetch_zone,
-                "url": str(url),
-                "format": "raw",
-                "data_format": "markdown",
-            },
+            json_body=compose_parameters(
+                {
+                    "zone": self._fetch_zone,
+                    "url": str(url),
+                    "format": "raw",
+                    "data_format": "markdown",
+                },
+                options.values,
+            ),
         )
         if not text.strip():
             raise failure(

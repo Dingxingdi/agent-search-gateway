@@ -118,30 +118,50 @@ def build_default_registry() -> ProviderRegistry:
             BrightDataAdapter,
             frozenset({"api_url", "search_zone", "fetch_zone"}),
             credential_override_keys=frozenset({"search_zone", "fetch_zone"}),
+            operation_policies={
+                "search": BrightDataAdapter.search_policy,
+                "fetch": BrightDataAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "scrape_do",
             ProviderCapabilities(search=True, fetch=True),
             ScrapeDoAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": ScrapeDoAdapter.search_policy,
+                "fetch": ScrapeDoAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "zenrows",
             ProviderCapabilities(search=True, fetch=True),
             ZenRowsAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": ZenRowsAdapter.search_policy,
+                "fetch": ZenRowsAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "decodo",
             ProviderCapabilities(search=True, fetch=True),
             DecodoAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": DecodoAdapter.search_policy,
+                "fetch": DecodoAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "scrapingdog",
             ProviderCapabilities(search=True, fetch=True),
             ScrapingDogAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": ScrapingDogAdapter.search_policy,
+                "fetch": ScrapingDogAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "scrapegraphai",
@@ -158,12 +178,17 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ScraperAPIAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": ScraperAPIAdapter.search_policy,
+                "fetch": ScraperAPIAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "scrapingant",
             ProviderCapabilities(search=False, fetch=True),
             ScrapingAntAdapter,
             frozenset({"api_url"}),
+            operation_policies={"fetch": ScrapingAntAdapter.fetch_policy},
         ),
         WebProviderRegistration(
             "serpapi",

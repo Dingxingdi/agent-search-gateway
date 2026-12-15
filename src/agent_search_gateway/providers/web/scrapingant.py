@@ -5,22 +5,43 @@ from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_query_scalars,
+)
 from ...providers.contracts import URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    PROXY_CONTROLS,
     JsonRequester,
     configured_string,
     endpoint,
     failure,
     non_empty_string,
+    parser_diagnostics,
     require_object,
     selected_error_fields,
 )
 
 
 class ScrapingAntAdapter:
+    fetch_policy = OperationPolicy(
+        protected=(
+            ("x-api-key",),
+            ("js_snippet",),
+            ("jsSnippet",),
+            ("return_page_source",),
+            ("returnPageSource",),
+            *PROXY_CONTROLS,
+        ),
+        validate=validate_query_scalars,
+    )
+
     def __init__(
         self,
         *,
@@ -34,18 +55,22 @@ class ScrapingAntAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
-        request_url = (
-            f"{endpoint(self._api_url, '/v2/markdown')}?"
-            f"{urlencode({'url': str(url), 'x-api-key': self._secret.reveal()})}"
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
+        parameters = compose_parameters(
+            {"url": str(url), "x-api-key": self._secret.reveal()}, options.values
         )
         payload = await self._http.request_json(
             "GET",
-            request_url,
+            f"{endpoint(self._api_url, '/v2/markdown')}?{urlencode(parameters)}",
             stage="fetch",
+            private_options=options.private,
             response_diagnostics=self._fetch_response_diagnostics,
         )
-        return self._parse_fetch(payload)
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_fetch(payload)
 
     def _fetch_response_diagnostics(
         self, response: ResponseContext[object]

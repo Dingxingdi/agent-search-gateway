@@ -4,15 +4,16 @@ import logging
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 import pytest
 
 from agent_search_gateway import provider_options
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.config import ResolvedRatePolicy, resolve_web_provider_config
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
+from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
@@ -26,23 +27,106 @@ from agent_search_gateway.providers.contracts import (
     KeywordSearchProvider,
     ProviderCapabilities,
     URLFetchProvider,
+    WebAdapter,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
+from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
+from tests.support.controlled import ManualClock
 from tests.support.http import (
     RecordingJsonExecutor,
     provider_response,
     recording_response_transport,
 )
+from tests.support.logging import structured_test_logger
 from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
 from tests.support.response_decoding import wire_decode_counts
 
 _FIXTURES = Path(__file__).parents[1] / "fixtures/providers"
+
+
+async def test_brightdata_options_cannot_enter_embedded_google_url(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    registration = build_default_registry().require("brightdata")
+    assert "search" in registration.operation_policies
+    requests: list[httpx.Request] = []
+    clock = ManualClock()
+    times: list[float] = []
+    marker = "private-zone-option"
+
+    async def advance(delay: float) -> None:
+        await clock.advance_to(clock.now + delay)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        times.append(clock.now)
+        if len(requests) <= 2:
+            return httpx.Response(
+                200,
+                headers={"x-brd-error-code": "captcha", "x-brd-error": marker},
+                json={"error": marker},
+            )
+        return httpx.Response(200, json={"organic": [{"link": "https://example.com/a"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        members: list[CredentialMember[WebAdapter]] = []
+        for name in ("first", "second"):
+            rate = RateGate(
+                ResolvedRatePolicy(min_interval_seconds=1), monotonic=clock.monotonic, sleep=advance
+            )
+            executor = HttpExecutor(
+                client, RetryPolicy(2, 0, 0, 5), provider_name="brightdata", rate_gate=rate
+            )
+            adapter = registration.factory(
+                name="brightdata",
+                api_url=f"https://{name}.test/custom/",
+                search_zone=f"search-{name}",
+                fetch_zone=f"fetch-{name}",
+                secret=SecretValue(f"member-{name}"),
+                http_executor=executor,
+            )
+            assert isinstance(adapter, KeywordSearchProvider)
+            members.append(CredentialMember(adapter, CapacityGate(1), rate))
+        gateway = PooledWebProvider(
+            CredentialPool("web", "brightdata", members),
+            policies=registration.operation_policies,
+            extra_body={"search": {"country": "us"}},
+        )
+        for key in ("zone", "search_zone", "searchZone", "url", "format", "brd_json", "q"):
+            with pytest.raises(provider_options.OptionError):
+                gateway.prepare_options("search", {key: "other"})
+        assert not requests
+        options = gateway.prepare_options("search", {"future": {"value": marker}})
+        assert await gateway.search("雪 +%&", effective_options=options) == [
+            KeywordSearchHit("https://example.com/a")
+        ]
+    assert times == [0, 1, 1]
+    for request, name in zip(requests, ("first", "first", "second"), strict=True):
+        assert request.method == "POST"
+        assert request.url == f"https://{name}.test/custom/request"
+        assert request.headers.get_list("authorization") == [f"Bearer member-{name}"]
+        outer = json.loads(request.content, object_pairs_hook=_unique_fields)
+        target = urlsplit(outer.pop("url"))
+        assert target._replace(query="").geturl() == "https://www.google.com/search"
+        assert parse_qsl(target.query, keep_blank_values=True) == [
+            ("q", "雪 +%&"),
+            ("brd_json", "1"),
+        ]
+        assert outer == {
+            "zone": f"search-{name}",
+            "format": "raw",
+            "country": "us",
+            "future": {"value": marker},
+        }
+    assert all(member.capacity and member.capacity.in_use == 0 for member in members)
+    assert marker not in repr([vars(record) for record in caplog.records])
 
 
 async def test_brave_query_values_survive_one_encoding() -> None:
@@ -105,6 +189,26 @@ async def test_semantic_scholar_limit_is_encoded_once() -> None:
     assert all("x-api-key" not in request.headers for request in requests)
 
 
+_PROXY_QUERY_OPERATIONS = (
+    ("scrape_do", "search"),
+    ("scrape_do", "fetch"),
+    ("zenrows", "search"),
+    ("zenrows", "fetch"),
+    ("scrapingdog", "search"),
+    ("scrapingdog", "fetch"),
+    ("scraperapi", "search"),
+    ("scraperapi", "fetch"),
+    ("scrapingant", "fetch"),
+)
+_PROXY_OPERATIONS = (
+    *_PROXY_QUERY_OPERATIONS,
+    ("brightdata", "search"),
+    ("brightdata", "fetch"),
+    ("decodo", "search"),
+    ("decodo", "fetch"),
+)
+
+
 _ACADEMIC_QUERY_PROVIDERS = ("semantic_scholar", "crossref", "openalex", "core", "dblp")
 _ACADEMIC_PROVIDERS = (*_ACADEMIC_QUERY_PROVIDERS, "valyu")
 
@@ -132,6 +236,7 @@ def _academic_adapter(
         ("serpapi", "search"),
         ("tinyfish", "search"),
         ("keenable", "fetch"),
+        *_PROXY_QUERY_OPERATIONS,
     ],
 )
 @pytest.mark.parametrize("value", [None, [], ["one"], {"filter": 1}])
@@ -249,6 +354,8 @@ def _web_adapter(
             "search_api_url": "https://api.example.test/custom-search",
             "fetch_api_url": "https://api.example.test/custom-fetch",
         }
+    if registration.name == "brightdata":
+        settings.update(search_zone="search-zone", fetch_zone="fetch-zone")
     if registration.requires_api_key:
         settings["secret"] = SecretValue("PRIVATE_AUTH")
     return registration.factory(name=registration.name, http_executor=executor, **settings)
@@ -286,6 +393,7 @@ async def test_deepseek_native_fields_preserve_metadata_and_private_previews(
     [
         ("brave", "search"),
         ("serpapi", "search"),
+        *((name, op) for name, op in _PROXY_OPERATIONS if op == "search" or name == "scrapingant"),
         *(
             (provider, operation)
             for provider in ("deepseek", "apify", "scrapegraphai", "tinyfish", "keenable")
@@ -306,8 +414,20 @@ async def test_private_json_payload_decodes_once(
         response = httpx.Response(200, content=b'{"results":')
     elif operation == "search":
         payload = json.loads(case.response_bytes(_FIXTURES / provider))
-        container = payload["web"] if provider == "brave" else payload
-        key = "organic_results" if provider == "serpapi" else "results"
+        container = payload
+        if provider == "brave":
+            container = payload["web"]
+        elif provider == "zenrows":
+            container = payload["parsed"]
+        key = {
+            "serpapi": "organic_results",
+            "scrape_do": "organic_results",
+            "zenrows": "organic_results",
+            "scraperapi": "organic_results",
+            "scrapingdog": "organic_results",
+            "brightdata": "organic",
+            "decodo": "search_results",
+        }.get(provider, "results")
         container[key].insert(0, {"title": "Missing URL"})
         response = httpx.Response(200, json=payload)
     else:
@@ -333,6 +453,42 @@ async def test_private_json_payload_decodes_once(
         assert diagnostic["semantic_result"] == "success"
     else:
         assert diagnostic["category"] == "invalid_envelope"
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_decodo_private_native_fetch_error_retains_classification(
+    pooled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    registration = build_default_registry().require("decodo")
+    case = CASES["web", "decodo", "fetch"]
+    target = normalize_url(case.target)
+    fields: dict[str, object] = {"future": _REFLECTION}
+    response = httpx.Response(
+        200,
+        json={"results": [{"task_id": _REFLECTION, "status_code": 403, "content": _REFLECTION}]},
+    )
+    async with provider_response("decodo", response) as executor:
+        adapter = _web_adapter(registration, executor, case)
+        assert isinstance(adapter, URLFetchProvider)
+        with wire_decode_counts(response) as counts, pytest.raises(ExecutionFailure) as caught:
+            if pooled:
+                gateway = PooledWebProvider(
+                    CredentialPool("web", "decodo", [CredentialMember(adapter, CapacityGate(1))]),
+                    policies=registration.operation_policies,
+                    extra_body={"fetch": fields},
+                )
+                await gateway.fetch(target)
+            else:
+                policy = registration.operation_policies["fetch"]
+                options = provider_options.prepare_options(policy, {}, fields)
+                await adapter.fetch(target, effective_options=options)
+    assert counts == [0]
+    error = caught.value
+    assert error.diagnostics["category"] == "provider_response"
+    assert "upstream_status" not in error.diagnostics
+    assert _REFLECTION not in repr((error.args, vars(error), error.__cause__, error.__context__))
+    assert _REFLECTION not in repr([vars(record) for record in caplog.records])
 
 
 @pytest.mark.parametrize("pooled", [False, True])
@@ -374,6 +530,13 @@ async def test_private_jina_fetch_retains_json_looking_text(
 
 _REFLECTION = "private-option-value"
 _WEB_PARSER_ERRORS: dict[tuple[str, str], object] = {
+    ("brightdata", "search"): {"error": {"message": _REFLECTION, "code": _REFLECTION}},
+    ("scrape_do", "search"): {"error": _REFLECTION},
+    ("zenrows", "search"): {"code": _REFLECTION, "status": 403},
+    ("decodo", "search"): {"status": "failed", "message": _REFLECTION},
+    ("scrapingdog", "search"): {"error": _REFLECTION},
+    ("scraperapi", "search"): {"error": _REFLECTION},
+    ("scrapingant", "fetch"): {"error": {"message": _REFLECTION, "code": _REFLECTION}},
     ("keenable", "search"): {"error": _REFLECTION, "code": "query_rejected"},
     ("keenable", "fetch"): {"error": _REFLECTION, "code": "target_timeout"},
     ("tinyfish", "search"): {"results": _REFLECTION},
@@ -422,7 +585,7 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
     http = RecordingJsonExecutor([_WEB_PARSER_ERRORS[provider, operation]])
     case = CASES["web", provider, operation]
     adapter = _web_adapter(registration, http, case)
-    assert isinstance(adapter, KeywordSearchProvider)
+    assert isinstance(adapter, KeywordSearchProvider | URLFetchProvider)
     target = normalize_url(case.target) if operation == "fetch" else case.target
     fields: dict[str, object] = {"future": _REFLECTION}
     with pytest.raises(ExecutionFailure) as caught:
@@ -509,6 +672,114 @@ def test_web_protected_inputs(provider: str, operation: str, keys: tuple[str, ..
         for configured, override in [(fields, {}), ({}, fields)]:
             with pytest.raises(provider_options.OptionError, match="Protected"):
                 provider_options.prepare_options(policy, configured, override)
+
+
+def test_scrapingant_options_cannot_enable_search() -> None:
+    registry = build_default_registry()
+    registration = registry.require("scrapingant")
+    assert set(registration.operation_policies) == {"fetch"}
+    assert registration not in registry.for_stage("search")
+    data = {"web_providers": {"scrapingant": {"extra_body": {"search": {"country": "us"}}}}}
+    with pytest.raises(ConfigFailure, match="extra_body"):
+        resolve_web_provider_config(data, registry, {})
+
+
+@pytest.mark.parametrize(("provider", "operation"), _PROXY_OPERATIONS)
+def test_proxy_options_bind_target_and_parser(provider: str, operation: str) -> None:
+    policy = build_default_registry().require(provider).operation_policies[operation]
+    reserved = {
+        "brightdata": (
+            "zone",
+            "search_zone",
+            "searchZone",
+            "fetch_zone",
+            "fetchZone",
+            "brd_json",
+            "data_format",
+            "dataFormat",
+        ),
+        "scrape_do": ("token", "playWithBrowser", "returnJSON", "setCookies"),
+        "zenrows": (
+            "apikey",
+            "mode",
+            "extract",
+            "css_extractor",
+            "json_response",
+            "js_instructions",
+        ),
+        "decodo": ("markdown", "parse", "target", "browser_actions"),
+        "scrapingdog": ("api_key", "extract_rules", "screenshot"),
+        "scraperapi": ("api_key", "autoparse", "js_scenario"),
+        "scrapingant": ("x-api-key", "js_snippet", "return_page_source"),
+    }
+    for key in (
+        *reserved[provider],
+        "q",
+        "query",
+        "queries",
+        "url",
+        "urls",
+        "targetUrl",
+        "target_url",
+        "format",
+        "output",
+        "output_format",
+        "response_type",
+        "responseType",
+        "response_format",
+        "api_url",
+        "headers",
+        "method",
+        "body",
+        "async",
+        "actions",
+        "webhook",
+        "callbackUrl",
+    ):
+        fields = {key: _REFLECTION}
+        for configured, override in [(fields, {}), ({}, fields)]:
+            with pytest.raises(provider_options.OptionError, match="Protected|Restricted"):
+                provider_options.prepare_options(policy, configured, override)
+
+
+@pytest.mark.parametrize(("provider", "operation"), _PROXY_OPERATIONS)
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+async def test_private_proxy_failure_hides_echoes(
+    provider: str,
+    operation: str,
+    level: int,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registration = build_default_registry().require(provider)
+    case = CASES["web", provider, operation]
+    options = provider_options.prepare_options(
+        registration.operation_policies[operation], {}, {"future": _REFLECTION}
+    )
+    logger, stream = structured_test_logger("tests.private.proxy")
+    monkeypatch.setattr(logger, "propagate", True)
+    logger.setLevel(level)
+    response = httpx.Response(400, json={"error": {"message": _REFLECTION, "code": _REFLECTION}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(1, 0, 0, 5), provider_name=provider, logger=logger
+        )
+        adapter = _web_adapter(registration, executor, case)
+        target = normalize_url(case.target) if operation == "fetch" else case.target
+        with pytest.raises(ExecutionFailure) as caught:
+            await getattr(adapter, operation)(target, effective_options=options)
+    if provider == "zenrows" and operation == "search":
+        embedded = urlsplit(response.request.url.params["url"])
+        assert embedded._replace(query="").geturl() == "https://www.google.com/search"
+        assert parse_qsl(embedded.query, keep_blank_values=True) == [("q", "雪 +%&")]
+    error = caught.value
+    records = [vars(record) for record in caplog.records if record.name == logger.name]
+    if level == logging.DEBUG:
+        assert records
+    exposed = repr((error.args, vars(error), error.__cause__, error.__context__, records))
+    for marker in (_REFLECTION, "PRIVATE_AUTH", "雪 +%&", "%E9%9B%AA", "%25E9%259B%25AA"):
+        assert marker not in exposed
+        assert marker not in stream.getvalue()
 
 
 async def test_private_fetch_has_no_reflected_url_cause() -> None:
@@ -773,7 +1044,37 @@ def _prepare_probe(
     return options, case.synthetic.expected
 
 
+_PROXY_OPTION_BYTES = b"&future=%E9%9B%AA+%2B%25%26&blank=&futureFlag=False"
+_PROXY_URL_BYTES = b"url=https%3A%2F%2Fexample.test%2Fpage%3Ftag%3D%E9%9B%AA%2B%2525%26tag%3D"
 _SYNTHETIC_QUERY_BYTES = {
+    ("web", "scrape_do", "search"): b"token=PRIVATE_AUTH&q=%E9%9B%AA+%2B%25%26"
+    + _PROXY_OPTION_BYTES,
+    ("web", "scrape_do", "fetch"): b"token=PRIVATE_AUTH&"
+    + _PROXY_URL_BYTES
+    + b"&output=markdown"
+    + _PROXY_OPTION_BYTES,
+    ("web", "zenrows", "search"): (
+        b"apikey=PRIVATE_AUTH&url=https%3A%2F%2Fwww.google.com%2Fsearch%3F"
+        b"q%3D%25E9%259B%25AA%2B%252B%2525%2526&mode=auto&extract=auto"
+    )
+    + _PROXY_OPTION_BYTES,
+    ("web", "zenrows", "fetch"): b"apikey=PRIVATE_AUTH&"
+    + _PROXY_URL_BYTES
+    + b"&mode=auto&response_type=markdown"
+    + _PROXY_OPTION_BYTES,
+    ("web", "scrapingdog", "search"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
+    + _PROXY_OPTION_BYTES,
+    ("web", "scrapingdog", "fetch"): b"api_key=PRIVATE_AUTH&"
+    + _PROXY_URL_BYTES
+    + _PROXY_OPTION_BYTES,
+    ("web", "scraperapi", "search"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
+    + _PROXY_OPTION_BYTES,
+    ("web", "scraperapi", "fetch"): b"api_key=PRIVATE_AUTH&"
+    + _PROXY_URL_BYTES
+    + _PROXY_OPTION_BYTES,
+    ("web", "scrapingant", "fetch"): _PROXY_URL_BYTES
+    + b"&x-api-key=PRIVATE_AUTH"
+    + _PROXY_OPTION_BYTES,
     ("web", "serpapi", "search"): (
         b"engine=google&q=%E9%9B%AA+%2B%25%26&api_key=PRIVATE_AUTH"
         b"&futureSearch=%E9%9B%AA+%2B%25%26&blank="
