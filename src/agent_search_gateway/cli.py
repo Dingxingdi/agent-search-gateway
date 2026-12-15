@@ -66,6 +66,14 @@ class _ArgumentParser(argparse.ArgumentParser):
                     self.error("Use the full --options flag.")
                 redact = True
 
+        # argparse skips optional focus when a flag separates it from the URL.
+        if len(argv) >= 4 and argv[0] == "url-fetch" and not argv[1].startswith("-"):
+            url, flag = argv[1:3]
+            if flag == "--options":
+                argv[1:4] = [flag, argv[3], url]
+            elif flag.startswith("--options="):
+                argv[1:3] = [flag, url]
+
         token = self._redact.set(redact)
         try:
             return super().parse_args(argv, namespace)

@@ -219,11 +219,34 @@ async def test_options_preserve_selection_and_positionals(
 
 
 @pytest.mark.parametrize(
+    ("arguments", "focus"),
+    [
+        (["--options", '{"firecrawl":{}}', " focus "], "focus"),
+        (['--options={"firecrawl":{}}', " focus "], "focus"),
+        (["--options", '{"firecrawl":{}}'], None),
+        (["--options", '{"firecrawl":{}}', "--", "--options=literal"], "--options=literal"),
+    ],
+)
+async def test_fetch_options_after_url(
+    tmp_path: Path, arguments: list[str], focus: str | None
+) -> None:
+    url = "https://example.com/a"
+    assert await _invoke_selector_cli(tmp_path, ["url-fetch", url, *arguments]) == (
+        0,
+        "/tmp/result.jsonl\n",
+        "",
+        [URLFetchRequest(url, focus, options={"firecrawl": {}})],
+    )
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         ["keyword-search", "query", "--options", "{}", "--options=private-marker"],
         ["llm-search", "prompt", "--options=private-marker", "--options", "{}"],
         ["url-fetch", "https://example.com", "--options"],
+        ["url-fetch", "https://example.com", "--options={}", "focus", "--options=private-marker"],
+        ["url-fetch", "https://example.com", "--options={}", "focus", "private-marker"],
         ["paper-search", "query", "--opt=private-marker"],
         ["keyword-search", "query", "--o", "private-marker"],
         ["agent-search", "--option", "private-marker", "prompt"],
@@ -244,6 +267,8 @@ async def test_options_preserve_selection_and_positionals(
         "repeat",
         "repeat-first-attached",
         "missing",
+        "fetch-repeat",
+        "fetch-extra",
         "abbreviation",
         "shortest-prefix",
         "agent-prefix",
