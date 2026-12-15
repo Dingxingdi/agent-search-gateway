@@ -14,6 +14,7 @@ from ...provider_options import (
     compose_parameters,
     prepare_options,
     resolve_options,
+    validate_encoded_query,
     validate_native,
 )
 from ..contracts import KeywordSearchHit
@@ -169,6 +170,15 @@ class ZhihuAdapter:
                 hits.extend(result)
         return hits
 
+    def _branch_url(self, query: str, branch: str, fields: NativeOptions) -> str:
+        url = endpoint(self._api_url, f"/api/v1/content/{branch}")
+        return query_url(url, compose_parameters({"Query": query}, fields))
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        for branch in _BRANCHES:
+            fields = validate_native(options.values[branch])
+            validate_encoded_query(self._branch_url(target, branch, fields))
+
     async def _search_branch(
         self, query: str, branch: str, options: PreparedOptions
     ) -> list[KeywordSearchHit]:
@@ -179,11 +189,9 @@ class ZhihuAdapter:
                 "Content-Type": "application/json",
             }
 
-        url = endpoint(self._api_url, f"/api/v1/content/{branch}")
-        parameters = compose_parameters({"Query": query}, options.values)
         payload = await self._http.request_json(
             "GET",
-            query_url(url, parameters),
+            self._branch_url(query, branch, options.values),
             stage=branch,
             private_options=options.private,
             headers=request_headers,

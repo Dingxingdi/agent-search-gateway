@@ -23,6 +23,7 @@ from ...provider_options import (
 )
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
+from ..http import validate_query_params
 from ..response import ResponseContext
 from .common import AcademicHttpExecutor, parse_iso_date, protocol_failure, reject_item
 
@@ -168,15 +169,25 @@ class ArxivProvider:
         self._api_url = api_url
         self._query_fields = tuple(query_fields)
 
+    def _search_params(self, query: str, options: PreparedOptions) -> NativeOptions:
+        compiled = _compile_query(query, self._query_fields)
+        return compose_parameters({"search_query": compiled}, options.values)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        try:
+            params = self._search_params(target, options)
+        except ProtocolFailure:
+            # A literal the compiler cannot represent remains a provider failure.
+            return
+        validate_query_params(self._api_url, params)
+
     async def _request_feed(self, query: str, options: PreparedOptions) -> ET.Element:
         try:
             return await self._executor.request_xml(
                 "GET",
                 self._api_url,
                 stage="paper_search",
-                params=compose_parameters(
-                    {"search_query": _compile_query(query, self._query_fields)}, options.values
-                ),
+                params=self._search_params(query, options),
                 private_options=options.private,
                 response_diagnostics=_response_diagnostics,
             )

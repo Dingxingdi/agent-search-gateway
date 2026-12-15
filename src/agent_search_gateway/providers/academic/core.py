@@ -14,6 +14,7 @@ from ...provider_options import (
     prepare_options,
 )
 from ..contracts import PaperSearchHit
+from ..http import validate_query_params
 from ..response import ResponseContext
 from .common import (
     SEARCH_RESPONSE_CONTROLS,
@@ -55,16 +56,24 @@ class CoreProvider:
         self._api_url = api_url
         self._credential = api_key
 
+    def _search_params(self, query: str, options: PreparedOptions) -> tuple[str, dict[str, object]]:
+        params = compose_parameters({"q": query}, options.values)
+        return join_url(self._api_url, "search/works/"), params
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_query_params(*self._search_params(target, options))
+
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[PaperSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
+        url, params = self._search_params(query, options)
         payload = await self._executor.request_json(
             "GET",
-            join_url(self._api_url, "search/works/"),
+            url,
             stage="paper_search",
             headers=self._request_headers(),
-            params=compose_parameters({"q": query}, options.values),
+            params=params,
             private_options=options.private,
             response_diagnostics=_response_diagnostics,
         )

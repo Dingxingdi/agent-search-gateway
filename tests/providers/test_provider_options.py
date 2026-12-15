@@ -650,6 +650,48 @@ def _web_adapter(
     return registration.factory(name=registration.name, http_executor=executor, **settings)
 
 
+@pytest.mark.parametrize(
+    ("provider", "operation"),
+    [
+        ("serpapi", "search"),
+        ("brave", "search"),
+        ("tinyfish", "search"),
+        ("zhihu", "search"),
+        ("keenable", "fetch"),
+        *_PROXY_QUERY_OPERATIONS,
+        *((name, "search") for name in _ACADEMIC_QUERY_PROVIDERS),
+    ],
+)
+def test_private_query_size_includes_encoded_target(provider: str, operation: str) -> None:
+    http = RecordingJsonExecutor([])
+    gateway: PooledWebProvider | PooledAcademicProvider
+    if provider in _ACADEMIC_QUERY_PROVIDERS:
+        academic = build_default_academic_registry().require(provider)
+        paper = _academic_adapter(academic, http, CASES["academic", provider, operation])
+        gateway = PooledAcademicProvider(
+            CredentialPool("academic", provider, [CredentialMember(paper)]),
+            policies=academic.operation_policies,
+        )
+    else:
+        web = build_default_registry().require(provider)
+        adapter = _web_adapter(web, http, CASES["web", provider, operation])
+        assert isinstance(adapter, KeywordSearchProvider | URLFetchProvider)
+        gateway = PooledWebProvider(
+            CredentialPool("web", provider, [CredentialMember(adapter)]),
+            policies=web.operation_policies,
+        )
+    # This scalar fits on its own. Encoding the target adds at least 240 bytes.
+    fields: dict[str, object] = {"foo": "x" * 65_400}
+    if provider == "zhihu":
+        fields = {"global_search": fields}
+    target = ("https://example.test/" if operation == "fetch" else "") + "é" * 40
+    assert gateway.prepare_options(operation, fields).private
+    assert not gateway.prepare_options(operation, {}, target="x" * 65_537).private
+    with pytest.raises(provider_options.OptionError, match="too large"):
+        gateway.prepare_options(operation, fields, target=target)
+    assert not http.requests
+
+
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 async def test_deepseek_native_fields_preserve_metadata_and_private_previews(
     operation: str, caplog: pytest.LogCaptureFixture

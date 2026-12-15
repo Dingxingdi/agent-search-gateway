@@ -143,6 +143,122 @@ async def test_invalid_last_target_prevents_first_provider_from_starting(tmp_pat
         assert calls == expected
 
 
+async def test_web_query_size_includes_every_member_endpoint_before_fanout(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"results": []})
+
+    members = _members("brave", api_key_env="KEY")
+    members[1]["api_url"] = "https://brave-1.test/extra?tenant=xy"
+    web = _web()
+    web["brave"] = {"enable_search": True, "credentials": members}
+    full = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&q=%C3%A9&count=10&foo="
+    fits = "x" * (65_536 - len(full))
+    async with _runtime(tmp_path, respond, web=web) as runtime:
+        search = runtime.search_orchestrator.keyword_search
+        with pytest.raises(InputFailure) as caught:
+            await search("é", request_id="11111111", options={"brave": {"foo": fits + "x"}})
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert calls == []
+        _assert_idle(runtime, tmp_path)
+        await search(" é ", request_id="22222222", options={"brave": {"foo": fits}})
+        assert "brave-0.test" in calls
+        await search("é", provider="brave", request_id="33333333", options={"brave": {"foo": fits}})
+        assert calls[-1] == "brave-1.test"
+
+
+async def test_fetch_query_size_checked_before_ready_cache_reuse(tmp_path: Path) -> None:
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Unexpected HTTP request")
+
+    members = _members("scraper", 1, api_key_env="KEY")
+    full = "https://scraper-0.test?api_key=&url=https%3A%2F%2Fpage.test%2F%3Fq%3Da&foo="
+    fits = "x" * (65_536 - len(full) - len("test-key"))
+    web: dict[str, object] = {
+        "scraperapi": {
+            "enable_fetch": True,
+            "credentials": members,
+            "extra_body": {"fetch": {"foo": fits + "x"}},
+        }
+    }
+    async with _runtime(tmp_path, unexpected, web=web) as runtime:
+        url = normalize_url("https://page.test/?q=a")
+        runtime.store.admit(url, "page")
+        runtime.store.accept_candidate(url, content="cached")
+        ready = runtime.store.mark_ready(url)
+        fetch = runtime.fetch_orchestrator.url_fetch
+        with pytest.raises(InputFailure) as caught:
+            await fetch(str(url))
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert runtime.store.get(url) is ready
+        assert await fetch(str(url), options={"scraperapi": {"foo": fits}}) == "cached"
+
+
+@pytest.mark.parametrize("static_query", [False, True])
+async def test_paper_query_size_tracks_httpx_params_and_static_endpoints(
+    tmp_path: Path, static_query: bool
+) -> None:
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.host.startswith("scholar"):
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json={"message": {"items": []}})
+
+    members = _members("crossref", 1, contact_email_env="CONTACT")
+    params = "query=test&mailto=contact%40example.test&rows=10&sort=relevance&order=desc&foo="
+    if static_query:
+        members[0]["api_url"] = "https://crossref-0.test?tenant=xy"
+        params = "https://crossref-0.test/works?tenant=xy&" + params
+    fits = "x" * (65_536 - len(params))
+    papers = _papers()
+    papers["crossref"] = {"enabled": True, "credentials": members}
+    async with _runtime(tmp_path, respond, papers=papers) as runtime:
+        search = runtime.paper_search_orchestrator.paper_search
+        with pytest.raises(InputFailure) as caught:
+            await search("test", request_id="11111111", options={"crossref": {"foo": fits + "x"}})
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert calls == []
+        _assert_idle(runtime, tmp_path)
+        await search(
+            "test", provider="crossref", request_id="22222222", options={"crossref": {"foo": fits}}
+        )
+        [request] = calls
+        assert len(str(request.url) if static_query else request.url.query) == 65_536
+
+
+async def test_arxiv_checks_compiled_size_and_preserves_compiler_failures(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"data": []})
+
+    papers = _papers()
+    papers["arxiv"] = {"enabled": True, "credentials": _members("arxiv", 1)}
+    params = (
+        "search_query=%28ti%3Atest+OR+abs%3Atest%29"
+        "&max_results=10&sortBy=relevance&sortOrder=descending&foo="
+    )
+    fields: OptionsMap = {"arxiv": {"foo": "x" * (65_537 - len(params))}}
+    async with _runtime(tmp_path, respond, papers=papers) as runtime:
+        search = runtime.paper_search_orchestrator.paper_search
+        with pytest.raises(InputFailure) as caught:
+            await search("test", request_id="11111111", options=fields)
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert calls == []
+        _assert_idle(runtime, tmp_path)
+        with pytest.raises(ExecutionFailure) as failed:
+            await search(
+                '""', request_id="22222222", provider="arxiv", options={"arxiv": {"foo": 1}}
+            )
+        assert failed.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        assert calls == []
+
+
 async def test_web_options_preserve_selection_dedup_and_body(tmp_path: Path) -> None:
     calls: list[tuple[str, object]] = []
 

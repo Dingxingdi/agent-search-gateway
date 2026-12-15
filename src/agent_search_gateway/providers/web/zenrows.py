@@ -11,6 +11,7 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
+    validate_encoded_query,
 )
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
@@ -96,10 +97,9 @@ class ZenRowsAdapter:
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
-        google_url = f"https://www.google.com/search?{urlencode({'q': query})}"
         payload = await self._http.request_json(
             "GET",
-            self._request_url(google_url, {"extract": "auto"}, options),
+            self._request_url("search", query, options),
             stage="search",
             private_options=options.private,
             response_diagnostics=self._search_response_diagnostics,
@@ -143,7 +143,7 @@ class ZenRowsAdapter:
         options = effective_options or prepare_options(self.fetch_policy, {}, {})
         markdown = await self._http.request_text(
             "GET",
-            self._request_url(str(url), {"response_type": "markdown"}, options),
+            self._request_url("fetch", url, options),
             stage="fetch",
             private_options=options.private,
         )
@@ -174,7 +174,16 @@ class ZenRowsAdapter:
             }
         return {"semantic_result": "success", "response_kind": "object"}
 
-    def _request_url(self, url: str, output: Mapping[str, str], options: PreparedOptions) -> str:
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._request_url(operation, target, options))
+
+    def _request_url(self, operation: str, target: str, options: PreparedOptions) -> str:
+        if operation == "search":
+            url = f"https://www.google.com/search?{urlencode({'q': target})}"
+            output = {"extract": "auto"}
+        else:
+            url = target
+            output = {"response_type": "markdown"}
         parameters = compose_parameters(
             {"apikey": self._secret.reveal(), "url": url, "mode": "auto", **output},
             options.values,

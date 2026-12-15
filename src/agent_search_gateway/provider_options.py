@@ -51,7 +51,9 @@ class OptionPreparer(Protocol):
 
     def supports_options(self, operation: str) -> bool: ...
 
-    def prepare_options(self, operation: str, override: NativeOptions) -> PreparedOptions: ...
+    def prepare_options(
+        self, operation: str, override: NativeOptions, *, target: str | None = None
+    ) -> PreparedOptions: ...
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -143,9 +145,13 @@ def validate_query_scalars(fields: NativeOptions) -> None:
     """Require one non-null scalar per field after native JSON validation."""
     if any(not isinstance(value, str | int | float | bool) for value in fields.values()):
         raise OptionError("Expected a scalar query parameter")
-    # Measure only the native fields. The user query and adapter inputs retain
-    # their existing limits. Both supported scalar encoders emit ASCII here.
-    if len(urlencode(fields)) > _MAX_QUERY_BYTES:
+    # Reject unrepresentable defaults even before a search query or URL is known.
+    validate_encoded_query(urlencode(fields))
+
+
+def validate_encoded_query(encoded: str) -> None:
+    """HTTPX bounds a supplied URL string or a separately supplied query component."""
+    if len(encoded) > _MAX_QUERY_BYTES:
         raise OptionError("Encoded query options are too large")
 
 
@@ -173,7 +179,11 @@ def validate_targets(options: OptionsMap, selected_names: Iterable[str]) -> None
 
 
 def prepare_selected_options(
-    providers: Sequence[_NamedProvider], operation: str, options: OptionsMap | None
+    providers: Sequence[_NamedProvider],
+    operation: str,
+    options: OptionsMap | None,
+    *,
+    target: str | None = None,
 ) -> dict[str, PreparedOptions]:
     """Prepare the whole selection synchronously, preserving unbound one-argument calls."""
     overrides = options if options is not None else {}
@@ -182,7 +192,7 @@ def prepare_selected_options(
     for provider in providers:
         if isinstance(provider, OptionPreparer) and provider.supports_options(operation):
             prepared[provider.name] = provider.prepare_options(
-                operation, overrides.get(provider.name, {})
+                operation, overrides.get(provider.name, {}), target=target
             )
         elif provider.name in overrides:
             raise OptionError("Unsupported provider operation")

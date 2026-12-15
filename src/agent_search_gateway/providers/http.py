@@ -28,6 +28,7 @@ from ..observability import (
 from ..observability import (
     seconds_to_ms as seconds_to_ms,
 )
+from ..provider_options import validate_encoded_query
 from ..rate_limit import RateGate, RateLimitWaitTimeout, consume_initial_rate_budget
 from ..retry import retry_async
 from .diagnostics import (
@@ -54,6 +55,22 @@ def append_query(url: str, encoded: str) -> str:
     base, hash_mark, fragment = url.partition("#")
     separator = "?" if "?" not in base else "&" if base.partition("?")[2] else ""
     return base + separator + encoded + hash_mark + fragment
+
+
+def _request_query(
+    url: str, params: Mapping[str, Any] | None
+) -> tuple[str, Mapping[str, Any] | None]:
+    if params and "?" in url:
+        # HTTPX 0.28 replaces an existing query when given params. Keep its
+        # normal scalar encoding and append the new fields exactly once.
+        return append_query(url, str(httpx.QueryParams(params))), None
+    return url, params
+
+
+def validate_query_params(url: str, params: Mapping[str, object]) -> None:
+    """Measure the same string that HTTPX will check when building this request."""
+    request_url, separate = _request_query(url, params)
+    validate_encoded_query(request_url if separate is None else str(httpx.QueryParams(separate)))
 
 
 def is_retryable_http_status(status_code: int) -> bool:
@@ -423,11 +440,7 @@ class HttpExecutor:
         attempt = 0
         attempt_started = self._monotonic()
         log_endpoint = None if private_options else http_endpoint_for_log(url)
-        if params and "?" in url:
-            # HTTPX 0.28 replaces an existing query when given params. Keep its
-            # normal scalar encoding and append the new fields exactly once.
-            url = append_query(url, str(httpx.QueryParams(params)))
-            params = None
+        url, params = _request_query(url, params)
         protocol_fields = (
             {"protocol_attempt": protocol_attempt} if protocol_attempt is not None else {}
         )

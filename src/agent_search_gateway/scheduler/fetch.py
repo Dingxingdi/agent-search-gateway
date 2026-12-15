@@ -46,14 +46,16 @@ class FetchScheduler:
     def provider_names(self) -> tuple[str, ...]:
         return tuple(provider.name for provider in self._providers)
 
-    def prepare_fetch_options(self, options: OptionsMap | None) -> dict[str, PreparedOptions]:
-        return prepare_selected_options(self._providers, "fetch", options)
+    def prepare_fetch_options(
+        self, options: OptionsMap | None, *, url: NormalizedURL | None = None
+    ) -> dict[str, PreparedOptions]:
+        return prepare_selected_options(self._providers, "fetch", options, target=url)
 
     async def fetch_until_accepted(
         self, url: NormalizedURL, *, prepared: Mapping[str, PreparedOptions] | None = None
     ) -> FetchOutcome:
         if prepared is None:
-            prepared = self.prepare_fetch_options(None)
+            prepared = self.prepare_fetch_options(None, url=url)
         semantic_failure_seen = False
         failures: list[ExecutionFailure] = []
         remaining = [

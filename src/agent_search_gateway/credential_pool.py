@@ -91,6 +91,11 @@ class CredentialPool(Generic[A]):
         self._cursor = 0
         self._selection_lock = asyncio.Lock()
 
+    def validate_members(self, validate: Callable[[A], None]) -> None:
+        """Check all eligible adapters synchronously without selecting or reserving one."""
+        for member in self._members:
+            validate(member.adapter)
+
     def _identity(self, index: int) -> CredentialIdentity:
         return CredentialIdentity(self.namespace, self.name, index)
 

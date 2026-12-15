@@ -87,7 +87,9 @@ class PaperSearchOrchestrator:
                 )
 
         try:
-            prepared = prepare_selected_options(selected, "search", options)
+            prepared = prepare_selected_options(
+                selected, "search", options, target=normalized_query
+            )
         except OptionError:
             raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options") from None
 

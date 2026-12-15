@@ -9,6 +9,7 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
+    validate_encoded_query,
 )
 from ...providers.contracts import URLFetchCandidate
 from ...url_normalization import NormalizedURL
@@ -54,16 +55,22 @@ class ScrapingAntAdapter:
         self._secret = secret
         self._http = http_executor
 
+    def _fetch_url(self, url: str, options: PreparedOptions) -> str:
+        parameters = compose_parameters(
+            {"url": str(url), "x-api-key": self._secret.reveal()}, options.values
+        )
+        return query_url(endpoint(self._api_url, "/v2/markdown"), parameters)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._fetch_url(target, options))
+
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
         options = effective_options or prepare_options(self.fetch_policy, {}, {})
-        parameters = compose_parameters(
-            {"url": str(url), "x-api-key": self._secret.reveal()}, options.values
-        )
         payload = await self._http.request_json(
             "GET",
-            query_url(endpoint(self._api_url, "/v2/markdown"), parameters),
+            self._fetch_url(url, options),
             stage="fetch",
             private_options=options.private,
             response_diagnostics=self._fetch_response_diagnostics,

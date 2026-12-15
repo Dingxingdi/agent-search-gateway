@@ -9,6 +9,7 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
+    validate_encoded_query,
 )
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
@@ -52,17 +53,25 @@ class ScrapingDogAdapter:
         self._secret = secret
         self._http = http_executor
 
+    def _request_url(self, operation: str, target: str, options: PreparedOptions) -> str:
+        if operation == "search":
+            url = endpoint(self._api_url, "/google")
+            core = {"api_key": self._secret.reveal(), "query": target}
+        else:
+            url = endpoint(self._api_url, "/scrape")
+            core = {"api_key": self._secret.reveal(), "url": target}
+        return query_url(url, compose_parameters(core, options.values))
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._request_url(operation, target, options))
+
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
-        parameters = compose_parameters(
-            {"api_key": self._secret.reveal(), "query": query}, options.values
-        )
-        url = endpoint(self._api_url, "/google")
         payload = await self._http.request_json(
             "GET",
-            query_url(url, parameters),
+            self._request_url("search", query, options),
             stage="search",
             private_options=options.private,
             response_diagnostics=partial(
@@ -76,12 +85,9 @@ class ScrapingDogAdapter:
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
         options = effective_options or prepare_options(self.fetch_policy, {}, {})
-        parameters = compose_parameters(
-            {"api_key": self._secret.reveal(), "url": str(url)}, options.values
-        )
         text = await self._http.request_text(
             "GET",
-            query_url(endpoint(self._api_url, "/scrape"), parameters),
+            self._request_url("fetch", str(url), options),
             stage="fetch",
             private_options=options.private,
         )

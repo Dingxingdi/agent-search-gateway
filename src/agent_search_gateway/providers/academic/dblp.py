@@ -19,6 +19,7 @@ from ...provider_options import (
 )
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
+from ..http import validate_query_params
 from ..response import ResponseContext
 from .common import (
     SEARCH_RESPONSE_CONTROLS,
@@ -82,16 +83,23 @@ class DblpProvider:
         self._executor = executor
         self._api_url = api_url
 
+    def _search_params(self, query: str, options: PreparedOptions) -> tuple[str, dict[str, object]]:
+        return self._api_url, compose_parameters({"q": query, "format": "xml"}, options.values)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_query_params(*self._search_params(target, options))
+
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[PaperSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
+        url, params = self._search_params(query, options)
         try:
             root = await self._executor.request_xml(
                 "GET",
-                self._api_url,
+                url,
                 stage="paper_search",
-                params=compose_parameters({"q": query, "format": "xml"}, options.values),
+                params=params,
                 private_options=options.private,
                 response_diagnostics=_response_diagnostics,
             )

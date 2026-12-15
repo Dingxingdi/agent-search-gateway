@@ -9,6 +9,7 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
+    validate_encoded_query,
 )
 from ...providers.contracts import KeywordSearchHit
 from .common import (
@@ -54,17 +55,22 @@ class SerpApiAdapter:
         self._secret = secret
         self._http = http_executor
 
+    def _search_url(self, query: str, options: PreparedOptions) -> str:
+        parameters = compose_parameters(
+            {"engine": "google", "q": query, "api_key": self._secret.reveal()}, options.values
+        )
+        return query_url(endpoint(self._api_url, "/search"), parameters)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._search_url(target, options))
+
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
-        parameters = compose_parameters(
-            {"engine": "google", "q": query, "api_key": self._secret.reveal()}, options.values
-        )
-        request_url = query_url(endpoint(self._api_url, "/search"), parameters)
         payload = await self._http.request_json(
             "GET",
-            request_url,
+            self._search_url(query, options),
             stage="search",
             private_options=options.private,
             response_diagnostics=partial(

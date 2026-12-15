@@ -40,7 +40,7 @@ class FetchOrchestrator:
         normalized_url = normalize_url(url)
         normalized_focus = focus.strip() if focus is not None and focus.strip() else None
         try:
-            prepared = self._scheduler.prepare_fetch_options(options)
+            prepared = self._scheduler.prepare_fetch_options(options, url=normalized_url)
         except OptionError:
             raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options") from None
 

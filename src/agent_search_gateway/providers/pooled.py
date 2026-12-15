@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar, runtime_checkable
 
 from ..credential_pool import CredentialPool, CredentialReservation
 from ..input_limits import PreparedInput
@@ -35,6 +35,11 @@ from .http import seconds_to_ms
 _Adapter = TypeVar("_Adapter")
 
 
+@runtime_checkable
+class _QueryValidator(Protocol):
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None: ...
+
+
 class _PooledProvider(Generic[_Adapter]):
     def __init__(
         self,
@@ -53,16 +58,26 @@ class _PooledProvider(Generic[_Adapter]):
     def supports_options(self, operation: str) -> bool:
         return operation in self._policies
 
-    def prepare_options(self, operation: str, override: NativeOptions) -> PreparedOptions:
+    def prepare_options(
+        self, operation: str, override: NativeOptions, *, target: str | None = None
+    ) -> PreparedOptions:
         policy = self._policies.get(operation)
         if policy is None:
             raise OptionError("Unsupported provider operation")
-        return prepare_options(
+        options = prepare_options(
             policy,
             self._configured.get(operation, {}),
             override,
             transport_kinds=self._transport_kinds,
         )
+        if options.private and policy.query_paths and target is not None:
+
+            def validate(adapter: _Adapter) -> None:
+                if isinstance(adapter, _QueryValidator):
+                    adapter.validate_query(operation, target, options)
+
+            self._pool.validate_members(validate)
+        return options
 
     def _snapshot(self, operation: str, supplied: PreparedOptions | None) -> PreparedOptions | None:
         if not self.supports_options(operation):

@@ -11,6 +11,7 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
+    validate_encoded_query,
 )
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
@@ -187,15 +188,20 @@ class KeenableAdapter:
         )
         return hits
 
+    def _fetch_url(self, url: str, options: PreparedOptions) -> str:
+        parameters = compose_parameters({"url": str(url)}, options.values)
+        return query_url(endpoint(self._api_url, "/v1/fetch"), parameters)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._fetch_url(target, options))
+
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
         options = effective_options or prepare_options(self.fetch_policy, {}, {})
-        parameters = compose_parameters({"url": str(url)}, options.values)
-        request_url = query_url(endpoint(self._api_url, "/v1/fetch"), parameters)
         payload = await self._http.request_json(
             "GET",
-            request_url,
+            self._fetch_url(url, options),
             stage="fetch",
             private_options=options.private,
             headers={"X-API-Key": self._secret.reveal()},

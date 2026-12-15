@@ -9,6 +9,7 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
+    validate_encoded_query,
 )
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
@@ -86,15 +87,20 @@ class TinyFishAdapter:
     def _headers(self) -> dict[str, str]:
         return {"X-API-Key": self._secret.reveal()}
 
+    def _search_url(self, query: str, options: PreparedOptions) -> str:
+        parameters = compose_parameters({"query": query}, options.values)
+        return query_url(self._search_api_url, parameters)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._search_url(target, options))
+
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
-        parameters = compose_parameters({"query": query}, options.values)
-        request_url = query_url(self._search_api_url, parameters)
         payload = await self._http.request_json(
             "GET",
-            request_url,
+            self._search_url(query, options),
             stage="search",
             private_options=options.private,
             response_diagnostics=_search_response_diagnostics,
