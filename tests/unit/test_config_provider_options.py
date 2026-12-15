@@ -1,0 +1,214 @@
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from agent_search_gateway.config import (
+    load_toml,
+    resolve_academic_provider_config,
+    resolve_oa_resolver_config,
+    resolve_web_provider_config,
+)
+from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.doctor import run_doctor
+from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.provider_options import NativeOptions, OperationPolicy, OptionError
+from agent_search_gateway.providers.academic.registry import (
+    AcademicProviderRegistration,
+    AcademicProviderRegistry,
+    OAResolverRegistration,
+    OAResolverRegistry,
+)
+from agent_search_gateway.providers.contracts import ProviderCapabilities
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.runtime import Runtime
+
+
+def test_disabled_supported_operation_validates_without_credentials() -> None:
+    config = {"extra_body": {"fetch": {"format": "markdown"}}}
+    group = resolve_web_provider_config(
+        {"web_providers": {"tavily": config}}, build_default_registry(), {}
+    )
+    assert group.providers[0].extra_body == {"fetch": {"format": "markdown"}}
+    assert group.providers[0].credentials == ()
+
+
+@pytest.mark.parametrize(
+    ("name", "table"),
+    [
+        ("unknown", {"credentials": [{"extra_body": {}}]}),
+        ("unknown", {"enable_search": True}),
+        ("unknown", {"extra_body": {}}),
+        ("tavily", {"credentials": [{"extra_body": {"search": {}}}]}),
+        ("tavily", {"extra_body": 1}),
+        ("tavily", {"extra_body": {"private-marker": {}}}),
+        ("tavily", {"extra_body": {"search": []}}),
+        ("tavily", {"extra_body": {"search": {"query": "private-marker"}}}),
+        ("tavily", {"extra_body": {"fetch": {"url": "private-marker"}}}),
+        ("tavily", {"extra_body": {"search": {"private-marker": date(2026, 1, 2)}}}),
+    ],
+)
+def test_web_scope_and_shape_fail_safely(name: str, table: dict[str, object]) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config({"web_providers": {name: table}}, build_default_registry(), {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert "private-marker" not in repr(caught.value)
+
+
+def test_no_policy_and_unregistered_disabled_web_providers() -> None:
+    registry = ProviderRegistry()
+    registry.register(
+        WebProviderRegistration("custom", ProviderCapabilities(True, False), object, frozenset())
+    )
+    for name in ("custom", "unknown"):
+        group = resolve_web_provider_config({"web_providers": {name: {}}}, registry, {})
+        assert group.providers[0].extra_body == {}
+        with pytest.raises(ConfigFailure, match="extra_body"):
+            resolve_web_provider_config(
+                {"web_providers": {name: {"extra_body": {"search": {}}}}}, registry, {}
+            )
+
+
+def test_academic_and_oa_keep_native_fields_out_of_credentials() -> None:
+    academic = AcademicProviderRegistry()
+    oa = OAResolverRegistry()
+    policy = OperationPolicy(defaults={"limit": 5}, protected=(("core",),))
+    academic.register(
+        AcademicProviderRegistration("custom", object, operation_policies={"search": policy})
+    )
+    oa.register(OAResolverRegistration("custom", object, operation_policies={"resolve": policy}))
+    base = {"enabled": True, "credentials": [{}]}
+    values = {"filter": ["private-marker"]}
+    data = {
+        "academic_providers": {"custom": {**base, "extra_body": {"search": values}}},
+        "oa_resolvers": {"custom": {**base, "extra_body": {"resolve": values}}},
+    }
+    source = resolve_academic_provider_config(data, academic, {}).providers[0]
+    resolver = resolve_oa_resolver_config(data, oa, {})
+    assert resolver is not None
+    assert source.extra_body == {"search": values}
+    assert resolver.extra_body == {"resolve": values}
+    for provider in (source, resolver):
+        assert provider.options == provider.credentials[0].options == {}
+        assert "private-marker" not in repr(provider)
+    with pytest.raises(ConfigFailure, match="extra_body"):
+        resolve_academic_provider_config(
+            {"academic_providers": {"custom": {"extra_body": {"resolve": {}}}}}, academic, {}
+        )
+    with pytest.raises(ConfigFailure, match="extra_body.resolve"):
+        resolve_oa_resolver_config(
+            {"oa_resolvers": {"custom": {"extra_body": {"resolve": {"core": "x"}}}}}, oa, {}
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_toml",
+    [b"private-marker = [\xff", b"x = { private-marker = 1, private-marker = 2 }"],
+)
+async def test_toml_errors_do_not_retain_source(tmp_path: Path, bad_toml: bytes) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.config_file.write_bytes(bad_toml)
+    with pytest.raises(ConfigFailure) as caught:
+        load_toml(paths.config_file)
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert "private-marker" not in repr(caught.value)
+    assert caught.value.__context__ is None
+    report = await run_doctor(paths, environ={})
+    assert report.exit_code == 1
+    assert "private-marker" not in repr(report)
+    assert any("directory is creatable" in check.message for check in report.checks)
+
+
+def test_migrations_precede_other_errors_even_when_disabled() -> None:
+    policy = OperationPolicy(removed_config_keys={"legacy": "settings.new"})
+    registry = ProviderRegistry()
+    registry.register(
+        WebProviderRegistration(
+            "custom",
+            ProviderCapabilities(True, False),
+            object,
+            frozenset(),
+            operation_policies={"search": policy},
+        )
+    )
+    table = {"other": 1, "legacy": "private-marker", "extra_body": {"unsupported": {}}}
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config({"web_providers": {"custom": table}}, registry, {})
+    assert caught.value.message == (
+        "web_providers.custom.legacy was removed. "
+        "Move it to web_providers.custom.extra_body.search.settings.new."
+    )
+
+
+def test_registered_policy_cannot_expand_capabilities() -> None:
+    registry = ProviderRegistry()
+    registry.register(
+        WebProviderRegistration(
+            "custom",
+            ProviderCapabilities(True, False),
+            object,
+            frozenset(),
+            operation_policies={"fetch": OperationPolicy()},
+        )
+    )
+    with pytest.raises(ConfigFailure, match="extra_body"):
+        resolve_web_provider_config(
+            {"web_providers": {"custom": {"extra_body": {"fetch": {}}}}}, registry, {}
+        )
+
+
+def test_validate_options_against_all_eligible_credential_transports() -> None:
+    seen: list[str] = []
+
+    def validate(fields: NativeOptions, kind: str) -> None:
+        seen.append(kind)
+        if kind == "guest" and "feature" in fields:
+            raise OptionError("Unsupported feature")
+
+    registry = ProviderRegistry()
+    registry.register(
+        WebProviderRegistration(
+            "custom",
+            ProviderCapabilities(True, False),
+            object,
+            frozenset(),
+            requires_api_key=False,
+            supports_optional_api_key=True,
+            operation_policies={"search": OperationPolicy(validate_transport=validate)},
+            transport_kind=lambda settings, authenticated: "paid" if authenticated else "guest",
+        )
+    )
+    table = {
+        "enable_search": True,
+        "credentials": [{"api_key_env": "KEY"}, {}],
+        "extra_body": {"search": {"feature": "private-marker"}},
+    }
+    with pytest.raises(ConfigFailure, match="web_providers.custom.extra_body.search"):
+        resolve_web_provider_config({"web_providers": {"custom": table}}, registry, {"KEY": "k"})
+    assert seen == ["paid", "guest"]
+
+
+async def test_invalid_defaults_stop_doctor_and_start_before_assembly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.config_file.write_text(
+        '[web_providers.tavily.extra_body.search]\nquery = "private-marker"\n'
+    )
+
+    def unexpected_build(*args: object, **kwargs: object) -> None:
+        pytest.fail("Runtime assembly must not start")
+
+    monkeypatch.setattr(Runtime, "build", unexpected_build)
+    doctor = await run_doctor(paths, environ={})
+    assert doctor.exit_code == 1
+    assert "web_providers.tavily.extra_body.search" in doctor.checks[0].message
+    assert "private-marker" not in repr(doctor)
+    assert any("directory is creatable" in check.message for check in doctor.checks)
+    with pytest.raises(ConfigFailure, match="web_providers.tavily.extra_body.search"):
+        await ForegroundDaemon(paths, environ={}).start()
+    assert not paths.socket_file.exists()

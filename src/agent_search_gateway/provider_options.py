@@ -2,9 +2,9 @@
 
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TypeAlias
+from typing import Protocol, TypeAlias, runtime_checkable
 
 NativeOptions: TypeAlias = dict[str, object]
 OptionsMap: TypeAlias = dict[str, NativeOptions]
@@ -19,6 +19,8 @@ class OperationPolicy:
     defaults: NativeOptions = field(default_factory=dict, repr=False)
     protected: tuple[tuple[str, ...], ...] = ()
     validate: Callable[[NativeOptions], None] | None = None
+    validate_transport: Callable[[NativeOptions, str], None] | None = None
+    removed_config_keys: Mapping[str, str] = field(default_factory=dict, hash=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +33,19 @@ class PreparedOptions:
 
 class OptionError(ValueError):
     """A fixed input error that never contains caller-supplied fields or values."""
+
+
+class _NamedProvider(Protocol):
+    name: str
+
+
+@runtime_checkable
+class OptionPreparer(Protocol):
+    """A logical provider can prepare native fields before acquiring a credential."""
+
+    def supports_options(self, operation: str) -> bool: ...
+
+    def prepare_options(self, operation: str, override: NativeOptions) -> PreparedOptions: ...
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -139,6 +154,23 @@ def validate_targets(options: OptionsMap, selected_names: Iterable[str]) -> None
     """Require exact selected aliases, including those with empty overrides."""
     if not set(options).issubset(selected_names):
         raise OptionError("Options target an unselected provider")
+
+
+def prepare_selected_options(
+    providers: Sequence[_NamedProvider], operation: str, options: OptionsMap | None
+) -> dict[str, PreparedOptions]:
+    """Prepare the whole selection synchronously, preserving unbound one-argument calls."""
+    overrides = options if options is not None else {}
+    validate_targets(overrides, (provider.name for provider in providers))
+    prepared = {}
+    for provider in providers:
+        if isinstance(provider, OptionPreparer) and provider.supports_options(operation):
+            prepared[provider.name] = provider.prepare_options(
+                operation, overrides.get(provider.name, {})
+            )
+        elif provider.name in overrides:
+            raise OptionError("Unsupported provider operation")
+    return prepared
 
 
 def _overlay(base: NativeOptions, updates: NativeOptions, *, disjoint: bool = False) -> None:
@@ -305,10 +337,17 @@ def resolve_options(policy: OperationPolicy, configured: object, override: objec
 
 
 def prepare_options(
-    policy: OperationPolicy, configured: object, override: object
+    policy: OperationPolicy,
+    configured: object,
+    override: object,
+    *,
+    transport_kinds: tuple[str, ...] = (),
 ) -> PreparedOptions:
     """Track explicit options even if their values equal the built-in defaults."""
     values = resolve_options(policy, configured, override)
+    if policy.validate_transport is not None:
+        for kind in transport_kinds:
+            policy.validate_transport(validate_native(values), kind)
     return PreparedOptions(values, private=bool(configured or override))
 
 

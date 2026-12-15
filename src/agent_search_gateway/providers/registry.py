@@ -25,6 +25,9 @@ class WebProviderRegistration:
     credential_override_keys: frozenset[str] = frozenset()
     operation_policies: Mapping[str, OperationPolicy] = field(default_factory=dict, hash=False)
 
+    # Classify each eligible member without passing credentials to operation validators.
+    transport_kind: Callable[[Mapping[str, object], bool], str] | None = None
+
     @property
     def credential_option_keys(self) -> frozenset[str]:
         return self.allowed_config_keys & (WEB_ENDPOINT_KEYS | self.credential_override_keys)

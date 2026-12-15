@@ -10,6 +10,7 @@ import pytest
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
@@ -36,7 +37,9 @@ from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 
 class _SearchAdapter(Protocol):
-    async def search(self, query: str) -> list[KeywordSearchHit]: ...
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]: ...
 
 
 AdapterFactory = Callable[[RecordingJsonExecutor], _SearchAdapter]

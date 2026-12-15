@@ -11,6 +11,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, URLStatus
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.request_ids import bind_request_id, current_request_id
 from agent_search_gateway.scheduler.fetch import FetchScheduler
@@ -44,7 +45,9 @@ class _ControlledFetch:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
         self.calls.append(url)
         self.entered.set()
         await self.release.wait()

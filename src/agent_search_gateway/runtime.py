@@ -504,7 +504,12 @@ class Runtime:
 
             create = partial(_web_adapter, registration)
             pool, _ = await assembly.build_pool("web", provider, create)
-            facade = PooledWebProvider(pool)
+            facade = PooledWebProvider(
+                pool,
+                policies=registration.operation_policies,
+                extra_body=provider.extra_body,
+                transport_kinds=provider.transport_kinds,
+            )
             if provider.enable_search and registration.capabilities.search:
                 search.append(facade)
             if provider.enable_fetch and registration.capabilities.fetch:
@@ -533,7 +538,11 @@ class Runtime:
                 provider,
                 cast(Callable[[ResolvedCredential, HttpExecutor], AcademicSearchProvider], create),
             )
-            search.append(PooledAcademicProvider(pool))
+            search.append(
+                PooledAcademicProvider(
+                    pool, policies=registration.operation_policies, extra_body=provider.extra_body
+                )
+            )
         return tuple(search)
 
     @staticmethod

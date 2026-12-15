@@ -25,6 +25,7 @@ from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, OAResolution, RetryPolicy, StageDecision
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import (
     AcademicSearchProvider,
     ChatMessage,
@@ -70,14 +71,18 @@ async def test_web_search_and_fetch_share_one_pool(limit: str) -> None:
         def __init__(self, account: str) -> None:
             self.account = account
 
-        async def search(self, query: str) -> list[KeywordSearchHit]:
+        async def search(
+            self, query: str, *, effective_options: PreparedOptions | None = None
+        ) -> list[KeywordSearchHit]:
             if rate is not None:
                 await rate.permit(timeout_seconds=1)
             entered.set()
             await release.wait()
             return []
 
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             return URLFetchCandidate(self.account)
 
     first, second = Web("A"), Web("B")
@@ -111,7 +116,9 @@ async def test_web_fetch_consumes_first_reservation_and_budget() -> None:
         def __init__(self, account: str) -> None:
             self.account = account
 
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             assert consume_initial_rate_budget(rate) is budget
             return URLFetchCandidate(self.account)
 

@@ -12,6 +12,7 @@ from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import FetchOutcome, LLMInvocation, RetryPolicy
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
@@ -54,7 +55,9 @@ class _ControlledFetchProvider:
         self.active = 0
         self.max_active = 0
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
         self.calls.append(url)
         self.active += 1
         self.max_active = max(self.max_active, self.active)
@@ -312,7 +315,9 @@ async def test_first_http_permit_uses_remaining_selection_budget(
         )
 
         class RacedProvider(_ControlledFetchProvider):
-            async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+            async def fetch(
+                self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+            ) -> URLFetchCandidate:
                 # Another request wins the permit after the scheduler's read-only estimate.
                 await gate.permit(timeout_seconds=0)
                 self.entered.set()
@@ -407,9 +412,11 @@ class _BudgetProvider(_ControlledFetchProvider):
         self.gate = gate
         self.budgets: list[SelectionBudget | None] = []
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
         self.budgets.append(consume_initial_rate_budget(self.gate))
-        return await super().fetch(url)
+        return await super().fetch(url, effective_options=effective_options)
 
 
 async def test_rate_and_capacity_waits_spend_one_first_attempt_budget(
@@ -466,7 +473,9 @@ async def test_zero_budget_reblocked_during_waiter_cleanup_expires_without_anoth
     failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "other failed")
 
     class FailingProvider(_ControlledFetchProvider):
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             raise failure
 
     scheduler = _scheduler([limited, FailingProvider("other")], capacities, clock, rates)

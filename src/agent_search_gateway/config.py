@@ -14,6 +14,13 @@ from urllib.parse import urlsplit
 from .errors import ConfigFailure, ErrorCode
 from .models import AgentInvocation, LLMInvocation, RetryPolicy
 from .observability import SecretValue
+from .provider_options import (
+    NativeOptions,
+    OptionError,
+    prepare_options,
+    resolve_options,
+    validate_native,
+)
 from .providers.academic.registry import (
     AcademicProviderRegistration,
     AcademicProviderRegistry,
@@ -24,12 +31,21 @@ from .providers.academic.registry import (
 from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry, WebProviderRegistration
 
 _WEB_PROVIDER_KEYS = frozenset(
-    {"use_proxy", "enable_search", "enable_fetch", "credentials", "credential_strategy"}
+    {
+        "use_proxy",
+        "enable_search",
+        "enable_fetch",
+        "credentials",
+        "credential_strategy",
+        "extra_body",
+    }
 )
 _WEB_CREDENTIAL_KEYS = frozenset(
     {"api_key_env", "max_concurrency", "rate_limits", "min_interval_seconds"}
 )
-_ACADEMIC_SHARED_KEYS = frozenset({"use_proxy", "enabled", "credentials", "credential_strategy"})
+_ACADEMIC_SHARED_KEYS = frozenset(
+    {"use_proxy", "enabled", "credentials", "credential_strategy", "extra_body"}
+)
 _ACADEMIC_CREDENTIAL_KEYS = _WEB_CREDENTIAL_KEYS | {"contact_email_env"}
 _ACADEMIC_LEGACY_KEYS = _ACADEMIC_CREDENTIAL_KEYS | {"api_url", "default_max_concurrency"}
 _ACADEMIC_RESERVED_OPTIONS = frozenset({"executor", "api_key", "contact_email", "name"})
@@ -125,6 +141,8 @@ class ResolvedWebProviderConfig:
     credentials: tuple[ResolvedCredential, ...]
     credential_strategy: CredentialStrategy = "round_robin"
     use_proxy: bool = True
+    transport_kinds: tuple[str, ...] = field(default=(), repr=False)
+    extra_body: Mapping[str, NativeOptions] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +254,8 @@ def _resolve_web_credentials(
         member_label = f"{label}[{index}]"
         member = _require_mapping(raw_member, member_label)
         overrides = {key: value for key, value in member.items() if key not in _WEB_CREDENTIAL_KEYS}
+        if "extra_body" in member:
+            raise _config_error("Web credentials cannot set extra_body")
         if registration and set(overrides) - registration.credential_option_keys:
             raise _config_error(f"{member_label} contains an unknown credential option")
         capacity, rate_policy = _resolve_credential_limits(member, member_label)
@@ -270,6 +290,66 @@ def _resolve_web_credentials(
     return tuple(credentials)
 
 
+def _resolve_extra_body(
+    table: Mapping[str, object],
+    label: str,
+    registration: WebProviderRegistration | AcademicProviderRegistration | OAResolverRegistration,
+) -> Mapping[str, NativeOptions]:
+    policies = registration.operation_policies
+    for operation, policy in policies.items():
+        for old, replacement in policy.removed_config_keys.items():
+            if old in table:
+                raise _config_error(
+                    f"{label}.{old} was removed. "
+                    f"Move it to {label}.extra_body.{operation}.{replacement}."
+                )
+    if "extra_body" not in table:
+        return {}
+    path = f"{label}.extra_body"
+    raw = _require_mapping(table["extra_body"], path)
+    if isinstance(registration, WebProviderRegistration):
+        supported = set()
+        if registration.capabilities.search:
+            supported.add("search")
+        if registration.capabilities.fetch:
+            supported.add("fetch")
+    elif isinstance(registration, AcademicProviderRegistration):
+        supported = {"search"}
+    else:
+        supported = {"resolve"}
+    allowed = supported.intersection(policies)
+    if not allowed or set(raw) - allowed:
+        raise _config_error(f"{path} contains an unsupported operation")
+    configured = {}
+    for operation, fields in raw.items():
+        try:
+            configured[operation] = validate_native(fields)
+            resolve_options(policies[operation], configured[operation], {})
+        except OptionError:
+            raise _config_error(f"Invalid provider options at {path}.{operation}") from None
+    return MappingProxyType(configured)
+
+
+def _web_transport_kinds(
+    registration: WebProviderRegistration,
+    credentials: tuple[ResolvedCredential, ...],
+    extra_body: Mapping[str, NativeOptions],
+) -> tuple[str, ...]:
+    classify = registration.transport_kind
+    if classify is None:
+        return ()
+    kinds = tuple(classify(member.options, member.api_key is not None) for member in credentials)
+    for operation, policy in registration.operation_policies.items():
+        if policy.validate_transport is None:
+            continue
+        try:
+            prepare_options(policy, extra_body.get(operation, {}), {}, transport_kinds=kinds)
+        except OptionError:
+            path = f"web_providers.{registration.name}.extra_body.{operation}"
+            raise _config_error(f"Invalid provider options at {path}") from None
+    return kinds
+
+
 def _resolve_one_web_provider(
     name: str,
     table: Mapping[str, object],
@@ -286,25 +366,35 @@ def _resolve_one_web_provider(
     enabled = enable_search or enable_fetch
     options = {key: value for key, value in table.items() if key not in _WEB_PROVIDER_KEYS}
     registration = registry.get(name)
+    extra_body: Mapping[str, NativeOptions] = {}
     if registration is not None:
+        extra_body = _resolve_extra_body(table, label, registration)
         _validate_options(registration, options)
         if enable_search and not registration.capabilities.search:
             raise _config_error(f"web provider {name} does not support search")
         if enable_fetch and not registration.capabilities.fetch:
             raise _config_error(f"web provider {name} does not support fetch")
     elif enabled:
-        raise _config_error(f"unknown enabled web provider: {name}")
+        raise _config_error("unknown enabled web provider")
+    elif "extra_body" in table:
+        raise _config_error("Unknown web provider cannot set extra_body")
 
+    strategy = _resolve_credential_strategy(table, label)
+    credentials = _resolve_web_credentials(
+        name, table, registration, options, environ, enabled=enabled
+    )
     return ResolvedWebProviderConfig(
         name=name,
         enable_search=enable_search,
         enable_fetch=enable_fetch,
         options=MappingProxyType(options),
-        credential_strategy=_resolve_credential_strategy(table, label),
-        credentials=_resolve_web_credentials(
-            name, table, registration, options, environ, enabled=enabled
-        ),
+        credential_strategy=strategy,
+        credentials=credentials,
         use_proxy=use_proxy,
+        transport_kinds=(
+            _web_transport_kinds(registration, credentials, extra_body) if registration else ()
+        ),
+        extra_body=extra_body,
     )
 
 
@@ -341,6 +431,7 @@ class ResolvedAcademicProviderConfig:
     credentials: tuple[ResolvedCredential, ...]
     credential_strategy: CredentialStrategy = "round_robin"
     use_proxy: bool = True
+    extra_body: Mapping[str, NativeOptions] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,6 +446,7 @@ class ResolvedOAResolverConfig:
     credentials: tuple[ResolvedCredential, ...]
     credential_strategy: CredentialStrategy = "round_robin"
     use_proxy: bool = True
+    extra_body: Mapping[str, NativeOptions] = field(default_factory=dict, repr=False)
 
 
 def _enabled(table: Mapping[str, object], label: str) -> bool:
@@ -498,20 +590,28 @@ def _resolve_academic_entry(
     registration: AcademicProviderRegistration | OAResolverRegistration,
     environ: Mapping[str, str],
     label: str,
-) -> tuple[bool, bool, dict[str, object], tuple[ResolvedCredential, ...], CredentialStrategy]:
+) -> tuple[
+    bool,
+    bool,
+    dict[str, object],
+    tuple[ResolvedCredential, ...],
+    CredentialStrategy,
+    Mapping[str, NativeOptions],
+]:
     for key in table:
         if key in _ACADEMIC_LEGACY_KEYS:
             raise _config_error(f"{label}.{key} was removed; move it into credentials")
     enabled = _enabled(table, label)
     use_proxy = _resolve_use_proxy(table, label)
     strategy = _resolve_credential_strategy(table, label)
+    extra_body = _resolve_extra_body(table, label, registration)
     raw_options = {key: value for key, value in table.items() if key not in _ACADEMIC_SHARED_KEYS}
     options = dict(raw_options)
     _validate_academic_options(registration.name, registration, options, label=label)
     credentials = _resolve_academic_credentials(
         table, registration, raw_options, environ, label=label, enabled=enabled
     )
-    return enabled, use_proxy, options, credentials, strategy
+    return enabled, use_proxy, options, credentials, strategy, extra_body
 
 
 def _reject_academic_default_limit(group: Mapping[str, object], label: str) -> None:
@@ -534,8 +634,8 @@ def resolve_academic_provider_config(
         table = _require_mapping(raw_value, label)
         registration = registry.get(name)
         if registration is None:
-            raise _config_error(f"unknown academic provider: {name}")
-        enabled, use_proxy, options, credentials, strategy = _resolve_academic_entry(
+            raise _config_error("unknown academic provider")
+        enabled, use_proxy, options, credentials, strategy, extra_body = _resolve_academic_entry(
             table, registration, environ, label
         )
         providers.append(
@@ -546,6 +646,7 @@ def resolve_academic_provider_config(
                 credentials=credentials,
                 credential_strategy=strategy,
                 use_proxy=use_proxy,
+                extra_body=extra_body,
             )
         )
     return ResolvedAcademicProviderGroup(tuple(providers))
@@ -564,8 +665,8 @@ def resolve_oa_resolver_config(
         table = _require_mapping(raw_value, label)
         registration = registry.get(name)
         if registration is None:
-            raise _config_error(f"unknown OA resolver: {name}")
-        enabled, use_proxy, options, credentials, strategy = _resolve_academic_entry(
+            raise _config_error("unknown OA resolver")
+        enabled, use_proxy, options, credentials, strategy, extra_body = _resolve_academic_entry(
             table, registration, environ, label
         )
         if not enabled:
@@ -578,6 +679,7 @@ def resolve_oa_resolver_config(
             credentials=credentials,
             credential_strategy=strategy,
             use_proxy=use_proxy,
+            extra_body=extra_body,
         )
     return resolved
 
@@ -1060,5 +1162,7 @@ def load_toml(path: Path) -> dict[str, object]:
     try:
         with path.open("rb") as handle:
             return tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise _config_error(f"failed to load config: {exc}") from exc
+    except (OSError, ValueError, RecursionError):
+        # Parser exceptions may include raw TOML or invalid UTF-8 bytes.
+        pass
+    raise _config_error("failed to load config")

@@ -13,6 +13,7 @@ from ..url_normalization import NormalizedURL
 if TYPE_CHECKING:
     from ..credential_pool import CredentialReservation
     from ..input_limits import PreparedInput
+    from ..provider_options import PreparedOptions
     from ..rate_limit import SelectionBudget
 
 ChatMessage = Mapping[str, str]
@@ -65,14 +66,18 @@ class ProviderCapabilities:
 class KeywordSearchProvider(Protocol):
     name: str
 
-    async def search(self, query: str) -> list[KeywordSearchHit]: ...
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]: ...
 
 
 @runtime_checkable
 class URLFetchProvider(Protocol):
     name: str
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate: ...
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate: ...
 
 
 WebAdapter = KeywordSearchProvider | URLFetchProvider
@@ -84,7 +89,12 @@ class ReservableFetchProvider(URLFetchProvider, Protocol):
     async def wait_fetch_available(self, budget: SelectionBudget) -> None: ...
 
     async def fetch_reserved(
-        self, url: NormalizedURL, first: CredentialReservation[WebAdapter], budget: SelectionBudget
+        self,
+        url: NormalizedURL,
+        first: CredentialReservation[WebAdapter],
+        budget: SelectionBudget,
+        *,
+        effective_options: PreparedOptions | None = None,
     ) -> URLFetchCandidate: ...
 
 
@@ -92,7 +102,9 @@ class ReservableFetchProvider(URLFetchProvider, Protocol):
 class AcademicSearchProvider(Protocol):
     name: str
 
-    async def search(self, query: str) -> list[PaperSearchHit]: ...
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]: ...
 
 
 @runtime_checkable

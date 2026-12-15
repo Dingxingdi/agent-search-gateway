@@ -10,6 +10,7 @@ from agent_search_gateway.credential_pool import CredentialMember, CredentialPoo
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
@@ -444,7 +445,9 @@ async def test_fetch_cancellation_records_one_terminal_and_never_falls_back(phas
     entered = asyncio.Event()
 
     class BlockingProvider(FakeURLFetchProvider):
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             if phase == "adapter":
                 entered.set()
                 await asyncio.Event().wait()
@@ -549,12 +552,16 @@ async def test_other_providers_fetch_and_judge_do_not_spend_a_blocked_candidates
     failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "other failed")
 
     class LaterReady(FakeURLFetchProvider):
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             budgets.append(consume_initial_rate_budget(gate))
-            return await super().fetch(url)
+            return await super().fetch(url, effective_options=effective_options)
 
     class Other(FakeURLFetchProvider):
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             if phase == "provider":
                 await clock.advance_to(0.8)
                 raise failure

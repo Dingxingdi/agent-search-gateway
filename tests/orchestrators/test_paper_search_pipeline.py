@@ -9,6 +9,7 @@ from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import OAResolution
 from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import PaperSearchHit
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
@@ -202,7 +203,9 @@ class ControlledProvider:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
         self.started.set()
         await self.release.wait()
         return [self.hit]
