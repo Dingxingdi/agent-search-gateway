@@ -8,6 +8,8 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [7.2.0] - 2026-12-15
+
 ### Added
 
 - Add PyPI Trusted Publishing to tagged releases with verified wheel/sdist identities for compatible partial retries. Document PyPI, Git-tag and checkout installation, optional MCP support, upgrades, uninstall, and version-matched configuration templates (#41).
