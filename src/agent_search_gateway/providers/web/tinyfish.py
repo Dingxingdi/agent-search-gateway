@@ -4,12 +4,11 @@ import logging
 from collections.abc import Mapping
 from urllib.parse import urlencode
 
-import httpx
-
 from ...observability import SecretValue
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import safe_diagnostic_fields
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     failure,
@@ -24,9 +23,9 @@ from .common import (
 )
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
@@ -84,7 +83,7 @@ class TinyFishAdapter:
         return parse_fetch_with_diagnostics(payload, lambda value: self._parse_fetch(value, url))
 
     def _fetch_response_diagnostics(
-        self, response: httpx.Response, url: NormalizedURL
+        self, response: ResponseContext[object], url: NormalizedURL
     ) -> Mapping[str, object]:
         return fetch_response_diagnostics(response, lambda value: self._parse_fetch(value, url))
 

@@ -5,14 +5,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 
-import httpx
-
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
 from ...url_normalization import normalize_url
 from ..contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts, diagnostic_fields_from_failure, safe_failure_reason
 from ..http import ProviderResponseFailure
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -26,12 +25,12 @@ from .common import (
 )
 
 
-def _response_diagnostics(response: httpx.Response) -> dict[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object]:
     """Preserve known QPS errors while the HTTP executor handles Retry-After."""
     if response.status_code != 429:
         return {}
     try:
-        payload = response.json()
+        payload = response.payload
     except (ValueError, RecursionError):
         return {}
     if isinstance(payload, dict) and payload.get("code") == "RATE_LIMIT_SEARCH_QPS":
@@ -124,12 +123,12 @@ class BaiduQianfanAdapter:
         return require_object(payload, self.name, stage, "response")
 
     def _inspect_response(
-        self, stage: str, response: httpx.Response
+        self, stage: str, response: ResponseContext[object]
     ) -> ProviderResponseFailure | None:
         if response.status_code not in (200, 429):
             return None
         try:
-            payload = response.json()
+            payload = response.payload
         except (ValueError, RecursionError):
             return None
         if not isinstance(payload, dict) or "code" not in payload:

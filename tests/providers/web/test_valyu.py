@@ -16,6 +16,7 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import valyu
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
@@ -247,7 +248,7 @@ async def test_search_diagnostic_exception_preserves_success_or_cancellation(
 ) -> None:
     cancellation = asyncio.CancelledError()
 
-    def unavailable(response: httpx.Response) -> dict[str, object]:
+    def unavailable(response: ResponseContext[object]) -> dict[str, object]:
         if cancelled:
             raise cancellation
         raise ValueError("diagnostic unavailable")

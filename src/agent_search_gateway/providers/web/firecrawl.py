@@ -3,13 +3,12 @@
 import logging
 from collections.abc import Mapping, Sequence
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -58,9 +57,9 @@ def _page_body(
     return URLFetchCandidate(raw_content=raw, content=markdown)
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if not isinstance(payload, dict):
@@ -174,9 +173,11 @@ class FirecrawlAdapter:
         )
         return self._parse_fetch(payload)
 
-    def _fetch_response_diagnostics(self, response: httpx.Response) -> Mapping[str, object]:
+    def _fetch_response_diagnostics(
+        self, response: ResponseContext[object]
+    ) -> Mapping[str, object]:
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return {"category": "decode", "semantic_result": "unknown"}
         try:

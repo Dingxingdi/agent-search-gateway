@@ -15,6 +15,7 @@ from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.response_decoding import json_decode_calls
 
 
 def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[dict[str, object]]:
@@ -190,7 +191,18 @@ async def test_brightdata_invalid_organic_reports_invalid_envelope(
     assert not _events(caplog, "provider_candidates_summary")
 
 
-async def test_brightdata_search_uses_serp_zone_and_maps_organic_results() -> None:
+_ORIGINS = [
+    "https://ub.api.brightdata.com",
+    "https://api.brightdata.com",
+    "https://custom.example.test:8443",
+]
+
+
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("suffix", ["", "/"])
+async def test_brightdata_search_uses_serp_zone_and_maps_organic_results(
+    origin: str, suffix: str
+) -> None:
     executor = RecordingHttpExecutor(
         json_responses=[
             {
@@ -208,7 +220,7 @@ async def test_brightdata_search_uses_serp_zone_and_maps_organic_results() -> No
     )
     adapter = BrightDataAdapter(
         name="brightdata",
-        api_url="https://api.brightdata.test/",
+        api_url=origin + suffix,
         search_zone="serp-zone",
         fetch_zone="fetch-zone",
         secret=SecretValue("secret"),
@@ -221,7 +233,7 @@ async def test_brightdata_search_uses_serp_zone_and_maps_organic_results() -> No
 
     request = executor.requests[0]
     assert request.method == "POST"
-    assert request.url == "https://api.brightdata.test/request"
+    assert request.url == f"{origin}/request"
     assert request.stage == "search"
     assert request.headers == {"Authorization": "Bearer secret"}
     assert isinstance(request.json_body, dict)
@@ -235,11 +247,15 @@ async def test_brightdata_search_uses_serp_zone_and_maps_organic_results() -> No
     assert params == {"q": ["hello world & docs"], "brd_json": ["1"]}
 
 
-async def test_brightdata_fetch_uses_fetch_zone_and_returns_markdown_text() -> None:
+@pytest.mark.parametrize("origin", _ORIGINS)
+@pytest.mark.parametrize("suffix", ["", "/"])
+async def test_brightdata_fetch_uses_fetch_zone_and_returns_markdown_text(
+    origin: str, suffix: str
+) -> None:
     executor = RecordingHttpExecutor(text_responses=["# fetched\nbody"])
     adapter = BrightDataAdapter(
         name="brightdata",
-        api_url="https://api.brightdata.test",
+        api_url=origin + suffix,
         search_zone="serp-zone",
         fetch_zone="fetch-zone",
         secret=SecretValue("secret"),
@@ -251,7 +267,7 @@ async def test_brightdata_fetch_uses_fetch_zone_and_returns_markdown_text() -> N
 
     request = executor.requests[0]
     assert request.method == "POST"
-    assert request.url == "https://api.brightdata.test/request"
+    assert request.url == f"{origin}/request"
     assert request.stage == "fetch"
     assert request.headers == {"Authorization": "Bearer secret"}
     assert request.json_body == {
@@ -946,9 +962,10 @@ async def test_brightdata_search_classifies_masked_captcha_before_json_decode() 
             logger=logger,
             sleep=sleep,
         )
-        with pytest.raises(ProviderResponseFailure) as caught:
+        with json_decode_calls() as calls, pytest.raises(ProviderResponseFailure) as caught:
             await _brightdata_adapter(executor).search("query")
 
+    assert calls == []
     failure = caught.value
     assert failure.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert failure.status_code == 200
@@ -1094,14 +1111,21 @@ async def test_brightdata_status_only_http_failure_preserves_generic_retries(
         (200, {"x-brd-status-code": "599"}, "missing", 599),
     ],
 )
+@pytest.mark.parametrize("malformed", [True, False])
 async def test_brightdata_terminal_header_failures_do_not_retry(
-    outer_status: int, headers: dict[str, str], safe_code: str, inner_status: int | None
+    malformed: bool,
+    outer_status: int,
+    headers: dict[str, str],
+    safe_code: str,
+    inner_status: int | None,
 ) -> None:
     requests: list[httpx.Request] = []
     sleeps: list[float] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if malformed:
+            return httpx.Response(outer_status, headers=headers, text="invalid")
         return httpx.Response(outer_status, headers=headers, json={"organic": []})
 
     async def sleep(delay: float) -> None:
@@ -1114,10 +1138,12 @@ async def test_brightdata_terminal_header_failures_do_not_retry(
             provider_name="brightdata",
             sleep=sleep,
         )
-        with pytest.raises(ProviderResponseFailure) as caught:
+        with json_decode_calls() as calls, pytest.raises(ProviderResponseFailure) as caught:
             await _brightdata_adapter(executor).search("query")
 
+    assert [raw.status_code for raw in calls] == [outer_status]
     failure = caught.value
+    assert failure.diagnostics["category"] == "provider_response"
     assert failure.status_code == outer_status
     assert failure.retryable is False
     assert failure.diagnostics["brightdata_error_code"] == safe_code
@@ -1237,13 +1263,15 @@ async def test_brightdata_without_header_failure_preserves_decode_errors(
 
 
 async def test_brightdata_fetch_does_not_inherit_search_header_inspection() -> None:
+    from tests.support.response_decoding import wire_decode_counts
+
     requests: list[httpx.Request] = []
+    search = httpx.Response(200, json={"organic": []})
+    fetch = httpx.Response(200, headers=_CAPTCHA_HEADERS, text="# fetched\nbody")
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        if len(requests) == 1:
-            return httpx.Response(200, json={"organic": []})
-        return httpx.Response(200, headers=_CAPTCHA_HEADERS, text="# fetched\nbody")
+        return search if len(requests) == 1 else fetch
 
     async def no_retry(_delay: float) -> None:
         pytest.fail("Fetch must not inherit Search header retries")
@@ -1255,12 +1283,22 @@ async def test_brightdata_fetch_does_not_inherit_search_header_inspection() -> N
             provider_name="brightdata",
             sleep=no_retry,
         )
-        adapter = _brightdata_adapter(executor)
-        assert await adapter.search("query") == []
-        assert await adapter.fetch(normalize_url("https://example.com")) == URLFetchCandidate(
-            "# fetched\nbody", "# fetched\nbody"
+        adapter = BrightDataAdapter(
+            name="brightdata",
+            api_url="https://ub.api.brightdata.com",
+            search_zone="serp-zone",
+            fetch_zone="fetch-zone",
+            secret=SecretValue("test-credential"),
+            http_executor=executor,
         )
+        with wire_decode_counts(search, fetch) as counts:
+            assert await adapter.search("query") == []
+            assert await adapter.fetch(normalize_url("https://example.com")) == URLFetchCandidate(
+                "# fetched\nbody", "# fetched\nbody"
+            )
+    assert counts == [1, 0]
     assert len(requests) == 2
+    assert all(str(request.url) == "https://ub.api.brightdata.com/request" for request in requests)
 
 
 @pytest.mark.parametrize(

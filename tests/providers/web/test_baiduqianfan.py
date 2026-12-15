@@ -13,6 +13,7 @@ from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from tests.support.http import RecordingJsonExecutor
+from tests.support.response_decoding import wire_decode_counts
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/baiduqianfan"
 _WEB = "/v2/ai_search/web_search"
@@ -27,10 +28,14 @@ async def test_baiduqianfan_search_posts_both_official_payloads() -> None:
     query = "search protocol"
     requests: list[httpx.Request] = []
 
+    responses = {
+        _WEB: httpx.Response(200, json=_fixture("web_success.json")),
+        _AGENTIC: httpx.Response(200, json=_fixture("agentic_success.json")),
+    }
+
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        fixtures = {_WEB: "web_success.json", _AGENTIC: "agentic_success.json"}
-        return httpx.Response(200, json=_fixture(fixtures[request.url.path]))
+        return responses[request.url.path]
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = BaiduQianfanAdapter(
@@ -40,7 +45,8 @@ async def test_baiduqianfan_search_posts_both_official_payloads() -> None:
                 client, RetryPolicy(1, 0, 0, 5), provider_name="baiduqianfan"
             ),
         )
-        hits = await adapter.search(query)
+        with wire_decode_counts(*responses.values()) as counts:
+            hits = await adapter.search(query)
 
     assert len(requests) == 2
     assert all(request.method == "POST" for request in requests)
@@ -68,6 +74,7 @@ async def test_baiduqianfan_search_posts_both_official_payloads() -> None:
             raw_content="Original page text.",
         ),
     ]
+    assert counts == [1, 1]
 
 
 async def test_baiduqianfan_appends_both_paths_to_configured_base() -> None:

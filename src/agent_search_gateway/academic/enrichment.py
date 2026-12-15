@@ -6,6 +6,7 @@ import asyncio
 import logging
 from dataclasses import replace
 
+from ..concurrency import join_cleanup
 from ..errors import ExecutionFailure, ProtocolFailure
 from ..models import OAResolution, PaperRecord
 from ..observability import log_event
@@ -15,6 +16,7 @@ from ..providers.diagnostics import (
     diagnostic_fields_from_failure,
     safe_failure_reason,
 )
+from .normalization import normalize_doi
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,72 +29,119 @@ async def enrich_paper_records(
 
     if resolver is None:
         return list(records)
-    cache: dict[str, OAResolution | None] = {}
-    enriched: list[PaperRecord] = []
-    for record in records:
-        doi = record.identifiers.doi
-        if not doi:
-            enriched.append(record)
-            continue
-        if doi not in cache:
-            try:
-                log_event(
-                    _LOGGER,
-                    logging.DEBUG,
-                    "provider_started",
-                    provider=resolver.name,
-                    stage="oa_resolve",
-                )
-                cache[doi] = await resolver.resolve(doi)
-                log_event(
-                    _LOGGER,
-                    logging.DEBUG,
-                    "provider_completed",
-                    provider=resolver.name,
-                    stage="oa_resolve",
-                    outcome="no_match" if cache[doi] is None else "resolved",
-                )
-            except asyncio.CancelledError:
-                log_event(
-                    _LOGGER,
-                    logging.DEBUG,
-                    "provider_failed",
-                    provider=resolver.name,
-                    stage="oa_resolve",
-                    category="cancelled",
-                    reason="cancelled",
-                    error_type="CancelledError",
-                )
+    keys = [_eligible_doi(record) for record in records]
+    unique = dict.fromkeys(key for key in keys if key is not None)
+    if not unique:
+        return list(records)
+
+    tasks: list[asyncio.Task[OAResolution | None]] = []
+    batch = None
+    cancelled = False
+    try:
+        for doi in unique:
+            tasks.append(asyncio.create_task(_lookup(resolver, doi)))
+        batch = asyncio.gather(*tasks)
+        # Only this owner should cancel children, once, even during repeated cancellation.
+        outcomes = await asyncio.shield(batch)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        try:
+            await join_cleanup(asyncio.create_task(_settle(tasks, batch)))
+        except asyncio.CancelledError:
+            # Preserve the initiating cancellation, including one raised by a resolver.
+            if not cancelled:
                 raise
-            except Exception as exc:
-                log_event(
-                    _LOGGER,
-                    logging.DEBUG,
-                    "provider_failed",
-                    provider=resolver.name,
-                    stage="oa_resolve",
-                    category=_failure_category(exc),
-                    reason=(
-                        "rate_limit_wait_timeout"
-                        if safe_failure_reason(exc) == "rate_limit_wait_timeout"
-                        else "resolver_failed"
-                    ),
-                    error_type=type(exc).__name__,
-                    exc_info=False,
-                    **diagnostic_fields_from_failure(exc),
-                )
-                log_event(
-                    _LOGGER,
-                    logging.DEBUG,
-                    "paper_enrichment_failed",
-                    resolver=resolver.name,
-                    stage="oa_resolve",
-                    error_type=type(exc).__name__,
-                )
-                cache[doi] = None
-        resolution = cache[doi]
-        enriched.append(_apply_resolution(record, resolution))
-    return enriched
+
+    resolutions = dict(zip(unique, outcomes, strict=True))
+    return [
+        _apply_resolution(record, resolutions[key]) if key is not None else record
+        for record, key in zip(records, keys, strict=True)
+    ]
+
+
+def _eligible_doi(record: PaperRecord) -> str | None:
+    if (
+        record.pdf_url is None
+        or record.is_open_access is None
+        or not record.oa_status
+        or not record.license
+    ):
+        return normalize_doi(record.identifiers.doi)
+    return None
+
+
+async def _settle(
+    tasks: list[asyncio.Task[OAResolution | None]],
+    batch: asyncio.Future[list[OAResolution | None]] | None,
+) -> None:
+    await asyncio.gather(*tasks, return_exceptions=True)
+    if batch is not None:
+        # The shielded gather may have failed after its owner was cancelled.
+        await asyncio.gather(batch, return_exceptions=True)
+
+
+async def _lookup(resolver: OAResolver, doi: str) -> OAResolution | None:
+    try:
+        log_event(
+            _LOGGER,
+            logging.DEBUG,
+            "provider_started",
+            provider=resolver.name,
+            stage="oa_resolve",
+        )
+        resolution = await resolver.resolve(doi)
+        log_event(
+            _LOGGER,
+            logging.DEBUG,
+            "provider_completed",
+            provider=resolver.name,
+            stage="oa_resolve",
+            outcome="no_match" if resolution is None else "resolved",
+        )
+    except asyncio.CancelledError:
+        log_event(
+            _LOGGER,
+            logging.DEBUG,
+            "provider_failed",
+            provider=resolver.name,
+            stage="oa_resolve",
+            category="cancelled",
+            reason="cancelled",
+            error_type="CancelledError",
+        )
+        raise
+    except Exception as exc:
+        log_event(
+            _LOGGER,
+            logging.DEBUG,
+            "provider_failed",
+            provider=resolver.name,
+            stage="oa_resolve",
+            category=_failure_category(exc),
+            reason=(
+                "rate_limit_wait_timeout"
+                if safe_failure_reason(exc) == "rate_limit_wait_timeout"
+                else "resolver_failed"
+            ),
+            error_type=type(exc).__name__,
+            exc_info=False,
+            **diagnostic_fields_from_failure(exc),
+        )
+        log_event(
+            _LOGGER,
+            logging.DEBUG,
+            "paper_enrichment_failed",
+            resolver=resolver.name,
+            stage="oa_resolve",
+            error_type=type(exc).__name__,
+        )
+        return None
+    return resolution
 
 
 def _failure_category(exc: BaseException) -> object:

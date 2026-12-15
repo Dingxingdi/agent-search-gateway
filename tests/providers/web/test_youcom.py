@@ -4,6 +4,7 @@ import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -17,9 +18,12 @@ from agent_search_gateway.providers.http import (
     HttpStatusFailure,
     ProviderResponseFailure,
 )
+from agent_search_gateway.providers.web import youcom
+from agent_search_gateway.providers.web._youcom_mcp import decode_tool_response
 from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
+from tests.support.response_decoding import json_decode_calls
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "youcom"
@@ -1095,13 +1099,19 @@ async def _assert_mcp_failure(
         return response
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(failure_type) as caught:
+        with (
+            patch.object(youcom, "decode_tool_response", wraps=decode_tool_response) as decode,
+            json_decode_calls() as calls,
+            pytest.raises(failure_type) as caught,
+        ):
             adapter = _mcp_adapter(client, attempts=3)
             if stage == "search":
                 await adapter.search("PRIVATE_QUERY")
             else:
                 await adapter.fetch(normalize_url("https://example.test/PRIVATE_PAGE"))
+    assert calls == []
     assert len(responses) == 1
+    assert decode.call_count == int(responses[0].is_success)
     assert f"youcom/{stage}" in caught.value.message
     assert "PRIVATE_" not in repr((caught.value, caught.value.diagnostics))
     diagnostic, _ = assert_safe_response_diagnostic(caplog, "error")

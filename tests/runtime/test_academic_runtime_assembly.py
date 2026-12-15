@@ -1,11 +1,15 @@
 import asyncio
 import json
+import logging
+from functools import partial
 from pathlib import Path
 
 import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.credential_pool import CredentialPool
+from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -15,9 +19,14 @@ from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import Runtime
-from tests.runtime.conftest import configured_capacity
-from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient
+from agent_search_gateway.url_normalization import normalize_url
+from tests.runtime.conftest import configured_capacity, only_member
+from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient, _environment
+from tests.support.agent_cli import write_fake_cli
+from tests.support.agent_search import paper_markdown, web_markdown
+from tests.support.controlled import ManualClock
 
 
 async def test_runtime_instantiates_only_enabled_academic_providers_in_configured_order(
@@ -78,7 +87,8 @@ async def test_runtime_instantiates_only_enabled_academic_providers_in_configure
         runtime.search_orchestrator._paper_aggregator
         is runtime.paper_search_orchestrator.aggregator
     )
-    assert runtime.search_orchestrator._paper_resolver is runtime.paper_search_orchestrator.resolver
+    assert runtime.search_orchestrator._paper_resolver is None
+    assert runtime.paper_search_orchestrator.resolver is None
     assert runtime.search_orchestrator._store is runtime.paper_search_orchestrator.store
 
     await runtime.aclose()
@@ -242,9 +252,10 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(tmp_path: Path)
     try:
         (provider,) = runtime.academic_search_providers
         assert runtime.oa_resolver is not None
-        for _ in range(2):
+        for doi in ("10.1234/example", "10.1234/another"):
             assert await provider.search("test query") == []
-            assert await runtime.oa_resolver.resolve("10.1234/example") is None
+            assert await runtime.oa_resolver.resolve(doi) is None
+        assert await runtime.oa_resolver.resolve("10.1234/example") is None
         assert [r.url.host for r in requests] == [
             "crossref-0.test",
             "oa-0.test",
@@ -257,5 +268,328 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(tmp_path: Path)
             env["SECOND"],
             env["SECOND"],
         ]
+    finally:
+        await runtime.aclose()
+
+
+async def build_oa_runtime(
+    paths: RuntimePaths,
+    transport: httpx.MockTransport,
+    *,
+    credentials: list[dict[str, object]],
+    command: Path | None = None,
+) -> Runtime:
+    raw = _config()
+    raw["web_providers"] = {}
+    raw["academic_providers"] = {
+        "openalex": {"enabled": True, "credentials": [{"api_key_env": "ENV_A"}]}
+    }
+    raw["oa_resolvers"] = {
+        "unpaywall": {
+            "enabled": True,
+            "credentials": [
+                {"contact_email_env": "CONTACT", **credential} for credential in credentials
+            ],
+        }
+    }
+    raw["retry"] = {"max_attempts": 2, "request_timeout_seconds": 3}
+    if command is not None:
+        raw["agent_providers"] = {"local": {"harness": "antigravity", "command": str(command)}}
+        raw["search_agent"] = {"providers": [{"provider": "local"}]}
+    config = resolve_config(
+        raw,
+        build_default_registry(),
+        {**_environment(), "CONTACT": "fixture@example.test"},
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+    return await Runtime.build(
+        config,
+        paths,
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=transport),
+    )
+
+
+def openalex_response(*names: str) -> httpx.Response:
+    rows = []
+    for i, name in enumerate(names, 1):
+        location = {"landing_page_url": f"https://publisher.test/{name}"}
+        if name == "complete":
+            location.update(pdf_url="https://publisher.test/complete.pdf", license="original")
+        oa = {"is_oa": False, "oa_status": "closed"} if name == "complete" else {}
+        rows.append(
+            {
+                "id": f"W{i}",
+                "title": name,
+                "doi": f"10.1234/{name}",
+                "primary_location": location,
+                "open_access": oa,
+            }
+        )
+    return httpx.Response(200, json={"results": rows})
+
+
+async def test_runtime_shares_oa_results_across_paper_llm_and_agent_search(tmp_path: Path) -> None:
+    names = ("positive", "negative", "complete")
+
+    def generated_papers(host: str) -> str:
+        blocks = []
+        for name in names:
+            block = paper_markdown(
+                f"https://{host}.test/{name}",
+                doi=f"10.1234/{name}",
+                title=name,
+                pdf="https://publisher.test/complete.pdf" if name == "complete" else "",
+            )
+            if name == "complete":
+                block = block.replace(
+                    "Open Access: unknown\nOA Status:\nLicense:",
+                    "Open Access: false\nOA Status: closed\nLicense: original",
+                )
+            blocks.append(block)
+        return "\n".join(blocks)
+
+    papers = generated_papers("agent")
+    command = write_fake_cli(
+        tmp_path,
+        f'print(json.dumps({{"status": "SUCCESS", "response": {papers!r}}}))',
+    )
+    lookups: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/works":
+            return openalex_response(*names)
+        if request.url.path == "/v1/chat/completions":
+            system = json.loads(request.content)["messages"][0]["content"]
+            content = generated_papers("llm") if "## Paper" in system else web_markdown()
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+        lookups.append(request.url.path)
+        if request.url.path.endswith("/negative"):
+            return httpx.Response(404)
+        return httpx.Response(
+            200,
+            json={
+                "is_oa": True,
+                "oa_status": "gold",
+                "best_oa_location": {
+                    "url_for_landing_page": "https://oa.test/alternate",
+                    "url_for_pdf": "https://oa.test/paper.pdf",
+                    "license": "cc-by",
+                },
+            },
+        )
+
+    runtime = await build_oa_runtime(
+        RuntimePaths.from_home(tmp_path),
+        httpx.MockTransport(respond),
+        credentials=[{"api_url": "https://oa.test"}],
+        command=command,
+    )
+    try:
+        direct = await runtime.paper_search_orchestrator.paper_search("q", request_id="11111111")
+        mixed = await runtime.search_orchestrator.llm_search(
+            "q", scope="all", request_id="22222222"
+        )
+        agent = await runtime.search_orchestrator.agent_search(
+            "q", scope="paper", request_id="33333333"
+        )
+        for path, source, host in (
+            (direct, "openalex", "publisher"),
+            (mixed, "llm:secondary", "llm"),
+            (agent, "agent:local", "agent"),
+        ):
+            rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
+            if path == mixed:
+                assert rows.pop(0) == {
+                    "type": "web",
+                    "url": "https://example.test/web",
+                    "abstract": "Agent result",
+                }
+            assert [row["title"] for row in rows] == list(names)
+            for row, name in zip(rows, names, strict=True):
+                landing = f"https://{host}.test/{name}"
+                if path == mixed:
+                    assert row["type"] == "paper"
+                else:
+                    assert "type" not in row
+                assert row["sources"] == [source]
+                assert row["identifiers"]["doi"] == f"10.1234/{name}"
+                assert row["citation_counts"] == ({} if path == direct else {source: 7})
+                assert row["url"] == landing
+                assert runtime.store.get(normalize_url(landing)) is not None
+            assert [
+                (r["pdf_url"], r["is_open_access"], r["oa_status"], r["license"]) for r in rows
+            ] == [
+                ("https://oa.test/paper.pdf", True, "gold", "cc-by"),
+                (None, None, "", ""),
+                ("https://publisher.test/complete.pdf", False, "closed", "original"),
+            ]
+        assert runtime.store.get(normalize_url("https://oa.test/alternate")) is None
+        assert runtime.store.get(normalize_url("https://oa.test/paper.pdf")) is None
+        assert runtime.store.get(normalize_url("https://publisher.test/complete.pdf")) is None
+        assert sorted(lookups) == ["/10.1234/negative", "/10.1234/positive"]
+    finally:
+        await runtime.aclose()
+
+
+async def test_oa_retries_and_fallback_precede_cache_admission(tmp_path: Path) -> None:
+    sends: list[str] = []
+    recovered = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request.url.host)
+        if recovered and request.url.host == "backup.test":
+            return httpx.Response(200, json={"is_oa": False})
+        return httpx.Response(503, headers={"Retry-After": "0"})
+
+    paths = RuntimePaths.from_home(tmp_path)
+    credentials: list[dict[str, object]] = [
+        {"api_url": "https://first.test"},
+        {"api_url": "https://backup.test"},
+    ]
+    transport = httpx.MockTransport(respond)
+    runtime = await build_oa_runtime(paths, transport, credentials=credentials)
+    doi = "10.1234/retry"
+    try:
+        resolver = runtime.oa_resolver
+        assert resolver is not None
+        with pytest.raises(ExecutionFailure):
+            await resolver.resolve(doi)
+        exhausted = ["first.test"] * 2 + ["backup.test"] * 2
+        assert sends == exhausted
+        recovered = True
+        result = await resolver.resolve(doi)
+        assert result is not None and result.is_open_access is False
+        assert await resolver.resolve(doi) == result
+        successful = ["first.test"] * 2 + ["backup.test"]
+        assert sends == exhausted + successful
+    finally:
+        await runtime.aclose()
+
+    fresh = await build_oa_runtime(paths, transport, credentials=credentials)
+    try:
+        assert fresh.oa_resolver is not None
+        assert await fresh.oa_resolver.resolve(doi) == result
+        assert sends == exhausted + successful * 2
+    finally:
+        await fresh.aclose()
+
+
+@pytest.mark.parametrize("capacity", [1, None])
+async def test_oa_enrichment_obeys_configured_capacity(
+    tmp_path: Path, capacity: int | None
+) -> None:
+    names = ("one", "two", "three", "four")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+    peak = 0
+    calls = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal active, peak, calls
+        if request.url.path == "/works":
+            return openalex_response(*names)
+        active += 1
+        calls += 1
+        peak = max(peak, active)
+        if active == (capacity or len(names)):
+            entered.set()
+        try:
+            await release.wait()
+            return httpx.Response(404)
+        finally:
+            active -= 1
+
+    credential: dict[str, object] = {"rate_limits": [{"requests": 100000, "period_seconds": 86400}]}
+    if capacity is not None:
+        credential["max_concurrency"] = capacity
+    runtime = await build_oa_runtime(
+        RuntimePaths.from_home(tmp_path), httpx.MockTransport(respond), credentials=[credential]
+    )
+    try:
+        gate = only_member(runtime.oa_resolver).capacity
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(
+                runtime.paper_search_orchestrator.paper_search("q", request_id="11111111")
+            )
+            await entered.wait()
+            if capacity is None:
+                assert gate is None
+            else:
+                assert gate is not None and gate.in_use == gate.limit == capacity
+            release.set()
+        assert calls == len(names)
+        assert peak == (capacity or len(names))
+        assert active == 0
+        assert gate is None or gate.in_use == 0
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.parametrize("period", [2, 5])
+async def test_oa_cache_bypasses_selection_and_rate_budget(
+    tmp_path: Path, period: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = ManualClock()
+    waiting = asyncio.Event()
+
+    async def sleep(delay: float) -> None:
+        waiting.set()
+        await clock.sleep(delay)
+
+    monkeypatch.setattr(
+        "agent_search_gateway.runtime.CredentialPool",
+        partial(CredentialPool, monotonic=clock.monotonic, sleep=sleep),
+    )
+    monkeypatch.setattr(
+        "agent_search_gateway.runtime.make_rate_gate",
+        partial(make_rate_gate, monotonic=clock.monotonic, sleep=sleep),
+    )
+    sends: list[float] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(clock.now)
+        return httpx.Response(404)
+
+    caplog.set_level(logging.DEBUG)
+    runtime = await build_oa_runtime(
+        RuntimePaths.from_home(tmp_path),
+        httpx.MockTransport(respond),
+        credentials=[{"rate_limits": [{"requests": 1, "period_seconds": period}]}],
+    )
+    try:
+        resolver = runtime.oa_resolver
+        assert resolver is not None
+        member = only_member(resolver)
+        assert member.rate is not None and member.adapter._executor._rate_gate is member.rate
+        async with asyncio.timeout(3):
+            assert await resolver.resolve("10.1234/cached") is None
+            assert member.rate.next_available_in_seconds() == period
+            assert await resolver.resolve("10.1234/cached") is None
+            assert not waiting.is_set()
+            miss = asyncio.create_task(resolver.resolve("10.1234/miss"))
+            try:
+                await waiting.wait()
+                assert sends == [0]
+                await clock.advance_to(min(3, period))
+                if period > 3:
+                    with pytest.raises(ExecutionFailure) as caught:
+                        await miss
+                    assert caught.value.reason == "rate_limit_wait_timeout"
+                    assert sends == [0]
+                    await clock.advance_to(period)
+                    assert await resolver.resolve("10.1234/miss") is None
+                else:
+                    assert await miss is None
+            finally:
+                miss.cancel()
+                await asyncio.gather(miss, return_exceptions=True)
+        assert sends == [0, period]
+        events = [getattr(record, "gateway_event", "") for record in caplog.records]
+        assert events.count("credential_selected") == 2
+        assert events.count("rate_gate_acquired") == 2
+        assert events.count("http_attempt_completed") == 2
+        assert not clock.sleepers
     finally:
         await runtime.aclose()

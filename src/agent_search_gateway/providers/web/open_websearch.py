@@ -3,14 +3,13 @@
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import log_event
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -45,9 +44,9 @@ def _error_diagnostics(payload: dict[str, object]) -> dict[str, object]:
     )
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if isinstance(payload, dict) and payload.get("status") == "error":
@@ -188,12 +187,12 @@ class OpenWebSearchAdapter:
         return data
 
     def _inspect_response(
-        self, response: httpx.Response, stage: str
+        self, response: ResponseContext[object], stage: str
     ) -> ProviderResponseFailure | None:
         if response.status_code != 200:
             return None
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return None
         if not isinstance(payload, dict) or payload.get("status") != "error":

@@ -13,6 +13,7 @@ from typing import TypeVar, cast
 import httpx
 
 from .academic.aggregator import PaperAggregator
+from .academic.cached_resolver import CachedOAResolver
 from .concurrency import ProviderQuotaManager, join_cleanup, make_capacity_gate
 from .config import (
     LLMProviderConfig,
@@ -554,7 +555,7 @@ class Runtime:
             provider,
             cast(Callable[[ResolvedCredential, HttpExecutor], OAResolver], create),
         )
-        return PooledOAResolver(pool)
+        return CachedOAResolver(PooledOAResolver(pool))
 
     @staticmethod
     def _build_agent_runners(

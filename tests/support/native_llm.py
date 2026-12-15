@@ -25,6 +25,7 @@ from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.rate_limit import RateGate
 from tests.support.controlled import ControlledProvider
 from tests.support.logging import structured_test_logger
+from tests.support.response_decoding import wire_decode_counts
 
 _AUTH_HEADERS = {"authorization", "x-api-key", "x-goog-api-key"}
 
@@ -92,18 +93,23 @@ class NativeContract:
         )
         requests: list[httpx.Request] = []
 
+        responses = [
+            httpx.Response(200, json=self.envelope("  markdown error {}\n")) for _ in range(2)
+        ]
+
         def respond(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            return httpx.Response(200, json=self.envelope("  markdown error {}\n"))
+            return responses[len(requests) - 1]
 
         invocation = LLMInvocation("proxy", "m", options)
         async with self.client(respond, slash=slash) as client:
             prepared = client.prepare_request(invocation, messages)
-            assert await client.complete_text(invocation, messages) == "  markdown error {}\n"
-            assert (
-                await client.complete_text_prepared(invocation, messages, prepared)
-                == "  markdown error {}\n"
-            )
+            with wire_decode_counts(*responses) as counts:
+                assert await client.complete_text(invocation, messages) == "  markdown error {}\n"
+                assert (
+                    await client.complete_text_prepared(invocation, messages, prepared)
+                    == "  markdown error {}\n"
+                )
         assert len(requests) == 2
         for request in requests:
             assert request.method == "POST"
@@ -121,6 +127,7 @@ class NativeContract:
             assert json.loads(request.content) == expected
         assert [dict(message) for message in messages] == originals
         assert options == self.options
+        assert counts == [1, 1], counts
 
     @pytest.mark.parametrize(
         "first_status,nested", [(429, False), (503, False), (429, True), (401, False)]

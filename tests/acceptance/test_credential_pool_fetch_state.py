@@ -385,9 +385,10 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
             return httpx.Response(200, json={"results": [row]})
         if host.startswith("crossref-"):
             calls.append(("academic", host))
-            item = {"DOI": "10.1000/example", "title": ["Example paper"]}
+            item = {"DOI": doi, "title": ["Example paper"]}
             return httpx.Response(200, json={"message": {"items": [item]}})
         if host.startswith("oa-"):
+            assert request.url.path.endswith(doi)
             calls.append(("resolver", host))
             return httpx.Response(200, json={"is_oa": True, "oa_status": "gold"})
         member_index = host.split(".")[0].split("-")[-1]
@@ -434,11 +435,13 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
         },
     ):
         await _keyword(paths, "tavily")
-        for _ in range(2):
+        # A cache hit must not consume the next resolver credential.
+        for doi in ("10.1000/example", "10.1000/example", "10.1000/other"):
             path = _successful_path(
                 await _filtering_cli(paths, ["paper-search", "papers", "--provider", "crossref"])
             )
             paper = json.loads(path.read_text())
+            assert paper["identifiers"]["doi"] == doi
             assert (paper["sources"], paper["is_open_access"]) == (["crossref"], True)
         path = _successful_path(
             await _filtering_cli(
@@ -453,6 +456,7 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
         ("academic", "crossref-1.test"),
         ("resolver", "oa-1.test"),
         ("academic", "crossref-2.test"),
+        ("academic", "crossref-1.test"),
         ("resolver", "oa-2.test"),
         ("lookup", "chat-1.test"),
         ("judge", "chat-2.test"),

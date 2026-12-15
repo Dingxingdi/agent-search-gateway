@@ -5,13 +5,12 @@ import re
 from collections.abc import Callable, Mapping
 from urllib.parse import urlsplit
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...url_normalization import NormalizedURL
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -45,9 +44,9 @@ def _error_diagnostics(payload: object) -> dict[str, object]:
     return safe_diagnostic_fields(fields)
 
 
-def _http_status_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _http_status_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     return {
-        **best_effort_diagnostics(lambda: _error_diagnostics(response.json())),
+        **best_effort_diagnostics(lambda: _error_diagnostics(response.payload)),
         "category": "http_status",
         "semantic_result": "error",
     }
@@ -85,11 +84,13 @@ def _search_results(payload: object, provider: str) -> list[object]:
         raise
 
 
-def _search_response_diagnostics(response: httpx.Response, provider: str) -> Mapping[str, object]:
+def _search_response_diagnostics(
+    response: ResponseContext[object], provider: str
+) -> Mapping[str, object]:
     if not response.is_success:
         return _http_status_diagnostics(response)
     try:
-        _search_results(response.json(), provider)
+        _search_results(response.payload, provider)
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     except ExecutionFailure as exc:
@@ -98,7 +99,7 @@ def _search_response_diagnostics(response: httpx.Response, provider: str) -> Map
 
 
 def _fetch_response_diagnostics(
-    response: httpx.Response, parse: Callable[[object], URLFetchCandidate]
+    response: ResponseContext[object], parse: Callable[[object], URLFetchCandidate]
 ) -> Mapping[str, object]:
     if not response.is_success:
         return _http_status_diagnostics(response)

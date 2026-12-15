@@ -5,11 +5,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...observability import SecretValue, log_event
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
+from ..response import ResponseContext
 from .common import (
     AcademicHttpExecutor,
     as_list,
@@ -29,9 +28,9 @@ _FIELDS = (
 )
 
 
-def _response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     return _payload_diagnostics(payload)

@@ -5,8 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from urllib.parse import quote
 
-import httpx
-
 from ...academic.normalization import normalize_doi
 from ...errors import InputFailure
 from ...models import OAResolution
@@ -14,18 +12,19 @@ from ...observability import SecretValue
 from ...url_normalization import NormalizedURL, normalize_url
 from ..diagnostics import CandidateCounts
 from ..http import HttpStatusFailure
+from ..response import ResponseContext
 from .common import AcademicHttpExecutor, as_list, as_mapping, join_url, protocol_failure, text
 
 _DEFAULT_API_URL = "https://api.unpaywall.org/v2"
 
 
-def _response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     if response.status_code == 404:
         return {"semantic_result": "no_match"}
     if not 200 <= response.status_code < 300:
         return {"category": "http_status", "semantic_result": "error"}
     try:
-        envelope = as_mapping(response.json())
+        envelope = as_mapping(response.payload)
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if envelope is None or not isinstance(envelope.get("is_oa"), bool):

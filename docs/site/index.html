@@ -149,28 +149,35 @@
   <main class="page">
     <div class="notice">
       The command line, documented configuration, result schemas, and runtime paths are the
-      supported 6.x interfaces. The generated Python reference is provided for contributors;
-      those modules are not a stable SDK.
+      supported public interfaces. The generated Python reference is provided for contributors.
+      Those modules are not a stable SDK.
     </div>
 
-    <h2>Install from source</h2>
-    <pre><code>git clone https://github.com/Dingxingdi/agent-search-gateway.git
+    <h2>Install from an official tag</h2>
+    <p>Use Python 3.11 or newer on a Unix-like system with uv. For a checkout, choose one
+      install command below. The commented alternative includes the MCP server dependencies.</p>
+    <pre><code>git clone --branch v7.1.0 https://github.com/Dingxingdi/agent-search-gateway.git
 cd agent-search-gateway
 uv tool install .
-agent-search-gateway --help</code></pre>
+# For MCP, replace the last command with
+# uv tool install '.[mcp]'</code></pre>
+    <p>See the <a href="https://github.com/Dingxingdi/agent-search-gateway#installation">installation guide</a>
+      for direct Git installs, GitHub Release files, and upgrades. Use PyPI only after verified
+      publication of your chosen version.</p>
 
     <div class="grid">
       <a class="card" href="https://github.com/Dingxingdi/agent-search-gateway#readme">
         <strong>User guide</strong>
         <span>Installation, configuration, commands, result formats, diagnostics, and examples.</span>
       </a>
-      <a class="card" href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/config.example.toml">
-        <strong>Configuration reference</strong>
-        <span>A complete example for web, LLM, and academic providers using environment-variable names.</span>
+      <a class="card" href="https://github.com/Dingxingdi/agent-search-gateway#version-matched-configuration">
+        <strong>Version-matched configuration</strong>
+        <span>Get the template for the installed version without overwriting an existing file.
+          Run doctor before starting the foreground Gateway, then check status in another terminal.</span>
       </a>
       <a class="card" href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/docs/public-interface.md">
         <strong>Compatibility policy</strong>
-        <span>Supported public interfaces, diagnostic contracts, internal details, and 6.x versioning.</span>
+        <span>Supported public interfaces, diagnostic contracts, internal details, and versioning.</span>
       </a>
       <a class="card" href="api/agent_search_gateway.html">
         <strong>Python reference</strong>

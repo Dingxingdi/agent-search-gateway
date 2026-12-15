@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import logging
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 from datetime import date
 from typing import Any, Protocol
-
-import httpx
 
 from ...errors import ErrorCode, ProtocolFailure
 from ...observability import log_event
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
 from ..http import ResponseDiagnosticExtractor
+from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +43,18 @@ class AcademicHttpExecutor(Protocol):
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
     ) -> str: ...
 
+    async def request_xml(
+        self,
+        method: str,
+        url: str,
+        *,
+        stage: str,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, object] | None = None,
+        json_body: object | None = None,
+        response_diagnostics: ResponseDiagnosticExtractor | None = None,
+    ) -> ET.Element: ...
+
 
 def protocol_failure(
     provider: str,
@@ -70,10 +82,12 @@ def reject_item(provider: str, reason: str = "invalid_record_shape") -> None:
     )
 
 
-def json_candidates_diagnostics(response: httpx.Response, *path: str) -> Mapping[str, object]:
+def json_candidates_diagnostics(
+    response: ResponseContext[object], *path: str
+) -> Mapping[str, object]:
     """Classify only a known candidate-list envelope, without inspecting records."""
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     for key in path:

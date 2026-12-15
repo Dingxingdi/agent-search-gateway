@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
+from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import OAResolution
 from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
@@ -496,12 +497,14 @@ async def test_oa_outage_keeps_paper_search_completion_and_all_papers(
             HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="unpaywall"),
             contact_email=SecretValue("PRIVATE_EMAIL@example.test"),
         )
-        target = await _orchestrator(tmp_path, [provider], resolver=resolver).paper_search(
-            "query", request_id="15151515"
-        )
+        search = _orchestrator(tmp_path, [provider], resolver=CachedOAResolver(resolver))
+        first = await search.paper_search("query", request_id="15151515")
+        assert calls == 4
+        target = await search.paper_search("query", request_id="16161616")
+        assert Path(target).read_bytes() == Path(first).read_bytes()
     rows = [json.loads(line) for line in Path(target).read_text().splitlines()]
     assert [row["title"] for row in rows] == ["First", "Second"]
-    assert calls == 4
+    assert calls == 8
     records = [record for record in caplog.records if getattr(record, "gateway_event", "")]
     terminals = [
         (
@@ -512,13 +515,14 @@ async def test_oa_outage_keeps_paper_search_completion_and_all_papers(
         for record in records
         if vars(record)["gateway_event"] in {"provider_completed", "provider_failed"}
     ]
-    assert terminals == [
+    per_search = [
         ("provider_completed", "openalex", "paper_search"),
         ("provider_failed", "unpaywall", "oa_resolve"),
         ("provider_failed", "unpaywall", "oa_resolve"),
     ]
+    assert terminals == per_search * 2
     assert (
-        sum(vars(record)["gateway_event"] == "paper_enrichment_failed" for record in records) == 2
+        sum(vars(record)["gateway_event"] == "paper_enrichment_failed" for record in records) == 4
     )
     assert not any("diagnostics" in row for row in rows)
     formatter = KeyValueFormatter(SecretRedactor([]))

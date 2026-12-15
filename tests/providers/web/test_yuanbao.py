@@ -12,9 +12,10 @@ from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, KeywordSearchProvider
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import yuanbao
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter, _response_diagnostics
-from tests.support.http import RecordingJsonExecutor
+from tests.support.http import RecordingJsonExecutor, json_response_context
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 
 _FIXTURE = Path(__file__).parents[2] / "fixtures/providers/yuanbao/search.json"
@@ -173,7 +174,7 @@ async def test_yuanbao_malformed_error_never_becomes_empty_success(error: object
     assert caught.value.diagnostics == {}
     assert len(executor.requests) == 1
     assert _response_diagnostics(
-        httpx.Response(200, json={"Response": {"Error": error, "Pages": []}})
+        json_response_context(httpx.Response(200, json={"Response": {"Error": error, "Pages": []}}))
     ) == {
         "category": "provider_response",
         "semantic_result": "error",
@@ -204,7 +205,9 @@ async def test_yuanbao_requires_pages_array(response: object) -> None:
 
 
 def test_yuanbao_response_diagnostics_classifies_decode_failure() -> None:
-    assert _response_diagnostics(httpx.Response(200, content=b"not-json")) == {
+    assert _response_diagnostics(
+        json_response_context(httpx.Response(200, content=b"not-json"))
+    ) == {
         "category": "decode",
         "semantic_result": "unknown",
     }
@@ -226,7 +229,9 @@ def test_yuanbao_response_diagnostics_classifies_decode_failure() -> None:
     ],
 )
 def test_yuanbao_response_diagnostics_classifies_invalid_envelope(payload: object) -> None:
-    assert _response_diagnostics(httpx.Response(200, content=json.dumps(payload))) == {
+    assert _response_diagnostics(
+        json_response_context(httpx.Response(200, content=json.dumps(payload)))
+    ) == {
         "category": "invalid_envelope",
         "semantic_result": "unknown",
     }
@@ -240,7 +245,7 @@ def test_yuanbao_response_diagnostics_classifies_invalid_envelope(payload: objec
     ],
 )
 def test_yuanbao_response_diagnostics_classifies_success(payload: object) -> None:
-    assert _response_diagnostics(httpx.Response(200, json=payload)) == {
+    assert _response_diagnostics(json_response_context(httpx.Response(200, json=payload))) == {
         "semantic_result": "success",
         "response_kind": "object",
     }
@@ -262,7 +267,7 @@ def test_yuanbao_response_diagnostics_selects_only_known_error_fields() -> None:
         "message": "arbitrary root message",
     }
 
-    assert _response_diagnostics(httpx.Response(200, json=payload)) == {
+    assert _response_diagnostics(json_response_context(httpx.Response(200, json=payload))) == {
         "category": "provider_response",
         "semantic_result": "error",
         "response_kind": "object",
@@ -445,7 +450,7 @@ async def test_yuanbao_diagnostic_callback_failure_does_not_change_success(
 ) -> None:
     requests: list[httpx.Request] = []
 
-    def broken_diagnostics(_: httpx.Response) -> dict[str, object]:
+    def broken_diagnostics(_: ResponseContext[object]) -> dict[str, object]:
         raise RuntimeError("synthetic diagnostic-only failure")
 
     def respond(request: httpx.Request) -> httpx.Response:

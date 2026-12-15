@@ -1,16 +1,38 @@
-"""HTTP executor test double for provider adapter contract tests."""
+"""Real and recording HTTP executors for provider adapter contract tests."""
 
-from collections.abc import Mapping
+import xml.etree.ElementTree as ET
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import httpx
 
+from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.providers.http import (
+    HttpExecutor,
     RequestHeaders,
     ResponseDecoder,
     ResponseDiagnosticExtractor,
     ResponseInspector,
 )
+from agent_search_gateway.providers.response import ResponseContext
+
+
+@asynccontextmanager
+async def provider_response(provider: str, response: httpx.Response) -> AsyncIterator[HttpExecutor]:
+    """Exercise the real executor with one offline response and no retries."""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
+        yield HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+
+
+def json_response_context(response: httpx.Response) -> ResponseContext[object]:
+    return ResponseContext(
+        status_code=response.status_code,
+        is_success=response.is_success,
+        headers=response.headers,
+        buffered_body_size=lambda: len(response.content),
+        decode=response.json,
+    )
 
 
 def recording_response_transport(
@@ -81,6 +103,23 @@ class RecordingJsonExecutor:
         if not isinstance(response, str):
             raise AssertionError("expected text response")
         return response
+
+    async def request_xml(
+        self,
+        method: str,
+        url: str,
+        *,
+        stage: str,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, object] | None = None,
+        json_body: object | None = None,
+        response_diagnostics: ResponseDiagnosticExtractor | None = None,
+    ) -> ET.Element:
+        self.requests.append(RecordedRequest(method, url, stage, headers, params, json_body, "xml"))
+        response = self._pop_response()
+        if not isinstance(response, str):
+            raise AssertionError("expected XML response")
+        return ET.fromstring(response)
 
     def _pop_response(self) -> object:
         if not self._responses:
@@ -170,6 +209,23 @@ class RecordingHttpExecutor:
         self.requests.append(
             RecordedRequest(method, url, stage, headers, params, json_body, "text")
         )
+        return self._pop_text()
+
+    async def request_xml(
+        self,
+        method: str,
+        url: str,
+        *,
+        stage: str,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, object] | None = None,
+        json_body: object | None = None,
+        response_diagnostics: ResponseDiagnosticExtractor | None = None,
+    ) -> ET.Element:
+        self.requests.append(RecordedRequest(method, url, stage, headers, params, json_body, "xml"))
+        return ET.fromstring(self._pop_text())
+
+    def _pop_text(self) -> str:
         if not self._text_responses:
             raise AssertionError("unexpected text HTTP request")
         response = self._text_responses.pop(0)

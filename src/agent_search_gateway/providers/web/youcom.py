@@ -15,6 +15,7 @@ from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
+from ..response import ResponseContext
 from ._youcom_mcp import _FREE_ENDPOINT, decode_tool_response, tool_request
 from .common import (
     JsonRequester,
@@ -112,9 +113,9 @@ def _error_diagnostics(code: str) -> dict[str, object]:
     )
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     code = _error_code(payload)
@@ -318,12 +319,12 @@ class YouComAdapter:
         return hits
 
     def _inspect_response(
-        self, response: httpx.Response, stage: str
+        self, response: ResponseContext[object], stage: str
     ) -> ProviderResponseFailure | None:
         if response.status_code != 200:
             return None
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return None
         code = _error_code(payload)
@@ -430,7 +431,7 @@ class YouComAdapter:
         )
 
     def _fetch_response_diagnostics(
-        self, response: httpx.Response, target: NormalizedURL
+        self, response: ResponseContext[object], target: NormalizedURL
     ) -> Mapping[str, object]:
         fields = dict(
             fetch_response_diagnostics(response, lambda value: self._parse_fetch(value, target))

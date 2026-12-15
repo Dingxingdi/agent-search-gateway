@@ -9,10 +9,12 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFai
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger
+from tests.support.response_decoding import json_decode_calls
 
 
 async def test_response_decoder_receives_response_headers_and_content() -> None:
@@ -106,7 +108,7 @@ async def test_partial_read_diagnostic_survives_successful_retry(
         calls.append("decode")
         return response.json()
 
-    def diagnostics(response: httpx.Response) -> dict[str, object]:
+    def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
         calls.append("diagnostics")
         return {"semantic_result": "success"}
 
@@ -249,26 +251,28 @@ async def test_cancelled_partial_response_has_one_safe_diagnostic(
             await wait_for_cancellation()
         return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=stream)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpExecutor(
-            client, RetryPolicy(2, 0, 0, 1), provider_name="test", logger=logger
-        )
-        task = asyncio.create_task(
-            executor.request_json(
-                "GET",
-                "https://example.test",
-                stage="search",
-                max_response_bytes=64,
-                preview_bodies=False,
-                response_decoder=lambda r: pytest.fail("incomplete response decoded"),
-                response_diagnostics=lambda r: pytest.fail("incomplete response inspected"),
+    with json_decode_calls() as calls:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            executor = HttpExecutor(
+                client, RetryPolicy(2, 0, 0, 1), provider_name="test", logger=logger
             )
-        )
-        async with asyncio.timeout(1):
-            await started.wait()
-            task.cancel("PRIVATE_CANCEL")
-            with pytest.raises(asyncio.CancelledError) as caught:
-                await task
+            task = asyncio.create_task(
+                executor.request_json(
+                    "GET",
+                    "https://example.test",
+                    stage="search",
+                    max_response_bytes=64,
+                    preview_bodies=False,
+                    response_decoder=lambda r: pytest.fail("incomplete response decoded"),
+                    response_diagnostics=lambda r: pytest.fail("incomplete response inspected"),
+                )
+            )
+            async with asyncio.timeout(1):
+                await started.wait()
+                task.cancel("PRIVATE_CANCEL")
+                with pytest.raises(asyncio.CancelledError) as caught:
+                    await task
+    assert calls == []
     assert caught.value is cancellations[0]
     assert sends == 1 and stream.closed == (phase == "stream")
     rendered = log.getvalue()
@@ -388,17 +392,19 @@ async def test_bounded_error_response_skips_body_and_preserves_status_policy(sta
             client, RetryPolicy(2, 0, 0, 1), provider_name="test", sleep=sleep, logger=logger
         )
         async with asyncio.timeout(0.25):
-            call = executor.request_json(
-                "GET", "https://example.test", stage="search", max_response_bytes=1
-            )
-            if status in (429, 503):
-                assert await call == 1
-                assert sends == 2 and delays == [7]
-            else:
-                with pytest.raises(HttpStatusFailure) as caught:
-                    await call
-                assert caught.value.status_code == status
-                assert sends == 1 and not delays
+            with json_decode_calls() as calls:
+                call = executor.request_json(
+                    "GET", "https://example.test", stage="search", max_response_bytes=1
+                )
+                if status in (429, 503):
+                    assert await call == 1
+                    assert sends == 2 and delays == [7]
+                else:
+                    with pytest.raises(HttpStatusFailure) as caught:
+                        await call
+                    assert caught.value.status_code == status
+                    assert sends == 1 and not delays
+    assert [raw.status_code for raw in calls] == ([200] if status in (429, 503) else [])
     assert stream.reads == 0 and stream.closed == 1
     diagnostic = next(
         line for line in log.getvalue().splitlines() if "event=provider_response_diagnostic" in line
@@ -602,7 +608,7 @@ async def test_bounded_response_deadline_covers_whole_attempt(phase: str) -> Non
             client, RetryPolicy(2, 0, 0, 0.03), provider_name="test", logger=logger
         )
         async with asyncio.timeout(1):
-            with pytest.raises(ExecutionFailure) as caught:
+            with json_decode_calls() as calls, pytest.raises(ExecutionFailure) as caught:
                 await executor.request_json(
                     "GET",
                     "https://example.test",
@@ -610,6 +616,7 @@ async def test_bounded_response_deadline_covers_whole_attempt(phase: str) -> Non
                     max_response_bytes=4096,
                     preview_bodies=False,
                 )
+    assert calls == []
     assert isinstance(caught.value.__cause__, httpx.ReadTimeout)
     assert sends == 2
     assert all(s.reads > 0 and s.closed == 1 for s in streams)
@@ -760,12 +767,14 @@ async def test_bounded_response_rejects_compression_before_first_chunk() -> None
 
 
 @pytest.mark.parametrize(
-    "outcome", ["valid", "invalid_json", "invalid_envelope", "rpc_error", "tool_error"]
+    "outcome",
+    ["valid", "value_error", "invalid_json", "invalid_envelope", "rpc_error", "tool_error"],
 )
 async def test_custom_decoder_emits_one_post_decode_diagnostic(outcome: str) -> None:
     logger, log = structured_test_logger("tests.bounded.diagnostic")
     order: list[str] = []
     result = object()
+    value_error = ValueError("PRIVATE_DECODER_ERROR")
 
     def respond(request: httpx.Request) -> httpx.Response:
         order.append("send")
@@ -773,6 +782,8 @@ async def test_custom_decoder_emits_one_post_decode_diagnostic(outcome: str) -> 
 
     def decode(response: httpx.Response) -> object:
         order.append("decode")
+        if outcome == "value_error":
+            raise value_error
         if outcome != "valid":
             failure_type = ProtocolFailure if outcome.startswith("invalid") else ExecutionFailure
             raise failure_type(
@@ -787,7 +798,7 @@ async def test_custom_decoder_emits_one_post_decode_diagnostic(outcome: str) -> 
             )
         return result
 
-    def diagnostics(response: httpx.Response) -> dict[str, object]:
+    def diagnostics(response: ResponseContext[object]) -> dict[str, object]:
         order.append("diagnostics")
         return {
             "semantic_result": "success",
@@ -797,9 +808,11 @@ async def test_custom_decoder_emits_one_post_decode_diagnostic(outcome: str) -> 
             "untrusted": "PRIVATE_OTHER",
         }
 
-    category = {"invalid_json": "decode", "invalid_envelope": "invalid_envelope"}.get(
-        outcome, "provider_response"
-    )
+    category = {
+        "value_error": "decode",
+        "invalid_json": "decode",
+        "invalid_envelope": "invalid_envelope",
+    }.get(outcome, "provider_response")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 1), provider_name="test", logger=logger
@@ -813,12 +826,18 @@ async def test_custom_decoder_emits_one_post_decode_diagnostic(outcome: str) -> 
             preview_bodies=False,
             protocol_attempt=4,
         )
-        if outcome == "valid":
-            assert await call is result
-        else:
-            with pytest.raises(ExecutionFailure) as caught:
-                await call
-            assert caught.value.diagnostics["http_status"] == 200
+        with json_decode_calls() as calls:
+            if outcome == "valid":
+                assert await call is result
+            else:
+                with pytest.raises(ExecutionFailure) as caught:
+                    await call
+                assert caught.value.diagnostics["http_status"] == 200
+                if outcome == "value_error":
+                    assert isinstance(caught.value, ProtocolFailure)
+                    assert caught.value.__cause__ is value_error
+                    assert caught.value.message == "test/search: response was not valid JSON"
+    assert calls == []
     assert order == ["send", "decode", "diagnostics"]
     rendered = log.getvalue()
     (diagnostic,) = [
@@ -857,7 +876,7 @@ async def test_bounded_read_failure_diagnostics_before_decoder(
         executor = HttpExecutor(
             client, RetryPolicy(2, 0, 0, 1), provider_name="test", logger=logger
         )
-        with pytest.raises(ProtocolFailure) as caught:
+        with json_decode_calls() as calls, pytest.raises(ProtocolFailure) as caught:
             await executor.request_json(
                 "GET",
                 "https://example.test",
@@ -867,6 +886,7 @@ async def test_bounded_read_failure_diagnostics_before_decoder(
                 preview_bodies=False,
                 max_response_bytes=3,
             )
+    assert calls == []
     assert caught.value.diagnostics["response_bytes"] == received
     rendered = log.getvalue()
     for event in (

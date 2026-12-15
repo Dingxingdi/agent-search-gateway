@@ -9,19 +9,125 @@ The gateway keeps URL records and body state in daemon memory. Restarting the da
 
 ## Installation
 
-The project requires Python 3.11 or newer on a Unix-like system. Install [uv](https://docs.astral.sh/uv/), clone a tagged release, and install the CLI into an isolated tool environment:
+Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. The Git tag `v7.1.0` alone does not establish PyPI availability.
+
+### Choose a source
+
+| Source | CLI | CLI with MCP |
+|---|---|---|
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v7.1.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v7.1.0'` |
+| Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-7.1.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-7.1.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-7.1.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-7.1.0.tar.gz"` |
+| PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
+| PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
+
+For [GitHub Releases](https://github.com/Dingxingdi/agent-search-gateway/releases), download the wheel or sdist for your tag, verify the asset and substitute its actual filename. For a PyPI pin, replace the entire angle-bracket placeholder with the verified package version, without a leading `v`. Each tool environment resolves dependencies independently of the repository's `uv.lock`. Development and CI use [locked environments](#development-and-verification).
+
+The package also installs `asg`. It provides the same subcommands, including `asg status`. Both CLI names call `agent_search_gateway.cli:main` and share the daemon lifecycle, configuration and runtime paths, output, errors and exit codes. Help uses the canonical name `agent-search-gateway`, and `asg --version` prints `agent-search-gateway <version>`.
+
+The base install includes `agent-search-gateway-mcp`. You can run `agent-search-gateway-mcp --help` without the MCP SDK. Starting the server requires the `[mcp]` extra and reports a missing dependency if it is absent. There is no `asg-mcp` command.
+
+### Version-matched configuration
+
+With the installed CLI on your PATH, run this once using Python 3.11 or newer. It preserves any existing `~/.config/agent-search-gateway-cli/config.toml`, including a dangling symlink. For a new file it checks the official tag's package name and version, then downloads and checks that tag's `config.example.toml`.
+
+| Installed package version | Official Git tag |
+|---|---|
+| `X.Y.Z` | `vX.Y.Z` |
+| `X.Y.ZrcN` | `vX.Y.Z-rc.N` |
+| `X.Y.ZaN` | `vX.Y.Z-pre.N` |
 
 ```bash
-git clone https://github.com/Dingxingdi/agent-search-gateway.git
-cd agent-search-gateway
-uv tool install .
+python3 - <<'PY'
+import os
+import re
+import subprocess
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.request import urlopen
+
+
+def fetch(url):
+    with urlopen(url, timeout=30) as response:
+        data = response.read()
+        length = response.headers.get("Content-Length")
+        # read() must finish the chunked stream or match an explicit byte count.
+        complete = response.chunked if length is None else length == str(len(data))
+        if response.status != 200 or not complete:
+            raise ValueError(f"Incomplete download: {url}")
+        return data
+
+
+def template():
+    cli = "agent-search-gateway"
+    output = subprocess.check_output([cli, "--version"], text=True)
+    n = r"(?:0|[1-9][0-9]*)"
+    match = re.fullmatch(rf"{cli} ({n}\.{n}\.{n})(?:(rc|a)({n}))?\n?", output)
+    if not match:
+        raise ValueError("Expected an official stable, rc or alpha release")
+    base, kind, number = match.groups()
+    version = output.removeprefix(cli + " ").removesuffix("\n")
+    suffix = {"rc": f"-rc.{number}", "a": f"-pre.{number}", None: ""}[kind]
+    tag = f"v{base}{suffix}"
+    root = f"https://raw.githubusercontent.com/Dingxingdi/agent-search-gateway/refs/tags/{tag}"
+    project = tomllib.loads(fetch(f"{root}/pyproject.toml").decode()).get("project", {})
+    if not isinstance(project, dict) or (project.get("name"), project.get("version")) != (cli, version):
+        raise ValueError(f"{tag} does not declare {cli} {version}")
+
+    data = fetch(f"{root}/config.example.toml")
+    config = tomllib.loads(data.decode())
+    for key in ("web_providers", "llm_providers"):
+        pool = config.get(key)
+        if not isinstance(pool, dict) or not any(
+            isinstance(p, dict) and p for p in pool.values()
+        ):
+            raise ValueError(f"Missing provider tables in {key}")
+    for key in ("search_llm", "fetch_llm"):
+        section = config.get(key)
+        entries = section.get("providers") if isinstance(section, dict) else None
+        if not isinstance(entries, list) or not entries or not all(
+            isinstance(entry, dict) and isinstance(entry.get("provider"), str) and entry["provider"]
+            for entry in entries
+        ):
+            raise ValueError(f"Missing {key} providers")
+    retry = config.get("retry")
+    keys = {"max_attempts", "base_delay_seconds", "max_delay_seconds", "request_timeout_seconds"}
+    if not isinstance(retry, dict) or not all(type(retry.get(k)) in (int, float) for k in keys):
+        raise ValueError("Incomplete retry settings")
+    return data
+
+
+dest = Path.home() / ".config/agent-search-gateway-cli/config.toml"
+if os.path.lexists(dest):
+    print("Keeping", dest)
+else:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
+    try:
+        with temp:
+            data = template()
+            if temp.write(data) != len(data):
+                raise OSError("Incomplete template write")
+            temp.flush()
+        try:
+            os.link(temp.name, dest)
+            print("Created", dest)
+        except FileExistsError:
+            print("Keeping", dest)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+PY
 ```
 
-The package also installs `asg`. It provides the same subcommands, including `asg status`. Both CLI names call `agent_search_gateway.cli:main` and share the daemon lifecycle, configuration and runtime paths, output, errors and exit codes. Help uses the canonical name `agent-search-gateway`, and `asg --version` prints `agent-search-gateway <version>`. The optional MCP entry point remains `agent-search-gateway-mcp`. There is no `asg-mcp` command.
+If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `7.1.0` always selects the official `v7.1.0` template here.
 
-For a reproducible installation, check out a specific release tag before running `uv tool install .`. Tagged GitHub Releases also contain a wheel and source distribution built by CI. The repository `uv.lock` controls development and CI; the installed tool environment is resolved independently. PyPI publishing is not configured yet.
+Adjust the enabled providers in your file. Only providers that require credentials use `api_key_env` in the default template. Providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only. Credential values remain in the daemon process environment.
 
-Create `~/.config/agent-search-gateway-cli/config.toml` from `config.example.toml` and adjust the enabled providers. Only providers that require credentials use `api_key_env` in the default template; providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only; credential values remain in the daemon process environment.
+For **Bright Data**, check existing files and older tagged templates. In each affected credential, manually change only the `api_url` value `https://api.brightdata.com` to `https://ub.api.brightdata.com`. Leave custom origins, zones, limits and key references unchanged.
+
+### Check and start the Gateway
 
 After configuration, run doctor before starting the Gateway:
 
@@ -46,6 +152,21 @@ For detailed Gateway daemon tracing, use `agent-search-gateway start --debug` in
 ```bash
 agent-search-gateway start --debug
 ```
+
+### Upgrade or uninstall
+
+Stop the foreground daemon first with `agent-search-gateway stop` from another terminal and wait for the foreground process to exit. Stop any separate MCP server before changing its installation.
+
+| Goal | Command |
+|---|---|
+| Upgrade within the installed source and version constraint | `uv tool upgrade agent-search-gateway` |
+| Select a different pin, source or extra | `uv tool install '<complete new requirement>'` |
+| Remove an exact PyPI pin and select the latest verified stable release | `uv tool install --upgrade agent-search-gateway` or `uv tool install --upgrade 'agent-search-gateway[mcp]'` |
+| Uninstall the tool | `uv tool uninstall agent-search-gateway` |
+
+An exact pin stays pinned on upgrade. Replace the placeholder with the full requirement from [Choose a source](#choose-a-source), including any extra. For Git, select a new tag explicitly. For a downloaded distribution, select the new file. A checkout install is non-editable and does not follow later source edits. Run `uv tool install --reinstall .` or `uv tool install --reinstall '.[mcp]'` from the checkout to refresh it.
+
+Upgrade and uninstall preserve your configuration and saved results. Apply any manual [configuration changes](#version-matched-configuration), then run `doctor`, restart the foreground Gateway with `start` and check `status` in another terminal after an upgrade. Restart MCP separately if needed. Restarting clears daemon-local state, including the open access (OA) cache. The OA cache has no TTL. Successful DOI lookups and no-match results can become stale until eviction or restart.
 
 ### Configuration doctor
 
@@ -84,11 +205,7 @@ Diagnostic normalization folds whitespace and truncates the OS reason to 300 cha
 
 ### MCP client setup
 
-To use the optional MCP server, run this from the source checkout:
-
-```bash
-uv tool install '.[mcp]'
-```
+Use a command from the **CLI with MCP** column in the [installation table](#choose-a-source).
 
 Run `agent-search-gateway start` in its own foreground process. Run the MCP server on the same host under the same trusted OS account so both use the default runtime paths. The daemon owns provider configuration and credentials. Its lifecycle is independent of MCP: tool discovery works while the daemon is down, but tool execution requires a running daemon. Starting or closing the MCP server never starts, stops, or restarts the daemon.
 
@@ -168,6 +285,8 @@ api_key_env = "TAVILY_API_KEY_SECOND"
 Members may use different compatible endpoint URLs. `round_robin` (the default) rotates among available members; `fill_first` prefers the first available member in array order. A logical operation runs the selected member's existing retry policy before switching to another unattempted member on terminal execution failure. Each member is tried at most once per logical operation, not once per physical HTTP attempt. A successful empty or partial response does not trigger fallback. There is no cross-request credential cooldown or upstream balance tracking.
 
 **Breaking configuration migration:** replace old top-level provider endpoint/authentication/limit fields with a `[[namespace.NAME.credentials]]` entry. Remove every `default_max_concurrency` setting; old layouts are rejected. If you want to retain the old inherited caps, explicitly copy their values into each applicable member. Omission now means unlimited, not an inherited default. No user configuration is rewritten automatically.
+
+**Bright Data migration.** If a `[[web_providers.brightdata.credentials]]` entry uses `https://api.brightdata.com`, change only that entry's `api_url` to `https://ub.api.brightdata.com` and restart the foreground daemon. Keep the API key reference, Search and Fetch zones, enable flags, and rate and concurrency limits unchanged. Leave custom origins in place. The gateway uses each configured origin without automatically rewriting it or falling back to the old host.
 
 In `[web_providers]`, optionally set `fetch_order = ["jina", "firecrawl", "tavily"]`. Only enabled Fetch providers participate; unlisted enabled providers are appended in declaration order. Omit the list to retain declaration-order priority. Search fan-out is unchanged.
 

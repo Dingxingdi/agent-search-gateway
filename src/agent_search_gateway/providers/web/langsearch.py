@@ -3,12 +3,11 @@
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ..contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -36,9 +35,9 @@ def _error_fields(root: Mapping[str, object]) -> dict[str, object]:
     return selected_error_fields(fields)
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        root = response.json()
+        root = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if isinstance(root, dict):

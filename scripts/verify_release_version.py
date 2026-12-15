@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Verify that a release tag matches both Python package version declarations."""
+"""Verify that a release tag matches HEAD and both Python package version declarations."""
 
 from __future__ import annotations
 
 import argparse
 import ast
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -32,6 +33,27 @@ def expected_package_version(tag: str) -> tuple[str, bool]:
     if kind == "rc":
         return f"{base}rc{number}", True
     return f"{base}a{number}", True
+
+
+def verify_tag_commit(tag: str, *, root: Path = ROOT) -> str:
+    """Require a supported tag whose peeled commit is the checked-out HEAD."""
+    expected_package_version(tag)
+
+    def commit(ref: str) -> str:
+        revision = ref + "^{commit}"
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--end-of-options", revision],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode:
+            raise ValueError(f"cannot resolve release commit for {ref}")
+        return result.stdout.strip()
+
+    tagged = commit(f"refs/tags/{tag}")
+    if tagged != commit("HEAD"):
+        raise ValueError(f"release tag {tag} does not match HEAD")
+    return tagged
 
 
 def package_version(path: Path) -> str:
@@ -80,8 +102,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
-    """Validate the requested tag against the repository version declarations."""
+    """Validate the requested tag against HEAD and both version declarations."""
     args = parse_args()
+    verify_tag_commit(args.tag)
     declared_project = project_version(ROOT / "pyproject.toml")
     declared_package = package_version(ROOT / "src" / "agent_search_gateway" / "__init__.py")
     prerelease = verify(

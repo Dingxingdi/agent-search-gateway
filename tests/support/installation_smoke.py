@@ -1,0 +1,172 @@
+"""Run real uv tool operations without inheriting a user's toolchain or gateway state."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from scripts.verify_pypi_distributions import NAME as NAME
+from scripts.verify_pypi_distributions import inspect_distributions
+
+ROOT = Path(__file__).resolve().parents[2]
+VERSION: str = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
+_REPO = "https://github.com/Dingxingdi/agent-search-gateway.git"
+_COMMITS = {
+    "7.0.0": "000e144c5dbc42eb74841758aede99bec900de72",
+    "7.1.0": "0474d8907898eac3ae765a790ee1cac22478927e",
+}
+_COMMANDS = (NAME, "asg", f"{NAME}-mcp")
+
+
+@contextmanager
+def checked_distributions() -> Iterator[tuple[Path, Path]]:
+    """Stage exactly uv build's outputs without removing its marker from the checkout."""
+    source = ROOT / "dist"
+    assert not source.is_symlink()
+    with TemporaryDirectory() as directory:
+        stage = Path(directory).resolve()
+        for path in source.iterdir():
+            assert path.is_file() and not path.is_symlink()
+            if path.name != ".gitignore":
+                shutil.copyfile(path, stage / path.name)
+        manifest = inspect_distributions(stage, expected_version=VERSION)
+        print(json.dumps(manifest, sort_keys=True))
+        (wheel,) = stage.glob("*.whl")
+        (sdist,) = stage.glob("*.tar.gz")
+        yield wheel, sdist
+
+
+@contextmanager
+def isolated_installation() -> Iterator["Installation"]:
+    uv = shutil.which("uv")
+    assert uv is not None
+    with TemporaryDirectory(dir="/tmp", prefix="asg-tool-") as directory:
+        yield Installation(Path(directory), Path(uv).absolute())
+
+
+@dataclass(frozen=True)
+class Installation:
+    home: Path
+    uv: Path
+
+    @property
+    def bin_dir(self) -> Path:
+        return self.home / "bin"
+
+    @property
+    def python(self) -> Path:
+        return self.home / "tools" / NAME / "bin/python"
+
+    def run(self, *args: str | Path, cwd: Path | None = None) -> str:
+        # Preserve only network settings. Never inherit PYTHONPATH, VIRTUAL_ENV, other
+        # uv paths, provider credentials or an installed Gateway executable on PATH.
+        network = {
+            k: v
+            for k, v in os.environ.items()
+            if k.lower() in {"https_proxy", "http_proxy", "all_proxy", "no_proxy", "ssl_cert_file"}
+        }
+        result = subprocess.run(
+            args,
+            cwd=cwd or self.home,
+            env={
+                **network,
+                "HOME": str(self.home),
+                "PATH": f"{self.bin_dir}{os.pathsep}{os.defpath}",
+                "UV_TOOL_DIR": str(self.home / "tools"),
+                "UV_TOOL_BIN_DIR": str(self.bin_dir),
+                "UV_CACHE_DIR": str(self.home / "uv-cache"),
+                "UV_PYTHON": sys.executable,
+                "GIT_TERMINAL_PROMPT": "0",
+            },
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if result.returncode:
+            # Git/uv diagnostics can include proxy credentials.
+            raise AssertionError(f"{Path(args[0]).name} exited {result.returncode}")
+        return result.stdout
+
+    def copy_checkout(self) -> Path:
+        # Let setuptools write any build and egg-info files only to this isolated copy.
+        checkout = self.home / "checkout"
+        shutil.copytree(
+            ROOT / "src",
+            checkout / "src",
+            ignore=shutil.ignore_patterns("*.egg-info", "__pycache__"),
+        )
+        for filename in ("pyproject.toml", "README.md", "LICENSE"):
+            shutil.copyfile(ROOT / filename, checkout / filename)
+        return checkout
+
+    def install(self, requirement: str, *options: str, cwd: Path | None = None) -> None:
+        self.run(self.uv, "tool", "install", "--force", *options, requirement, cwd=cwd)
+
+    def check(self, version: str, *, mcp: bool) -> None:
+        for name in _COMMANDS:
+            command = self.bin_dir / name
+            assert command.samefile(self.python.parent / name)
+            assert "usage:" in self.run(command, "--help")
+            if name != f"{NAME}-mcp":
+                assert self.run(command, "--version").strip() == f"{NAME} {version}"
+                for action in ("start", "doctor", "status"):
+                    assert action in self.run(command, action, "--help")
+        probe = (
+            "from importlib.metadata import version\n"
+            "from importlib.util import find_spec\n"
+            f"assert version({NAME!r}) == {version!r}\n"
+            f"assert (find_spec('mcp') is not None) == {mcp!r}"
+        )
+        self.run(self.python, "-I", "-c", probe)
+
+    def install_tag(self, version: str, *, mcp: bool) -> None:
+        tag = f"v{version}"
+        ref = f"refs/tags/{tag}^{{}}"
+        assert self.run("git", "ls-remote", _REPO, ref).split() == [_COMMITS[version], ref]
+        extra = "[mcp]" if mcp else ""
+        self.install(f"{NAME}{extra} @ git+{_REPO}@{tag}")
+        self.check_tag(version, mcp=mcp)
+
+    def check_tag(self, version: str, *, mcp: bool) -> None:
+        self.check(version, mcp=mcp)
+        probe = (
+            "from importlib.metadata import distribution\n"
+            f"print(distribution({NAME!r}).read_text('direct_url.json'))"
+        )
+        metadata = json.loads(self.run(self.python, "-I", "-c", probe))
+        assert metadata["url"] == _REPO
+        assert metadata["vcs_info"]["commit_id"] == _COMMITS[version]
+        assert metadata["vcs_info"]["requested_revision"] == f"v{version}"
+
+    def tag_template(self, version: str) -> bytes:
+        archive = self.home / "release.tar"
+        self.run(
+            "git",
+            "archive",
+            f"--output={archive}",
+            _COMMITS[version],
+            "config.example.toml",
+            cwd=ROOT,
+        )
+        with tarfile.open(archive) as release:
+            stream = release.extractfile("config.example.toml")
+            assert stream is not None
+            return stream.read()
+
+    def upgrade(self) -> None:
+        self.run(self.uv, "tool", "upgrade", NAME)
+
+    def uninstall(self) -> None:
+        self.run(self.uv, "tool", "uninstall", NAME)
+        for name in _COMMANDS:
+            assert not os.path.lexists(self.bin_dir / name)
+        assert not self.python.parent.parent.exists()

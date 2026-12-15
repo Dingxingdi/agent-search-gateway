@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import AgentInvocation
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
@@ -112,7 +113,7 @@ async def test_agent_paper_search_uses_shared_aggregation_and_admission(tmp_path
         [AgentInvocation(name) for name in runners],
         runners,
         store=store,
-        resolver=resolver,
+        resolver=CachedOAResolver(resolver),
     )
     path = Path(await search.agent_search("papers", request_id="11111111", scope="paper"))
     rows = [json.loads(line) for line in path.read_text().splitlines()]
@@ -124,7 +125,16 @@ async def test_agent_paper_search_uses_shared_aggregation_and_admission(tmp_path
     assert resolver.calls == ["10.1000/shared"]
     assert store.get(normalize_url(rows[0]["url"])) is not None
     assert store.get(normalize_url(rows[0]["pdf_url"])) is None
+    assert store.get(normalize_url("https://example.test/open")) is None
     assert all(len(runner.calls) == 1 for runner in runners.values())
+    again = await search.agent_search(
+        "again", request_id="22222222", scope="paper", provider="a-second"
+    )
+    row = json.loads(Path(again).read_text())
+    assert row["sources"] == ["agent:a-second"]
+    assert row["url"] == "https://example.test/duplicate"
+    assert row["pdf_url"] == rows[0]["pdf_url"]
+    assert resolver.calls == ["10.1000/shared"]
 
 
 async def test_agent_paper_aggregation_can_succeed_with_no_valid_records(tmp_path: Path) -> None:

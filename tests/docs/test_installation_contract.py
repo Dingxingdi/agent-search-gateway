@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -6,9 +7,66 @@ _ROOT = Path(__file__).parents[2]
 
 
 def _section(document: str, heading: str) -> str:
-    _, marker, body = document.partition(f"{heading}\n")
-    assert marker, f"Missing documentation section: {heading}"
-    return body.partition("\n### ")[0].partition("\n## ")[0]
+    match = re.search(rf"^{re.escape(heading)}$", document, re.MULTILINE)
+    assert match, f"Missing documentation section: {heading}"
+    level = len(heading.split()[0])
+    return re.split(rf"^#{{1,{level}}} ", document[match.end() :], maxsplit=1, flags=re.M)[0]
+
+
+def test_installation_sources_and_extras() -> None:
+    installation = _section((_ROOT / "README.md").read_text(encoding="utf-8"), "## Installation")
+    assert "after verified publication" in installation.lower()
+    assert "agent-search-gateway==7.1.0" not in installation
+    git = "git+https://github.com/Dingxingdi/agent-search-gateway.git@v7.1.0"
+    for extra in ("", "[mcp]"):
+        name = f"agent-search-gateway{extra}"
+        assert f"uv tool install '{name} @ {git}'" in installation
+        assert f"uv tool install '{name}==<published PEP 440 version>'" in installation
+        requirement = f"'{name}'" if extra else name
+        assert f"uv tool install {requirement}`" in installation
+    for suffix in ("-py3-none-any.whl", ".tar.gz"):
+        filename = f"agent_search_gateway-7.1.0{suffix}"
+        assert f"uv tool install ./{filename}" in installation
+        requirement = f"agent-search-gateway[mcp] @ file://$PWD/{filename}"
+        assert f'uv tool install "{requirement}"' in installation
+    assert "agent-search-gateway-mcp --help" in installation
+    assert "MCP SDK" in installation
+
+
+def test_source_aware_upgrade_and_removal() -> None:
+    guide = _prose((_ROOT / "README.md").read_text(encoding="utf-8"), "### Upgrade or uninstall")
+    for term in (
+        "uv tool upgrade agent-search-gateway",
+        "version constraint",
+        "source",
+        "new tag",
+        "uv tool install '<complete new requirement>'",
+        "uv tool install --upgrade 'agent-search-gateway[mcp]'",
+        "uv tool uninstall agent-search-gateway",
+        "configuration",
+        "results",
+        "restart",
+        "OA cache",
+        "no TTL",
+    ):
+        assert term in guide
+    assert guide.index("agent-search-gateway stop") < guide.index("uv tool upgrade")
+    assert guide.index("agent-search-gateway stop") < guide.index("uv tool uninstall")
+
+
+def test_site_and_release_guides_link_to_tested_installation() -> None:
+    site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
+    assert "/main/config.example.toml" not in site
+    assert "agent-search-gateway#version-matched-configuration" in site
+    assert "agent-search-gateway#installation" in site
+    for path in ("README.md", "docs/site/index.html"):
+        document = (_ROOT / path).read_text(encoding="utf-8")
+        assert "uv tool install ." in document
+        assert "uv tool install '.[mcp]'" in document
+        assert "PyPI" in document and "v7.1.0" in document
+    assert "README.md#version-matched-configuration" in (_ROOT / "RELEASING.md").read_text()
+    settings = (_ROOT / "docs/maintainers/repository-settings.md").read_text()
+    assert "../../RELEASING.md#after-publishing" in settings
 
 
 def _prose(document: str, heading: str) -> str:

@@ -20,6 +20,7 @@ from agent_search_gateway.providers.contracts import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import langsearch
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import without_debug_body_previews
@@ -582,7 +583,7 @@ async def test_langsearch_diagnostic_error_preserves_business_failure(
 async def test_langsearch_response_diagnostic_error_preserves_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def unavailable(response: httpx.Response) -> dict[str, object]:
+    def unavailable(response: ResponseContext[object]) -> dict[str, object]:
         raise RuntimeError("unavailable diagnostics")
 
     monkeypatch.setattr(langsearch, "_search_response_diagnostics", unavailable)

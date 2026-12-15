@@ -3,13 +3,12 @@
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -24,17 +23,17 @@ from .common import (
 )
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     return json_search_response_diagnostics(
         response, results_key="results", include_invalid_results_kind=False
     )
 
 
 def _fetch_response_diagnostics(
-    response: httpx.Response, target: NormalizedURL
+    response: ResponseContext[object], target: NormalizedURL
 ) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     return _fetch_payload_diagnostics(payload, target)

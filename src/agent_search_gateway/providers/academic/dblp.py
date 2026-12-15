@@ -6,32 +6,32 @@ import logging
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from datetime import date
-
-import httpx
+from typing import cast
 
 from ...academic.normalization import normalize_dblp_key, normalize_doi
 from ...errors import ProtocolFailure
 from ...observability import log_event
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
+from ..response import ResponseContext
 from .common import AcademicHttpExecutor, protocol_failure, reject_item
 
 _DEFAULT_API_URL = "https://dblp.org/search/publ/api"
 
 
-def _parse_response(body: str) -> ET.Element:
-    try:
-        root = ET.fromstring(body)
-    except ET.ParseError as exc:
-        raise protocol_failure(
-            "dblp",
-            "response was not valid XML",
-            diagnostics={
-                "category": "decode",
-                "semantic_result": "unknown",
-                "response_kind": "unknown",
-            },
-        ) from exc
+def _xml_decode_failure() -> ProtocolFailure:
+    return protocol_failure(
+        "dblp",
+        "response was not valid XML",
+        diagnostics={
+            "category": "decode",
+            "semantic_result": "unknown",
+            "response_kind": "unknown",
+        },
+    )
+
+
+def _validate_response_root(root: ET.Element) -> None:
     if root.tag != "result" or root.find("hits") is None:
         raise protocol_failure(
             "dblp",
@@ -42,12 +42,13 @@ def _parse_response(body: str) -> ET.Element:
                 "response_kind": "xml",
             },
         )
-    return root
 
 
-def _response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        _parse_response(response.text)
+        _validate_response_root(cast(ET.Element, response.payload))
+    except ET.ParseError:
+        return _xml_decode_failure().diagnostics
     except ProtocolFailure as exc:
         return exc.diagnostics
     return {"semantic_result": "success", "response_kind": "xml"}
@@ -66,14 +67,17 @@ class DblpProvider:
         self._api_url = api_url
 
     async def search(self, query: str) -> list[PaperSearchHit]:
-        body = await self._executor.request_text(
-            "GET",
-            self._api_url,
-            stage="paper_search",
-            params={"q": query, "format": "xml", "h": 10},
-            response_diagnostics=_response_diagnostics,
-        )
-        root = _parse_response(body)
+        try:
+            root = await self._executor.request_xml(
+                "GET",
+                self._api_url,
+                stage="paper_search",
+                params={"q": query, "format": "xml", "h": 10},
+                response_diagnostics=_response_diagnostics,
+            )
+        except ET.ParseError as exc:
+            raise _xml_decode_failure() from exc
+        _validate_response_root(root)
         entries = root.findall("./hits/hit")
         counts = CandidateCounts(len(entries))
         hits: list[PaperSearchHit] = []

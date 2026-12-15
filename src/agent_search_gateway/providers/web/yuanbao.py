@@ -3,12 +3,11 @@
 import json
 import logging
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ..contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -35,10 +34,10 @@ def _error_diagnostics(error: object) -> dict[str, object]:
     )
 
 
-def _response_diagnostics(response: httpx.Response) -> dict[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object]:
     """Classify known envelope fields without changing business or retry handling."""
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return safe_diagnostic_fields({"category": "decode", "semantic_result": "unknown"})
     invalid_envelope = {"category": "invalid_envelope", "semantic_result": "unknown"}

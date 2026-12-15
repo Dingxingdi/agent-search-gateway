@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -55,6 +56,69 @@ def _record(*, doi: str = "10.1000/example", pdf: str | None = None) -> PaperRec
         license="",
         sources=("openalex",),
     )
+
+
+@pytest.mark.parametrize("is_open_access", [True, False])
+async def test_complete_records_skip_resolution(is_open_access: bool) -> None:
+    record = replace(
+        _record(pdf="https://publisher.example/paper.pdf"),
+        is_open_access=is_open_access,
+        oa_status="green",
+        license="cc-by",
+    )
+    resolver = RecordingResolver()
+
+    records = [record, replace(record, oa_status=" ", license=" ", sources=("core",))]
+    assert await enrich_paper_records(records, resolver) == records
+    assert resolver.calls == []
+
+
+async def test_canonical_duplicates_fill_only_missing_fields_in_original_order() -> None:
+    direct = _record(doi="doi:10.1000/Example", pdf="https://publisher.example/paper.pdf")
+    complete = replace(direct, is_open_access=False, oa_status="closed", license="restricted")
+    other = _record(doi="https://doi.org/10.1000/EXAMPLE")
+    resolved = OAResolution(
+        landing_url=normalize_url("https://repository.example/other"),
+        pdf_url=normalize_url("https://repository.example/other.pdf"),
+        is_open_access=True,
+        oa_status="green",
+        license="cc-by",
+    )
+    resolver = RecordingResolver(resolved)
+    records = [
+        complete,
+        replace(complete, pdf_url=None),
+        replace(complete, is_open_access=None),
+        replace(complete, oa_status=""),
+        replace(complete, license=""),
+        direct,
+        replace(other, is_open_access=True),
+        replace(other, is_open_access=False),
+    ]
+    filled = replace(other, pdf_url=resolved.pdf_url, oa_status="green", license="cc-by")
+
+    assert await enrich_paper_records(records, resolver) == [
+        complete,
+        replace(complete, pdf_url=resolved.pdf_url),
+        replace(complete, is_open_access=True),
+        replace(complete, oa_status="green"),
+        replace(complete, license="cc-by"),
+        replace(direct, is_open_access=True, oa_status="green", license="cc-by"),
+        replace(filled, is_open_access=True),
+        replace(filled, is_open_access=False),
+    ]
+    assert resolver.calls == ["10.1000/example"]
+
+
+async def test_disabled_resolution_returns_a_copy_and_missing_doi_never_queries() -> None:
+    records = [_record(), _record(doi="")]
+    result = await enrich_paper_records(records, None)
+    assert result == records
+    assert result is not records
+
+    resolver = RecordingResolver()
+    assert await enrich_paper_records(records[1:], resolver) == records[1:]
+    assert resolver.calls == []
 
 
 async def test_enrichment_runs_once_after_six_source_hits_deduplicate() -> None:
@@ -138,8 +202,14 @@ async def test_oa_rate_wait_timeout_retains_paper_and_logs_safe_reason(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     clock = ManualClock()
+    sleeping = asyncio.Event()
+
+    async def sleep(seconds: float) -> None:
+        sleeping.set()
+        await clock.sleep(seconds)
+
     gate = RateGate(
-        ResolvedRatePolicy(min_interval_seconds=3600), monotonic=clock.monotonic, sleep=clock.sleep
+        ResolvedRatePolicy(min_interval_seconds=3600), monotonic=clock.monotonic, sleep=sleep
     )
     await gate.permit(timeout_seconds=0)
 
@@ -156,10 +226,14 @@ async def test_oa_rate_wait_timeout_retains_paper_and_logs_safe_reason(
             contact_email=SecretValue("user@example.test"),
         )
         task = asyncio.create_task(enrich_paper_records([original], resolver))
-        await asyncio.sleep(0)
-        assert list(clock.sleepers.values()) == [0.5]
-        await clock.advance_to(0.5)
-        assert await asyncio.wait_for(task, 1) == [original]
+        try:
+            await asyncio.wait_for(sleeping.wait(), 3)
+            assert list(clock.sleepers.values()) == [0.5]
+            await clock.advance_to(0.5)
+            assert await asyncio.wait_for(task, 3) == [original]
+        finally:
+            task.cancel()
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
     failure_records = [
         record
         for record in caplog.records

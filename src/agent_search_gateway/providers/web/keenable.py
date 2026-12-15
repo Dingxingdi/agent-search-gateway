@@ -5,14 +5,13 @@ from collections.abc import Mapping
 from functools import partial
 from urllib.parse import urlencode
 
-import httpx
-
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -76,9 +75,9 @@ def _error_diagnostics(code: str) -> dict[str, object]:
     )
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     code = _error_code(payload)
@@ -194,12 +193,12 @@ class KeenableAdapter:
         return URLFetchCandidate(content, content)
 
     def _inspect_response(
-        self, response: httpx.Response, stage: str
+        self, response: ResponseContext[object], stage: str
     ) -> ProviderResponseFailure | None:
         if response.status_code != 200:
             return None
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return None
         code = _error_code(payload)

@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.credential_pool import CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
@@ -32,7 +33,11 @@ from agent_search_gateway.providers.contracts import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.pooled import PooledLLMClient, PooledWebProvider
+from agent_search_gateway.providers.pooled import (
+    PooledLLMClient,
+    PooledOAResolver,
+    PooledWebProvider,
+)
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
@@ -814,7 +819,9 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
         "crossref",
         "core",
     ]
-    assert runtime.oa_resolver is not None
+    assert isinstance(runtime.oa_resolver, CachedOAResolver)
+    assert isinstance(runtime.oa_resolver._resolver, PooledOAResolver)
+    assert runtime.search_orchestrator._paper_resolver is runtime.oa_resolver
     assert runtime.oa_resolver.name == "unpaywall"
     assert runtime.paper_search_orchestrator.providers == runtime.academic_search_providers
     assert runtime.paper_search_orchestrator.resolver is runtime.oa_resolver

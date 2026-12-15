@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 
+from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.credential_pool import CredentialMember
 from agent_search_gateway.providers.pooled import (
@@ -35,6 +36,8 @@ def restore_runtime_logger() -> Iterator[None]:
 
 def only_member(provider: object) -> CredentialMember[Any]:
     """Return the physical member for single-credential assembly assertions."""
+    if isinstance(provider, CachedOAResolver):
+        provider = provider._resolver
     assert isinstance(
         provider, (PooledWebProvider, PooledAcademicProvider, PooledOAResolver, PooledLLMClient)
     )

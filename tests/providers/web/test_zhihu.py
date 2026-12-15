@@ -15,12 +15,14 @@ from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.contracts import KeywordSearchHit, KeywordSearchProvider
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import zhihu
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.rate_limit import RateGate
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.response_decoding import wire_decode_counts
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/zhihu"
 _BRANCHES = ("zhihu_search", "global_search")
@@ -39,6 +41,7 @@ async def test_zhihu_search_combines_both_official_endpoints(
     caplog.set_level(logging.DEBUG)
     query = "  中文 & original /?  "
     requests: list[httpx.Request] = []
+    responses = {branch: httpx.Response(200, json=_fixture(branch)) for branch in _BRANCHES}
     started = int(time.time())
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -54,7 +57,7 @@ async def test_zhihu_search_combines_both_official_endpoints(
         assert request.headers["Content-Type"] == "application/json"
         assert started <= int(request.headers["X-Request-Timestamp"]) <= int(time.time())
         assert request.content == b""
-        return httpx.Response(200, json=_fixture(branch))
+        return responses[branch]
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         registration = build_default_registry().require("zhihu")
@@ -64,7 +67,8 @@ async def test_zhihu_search_combines_both_official_endpoints(
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         assert isinstance(adapter, KeywordSearchProvider)
-        hits = await adapter.search(query)
+        with wire_decode_counts(*responses.values()) as counts:
+            hits = await adapter.search(query)
 
     assert len(requests) == 2
     assert {request.url.path.rsplit("/", 1)[-1] for request in requests} == set(_BRANCHES)
@@ -86,6 +90,7 @@ async def test_zhihu_search_combines_both_official_endpoints(
         for record in caplog.records
         if getattr(record, "gateway_event", "").startswith("http_")
     }
+    assert counts == [1, 1]
     assert stages == set(_BRANCHES)
     assert not hasattr(adapter, "fetch")
 
@@ -1135,9 +1140,9 @@ async def test_zhihu_diagnostic_callback_failure_does_not_change_success(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    calls: list[httpx.Response] = []
+    calls: list[ResponseContext[object]] = []
 
-    def broken_diagnostics(response: httpx.Response) -> dict[str, object]:
+    def broken_diagnostics(response: ResponseContext[object]) -> dict[str, object]:
         calls.append(response)
         raise RuntimeError("synthetic diagnostic-only failure")
 

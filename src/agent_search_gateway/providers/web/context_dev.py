@@ -3,12 +3,11 @@
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...observability import SecretValue
 from ...url_normalization import NormalizedURL
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import best_effort_diagnostics
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     endpoint,
@@ -32,11 +31,11 @@ def _error_fields(root: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     if not response.is_success:
         return {"category": "http_status", "semantic_result": "error"}
     try:
-        root = response.json()
+        root = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if isinstance(root, dict):
@@ -97,7 +96,7 @@ class ContextDevAdapter:
         def parse(payload: object) -> URLFetchCandidate:
             return self._parse_fetch(payload, url)
 
-        def diagnostics(response: httpx.Response) -> Mapping[str, object]:
+        def diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
             if not response.is_success:
                 return {"category": "http_status", "semantic_result": "error"}
             return fetch_response_diagnostics(response, parse)

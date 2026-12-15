@@ -4,14 +4,13 @@ import logging
 from collections.abc import Mapping
 from urllib.parse import urlencode
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..http import ProviderResponseFailure, is_retryable_http_status
+from ..response import ResponseContext, ResponseHeaders
 from .common import (
     HttpRequester,
     candidate_rejection_reason,
@@ -30,7 +29,7 @@ _SAFE_REDIRECT_REASON = "redirect location was rejected"
 
 
 def _bounded_header(
-    headers: httpx.Headers, name: str, limit: int | None
+    headers: ResponseHeaders, name: str, limit: int | None
 ) -> tuple[str | None, bool]:
     """Validate one scalar; classification limits never truncate diagnostic text."""
     values = headers.get_list(name)
@@ -50,7 +49,7 @@ def _bounded_header(
     return value, False
 
 
-def _search_upstream_status(headers: httpx.Headers) -> tuple[int | None, bool]:
+def _search_upstream_status(headers: ResponseHeaders) -> tuple[int | None, bool]:
     raw_status, invalid = _bounded_header(headers, "x-brd-status-code", 3)
     if raw_status is None:
         return None, invalid
@@ -59,7 +58,7 @@ def _search_upstream_status(headers: httpx.Headers) -> tuple[int | None, bool]:
     return None, True
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     status, _ = _search_upstream_status(response.headers)
     return {
         **_search_body_diagnostics(response),
@@ -67,11 +66,11 @@ def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, objec
     }
 
 
-def _search_body_diagnostics(response: httpx.Response) -> Mapping[str, object]:
-    if not response.content:
+def _search_body_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
+    if response.body_empty:
         return {"category": "decode", "semantic_result": "unknown", "response_kind": "empty"}
     try:
-        payload = response.json()
+        payload = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if isinstance(payload, dict) and payload.get("error") is not None:
@@ -158,7 +157,9 @@ class BrightDataAdapter:
         )
         return hits
 
-    def _inspect_search_response(self, response: httpx.Response) -> ProviderResponseFailure | None:
+    def _inspect_search_response(
+        self, response: ResponseContext[object]
+    ) -> ProviderResponseFailure | None:
         code, invalid_code = _bounded_header(response.headers, "x-brd-error-code", 64)
         inner_status, invalid_status = _search_upstream_status(response.headers)
         explanations = response.headers.get_list("x-brd-error")

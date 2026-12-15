@@ -3,13 +3,12 @@
 import logging
 from collections.abc import Mapping
 
-import httpx
-
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...url_normalization import NormalizedURL
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
+from ..response import ResponseContext
 from .common import (
     JsonRequester,
     candidate_rejection_reason,
@@ -34,11 +33,11 @@ def _business_failure_diagnostics(root: Mapping[str, object]) -> dict[str, objec
     }
 
 
-def _search_response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     if not response.is_success:
         return {"category": "http_status", "semantic_result": "error"}
     try:
-        root = response.json()
+        root = response.payload
     except ValueError:
         return {"category": "decode", "semantic_result": "unknown"}
     if isinstance(root, dict):
@@ -124,7 +123,7 @@ class ValyuAdapter:
         def parse(payload: object) -> URLFetchCandidate:
             return self._parse_fetch(payload, url)
 
-        def diagnostics(response: httpx.Response) -> Mapping[str, object]:
+        def diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
             if not response.is_success:
                 return {"category": "http_status", "semantic_result": "error"}
             return fetch_response_diagnostics(response, parse)

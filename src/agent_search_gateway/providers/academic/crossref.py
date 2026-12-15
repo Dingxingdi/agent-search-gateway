@@ -8,11 +8,10 @@ import re
 from collections.abc import Mapping
 from datetime import date
 
-import httpx
-
 from ...academic.normalization import normalize_doi
 from ...observability import SecretValue
 from ..contracts import PaperSearchHit
+from ..response import ResponseContext
 from .common import (
     AcademicHttpExecutor,
     as_list,
@@ -30,7 +29,7 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _DATE_KEYS = ("published-print", "published-online", "published", "issued", "created")
 
 
-def _response_diagnostics(response: httpx.Response) -> Mapping[str, object]:
+def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     return json_candidates_diagnostics(response, "message", "items")
 
 

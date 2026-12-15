@@ -19,6 +19,7 @@ from ...retry import retry_async
 from ..contracts import ChatMessage
 from ..diagnostics import best_effort_diagnostics, diagnostic_fields_from_failure
 from ..http import HttpExecutor
+from ..response import ResponseContext
 
 _Result = TypeVar("_Result")
 
@@ -67,7 +68,7 @@ class ProtocolLLMClient(ABC):
 
     @abstractmethod
     def _response_diagnostics(
-        self, invocation: LLMInvocation, response: httpx.Response
+        self, invocation: LLMInvocation, response: ResponseContext[object]
     ) -> Mapping[str, object]: ...
 
     async def complete_text(
@@ -384,10 +385,10 @@ class NativeLLMClient(ProtocolLLMClient):
         return text
 
     def _response_diagnostics(
-        self, invocation: LLMInvocation, response: httpx.Response
+        self, invocation: LLMInvocation, response: ResponseContext[object]
     ) -> Mapping[str, object]:
         try:
-            payload = response.json()
+            payload = response.payload
         except ValueError:
             return {"category": "decode", "semantic_result": "unknown"}
         try:
