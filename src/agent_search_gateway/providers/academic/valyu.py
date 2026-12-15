@@ -5,10 +5,17 @@ import logging
 from ...academic.normalization import normalize_arxiv_id, normalize_doi
 from ...errors import InputFailure
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...url_normalization import normalize_url
 from ..contracts import PaperSearchHit
 from ..response import ResponseContext
 from .common import (
+    SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
     as_mapping,
@@ -45,6 +52,18 @@ def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object
 
 class ValyuProvider:
     name = "valyu"
+    search_policy = OperationPolicy(
+        defaults={"max_num_results": 10, "response_length": 1000},
+        protected=(
+            ("query",),
+            ("queries",),
+            ("search_type",),
+            ("included_sources",),
+            ("excluded_sources",),
+            ("sources",),
+            *SEARCH_RESPONSE_CONTROLS,
+        ),
+    )
 
     def __init__(
         self,
@@ -57,21 +76,26 @@ class ValyuProvider:
         self._credential = api_key
         self._api_url = api_url
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         reveal = self._credential.reveal
         payload = await self._executor.request_json(
             "POST",
             join_url(self._api_url, "v1/search"),
             stage="paper_search",
+            private_options=options.private,
             response_diagnostics=_response_diagnostics,
             headers={"X-API-Key": reveal()},
-            json_body={
-                "query": query,
-                "search_type": "proprietary",
-                "included_sources": ["academic"],
-                "max_num_results": 10,
-                "response_length": 1000,
-            },
+            json_body=compose_parameters(
+                {
+                    "query": query,
+                    "search_type": "proprietary",
+                    "included_sources": ["academic"],
+                },
+                options.values,
+            ),
         )
         results = _results(payload)
         if results is None:

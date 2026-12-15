@@ -35,16 +35,48 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             _ALLOWED_OPTIONS,
             "optional",
             "none",
+            operation_policies={"search": SemanticScholarProvider.search_policy},
         ),
         AcademicProviderRegistration(
-            "openalex", OpenAlexProvider, _ALLOWED_OPTIONS, "required", "optional"
+            "openalex",
+            OpenAlexProvider,
+            _ALLOWED_OPTIONS,
+            "required",
+            "optional",
+            operation_policies={"search": OpenAlexProvider.search_policy},
         ),
-        AcademicProviderRegistration("dblp", DblpProvider, _ALLOWED_OPTIONS, "none", "none"),
         AcademicProviderRegistration(
-            "crossref", CrossrefProvider, _ALLOWED_OPTIONS, "none", "optional"
+            "dblp",
+            DblpProvider,
+            _ALLOWED_OPTIONS,
+            "none",
+            "none",
+            operation_policies={"search": DblpProvider.search_policy},
         ),
-        AcademicProviderRegistration("core", CoreProvider, _ALLOWED_OPTIONS, "required", "none"),
-        AcademicProviderRegistration("valyu", ValyuProvider, _ALLOWED_OPTIONS, "required", "none"),
+        AcademicProviderRegistration(
+            "crossref",
+            CrossrefProvider,
+            _ALLOWED_OPTIONS,
+            "none",
+            "optional",
+            operation_policies={"search": CrossrefProvider.search_policy},
+        ),
+        AcademicProviderRegistration(
+            "core",
+            CoreProvider,
+            _ALLOWED_OPTIONS,
+            "required",
+            "none",
+            operation_policies={"search": CoreProvider.search_policy},
+        ),
+        AcademicProviderRegistration(
+            "valyu",
+            ValyuProvider,
+            _ALLOWED_OPTIONS,
+            "required",
+            "none",
+            operation_policies={"search": ValyuProvider.search_policy},
+        ),
     )
     for registration in registrations:
         registry.register(registration)

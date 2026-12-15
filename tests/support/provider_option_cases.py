@@ -126,7 +126,67 @@ class OperationCase:
     api_url: str = "https://api.example.test"
 
 
+_SCHOLAR_QUERY = {
+    "query": "graph",
+    "fields": (
+        "title,abstract,citationCount,authors,url,publicationDate,"
+        "externalIds,fieldsOfStudy,openAccessPdf"
+    ),
+}
+_CROSSREF_QUERY = {"query": "graph", "mailto": "contact@example.test"}
+_OPENALEX_QUERY = {"search": "graph", "mailto": "contact@example.test"}
+_PAPER_QUERY = {"query": "graph", "search_type": "proprietary", "included_sources": ["academic"]}
+
+
 CASES: dict[CaseKey, OperationCase] = {
+    ("academic", "semantic_scholar", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            PaperSearchHit(
+                source="semantic_scholar",
+                source_id="649DEF34F8BE52C8B66281AF98AE884C09AEF38B",
+                title="Attention Is All You Need",
+                authors=("Ashish Vaswani", "Noam Shazeer"),
+                abstract="Transformer abstract.",
+                doi="10.5555/3295222.3295349",
+                arxiv_id="1706.03762v5",
+                published_date=date(2017, 6, 12),
+                url=(
+                    "https://www.semanticscholar.org/paper/649DEF34F8BE52C8B66281AF98AE884C09AEF38B"
+                ),
+                pdf_url="https://example.test/attention.pdf",
+                topics=("Computer Science", "Mathematics"),
+                citation_count=12345,
+                is_open_access=True,
+            ),
+            PaperSearchHit(
+                source="semantic_scholar",
+                source_id="ABCDEF123456",
+                title="Minimal Paper",
+                url="https://www.semanticscholar.org/paper/ABCDEF123456",
+                citation_count=0,
+            ),
+        ],
+        method="GET",
+        api_url="https://api.example.test/graph/v1",
+        path="/graph/v1/paper/search",
+        headers={"x-api-key": "PRIVATE_AUTH"},
+        baseline={**_SCHOLAR_QUERY, "limit": "10"},
+        configured=Probe(
+            {"limit": 20, "offset": 1},
+            {**_SCHOLAR_QUERY, "limit": "20", "offset": "1"},
+        ),
+        override=Probe(
+            {"limit": 5, "year": "2020-2024"},
+            {**_SCHOLAR_QUERY, "limit": "5", "offset": "1", "year": "2020-2024"},
+        ),
+        synthetic=Probe(
+            {"futureFilter": "图 +%&q=2", "blank": ""},
+            {**_SCHOLAR_QUERY, "limit": "10", "futureFilter": "图 +%&q=2", "blank": ""},
+        ),
+        protected={"fields": "title"},
+    ),
     ("academic", "arxiv", "search"): OperationCase(
         target="graph",
         fixture="search.xml",
@@ -189,6 +249,230 @@ CASES: dict[CaseKey, OperationCase] = {
             },
         ),
         protected={"search_query": "(ti:graph OR abs:graph)"},
+    ),
+    ("academic", "crossref", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            PaperSearchHit(
+                source="crossref",
+                source_id="10.1000/crossref.example",
+                title="Crossref Example",
+                authors=("Alice Example", "Consortium"),
+                abstract="A structured abstract.",
+                doi="10.1000/crossref.example",
+                published_date=date(2023, 11, 9),
+                url="https://publisher.example/crossref",
+                pdf_url="https://publisher.example/crossref.pdf",
+                venue="Example Journal",
+                citation_count=42,
+            ),
+            PaperSearchHit(
+                source="crossref",
+                source_id="10.1000/no.date",
+                title="No Date Paper",
+                doi="10.1000/no.date",
+                url="https://doi.org/10.1000/no.date",
+            ),
+        ],
+        method="GET",
+        path="/works",
+        headers={},
+        baseline={**_CROSSREF_QUERY, "rows": "10", "sort": "relevance", "order": "desc"},
+        configured=Probe(
+            {"rows": 7, "sort": "published"},
+            {**_CROSSREF_QUERY, "rows": "7", "sort": "published", "order": "desc"},
+        ),
+        override=Probe(
+            {"order": "asc", "filter": "from-pub-date:2020-01-01"},
+            {
+                **_CROSSREF_QUERY,
+                "rows": "7",
+                "sort": "published",
+                "order": "asc",
+                "filter": "from-pub-date:2020-01-01",
+            },
+        ),
+        synthetic=Probe(
+            {"futureFilter": "图 +%&q=2"},
+            {
+                **_CROSSREF_QUERY,
+                "rows": "10",
+                "sort": "relevance",
+                "order": "desc",
+                "futureFilter": "图 +%&q=2",
+            },
+        ),
+        protected={"mailto": "contact@example.test"},
+    ),
+    ("academic", "openalex", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            PaperSearchHit(
+                source="openalex",
+                source_id="W2741809807",
+                title="OpenAlex Example",
+                authors=("Alice Example", "Bob Example"),
+                abstract="Hello world again",
+                doi="https://doi.org/10.1000/OPENALEX.EXAMPLE",
+                published_date=date(2024, 3, 4),
+                url="https://publisher.example/paper",
+                pdf_url="https://publisher.example/paper.pdf",
+                topics=("Machine Learning", "Artificial Intelligence"),
+                citation_count=77,
+                is_open_access=True,
+                oa_status="gold",
+                license="cc-by",
+            ),
+            PaperSearchHit(
+                source="openalex",
+                source_id="W999",
+                title="Fallback Landing",
+                url="https://openalex.org/W999",
+                is_open_access=False,
+                oa_status="closed",
+            ),
+        ],
+        method="GET",
+        path="/works",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={**_OPENALEX_QUERY, "per_page": "10"},
+        configured=Probe(
+            {"per_page": 9, "filter": "is_oa:true"},
+            {**_OPENALEX_QUERY, "per_page": "9", "filter": "is_oa:true"},
+        ),
+        override=Probe(
+            {"per_page": 4},
+            {**_OPENALEX_QUERY, "per_page": "4", "filter": "is_oa:true"},
+        ),
+        synthetic=Probe(
+            {"futureFilter": "图 +%&q=2", "blank": ""},
+            {**_OPENALEX_QUERY, "per_page": "10", "futureFilter": "图 +%&q=2", "blank": ""},
+        ),
+        protected={"search": "graph"},
+    ),
+    ("academic", "core", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            PaperSearchHit(
+                source="core",
+                source_id="123456",
+                title="CORE Example",
+                authors=("Alice Example", "Bob Example"),
+                abstract="Repository abstract.",
+                doi="10.1000/CORE.EXAMPLE",
+                published_date=date(2022, 5, 6),
+                url="https://core.ac.uk/works/123456",
+                pdf_url="https://core.ac.uk/download/pdf/123456.pdf",
+                venue="Example Repository",
+                topics=("Machine Learning", "Open Access"),
+                citation_count=8,
+            ),
+            PaperSearchHit(
+                source="core",
+                source_id="core-2",
+                title="Full Text Fallback",
+                authors=("String Author",),
+                url="https://core.ac.uk/works/core-2",
+                pdf_url="https://repository.example/fallback.pdf",
+                citation_count=0,
+            ),
+        ],
+        method="GET",
+        api_url="https://api.example.test/v3",
+        path="/v3/search/works/",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"q": "graph", "limit": "10", "offset": "0"},
+        configured=Probe(
+            {"limit": 8, "offset": 12},
+            {"q": "graph", "limit": "8", "offset": "12"},
+        ),
+        override=Probe(
+            {"offset": 0},
+            {"q": "graph", "limit": "8", "offset": "0"},
+        ),
+        synthetic=Probe(
+            {"futureFilter": "图 +%&q=2", "flag": False},
+            {
+                "q": "graph",
+                "limit": "10",
+                "offset": "0",
+                "futureFilter": "图 +%&q=2",
+                "flag": "false",
+            },
+        ),
+        protected={"q": "graph"},
+    ),
+    ("academic", "dblp", "search"): OperationCase(
+        target="graph",
+        fixture="search.xml",
+        result=[
+            PaperSearchHit(
+                source="dblp",
+                source_id="conf/example/Author24",
+                title="A Structured DBLP Paper",
+                authors=("Alice Example", "Bob Example"),
+                doi="10.1000/dblp.example",
+                published_date=date(2024, 1, 1),
+                url="https://dblp.org/rec/conf/example/Author24",
+                venue="ExampleConf",
+            ),
+        ],
+        method="GET",
+        api_url="https://api.example.test/search/publ/api",
+        path="/search/publ/api",
+        headers={},
+        baseline={"q": "graph", "format": "xml", "h": "10"},
+        configured=Probe(
+            {"h": 11, "f": 3},
+            {"q": "graph", "format": "xml", "h": "11", "f": "3"},
+        ),
+        override=Probe(
+            {"h": 2},
+            {"q": "graph", "format": "xml", "h": "2", "f": "3"},
+        ),
+        synthetic=Probe(
+            {"futureFilter": "图 +%&q=2"},
+            {"q": "graph", "format": "xml", "h": "10", "futureFilter": "图 +%&q=2"},
+        ),
+        protected={"format": "xml"},
+    ),
+    ("academic", "valyu", "search"): OperationCase(
+        target="graph",
+        fixture="paper_search.json",
+        result=[
+            PaperSearchHit(
+                source="valyu",
+                source_id="https://doi.org/10.1000/valyu.example",
+                title="An illustrative paper",
+                doi="10.1000/valyu.example",
+                url="https://doi.org/10.1000/valyu.example",
+            ),
+        ],
+        method="POST",
+        path="/v1/search",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline={**_PAPER_QUERY, "max_num_results": 10, "response_length": 1000},
+        configured=Probe(
+            {"max_num_results": 7, "response_length": 500},
+            {**_PAPER_QUERY, "max_num_results": 7, "response_length": 500},
+        ),
+        override=Probe(
+            {"max_num_results": 2},
+            {**_PAPER_QUERY, "max_num_results": 2, "response_length": 500},
+        ),
+        synthetic=Probe(
+            {"futureFilter": {"labels": ["图 +%&q=2", None, False]}},
+            {
+                **_PAPER_QUERY,
+                "max_num_results": 10,
+                "response_length": 1000,
+                "futureFilter": {"labels": ["图 +%&q=2", None, False]},
+            },
+        ),
+        protected={"included_sources": ["academic"]},
     ),
     ("web", "tavily", "search"): OperationCase(
         target="graph",

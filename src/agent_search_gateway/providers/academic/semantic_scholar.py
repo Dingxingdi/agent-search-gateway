@@ -6,10 +6,18 @@ import logging
 from collections.abc import Mapping
 
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_query_scalars,
+)
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (
+    SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
     as_mapping,
@@ -56,6 +64,11 @@ def _payload_diagnostics(payload: object) -> Mapping[str, object]:
 
 class SemanticScholarProvider:
     name = "semantic_scholar"
+    search_policy = OperationPolicy(
+        defaults={"limit": 10},
+        protected=(("query",), ("fields",), *SEARCH_RESPONSE_CONTROLS),
+        validate=validate_query_scalars,
+    )
 
     def __init__(
         self,
@@ -68,40 +81,34 @@ class SemanticScholarProvider:
         self._api_url = api_url
         self._credential = api_key
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._executor.request_json(
             "GET",
             join_url(self._api_url, "paper/search"),
             stage="paper_search",
             headers=self._request_headers(),
-            params={"query": query, "limit": 10, "fields": _FIELDS},
+            params=compose_parameters({"query": query, "fields": _FIELDS}, options.values),
+            private_options=options.private,
             response_diagnostics=_response_diagnostics,
         )
         envelope = as_mapping(payload)
-        if envelope is None:
-            reason = "invalid_data_envelope"
-            raise protocol_failure(
-                self.name,
-                reason,
-                reason=reason,
-                diagnostics=best_effort_diagnostics(lambda: _payload_diagnostics(payload)),
-            )
-        if "data" not in envelope:
-            reason = "missing_data_envelope"
-            raise protocol_failure(
-                self.name,
-                reason,
-                reason=reason,
-                diagnostics=best_effort_diagnostics(lambda: _payload_diagnostics(payload)),
-            )
-        data = as_list(envelope.get("data"))
+        data = as_list(envelope.get("data")) if envelope is not None else None
         if data is None:
-            reason = "invalid_data_envelope"
+            reason = (
+                "missing_data_envelope"
+                if envelope is not None and "data" not in envelope
+                else "invalid_data_envelope"
+            )
             raise protocol_failure(
                 self.name,
                 reason,
                 reason=reason,
-                diagnostics=best_effort_diagnostics(lambda: _payload_diagnostics(payload)),
+                diagnostics=best_effort_diagnostics(
+                    lambda: _payload_diagnostics(payload), private_options=options.private
+                ),
             )
         counts = CandidateCounts(len(data))
         hits: list[PaperSearchHit] = []

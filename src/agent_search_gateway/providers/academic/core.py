@@ -7,9 +7,17 @@ from collections.abc import Mapping
 
 from ...academic.normalization import normalize_core_id
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_query_scalars,
+)
 from ..contracts import PaperSearchHit
 from ..response import ResponseContext
 from .common import (
+    SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
     as_mapping,
@@ -31,6 +39,11 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 
 class CoreProvider:
     name = "core"
+    search_policy = OperationPolicy(
+        defaults={"limit": 10, "offset": 0},
+        protected=(("q",), ("fields",), *SEARCH_RESPONSE_CONTROLS),
+        validate=validate_query_scalars,
+    )
 
     def __init__(
         self,
@@ -43,13 +56,17 @@ class CoreProvider:
         self._api_url = api_url
         self._credential = api_key
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._executor.request_json(
             "GET",
             join_url(self._api_url, "search/works/"),
             stage="paper_search",
             headers=self._request_headers(),
-            params={"q": query, "limit": 10, "offset": 0},
+            params=compose_parameters({"q": query}, options.values),
+            private_options=options.private,
             response_diagnostics=_response_diagnostics,
         )
         envelope = as_mapping(payload)

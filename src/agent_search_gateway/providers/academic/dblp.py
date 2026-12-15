@@ -11,10 +11,22 @@ from typing import cast
 from ...academic.normalization import normalize_dblp_key, normalize_doi
 from ...errors import ProtocolFailure
 from ...observability import log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_query_scalars,
+)
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
 from ..response import ResponseContext
-from .common import AcademicHttpExecutor, protocol_failure, reject_item
+from .common import (
+    SEARCH_RESPONSE_CONTROLS,
+    AcademicHttpExecutor,
+    protocol_failure,
+    reject_item,
+)
 
 _DEFAULT_API_URL = "https://dblp.org/search/publ/api"
 
@@ -56,6 +68,11 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 
 class DblpProvider:
     name = "dblp"
+    search_policy = OperationPolicy(
+        defaults={"h": 10},
+        protected=(("q",), ("jsonp",), *SEARCH_RESPONSE_CONTROLS),
+        validate=validate_query_scalars,
+    )
 
     def __init__(
         self,
@@ -66,17 +83,27 @@ class DblpProvider:
         self._executor = executor
         self._api_url = api_url
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         try:
             root = await self._executor.request_xml(
                 "GET",
                 self._api_url,
                 stage="paper_search",
-                params={"q": query, "format": "xml", "h": 10},
+                params=compose_parameters({"q": query, "format": "xml"}, options.values),
+                private_options=options.private,
                 response_diagnostics=_response_diagnostics,
             )
         except ET.ParseError as exc:
-            raise _xml_decode_failure() from exc
+            if not options.private:
+                raise _xml_decode_failure() from exc
+        else:
+            return self._parse_result(root)
+        raise _xml_decode_failure()
+
+    def _parse_result(self, root: ET.Element) -> list[PaperSearchHit]:
         _validate_response_root(root)
         entries = root.findall("./hits/hit")
         counts = CandidateCounts(len(entries))

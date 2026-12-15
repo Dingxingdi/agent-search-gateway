@@ -1,5 +1,6 @@
 import json
 import logging
+import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlencode
@@ -8,7 +9,9 @@ import httpx
 import pytest
 
 from agent_search_gateway import provider_options
-from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
@@ -16,17 +19,175 @@ from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     OAResolverRegistration,
 )
-from agent_search_gateway.providers.contracts import KeywordSearchHit, ProviderCapabilities
+from agent_search_gateway.providers.contracts import (
+    AcademicSearchProvider,
+    KeywordSearchHit,
+    ProviderCapabilities,
+)
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
-from tests.support.http import RecordingJsonExecutor, recording_response_transport
+from tests.support.http import (
+    RecordingJsonExecutor,
+    provider_response,
+    recording_response_transport,
+)
 from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
+from tests.support.response_decoding import wire_decode_counts
 
 _FIXTURES = Path(__file__).parents[1] / "fixtures/providers"
+
+
+async def test_semantic_scholar_limit_is_encoded_once() -> None:
+    registration = build_default_academic_registry().require("semantic_scholar")
+    assert set(registration.operation_policies) == {"search"}
+    policy = registration.operation_policies["search"]
+    configured = {"limit": 20}
+    override = {"limit": 5, "year": "2020-2024"}
+    transport, requests = recording_response_transport(200, b'{"data":[]}')
+    async with httpx.AsyncClient(transport=transport) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="semantic_scholar")
+        adapter = registration.factory(executor=executor)
+        assert isinstance(adapter, AcademicSearchProvider)
+        for fields in (override, {}):
+            options = provider_options.prepare_options(policy, configured, fields)
+            assert await adapter.search("retrieval", effective_options=options) == []
+        assert await adapter.search("retrieval") == []
+
+    projection = (
+        "title,abstract,citationCount,authors,url,publicationDate,"
+        "externalIds,fieldsOfStudy,openAccessPdf"
+    )
+    fixed = [("query", "retrieval"), ("fields", projection)]
+    assert [request.url.params.multi_items() for request in requests] == [
+        [*fixed, ("limit", "5"), ("year", "2020-2024")],
+        [*fixed, ("limit", "20")],
+        [*fixed, ("limit", "10")],
+    ]
+    assert all("x-api-key" not in request.headers for request in requests)
+
+
+_ACADEMIC_QUERY_PROVIDERS = ("semantic_scholar", "crossref", "openalex", "core", "dblp")
+_ACADEMIC_PROVIDERS = (*_ACADEMIC_QUERY_PROVIDERS, "valyu")
+
+
+def _academic_adapter(
+    registration: AcademicProviderRegistration,
+    executor: HttpExecutor | RecordingJsonExecutor,
+    case: OperationCase,
+) -> AcademicSearchProvider:
+    credentials = {}
+    if registration.authentication != "none":
+        credentials["api_key"] = SecretValue("PRIVATE_AUTH")
+    if registration.contact != "none":
+        credentials["contact_email"] = SecretValue("contact@example.test")
+    adapter = registration.factory(executor=executor, api_url=case.api_url, **credentials)
+    assert isinstance(adapter, AcademicSearchProvider)
+    return adapter
+
+
+@pytest.mark.parametrize("provider", _ACADEMIC_QUERY_PROVIDERS)
+@pytest.mark.parametrize("value", [None, [], ["one"], {"filter": 1}])
+def test_academic_query_requires_one_scalar(provider: str, value: object) -> None:
+    policy = build_default_academic_registry().require(provider).operation_policies["search"]
+    fields = {"future": value}
+    with pytest.raises(provider_options.OptionError, match="scalar"):
+        provider_options.prepare_options(policy, fields, {"future": "repair"})
+    with pytest.raises(provider_options.OptionError, match="scalar"):
+        provider_options.prepare_options(policy, {}, fields)
+
+
+@pytest.mark.parametrize(
+    ("provider", "reserved"),
+    [
+        ("semantic_scholar", ("query", "fields", "x-api-key")),
+        ("crossref", ("query", "select", "mailto")),
+        ("openalex", ("search", "select", "group_by", "group-by", "mailto", "api_key")),
+        ("core", ("q", "fields", "authorization")),
+        ("dblp", ("q", "format", "jsonp")),
+        ("valyu", ("query", "queries", "search_type", "included_sources", "sources")),
+    ],
+)
+def test_academic_reserved_parameters(provider: str, reserved: tuple[str, ...]) -> None:
+    policy = build_default_academic_registry().require(provider).operation_policies["search"]
+    controls = (
+        "format",
+        "output",
+        "output_format",
+        "response_mode",
+        "response_format",
+        "callback",
+        "callback_url",
+        "callbackUrl",
+        "webhook",
+        "webhook_url",
+        "webhookUrl",
+        "actions",
+    )
+    for key in (*reserved, *controls):
+        fields = {key: "private-marker"}
+        for configured, override in [(fields, {}), ({}, fields)]:
+            with pytest.raises(provider_options.OptionError, match="Protected|Restricted"):
+                provider_options.prepare_options(policy, configured, override)
+
+
+@pytest.mark.parametrize("provider", _ACADEMIC_PROVIDERS)
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_private_academic_parser_failure(provider: str, pooled: bool) -> None:
+    marker = "private-reflected-filter"
+    fields: dict[str, object] = {"futureFilter": marker}
+    executor = RecordingJsonExecutor(
+        [ET.ParseError(marker) if provider == "dblp" else {"error": marker}]
+    )
+    registration = build_default_academic_registry().require(provider)
+    assert "search" in registration.operation_policies
+    adapter = _academic_adapter(registration, executor, CASES["academic", provider, "search"])
+    with pytest.raises(ProtocolFailure) as caught:
+        if pooled:
+            source = PooledAcademicProvider(
+                CredentialPool("academic", provider, [CredentialMember(adapter, CapacityGate(1))]),
+                policies=registration.operation_policies,
+                extra_body={"search": fields},
+            )
+            await source.search("query")
+        else:
+            policy = registration.operation_policies["search"]
+            options = provider_options.prepare_options(policy, {}, fields)
+            await adapter.search("query", effective_options=options)
+    [request] = executor.requests
+    assert request.private_options
+    error = caught.value
+    assert marker not in repr((error.args, vars(error), error.__cause__, error.__context__))
+    if provider == "semantic_scholar":
+        assert error.reason == "missing_data_envelope"
+        assert error.diagnostics["category"] == "provider_response"
+        assert "upstream_message" not in error.diagnostics
+    elif provider == "dblp":
+        assert error.diagnostics["category"] == "decode"
+
+
+@pytest.mark.parametrize("provider", _ACADEMIC_PROVIDERS)
+async def test_academic_options_share_one_decode(
+    provider: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    registration = build_default_academic_registry().require(provider)
+    case = CASES["academic", provider, "search"]
+    directory = _FIXTURES if provider == "valyu" else _FIXTURES / "academic"
+    response = httpx.Response(200, content=(directory / provider / case.fixture).read_bytes())
+    options, _ = _prepare_probe(case, registration.operation_policies["search"], "override")
+    async with provider_response(provider, response) as executor:
+        adapter = _academic_adapter(registration, executor, case)
+        with wire_decode_counts(response) as counts:
+            assert await adapter.search(case.target, effective_options=options) == case.result
+    assert counts == [1]
+    [diagnostic] = event_fields(caplog.records, "provider_response_diagnostic")
+    assert diagnostic["semantic_result"] == "success"
+    assert diagnostic["response_kind"] == ("xml" if provider == "dblp" else "object")
 
 
 async def test_tavily_search_forwards_only_native_fields() -> None:
@@ -166,7 +327,7 @@ async def test_operation_options(
     registration: AcademicProviderRegistration | WebProviderRegistration
     if category == "academic":
         registration = build_default_academic_registry().require(provider)
-        directory = _FIXTURES / "academic"
+        directory = _FIXTURES if provider == "valyu" else _FIXTURES / "academic"
     else:
         assert category == "web"
         registration = build_default_registry().require(provider)
@@ -177,8 +338,9 @@ async def test_operation_options(
     transport, requests = recording_response_transport(200, fixture)
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        adapter: object
         if isinstance(registration, AcademicProviderRegistration):
-            adapter = registration.factory(executor=executor, api_url=case.api_url)
+            adapter = _academic_adapter(registration, executor, case)
         else:
             auth = {"secret": SecretValue("PRIVATE_AUTH")} if registration.requires_api_key else {}
             adapter = registration.factory(

@@ -17,6 +17,22 @@ from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
 
+# These discovery adapters require synchronous, fixed-format paper responses.
+SEARCH_RESPONSE_CONTROLS = (
+    ("format",),
+    ("response_mode",),
+    ("response_format",),
+    ("output",),
+    ("output_format",),
+    ("callback",),
+    ("callback_url",),
+    ("callbackUrl",),
+    ("webhook",),
+    ("webhook_url",),
+    ("webhookUrl",),
+    ("actions",),
+)
+
 
 class AcademicHttpExecutor(Protocol):
     async def request_json(
