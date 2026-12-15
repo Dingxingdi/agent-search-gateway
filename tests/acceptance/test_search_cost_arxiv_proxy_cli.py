@@ -178,6 +178,107 @@ def _chat_models(calls: list[httpx.Request]) -> list[str]:
     return [json.loads(r.content)["model"] for r in calls if str(r.url) == _CHAT]
 
 
+async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePaths) -> None:
+    search = "https://parallel.test/v1/search"
+    extract = "https://parallel.test/v1/extract"
+    fresh = "https://article.test/fresh"
+    calls: list[httpx.Request] = []
+    upstream = _transport(
+        calls,
+        {
+            search: httpx.Response(
+                200, json={"results": [{"url": _TARGET, "excerpts": ["Abstract"]}]}
+            ),
+            extract: httpx.Response(
+                200, json={"results": [{"url": fresh, "full_content": "Article"}], "errors": []}
+            ),
+        },
+    )
+    defaults = {
+        "search": {
+            "mode": "turbo",
+            "advanced_settings": {
+                "fetch_policy": {
+                    "max_age_seconds": 3600,
+                    "timeout_seconds": 15,
+                    "disable_cache_fallback": True,
+                }
+            },
+        },
+        "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
+    }
+    query = ["keyword-search", "retrieval"]
+    selected = [*query, "--provider", "parallel"]
+    async with _gateway(
+        paths, upstream, web=("parallel",), web_options={"parallel": {"extra_body": defaults}}
+    ):
+        for invalid in (
+            [*query, "--options", '{"Parallel":{}}'],
+            [*selected, "--options", '{"search_queries":["private-marker"]}'],
+        ):
+            assert await _filtering_cli(paths, invalid) == (1, "", "Invalid provider options\n")
+        assert calls == []
+
+        raw = (
+            '{"objective":"Find benchmark reports","advanced_settings":{"fetch_policy":'
+            '{"timeout_seconds":8,"disable_cache_fallback":false}}}'
+        )
+        path = _successful_path(await _filtering_cli(paths, [*selected, "--options", raw]))
+        assert json.loads(path.read_text()) == {"url": _TARGET, "abstract": "Abstract"}
+        assert "objective" not in path.name and "benchmark" not in path.name
+        assert [(r.method, str(r.url)) for r in calls] == [("POST", search)]
+        assert json.loads(calls[0].content) == {
+            "search_queries": ["retrieval"],
+            "mode": "turbo",
+            "objective": "Find benchmark reports",
+            "advanced_settings": {
+                "fetch_policy": {
+                    "max_age_seconds": 3600,
+                    "timeout_seconds": 8,
+                    "disable_cache_fallback": False,
+                }
+            },
+        }
+
+        _successful_path(await _filtering_cli(paths, selected))
+        assert len(calls) == 2
+        assert json.loads(calls[1].content) == {
+            "search_queries": ["retrieval"],
+            "mode": "turbo",
+            "advanced_settings": {
+                "fetch_policy": {
+                    "max_age_seconds": 3600,
+                    "timeout_seconds": 15,
+                    "disable_cache_fallback": True,
+                }
+            },
+        }
+
+        fetch_options = '{"parallel":{"advanced_settings":{"fetch_policy":{"timeout_seconds":6}}}}'
+        argv = ["url-fetch", fresh, "--options", fetch_options]
+        assert await _filtering_cli(paths, argv) == (0, "Article\n", "")
+        assert json.loads(calls[2].content) == {
+            "urls": [fresh],
+            "advanced_settings": {
+                "full_content": True,
+                "fetch_policy": {"max_age_seconds": 7200, "timeout_seconds": 6},
+            },
+        }
+        assert _chat_models(calls) == ["judge", "safety"]
+        assert [(r.method, str(r.url)) for r in calls if str(r.url) != _CHAT] == [
+            ("POST", search),
+            ("POST", search),
+            ("POST", extract),
+        ]
+        assert all(r.headers["x-api-key"] == "x" for r in calls[:3])
+
+    calls.clear()
+    async with _gateway(paths, upstream, web=("parallel",)):
+        _successful_path(await _filtering_cli(paths, query))
+        assert [(r.method, str(r.url)) for r in calls] == [("POST", search)]
+        assert json.loads(calls[0].content) == {"search_queries": ["retrieval"]}
+
+
 @pytest.mark.parametrize("unexpected_body", [False, True])
 async def test_firecrawl_metadata_search_then_explicit_fetch(
     paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, unexpected_body: bool
