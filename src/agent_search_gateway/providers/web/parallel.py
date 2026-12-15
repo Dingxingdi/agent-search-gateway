@@ -5,6 +5,14 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
@@ -39,25 +47,34 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 _VALID_MODES = frozenset({"turbo", "fast", "basic", "advanced"})
 _FETCH_POLICY_KEYS = frozenset({"max_age_seconds", "timeout_seconds", "disable_cache_fallback"})
 _MIN_MAX_AGE_SECONDS = 600
+_OUT_OF_BAND_ACTIONS = (
+    ("webhook",),
+    ("webhook_url",),
+    ("callback",),
+    ("callback_url",),
+    ("actions",),
+)
 
 
-def _validate_mode(value: str | None) -> str | None:
-    if value is not None and (not isinstance(value, str) or value not in _VALID_MODES):
-        raise TypeError("mode must be turbo, fast, basic, advanced, or None")
-    return value
+def _validate_search(fields: NativeOptions) -> None:
+    if "mode" in fields:
+        mode = fields["mode"]
+        if not isinstance(mode, str) or mode not in _VALID_MODES:
+            raise OptionError("mode must be turbo, fast, basic or advanced")
+    _validate_fetch_policy(fields)
 
 
-def _validate_fetch_policy(
-    value: Mapping[str, object] | None,
-    *,
-    label: str,
-) -> dict[str, object] | None:
-    if value is None:
-        return None
-    if not isinstance(value, Mapping):
-        raise TypeError(f"{label} must be a mapping")
+def _validate_fetch_policy(fields: NativeOptions) -> None:
+    settings = fields.get("advanced_settings", {})
+    if not isinstance(settings, dict):
+        raise OptionError("advanced_settings must be an object")
+    if "fetch_policy" not in settings:
+        return
+    value = settings["fetch_policy"]
+    if not isinstance(value, dict):
+        raise OptionError("fetch_policy must be an object")
     if set(value) - _FETCH_POLICY_KEYS:
-        raise TypeError(f"{label} contains unsupported fields")
+        raise OptionError("fetch_policy contains unsupported fields")
 
     if "max_age_seconds" in value:
         max_age_seconds = value["max_age_seconds"]
@@ -66,22 +83,43 @@ def _validate_fetch_policy(
             or not isinstance(max_age_seconds, int)
             or max_age_seconds < _MIN_MAX_AGE_SECONDS
         ):
-            raise TypeError(f"{label}.max_age_seconds must be an integer >= 600")
+            raise OptionError("fetch_policy.max_age_seconds must be an integer >= 600")
 
     if "timeout_seconds" in value:
         timeout_seconds = value["timeout_seconds"]
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
-            raise TypeError(f"{label}.timeout_seconds must be numeric")
+            raise OptionError("fetch_policy.timeout_seconds must be numeric")
 
-    if "disable_cache_fallback" in value:
-        disable_cache_fallback = value["disable_cache_fallback"]
-        if not isinstance(disable_cache_fallback, bool):
-            raise TypeError(f"{label}.disable_cache_fallback must be boolean")
-
-    return dict(value)
+    if "disable_cache_fallback" in value and not isinstance(value["disable_cache_fallback"], bool):
+        raise OptionError("fetch_policy.disable_cache_fallback must be boolean")
 
 
 class ParallelAdapter:
+    search_policy = OperationPolicy(
+        protected=(
+            ("search_queries",),
+            ("search_query",),
+            ("query",),
+            ("queries",),
+            *_OUT_OF_BAND_ACTIONS,
+        ),
+        validate=_validate_search,
+        removed_config_keys={
+            "mode": "mode",
+            "search_fetch_policy": "advanced_settings.fetch_policy",
+        },
+    )
+    fetch_policy = OperationPolicy(
+        protected=(
+            ("urls",),
+            ("url",),
+            ("advanced_settings", "full_content"),
+            *_OUT_OF_BAND_ACTIONS,
+        ),
+        validate=_validate_fetch_policy,
+        removed_config_keys={"extract_fetch_policy": "advanced_settings.fetch_policy"},
+    )
+
     def __init__(
         self,
         *,
@@ -89,42 +127,28 @@ class ParallelAdapter:
         api_url: str,
         secret: SecretValue,
         http_executor: JsonRequester,
-        mode: str | None = None,
-        search_fetch_policy: Mapping[str, object] | None = None,
-        extract_fetch_policy: Mapping[str, object] | None = None,
     ) -> None:
         self.name = name
         self._api_url = api_url
         self._secret = secret
         self._http = http_executor
-        self._mode = _validate_mode(mode)
-        self._search_fetch_policy = _validate_fetch_policy(
-            search_fetch_policy,
-            label="search_fetch_policy",
-        )
-        self._extract_fetch_policy = _validate_fetch_policy(
-            extract_fetch_policy,
-            label="extract_fetch_policy",
-        )
 
     @property
     def _headers(self) -> dict[str, str]:
         return {"x-api-key": self._secret.reveal()}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
-        request_body: dict[str, object] = {"search_queries": [query]}
-        if self._mode is not None:
-            request_body["mode"] = self._mode
-        if self._search_fetch_policy is not None:
-            request_body["advanced_settings"] = {"fetch_policy": dict(self._search_fetch_policy)}
-
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
-            json_body=request_body,
+            json_body=compose_parameters({"search_queries": [query]}, options.values),
+            private_options=options.private,
         )
         root = require_object(payload, self.name, "search", "response")
         results = require_list(root.get("results"), self.name, "search", "results")
@@ -159,30 +183,29 @@ class ParallelAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
-        advanced_settings: dict[str, object] = {"full_content": True}
-        if self._extract_fetch_policy is not None:
-            advanced_settings["fetch_policy"] = dict(self._extract_fetch_policy)
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
+        core = {"urls": [str(url)], "advanced_settings": {"full_content": True}}
+
+        def parse(value: object) -> URLFetchCandidate:
+            return self._parse_fetch(value, url, private=options.private)
 
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/extract"),
             stage="fetch",
-            response_diagnostics=lambda response: self._fetch_response_diagnostics(response, url),
+            response_diagnostics=lambda response: fetch_response_diagnostics(response, parse),
             headers=self._headers,
-            json_body={
-                "urls": [str(url)],
-                "advanced_settings": advanced_settings,
-            },
+            json_body=compose_parameters(core, options.values),
+            private_options=options.private,
         )
-        return parse_fetch_with_diagnostics(payload, lambda value: self._parse_fetch(value, url))
+        return parse_fetch_with_diagnostics(payload, parse)
 
-    def _fetch_response_diagnostics(
-        self, response: ResponseContext[object], url: NormalizedURL
-    ) -> Mapping[str, object]:
-        return fetch_response_diagnostics(response, lambda value: self._parse_fetch(value, url))
-
-    def _parse_fetch(self, payload: object, url: NormalizedURL) -> URLFetchCandidate:
+    def _parse_fetch(
+        self, payload: object, url: NormalizedURL, *, private: bool
+    ) -> URLFetchCandidate:
         root = require_object(payload, self.name, "fetch", "response")
         results = require_list(root.get("results"), self.name, "fetch", "results")
         errors = require_list(root.get("errors"), self.name, "fetch", "errors")
@@ -199,17 +222,17 @@ class ParallelAdapter:
         for item in errors:
             provider_error = require_object(item, self.name, "fetch", "error")
             if normalized_match(provider_error.get("url"), url, self.name, "fetch"):
+                diagnostics: dict[str, object] = {
+                    "category": "provider_response",
+                    "semantic_result": "error",
+                }
+                if not private:
+                    diagnostics.update(selected_error_fields(provider_error))
+                    diagnostics.update(selected_error_fields(provider_error.get("error")))
                 raise failure(
                     self.name,
                     "fetch",
                     "provider reported extraction failure",
-                    diagnostics=safe_diagnostic_fields(
-                        {
-                            "category": "provider_response",
-                            "semantic_result": "error",
-                            **selected_error_fields(provider_error),
-                            **selected_error_fields(provider_error.get("error")),
-                        }
-                    ),
+                    diagnostics=safe_diagnostic_fields(diagnostics),
                 )
         raise failure(self.name, "fetch", "matching extraction result was not returned")

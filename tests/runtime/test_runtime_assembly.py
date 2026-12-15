@@ -54,6 +54,7 @@ from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger
+from tests.support.provider_option_cases import CASES, PARALLEL_EXAMPLE_FETCH
 
 
 class _CountingAsyncClient(httpx.AsyncClient):
@@ -111,12 +112,26 @@ def _config() -> dict[str, object]:
             "parallel": {
                 "enable_search": True,
                 "enable_fetch": True,
-                "mode": "turbo",
-                "search_fetch_policy": {"max_age_seconds": 3600},
-                "extract_fetch_policy": {
-                    "max_age_seconds": 600,
-                    "timeout_seconds": 30,
-                    "disable_cache_fallback": True,
+                "extra_body": {
+                    "search": {
+                        "mode": "turbo",
+                        "advanced_settings": {
+                            "fetch_policy": {
+                                "max_age_seconds": 3600,
+                                "timeout_seconds": 15,
+                                "disable_cache_fallback": True,
+                            }
+                        },
+                    },
+                    "fetch": {
+                        "advanced_settings": {
+                            "fetch_policy": {
+                                "max_age_seconds": 600,
+                                "timeout_seconds": 30,
+                                "disable_cache_fallback": True,
+                            }
+                        }
+                    },
                 },
                 "credentials": [
                     {
@@ -435,9 +450,7 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
     ]
     parallel_registration = registry.get("parallel")
     assert parallel_registration is not None
-    assert parallel_registration.allowed_config_keys == frozenset(
-        {"api_url", "mode", "search_fetch_policy", "extract_fetch_policy"}
-    )
+    assert parallel_registration.allowed_config_keys == {"api_url"}
     environment = _environment()
     resolved = resolve_config(_config(), registry, environment)
     clients: list[_CountingAsyncClient] = []
@@ -694,36 +707,53 @@ async def test_runtime_maps_invalid_brightdata_zone_to_config_failure(
         resolve_config(raw, registry, environment)
 
 
-async def test_runtime_maps_invalid_parallel_adapter_config_to_config_failure(
-    tmp_path: Path,
-) -> None:
-    registry = build_default_registry()
+def test_invalid_parallel_options_fail_before_runtime_assembly() -> None:
     raw = _config()
     web = raw["web_providers"]
     assert isinstance(web, dict)
-    parallel = web["parallel"]
-    assert isinstance(parallel, dict)
-    parallel["mode"] = "invalid"
-    resolved = resolve_config(raw, registry, _environment())
-    clients: list[_CountingAsyncClient] = []
+    web["parallel"]["extra_body"]["search"]["mode"] = "invalid"
+    with pytest.raises(ConfigFailure, match="web_providers.parallel.extra_body.search"):
+        resolve_config(raw, build_default_registry(), _environment())
 
-    def client_factory(**kwargs: object) -> httpx.AsyncClient:
-        client = _CountingAsyncClient()
-        clients.append(client)
-        return client
 
-    with pytest.raises(
-        ConfigFailure,
-        match="Invalid configuration for web provider parallel",
-    ):
-        await Runtime.build(
-            resolved,
-            RuntimePaths.from_home(tmp_path),
-            registry=registry,
-            http_client_factory=client_factory,
-        )
+async def test_parallel_pool_overrides_one_call_without_changing_defaults(tmp_path: Path) -> None:
+    requests: list[httpx.Request] = []
+    target = normalize_url("https://example.com/parallel")
 
-    assert clients and all(client.close_calls == 1 for client in clients)
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/v1/search":
+            return httpx.Response(200, json={"results": []})
+        result = {"url": str(target), "full_content": "body"}
+        return httpx.Response(200, json={"results": [result], "errors": []})
+
+    config = resolve_config(_config(), build_default_registry(), _environment())
+    parallel = next(provider for provider in config.web.providers if provider.name == "parallel")
+    assert parallel.options == {}
+    assert parallel.credentials[0].options == {"api_url": "https://parallel.example.test"}
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: _CountingAsyncClient(respond),
+    )
+    try:
+        provider = runtime.web_search_providers[-1]
+        assert isinstance(provider, PooledWebProvider)
+        case = CASES[("web", "parallel", "search")]
+        options = provider.prepare_options("search", case.override.fields)
+        assert await provider.search("retrieval", effective_options=options) == []
+        assert await provider.search("retrieval") == []
+        assert (await provider.fetch(target)).content == "body"
+        assert [request.headers.get_list("x-api-key") for request in requests] == [
+            ["PARALLEL_CREDENTIAL_SENTINEL"]
+        ] * 3
+        assert [json.loads(request.content) for request in requests] == [
+            case.override.expected,
+            case.configured.expected,
+            PARALLEL_EXAMPLE_FETCH,
+        ]
+    finally:
+        await runtime.aclose()
 
 
 @pytest.mark.parametrize("reserved_key", ["name", "http_executor", "secret"])

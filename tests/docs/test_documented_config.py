@@ -27,6 +27,7 @@ from agent_search_gateway.providers.academic.defaults import (
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.provider_option_cases import PARALLEL_EXAMPLE_FETCH, PARALLEL_EXAMPLE_SEARCH
 
 _ROOT = Path(__file__).parents[2]
 
@@ -748,6 +749,44 @@ async def test_example_http_options_reach_runtime_requests(
     assert json.loads(by_path["/v1/chat/completions"].content)["model"] == "example-model"
 
 
+async def test_migrated_parallel_example_preserves_search_and_extract(tmp_path: Path) -> None:
+    data = load_toml(_ROOT / "config.example.toml")
+    web = data["web_providers"]
+    assert isinstance(web, dict)
+    data["web_providers"] = {"parallel": web["parallel"]}
+    config = resolve_config(data, build_default_registry(), _stub_environment(data))
+    requests: list[httpx.Request] = []
+    fixtures = _ROOT / "tests/fixtures/providers/parallel"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        filename = {"/v1/search": "search.json", "/v1/extract": "extract.json"}[request.url.path]
+        return httpx.Response(200, content=(fixtures / filename).read_bytes())
+
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        [search] = runtime.web_search_providers
+        [fetch] = runtime.web_fetch_providers
+        [hit] = await search.search("hello world")
+        result = await fetch.fetch(normalize_url(hit.url))
+        assert result.content == "# Parallel page\n\nFull page content."
+    finally:
+        await runtime.aclose()
+    assert [str(request.url) for request in requests] == [
+        "https://api.parallel.ai/v1/search",
+        "https://api.parallel.ai/v1/extract",
+    ]
+    assert all(request.method == "POST" for request in requests)
+    assert [json.loads(request.content) for request in requests] == [
+        PARALLEL_EXAMPLE_SEARCH,
+        PARALLEL_EXAMPLE_FETCH,
+    ]
+
+
 def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_help() -> None:
     config_path = _ROOT / "config.example.toml"
     readme_path = _ROOT / "README.md"
@@ -775,20 +814,9 @@ def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_he
     parallel = next(item for item in resolved.web.providers if item.name == "parallel")
     assert parallel.enable_search is True
     assert parallel.enable_fetch is True
-    assert dict(parallel.credentials[0].options) == {
-        "api_url": "https://api.parallel.ai",
-        "mode": "turbo",
-        "search_fetch_policy": {
-            "max_age_seconds": 3600,
-            "timeout_seconds": 15,
-            "disable_cache_fallback": False,
-        },
-        "extract_fetch_policy": {
-            "max_age_seconds": 600,
-            "timeout_seconds": 30,
-            "disable_cache_fallback": True,
-        },
-    }
+    assert parallel.options == {}
+    assert dict(parallel.credentials[0].options) == {"api_url": "https://api.parallel.ai"}
+    assert set(parallel.extra_body) == {"search", "fetch"}
 
     readme = readme_path.read_text(encoding="utf-8")
     documented = set(

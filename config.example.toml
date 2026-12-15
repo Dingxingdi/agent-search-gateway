@@ -95,7 +95,6 @@ api_key_env = "TINYFISH_API_KEY"
 [web_providers.parallel]
 enable_search = true
 enable_fetch = true
-mode = "turbo"
 
 [[web_providers.parallel.credentials]]
 # Keyed Build API Search and Extract. Launch MCP has a different policy.
@@ -103,12 +102,15 @@ rate_limits = [{ requests = 600, period_seconds = 60 }]
 api_url = "https://api.parallel.ai"
 api_key_env = "PARALLEL_API_KEY"
 
-[web_providers.parallel.search_fetch_policy]
+[web_providers.parallel.extra_body.search]
+mode = "turbo"
+
+[web_providers.parallel.extra_body.search.advanced_settings.fetch_policy]
 max_age_seconds = 3600
 timeout_seconds = 15
 disable_cache_fallback = false
 
-[web_providers.parallel.extract_fetch_policy]
+[web_providers.parallel.extra_body.fetch.advanced_settings.fetch_policy]
 max_age_seconds = 600
 timeout_seconds = 30
 disable_cache_fallback = true

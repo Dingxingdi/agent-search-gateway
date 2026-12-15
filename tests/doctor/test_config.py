@@ -9,6 +9,29 @@ from agent_search_gateway.config import load_toml, resolve_config
 from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor, run_doctor
 from agent_search_gateway.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_valid_config
+from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
+
+
+@pytest.mark.parametrize("migration", MIGRATIONS, ids=lambda row: row.legacy)
+@pytest.mark.parametrize("variant", ["alone", "equal", "conflict", "disabled"])
+async def test_doctor_reports_removed_provider_option(
+    tmp_path: Path, migration: MigrationCase, variant: str
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+    original = migration.toml(variant)
+    paths.config_file.write_bytes(original)
+
+    report = await run_doctor(paths, environ={})
+
+    assert report.exit_code == 1
+    failures = [check.message for check in report.checks if check.status is DoctorStatus.FAIL]
+    assert len(failures) == 1
+    assert failures[0].count(migration.hint) == 1
+    assert "private-marker" not in repr(report)
+    assert migration.original not in failures[0]
+    assert migration.conflict not in failures[0]
+    assert paths.config_file.read_bytes() == original
 
 
 async def test_doctor_reports_missing_and_invalid_config_without_stopping_other_checks(

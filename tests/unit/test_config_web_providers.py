@@ -921,9 +921,10 @@ def test_disabled_parallel_requires_no_credential_and_preserves_allowed_options(
                 "enable_search": False,
                 "enable_fetch": False,
                 "credentials": [{"api_url": "https://parallel.example.test"}],
-                "mode": "invalid-but-unused",
-                "search_fetch_policy": {"max_age_seconds": 1},
-                "extract_fetch_policy": {"unknown_nested": True},
+                "extra_body": {
+                    "search": {"mode": "fast"},
+                    "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 600}}},
+                },
             }
         }
     }
@@ -933,10 +934,10 @@ def test_disabled_parallel_requires_no_credential_and_preserves_allowed_options(
     [parallel] = resolved.providers
     assert parallel.name == "parallel"
     assert parallel.credentials == ()
-    assert dict(parallel.options) == {
-        "mode": "invalid-but-unused",
-        "search_fetch_policy": {"max_age_seconds": 1},
-        "extract_fetch_policy": {"unknown_nested": True},
+    assert parallel.options == {}
+    assert parallel.extra_body == {
+        "search": {"mode": "fast"},
+        "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 600}}},
     }
 
 

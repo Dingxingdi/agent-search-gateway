@@ -1,13 +1,20 @@
 import json
-from collections.abc import Mapping
+import logging
 from pathlib import Path
-from typing import Literal, cast
 
+import httpx
 import pytest
 
-from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.config import resolve_web_provider_config
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
+from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.provider_options import OptionError, prepare_options
+from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate, WebAdapter
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -17,28 +24,6 @@ _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/parallel"
 
 def _fixture(name: str) -> object:
     return json.loads((_FIXTURES / name).read_text(encoding="utf-8"))
-
-
-def _adapter_with_policy(
-    slot: Literal["search", "extract"],
-    policy: object,
-) -> ParallelAdapter:
-    value = cast(Mapping[str, object], policy)
-    if slot == "search":
-        return ParallelAdapter(
-            name="parallel",
-            api_url="https://parallel.example.test/",
-            secret=SecretValue("x"),
-            http_executor=RecordingJsonExecutor([]),
-            search_fetch_policy=value,
-        )
-    return ParallelAdapter(
-        name="parallel",
-        api_url="https://parallel.example.test/",
-        secret=SecretValue("x"),
-        http_executor=RecordingJsonExecutor([]),
-        extract_fetch_policy=value,
-    )
 
 
 async def test_parallel_search_builds_minimal_v1_request_and_maps_excerpts() -> None:
@@ -83,10 +68,15 @@ async def test_parallel_search_includes_configured_mode(mode: str) -> None:
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
         http_executor=executor,
-        mode=mode,
     )
-
-    await adapter.search("hello world")
+    fields = {"mode": mode}
+    table = {"extra_body": {"search": fields}}
+    resolved = resolve_web_provider_config(
+        {"web_providers": {"parallel": table}}, build_default_registry(), {}
+    )
+    assert resolved.providers[0].extra_body == {"search": fields}
+    options = prepare_options(adapter.search_policy, {}, fields)
+    await adapter.search("hello world", effective_options=options)
 
     [request] = executor.requests
     assert request.json_body == {"search_queries": ["hello world"], "mode": mode}
@@ -107,42 +97,6 @@ async def test_parallel_search_omits_mode_when_not_configured() -> None:
     assert request.json_body == {"search_queries": ["hello world"]}
 
 
-async def test_parallel_search_maps_only_search_fetch_policy() -> None:
-    executor = RecordingJsonExecutor([{"results": []}])
-    adapter = ParallelAdapter(
-        name="parallel",
-        api_url="https://parallel.example.test/",
-        secret=SecretValue("x"),
-        http_executor=executor,
-        mode="turbo",
-        search_fetch_policy={
-            "max_age_seconds": 3600,
-            "timeout_seconds": 15,
-            "disable_cache_fallback": False,
-        },
-        extract_fetch_policy={
-            "max_age_seconds": 600,
-            "timeout_seconds": 30,
-            "disable_cache_fallback": True,
-        },
-    )
-
-    await adapter.search("hello world")
-
-    [request] = executor.requests
-    assert request.json_body == {
-        "search_queries": ["hello world"],
-        "mode": "turbo",
-        "advanced_settings": {
-            "fetch_policy": {
-                "max_age_seconds": 3600,
-                "timeout_seconds": 15,
-                "disable_cache_fallback": False,
-            }
-        },
-    }
-
-
 @pytest.mark.parametrize(
     "policy",
     [
@@ -161,10 +115,11 @@ async def test_parallel_search_maps_partial_search_fetch_policy(
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
         http_executor=executor,
-        search_fetch_policy=policy,
     )
-
-    await adapter.search("hello world")
+    options = prepare_options(
+        adapter.search_policy, {"advanced_settings": {"fetch_policy": policy}}, {}
+    )
+    await adapter.search("hello world", effective_options=options)
 
     [request] = executor.requests
     assert request.json_body == {
@@ -316,42 +271,6 @@ async def test_parallel_extract_requests_full_content_and_maps_matching_body() -
     assert "session_id" not in request.json_body
 
 
-async def test_parallel_extract_maps_only_extract_fetch_policy() -> None:
-    executor = RecordingJsonExecutor([_fixture("extract.json"), {"results": []}])
-    adapter = ParallelAdapter(
-        name="parallel",
-        api_url="https://parallel.example.test/",
-        secret=SecretValue("x"),
-        http_executor=executor,
-        search_fetch_policy={"max_age_seconds": 3600},
-        extract_fetch_policy={
-            "max_age_seconds": 600,
-            "timeout_seconds": 30,
-            "disable_cache_fallback": True,
-        },
-    )
-
-    await adapter.fetch(normalize_url("https://example.com/parallel"))
-    await adapter.search("hello world")
-
-    extract_request, search_request = executor.requests
-    assert extract_request.json_body == {
-        "urls": ["https://example.com/parallel"],
-        "advanced_settings": {
-            "full_content": True,
-            "fetch_policy": {
-                "max_age_seconds": 600,
-                "timeout_seconds": 30,
-                "disable_cache_fallback": True,
-            },
-        },
-    }
-    assert search_request.json_body == {
-        "search_queries": ["hello world"],
-        "advanced_settings": {"fetch_policy": {"max_age_seconds": 3600}},
-    }
-
-
 @pytest.mark.parametrize(
     "policy",
     [
@@ -370,10 +289,11 @@ async def test_parallel_extract_maps_partial_extract_fetch_policy(
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
         http_executor=executor,
-        extract_fetch_policy=policy,
     )
-
-    await adapter.fetch(normalize_url("https://example.com/parallel"))
+    options = prepare_options(
+        adapter.fetch_policy, {"advanced_settings": {"fetch_policy": policy}}, {}
+    )
+    await adapter.fetch(normalize_url("https://example.com/parallel"), effective_options=options)
 
     [request] = executor.requests
     assert request.json_body == {
@@ -560,47 +480,66 @@ async def test_parallel_extract_malformed_top_level_response_fails(payload: obje
         await adapter.fetch(normalize_url("https://example.com/parallel"))
 
 
-@pytest.mark.parametrize("mode", [None, "turbo", "fast", "basic", "advanced"])
-def test_parallel_accepts_valid_mode(mode: str | None) -> None:
-    ParallelAdapter(
-        name="parallel",
-        api_url="https://parallel.example.test/",
-        secret=SecretValue("x"),
-        http_executor=RecordingJsonExecutor([]),
-        mode=mode,
-    )
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        None,
+        "invalid",
+        [],
+        {"fetch_policy": None},
+        {"fetch_policy": "live"},
+        {"fetch_policy": 1},
+        {"fetch_policy": True},
+        {"fetch_policy": []},
+        {"fetch_policy": {"max_age_seconds": 600, "private-marker": True}},
+        *(
+            {"fetch_policy": {"max_age_seconds": value}}
+            for value in [599, 0, -1, 600.0, True, "600"]
+        ),
+        *({"fetch_policy": {"timeout_seconds": value}} for value in [True, False, "30", [], {}]),
+        *({"fetch_policy": {"disable_cache_fallback": value}} for value in [0, 1, "false", None]),
+    ],
+)
+def test_parallel_rejects_invalid_settings(operation: str, settings: object) -> None:
+    _assert_invalid_options(operation, {"advanced_settings": settings})
 
 
-@pytest.mark.parametrize("invalid", ["ADVANCED", "", 1, True, {}])
-def test_parallel_invalid_mode_raises_type_error(invalid: object) -> None:
-    with pytest.raises(TypeError):
-        ParallelAdapter(
-            name="parallel",
-            api_url="https://parallel.example.test/",
-            secret=SecretValue("x"),
-            http_executor=RecordingJsonExecutor([]),
-            mode=cast(str, invalid),
-        )
+@pytest.mark.parametrize("invalid", ["ADVANCED", "", 1, True, {}, None])
+def test_parallel_invalid_mode(invalid: object) -> None:
+    _assert_invalid_options("search", {"mode": invalid})
 
 
-@pytest.mark.parametrize("slot", ["search", "extract"])
-@pytest.mark.parametrize("invalid", ["live", 1, True, []])
-def test_parallel_policy_validation_rejects_non_mapping_container(
-    slot: Literal["search", "extract"], invalid: object
-) -> None:
-    with pytest.raises(TypeError):
-        _adapter_with_policy(slot, invalid)
+@pytest.mark.parametrize(
+    ("operation", "native"),
+    [
+        ("search", {"search_queries": ["hello world"]}),
+        ("search", {"query": "alternate"}),
+        ("search", {"queries": ["alternate"]}),
+        ("search", {"search_query": "alternate"}),
+        ("fetch", {"url": "https://example.com/parallel"}),
+        ("fetch", {"urls": ["https://example.com/parallel"]}),
+        ("fetch", {"advanced_settings": {"full_content": True}}),
+        ("fetch", {"advanced_settings": {"full_content": False}}),
+        ("fetch", {"advanced_settings": {"full_content": {"value": True}}}),
+    ],
+)
+def test_parallel_protects_inputs(operation: str, native: dict[str, object]) -> None:
+    _assert_invalid_options(operation, native)
 
 
-@pytest.mark.parametrize("slot", ["search", "extract"])
-def test_parallel_policy_validation_rejects_unknown_key(
-    slot: Literal["search", "extract"],
-) -> None:
-    with pytest.raises(TypeError):
-        _adapter_with_policy(slot, {"max_age_seconds": 600, "unknown": True})
+def _assert_invalid_options(operation: str, native: dict[str, object]) -> None:
+    registry = build_default_registry()
+    policy = registry.require("parallel").operation_policies[operation]
+    table = {"extra_body": {operation: native}}
+    with pytest.raises(ConfigFailure, match=f"web_providers.parallel.extra_body.{operation}"):
+        resolve_web_provider_config({"web_providers": {"parallel": table}}, registry, {})
+    with pytest.raises(OptionError) as caught:
+        prepare_options(policy, {}, native)
+    assert "private-marker" not in repr(caught.value)
 
 
-@pytest.mark.parametrize("slot", ["search", "extract"])
+@pytest.mark.parametrize("operation", ["search", "fetch"])
 @pytest.mark.parametrize(
     "policy",
     [
@@ -616,36 +555,15 @@ def test_parallel_policy_validation_rejects_unknown_key(
     ],
 )
 def test_parallel_policy_validation_accepts_valid_fields(
-    slot: Literal["search", "extract"], policy: dict[str, object]
+    operation: str, policy: dict[str, object]
 ) -> None:
-    _adapter_with_policy(slot, policy)
-
-
-@pytest.mark.parametrize("slot", ["search", "extract"])
-@pytest.mark.parametrize("invalid", [599, 0, -1, 600.0, True, "600"])
-def test_parallel_policy_validation_rejects_invalid_max_age_seconds(
-    slot: Literal["search", "extract"], invalid: object
-) -> None:
-    with pytest.raises(TypeError):
-        _adapter_with_policy(slot, {"max_age_seconds": invalid})
-
-
-@pytest.mark.parametrize("slot", ["search", "extract"])
-@pytest.mark.parametrize("invalid", [True, False, "30", [], {}])
-def test_parallel_policy_validation_rejects_invalid_timeout_seconds(
-    slot: Literal["search", "extract"], invalid: object
-) -> None:
-    with pytest.raises(TypeError):
-        _adapter_with_policy(slot, {"timeout_seconds": invalid})
-
-
-@pytest.mark.parametrize("slot", ["search", "extract"])
-@pytest.mark.parametrize("invalid", [0, 1, "false", None])
-def test_parallel_policy_validation_rejects_invalid_disable_cache_fallback(
-    slot: Literal["search", "extract"], invalid: object
-) -> None:
-    with pytest.raises(TypeError):
-        _adapter_with_policy(slot, {"disable_cache_fallback": invalid})
+    registry = build_default_registry()
+    fields = {"advanced_settings": {"fetch_policy": policy}}
+    table = {"extra_body": {operation: fields}}
+    resolved = resolve_web_provider_config({"web_providers": {"parallel": table}}, registry, {})
+    assert resolved.providers[0].extra_body == {operation: fields}
+    operation_policy = registry.require("parallel").operation_policies[operation]
+    assert prepare_options(operation_policy, {}, fields).values == fields
 
 
 async def test_parallel_policy_mutation_does_not_change_captured_configuration() -> None:
@@ -663,16 +581,20 @@ async def test_parallel_policy_mutation_does_not_change_captured_configuration()
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
         http_executor=executor,
-        search_fetch_policy=search_policy,
-        extract_fetch_policy=extract_policy,
+    )
+    search = prepare_options(
+        adapter.search_policy, {"advanced_settings": {"fetch_policy": search_policy}}, {}
+    )
+    fetch = prepare_options(
+        adapter.fetch_policy, {"advanced_settings": {"fetch_policy": extract_policy}}, {}
     )
 
     search_policy["max_age_seconds"] = 86400
     search_policy["timeout_seconds"] = 99
     extract_policy.clear()
 
-    await adapter.search("hello world")
-    await adapter.fetch(normalize_url("https://example.com/parallel"))
+    await adapter.search("hello world", effective_options=search)
+    await adapter.fetch(normalize_url("https://example.com/parallel"), effective_options=fetch)
 
     search_request, extract_request = executor.requests
     assert search_request.json_body == {
@@ -696,17 +618,52 @@ async def test_parallel_policy_mutation_does_not_change_captured_configuration()
     }
 
 
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_parallel_private_extract_error_never_exposes_echoes(
+    pooled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    marker = "private-marker"
+    url = normalize_url("https://example.com/parallel")
+    payload = {
+        "results": [],
+        "errors": [{"url": str(url), "message": marker, "error": {"code": marker}}],
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    ) as client:
+        adapter = ParallelAdapter(
+            name="parallel",
+            api_url="https://parallel.example.test",
+            secret=SecretValue("x"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="parallel"),
+        )
+        native: dict[str, object] = {"future": marker}
+        with pytest.raises(ExecutionFailure) as caught:
+            if pooled:
+                pool = CredentialPool[WebAdapter]("web", "parallel", [CredentialMember(adapter)])
+                provider = PooledWebProvider(
+                    pool,
+                    policies={"fetch": adapter.fetch_policy},
+                    extra_body={"fetch": native},
+                )
+                await provider.fetch(url)
+            else:
+                options = prepare_options(adapter.fetch_policy, {}, native)
+                await adapter.fetch(url, effective_options=options)
+        failure = caught.value
+        assert "provider reported extraction failure" in failure.message
+        assert "upstream_message" not in failure.diagnostics
+        assert "upstream_code" not in failure.diagnostics
+        assert marker not in repr(failure.diagnostics)
+        assert marker not in caplog.text
+
+
 @pytest.mark.parametrize("case", ["error", "success", "strict"])
 async def test_fetch_reports_safe_response_diagnostics(
     caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
-    import logging
-
-    import httpx
-
-    from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import DiagnosticText
-    from agent_search_gateway.providers.http import HttpExecutor
     from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
     caplog.set_level(logging.DEBUG)

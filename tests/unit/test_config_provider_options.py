@@ -122,6 +122,20 @@ async def test_toml_errors_do_not_retain_source(tmp_path: Path, bad_toml: bytes)
     assert any("directory is creatable" in check.message for check in report.checks)
 
 
+def test_parallel_legacy_mode_names_the_new_path() -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config(
+            {"web_providers": {"parallel": {"mode": "private-marker"}}},
+            build_default_registry(),
+            {},
+        )
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert caught.value.message == (
+        "web_providers.parallel.mode was removed. "
+        "Move it to web_providers.parallel.extra_body.search.mode."
+    )
+
+
 def test_migrations_precede_other_errors_even_when_disabled() -> None:
     policy = OperationPolicy(removed_config_keys={"legacy": "settings.new"})
     registry = ProviderRegistry()

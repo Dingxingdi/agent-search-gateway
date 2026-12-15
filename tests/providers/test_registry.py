@@ -128,6 +128,9 @@ def test_default_registry_preserves_existing_provider_contracts() -> None:
         "yuanbao",
         "zhihu",
     ]
+    parallel = registry.require("parallel")
+    assert parallel.allowed_config_keys == {"api_url"}
+    assert set(parallel.operation_policies) == {"search", "fetch"}
     registrations = registry.list_in_registration_order()[8:20]
 
     expected = [

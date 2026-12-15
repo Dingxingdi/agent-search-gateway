@@ -154,6 +154,7 @@ async def test_operation_options(
     case = CASES[key]
     assert category == "web"
     registration = build_default_registry().require(provider)
+    assert operation in registration.operation_policies
     policy = registration.operation_policies[operation]
     fixture = (_FIXTURES / provider / case.fixture).read_bytes()
     transport, requests = recording_response_transport(200, fixture)
@@ -232,9 +233,10 @@ async def test_tavily_private_parser_failure_does_not_echo_options(operation: st
         assert error.reason == "invalid_results_envelope"
 
 
+@pytest.mark.parametrize("provider", ["tavily", "parallel"])
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 @pytest.mark.parametrize("field", ["webhook", "webhook_url", "callback", "callback_url", "actions"])
-def test_tavily_rejects_out_of_band_actions(operation: str, field: str) -> None:
-    policy = build_default_registry().require("tavily").operation_policies[operation]
+def test_rejects_out_of_band_actions(provider: str, operation: str, field: str) -> None:
+    policy = build_default_registry().require(provider).operation_policies[operation]
     with pytest.raises(provider_options.OptionError, match="Protected"):
         provider_options.prepare_options(policy, {}, {field: "https://other.test/"})

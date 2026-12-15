@@ -25,6 +25,34 @@ from agent_search_gateway.models import (
 )
 from agent_search_gateway.observability import DebugLoggingSession
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.runtime import Runtime
+from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
+
+
+@pytest.mark.parametrize("migration", MIGRATIONS, ids=lambda row: row.legacy)
+@pytest.mark.parametrize("variant", ["alone", "equal", "conflict", "disabled"])
+async def test_start_rejects_removed_provider_option_before_runtime(
+    tmp_path: Path, migration: MigrationCase, variant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+    original = migration.toml(variant)
+    paths.config_file.write_bytes(original)
+    stdout, stderr = StringIO(), StringIO()
+
+    def unexpected_build(*args: object, **kwargs: object) -> None:
+        pytest.fail("Invalid config reached Runtime assembly")
+
+    monkeypatch.setattr(Runtime, "build", unexpected_build)
+    code = await run_command(
+        build_parser().parse_args(["start"]), paths, stdout=stdout, stderr=stderr
+    )
+
+    assert code == 1
+    assert stdout.getvalue() == ""
+    assert stderr.getvalue() == migration.hint + "\n"
+    assert paths.config_file.read_bytes() == original
+    assert not paths.socket_file.exists()
 
 
 @pytest.mark.parametrize("flag", ["--version", "-v"])
