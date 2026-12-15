@@ -7,6 +7,13 @@
 # All HTTP Web, academic, OA and LLM provider tables accept use_proxy (boolean, default true).
 # true honors HTTPX environment proxies/NO_PROXY; false connects directly with TLS verification.
 # Both modes keep SSL_CERT_FILE (preferred) / SSL_CERT_DIR CA settings. Restart after edits.
+#
+# See README.md#provider-options-migration before upgrading an existing configuration.
+# Put native defaults in extra_body.search or extra_body.fetch on the Web provider,
+# extra_body.search on academic providers, or extra_body.resolve on an OA resolver.
+# Keep LLM extra_body on each invocation. Never put secrets or credentials in options.
+# CLI --options and MCP options override individual fields for one call after selection.
+# OA and Fetch LLM settings are configuration only. Fetch may reuse cached content.
 [web_providers]
 # Optional fetch priority; unlisted enabled Fetch providers follow in declaration order.
 # fetch_order = ["jina", "firecrawl", "tavily"]

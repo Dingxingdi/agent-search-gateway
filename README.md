@@ -30,6 +30,8 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 ### Version-matched configuration
 
+If you already use Parallel, Firecrawl, open-webSearch or arXiv, check the [provider options migration](#provider-options-migration) before starting an upgraded daemon.
+
 With the installed CLI on your PATH, run this once using Python 3.11 or newer. It preserves any existing `~/.config/agent-search-gateway-cli/config.toml`, including a dangling symlink. For a new file it checks the official tag's package name and version, then downloads and checks that tag's `config.example.toml`.
 
 | Installed package version | Official Git tag |
@@ -334,7 +336,7 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 | LangSearch | yes | no |
 | DeepSeek | yes | yes |
 
-Parallel accepts optional Search mode `turbo`, `fast`, `basic`, or `advanced`, plus independent Search and Extract fetch policies. Extract always requests full content internally, while Search result count is left to Parallel's provider default. When enabling Parallel, set `api_key_env` to the name of the environment variable that holds the credential.
+Parallel accepts Search `mode` values `turbo`, `fast`, `basic` or `advanced` in `extra_body.search`. Omit the count to use the upstream default. Search and Extract accept separate `advanced_settings.fetch_policy` objects inside `extra_body.search` and `extra_body.fetch`. Their optional fields are integer `max_age_seconds` (at least 600), numeric `timeout_seconds` and boolean `disable_cache_fallback`. Extract always requests full content internally. Set `api_key_env` in each credential. See [provider options](#provider-options) for a nested override.
 
 Jina Reader is a credential-free, fetch-only provider, so its configuration must omit `api_key_env`. Each actual Jina Reader request sends `X-No-Cache: true` to refresh Reader-side content. This does not bypass content already prepared by the gateway: a URL with a ready body still short-circuits before provider dispatch, and the gateway exposes no force-refresh option. Use `fetch_order` to give Jina priority when free-first behavior is desired.
 
@@ -395,7 +397,7 @@ agent-search-gateway keyword-search "example" --provider deepseek
 agent-search-gateway url-fetch https://example.org/
 ```
 
-Search accepts 1–128 characters after outer whitespace trimming and requests only the query. The returned `summary` (or fallback snippet) is metadata, not a page body. Search does not explicitly request content; any actual returned body follows the existing deferred cache pipeline. Fetch uses enabled Fetch providers and `fetch_order`, not `--provider`; enable Fetch only for DeepSeek to isolate it. DeepSeek Fetch accepts normalized URLs of at most 8192 characters without userinfo. Its Markdown candidate still goes through the normal Judge and Safety stages, and the response adds no URL identity guarantee. Both response-body previews are suppressed; failures use fixed safe messages and existing diagnostics.
+DeepSeek Search accepts 1–128 characters after outer whitespace trimming. By default it sends only the query. The returned `summary` (or fallback snippet) is metadata, not a page body. Search does not explicitly request content; any actual returned body follows the existing deferred cache pipeline. Fetch uses enabled Fetch providers and `fetch_order`, not `--provider`; enable Fetch only for DeepSeek to isolate it. DeepSeek Fetch accepts normalized URLs of at most 8192 characters without userinfo. Its Markdown candidate still goes through the normal Judge and Safety stages, and the response adds no URL identity guarantee. Both response-body previews are suppressed; failures use fixed safe messages and existing diagnostics.
 
 The example shares a 25-requests-per-second member window across Search, Fetch and retries. See [DeepSeek rate limits and billing](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and billing, and the [public interface](docs/public-interface.md#deepseek-search-and-fetch) for the request and response contracts.
 
@@ -409,14 +411,14 @@ If the contract matches, edit the corresponding credential member and set `api_k
 
 Firecrawl keyword search requests Web metadata (URLs, titles and descriptions/highlights), without `scrapeOptions`. Search does not fetch or cache page bodies, including unexpected bodies returned upstream. An explicit `url-fetch` calls Scrape with the configured formats and parsers when Firecrawl handles the request. Search and Fetch remain separately billable upstream operations.
 
-Configure these options in the existing `[web_providers.firecrawl]` table:
+Use these provider-relative paths under `web_providers.firecrawl`. The gateway keeps Search web-only and reserves `sources` and `scrapeOptions`. A Fetch override can change parser costs.
 
 | Option | Default | Accepted values |
 |---|---|---|
-| `search_limit` | `10` | Integer from 1 through 100; booleans are rejected |
-| `search_highlights` | `true` | Boolean |
-| `scrape_formats` | `["markdown"]` | Nonempty list of unique `"markdown"` and/or `"rawHtml"` strings |
-| `scrape_parsers` | `[]` | List of unique `"pdf"` and/or `"image"` strings; may be empty |
+| `extra_body.search.limit` | `10` | Integer from 1 through 100, excluding booleans |
+| `extra_body.search.highlights` | `true` | Boolean |
+| `extra_body.fetch.formats` | `["markdown"]` | Nonempty list of unique `"markdown"` and/or `"rawHtml"` strings |
+| `extra_body.fetch.parsers` | `[]` | List of unique `"pdf"` and/or `"image"` strings, possibly empty |
 
 The gateway explicitly sends `parsers = []` by default instead of inheriting upstream parser defaults. Under Firecrawl's current rules, a PDF with no parsers can return base64 and costs **1 credit for the whole PDF**; enabling the `"pdf"` parser currently costs **1 credit per page**. Base64 alone is not usable text for the gateway and can trigger the existing fallback to another Fetch provider. Empty parsers do not make Fetch free, and these current supplier rules do not guarantee a final bill or spending cap. Check Firecrawl's current [Search](https://docs.firecrawl.dev/api-reference/endpoint/search) and [Scrape](https://docs.firecrawl.dev/api-reference/endpoint/scrape) documentation and your account before changing parsing options.
 
@@ -467,25 +469,27 @@ See the [free MCP guide](docs/youcom-free-mcp.md) and
 [replacement fragment](config.youcom-free.fragment.toml) for configuration and checks.
 No new provider name, mode, SDK, or MCP service deployment is required.
 
-Only `open_websearch` accepts the provider-specific `engines` option. The full
-user-editable list in `config.example.toml` is an example, not a production default
-or a supported-engine enumeration. For a smaller selection, edit the existing block:
+The `open_websearch` daemon determines which engines are available. The list in
+[config.example.toml](config.example.toml) is an example. For a smaller
+selection, edit the existing provider block and set `enable_search` when ready.
 
 ```toml
 [web_providers.open_websearch]
 enable_search = false
 enable_fetch = false
+[web_providers.open_websearch.extra_body.search]
 engines = ["bing", "duckduckgo"]
 
 [[web_providers.open_websearch.credentials]]
 api_url = "http://127.0.0.1:3210"
 ```
 
-The gateway passes the configured list to one daemon Search request, with a fixed
-`limit=50` total result budget shared across the selected engines. This is not 50
-results per engine and does not guarantee a hit from every engine. There are no
-`limit` or `searchMode` configuration keys. Omit `engines` to send only the query
-and use the daemon's single default engine, without sending a limit.
+The gateway makes one daemon Search request. When the effective `engines` list
+is present, `limit` defaults to 50 total across the list. Set `limit` explicitly
+in the same table or request to change it. A shared budget cannot guarantee a
+hit from each engine. Omit both fields to send neither and use the daemon's
+default engine. An explicit limit also works without an engine list, subject
+to the daemon's API.
 
 The daemon's `ALLOWED_SEARCH_ENGINES` must allow the selected names. Filtering can
 remove requested engines; if all are filtered, the daemon may fall back to its
@@ -533,7 +537,7 @@ download or transcribe media.
 
 #### LangSearch
 
-LangSearch calls the REST Web Search endpoint with `count=10` and omits `contents`.
+By default, LangSearch requests `count=10` and omits `contents` on the REST Web Search endpoint.
 Results contain URLs, titles and snippets. Use the gateway's explicit Fetch command
 to retrieve a page body through an enabled Fetch provider.
 
@@ -609,7 +613,132 @@ A recognized wrapper with a missing, duplicate, empty, malformed, or unsafe dest
 
 If unsupported wrapper formats affect your results, use another search provider or set `enable_search = false` in the `[web_providers.scraperapi]` and `[web_providers.scrape_do]` blocks. Their `enable_fetch` flags are independent and may remain enabled.
 
+## Provider options
+
+Set defaults for one provider operation in TOML. Override individual fields for one call with CLI `--options` or MCP `options`. The gateway preserves native field names and nesting. If you are upgrading, first check the [11 settings that moved](#provider-options-migration).
+
+### Setting defaults
+
+Edit the matching tables in [config.example.toml](config.example.toml) or your own configuration. This fragment replaces the corresponding Search defaults and LLM invocation entries. Keep the provider definitions, capability switches and credentials. Never append duplicate tables.
+
+```toml
+[web_providers.parallel.extra_body.search]
+mode = "turbo"
+
+[web_providers.parallel.extra_body.search.advanced_settings.fetch_policy]
+max_age_seconds = 3600
+timeout_seconds = 15
+
+[academic_providers.semantic_scholar.extra_body.search]
+limit = 20
+
+[oa_resolvers.unpaywall.extra_body.resolve]
+# Empty unless your resolver supports additional query fields.
+
+[[search_llm.providers]]
+provider = "openai_main"
+model = "gpt-4o-mini"
+extra_body = { temperature = 0.3 }
+
+[[fetch_llm.providers]]
+provider = "openai_main"
+model = "gpt-4o-mini"
+extra_body = { temperature = 0 }
+```
+
+Web providers use `extra_body.search` and/or `extra_body.fetch` for the operations they support. Academic providers use `extra_body.search`. Web and academic `valyu` have separate settings. Only the logical provider owns these tables. Never add them to a credential.
+
+OA resolution and Fetch LLM stages are **configuration only**. Unpaywall uses `extra_body.resolve` on a normalized DOI cache miss. Its contact email still comes from a credential. Keep Fetch LLM settings on each public or [stage invocation](#fetch-llm-configuration-migration). URL Fetch options target Web providers only. Agent search has no options input.
+
+### Overriding one request
+
+Use one `--options` argument containing a JSON object. These shell examples assume the aliases and capabilities in the sample and the defaults above. The second command can call **all enabled Web Search providers**.
+
+```bash
+asg keyword-search "retrieval" --provider parallel --options '{"objective":"Find benchmark reports","advanced_settings":{"fetch_policy":{"timeout_seconds":8}}}'
+asg keyword-search "retrieval" --options '{"parallel":{"mode":"fast"},"tavily":{"max_results":5}}'
+asg paper-search "retrieval" --provider semantic_scholar --options '{"year":"2024-2025","limit":5}'
+asg llm-search "retrieval" --model gpt-4o-mini --options '{"openai_main":{"temperature":0.2}}'
+asg url-fetch https://example.org/ --options '{"firecrawl":{"parsers":["pdf"]}}'
+```
+
+The first command sends Parallel the original query in `search_queries` and adds an `objective`. It changes only `timeout_seconds` within the policy, from 15 to 8. The sibling `max_age_seconds` stays 3600 and `mode` stays `turbo`. Semantic Scholar gets its own year filter and a limit of 5. The next unmodified call uses 20, or 10 without that TOML setting.
+
+For MCP, pass `options` as an object in the tool arguments. For example, the first command becomes a call to `keyword_search` with these arguments.
+
+```json
+{
+  "query": "retrieval",
+  "provider": "parallel",
+  "options": {
+    "objective": "Find benchmark reports",
+    "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}}
+  }
+}
+```
+
+The last command uses `url_fetch` with a provider map.
+
+```json
+{
+  "url": "https://example.org/",
+  "options": {"firecrawl": {"parsers": ["pdf"]}}
+}
+```
+
+### Choosing targets and merging fields
+
+- With `--provider parallel` (MCP `"provider": "parallel"`), give Parallel its native object directly or wrap it as `{"parallel":{"mode":"fast"}}`. A top-level key matching the selected alias always means a wrapper. It must be the only key and hold an object. Nest a same-named native field inside that wrapper. Without the matching key, all fields are native.
+- Without a provider selector, **always use an alias map**, even with just one enabled provider or a `--model` filter. Aliases are exact and case-sensitive. A map never selects providers. Unlisted selected providers run with their defaults. Unknown, disabled, unsupported or unselected targets fail before any selected provider runs.
+- An LLM alias override applies independently to every selected Search invocation of that alias, including duplicates. A model filter narrows the set. Both branches of `--scope all` use the merged settings.
+- For Baidu Qianfan, put branch-specific fields under `web_search` and `agentic_search`. For Zhihu use `zhihu_search` and `global_search`. These wrappers belong inside the provider's Search object in TOML and requests. Both branches still run.
+- A You.com pool can mix REST and free MCP. Choose fields compatible with **every** eligible member. The same fields go into the REST body or MCP tool arguments on fallback. The RPC envelope and credentials stay under gateway control.
+
+**Precedence** is adapter defaults, then operation configuration, then request overrides. Objects merge recursively. Arrays replace whole arrays. Scalars, including `false`, `0` and empty strings, replace earlier values when valid. Omission preserves earlier fields. An empty object leaves an existing object unchanged. JSON `null` is a literal where supported. There is no deletion operator or cross-provider translation.
+
+Core inputs stay separate. Options cannot set the query, target URLs, DOI, model, prompt, credentials, endpoint, headers, proxy, scheduling or required response shape. A protected field also reserves its descendants. Replacing its enclosing object with a scalar, list or null fails. For example, Parallel Fetch accepts `advanced_settings.fetch_policy` alongside the gateway's fixed `advanced_settings.full_content`.
+
+### When an override takes effect
+
+**Fetch accepts a map only.** It has no provider selector or refresh guarantee. A map is checked against all enabled Fetch candidates before cache lookup. Only an attempted provider uses its own fields. Retries within it keep those fields. A fallback provider uses its own options and may return different content.
+
+The cache key remains the normalized URL. A stored candidate, a ready body or an `unavailable` record can avoid any provider call. Concurrent Fetch requests with the same normalized URL and normalized focus share work. Focus is trimmed and a blank focus counts as absent. Only the leader's options reach providers, even if another caller supplied different valid values. Different focuses can reuse the same body.
+
+Local validation checks every target before dispatch. The upstream API can still reject an unfamiliar or unsupported field. Other successful providers can yield partial search results, and Fetch can fall back. Check upstream support and billing. Options can change cost and do not guarantee fresh content.
+
+### Input limits and privacy
+
+Supply an object or omit options. Each map entry also needs an object. Use nonblank string keys and finite JSON values. TOML dates and times are invalid here. The CLI accepts `--options` once. The gateway rejects duplicate keys where it parses raw JSON or TOML. MCP can only check the object its SDK supplies.
+
+Each native object allows 32 levels of objects and arrays, counting its root as level 1 and excluding any alias map. The encoded daemon request, including options, must fit in 1 MiB before the newline. For HTTPX query parameters use supported non-null scalars. The limit is 65,536 characters for a constructed URL or 65,536 bytes for separately encoded parameters. Static endpoint query bindings are preserved and cannot be overridden. LLM body limits apply separately after merging.
+
+**Keep secrets out of options.** Providers receive accepted fields on actual calls. CLI arguments can appear in shell history and process lists. Use the credential settings for authentication. The gateway suppresses body previews on calls carrying new options. This does not hide normal result content, and separately enabling HTTPX INFO logging can expose query URLs.
+
+### Provider options migration
+
+**Breaking change for existing configurations.** Move the following 11 settings by hand in `~/.config/agent-search-gateway-cli/config.toml`. The paths in the middle columns are relative to the provider table in the first column. Keep your values and the exact new casing. Remove each old key or subtable, even on disabled providers. The gateway rejects old locations, including files that contain both spellings. Upgrades never rewrite the file.
+
+| Provider table | Removed path | Replacement path | If omitted |
+|---|---|---|---|
+| `web_providers.parallel` | `mode` | `extra_body.search.mode` | Send no mode |
+| `web_providers.parallel` | `search_fetch_policy` | `extra_body.search.advanced_settings.fetch_policy` | Send no Search policy |
+| `web_providers.parallel` | `extract_fetch_policy` | `extra_body.fetch.advanced_settings.fetch_policy` | Send no Extract policy and keep full content |
+| `web_providers.firecrawl` | `search_limit` | `extra_body.search.limit` | `10` |
+| `web_providers.firecrawl` | `search_highlights` | `extra_body.search.highlights` | `true` |
+| `web_providers.firecrawl` | `scrape_formats` | `extra_body.fetch.formats` | `["markdown"]` |
+| `web_providers.firecrawl` | `scrape_parsers` | `extra_body.fetch.parsers` | `[]` |
+| `web_providers.open_websearch` | `engines` | `extra_body.search.engines` | Send no engines or implicit limit |
+| `academic_providers.arxiv` | `max_results` | `extra_body.search.max_results` | `10` |
+| `academic_providers.arxiv` | `sort_by` | `extra_body.search.sortBy` | `"relevance"` |
+| `academic_providers.arxiv` | `sort_order` | `extra_body.search.sortOrder` | `"descending"` |
+
+Keep arXiv `query_fields`, Bright Data zones, enablement, proxy settings, credential arrays, rate limits and Fetch order in their existing locations. Keep LLM `extra_body` on each invocation. The [example configuration](config.example.toml) shows the new tables, including explicit values that differ from the defaults above.
+
+Use matching versions of the CLI, daemon, MCP server and example configuration. After editing, run `asg doctor`, fix any reported configuration errors and restart the daemon and MCP server. A request override cannot repair an invalid file.
+
 ## Commands
+
+For per-request API fields on the four supported commands, see [provider options](#provider-options). See [request filters](#request-scoped-provider-and-model-filters) to restrict Search to a provider or model.
 
 Print the installed CLI package version without configuration or a running daemon:
 
@@ -1002,10 +1131,12 @@ Academic providers and OA resolvers use their own namespaces and independent cre
 [academic_providers.arxiv]
 use_proxy = true
 query_fields = ["ti", "abs"]
-max_results = 10
-sort_by = "relevance"
-sort_order = "descending"
 enabled = true
+
+[academic_providers.arxiv.extra_body.search]
+max_results = 10
+sortBy = "relevance"
+sortOrder = "descending"
 
 [[academic_providers.arxiv.credentials]]
 max_concurrency = 1
@@ -1051,14 +1182,16 @@ enabled = false
 api_url = "https://api.unpaywall.org/v2"
 ```
 
+The gateway uses `query_fields` to compile arXiv's protected `search_query`. Change the field list in the provider table. Set the count and ordering in `extra_body.search` or override them for one paper search.
+
 arXiv compiles ordinary words as AND-connected terms, with OR across the selected fields for each term. For example, `graph transformers` becomes `(ti:graph OR abs:graph) AND (ti:transformers OR abs:transformers)`. A quoted phrase such as `"graph neural networks"` stays one phrase in each selected field. These follow the [official arXiv query syntax](https://info.arxiv.org/help/api/user-manual.html).
 
 | arXiv option | Default | Accepted values |
 |---|---|---|
 | `query_fields` | `["ti", "abs"]` | Nonempty, ordered list of unique `"ti"` and/or `"abs"` strings |
-| `max_results` | `10` | Integer from 1 through 100; booleans are rejected |
-| `sort_by` | `"relevance"` | `"relevance"`, `"submittedDate"` or `"lastUpdatedDate"` |
-| `sort_order` | `"descending"` | `"ascending"` or `"descending"` |
+| `extra_body.search.max_results` | `10` | Integer from 1 through 100; booleans are rejected |
+| `extra_body.search.sortBy` | `"relevance"` | `"relevance"`, `"submittedDate"` or `"lastUpdatedDate"` |
+| `extra_body.search.sortOrder` | `"descending"` | `"ascending"` or `"descending"` |
 
 A long natural-language query can lose recall because every term must match. Use a shorter query or an intentional quoted phrase as appropriate. The gateway performs one logical query, with existing HTTP retries; it adds no LLM rewriting or second retrieval pass and does not guarantee improved relevance. Literal input that the upstream grammar cannot represent without changing its meaning (for example, a double quote inside a word) fails only the arXiv provider with `PROTOCOL_ERROR` before sending; other selected providers can still return results.
 

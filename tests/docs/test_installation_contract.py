@@ -152,6 +152,74 @@ def test_public_mcp_tool_signatures_and_result_contract() -> None:
         assert term in contract
 
 
+async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> None:
+    import json
+
+    from agent_search_gateway.models import KeywordSearchRequest, URLFetchRequest
+    from agent_search_gateway.paths import RuntimePaths
+    from tests.mcp._support import RecordingClient, gateway_client, successful_response
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    section = _section(readme, "### Overriding one request")
+    examples = re.findall(r"```json\n(.*?)```", section, re.S)
+    assert len(examples) == 2
+    paths = RuntimePaths.from_home(tmp_path)
+    rpc = RecordingClient()
+    async with gateway_client(paths, rpc) as client:
+        tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
+        for name, example in zip(("keyword_search", "url_fetch"), examples, strict=True):
+            arguments = json.loads(example)
+            schema = tools[name]
+            assert set(schema["required"]) <= arguments.keys() <= schema["properties"].keys()
+            assert schema["properties"]["options"]["type"] == "object"
+            rpc.response = successful_response(paths, name, "ok")
+            assert not (await client.call_tool(name, arguments)).is_error
+    assert [request for _, request in rpc.calls] == [
+        KeywordSearchRequest(
+            "retrieval",
+            provider="parallel",
+            options={
+                "parallel": {
+                    "objective": "Find benchmark reports",
+                    "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
+                }
+            },
+        ),
+        URLFetchRequest("https://example.org/", options={"firecrawl": {"parsers": ["pdf"]}}),
+    ]
+
+
+def test_provider_options_are_documented_at_both_entry_points() -> None:
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
+    assert "README.md#provider-options-migration" in policy
+    before, after = readme.split("### Provider options migration", 1)
+    for document in (before + after.split("\n## ", 1)[1], policy):
+        for removed in (
+            "search_fetch_policy",
+            "extract_fetch_policy",
+            "search_limit",
+            "search_highlights",
+            "scrape_formats",
+            "scrape_parsers",
+            "sort_by",
+            "sort_order",
+        ):
+            assert f"`{removed}`" not in document
+        for term in (
+            "--options",
+            "extra_body.search",
+            "extra_body.fetch",
+            "extra_body.resolve",
+            "32",
+            "1 MiB",
+            "65,536",
+            "shell history",
+            "normalized focus",
+        ):
+            assert term in document, term
+
+
 def test_pages_builds_api_docs_with_the_mcp_extra() -> None:
     workflow = (_ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8")
     assert "run: uv sync --locked --all-groups --extra mcp\n" in workflow
