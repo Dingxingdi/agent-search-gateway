@@ -5,12 +5,19 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     endpoint,
     failure,
@@ -18,6 +25,7 @@ from .common import (
     non_empty_string,
     optional_string,
     parse_fetch_with_diagnostics,
+    parser_diagnostics,
     require_list,
     require_object,
 )
@@ -110,6 +118,21 @@ def _error_code(error: object) -> str:
 
 
 class DoubaoAdapter:
+    search_policy = OperationPolicy(
+        protected=(
+            ("Query",),
+            ("Queries",),
+            ("query",),
+            ("queries",),
+            ("SearchType",),
+            ("search_type",),
+            *OUT_OF_BAND_ACTIONS,
+        )
+    )
+    fetch_policy = OperationPolicy(
+        protected=(("Url",), ("Urls",), ("url",), ("urls",), *OUT_OF_BAND_ACTIONS)
+    )
+
     def __init__(
         self,
         *,
@@ -123,16 +146,24 @@ class DoubaoAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/web_search"),
             stage="search",
             headers={"Authorization": f"Bearer {self._secret.reveal()}"},
-            json_body={"Query": query, "SearchType": "web"},
+            json_body=compose_parameters({"Query": query, "SearchType": "web"}, options.values),
+            private_options=options.private,
             response_inspector=self._inspect_search_response,
             response_diagnostics=_search_response_diagnostics,
         )
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_search(payload)
+
+    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
         root = require_object(payload, self.name, "search", "response")
         if "ResponseMetadata" in root:
             require_object(root["ResponseMetadata"], self.name, "search", "ResponseMetadata")
@@ -187,17 +218,22 @@ class DoubaoAdapter:
     ) -> ProviderResponseFailure | None:
         return self._inspect_response(response, "search", _SEARCH_RETRYABLE_CODES)
 
-    async def fetch(self, target: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, target: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/fetch"),
             stage="fetch",
             headers={"Authorization": f"Bearer {self._secret.reveal()}"},
-            json_body={"Url": str(target)},
+            json_body=compose_parameters({"Url": str(target)}, options.values),
+            private_options=options.private,
             response_inspector=self._inspect_fetch_response,
             response_diagnostics=self._fetch_response_diagnostics,
         )
-        return parse_fetch_with_diagnostics(payload, self._parse_fetch)
+        with parser_diagnostics(private_options=options.private):
+            return parse_fetch_with_diagnostics(payload, self._parse_fetch)
 
     def _parse_fetch(self, payload: object) -> URLFetchCandidate:
         root = require_object(payload, self.name, "fetch", "response")

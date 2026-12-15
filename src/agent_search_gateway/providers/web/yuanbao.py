@@ -5,10 +5,17 @@ import logging
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ..contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     configured_string,
@@ -16,6 +23,7 @@ from .common import (
     failure,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
     require_list,
     require_object,
     selected_error_fields,
@@ -61,6 +69,10 @@ def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object
 
 
 class YuanbaoAdapter:
+    search_policy = OperationPolicy(
+        protected=(("Query",), ("Queries",), ("query",), ("queries",), *OUT_OF_BAND_ACTIONS)
+    )
+
     def __init__(
         self,
         *,
@@ -74,15 +86,23 @@ class YuanbaoAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/SearchPro"),
             stage="search",
             headers={"Authorization": f"Bearer {self._secret.reveal()}"},
-            json_body={"Query": query},
+            json_body=compose_parameters({"Query": query}, options.values),
+            private_options=options.private,
             response_diagnostics=_response_diagnostics,
         )
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_search(payload)
+
+    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
         root = require_object(payload, self.name, "search", "response")
         response = require_object(root.get("Response"), self.name, "search", "Response")
         if "Error" in response:

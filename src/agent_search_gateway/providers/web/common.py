@@ -1,7 +1,8 @@
 """Shared pure helpers for built-in web provider adapters."""
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Literal, Protocol
 from urllib.parse import urlsplit
 
@@ -12,6 +13,30 @@ from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..http import RequestHeaders, ResponseDecoder, ResponseDiagnosticExtractor, ResponseInspector
 from ..response import ResponseContext
+
+OUT_OF_BAND_ACTIONS = (
+    ("webhook",),
+    ("webhook_url",),
+    ("webhookUrl",),
+    ("callback",),
+    ("callback_url",),
+    ("callbackUrl",),
+    ("actions",),
+)
+
+
+@contextmanager
+def parser_diagnostics(*, private_options: bool) -> Iterator[None]:
+    """Keep parser classifications but discard reflected fields before pool handling."""
+    try:
+        yield
+    except ExecutionFailure as exc:
+        if private_options:
+            exc.diagnostics = safe_diagnostic_fields(exc.diagnostics, private_options=True)
+            # URL conversion errors can carry the reflected URL in an exception chain.
+            exc.__cause__ = None
+            exc.__context__ = None
+        raise
 
 
 class JsonRequester(Protocol):

@@ -63,12 +63,20 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ExaAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": ExaAdapter.search_policy,
+                "fetch": ExaAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "linkup",
             ProviderCapabilities(search=True, fetch=True),
             LinkupAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": LinkupAdapter.search_policy,
+                "fetch": LinkupAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "brave",
@@ -81,6 +89,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             AnySearchAdapter,
             frozenset({"api_url"}),
+            operation_policies={"search": AnySearchAdapter.search_policy},
         ),
         WebProviderRegistration(
             "tinyfish",
@@ -165,6 +174,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             YuanbaoAdapter,
             frozenset({"api_url"}),
+            operation_policies={"search": YuanbaoAdapter.search_policy},
         ),
         WebProviderRegistration(
             "zhihu",
@@ -177,6 +187,10 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             DoubaoAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": DoubaoAdapter.search_policy,
+                "fetch": DoubaoAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "youcom",
@@ -215,24 +229,37 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             LangSearchAdapter,
             frozenset({"api_url"}),
+            operation_policies={"search": LangSearchAdapter.search_policy},
         ),
         WebProviderRegistration(
             "nimble",
             ProviderCapabilities(search=True, fetch=True),
             NimbleAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": NimbleAdapter.search_policy,
+                "fetch": NimbleAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "context_dev",
             ProviderCapabilities(search=True, fetch=True),
             ContextDevAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": ContextDevAdapter.search_policy,
+                "fetch": ContextDevAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "valyu",
             ProviderCapabilities(search=True, fetch=True),
             ValyuAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": ValyuAdapter.search_policy,
+                "fetch": ValyuAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "apify",

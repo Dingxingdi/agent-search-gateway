@@ -135,10 +135,450 @@ _SCHOLAR_QUERY = {
 }
 _CROSSREF_QUERY = {"query": "graph", "mailto": "contact@example.test"}
 _OPENALEX_QUERY = {"search": "graph", "mailto": "contact@example.test"}
+_NIMBLE_METADATA = {"query": "graph", "full_content": False, "include_answer": False}
+_WEB_QUERY = {"query": "graph", "search_type": "web"}
+_VALYU_CONTENTS = {
+    "urls": ["https://example.test/page"],
+    "summary": False,
+    "screenshot": False,
+    "async": False,
+}
 _PAPER_QUERY = {"query": "graph", "search_type": "proprietary", "included_sources": ["academic"]}
 
 
 CASES: dict[CaseKey, OperationCase] = {
+    ("web", "exa", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit(
+                "https://example.com/exa",
+                "Exa result",
+                "First highlight",
+                "Full Exa text",
+                "Full Exa text",
+            )
+        ],
+        method="POST",
+        path="/search",
+        headers={"x-api-key": "PRIVATE_AUTH"},
+        baseline={"query": "graph", "contents": {"highlights": True}},
+        configured=Probe(
+            {"numResults": 4, "contents": {"summary": True}},
+            {"query": "graph", "numResults": 4, "contents": {"highlights": True, "summary": True}},
+        ),
+        override=Probe(
+            {"contents": {"summary": False}},
+            {"query": "graph", "numResults": 4, "contents": {"highlights": True, "summary": False}},
+        ),
+        synthetic=Probe(
+            {"contents": {"future": ["a", False]}},
+            {"query": "graph", "contents": {"highlights": True, "future": ["a", False]}},
+        ),
+        protected={"contents": {"highlights": True}},
+    ),
+    ("web", "exa", "fetch"): OperationCase(
+        target="https://example.com/exa",
+        fixture="contents.json",
+        result=URLFetchCandidate("Fetched Exa text", "Fetched Exa text"),
+        method="POST",
+        path="/contents",
+        headers={"x-api-key": "PRIVATE_AUTH"},
+        baseline={"urls": ["https://example.com/exa"], "text": True},
+        configured=Probe(
+            {"summary": True, "maxAgeHours": 4},
+            {"urls": ["https://example.com/exa"], "text": True, "summary": True, "maxAgeHours": 4},
+        ),
+        override=Probe(
+            {"maxAgeHours": 0},
+            {"urls": ["https://example.com/exa"], "text": True, "summary": True, "maxAgeHours": 0},
+        ),
+        synthetic=Probe(
+            {"future": {"labels": ["a"]}},
+            {"urls": ["https://example.com/exa"], "text": True, "future": {"labels": ["a"]}},
+        ),
+        protected={"text": False},
+    ),
+    ("web", "linkup", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://example.com/linkup", "Linkup result", "Linkup search snippet")
+        ],
+        method="POST",
+        path="/v1/search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"q": "graph", "depth": "standard", "outputType": "searchResults"},
+        configured=Probe(
+            {"depth": "deep", "includeImages": False},
+            {"q": "graph", "depth": "deep", "outputType": "searchResults", "includeImages": False},
+        ),
+        override=Probe(
+            {"includeImages": True},
+            {"q": "graph", "depth": "deep", "outputType": "searchResults", "includeImages": True},
+        ),
+        synthetic=Probe(
+            {"future": [1, None]},
+            {"q": "graph", "depth": "standard", "outputType": "searchResults", "future": [1, None]},
+        ),
+        protected={"outputType": "searchResults"},
+    ),
+    ("web", "linkup", "fetch"): OperationCase(
+        target="https://example.com/linkup",
+        fixture="fetch.json",
+        result=URLFetchCandidate("<article>Linkup raw</article>", "Linkup markdown"),
+        method="POST",
+        path="/v1/fetch",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={
+            "url": "https://example.com/linkup",
+            "includeRawContent": True,
+            "extractImages": False,
+        },
+        configured=Probe(
+            {"extractImages": True, "renderJs": True},
+            {
+                "url": "https://example.com/linkup",
+                "includeRawContent": True,
+                "extractImages": True,
+                "renderJs": True,
+            },
+        ),
+        override=Probe(
+            {"extractImages": False},
+            {
+                "url": "https://example.com/linkup",
+                "includeRawContent": True,
+                "extractImages": False,
+                "renderJs": True,
+            },
+        ),
+        synthetic=Probe(
+            {"future": [False]},
+            {
+                "url": "https://example.com/linkup",
+                "includeRawContent": True,
+                "extractImages": False,
+                "future": [False],
+            },
+        ),
+        protected={"includeRawContent": False},
+    ),
+    ("web", "anysearch", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://example.com/any", "AnySearch result", "AnySearch snippet")
+        ],
+        method="POST",
+        path="/v1/search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"query": "graph", "format": "json", "max_results": 10},
+        configured=Probe(
+            {"max_results": 8, "language": "en"},
+            {"query": "graph", "format": "json", "max_results": 8, "language": "en"},
+        ),
+        override=Probe(
+            {"max_results": 3},
+            {"query": "graph", "format": "json", "max_results": 3, "language": "en"},
+        ),
+        synthetic=Probe(
+            {"future": {"labels": ["a", "b"]}},
+            {
+                "query": "graph",
+                "format": "json",
+                "max_results": 10,
+                "future": {"labels": ["a", "b"]},
+            },
+        ),
+        protected={"format": "json"},
+    ),
+    ("web", "yuanbao", "search"): OperationCase(
+        target="示例查询",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://example.com/article", "示例标题", "动态摘要"),
+            KeywordSearchHit("https://example.org/article", "另一篇示例", "备用摘要"),
+        ],
+        method="POST",
+        path="/SearchPro",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"Query": "示例查询"},
+        configured=Probe(
+            {"Count": 8, "Offset": 4},
+            {"Query": "示例查询", "Count": 8, "Offset": 4},
+        ),
+        override=Probe(
+            {"Offset": 0},
+            {"Query": "示例查询", "Count": 8, "Offset": 0},
+        ),
+        synthetic=Probe(
+            {"Future": {"Labels": ["a", "b"]}},
+            {"Query": "示例查询", "Future": {"Labels": ["a", "b"]}},
+        ),
+        protected={"Query": "示例查询"},
+    ),
+    ("web", "doubao", "search"): OperationCase(
+        target="graph",
+        fixture="search_success.json",
+        result=[
+            KeywordSearchHit("https://EXAMPLE.com/one#section", "First page", "First summary"),
+            KeywordSearchHit("https://example.com/two", "Second page", "Second snippet"),
+        ],
+        method="POST",
+        path="/web_search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"Query": "graph", "SearchType": "web"},
+        configured=Probe(
+            {"Count": 8, "Offset": 4},
+            {"Query": "graph", "SearchType": "web", "Count": 8, "Offset": 4},
+        ),
+        override=Probe(
+            {"Count": 2},
+            {"Query": "graph", "SearchType": "web", "Count": 2, "Offset": 4},
+        ),
+        synthetic=Probe(
+            {"Future": {"Labels": ["a", "b"]}},
+            {"Query": "graph", "SearchType": "web", "Future": {"Labels": ["a", "b"]}},
+        ),
+        protected={"SearchType": "web"},
+    ),
+    ("web", "doubao", "fetch"): OperationCase(
+        target="https://example.com/article?q=synthetic",
+        fixture="fetch_success.json",
+        result=URLFetchCandidate(
+            "  First synthetic paragraph.\n\nSecond synthetic paragraph.\n",
+            "  First synthetic paragraph.\n\nSecond synthetic paragraph.\n",
+        ),
+        method="POST",
+        path="/fetch",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"Url": "https://example.com/article?q=synthetic"},
+        configured=Probe(
+            {"MaxLength": 400, "Language": "en"},
+            {"Url": "https://example.com/article?q=synthetic", "MaxLength": 400, "Language": "en"},
+        ),
+        override=Probe(
+            {"MaxLength": 250},
+            {"Url": "https://example.com/article?q=synthetic", "MaxLength": 250, "Language": "en"},
+        ),
+        synthetic=Probe(
+            {"Future": {"Trim": False}},
+            {"Url": "https://example.com/article?q=synthetic", "Future": {"Trim": False}},
+        ),
+        protected={"Url": "https://example.com/article?q=synthetic"},
+    ),
+    ("web", "langsearch", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://first.example.test/", "First title", "First snippet"),
+            KeywordSearchHit("https://second.example.test/", "Second title", "Second snippet"),
+        ],
+        method="POST",
+        path="/v1/web-search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"query": "graph", "count": 10},
+        configured=Probe(
+            {"count": 6, "freshness": "oneMonth"},
+            {"query": "graph", "count": 6, "freshness": "oneMonth"},
+        ),
+        override=Probe(
+            {"count": 2},
+            {"query": "graph", "count": 2, "freshness": "oneMonth"},
+        ),
+        synthetic=Probe(
+            {"future": {"labels": ["news"]}},
+            {"query": "graph", "count": 10, "future": {"labels": ["news"]}},
+        ),
+        protected={"query": "other"},
+    ),
+    ("web", "nimble", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://first.example.test/", "First title", "First description"),
+            KeywordSearchHit("https://second.example.test/", "Second title", "Second description"),
+        ],
+        method="POST",
+        path="/v2/search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={**_NIMBLE_METADATA, "max_results": 10, "search_depth": "lite"},
+        configured=Probe(
+            {"max_results": 6, "search_depth": "deep"},
+            {**_NIMBLE_METADATA, "max_results": 6, "search_depth": "deep"},
+        ),
+        override=Probe(
+            {"max_results": 3},
+            {**_NIMBLE_METADATA, "max_results": 3, "search_depth": "deep"},
+        ),
+        synthetic=Probe(
+            {"future": {"labels": ["a"]}},
+            {
+                **_NIMBLE_METADATA,
+                "max_results": 10,
+                "search_depth": "lite",
+                "future": {"labels": ["a"]},
+            },
+        ),
+        protected={"full_content": True},
+    ),
+    ("web", "nimble", "fetch"): OperationCase(
+        target="https://example.test/guide",
+        fixture="extract.json",
+        result=URLFetchCandidate("# Guide\n\n  Example code.\n", "# Guide\n\n  Example code.\n"),
+        method="POST",
+        path="/v2/extract",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"url": "https://example.test/guide", "formats": ["markdown"]},
+        configured=Probe(
+            {"locale": "en", "render": True},
+            {
+                "url": "https://example.test/guide",
+                "formats": ["markdown"],
+                "locale": "en",
+                "render": True,
+            },
+        ),
+        override=Probe(
+            {"render": False},
+            {
+                "url": "https://example.test/guide",
+                "formats": ["markdown"],
+                "locale": "en",
+                "render": False,
+            },
+        ),
+        synthetic=Probe(
+            {"future": [0, False]},
+            {"url": "https://example.test/guide", "formats": ["markdown"], "future": [0, False]},
+        ),
+        protected={"formats": ["markdown"]},
+    ),
+    ("web", "context_dev", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://example.test/first", "First", "First description"),
+            KeywordSearchHit("https://example.test/second", "Second", "Second description"),
+        ],
+        method="POST",
+        path="/v1/web/search",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={"query": "graph", "numResults": 10},
+        configured=Probe(
+            {"numResults": 4, "language": "en"},
+            {"query": "graph", "numResults": 4, "language": "en"},
+        ),
+        override=Probe(
+            {"numResults": 2},
+            {"query": "graph", "numResults": 2, "language": "en"},
+        ),
+        synthetic=Probe(
+            {"future": [True, "b"]},
+            {"query": "graph", "numResults": 10, "future": [True, "b"]},
+        ),
+        protected={"query": "graph"},
+    ),
+    ("web", "context_dev", "fetch"): OperationCase(
+        target="https://example.test/guide",
+        fixture="scrape.json",
+        result=URLFetchCandidate(
+            "# Guide\n\n  Context example.\n", "# Guide\n\n  Context example.\n"
+        ),
+        method="POST",
+        path="/v1/web/scrape",
+        headers={"Authorization": "Bearer PRIVATE_AUTH"},
+        baseline={
+            "url": "https://example.test/guide",
+            "formats": {"markdown": True},
+            "sharedParams": {"mainContentOnly": True},
+        },
+        configured=Probe(
+            {"sharedParams": {"mainContentOnly": False, "language": "en"}},
+            {
+                "url": "https://example.test/guide",
+                "formats": {"markdown": True},
+                "sharedParams": {"mainContentOnly": False, "language": "en"},
+            },
+        ),
+        override=Probe(
+            {"sharedParams": {"language": "fr"}},
+            {
+                "url": "https://example.test/guide",
+                "formats": {"markdown": True},
+                "sharedParams": {"mainContentOnly": False, "language": "fr"},
+            },
+        ),
+        synthetic=Probe(
+            {"formats": {"future": {"labels": ["a"]}}},
+            {
+                "url": "https://example.test/guide",
+                "formats": {"markdown": True, "future": {"labels": ["a"]}},
+                "sharedParams": {"mainContentOnly": True},
+            },
+        ),
+        protected={"formats": {"markdown": True}},
+    ),
+    ("web", "valyu", "search"): OperationCase(
+        target="graph",
+        fixture="web_search.json",
+        result=[
+            KeywordSearchHit("https://first.example.test/", "First", "First summary"),
+            KeywordSearchHit("https://second.example.test/", "Second", "Second summary"),
+        ],
+        method="POST",
+        path="/v1/search",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline={**_WEB_QUERY, "max_num_results": 10, "response_length": 1000},
+        configured=Probe(
+            {"max_num_results": 6, "response_length": 800},
+            {**_WEB_QUERY, "max_num_results": 6, "response_length": 800},
+        ),
+        override=Probe(
+            {"response_length": 300},
+            {**_WEB_QUERY, "max_num_results": 6, "response_length": 300},
+        ),
+        synthetic=Probe(
+            {"futureSearch": {"labels": ["news", None]}},
+            {
+                **_WEB_QUERY,
+                "max_num_results": 10,
+                "response_length": 1000,
+                "futureSearch": {"labels": ["news", None]},
+            },
+        ),
+        protected={"search_type": "web"},
+    ),
+    ("web", "valyu", "fetch"): OperationCase(
+        target="https://example.test/page",
+        fixture="contents.json",
+        result=URLFetchCandidate(
+            " \n# Verified page\n\nOriginal text.\n ", " \n# Verified page\n\nOriginal text.\n "
+        ),
+        method="POST",
+        path="/v1/contents",
+        headers={"X-API-Key": "PRIVATE_AUTH"},
+        baseline={**_VALYU_CONTENTS, "extract_effort": "normal", "response_length": "short"},
+        configured=Probe(
+            {"extract_effort": "high", "response_length": "medium"},
+            {**_VALYU_CONTENTS, "extract_effort": "high", "response_length": "medium"},
+        ),
+        override=Probe(
+            {"response_length": "long"},
+            {**_VALYU_CONTENTS, "extract_effort": "high", "response_length": "long"},
+        ),
+        synthetic=Probe(
+            {"futureFetch": [True, 2]},
+            {
+                **_VALYU_CONTENTS,
+                "extract_effort": "normal",
+                "response_length": "short",
+                "futureFetch": [True, 2],
+            },
+        ),
+        protected={"async": False},
+    ),
     ("academic", "semantic_scholar", "search"): OperationCase(
         target="graph",
         fixture="search.json",

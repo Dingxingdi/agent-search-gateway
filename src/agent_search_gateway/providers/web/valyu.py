@@ -5,11 +5,18 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...url_normalization import NormalizedURL
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
@@ -19,6 +26,7 @@ from .common import (
     normalized_match,
     optional_string,
     parse_fetch_with_diagnostics,
+    parser_diagnostics,
     require_list,
     require_object,
     selected_error_fields,
@@ -49,6 +57,30 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 class ValyuAdapter:
+    search_policy = OperationPolicy(
+        defaults={"max_num_results": 10, "response_length": 1000},
+        protected=(
+            ("query",),
+            ("queries",),
+            ("search_type",),
+            ("included_sources",),
+            ("excluded_sources",),
+            ("sources",),
+            *OUT_OF_BAND_ACTIONS,
+        ),
+    )
+    fetch_policy = OperationPolicy(
+        defaults={"extract_effort": "normal", "response_length": "short"},
+        protected=(
+            ("urls",),
+            ("url",),
+            ("async",),
+            ("summary",),
+            ("screenshot",),
+            *OUT_OF_BAND_ACTIONS,
+        ),
+    )
+
     def __init__(
         self,
         *,
@@ -62,20 +94,23 @@ class ValyuAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers={"X-API-Key": self._secret.reveal()},
-            json_body={
-                "query": query,
-                "search_type": "web",
-                "max_num_results": 10,
-                "response_length": 1000,
-            },
+            json_body=compose_parameters({"query": query, "search_type": "web"}, options.values),
+            private_options=options.private,
         )
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_search(payload)
+
+    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
         root = require_object(payload, self.name, "search", "response")
         if root.get("success") is False:
             raise failure(
@@ -119,7 +154,11 @@ class ValyuAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
+
         def parse(payload: object) -> URLFetchCandidate:
             return self._parse_fetch(payload, url)
 
@@ -134,16 +173,14 @@ class ValyuAdapter:
             stage="fetch",
             response_diagnostics=diagnostics,
             headers={"X-API-Key": self._secret.reveal()},
-            json_body={
-                "urls": [str(url)],
-                "extract_effort": "normal",
-                "summary": False,
-                "screenshot": False,
-                "async": False,
-                "response_length": "short",
-            },
+            json_body=compose_parameters(
+                {"urls": [str(url)], "summary": False, "screenshot": False, "async": False},
+                options.values,
+            ),
+            private_options=options.private,
         )
-        return parse_fetch_with_diagnostics(payload, parse)
+        with parser_diagnostics(private_options=options.private):
+            return parse_fetch_with_diagnostics(payload, parse)
 
     def _parse_fetch(self, payload: object, url: NormalizedURL) -> URLFetchCandidate:
         root = require_object(payload, self.name, "fetch", "response")
