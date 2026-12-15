@@ -6,7 +6,11 @@ from agent_search_gateway.models import KeywordSearchRequest, LLMSearchRequest, 
 
 
 def test_keyword_request_has_optional_provider() -> None:
-    assert [field.name for field in fields(KeywordSearchRequest)] == ["query", "provider"]
+    assert [field.name for field in fields(KeywordSearchRequest)] == [
+        "query",
+        "provider",
+        "options",
+    ]
     assert KeywordSearchRequest("query").provider is None
     assert KeywordSearchRequest("query", provider="exa").provider == "exa"
 
@@ -14,8 +18,8 @@ def test_keyword_request_has_optional_provider() -> None:
 @pytest.mark.parametrize(
     ("request_type", "field_names"),
     [
-        (PaperSearchRequest, ["query", "provider"]),
-        (LLMSearchRequest, ["prompt", "scope", "provider", "model"]),
+        (PaperSearchRequest, ["query", "provider", "options"]),
+        (LLMSearchRequest, ["prompt", "scope", "provider", "model", "options"]),
     ],
 )
 def test_search_request_selector_fields(

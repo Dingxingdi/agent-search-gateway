@@ -17,6 +17,8 @@ from agent_search_gateway.models import (
 )
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
+from agent_search_gateway.provider_options import OptionsMap
+from agent_search_gateway.runtime import OptionPrivacy
 from tests.runtime.conftest import configured_capacity
 from tests.runtime.test_academic_runtime_assembly import build_oa_runtime, openalex_response
 
@@ -28,7 +30,12 @@ class _SlowSearch:
         self.cancelled = asyncio.Event()
 
     async def keyword_search(
-        self, query: str, *, request_id: str, provider: str | None = None
+        self,
+        query: str,
+        *,
+        request_id: str,
+        provider: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         self.entered.set()
         try:
@@ -46,6 +53,7 @@ class _SlowSearch:
         scope: str = "web",
         provider: str | None = None,
         model: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         return f"llm:{prompt}"
 
@@ -63,17 +71,26 @@ class _SlowSearch:
 
 class _Paper:
     async def paper_search(
-        self, query: str, *, request_id: str, provider: str | None = None
+        self,
+        query: str,
+        *,
+        request_id: str,
+        provider: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         return f"paper:{query}"
 
 
 class _Fetch:
-    async def url_fetch(self, url: str, focus: str | None = None) -> str:
+    async def url_fetch(
+        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
+    ) -> str:
         return url
 
 
 class _Runtime:
+    option_privacy = OptionPrivacy()
+
     def __init__(self) -> None:
         self.search_orchestrator = _SlowSearch()
         self.paper_search_orchestrator = _Paper()
@@ -107,7 +124,9 @@ async def test_shutdown_rejects_new_work_waits_or_cancels_active_requests_and_cl
     shutdown_one = asyncio.create_task(send_request(paths.socket_file, ShutdownRequest()))
     await _wait_until_shutting_down(daemon)
 
-    rejected = await send_request(paths.socket_file, LLMSearchRequest("new"))
+    rejected = await send_request(
+        paths.socket_file, LLMSearchRequest("new", options={"unknown": {}})
+    )
     assert rejected == ErrorResponse(
         ErrorCode.DAEMON_SHUTTING_DOWN,
         "Daemon is shutting down",
@@ -151,7 +170,7 @@ async def test_shutdown_timeout_cancels_active_requests_and_cleans_up(
     timeout_task = asyncio.create_task(timeout_daemon.start())
     await timeout_daemon.ready.wait()
     cancelled_client = asyncio.create_task(
-        send_request(timeout_paths.socket_file, KeywordSearchRequest("slow"))
+        send_request(timeout_paths.socket_file, KeywordSearchRequest("slow", options={"p": {}}))
     )
     await timeout_runtime.search_orchestrator.entered.wait()
     timeout_shutdown = asyncio.create_task(
@@ -164,6 +183,8 @@ async def test_shutdown_timeout_cancels_active_requests_and_cleans_up(
     await timeout_task
     assert waiter_calls == [10.0]
     assert timeout_runtime.search_orchestrator.cancelled.is_set()
+    assert not timeout_daemon._active_workflows
+    assert not timeout_daemon._request_ids._active
     assert timeout_runtime.close_calls == 1
     assert not timeout_paths.socket_file.exists()
 

@@ -318,6 +318,16 @@ def _academic_adapter(
     )
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class OptionPrivacy:
+    """Which enabled operations can use private configuration, without their values."""
+
+    keyword: frozenset[str] = frozenset()
+    paper: frozenset[str] = frozenset()
+    fetch: bool = False
+    resolve: bool = False
+
+
 class Runtime:
     """Owns one in-memory gateway runtime and its transport clients."""
 
@@ -335,7 +345,9 @@ class Runtime:
         paper_search_orchestrator: PaperSearchOrchestrator,
         fetch_orchestrator: FetchOrchestrator,
         resources: _RuntimeResources,
+        option_privacy: OptionPrivacy,
     ) -> None:
+        self.option_privacy = option_privacy
         self.quotas = quotas
         self.web_search_providers = web_search_providers
         self.web_fetch_providers = web_fetch_providers
@@ -455,6 +467,18 @@ class Runtime:
                 paper_search_orchestrator=paper_search_orchestrator,
                 fetch_orchestrator=fetch_orchestrator,
                 resources=resources,
+                option_privacy=OptionPrivacy(
+                    keyword=frozenset(
+                        p.name
+                        for p in enabled_web
+                        if p.enable_search and p.extra_body.get("search")
+                    ),
+                    paper=frozenset(p.name for p in enabled_academic if p.extra_body.get("search")),
+                    fetch=any(p.enable_fetch and p.extra_body.get("fetch") for p in enabled_web),
+                    resolve=bool(
+                        config.oa_resolver and config.oa_resolver.extra_body.get("resolve")
+                    ),
+                ),
             )
             log_event(
                 logging.getLogger(__name__),

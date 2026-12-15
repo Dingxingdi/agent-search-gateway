@@ -17,6 +17,7 @@ from agent_search_gateway.providers.contracts import (
     URLFetchCandidate,
 )
 from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.runtime import OptionPrivacy
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
@@ -80,6 +81,8 @@ class _AcceptanceLLMClient:
 
 
 class AcceptanceRuntime:
+    option_privacy = OptionPrivacy()
+
     def __init__(self, paths: RuntimePaths) -> None:
         self.store = URLStore()
         keyword_provider = FakeKeywordSearchProvider(
@@ -227,6 +230,8 @@ class _DebugAcceptanceLLMClient:
 
 
 class DebugAcceptanceRuntime:
+    option_privacy = OptionPrivacy()
+
     def __init__(self, paths: RuntimePaths) -> None:
         store = URLStore()
         self.keyword_provider = FakeKeywordSearchProvider(
@@ -287,6 +292,8 @@ def build_debug_acceptance_runtime(paths: RuntimePaths) -> DebugAcceptanceRuntim
 
 class FilteringAcceptanceRuntime:
     """A separate multi-provider runtime for request selector acceptance tests."""
+
+    option_privacy = OptionPrivacy()
 
     def __init__(self, paths: RuntimePaths) -> None:
         self.store = URLStore()
