@@ -5,6 +5,12 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
@@ -58,7 +64,19 @@ def _fetch_payload_diagnostics(payload: object, target: NormalizedURL) -> Mappin
     return {"response_kind": "object", "semantic_result": "empty" if empty_match else "no_match"}
 
 
+_OUT_OF_BAND_ACTIONS = (
+    ("webhook",),
+    ("webhook_url",),
+    ("callback",),
+    ("callback_url",),
+    ("actions",),
+)
+
+
 class TavilyAdapter:
+    search_policy = OperationPolicy(protected=(("query",), ("queries",), *_OUT_OF_BAND_ACTIONS))
+    fetch_policy = OperationPolicy(protected=(("urls",), ("url",), *_OUT_OF_BAND_ACTIONS))
+
     def __init__(
         self,
         *,
@@ -76,14 +94,18 @@ class TavilyAdapter:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._secret.reveal()}"}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
-            json_body={"query": query},
+            json_body=compose_parameters({"query": query}, options.values),
+            private_options=options.private,
         )
         root = require_object(payload, self.name, "search", "response")
         results = require_list(root.get("results"), self.name, "search", "results")
@@ -126,14 +148,18 @@ class TavilyAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/extract"),
             stage="fetch",
             response_diagnostics=lambda response: _fetch_response_diagnostics(response, url),
             headers=self._headers,
-            json_body={"urls": [str(url)]},
+            json_body=compose_parameters({"urls": [str(url)]}, options.values),
+            private_options=options.private,
         )
         diagnostics = best_effort_diagnostics(lambda: _fetch_payload_diagnostics(payload, url))
         try:

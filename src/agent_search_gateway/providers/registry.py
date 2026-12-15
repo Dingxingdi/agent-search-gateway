@@ -1,9 +1,10 @@
 """Registration-order-preserving web provider registry."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
+from ..provider_options import OperationPolicy
 from .contracts import ProviderCapabilities
 
 WEB_ENDPOINT_KEYS = frozenset({"api_url", "search_api_url", "fetch_api_url"})
@@ -22,6 +23,7 @@ class WebProviderRegistration:
     supports_optional_api_key: bool = False
     validate_config: Callable[[Mapping[str, object], bool], None] | None = None
     credential_override_keys: frozenset[str] = frozenset()
+    operation_policies: Mapping[str, OperationPolicy] = field(default_factory=dict, hash=False)
 
     @property
     def credential_option_keys(self) -> frozenset[str]:

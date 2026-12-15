@@ -21,6 +21,14 @@ class OperationPolicy:
     validate: Callable[[NativeOptions], None] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedOptions:
+    """Owned fields for one operation, with a separate diagnostic privacy flag."""
+
+    values: NativeOptions = field(repr=False)
+    private: bool
+
+
 class OptionError(ValueError):
     """A fixed input error that never contains caller-supplied fields or values."""
 
@@ -294,6 +302,14 @@ def resolve_options(policy: OperationPolicy, configured: object, override: objec
             _validate_effective(policy, validate_native(effective))
         _overlay(effective, request)
     return _validate_effective(policy, effective)
+
+
+def prepare_options(
+    policy: OperationPolicy, configured: object, override: object
+) -> PreparedOptions:
+    """Track explicit options even if their values equal the built-in defaults."""
+    values = resolve_options(policy, configured, override)
+    return PreparedOptions(values, private=bool(configured or override))
 
 
 def compose_parameters(core: Mapping[str, object], native: Mapping[str, object]) -> NativeOptions:

@@ -1,0 +1,240 @@
+import json
+import logging
+from copy import deepcopy
+from pathlib import Path
+
+import httpx
+import pytest
+
+from agent_search_gateway import provider_options
+from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.providers.academic.registry import (
+    AcademicProviderRegistration,
+    OAResolverRegistration,
+)
+from agent_search_gateway.providers.contracts import KeywordSearchHit, ProviderCapabilities
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.web.tavily import TavilyAdapter
+from agent_search_gateway.url_normalization import normalize_url
+from tests.support.academic_diagnostics import event_fields
+from tests.support.http import RecordingJsonExecutor, recording_response_transport
+from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
+
+_FIXTURES = Path(__file__).parents[1] / "fixtures/providers"
+
+
+async def test_tavily_search_forwards_only_native_fields() -> None:
+    registration = build_default_registry().require("tavily")
+    policies = registration.operation_policies
+    assert set(policies) == {"search", "fetch"}
+
+    fixture = {"results": [{"url": "https://example.com/a", "content": "Summary"}]}
+    http = RecordingJsonExecutor([fixture, fixture])
+    adapter = registration.factory(
+        name="tavily",
+        api_url="https://api.example.test",
+        secret=SecretValue("selected"),
+        http_executor=http,
+    )
+    assert isinstance(adapter, TavilyAdapter)
+    options = provider_options.prepare_options(
+        policies["search"], {"future": {"count": 3}}, {"future": {"kinds": ["news"]}}
+    )
+    expected = [KeywordSearchHit("https://example.com/a", snippet="Summary")]
+    assert await adapter.search("graph", effective_options=options) == expected
+    assert await adapter.search("graph") == expected
+    private, normal = http.requests
+    assert private.json_body == {"query": "graph", "future": {"count": 3, "kinds": ["news"]}}
+    assert normal.json_body == {"query": "graph"}
+    assert private.private_options is True
+    assert normal.private_options is False
+
+
+@pytest.mark.parametrize(
+    "registration_type", [AcademicProviderRegistration, OAResolverRegistration]
+)
+def test_existing_registrations_have_no_implicit_policies(
+    registration_type: type[AcademicProviderRegistration] | type[OAResolverRegistration],
+) -> None:
+    registration = registration_type("legacy", object, frozenset({"api_url"}), "none", "required")
+    assert registration.operation_policies == {}
+    assert registration.credential_option_keys == {"api_url"}
+
+
+def test_synthetic_operation_uses_registration_constraints() -> None:
+    registry = ProviderRegistry()
+    legacy = WebProviderRegistration(
+        "legacy", ProviderCapabilities(True, False), object, frozenset()
+    )
+    assert legacy.operation_policies == {}
+
+    def validate(fields: dict[str, object]) -> None:
+        if fields.get("palette") not in ("light", "dark"):
+            raise provider_options.OptionError("Invalid palette")
+
+    policy = provider_options.OperationPolicy(
+        defaults={"palette": "light", "paint": {"alpha": 0.5}},
+        protected=(("paint", "canvas"),),
+        validate=validate,
+    )
+    registry.register(
+        WebProviderRegistration(
+            "ochre",
+            ProviderCapabilities(True, False),
+            object,
+            frozenset(),
+            operation_policies={"search": policy},
+        )
+    )
+    registered = registry.require("ochre").operation_policies["search"]
+    baseline = provider_options.prepare_options(registered, {}, {})
+    assert baseline.private is False
+    assert baseline.values == {"palette": "light", "paint": {"alpha": 0.5}}
+    assert "palette" not in repr(baseline)
+    explicit: list[dict[str, object]] = [{"palette": "light"}, {"paint": {}}]
+    for source in explicit:
+        assert provider_options.prepare_options(registered, source, {}).private is True
+        assert provider_options.prepare_options(registered, {}, source).private is True
+    prepared = provider_options.prepare_options(
+        registered, {"paint": {"size": 7}}, {"palette": "dark"}
+    )
+    assert prepared.values == {"palette": "dark", "paint": {"alpha": 0.5, "size": 7}}
+    with pytest.raises(provider_options.OptionError, match="Protected"):
+        provider_options.prepare_options(registered, {}, {"paint": {"canvas": "new"}})
+    with pytest.raises(provider_options.OptionError, match="Invalid palette"):
+        provider_options.prepare_options(registered, {}, {"palette": "missing"})
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    assert len(fields) == len(pairs), "duplicate JSON field"
+    return fields
+
+
+def _assert_request(
+    request: httpx.Request, case: OperationCase, expected: dict[str, object]
+) -> None:
+    assert request.method == case.method
+    assert request.url == "https://api.example.test" + case.path
+    for name, value in case.headers.items():
+        assert request.headers.get_list(name) == [value]
+    assert request.headers["content-type"] == "application/json"
+    actual = json.loads(request.content, object_pairs_hook=_unique_fields)
+    # Python equality alone cannot tell false from zero or an integer from a float.
+    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def _prepare_probe(
+    case: OperationCase, policy: provider_options.OperationPolicy, probe: str
+) -> tuple[provider_options.PreparedOptions, dict[str, object]]:
+    if probe == "configured":
+        options = provider_options.prepare_options(policy, case.configured.fields, {})
+        return options, case.configured.expected
+    if probe == "override":
+        options = provider_options.prepare_options(
+            policy, case.configured.fields, case.override.fields
+        )
+        return options, case.override.expected
+    assert probe == "synthetic"
+    options = provider_options.prepare_options(policy, {}, case.synthetic.fields)
+    return options, case.synthetic.expected
+
+
+@pytest.mark.parametrize("key", CASES, ids=["-".join(key) for key in CASES])
+@pytest.mark.parametrize("probe", ["omitted", "configured", "override", "synthetic", "protected"])
+async def test_operation_options(
+    key: CaseKey, probe: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    category, provider, operation = key
+    case = CASES[key]
+    assert category == "web"
+    registration = build_default_registry().require(provider)
+    policy = registration.operation_policies[operation]
+    fixture = (_FIXTURES / provider / case.fixture).read_bytes()
+    transport, requests = recording_response_transport(200, fixture)
+    async with httpx.AsyncClient(transport=transport) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
+        adapter = registration.factory(
+            name=provider,
+            api_url="https://api.example.test",
+            secret=SecretValue("PRIVATE_AUTH"),
+            http_executor=executor,
+        )
+        invoke = getattr(adapter, operation)
+        target = normalize_url(case.target) if operation == "fetch" else case.target
+        if probe == "protected":
+            with pytest.raises(provider_options.OptionError):
+                provider_options.prepare_options(policy, {}, case.protected)
+            assert not requests
+        else:
+            if probe == "omitted":
+                result = await invoke(target)
+                expected = case.baseline
+            else:
+                options, expected = _prepare_probe(case, policy, probe)
+                snapshot = deepcopy(options.values)
+                result = await invoke(target, effective_options=options)
+                assert options.values == snapshot
+            assert result == case.result
+            [request] = requests
+            _assert_request(request, case, expected)
+            [attempt] = event_fields(caplog.records, "http_attempt_completed")
+            assert (attempt.get("endpoint") is None) == (probe != "omitted")
+            requests.clear()
+        # A fresh no-option call on the same instance must see only built-in defaults.
+        assert await invoke(target) == case.result
+        [normal] = requests
+        _assert_request(normal, case, case.baseline)
+        assert event_fields(caplog.records, "http_attempt_completed")[-1].get("endpoint")
+
+
+@pytest.mark.parametrize(
+    ("operation", "protected"),
+    [
+        ("search", {"query": "graph"}),
+        ("fetch", {"urls": ["https://example.com/a"]}),
+    ],
+)
+def test_tavily_rejects_even_identical_targets(
+    operation: str, protected: dict[str, object]
+) -> None:
+    policy = build_default_registry().require("tavily").operation_policies[operation]
+    with pytest.raises(provider_options.OptionError, match="Protected"):
+        provider_options.prepare_options(policy, protected, {})
+
+
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+async def test_tavily_private_parser_failure_does_not_echo_options(operation: str) -> None:
+    registration = build_default_registry().require("tavily")
+    policy = registration.operation_policies[operation]
+    marker = "private-future-option"
+    options = provider_options.prepare_options(policy, {}, {"future": marker})
+    http = RecordingJsonExecutor([{"results": marker, "error": {"message": marker}}])
+    adapter = registration.factory(
+        name="tavily",
+        api_url="https://api.example.test",
+        secret=SecretValue("selected"),
+        http_executor=http,
+    )
+    target = normalize_url("https://example.com/a") if operation == "fetch" else "graph"
+    with pytest.raises(ExecutionFailure) as caught:
+        await getattr(adapter, operation)(target, effective_options=options)
+    [request] = http.requests
+    assert request.private_options
+    error = caught.value
+    assert marker not in repr((error.args, vars(error), error.__cause__, error.__context__))
+    if operation == "fetch":
+        assert error.reason == "invalid_results_envelope"
+
+
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+@pytest.mark.parametrize("field", ["webhook", "webhook_url", "callback", "callback_url", "actions"])
+def test_tavily_rejects_out_of_band_actions(operation: str, field: str) -> None:
+    policy = build_default_registry().require("tavily").operation_policies[operation]
+    with pytest.raises(provider_options.OptionError, match="Protected"):
+        provider_options.prepare_options(policy, {}, {field: "https://other.test/"})

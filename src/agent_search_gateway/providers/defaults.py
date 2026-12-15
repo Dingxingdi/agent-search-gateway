@@ -43,6 +43,10 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             TavilyAdapter,
             frozenset({"api_url"}),
+            operation_policies={
+                "search": TavilyAdapter.search_policy,
+                "fetch": TavilyAdapter.fetch_policy,
+            },
         ),
         WebProviderRegistration(
             "firecrawl",
