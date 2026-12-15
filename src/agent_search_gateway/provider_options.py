@@ -1,0 +1,303 @@
+"""Structural validation for provider-native options and raw request JSON."""
+
+import json
+import math
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import TypeAlias
+
+NativeOptions: TypeAlias = dict[str, object]
+OptionsMap: TypeAlias = dict[str, NativeOptions]
+
+_MAX_NATIVE_DEPTH = 32
+
+
+@dataclass(frozen=True)
+class OperationPolicy:
+    """Native defaults and constraints for one adapter operation."""
+
+    defaults: NativeOptions = field(default_factory=dict, repr=False)
+    protected: tuple[tuple[str, ...], ...] = ()
+    validate: Callable[[NativeOptions], None] | None = None
+
+
+class OptionError(ValueError):
+    """A fixed input error that never contains caller-supplied fields or values."""
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise OptionError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _check_scalar(value: object) -> None:
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise OptionError("Expected a finite number")
+        return
+    if not isinstance(value, str | int):
+        raise OptionError("Expected a JSON value")
+    try:
+        if isinstance(value, str):
+            value.encode("utf-8")
+        else:
+            # A materialized integer may exceed the interpreter's decimal digit limit.
+            json.dumps(value)
+        return
+    except ValueError:
+        pass
+    raise OptionError("Expected a UTF-8 JSON value")
+
+
+def _check_decoded(value: object) -> None:
+    # json.loads accepts lone surrogate escapes and non-finite floats, including 1e999.
+    if isinstance(value, dict):
+        for key, child in value.items():
+            _check_scalar(key)
+            _check_decoded(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_decoded(child)
+    elif isinstance(value, str | float):
+        # Decoding has already enforced the integer digit limit.
+        _check_scalar(value)
+
+
+def strict_json_loads(text: str) -> object:
+    """Parse a request or CLI document without applying the native depth limit."""
+    try:
+        value: object = json.loads(text, object_pairs_hook=_unique_object)
+        _check_decoded(value)
+        return value
+    except (ValueError, RecursionError):
+        # Do not retain a parser exception with the source document as context.
+        pass
+    raise OptionError("Invalid JSON")
+
+
+def _copy_value(value: object, depth: int) -> object:
+    if depth > _MAX_NATIVE_DEPTH and isinstance(value, dict | list):
+        raise OptionError("Provider options exceed the nesting limit")
+    if isinstance(value, dict):
+        return _copy_object(value, depth)
+    if isinstance(value, list):
+        return [_copy_value(child, depth + 1) for child in value]
+    _check_scalar(value)
+    return value
+
+
+def _checked_key(key: object) -> str:
+    if not isinstance(key, str) or not key.strip():
+        raise OptionError("Expected a nonblank string key")
+    _check_scalar(key)
+    return key
+
+
+def _copy_object(value: dict[object, object], depth: int) -> NativeOptions:
+    return {_checked_key(key): _copy_value(child, depth + 1) for key, child in value.items()}
+
+
+def validate_native(value: object) -> NativeOptions:
+    """Return independent, ordinary JSON containers for one provider operation."""
+    if not isinstance(value, dict):
+        raise OptionError("Expected an object")
+    return _copy_object(value, 1)
+
+
+def validate_options_map(value: object) -> OptionsMap:
+    """Validate a canonical alias map, counting depth from each native root."""
+    if not isinstance(value, dict):
+        raise OptionError("Expected an object")
+    return {_checked_key(alias): validate_native(fields) for alias, fields in value.items()}
+
+
+def normalize_options(provider: str | None, supplied_object: object) -> OptionsMap:
+    """Expand public shorthand once, using the client's normalized selector."""
+    if provider is not None and isinstance(supplied_object, dict):
+        if provider not in supplied_object:
+            supplied_object = {provider: supplied_object}
+        elif len(supplied_object) != 1:
+            raise OptionError("Provider wrapper must be the only field")
+    return validate_options_map(supplied_object)
+
+
+def validate_targets(options: OptionsMap, selected_names: Iterable[str]) -> None:
+    """Require exact selected aliases, including those with empty overrides."""
+    if not set(options).issubset(selected_names):
+        raise OptionError("Options target an unselected provider")
+
+
+def _overlay(base: NativeOptions, updates: NativeOptions, *, disjoint: bool = False) -> None:
+    """Merge two owned trees, reusing only containers private to this call."""
+    for key, value in updates.items():
+        previous = base.get(key)
+        if isinstance(previous, dict) and isinstance(value, dict):
+            _overlay(previous, value, disjoint=disjoint)
+        elif disjoint and key in base:
+            # A missed policy declaration is an integration bug, never a bad input.
+            raise RuntimeError("Provider parameter collision")
+        else:
+            base[key] = value
+
+
+# Normalize only for exact control-name comparisons. Adapter paths and the
+# resulting payload retain their original spelling, including literal dots.
+_RESTRICTED_NAMES = frozenset(
+    {
+        # Credentials, environment references and contact identities
+        "apikey",
+        "xapikey",
+        "xsubscriptiontoken",
+        "xgoogapikey",
+        "sgaiapikey",
+        "apitoken",
+        "xapitoken",
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "auth",
+        "authkey",
+        "authentication",
+        "authorization",
+        "bearer",
+        "bearertoken",
+        "password",
+        "secret",
+        "clientsecret",
+        "apisecret",
+        "privatekey",
+        "credential",
+        "credentials",
+        "env",
+        "environment",
+        "passenv",
+        "apikeyenv",
+        "tokenenv",
+        "accesstokenenv",
+        "authtokenenv",
+        "apitokenenv",
+        "secretenv",
+        "credentialenv",
+        "contactemailenv",
+        "contact",
+        "contactemail",
+        "email",
+        "mailto",
+        # HTTP transport
+        "endpoint",
+        "apiendpoint",
+        "baseurl",
+        "apiurl",
+        "endpointurl",
+        "apibase",
+        "apibaseurl",
+        "proxy",
+        "proxies",
+        "useproxy",
+        "proxyurl",
+        "httpproxy",
+        "httpsproxy",
+        "proxyauthorization",
+        "cookie",
+        "cookies",
+        "setcookie",
+        "header",
+        "headers",
+        "requestheaders",
+        "httpheaders",
+        "extraheaders",
+        "customheaders",
+        # Gateway scheduling
+        "credentialstrategy",
+        "providerstrategy",
+        "enablefetch",
+        "enablesearch",
+        "maxconcurrency",
+        "defaultmaxconcurrency",
+        "ratelimit",
+        "ratelimits",
+        "minintervalseconds",
+        "maxattempts",
+        "basedelayseconds",
+        "maxdelayseconds",
+        "requesttimeoutseconds",
+    }
+)
+# Broader control words also occur in unrelated nested API structures.
+_ROOT_CONTROLS = frozenset(
+    {
+        "provider",
+        "providers",
+        "strategy",
+        "enabled",
+        "routing",
+        "route",
+        "quota",
+        "quotas",
+        "retry",
+        "retries",
+    }
+)
+
+
+def _check_controls(value: object, *, root: bool = False) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            name = "".join(character for character in key.casefold() if character.isalnum())
+            if name in _RESTRICTED_NAMES or (root and name in _ROOT_CONTROLS):
+                raise OptionError("Restricted provider option")
+            _check_controls(child)
+    elif isinstance(value, list):
+        for item in value:
+            _check_controls(item)
+
+
+def _checked_layer(policy: OperationPolicy, value: object) -> NativeOptions:
+    fields = validate_native(value)
+    _check_controls(fields, root=True)
+    for path in policy.protected:
+        current = fields
+        for index, key in enumerate(path):
+            if key not in current:
+                break
+            child = current[key]
+            if index == len(path) - 1 or not isinstance(child, dict):
+                raise OptionError("Protected provider option")
+            current = child
+    return fields
+
+
+def _validate_effective(policy: OperationPolicy, fields: NativeOptions) -> NativeOptions:
+    if policy.validate is not None:
+        policy.validate(fields)
+    # Check the final tree, including any conditional defaults added by the policy.
+    return _checked_layer(policy, fields)
+
+
+def resolve_options(policy: OperationPolicy, configured: object, override: object) -> NativeOptions:
+    """Resolve one operation without retaining references to any input."""
+    effective = _checked_layer(policy, policy.defaults)
+    config = _checked_layer(policy, configured)
+    request = _checked_layer(policy, override)
+    _overlay(effective, config)
+    if request:
+        # A request cannot repair an invalid configuration. Do not carry over
+        # conditional defaults inferred before the request was applied.
+        if policy.validate is not None:
+            _validate_effective(policy, validate_native(effective))
+        _overlay(effective, request)
+    return _validate_effective(policy, effective)
+
+
+def compose_parameters(core: Mapping[str, object], native: Mapping[str, object]) -> NativeOptions:
+    """Build a fresh request from adapter inputs and already resolved fields."""
+    combined = validate_native(dict(core))
+    _overlay(combined, validate_native(dict(native)), disjoint=True)
+    return combined

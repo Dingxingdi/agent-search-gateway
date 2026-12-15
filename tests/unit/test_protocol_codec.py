@@ -84,11 +84,47 @@ def test_ndjson_codec_buffers_partial_bytes_and_splits_multiple_requests() -> No
 
 def test_ndjson_decoder_rejects_oversized_frame_and_resynchronizes() -> None:
     decoder = NDJSONDecoder()
-    oversized = decoder.feed(b"x" * (_MAX_REQUEST_FRAME_BYTES + 1))
-    assert oversized == [ErrorResponse(ErrorCode.BAD_REQUEST, "Request frame is too large")]
+    assert decoder.feed(b"x" * _MAX_REQUEST_FRAME_BYTES) == []
+    assert decoder.feed(b"x") == [
+        ErrorResponse(ErrorCode.BAD_REQUEST, "Request frame is too large")
+    ]
+    assert decoder.feed(b'discard-the-rest\nnot-json\n{"type":"shutdown"}\n') == [
+        ErrorResponse(ErrorCode.BAD_REQUEST, "Request must be valid UTF-8 JSON"),
+        ShutdownRequest(),
+    ]
 
-    decoded = decoder.feed(b'discard-the-rest\n{"type":"shutdown"}\n')
-    assert decoded == [ShutdownRequest()]
+
+def test_duplicate_escaped_request_key_is_bad_request() -> None:
+    frame = rb'{"type":"keyword_search","query":"one","qu\u0065ry":"two"}'
+    decoded = decode_request_frame(frame)
+    assert isinstance(decoded, ErrorResponse)
+    assert decoded.error is ErrorCode.BAD_REQUEST
+    assert "one" not in decoded.message and "two" not in decoded.message
+    assert decode_request_frame(b'{"type":"keyword_search","query":"ok"}') == KeywordSearchRequest(
+        "ok"
+    )
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        rb'{"alias":{"key":1,"k\u0065y":2}}',
+        rb'{"alias":{"list":[{"key":1,"key":2}]}}',
+        b'{"alias":{"value":NaN}}',
+        b'{"alias":{"value":1e999}}',
+        rb'{"alias":{"value":"\ud800"}}',
+        b"[" * 10_000 + b"]" * 10_000,
+        b"\xff",
+    ],
+    ids=["escaped", "array", "nan", "overflow", "surrogate", "depth", "utf8"],
+)
+def test_invalid_raw_options_reject_one_frame_before_schema_checks(document: bytes) -> None:
+    frame = b'{"type":"keyword_search","query":"x","options":' + document + b"}"
+    decoder = NDJSONDecoder()
+    assert decoder.feed(frame + b'\n{"type":"shutdown"}\n') == [
+        ErrorResponse(ErrorCode.BAD_REQUEST, "Request must be valid UTF-8 JSON"),
+        ShutdownRequest(),
+    ]
 
 
 def test_keyword_provider_round_trips() -> None:

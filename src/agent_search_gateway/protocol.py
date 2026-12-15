@@ -20,6 +20,7 @@ from .models import (
     SuccessResponse,
     URLFetchRequest,
 )
+from .provider_options import OptionError, strict_json_loads
 
 DecodedRequest: TypeAlias = Request | ErrorResponse
 RequestParser = Callable[[Mapping[str, object]], Request]
@@ -129,8 +130,8 @@ _REQUEST_PARSERS: dict[str, RequestParser] = {
 def decode_request_frame(frame: bytes) -> DecodedRequest:
     try:
         text = frame.decode("utf-8")
-        payload = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = strict_json_loads(text)
+    except (UnicodeDecodeError, OptionError):
         return _bad_request("Request must be valid UTF-8 JSON")
     if not isinstance(payload, dict):
         return _bad_request("Request must be a JSON object")
