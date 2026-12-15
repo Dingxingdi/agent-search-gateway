@@ -165,6 +165,16 @@ uv tool install .
       for direct Git installs, GitHub Release files, and upgrades. Use PyPI only after verified
       publication of your chosen version.</p>
 
+    <section id="provider-options">
+      <h2>Provider options (unreleased)</h2>
+      <p>v7.1.0 does not support <code>--options</code>. Use the CLI and daemon from the same
+        development checkout. Before restarting the daemon, follow the
+        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-options-migration">provider options migration guide</a>
+        in that checkout’s README and run <code>asg doctor</code>.</p>
+      <p>With Parallel search enabled, set an <code>objective</code> for a single search.</p>
+      <pre><code>asg keyword-search &quot;retrieval&quot; --provider parallel --options &#39;{&quot;objective&quot;:&quot;Find benchmark reports&quot;}&#39;</code></pre>
+    </section>
+
     <div class="grid">
       <a class="card" href="https://github.com/Dingxingdi/agent-search-gateway#readme">
         <strong>User guide</strong>

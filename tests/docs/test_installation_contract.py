@@ -69,6 +69,35 @@ def test_site_and_release_guides_link_to_tested_installation() -> None:
     assert "../../RELEASING.md#after-publishing" in settings
 
 
+def test_site_options_example_builds_a_canonical_request() -> None:
+    import html
+    import shlex
+
+    from agent_search_gateway.cli import _request_from_args, build_parser
+    from agent_search_gateway.models import KeywordSearchRequest
+
+    site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
+    section = site.split('<section id="provider-options">', 1)[1].split("</section>", 1)[0]
+    assert "v7.1.0 does not support" in section
+    assert "unreleased" in section
+    heading = "Provider options migration"
+    assert _section((_ROOT / "README.md").read_text(encoding="utf-8"), f"### {heading}")
+    readme = "https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md"
+    anchor = heading.lower().replace(" ", "-")
+    assert f'href="{readme}#{anchor}"' in section
+
+    example = re.search(r"<pre><code>([^<]+)</code></pre>", section)
+    assert example, "Missing keyword search example"
+    executable, *argv = shlex.split(html.unescape(example.group(1)))
+    assert executable == "asg"
+    request = _request_from_args(build_parser().parse_args(argv))
+    assert request == KeywordSearchRequest(
+        "retrieval",
+        provider="parallel",
+        options={"parallel": {"objective": "Find benchmark reports"}},
+    )
+
+
 def _prose(document: str, heading: str) -> str:
     return " ".join(_section(document, heading).split())
 
