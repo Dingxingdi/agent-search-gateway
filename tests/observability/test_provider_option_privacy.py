@@ -25,6 +25,7 @@ from agent_search_gateway.providers.llm.options import prepare_llm_invocation
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
+from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient
 from tests.support.http import RecordingHttpExecutor
 from tests.support.llm_stages import make_llm_stages
@@ -50,6 +51,7 @@ def _assert_clean(value: object) -> None:
         assert "private-" not in value.lower()
         assert _MARK not in value
         assert quote(_MARK, safe="") not in value
+        assert "private%2Fname+%2B+value" not in value
 
 
 class _Events(logging.Handler):
@@ -181,6 +183,62 @@ async def test_private_llm_stage_and_provider_failure_diagnostics(tmp_path: Path
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     _assert_private_failure(caught.value)
     assert len(events.fields("provider_failed")) == len(events.fields("llm_stage_failed")) == 2
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+
+
+async def test_private_retries_keep_query_deadlines_and_backoff() -> None:
+    logger, stream = structured_test_logger("tests.options.retry")
+    events = _Events()
+    logger.addHandler(events)
+    clock = ManualClock()
+    attempts: list[tuple[float, bytes, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append((clock.now, request.url.query, request.extensions["timeout"]))
+        if len(attempts) == 4:
+            raise httpx.ReadTimeout(str(request.url), request=request)
+        if len(attempts) == 5:
+            return httpx.Response(200, json={"result": "ok", "metadata": _MARK})
+        status = (408, 429, 503)[len(attempts) - 1]
+        headers = {"Retry-After": "3"} if status == 429 else {}
+        return httpx.Response(status, headers=headers, json={"error": str(request.url)})
+
+    async def advance(delay: float) -> None:
+        await clock.advance_to(clock.now + delay)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(
+            client,
+            RetryPolicy(5, 1, 5, 7),
+            provider_name="sample",
+            logger=logger,
+            sleep=advance,
+            monotonic=clock.monotonic,
+        )
+        result = await executor.request_json(
+            "GET",
+            "https://service.test/search",
+            stage="search",
+            params={"private-filter": _MARK},
+            response_diagnostics=_echo,
+            private_options=True,
+        )
+    assert result == {"result": "ok", "metadata": _MARK}
+    timeout = {"connect": 7, "read": 7, "write": 7, "pool": 7}
+    assert attempts == [
+        (when, b"private-filter=private%2Fname+%2B+value", timeout) for when in (0, 1, 4, 8, 13)
+    ]
+    assert [
+        (row["attempt"], row.get("status"), row["delay_source"], row["delay_ms"])
+        for row in events.fields("http_retrying")
+    ] == [
+        (1, 408, "backoff", 1000),
+        (2, 429, "retry_after", 3000),
+        (3, 503, "backoff", 4000),
+        (4, None, "backoff", 5000),
+    ]
+    assert not events.fields("http_failed")
     _assert_clean(events.events)
     _assert_clean(stream.getvalue())
 
