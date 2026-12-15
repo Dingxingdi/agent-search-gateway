@@ -2,23 +2,32 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
+from pathlib import Path
 from urllib.parse import quote
 
 import httpx
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.models import LLMInvocation, RetryPolicy
+from agent_search_gateway.observability import DiagnosticText, SecretValue
+from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
+from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.llm.options import prepare_llm_invocation
 from agent_search_gateway.providers.response import ResponseContext
+from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.url_store import URLStore
+from tests.support.fakes import FakeLLMClient
 from tests.support.http import RecordingHttpExecutor
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 from tests.support.response_decoding import wire_decode_counts
 
@@ -69,6 +78,111 @@ def _echo(response: ResponseContext[object]) -> dict[str, object]:
         "semantic_result": "success" if response.is_success else "error",
         "received": 2,
     }
+
+
+@pytest.mark.parametrize("mode", ["upstream", "invalid_json"])
+async def test_private_llm_protocol_retry(mode: str) -> None:
+    logger, stream = structured_test_logger("tests.options.llm")
+    events = _Events()
+    logger.addHandler(events)
+    policy = RetryPolicy(2, 0, 0, 1)
+    plain = LLMInvocation("main", "m", {"temperature": 0.5})
+    private = prepare_llm_invocation(
+        plain, "openai", "chat_completions", {"private-feature": [_MARK]}
+    )
+    messages = [{"role": "user", "content": "hello"}]
+    attempts: list[bytes] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if b"private-feature" not in request.content:
+            content = "visible-response"
+        elif mode == "upstream":
+            attempts.append(request.content)
+            error = {"code": "private-code", "type": "private-type", "message": _MARK}
+            return httpx.Response(200, json={"error": error})
+        else:
+            attempts.append(request.content)
+            content = _MARK
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    async def during_retry(delay: float) -> None:
+        assert await adapter.complete_text(plain, messages) == "visible-response"
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        adapter = OpenAIChatCompletionsClient(
+            name="main",
+            api_url="https://service.test",
+            secret=SecretValue("fixture"),
+            executor=HttpExecutor(http, policy, provider_name="main", logger=logger),
+            retry_policy=policy,
+            logger=logger,
+            sleep=during_retry,
+        )
+        prepared = adapter.prepare_request(private, messages)
+        assert prepared.preview_body is None
+        with pytest.raises(ProtocolFailure) as caught:
+            await adapter.complete_json_prepared(private, messages, prepared)
+        assert attempts == [prepared.content, prepared.content]
+        _assert_private_failure(caught.value)
+        assert caught.value.diagnostics["category"] == (
+            "provider_response" if mode == "upstream" else "invalid_json"
+        )
+        assert await adapter.complete_text(plain, messages) == "visible-response"
+
+    [retry] = events.fields("provider_retrying")
+    assert retry["retry_scope"] == "protocol"
+    assert retry["attempt"] == 1
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+    assert stream.getvalue().count("visible-response") == 2
+    assert "extra_body_keys=temperature" in stream.getvalue()
+
+
+async def test_private_llm_stage_and_provider_failure_diagnostics(tmp_path: Path) -> None:
+    logger, stream = structured_test_logger("tests.options.llm.failures")
+    events = _Events()
+    logger.addHandler(events)
+
+    class ReflectedFailure(FakeLLMClient):
+        async def complete_text(
+            self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+        ) -> str:
+            raise ProtocolFailure(
+                ErrorCode.PROTOCOL_ERROR,
+                _MARK,
+                diagnostics={"upstream_message": _MARK, "upstream_code": "private-code"},
+            )
+
+    item = LLMInvocation("main", "m")
+    stages = make_llm_stages(
+        {"main": ReflectedFailure("main")},
+        judge=item,
+        safety=item,
+        content_clean=item,
+        focus_summary=item,
+        logger=logger,
+    )
+    orchestrator = SearchOrchestrator(
+        keyword_providers=(),
+        llm_invocations=(item,),
+        llm_protocols={"main": ("openai", "chat_completions")},
+        stages=stages,
+        store=URLStore(),
+        result_writer=ResultWriter(tmp_path),
+        logger=logger,
+    )
+    with pytest.raises(ExecutionFailure) as caught:
+        await orchestrator.llm_search(
+            "prompt",
+            request_id="11223344",
+            scope="all",
+            options={"main": {"private-feature": _MARK}},
+        )
+    assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+    _assert_private_failure(caught.value)
+    assert len(events.fields("provider_failed")) == len(events.fields("llm_stage_failed")) == 2
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
 
 
 async def test_private_attempt_discards_echo_before_first_event() -> None:

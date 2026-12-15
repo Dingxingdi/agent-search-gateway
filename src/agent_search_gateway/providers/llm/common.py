@@ -17,7 +17,11 @@ from ...models import LLMInvocation, RetryPolicy
 from ...observability import SecretValue, log_event
 from ...retry import retry_async
 from ..contracts import ChatMessage
-from ..diagnostics import best_effort_diagnostics, diagnostic_fields_from_failure
+from ..diagnostics import (
+    best_effort_diagnostics,
+    diagnostic_fields_from_failure,
+    safe_diagnostic_fields,
+)
 from ..http import HttpExecutor
 from ..response import ResponseContext
 from .options import native_llm_option_error
@@ -130,10 +134,18 @@ class ProtocolLLMClient(ABC):
                 stage="llm",
                 headers=self._headers(),
                 prepared_body=prepared,
+                private_options=invocation.options_supplied,
                 protocol_attempt=protocol_attempt,
                 response_diagnostics=partial(self._response_diagnostics, invocation),
             )
-            return decode(self._extract_content(invocation, payload))
+            try:
+                return decode(self._extract_content(invocation, payload))
+            except ProtocolFailure as exc:
+                if not invocation.options_supplied:
+                    raise
+                fields = safe_diagnostic_fields(exc.diagnostics, private_options=True)
+            # Drop upstream echoes and decoder exception chains before retry and stage logging.
+            raise self._protocol_failure("unusable LLM response", diagnostics=fields)
 
         return await retry_async(
             self._retry_policy,
@@ -219,7 +231,7 @@ class ProtocolLLMClient(ABC):
             next_attempt=attempt + 1,
             retry_scope="protocol",
             exc_info=False,
-            **diagnostic_fields_from_failure(exc),
+            **diagnostic_fields_from_failure(exc, private_options=invocation.options_supplied),
         )
 
     def _log_protocol_completed(
@@ -251,7 +263,7 @@ class ProtocolLLMClient(ABC):
         return (
             len(messages),
             sum(len(value) for message in messages for value in message.values()),
-            ",".join(sorted(invocation.extra_body)) or "-",
+            "-" if invocation.options_supplied else ",".join(sorted(invocation.extra_body)) or "-",
         )
 
     async def aclose(self) -> None:
@@ -278,7 +290,11 @@ class ProtocolLLMClient(ABC):
                 messages,
                 max_bytes=self._request_body_bytes,
                 encode=encode,
-                preview_projector=self._executor.input_preview_projector(),
+                preview_projector=(
+                    None
+                    if invocation.options_supplied
+                    else self._executor.input_preview_projector()
+                ),
             )
         except InputBudgetUnfit:
             sizes = {"limit_bytes": self._request_body_bytes}

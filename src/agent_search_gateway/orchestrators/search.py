@@ -3,7 +3,8 @@
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -22,7 +23,13 @@ from ..models import (
 )
 from ..observability import elapsed_ms, log_event, target_url_for_log
 from ..paper_search_parser import parse_paper_markdown
-from ..provider_options import OptionError, OptionsMap, PreparedOptions, prepare_selected_options
+from ..provider_options import (
+    OptionError,
+    OptionsMap,
+    PreparedOptions,
+    prepare_selected_options,
+    validate_targets,
+)
 from ..providers.contracts import (
     KeywordSearchHit,
     KeywordSearchProvider,
@@ -34,6 +41,7 @@ from ..providers.diagnostics import (
     diagnostic_fields_from_failure,
     safe_failure_reason,
 )
+from ..providers.llm.options import prepare_llm_invocation
 from ..request_ids import validate_request_id
 from ..result_writer import ResultWriter
 from ..search_result_urls import InvalidSearchResultRedirect, unwrap_search_result_url
@@ -73,6 +81,7 @@ class SearchOrchestrator:
         stages: LLMStages,
         store: URLStore,
         result_writer: ResultWriter,
+        llm_protocols: Mapping[str, tuple[str, str]] | None = None,
         agent_invocations: Sequence[AgentInvocation] = (),
         paper_aggregator: PaperAggregator | None = None,
         paper_resolver: OAResolver | None = None,
@@ -81,6 +90,7 @@ class SearchOrchestrator:
     ) -> None:
         self._keyword_providers = tuple(keyword_providers)
         self._llm_invocations = tuple(llm_invocations)
+        self._llm_protocols = dict(llm_protocols or {})
         self._agent_invocations = tuple(agent_invocations)
         self._stages = stages
         self._store = store
@@ -302,6 +312,7 @@ class SearchOrchestrator:
         invocations: tuple[TInvocation, ...],
         generate_web: Callable[[TInvocation, str], Awaitable[str]],
         generate_paper: Callable[[TInvocation, str], Awaitable[str]],
+        paper_invocations: tuple[TInvocation, ...] | None = None,
     ) -> str:
         if scope == "paper":
             papers = await self._text_paper_records(
@@ -323,7 +334,10 @@ class SearchOrchestrator:
                 prompt, invocations=invocations, generate=generate_web, kind=kind
             ),
             self._text_paper_records(
-                prompt, invocations=invocations, generate=generate_paper, kind=kind
+                prompt,
+                invocations=paper_invocations or invocations,
+                generate=generate_paper,
+                kind=kind,
             ),
             return_exceptions=True,
         )
@@ -363,6 +377,7 @@ class SearchOrchestrator:
         scope: LLMSearchScope = "web",
         provider: str | None = None,
         model: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         validate_request_id(request_id)
         normalized_prompt = prompt.strip()
@@ -371,6 +386,25 @@ class SearchOrchestrator:
         if scope not in {"web", "paper", "all"}:
             raise InputFailure(ErrorCode.BAD_REQUEST, "LLM search scope is invalid")
         selected = self._select_llm_invocations(provider=provider, model=model)
+        paper_invocations = None
+        # Direct callers without protocol bindings retain their original invocation objects.
+        if self._llm_protocols or options:
+            overrides = options if options is not None else {}
+            try:
+                eligible = {item.provider for item in selected} & self._llm_protocols.keys()
+                validate_targets(overrides, eligible)
+                selected = tuple(
+                    prepare_llm_invocation(
+                        item, *self._llm_protocols[item.provider], overrides.get(item.provider, {})
+                    )
+                    if item.provider in eligible
+                    else deepcopy(item)
+                    for item in selected
+                )
+            except OptionError:
+                raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options") from None
+            if scope == "all":
+                paper_invocations = deepcopy(selected)
 
         return await self._text_search(
             normalized_prompt,
@@ -380,6 +414,7 @@ class SearchOrchestrator:
             invocations=selected,
             generate_web=self._stages.llm_search_markdown,
             generate_paper=self._stages.llm_paper_search_markdown,
+            paper_invocations=paper_invocations,
         )
 
     async def _text_web_records(
@@ -567,6 +602,7 @@ class SearchOrchestrator:
         started: float,
         exc: BaseException,
     ) -> None:
+        private = isinstance(invocation, LLMInvocation) and invocation.options_supplied
         reason = "invalid_markdown" if isinstance(exc, ParserFailure) else safe_failure_reason(exc)
         log_event(
             self._logger,
@@ -579,7 +615,7 @@ class SearchOrchestrator:
             reason=reason,
             elapsed_ms=elapsed_ms(self._monotonic, started),
             exc_info=False,
-            **diagnostic_fields_from_failure(exc),
+            **diagnostic_fields_from_failure(exc, private_options=private),
         )
 
     async def _run_keyword_pipeline(

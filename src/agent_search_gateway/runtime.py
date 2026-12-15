@@ -417,6 +417,9 @@ class Runtime:
             search_orchestrator = SearchOrchestrator(
                 keyword_providers=web_search,
                 llm_invocations=config.llm.search_invocations,
+                llm_protocols={
+                    item.name: (item.protocol, item.api_endpoint) for item in config.llm.providers
+                },
                 agent_invocations=config.agent.search_invocations,
                 stages=stages,
                 store=store,

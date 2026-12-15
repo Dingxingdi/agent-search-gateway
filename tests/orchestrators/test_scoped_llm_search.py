@@ -1,17 +1,20 @@
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import LLMInvocation, LLMSearchScope
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.provider_options import OptionsMap
 from agent_search_gateway.providers.contracts import ChatMessage, OAResolver
 from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeOAResolver
 from tests.support.llm_stages import make_llm_stages
@@ -88,11 +91,13 @@ class ScopedClient:
 
 def make_orchestrator(
     tmp_path: Path,
-    clients: dict[str, ScopedClient],
+    clients: Mapping[str, ScopedClient],
     *,
     resolver: OAResolver | None = None,
+    invocations: tuple[LLMInvocation, ...] | None = None,
 ) -> SearchOrchestrator:
-    invocations = tuple(LLMInvocation(name, f"{name}-model", {}) for name in clients)
+    if invocations is None:
+        invocations = tuple(LLMInvocation(name, f"{name}-model", {}) for name in clients)
     fallback = invocations[0]
     stages = make_llm_stages(
         clients,
@@ -104,12 +109,96 @@ def make_orchestrator(
     return SearchOrchestrator(
         keyword_providers=(),
         llm_invocations=invocations,
+        llm_protocols={name: ("openai", "chat_completions") for name in clients},
         stages=stages,
         store=URLStore(),
         result_writer=ResultWriter(tmp_path),
         paper_aggregator=PaperAggregator(tuple(f"llm:{name}" for name in clients)),
         paper_resolver=resolver,
     )
+
+
+async def test_one_invalid_invocation_rejects_both_all_scope_branches(tmp_path: Path) -> None:
+    first, last = ScopedClient("first"), ScopedClient("last")
+    resolver = FakeOAResolver()
+    orchestrator = make_orchestrator(tmp_path, {"first": first, "last": last}, resolver=resolver)
+    with pytest.raises(InputFailure) as error:
+        await orchestrator.llm_search(
+            "prompt",
+            request_id="12341234",
+            scope="all",
+            options={"first": {"temperature": 0.5}, "last": {"messages": []}},
+        )
+    assert error.value.code is ErrorCode.BAD_REQUEST
+    assert first.calls == last.calls == resolver.calls == []
+    assert orchestrator._store.get(normalize_url("https://example.com/web")) is None
+    assert not list(tmp_path.iterdir())
+
+    path = await orchestrator.llm_search(
+        "prompt",
+        request_id="43214321",
+        scope="all",
+        options={"first": {"temperature": 0.5}},
+    )
+    assert first.calls == last.calls == ["web", "paper"]
+    assert [json.loads(row)["type"] for row in Path(path).read_text().splitlines()] == [
+        "web",
+        "paper",
+    ]
+
+
+@pytest.mark.parametrize("scope", ["web", "paper", "all"])
+@pytest.mark.parametrize("model", ["small", None])
+async def test_llm_options_preserve_each_selected_invocation(
+    tmp_path: Path, scope: LLMSearchScope, model: str | None
+) -> None:
+    snapshots: list[tuple[str, LLMInvocation]] = []
+
+    class MutatingClient(ScopedClient):
+        async def complete_text(
+            self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+        ) -> str:
+            branch = "paper" if "## Paper" in messages[0]["content"] else "web"
+            snapshots.append((branch, deepcopy(invocation)))
+            nested = invocation.extra_body["nested"]
+            assert isinstance(nested, dict)
+            nested.clear()
+            return await super().complete_text(invocation, messages)
+
+    clients = {alias: MutatingClient(alias) for alias in ("main", "other")}
+    original = (
+        LLMInvocation("main", "small", {"nested": {"a": 1}}),
+        LLMInvocation("other", "small", {"nested": {"b": 2}}),
+        LLMInvocation("main", "small", {"nested": {"a": 3}}),
+        LLMInvocation("main", "large", {"nested": {"a": 4}}),
+    )
+    configured = deepcopy(original)
+    options: OptionsMap = {"main": {"nested": {"c": [5]}}}
+    orchestrator = make_orchestrator(tmp_path, clients, invocations=configured)
+    path = await orchestrator.llm_search(
+        "prompt", request_id="11122233", scope=scope, model=model, options=options
+    )
+
+    expected = [
+        LLMInvocation("main", "small", {"nested": {"a": 1, "c": [5]}}, options_supplied=True),
+        LLMInvocation("other", "small", {"nested": {"b": 2}}),
+        LLMInvocation("main", "small", {"nested": {"a": 3, "c": [5]}}, options_supplied=True),
+    ]
+    if model is None:
+        expected.append(
+            LLMInvocation("main", "large", {"nested": {"a": 4, "c": [5]}}, options_supplied=True)
+        )
+    branches = ["web", "paper"] if scope == "all" else [scope]
+    assert snapshots == [(branch, item) for branch in branches for item in expected]
+    assert configured == original
+    assert options == {"main": {"nested": {"c": [5]}}}
+    assert "nested" not in Path(path).read_text()
+
+    snapshots.clear()
+    await orchestrator.llm_search("plain", request_id="11223344", scope=scope, model=model)
+    defaults = original if model is None else original[:3]
+    assert snapshots == [(branch, item) for branch in branches for item in defaults]
+    assert configured == original
 
 
 @pytest.mark.parametrize("scope", ["web", "paper", "all"])
@@ -217,7 +306,7 @@ async def test_all_scope_partial_success_matrix(
     client = ScopedClient("one", fail_web=not web_ok, fail_paper=not paper_ok)
     path = Path(
         await make_orchestrator(tmp_path, {"one": client}).llm_search(
-            "prompt", request_id="66666666", scope="all"
+            "prompt", request_id="66666666", scope="all", options={"one": {"temperature": 0.5}}
         )
     )
     payloads = [json.loads(line) for line in path.read_text().splitlines()]
@@ -239,7 +328,7 @@ async def test_all_scope_counts_successful_empty_branch_and_both_fail_has_no_fil
     root = tmp_path / "failed"
     with pytest.raises(ExecutionFailure) as caught:
         await make_orchestrator(root, {"one": failed}).llm_search(
-            "prompt", request_id="88888888", scope="all"
+            "prompt", request_id="88888888", scope="all", options={"one": {"temperature": 0.5}}
         )
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert not list(root.glob("llm-*.jsonl"))
