@@ -5,17 +5,18 @@ import math
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from .errors import ConfigFailure, ErrorCode
 from .models import AgentInvocation, LLMInvocation, RetryPolicy
 from .observability import SecretValue
 from .provider_options import (
     NativeOptions,
+    OperationPolicy,
     OptionError,
     prepare_options,
     resolve_options,
@@ -310,18 +311,40 @@ def _resolve_extra_body(
     return MappingProxyType(configured)
 
 
-def _validate_web_transports(
-    registration: WebProviderRegistration,
-    kinds: tuple[str, ...],
+def bind_endpoint_queries(
+    registration: WebProviderRegistration | AcademicProviderRegistration | OAResolverRegistration,
+    credentials: tuple[ResolvedCredential, ...],
+) -> dict[str, OperationPolicy]:
+    """Reserve decoded names from every eligible endpoint without retaining URLs or values."""
+    policies = dict(registration.operation_policies)
+    for operation, policy in policies.items():
+        if not policy.query_paths:
+            continue
+        names: set[str] = set()
+        for member in credentials:
+            settings = member.options
+            url = settings.get(f"{operation}_api_url", settings.get("api_url"))
+            if isinstance(url, str):
+                query = url.partition("#")[0].partition("?")[2]
+                names.update(key for key, _ in parse_qsl(query, keep_blank_values=True))
+        if names:
+            policies[operation] = replace(policy, endpoint_query_keys=frozenset(names))
+    return policies
+
+
+def _validate_transports(
+    label: str,
+    policies: Mapping[str, OperationPolicy],
     extra_body: Mapping[str, NativeOptions],
+    kinds: tuple[str, ...] = (),
 ) -> None:
-    for operation, policy in registration.operation_policies.items():
-        if policy.validate_transport is None:
+    for operation, policy in policies.items():
+        if not policy.endpoint_query_keys and not (kinds and policy.validate_transport):
             continue
         try:
             prepare_options(policy, extra_body.get(operation, {}), {}, transport_kinds=kinds)
         except OptionError:
-            path = f"web_providers.{registration.name}.extra_body.{operation}"
+            path = f"{label}.extra_body.{operation}"
             raise _config_error(f"Invalid provider options at {path}") from None
 
 
@@ -358,8 +381,10 @@ def _resolve_one_web_provider(
     credentials, transport_kinds = _resolve_web_credentials(
         name, table, registration, options, environ, enabled=enabled
     )
-    if registration is not None and transport_kinds:
-        _validate_web_transports(registration, transport_kinds, extra_body)
+    if registration is not None and credentials:
+        _validate_transports(
+            label, bind_endpoint_queries(registration, credentials), extra_body, transport_kinds
+        )
     return ResolvedWebProviderConfig(
         name=name,
         enable_search=enable_search,
@@ -576,6 +601,7 @@ def _resolve_academic_entry(
     credentials = _resolve_academic_credentials(
         table, registration, raw_options, environ, label=label, enabled=enabled
     )
+    _validate_transports(label, bind_endpoint_queries(registration, credentials), extra_body)
     return enabled, use_proxy, options, credentials, strategy, extra_body
 
 

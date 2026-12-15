@@ -11,7 +11,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
@@ -67,7 +66,7 @@ class SemanticScholarProvider:
     search_policy = OperationPolicy(
         defaults={"limit": 10},
         protected=(("query",), ("fields",), *SEARCH_RESPONSE_CONTROLS),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
 
     def __init__(

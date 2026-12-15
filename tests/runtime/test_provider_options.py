@@ -11,6 +11,7 @@ from agent_search_gateway.credential_pool import CredentialMember, CredentialPoo
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_options import OperationPolicy, OptionError, PreparedOptions
+from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     AcademicProviderRegistry,
@@ -109,6 +110,79 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
             {"urls": ["https://target.test/"], "extract_depth": "advanced"},
             {"urls": ["https://target.test/"], "extract_depth": "advanced"},
         ]
+    finally:
+        await runtime.aclose()
+
+
+async def test_preflight_checks_all_query_endpoints_before_reservation(tmp_path: Path) -> None:
+    raw = _config()
+    raw["web_providers"] = {
+        "tinyfish": {
+            "enable_search": True,
+            "enable_fetch": True,
+            "credentials": [
+                {
+                    "api_key_env": key,
+                    "search_api_url": f"https://{key}.test/search?{query}",
+                    "fetch_api_url": f"https://{key}.test/fetch?region=west",
+                }
+                for key, query in (("a", "zone=a"), ("b", "ten%61nt=bound&flag&tag=a%2Bb&tag=b"))
+            ],
+            "extra_body": {"fetch": {"tenant": {"nested": True}}},
+        }
+    }
+    raw["academic_providers"] = {
+        "semantic_scholar": {
+            "enabled": True,
+            "credentials": [{"api_url": "https://academic.test/root?group+name=alpha"}],
+        }
+    }
+    resolved = resolve_config(
+        raw,
+        build_default_registry(),
+        {"a": "a", "b": "b", "LLM": "llm"},
+        academic_registry=build_default_academic_registry(),
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"results": [], "data": []})
+
+    runtime = await Runtime.build(
+        resolved,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        web = runtime.web_search_providers
+        papers = runtime.academic_search_providers
+        assert [paper.name for paper in papers] == ["semantic_scholar"]
+        with pytest.raises(OptionError):
+            provider_options.prepare_selected_options(web, "search", {"tinyfish": {"tenant": "x"}})
+        with pytest.raises(OptionError):
+            provider_options.prepare_selected_options(web, "search", {"tinyfish": {"flag": ""}})
+        with pytest.raises(OptionError):
+            provider_options.prepare_selected_options(
+                papers, "search", {"semantic_scholar": {"group name": "override"}}
+            )
+        with pytest.raises(OptionError):
+            provider_options.prepare_selected_options(
+                web, "search", {"tinyfish": {"filter": "雪" * 7300}}
+            )
+        assert requests == []
+        opts: provider_options.OptionsMap = {"tinyfish": {"region": "雪 +%&"}}
+        prepared = provider_options.prepare_selected_options(web, "search", opts)
+        assert await web[0].search("graph") == []
+        assert await web[0].search("graph", effective_options=prepared["tinyfish"]) == []
+        assert await papers[0].search("graph") == []
+        first, second, paper = requests
+        assert first.url.query == b"zone=a&query=graph"
+        assert second.url.query == (
+            b"ten%61nt=bound&flag&tag=a%2Bb&tag=b&query=graph&region=%E9%9B%AA+%2B%25%26"
+        )
+        assert paper.url.path == "/root/paper/search"
+        assert paper.url.params.multi_items()[:2] == [("group name", "alpha"), ("query", "graph")]
     finally:
         await runtime.aclose()
 

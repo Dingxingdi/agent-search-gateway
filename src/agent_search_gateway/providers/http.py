@@ -39,6 +39,23 @@ from .diagnostics import (
 from .response import ResponseContext
 
 
+def join_endpoint(base: str, suffix: str) -> str:
+    """Add a provider path without appending it to a credential's query or fragment."""
+    url, hash_mark, fragment = base.partition("#")
+    path, question_mark, query = url.partition("?")
+    path = path.rstrip("/")
+    if suffix:
+        path += "/" + suffix.lstrip("/")
+    return path + question_mark + query + hash_mark + fragment
+
+
+def append_query(url: str, encoded: str) -> str:
+    """Preserve static pairs verbatim, including repeated and blank values."""
+    base, hash_mark, fragment = url.partition("#")
+    separator = "?" if "?" not in base else "&" if base.partition("?")[2] else ""
+    return base + separator + encoded + hash_mark + fragment
+
+
 def is_retryable_http_status(status_code: int) -> bool:
     """Return whether the shared HTTP policy retries this response status."""
     return status_code in {408, 429} or status_code >= 500
@@ -406,6 +423,11 @@ class HttpExecutor:
         attempt = 0
         attempt_started = self._monotonic()
         log_endpoint = None if private_options else http_endpoint_for_log(url)
+        if params and "?" in url:
+            # HTTPX 0.28 replaces an existing query when given params. Keep its
+            # normal scalar encoding and append the new fields exactly once.
+            url = append_query(url, str(httpx.QueryParams(params)))
+            params = None
         protocol_fields = (
             {"protocol_attempt": protocol_attempt} if protocol_attempt is not None else {}
         )

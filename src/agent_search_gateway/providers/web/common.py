@@ -4,14 +4,21 @@ import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Literal, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from ...errors import ErrorCode, ExecutionFailure
 from ...observability import log_event
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
-from ..http import RequestHeaders, ResponseDecoder, ResponseDiagnosticExtractor, ResponseInspector
+from ..http import (
+    RequestHeaders,
+    ResponseDecoder,
+    ResponseDiagnosticExtractor,
+    ResponseInspector,
+    append_query,
+    join_endpoint,
+)
 from ..response import ResponseContext
 
 OUT_OF_BAND_ACTIONS = (
@@ -102,7 +109,11 @@ class HttpRequester(JsonRequester, TextRequester, Protocol):
 
 
 def endpoint(base_url: str, suffix: str) -> str:
-    return f"{base_url.rstrip('/')}/{suffix.lstrip('/')}"
+    return join_endpoint(base_url, suffix)
+
+
+def query_url(url: str, parameters: Mapping[str, object]) -> str:
+    return append_query(url, urlencode(parameters))
 
 
 def configured_string(value: object, label: str) -> str:

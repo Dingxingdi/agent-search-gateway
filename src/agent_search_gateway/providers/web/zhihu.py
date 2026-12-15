@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import time
-from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
@@ -16,7 +15,6 @@ from ...provider_options import (
     prepare_options,
     resolve_options,
     validate_native,
-    validate_query_scalars,
 )
 from ..contracts import KeywordSearchHit
 from ..diagnostics import (
@@ -36,6 +34,7 @@ from .common import (
     non_empty_string,
     optional_string,
     parser_diagnostics,
+    query_url,
     require_list,
     require_object,
     selected_error_fields,
@@ -57,7 +56,6 @@ _BRANCH_POLICY = OperationPolicy(
         ("output",),
         *OUT_OF_BAND_ACTIONS,
     ),
-    validate=validate_query_scalars,
 )
 
 
@@ -99,7 +97,9 @@ def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object
 
 
 class ZhihuAdapter:
-    search_policy = OperationPolicy(validate=_validate_branches)
+    search_policy = OperationPolicy(
+        validate=_validate_branches, query_paths=tuple((branch,) for branch in _BRANCHES)
+    )
 
     def __init__(
         self,
@@ -183,7 +183,7 @@ class ZhihuAdapter:
         parameters = compose_parameters({"Query": query}, options.values)
         payload = await self._http.request_json(
             "GET",
-            f"{url}?{urlencode(parameters)}",
+            query_url(url, parameters),
             stage=branch,
             private_options=options.private,
             headers=request_headers,

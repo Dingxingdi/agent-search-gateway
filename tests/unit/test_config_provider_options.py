@@ -23,7 +23,10 @@ from agent_search_gateway.provider_options import (
     prepare_options,
 )
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
+from agent_search_gateway.providers.academic.defaults import (
+    build_default_academic_registry,
+    build_default_oa_resolver_registry,
+)
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     AcademicProviderRegistry,
@@ -233,6 +236,86 @@ def test_registered_policy_cannot_expand_capabilities() -> None:
     with pytest.raises(ConfigFailure, match="extra_body"):
         resolve_web_provider_config(
             {"web_providers": {"custom": {"extra_body": {"fetch": {}}}}}, registry, {}
+        )
+
+
+def test_query_defaults_cannot_override_another_members_endpoint() -> None:
+    config = {
+        "enable_search": True,
+        "credentials": [
+            {
+                "api_key_env": "A",
+                "search_api_url": "https://a.test/search",
+                "fetch_api_url": "https://a.test/fetch",
+            },
+            {
+                "api_key_env": "B",
+                "search_api_url": "https://b.test/search?ten%61nt=bound",
+                "fetch_api_url": "https://b.test/fetch",
+            },
+        ],
+        "extra_body": {"search": {"tenant": "private-value"}},
+    }
+    with pytest.raises(ConfigFailure, match="web_providers.tinyfish.extra_body.search") as error:
+        resolve_web_provider_config(
+            {"web_providers": {"tinyfish": config}}, build_default_registry(), {"A": "a", "B": "b"}
+        )
+    assert "tenant" not in str(error.value)
+    assert "private-value" not in str(error.value)
+    assert "bound" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "operation", "fields"),
+    [
+        ("brave", "search", {"tenant": 1}),
+        ("scrape_do", "fetch", {"tenant": 1}),
+        ("zhihu", "search", {"global_search": {"tenant": 1}}),
+        ("zhihu", "search", {"zhihu_search": {"tenant": 1}}),
+        ("keenable", "fetch", {"tenant": 1}),
+    ],
+)
+def test_query_protection_is_scoped_to_the_wire_destination(
+    name: str, operation: str, fields: NativeOptions
+) -> None:
+    entry = {
+        f"enable_{operation}": True,
+        "credentials": [{"api_url": "https://a.test/root?tenant=one", "api_key_env": "A"}],
+        "extra_body": {operation: fields},
+    }
+    with pytest.raises(ConfigFailure, match=f"web_providers.{name}.extra_body.{operation}"):
+        resolve_web_provider_config(
+            {"web_providers": {name: entry}}, build_default_registry(), {"A": "test"}
+        )
+
+
+def test_oversized_query_defaults_are_configuration_errors() -> None:
+    data = {"web_providers": {"brave": {"extra_body": {"search": {"filter": "雪" * 7300}}}}}
+    with pytest.raises(ConfigFailure, match="web_providers.brave.extra_body.search"):
+        resolve_web_provider_config(data, build_default_registry(), {})
+
+
+def test_academic_and_oa_defaults_respect_endpoint_queries() -> None:
+    endpoint = {"api_url": "https://a.test/root?tenant=one"}
+    settings = {
+        "enabled": True,
+        "credentials": [endpoint],
+        "extra_body": {"search": {"tenant": 1}},
+    }
+    with pytest.raises(ConfigFailure, match="academic_providers.arxiv.extra_body.search"):
+        resolve_academic_provider_config(
+            {"academic_providers": {"arxiv": settings}}, build_default_academic_registry(), {}
+        )
+    resolver = {
+        "enabled": True,
+        "credentials": [{**endpoint, "contact_email_env": "CONTACT"}],
+        "extra_body": {"resolve": {"tenant": 1}},
+    }
+    with pytest.raises(ConfigFailure, match="oa_resolvers.unpaywall.extra_body.resolve"):
+        resolve_oa_resolver_config(
+            {"oa_resolvers": {"unpaywall": resolver}},
+            build_default_oa_resolver_registry(),
+            {"CONTACT": "someone@example.test"},
         )
 
 

@@ -2,7 +2,6 @@
 
 import logging
 from collections.abc import Mapping
-from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
@@ -11,7 +10,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ...providers.contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts
@@ -24,6 +22,7 @@ from .common import (
     non_empty_string,
     optional_string,
     parser_diagnostics,
+    query_url,
     require_list,
     require_object,
 )
@@ -62,7 +61,7 @@ class BraveAdapter:
             ("output",),
             *OUT_OF_BAND_ACTIONS,
         ),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
 
     def __init__(
@@ -84,7 +83,7 @@ class BraveAdapter:
         options = effective_options or prepare_options(self.search_policy, {}, {})
         base = endpoint(self._api_url, "/res/v1/web/search")
         parameters = compose_parameters({"q": query}, options.values)
-        request_url = f"{base}?{urlencode(parameters)}"
+        request_url = query_url(base, parameters)
         payload = await self._http.request_json(
             "GET",
             request_url,

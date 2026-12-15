@@ -16,7 +16,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
@@ -71,7 +70,7 @@ class DblpProvider:
     search_policy = OperationPolicy(
         defaults={"h": 10},
         protected=(("q",), ("jsonp",), *SEARCH_RESPONSE_CONTROLS),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
 
     def __init__(

@@ -5,11 +5,14 @@ import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol, TypeAlias, runtime_checkable
+from urllib.parse import urlencode
 
 NativeOptions: TypeAlias = dict[str, object]
 OptionsMap: TypeAlias = dict[str, NativeOptions]
 
 _MAX_NATIVE_DEPTH = 32
+# HTTPX rejects a query component longer than 65,536 encoded bytes.
+_MAX_QUERY_BYTES = 65_536
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,9 @@ class OperationPolicy:
     validate: Callable[[NativeOptions], None] | None = None
     validate_transport: Callable[[NativeOptions, str], None] | None = None
     removed_config_keys: Mapping[str, str] = field(default_factory=dict, hash=False)
+    # Each path locates a query object. The empty path denotes the native root.
+    query_paths: tuple[tuple[str, ...], ...] = ()
+    endpoint_query_keys: frozenset[str] = field(default=frozenset(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +143,10 @@ def validate_query_scalars(fields: NativeOptions) -> None:
     """Require one non-null scalar per field after native JSON validation."""
     if any(not isinstance(value, str | int | float | bool) for value in fields.values()):
         raise OptionError("Expected a scalar query parameter")
+    # Measure only the native fields. The user query and adapter inputs retain
+    # their existing limits. Both supported scalar encoders emit ASCII here.
+    if len(urlencode(fields)) > _MAX_QUERY_BYTES:
+        raise OptionError("Encoded query options are too large")
 
 
 def validate_options_map(value: object) -> OptionsMap:
@@ -338,7 +348,20 @@ def _checked_layer(policy: OperationPolicy, value: object) -> NativeOptions:
     return fields
 
 
+def _query_objects(policy: OperationPolicy, fields: NativeOptions) -> Iterable[NativeOptions]:
+    for path in policy.query_paths:
+        current = fields
+        for key in path:
+            child = current.get(key, {})
+            if not isinstance(child, dict):
+                raise OptionError("Expected a query object")
+            current = child
+        yield current
+
+
 def _validate_effective(policy: OperationPolicy, fields: NativeOptions) -> NativeOptions:
+    for query in _query_objects(policy, fields):
+        validate_query_scalars(query)
     if policy.validate is not None:
         policy.validate(fields)
     # Check the final tree, including any conditional defaults added by the policy.
@@ -350,11 +373,17 @@ def resolve_options(policy: OperationPolicy, configured: object, override: objec
     effective = _checked_layer(policy, policy.defaults)
     config = _checked_layer(policy, configured)
     request = _checked_layer(policy, override)
+    # Built-in defaults alone must not invalidate an existing credential.
+    if policy.endpoint_query_keys:
+        for layer in (config, request):
+            for query in _query_objects(policy, layer):
+                if not policy.endpoint_query_keys.isdisjoint(query):
+                    raise OptionError("Protected provider option")
     _overlay(effective, config)
     if request:
         # A request cannot repair an invalid configuration. Do not carry over
         # conditional defaults inferred before the request was applied.
-        if policy.validate is not None:
+        if policy.validate is not None or policy.query_paths:
             _validate_effective(policy, validate_native(effective))
         _overlay(effective, request)
     return _validate_effective(policy, effective)

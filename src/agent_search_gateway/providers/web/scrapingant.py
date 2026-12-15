@@ -1,7 +1,6 @@
 """ScrapingAnt v2 Markdown fetch adapter."""
 
 from collections.abc import Mapping
-from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue
@@ -10,7 +9,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ...providers.contracts import URLFetchCandidate
 from ...url_normalization import NormalizedURL
@@ -24,6 +22,7 @@ from .common import (
     failure,
     non_empty_string,
     parser_diagnostics,
+    query_url,
     require_object,
     selected_error_fields,
 )
@@ -39,7 +38,7 @@ class ScrapingAntAdapter:
             ("returnPageSource",),
             *PROXY_CONTROLS,
         ),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
 
     def __init__(
@@ -51,7 +50,7 @@ class ScrapingAntAdapter:
         http_executor: JsonRequester,
     ) -> None:
         self.name = name
-        self._api_url = configured_string(api_url, "api_url").rstrip("/")
+        self._api_url = configured_string(api_url, "api_url")
         self._secret = secret
         self._http = http_executor
 
@@ -64,7 +63,7 @@ class ScrapingAntAdapter:
         )
         payload = await self._http.request_json(
             "GET",
-            f"{endpoint(self._api_url, '/v2/markdown')}?{urlencode(parameters)}",
+            query_url(endpoint(self._api_url, "/v2/markdown"), parameters),
             stage="fetch",
             private_options=options.private,
             response_diagnostics=self._fetch_response_diagnostics,

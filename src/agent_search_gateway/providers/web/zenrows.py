@@ -11,7 +11,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
@@ -27,6 +26,7 @@ from .common import (
     non_empty_string,
     optional_string,
     parser_diagnostics,
+    query_url,
     require_list,
     require_object,
     require_string,
@@ -75,7 +75,7 @@ class ZenRowsAdapter:
             ("screenshot_selector",),
             *PROXY_CONTROLS,
         ),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
     fetch_policy = search_policy
 
@@ -179,4 +179,4 @@ class ZenRowsAdapter:
             {"apikey": self._secret.reveal(), "url": url, "mode": "auto", **output},
             options.values,
         )
-        return f"{endpoint(self._api_url, '/v1/')}?{urlencode(parameters)}"
+        return query_url(endpoint(self._api_url, "/v1/"), parameters)

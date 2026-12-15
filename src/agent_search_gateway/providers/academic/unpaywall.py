@@ -14,7 +14,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ...url_normalization import NormalizedURL, normalize_url
 from ..diagnostics import CandidateCounts
@@ -74,7 +73,7 @@ class UnpaywallResolver:
     name = "unpaywall"
     resolve_policy = OperationPolicy(
         protected=(("doi",), ("email",), *SEARCH_RESPONSE_CONTROLS),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
 
     def __init__(

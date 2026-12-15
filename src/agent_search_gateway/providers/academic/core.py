@@ -12,7 +12,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ..contracts import PaperSearchHit
 from ..response import ResponseContext
@@ -42,7 +41,7 @@ class CoreProvider:
     search_policy = OperationPolicy(
         defaults={"limit": 10, "offset": 0},
         protected=(("q",), ("fields",), *SEARCH_RESPONSE_CONTROLS),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
 
     def __init__(

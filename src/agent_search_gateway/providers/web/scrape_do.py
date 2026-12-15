@@ -2,7 +2,6 @@
 
 import logging
 from functools import partial
-from urllib.parse import urlencode
 
 from ...observability import SecretValue
 from ...provider_options import (
@@ -10,7 +9,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
@@ -23,6 +21,7 @@ from .common import (
     json_search_response_diagnostics,
     organic_search_hits,
     parser_diagnostics,
+    query_url,
 )
 
 
@@ -37,7 +36,7 @@ class ScrapeDoAdapter:
             ("setCookies",),
             *PROXY_CONTROLS,
         ),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
     fetch_policy = search_policy
 
@@ -50,7 +49,7 @@ class ScrapeDoAdapter:
         http_executor: HttpRequester,
     ) -> None:
         self.name = name
-        self._api_url = configured_string(api_url, "api_url").rstrip("/")
+        self._api_url = endpoint(configured_string(api_url, "api_url"), "")
         self._secret = secret
         self._http = http_executor
 
@@ -64,7 +63,7 @@ class ScrapeDoAdapter:
         url = endpoint(self._api_url, "/plugin/google/search")
         payload = await self._http.request_json(
             "GET",
-            f"{url}?{urlencode(parameters)}",
+            query_url(url, parameters),
             stage="search",
             private_options=options.private,
             response_diagnostics=partial(
@@ -84,7 +83,7 @@ class ScrapeDoAdapter:
         )
         text = await self._http.request_text(
             "GET",
-            f"{self._api_url}?{urlencode(parameters)}",
+            query_url(self._api_url, parameters),
             stage="fetch",
             private_options=options.private,
         )

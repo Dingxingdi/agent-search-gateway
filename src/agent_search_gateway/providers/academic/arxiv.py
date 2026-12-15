@@ -20,7 +20,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
@@ -118,7 +117,6 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 
 
 def _validate_search(fields: NativeOptions) -> None:
-    validate_query_scalars(fields)
     limit = fields["max_results"]
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
         raise OptionError("max_results must be an integer from 1 to 100")
@@ -151,6 +149,7 @@ class ArxivProvider:
             ("actions",),
         ),
         validate=_validate_search,
+        query_paths=((),),
         removed_config_keys={
             "max_results": "max_results",
             "sort_by": "sortBy",

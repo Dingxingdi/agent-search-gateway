@@ -22,6 +22,7 @@ from .config import (
     ResolvedCredential,
     ResolvedOAResolverConfig,
     ResolvedWebProviderConfig,
+    bind_endpoint_queries,
 )
 from .credential_pool import CredentialMember, CredentialPool
 from .errors import ConfigFailure, ErrorCode
@@ -508,7 +509,7 @@ class Runtime:
             pool, _ = await assembly.build_pool("web", provider, create)
             facade = PooledWebProvider(
                 pool,
-                policies=registration.operation_policies,
+                policies=bind_endpoint_queries(registration, provider.credentials),
                 extra_body=provider.extra_body,
                 transport_kinds=provider.transport_kinds,
             )
@@ -542,7 +543,9 @@ class Runtime:
             )
             search.append(
                 PooledAcademicProvider(
-                    pool, policies=registration.operation_policies, extra_body=provider.extra_body
+                    pool,
+                    policies=bind_endpoint_queries(registration, provider.credentials),
+                    extra_body=provider.extra_body,
                 )
             )
         return tuple(search)
@@ -566,7 +569,7 @@ class Runtime:
             provider,
             cast(Callable[[ResolvedCredential, HttpExecutor], OAResolverMember], create),
         )
-        policy = registration.operation_policies.get("resolve")
+        policy = bind_endpoint_queries(registration, provider.credentials).get("resolve")
         options = (
             prepare_options(policy, provider.extra_body.get("resolve", {}), {})
             if policy is not None

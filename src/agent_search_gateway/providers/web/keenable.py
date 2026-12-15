@@ -3,7 +3,6 @@
 import logging
 from collections.abc import Mapping
 from functools import partial
-from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
@@ -12,7 +11,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
@@ -30,6 +28,7 @@ from .common import (
     optional_string,
     parse_fetch_with_diagnostics,
     parser_diagnostics,
+    query_url,
     require_list,
     require_object,
     require_string,
@@ -112,7 +111,7 @@ class KeenableAdapter:
 
     fetch_policy = OperationPolicy(
         protected=(("url",), ("urls",), ("format",), ("output",), *OUT_OF_BAND_ACTIONS),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
 
     def __init__(
@@ -193,7 +192,7 @@ class KeenableAdapter:
     ) -> URLFetchCandidate:
         options = effective_options or prepare_options(self.fetch_policy, {}, {})
         parameters = compose_parameters({"url": str(url)}, options.values)
-        request_url = f"{endpoint(self._api_url, '/v1/fetch')}?{urlencode(parameters)}"
+        request_url = query_url(endpoint(self._api_url, "/v1/fetch"), parameters)
         payload = await self._http.request_json(
             "GET",
             request_url,

@@ -2,7 +2,6 @@
 
 import logging
 from collections.abc import Mapping
-from urllib.parse import urlencode
 
 from ...observability import SecretValue
 from ...provider_options import (
@@ -10,7 +9,6 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_query_scalars,
 )
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
@@ -19,6 +17,7 @@ from ..response import ResponseContext
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
+    endpoint,
     failure,
     fetch_response_diagnostics,
     keyword_hits_from_results,
@@ -26,6 +25,7 @@ from .common import (
     normalized_match,
     parse_fetch_with_diagnostics,
     parser_diagnostics,
+    query_url,
     require_list,
     require_object,
     selected_error_fields,
@@ -52,7 +52,7 @@ class TinyFishAdapter:
             ("output",),
             *OUT_OF_BAND_ACTIONS,
         ),
-        validate=validate_query_scalars,
+        query_paths=((),),
     )
 
     fetch_policy = OperationPolicy(
@@ -77,7 +77,7 @@ class TinyFishAdapter:
         http_executor: JsonRequester,
     ) -> None:
         self.name = name
-        self._search_api_url = search_api_url.rstrip("/")
+        self._search_api_url = endpoint(search_api_url, "")
         self._fetch_api_url = fetch_api_url.rstrip("/")
         self._secret = secret
         self._http = http_executor
@@ -91,7 +91,7 @@ class TinyFishAdapter:
     ) -> list[KeywordSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
         parameters = compose_parameters({"query": query}, options.values)
-        request_url = f"{self._search_api_url}?{urlencode(parameters)}"
+        request_url = query_url(self._search_api_url, parameters)
         payload = await self._http.request_json(
             "GET",
             request_url,

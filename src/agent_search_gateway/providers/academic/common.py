@@ -12,7 +12,7 @@ from ...errors import ErrorCode, ProtocolFailure
 from ...observability import log_event
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
-from ..http import ResponseDiagnosticExtractor
+from ..http import ResponseDiagnosticExtractor, join_endpoint
 from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
@@ -185,4 +185,4 @@ def nonnegative_int(value: object) -> int | None:
 
 
 def join_url(base: str, path: str) -> str:
-    return f"{base.rstrip('/')}/{path.lstrip('/')}"
+    return join_endpoint(base, path)

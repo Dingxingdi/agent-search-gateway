@@ -14,8 +14,22 @@ from agent_search_gateway.provider_options import (
     strict_json_loads,
     validate_native,
     validate_options_map,
+    validate_query_scalars,
     validate_targets,
 )
+
+
+def test_query_scalars_must_fit_the_encoded_httpx_query_limit() -> None:
+    # "x=" occupies two bytes. Each percent-encoded snow character occupies nine.
+    validate_query_scalars({"x": "a" * 65534})
+    with pytest.raises(OptionError):
+        validate_query_scalars({"x": "a" * 65535})
+    with pytest.raises(OptionError):
+        validate_query_scalars({"x": "雪" * 7282})
+    with pytest.raises(OptionError):
+        validate_query_scalars({"x": "a" * 32766, "y": "b" * 32766})
+    value = {"x": "雪" * 7282}
+    assert resolve_options(OperationPolicy(), {}, value) == value
 
 
 def test_explicit_alias_wrapper_is_consumed_once() -> None:
