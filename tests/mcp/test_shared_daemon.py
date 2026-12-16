@@ -246,7 +246,8 @@ async def _check_search_results(
     for client in clients:
         text = await _search_file_text(client, paths, kind, **arguments)
         assert text.encode() == data
-    files = set(paths.results_dir.glob(f"{kind}-*.jsonl"))
+    # The daemon returns resolved paths, including when /tmp is a symlink on macOS.
+    files = set(paths.results_dir.resolve(strict=True).glob(f"{kind}-*.jsonl"))
     assert len(files) == 4 and {cli, direct} <= files
     assert all(re.fullmatch(rf"{kind}-[0-9a-f]{{8}}\.jsonl", file.name) for file in files)
     assert all(key not in data.decode() for key in ("options", "extra_body", *native))
