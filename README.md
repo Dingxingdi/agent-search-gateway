@@ -9,16 +9,16 @@ The gateway keeps URL records and body state in daemon memory. Restarting the da
 
 ## Installation
 
-Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. The Git tag `v7.1.0` alone does not establish PyPI availability.
+Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. Provider options require v8.0.0 or later. Before upgrading, review the [11 settings that moved](#provider-options-migration).
 
 ### Choose a source
 
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v7.1.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v7.1.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v8.0.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v8.0.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-7.1.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-7.1.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-7.1.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-7.1.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-8.0.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-8.0.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-8.0.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-8.0.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
@@ -123,7 +123,7 @@ else:
 PY
 ```
 
-If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `7.1.0` always selects the official `v7.1.0` template here.
+If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `8.0.0` always selects the official `v8.0.0` template here.
 
 Adjust the enabled providers in your file. Only providers that require credentials use `api_key_env` in the default template. Providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only. Credential values remain in the daemon process environment.
 
@@ -1286,7 +1286,7 @@ Expected provider/retry/semantic failures are logged as concise events without t
 
 ## Public interface and compatibility
 
-The CLI commands, MCP command and tools, documented configuration, stdout contracts, result-file schemas, and runtime paths are the supported interfaces for the current `7.x` line. Python module imports and the local socket wire protocol remain internal implementation details. See [the public interface and compatibility policy](docs/public-interface.md) before building automation against the project.
+The CLI commands, MCP command and tools, documented configuration, stdout contracts, result-file schemas, and runtime paths are the supported interfaces for the current `8.x` line. Python module imports and the local socket wire protocol remain internal implementation details. See [the public interface and compatibility policy](docs/public-interface.md) before building automation against the project.
 
 A static documentation site and generated internal Python reference are built in CI and published from the default branch at the [project documentation address](https://dingxingdi.github.io/agent-search-gateway/).
 
@@ -1411,7 +1411,7 @@ Security tooling for this project is provided by [Snyk](https://snyk.io/).
 
 ## Releases
 
-The project follows Semantic Versioning for tagged releases and records user-visible changes in [CHANGELOG.md](CHANGELOG.md). GitHub Release `v0.1.0` is the initial public release; tagged releases are built, attested, and published by CI. PyPI publishing is not configured yet. Maintainers should follow [RELEASING.md](RELEASING.md).
+The project follows Semantic Versioning for tagged releases and records user-visible changes in [CHANGELOG.md](CHANGELOG.md). GitHub Release `v0.1.0` was the initial public release. CI builds and attests tagged releases and publishes the same distributions to GitHub Releases and PyPI. Maintainers should follow [RELEASING.md](RELEASING.md).
 
 ## License
 

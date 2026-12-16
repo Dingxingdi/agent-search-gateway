@@ -4,7 +4,7 @@
 
 ## Supported user-facing interfaces
 
-The `7.x` compatibility policy covers these public interfaces.
+The `8.x` compatibility policy covers these public interfaces.
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -44,7 +44,7 @@ Unknown tools and schema violations (including extra fields, wrong types, or an 
 
 ### Provider options
 
-**Unreleased breaking TOML change.** These options require a new major release. If you are running a published version, use its matching documentation and sample. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
+**Breaking TOML change in v8.0.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
 
 Each operation accepts the native fields of its own API. See the [runnable examples](../README.md#provider-options). CLI `--options` accepts one JSON object. MCP takes the object directly as `options`. Omit either input to use configured defaults.
 
@@ -376,7 +376,7 @@ Diagnostic normalization folds whitespace and truncates the OS reason to 300 cha
 
 `doctor` no longer emits a Gateway socket status line. Run `agent-search-gateway status` separately wherever a script or operator previously relied on that line. This is an intentional compatibility-sensitive change to the documented doctor output: doctor reports configuration and dependency readiness, while status supplies the independent Gateway liveness exit code.
 
-`doctor` and `status` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `7.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
+`doctor` and `status` messages and DEBUG events are intended for operators, but their exact wording, event set, ordering, and metadata fields may evolve within the `8.x` series. Automation should prefer result files and documented command outcomes over parsing diagnostic text.
 
 ### DEBUG tracing
 

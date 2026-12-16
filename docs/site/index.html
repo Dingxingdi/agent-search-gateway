@@ -156,7 +156,7 @@
     <h2>Install from an official tag</h2>
     <p>Use Python 3.11 or newer on a Unix-like system with uv. For a checkout, choose one
       install command below. The commented alternative includes the MCP server dependencies.</p>
-    <pre><code>git clone --branch v7.1.0 https://github.com/Dingxingdi/agent-search-gateway.git
+    <pre><code>git clone --branch v8.0.0 https://github.com/Dingxingdi/agent-search-gateway.git
 cd agent-search-gateway
 uv tool install .
 # For MCP, replace the last command with
@@ -166,11 +166,12 @@ uv tool install .
       publication of your chosen version.</p>
 
     <section id="provider-options">
-      <h2>Provider options (unreleased)</h2>
-      <p>v7.1.0 does not support <code>--options</code>. Use the CLI and daemon from the same
-        development checkout. Before restarting the daemon, follow the
-        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-options-migration">provider options migration guide</a>
-        in that checkout’s README and run <code>asg doctor</code>.</p>
+      <h2>Provider options</h2>
+      <p>Starting with v8.0.0, set defaults in <code>extra_body</code> and override them for one
+        request with CLI <code>--options</code> or MCP <code>options</code>. Upgrade the CLI,
+        daemon and MCP server together. Before restarting, migrate the
+        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-options-migration">11 settings that moved</a>
+        and run <code>asg doctor</code>.</p>
       <p>With Parallel search enabled, set an <code>objective</code> for a single search.</p>
       <pre><code>asg keyword-search &quot;retrieval&quot; --provider parallel --options &#39;{&quot;objective&quot;:&quot;Find benchmark reports&quot;}&#39;</code></pre>
     </section>
