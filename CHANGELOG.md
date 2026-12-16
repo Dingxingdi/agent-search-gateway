@@ -8,9 +8,11 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [8.0.0] - 2026-12-16
+
 ### Changed
 
-- **Breaking configuration change (#131).** Move 11 Parallel, Firecrawl, open-webSearch and arXiv settings to operation-specific `extra_body` tables. Old locations fail even on disabled providers. Follow the [migration table](README.md#provider-options-migration), run `asg doctor` and restart with matching versions. This change requires a major release.
+- **Breaking configuration change (#131).** Move 11 Parallel, Firecrawl, open-webSearch and arXiv settings to operation-specific `extra_body` tables. Old locations fail even on disabled providers. Follow the [migration table](README.md#provider-options-migration), run `asg doctor` and restart with matching versions. Use the v8.0.0 [configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/config.example.toml) for new installations.
 
 ### Added
 

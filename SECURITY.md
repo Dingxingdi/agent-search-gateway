@@ -2,11 +2,11 @@
 
 ## Supported versions
 
-`agent-search-gateway` is an alpha project. The current `main` branch and the latest `7.x` release receive security fixes on a best-effort basis.
+`agent-search-gateway` is an alpha project. The current `main` branch and the latest `8.x` release receive security fixes on a best-effort basis.
 
 | Version | Supported |
 | --- | --- |
-| `main` / latest `7.x` | Yes, best effort |
+| `main` / latest `8.x` | Yes, best effort |
 | Older commits or releases | No |
 
 ## Reporting a vulnerability
