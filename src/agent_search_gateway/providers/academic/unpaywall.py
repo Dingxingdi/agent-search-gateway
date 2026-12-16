@@ -10,14 +10,16 @@ from ...errors import InputFailure
 from ...models import OAResolution
 from ...observability import SecretValue
 from ...provider_options import (
+    NativeOptions,
     OperationPolicy,
+    OptionError,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
 from ...url_normalization import NormalizedURL, normalize_url
 from ..diagnostics import CandidateCounts
-from ..http import HttpStatusFailure
+from ..http import HttpStatusFailure, validate_query_params
 from ..response import ResponseContext
 from .common import (
     SEARCH_RESPONSE_CONTROLS,
@@ -69,12 +71,33 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
     }
 
 
+def _resolve_request(
+    api_url: str, doi: str, contact: SecretValue, fields: NativeOptions
+) -> tuple[str, NativeOptions]:
+    url = join_url(api_url, quote(doi, safe=""))
+    params = compose_parameters({"email": contact.reveal()}, fields)
+    if fields:
+        validate_query_params(url, params)
+    return url, params
+
+
 class UnpaywallResolver:
     name = "unpaywall"
     resolve_policy = OperationPolicy(
         protected=(("doi",), ("email",), *SEARCH_RESPONSE_CONTROLS),
         query_paths=((),),
     )
+
+    @staticmethod
+    def validate_defaults(
+        settings: Mapping[str, object], contact: SecretValue | None, fields: NativeOptions
+    ) -> None:
+        api_url = settings.get("api_url", _DEFAULT_API_URL)
+        if not isinstance(api_url, str) or contact is None:
+            raise OptionError("Invalid resolver credential")
+        # A static query makes HTTPX check the entire URL. Use a minimum-length
+        # DOI at startup, then check the actual encoded path on each cache miss.
+        _resolve_request(api_url, "10.0000/x", contact, fields)
 
     def __init__(
         self,
@@ -98,14 +121,20 @@ class UnpaywallResolver:
                 stage="oa_resolve",
             )
         options = effective_options or prepare_options(self.resolve_policy, {}, {})
-        reveal = self._contact.reveal
-        encoded_doi = quote(canonical_doi, safe="")
+        try:
+            url, params = _resolve_request(
+                self._api_url, canonical_doi, self._contact, options.values
+            )
+        except OptionError:
+            raise protocol_failure(
+                self.name, "invalid resolver query", stage="oa_resolve"
+            ) from None
         try:
             payload = await self._executor.request_json(
                 "GET",
-                join_url(self._api_url, encoded_doi),
+                url,
                 stage="oa_resolve",
-                params=compose_parameters({"email": reveal()}, options.values),
+                params=params,
                 private_options=options.private,
                 response_diagnostics=_response_diagnostics,
             )

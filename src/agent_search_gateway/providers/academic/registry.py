@@ -4,7 +4,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
-from ...provider_options import OperationPolicy
+from ...observability import SecretValue
+from ...provider_options import NativeOptions, OperationPolicy
 
 Requirement = Literal["none", "optional", "required"]
 AcademicProviderFactory = Callable[..., object]
@@ -33,6 +34,9 @@ class OAResolverRegistration:
     authentication: Requirement = "none"
     contact: Requirement = "none"
     operation_policies: Mapping[str, OperationPolicy] = field(default_factory=dict, hash=False)
+    validate_defaults: (
+        Callable[[Mapping[str, object], SecretValue | None, NativeOptions], None] | None
+    ) = None
 
     @property
     def credential_option_keys(self) -> frozenset[str]:

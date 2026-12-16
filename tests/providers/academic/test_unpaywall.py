@@ -39,6 +39,53 @@ def test_disabled_unpaywall_validates_resolve_defaults(key: str, value: object) 
     assert "private-marker" not in repr(exc.value)
 
 
+@pytest.mark.parametrize("static_query", [False, True])
+def test_resolve_defaults_fit_each_credential_query(static_query: bool) -> None:
+    endpoint = "https://oa.test/v2"
+    prefix = ""
+    if static_query:
+        endpoint += "?tenant=one"
+        prefix = "https://oa.test/v2/10.0000%2Fx?tenant=one&"
+    prefix += "email=long%2Btag%40example.test&filter="
+    fields = {"filter": "x" * (65_536 - len(prefix))}
+    resolver = {
+        "enabled": True,
+        "credentials": [
+            {"contact_email_env": "SHORT"},
+            {"contact_email_env": "LONG", "api_url": endpoint},
+        ],
+        "extra_body": {"resolve": fields},
+    }
+    data = {"oa_resolvers": {"unpaywall": resolver}}
+    environ = {"SHORT": "a@example.test", "LONG": "long+tag@example.test"}
+    registry = build_default_oa_resolver_registry()
+    assert resolve_oa_resolver_config(data, registry, environ) is not None
+
+    fields["filter"] += "y"
+    with pytest.raises(ConfigFailure, match=r"oa_resolvers\.unpaywall\.extra_body\.resolve") as exc:
+        resolve_oa_resolver_config(data, registry, environ)
+    assert "long+tag" not in str(exc.value)
+    assert "filter" not in str(exc.value)
+
+
+async def test_resolve_checks_actual_encoded_doi_before_sending_static_query() -> None:
+    prefix = "https://oa.test/v2/10.1000%2Fx?tenant=one&email=a%40example.test&filter="
+    options = prepare_options(
+        UnpaywallResolver.resolve_policy, {"filter": "x" * (65_536 - len(prefix))}, {}
+    )
+    executor = RecordingJsonExecutor([{"is_oa": True}, {"is_oa": False}])
+    resolver = UnpaywallResolver(
+        executor,
+        contact_email=SecretValue("a@example.test"),
+        api_url="https://oa.test/v2?tenant=one",
+    )
+    await resolver.resolve("10.1000/x", effective_options=options)
+    with pytest.raises(ProtocolFailure, match="query") as exc:
+        await resolver.resolve("10.1000/x#", effective_options=options)
+    assert len(executor.requests) == 1
+    assert "example.test" not in str(exc.value)
+
+
 async def test_resolve_parameters_keep_privacy_out_of_the_query() -> None:
     registration = build_default_oa_resolver_registry().require("unpaywall")
     assert set(registration.operation_policies) == {"resolve"}

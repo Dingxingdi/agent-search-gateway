@@ -666,6 +666,15 @@ def resolve_oa_resolver_config(
             continue
         if resolved is not None:
             raise _config_error("only one OA resolver may be enabled")
+        defaults = extra_body.get("resolve")
+        if defaults and registration.validate_defaults is not None:
+            try:
+                for member in credentials:
+                    registration.validate_defaults(member.options, member.contact_email, defaults)
+            except OptionError:
+                raise _config_error(
+                    f"Invalid provider options at {label}.extra_body.resolve"
+                ) from None
         resolved = ResolvedOAResolverConfig(
             name=name,
             options=MappingProxyType(options),
