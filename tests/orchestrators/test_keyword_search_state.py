@@ -16,6 +16,7 @@ from agent_search_gateway.models import URLRecord, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators import search as search_module
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.request_ids import bind_request_id
@@ -343,7 +344,9 @@ class _OrderedProvider:
         self.signal = signal
         self.calls = 0
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
         self.calls += 1
         if self.signal is not None:
             self.signal.set()
@@ -540,10 +543,12 @@ class _PausedFetchProvider(FakeURLFetchProvider):
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
         self.entered.set()
         await self.release.wait()
-        return await super().fetch(url)
+        return await super().fetch(url, effective_options=effective_options)
 
 
 @pytest.mark.parametrize(

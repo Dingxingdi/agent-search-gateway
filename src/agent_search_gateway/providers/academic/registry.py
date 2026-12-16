@@ -1,8 +1,11 @@
 """Registration-order-preserving academic provider and OA resolver registries."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Literal
+
+from ...observability import SecretValue
+from ...provider_options import NativeOptions, OperationPolicy
 
 Requirement = Literal["none", "optional", "required"]
 AcademicProviderFactory = Callable[..., object]
@@ -16,6 +19,7 @@ class AcademicProviderRegistration:
     allowed_config_keys: frozenset[str] = frozenset()
     authentication: Requirement = "none"
     contact: Requirement = "none"
+    operation_policies: Mapping[str, OperationPolicy] = field(default_factory=dict, hash=False)
 
     @property
     def credential_option_keys(self) -> frozenset[str]:
@@ -29,6 +33,10 @@ class OAResolverRegistration:
     allowed_config_keys: frozenset[str] = frozenset()
     authentication: Requirement = "none"
     contact: Requirement = "none"
+    operation_policies: Mapping[str, OperationPolicy] = field(default_factory=dict, hash=False)
+    validate_defaults: (
+        Callable[[Mapping[str, object], SecretValue | None, NativeOptions], None] | None
+    ) = None
 
     @property
     def credential_option_keys(self) -> frozenset[str]:

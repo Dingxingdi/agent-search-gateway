@@ -396,7 +396,7 @@ async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
         await runtime.aclose()
 
 
-async def test_new_web_provider_forwards_open_websearch_toml_engines(
+async def test_engines_default_limit_yields_to_explicit_limit(
     tmp_path: Path, client_factory: _ClientFactory
 ) -> None:
     parsed = tomllib.loads(
@@ -405,6 +405,7 @@ async def test_new_web_provider_forwards_open_websearch_toml_engines(
 enable_search = true
 enable_fetch = true
 credentials = [{max_concurrency = 7}]
+[web_providers.open_websearch.extra_body.search]
 engines = ["custom_z", "bing", "custom_z", " custom_a "]
 """
     )
@@ -421,9 +422,17 @@ engines = ["custom_z", "bing", "custom_z", " custom_a "]
         [search] = runtime.web_search_providers
         [fetch] = runtime.web_fetch_providers
         assert search is cast(object, fetch)
+        assert isinstance(search, PooledWebProvider)
+        options = search.prepare_options("search", {"limit": 7})
+        await search.search("override", effective_options=options)
         await search.search("runtime query")
         await fetch.fetch(_TARGET)
         assert [json.loads(request.content) for request in requests] == [
+            {
+                "query": "override",
+                "engines": ["custom_z", "bing", "custom_z", " custom_a "],
+                "limit": 7,
+            },
             {
                 "query": "runtime query",
                 "engines": ["custom_z", "bing", "custom_z", " custom_a "],
@@ -437,46 +446,40 @@ engines = ["custom_z", "bing", "custom_z", " custom_a "]
         await runtime.aclose()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize(
-    "engines", [[], "bing,duckduckgo", {}, 1, True, [""], ["   "], ["bing", 1], [None]]
+    "engines", [[], "bing,duckduckgo", {}, 1, True, [""], ["   "], ["bing", 1], [None], None]
 )
-async def test_new_web_provider_wraps_invalid_engines_as_config_failure(
-    tmp_path: Path, engines: object, client_factory: _ClientFactory
+async def test_invalid_engines_fail_before_client_creation(
+    tmp_path: Path, engines: object, enabled: bool, client_factory: _ClientFactory
 ) -> None:
-    try:
-        with pytest.raises(
-            ConfigFailure, match="Invalid configuration for web provider open_websearch"
-        ) as caught:
-            await _build_runtime(
-                tmp_path,
-                {"open_websearch": _provider_config("open_websearch", engines=engines)},
-                client_factory,
-            )
-        assert isinstance(caught.value.__cause__, TypeError)
-        assert len(client_factory.clients) == 1
-    finally:
-        assert all(client.close_calls == 1 for client in client_factory.clients)
-
-
-async def test_new_web_provider_skips_engines_validation_when_disabled(
-    tmp_path: Path, client_factory: _ClientFactory
-) -> None:
-    runtime = await _build_runtime(
-        tmp_path,
-        {
-            "open_websearch": _provider_config(
-                "open_websearch", enable_search=False, enable_fetch=False, engines=[], api_url=" "
-            )
-        },
-        client_factory,
+    table = _provider_config(
+        "open_websearch",
+        enable_search=enabled,
+        enable_fetch=enabled,
+        extra_body={"search": {"engines": engines}},
     )
-    try:
-        assert runtime.web_search_providers == ()
-        assert runtime.web_fetch_providers == ()
-        assert len(client_factory.clients) == 2
-        assert not runtime.web_search_providers
-    finally:
-        await runtime.aclose()
+    with pytest.raises(ConfigFailure, match=r"web_providers\.open_websearch\.extra_body\.search"):
+        await _build_runtime(tmp_path, {"open_websearch": table}, client_factory)
+    assert client_factory.clients == []
+
+
+async def test_invalid_web_factory_closes_client(
+    tmp_path: Path, client_factory: _ClientFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def invalid_factory(self: object, **kwargs: object) -> None:
+        raise TypeError("invalid factory configuration")
+
+    monkeypatch.setattr(OpenWebSearchAdapter, "__init__", invalid_factory)
+    with pytest.raises(
+        ConfigFailure, match="Invalid configuration for web provider open_websearch"
+    ) as caught:
+        await _build_runtime(
+            tmp_path, {"open_websearch": _provider_config("open_websearch")}, client_factory
+        )
+    assert isinstance(caught.value.__cause__, TypeError)
+    [client] = client_factory.clients
+    assert client.is_closed and client.close_calls == 1
 
 
 async def test_new_web_provider_rejects_unknown_key_even_when_disabled(
@@ -487,7 +490,7 @@ async def test_new_web_provider_rejects_unknown_key_even_when_disabled(
             tmp_path,
             {
                 "open_websearch": _provider_config(
-                    "open_websearch", enable_search=False, enable_fetch=False, engines=[], limit=50
+                    "open_websearch", enable_search=False, enable_fetch=False, limit=50
                 )
             },
             client_factory,

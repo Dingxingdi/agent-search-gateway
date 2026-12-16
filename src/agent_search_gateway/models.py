@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from .errors import ErrorCode, ExecutionFailure
+from .provider_options import OptionsMap
 from .url_normalization import NormalizedURL
 
 if TYPE_CHECKING:
@@ -81,7 +82,8 @@ class OAResolution:
 class LLMInvocation:
     provider: str
     model: str
-    extra_body: Mapping[str, object] = field(default_factory=dict)
+    extra_body: Mapping[str, object] = field(default_factory=dict, repr=False)
+    options_supplied: bool = field(default=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,12 +110,14 @@ class StageDecision:
 class KeywordSearchRequest:
     query: str
     provider: str | None = None
+    options: OptionsMap = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
 class PaperSearchRequest:
     query: str
     provider: str | None = None
+    options: OptionsMap = field(default_factory=dict, repr=False)
 
 
 SearchScope = Literal["web", "paper", "all"]
@@ -127,6 +131,7 @@ class LLMSearchRequest:
     scope: LLMSearchScope = "web"
     provider: str | None = None
     model: str | None = None
+    options: OptionsMap = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +146,7 @@ class AgentSearchRequest:
 class URLFetchRequest:
     url: str
     focus: str | None = None
+    options: OptionsMap = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

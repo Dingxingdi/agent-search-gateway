@@ -5,6 +5,7 @@ import pytest
 from agent_search_gateway.config import resolve_web_provider_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.provider_options import OptionError, resolve_options
 from agent_search_gateway.providers.contracts import ProviderCapabilities
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
@@ -921,9 +922,10 @@ def test_disabled_parallel_requires_no_credential_and_preserves_allowed_options(
                 "enable_search": False,
                 "enable_fetch": False,
                 "credentials": [{"api_url": "https://parallel.example.test"}],
-                "mode": "invalid-but-unused",
-                "search_fetch_policy": {"max_age_seconds": 1},
-                "extract_fetch_policy": {"unknown_nested": True},
+                "extra_body": {
+                    "search": {"mode": "fast"},
+                    "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 600}}},
+                },
             }
         }
     }
@@ -933,10 +935,10 @@ def test_disabled_parallel_requires_no_credential_and_preserves_allowed_options(
     [parallel] = resolved.providers
     assert parallel.name == "parallel"
     assert parallel.credentials == ()
-    assert dict(parallel.options) == {
-        "mode": "invalid-but-unused",
-        "search_fetch_policy": {"max_age_seconds": 1},
-        "extract_fetch_policy": {"unknown_nested": True},
+    assert parallel.options == {}
+    assert parallel.extra_body == {
+        "search": {"mode": "fast"},
+        "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 600}}},
     }
 
 
@@ -1151,8 +1153,8 @@ def test_engines_are_not_a_shared_option(provider_name: str) -> None:
         )
 
 
-def test_disabled_open_websearch_preserves_unvalidated_options() -> None:
-    engines: list[str] = []
+def test_disabled_open_websearch_validates_engines_without_resolving_credentials() -> None:
+    engines = ["bing", "duckduckgo"]
     [provider] = resolve_web_provider_config(
         {
             "web_providers": {
@@ -1160,15 +1162,16 @@ def test_disabled_open_websearch_preserves_unvalidated_options() -> None:
                     "enable_search": False,
                     "enable_fetch": False,
                     "credentials": [{"api_url": " ", "api_key_env": "MISSING"}],
-                    "engines": engines,
+                    "extra_body": {"search": {"engines": engines}},
                 }
             }
         },
         build_default_registry(),
         {},
     ).providers
-    assert dict(provider.options) == {"engines": []}
-    assert provider.options["engines"] is engines
+    assert provider.options == {}
+    assert provider.extra_body == {"search": {"engines": engines}}
+    assert provider.extra_body["search"]["engines"] is not engines
     assert provider.credentials == ()
 
 
@@ -1193,8 +1196,7 @@ def test_new_provider_options_preserve_shared_fields(provider_name: str, use_pro
     if provider_name in _NEW_KEYED_PROVIDERS:
         member["api_key_env"] = "KEY"
     else:
-        table["engines"] = engines
-        expected["engines"] = engines
+        table["extra_body"] = {"search": {"engines": engines}}
     [provider] = resolve_web_provider_config(
         {"web_providers": {provider_name: table}},
         build_default_registry(),
@@ -1210,8 +1212,8 @@ def test_new_provider_options_preserve_shared_fields(provider_name: str, use_pro
     ] == [(10, 2)]
     assert provider.credentials[0].rate_policy.min_interval_seconds == 0.25
     if provider_name == "open_websearch":
-        assert provider.options["engines"] is engines
-        assert isinstance(provider.options["engines"], list)
+        assert provider.options == {}
+        assert provider.extra_body == {"search": {"engines": engines}}
 
 
 @pytest.mark.parametrize("provider_name", _NEW_PROVIDERS)
@@ -1724,28 +1726,26 @@ def test_web_provider_use_proxy_is_strict_boolean(name: str, enabled: bool, valu
     "options",
     [
         {},
-        {"search_limit": 1},
-        {"search_limit": 10},
-        {"search_limit": 100},
-        {"search_highlights": True},
-        {"search_highlights": False},
-        {"scrape_formats": ["markdown"]},
-        {"scrape_formats": ["rawHtml"]},
-        {"scrape_formats": ["rawHtml", "markdown"]},
-        {"scrape_parsers": []},
-        {"scrape_parsers": ["pdf"]},
-        {"scrape_parsers": ["image"]},
-        {"scrape_parsers": ["image", "pdf"]},
+        {"search": {"limit": 1}},
+        {"search": {"limit": 10}},
+        {"search": {"limit": 100}},
+        {"search": {"highlights": True}},
+        {"search": {"highlights": False}},
+        {"fetch": {"formats": ["markdown"]}},
+        {"fetch": {"formats": ["rawHtml"]}},
+        {"fetch": {"formats": ["rawHtml", "markdown"]}},
+        {"fetch": {"parsers": []}},
+        {"fetch": {"parsers": ["pdf"]}},
+        {"fetch": {"parsers": ["image"]}},
+        {"fetch": {"parsers": ["image", "pdf"]}},
         {
-            "search_limit": 12,
-            "search_highlights": False,
-            "scrape_formats": ["markdown", "rawHtml"],
-            "scrape_parsers": ["pdf", "image"],
+            "search": {"limit": 12, "highlights": False},
+            "fetch": {"formats": ["markdown", "rawHtml"], "parsers": ["pdf", "image"]},
         },
     ],
 )
 def test_firecrawl_options_are_validated_before_runtime(
-    options: dict[str, object], enabled: bool
+    options: dict[str, dict[str, object]], enabled: bool
 ) -> None:
     [provider] = resolve_web_provider_config(
         {
@@ -1755,16 +1755,19 @@ def test_firecrawl_options_are_validated_before_runtime(
                     "enable_fetch": enabled,
                     "credentials": [{"api_key_env": "TEST_KEY"}],
                     "use_proxy": False,
-                    **options,
+                    "extra_body": options,
                 }
             }
         },
         build_default_registry(),
         {"TEST_KEY": "x"} if enabled else {},
     ).providers
-    assert dict(provider.options) == {
-        key: tuple(value) if isinstance(value, list) else value for key, value in options.items()
-    }
+    assert provider.options == {}
+    assert provider.extra_body == options
+    registration = build_default_registry().require("firecrawl")
+    for operation, fields in options.items():
+        policy = registration.operation_policies[operation]
+        assert resolve_options(policy, {}, fields) == resolve_options(policy, fields, {})
     assert provider.use_proxy is False
     assert provider.enable_search is enabled
     assert provider.enable_fetch is enabled
@@ -1790,34 +1793,38 @@ _INVALID_FIRECRAWL_CHOICES: list[object] = [
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("operation", "field", "value"),
     [
-        *[("search_limit", value) for value in _INVALID_FIRECRAWL_LIMITS],
-        *[("search_highlights", value) for value in _INVALID_FIRECRAWL_HIGHLIGHTS],
+        *[("search", "limit", value) for value in _INVALID_FIRECRAWL_LIMITS],
+        *[("search", "highlights", value) for value in _INVALID_FIRECRAWL_HIGHLIGHTS],
         *[
-            (field, value)
-            for field in ("scrape_formats", "scrape_parsers")
+            ("fetch", field, value)
+            for field in ("formats", "parsers")
             for value in _INVALID_FIRECRAWL_CHOICES
         ],
-        ("scrape_formats", []),
-        ("scrape_formats", ["markdown", "markdown"]),
-        ("scrape_formats", ["markdown", {"do-not-echo": "value"}]),
-        ("scrape_parsers", ["pdf", "pdf"]),
-        ("scrape_parsers", ["pdf", ["do-not-echo"]]),
+        ("fetch", "formats", []),
+        ("fetch", "formats", ["rawhtml"]),
+        ("fetch", "formats", ["markdown", "markdown"]),
+        ("fetch", "formats", ["markdown", {"do-not-echo": "value"}]),
+        ("fetch", "parsers", ["PDF"]),
+        ("fetch", "parsers", ["pdf", "pdf"]),
+        ("fetch", "parsers", ["pdf", ["do-not-echo"]]),
     ],
 )
 def test_firecrawl_explicit_options_reject_invalid_values(
-    field: str, value: object, enabled: bool
+    operation: str, field: str, value: object, enabled: bool
 ) -> None:
+    fields = {field: value}
+    table = {"enable_search": enabled, "extra_body": {operation: fields}}
+    registry = build_default_registry()
     with pytest.raises(ConfigFailure) as caught:
-        resolve_web_provider_config(
-            {"web_providers": {"firecrawl": {"enable_search": enabled, field: value}}},
-            build_default_registry(),
-            {},
-        )
+        resolve_web_provider_config({"web_providers": {"firecrawl": table}}, registry, {})
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert f"web_providers.firecrawl.{field}" in str(caught.value)
+    assert f"web_providers.firecrawl.extra_body.{operation}" in str(caught.value)
     assert "do-not-echo" not in str(caught.value)
+    with pytest.raises(OptionError) as error:
+        resolve_options(registry.require("firecrawl").operation_policies[operation], {}, fields)
+    assert "do-not-echo" not in str(error.value)
 
 
 @pytest.mark.parametrize(

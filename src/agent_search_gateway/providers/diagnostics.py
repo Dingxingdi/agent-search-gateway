@@ -110,15 +110,19 @@ def safe_failure_reason(exc: BaseException) -> str:
     return "execution_failure"
 
 
-def safe_diagnostic_fields(fields: Mapping[str, object]) -> dict[str, object]:
+def safe_diagnostic_fields(
+    fields: Mapping[str, object], *, private_options: bool = False
+) -> dict[str, object]:
     """Select validated response diagnostics; event identity stays with the caller."""
     try:
-        return _select_diagnostic_fields(fields)
+        return _select_diagnostic_fields(fields, private_options=private_options)
     except Exception:
         return {}
 
 
-def _select_diagnostic_fields(fields: Mapping[str, object]) -> dict[str, object]:
+def _select_diagnostic_fields(
+    fields: Mapping[str, object], *, private_options: bool
+) -> dict[str, object]:
     selected: dict[str, object] = {}
     for name in _COUNT_FIELDS:
         value = fields.get(name)
@@ -128,13 +132,19 @@ def _select_diagnostic_fields(fields: Mapping[str, object]) -> dict[str, object]
         value = fields.get(name)
         if type(value) is int and 100 <= value <= 599:
             selected[name] = value
-    value = fields.get("exit_code")
-    if type(value) is int:
-        selected["exit_code"] = value
     for name, allowed in _CLASSIFICATIONS.items():
         value = fields.get(name)
         if type(value) is str and value in allowed:
             selected[name] = value
+    counts = safe_rejection_counts(fields.get("rejection_counts"))
+    if counts is not None:
+        selected["rejection_counts"] = counts
+    # Even well-formed media types and short provider codes can echo user options.
+    if private_options:
+        return selected
+    value = fields.get("exit_code")
+    if type(value) is int:
+        selected["exit_code"] = value
     value = fields.get("content_type")
     if type(value) is str:
         media_type = value.partition(";")[0].strip()
@@ -148,27 +158,26 @@ def _select_diagnostic_fields(fields: Mapping[str, object]) -> dict[str, object]
             selected[name] = DiagnosticText(value, limit)
         elif type(value) is int and name != "upstream_message":
             selected[name] = DiagnosticText(str(value), limit)
-    counts = safe_rejection_counts(fields.get("rejection_counts"))
-    if counts is not None:
-        selected["rejection_counts"] = counts
     return selected
 
 
 def best_effort_diagnostics(
-    extractor: Callable[[], Mapping[str, object]],
+    extractor: Callable[[], Mapping[str, object]], *, private_options: bool = False
 ) -> dict[str, object]:
     """Contain ordinary diagnostic-only failures, while allowing cancellation through."""
     try:
-        return safe_diagnostic_fields(extractor())
+        return safe_diagnostic_fields(extractor(), private_options=private_options)
     except Exception:
         return {}
 
 
-def diagnostic_fields_from_failure(exc: BaseException) -> dict[str, object]:
+def diagnostic_fields_from_failure(
+    exc: BaseException, *, private_options: bool = False
+) -> dict[str, object]:
     """Read known failure metadata; category and other terminal-owner fields stay out."""
     if not isinstance(exc, ExecutionFailure):
         return {}
-    fields = best_effort_diagnostics(lambda: exc.diagnostics)
+    fields = best_effort_diagnostics(lambda: exc.diagnostics, private_options=private_options)
     return {name: value for name, value in fields.items() if name in _FAILURE_FIELDS}
 
 

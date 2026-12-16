@@ -508,6 +508,7 @@ async def test_cli_waits_for_example_http_retry_budget(
     import httpx
 
     from agent_search_gateway.config import load_toml, resolve_retry_policy
+    from agent_search_gateway.provider_options import OptionsMap
     from agent_search_gateway.providers.http import HttpExecutor
 
     paths = RuntimePaths(
@@ -544,12 +545,18 @@ async def test_cli_waits_for_example_http_retry_budget(
         executor = HttpExecutor(client, policy, provider_name="slow", sleep=advance_time)
 
         async def slow_keyword_search(
-            query: str, *, request_id: str, provider: str | None = None
+            query: str,
+            *,
+            request_id: str,
+            provider: str | None = None,
+            options: OptionsMap | None = None,
         ) -> str:
             """Exercise real HTTP retries before the normal acceptance pipeline."""
             try:
                 await executor.request_json("GET", "https://provider.example.test", stage="search")
-                return await keyword_search(query, request_id=request_id, provider=provider)
+                return await keyword_search(
+                    query, request_id=request_id, provider=provider, options=options
+                )
             finally:
                 workflow_done.set()
 
@@ -566,7 +573,7 @@ async def test_cli_waits_for_example_http_retry_budget(
                     stderr=stderr,
                 )
                 # Let the server finish even when the old client deadline fires early.
-                await workflow_done.wait()
+                await asyncio.wait_for(workflow_done.wait(), timeout=2)
 
     assert attempts == 3
     assert clock_offset == pytest.approx(540.75)
@@ -1362,9 +1369,7 @@ class _NewWebWorkflow:
                 name=name, api_url="https://api.you.com/mcp/free", http_executor=executor
             )
         elif name == "open_websearch":
-            provider = OpenWebSearchAdapter(
-                name=name, api_url=api_url, http_executor=executor, engines=["bing", "duckduckgo"]
-            )
+            provider = OpenWebSearchAdapter(name=name, api_url=api_url, http_executor=executor)
         else:
             adapters: dict[
                 str, type[DoubaoAdapter] | type[YouComAdapter] | type[KeenableAdapter]
@@ -1387,8 +1392,17 @@ class _NewWebWorkflow:
             secret=SecretValue("test-credential"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="tavily"),
         )
+        if isinstance(provider, OpenWebSearchAdapter):
+            facade = pooled_web(
+                provider,
+                self.capacities[name],
+                policies={"search": provider.search_policy, "fetch": provider.fetch_policy},
+                extra_body={"search": {"engines": ["bing", "duckduckgo"]}},
+            )
+        else:
+            facade = pooled_web(provider, self.capacities[name])
         facades = [
-            pooled_web(provider, self.capacities[name]),
+            facade,
             pooled_web(tavily, self.capacities["tavily"]),
         ]
         self.search_orchestrator = SearchOrchestrator(

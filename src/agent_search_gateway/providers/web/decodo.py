@@ -6,18 +6,26 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import best_effort_diagnostics
 from ..response import ResponseContext
 from ._json_projection import parse_json_integer, shallow_json_projection
 from .common import (
+    PROXY_CONTROLS,
     HttpRequester,
     configured_string,
     endpoint,
     failure,
     keyword_hits_from_results,
     non_empty_string,
+    parser_diagnostics,
     require_list,
     require_object,
     require_string,
@@ -125,6 +133,23 @@ def _fetch_content(text: str, provider: str) -> str:
 
 
 class DecodoAdapter:
+    search_policy = OperationPolicy(
+        protected=(
+            ("markdown",),
+            ("target",),
+            ("parse",),
+            ("parser_type",),
+            ("http_method",),
+            ("payload",),
+            ("js_instructions",),
+            ("jsInstructions",),
+            ("browser_actions",),
+            ("browserActions",),
+            *PROXY_CONTROLS,
+        ),
+    )
+    fetch_policy = search_policy
+
     def __init__(
         self,
         *,
@@ -142,17 +167,22 @@ class DecodoAdapter:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._secret.reveal()}"}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/search"),
             stage="search",
+            private_options=options.private,
             response_diagnostics=self._search_response_diagnostics,
             preview_bodies=False,
             headers=self._headers,
-            json_body={"query": query},
+            json_body=compose_parameters({"query": query}, options.values),
         )
-        results = _search_results(payload, self.name)
+        with parser_diagnostics(private_options=options.private):
+            results = _search_results(payload, self.name)
         projected = [
             {
                 "link": item.get("link"),
@@ -165,15 +195,19 @@ class DecodoAdapter:
         ]
         return keyword_hits_from_results(projected, self.name, logger=_LOGGER, url_key="link")
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         decoded = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/scrape"),
             stage="fetch",
+            private_options=options.private,
             response_decoder=lambda response: _fetch_content(response.text, self.name),
             response_diagnostics=self._fetch_response_diagnostics,
             headers=self._headers,
-            json_body={"url": str(url), "markdown": True},
+            json_body=compose_parameters({"url": str(url), "markdown": True}, options.values),
         )
         markdown = require_string(decoded, self.name, "fetch", "response")
         return URLFetchCandidate(markdown, markdown)

@@ -24,6 +24,7 @@ from ..models import (
 )
 from ..paths import RuntimePaths
 from ..protocol import send_request
+from ..provider_options import OptionsMap, normalize_options
 from ..request_ids import ResultKind, result_filename
 from ..url_normalization import normalize_url
 
@@ -47,7 +48,7 @@ class AdapterFailure(Exception):
 
 
 _SAFE_MESSAGES = {
-    ErrorCode.BAD_REQUEST: "Invalid request. Check the supplied selectors and scope.",
+    ErrorCode.BAD_REQUEST: "Invalid request. Check the supplied selectors, scope and options.",
     ErrorCode.EMPTY_QUERY: "Query or prompt must not be empty",
     ErrorCode.INVALID_URL: "URL must be a valid HTTP or HTTPS URL",
     ErrorCode.URL_NOT_ADMITTED: "Search must admit the URL before fetching it.",
@@ -88,6 +89,13 @@ def _scope(value: SearchScope) -> SearchScope:
     if value not in ("web", "paper", "all"):
         raise AdapterFailure(ErrorCode.BAD_REQUEST, "Scope must be web, paper or all")
     return value
+
+
+_OMITTED = object()
+
+
+def _options(provider: str | None, value: object) -> OptionsMap:
+    return {} if value is _OMITTED else normalize_options(provider, value)
 
 
 def _focus(value: str | None) -> str | None:
@@ -168,14 +176,22 @@ class GatewayAdapter:
                 None, "Unexpected gateway failure. Check the MCP server diagnostics."
             ) from None
 
-    async def keyword_search(self, query: str, provider: str | None = None) -> str:
+    async def keyword_search(
+        self, query: str, provider: str | None = None, *, options: object = _OMITTED
+    ) -> str:
+        text = _required_text(query)
+        alias = _selector(provider)
         return await self._execute(
-            KeywordSearchRequest(_required_text(query), provider=_selector(provider))
+            KeywordSearchRequest(text, provider=alias, options=_options(alias, options))
         )
 
-    async def paper_search(self, query: str, provider: str | None = None) -> str:
+    async def paper_search(
+        self, query: str, provider: str | None = None, *, options: object = _OMITTED
+    ) -> str:
+        text = _required_text(query)
+        alias = _selector(provider)
         return await self._execute(
-            PaperSearchRequest(_required_text(query), provider=_selector(provider))
+            PaperSearchRequest(text, provider=alias, options=_options(alias, options))
         )
 
     async def llm_search(
@@ -184,13 +200,19 @@ class GatewayAdapter:
         scope: SearchScope = "web",
         provider: str | None = None,
         model: str | None = None,
+        *,
+        options: object = _OMITTED,
     ) -> str:
+        text = _required_text(prompt)
+        scope = _scope(scope)
+        alias = _selector(provider)
         return await self._execute(
             LLMSearchRequest(
-                _required_text(prompt),
-                _scope(scope),
-                provider=_selector(provider),
+                text,
+                scope,
+                provider=alias,
                 model=_selector(model),
+                options=_options(alias, options),
             )
         )
 
@@ -210,9 +232,13 @@ class GatewayAdapter:
             )
         )
 
-    async def url_fetch(self, url: str, focus: str | None = None) -> str:
+    async def url_fetch(
+        self, url: str, focus: str | None = None, *, options: object = _OMITTED
+    ) -> str:
         try:
             normalized = normalize_url(url)
         except InputFailure as exc:
             raise _gateway_failure(exc.code) from None
-        return await self._execute(URLFetchRequest(normalized, _focus(focus)))
+        return await self._execute(
+            URLFetchRequest(normalized, _focus(focus), options=_options(None, options))
+        )

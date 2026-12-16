@@ -240,7 +240,7 @@ class LLMStages:
             category="protocol" if isinstance(exc, ProtocolFailure) else "execution_failure",
             elapsed_ms=elapsed_ms(self._monotonic, started),
             exc_info=False,
-            **diagnostic_fields_from_failure(exc),
+            **diagnostic_fields_from_failure(exc, private_options=invocation.options_supplied),
         )
 
     def _stage_cancelled(self, invocation: LLMInvocation, stage: str, started: float) -> None:

@@ -7,12 +7,23 @@ from contextlib import suppress
 
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    resolve_options,
+    validate_native,
+)
 from ...url_normalization import normalize_url
 from ..contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts, diagnostic_fields_from_failure, safe_failure_reason
 from ..http import ProviderResponseFailure
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     configured_string,
@@ -20,9 +31,42 @@ from .common import (
     failure,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
     require_list,
     require_object,
 )
+
+_SEARCH_CONTROLS = (
+    ("messages",),
+    ("query",),
+    ("queries",),
+    ("q",),
+    ("search_source",),
+    ("stream",),
+    ("response_format",),
+    *OUT_OF_BAND_ACTIONS,
+)
+_WEB_POLICY = OperationPolicy(
+    defaults={
+        "edition": "standard",
+        "resource_type_filter": [
+            {"type": "web", "top_k": 20},
+            {"type": "image", "top_k": 10},
+            {"type": "video", "top_k": 10},
+        ],
+    },
+    protected=_SEARCH_CONTROLS,
+)
+_AGENTIC_POLICY = OperationPolicy(defaults={"count": 10}, protected=_SEARCH_CONTROLS)
+
+
+def _validate_branches(fields: NativeOptions) -> None:
+    if fields.keys() - {"web_search", "agentic_search"}:
+        raise OptionError("Unknown search branch")
+    fields["web_search"] = resolve_options(_WEB_POLICY, {}, fields.get("web_search", {}))
+    fields["agentic_search"] = resolve_options(
+        _AGENTIC_POLICY, {}, fields.get("agentic_search", {})
+    )
 
 
 def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object]:
@@ -39,6 +83,8 @@ def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object
 
 
 class BaiduQianfanAdapter:
+    search_policy = OperationPolicy(validate=_validate_branches)
+
     def __init__(
         self,
         *,
@@ -52,17 +98,25 @@ class BaiduQianfanAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
+        web_fields = validate_native(options.values["web_search"])
+        agentic_fields = validate_native(options.values["agentic_search"])
+
         async def run_branch(
-            search_branch: Callable[[str], Awaitable[list[KeywordSearchHit]]],
+            search_branch: Callable[[str, PreparedOptions], Awaitable[list[KeywordSearchHit]]],
+            fields: NativeOptions,
         ) -> list[KeywordSearchHit] | Exception:
             try:
-                return await search_branch(query)
+                with parser_diagnostics(private_options=options.private):
+                    return await search_branch(query, PreparedOptions(fields, options.private))
             except Exception as exc:
                 return exc
 
-        web = asyncio.create_task(run_branch(self._search_web))
-        agentic = asyncio.create_task(run_branch(self._search_agentic))
+        web = asyncio.create_task(run_branch(self._search_web, web_fields))
+        agentic = asyncio.create_task(run_branch(self._search_agentic, agentic_fields))
         tasks = (web, agentic)
         try:
             for finished in asyncio.as_completed(tasks):
@@ -86,7 +140,7 @@ class BaiduQianfanAdapter:
                 "both search branches failed",
                 reason_code=safe_failure_reason(first),
                 diagnostics=diagnostic_fields_from_failure(first),
-            ) from first
+            ) from (None if options.private else first)
 
         hits: list[KeywordSearchHit] = []
         for branch, result in zip(("web_search", "agentic_search"), results, strict=True):
@@ -110,13 +164,16 @@ class BaiduQianfanAdapter:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._secret.reveal()}"}
 
-    async def _request(self, stage: str, body: dict[str, object]) -> dict[str, object]:
+    async def _request(
+        self, stage: str, core: NativeOptions, options: PreparedOptions
+    ) -> dict[str, object]:
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, f"/v2/ai_search/{stage}"),
             stage=stage,
             headers=self._headers,
-            json_body=body,
+            json_body=compose_parameters(core, options.values),
+            private_options=options.private,
             response_inspector=lambda response: self._inspect_response(stage, response),
             response_diagnostics=_response_diagnostics,
         )
@@ -153,20 +210,18 @@ class BaiduQianfanAdapter:
             diagnostics=diagnostics,
         )
 
-    async def _search_web(self, query: str) -> list[KeywordSearchHit]:
+    async def _search_web(
+        self, query: str, options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
         stage = "web_search"
+        options = options or prepare_options(_WEB_POLICY, {}, {})
         root = await self._request(
             stage,
             {
                 "messages": [{"role": "user", "content": query}],
                 "search_source": "baidu_search_v2",
-                "edition": "standard",
-                "resource_type_filter": [
-                    {"type": "web", "top_k": 20},
-                    {"type": "image", "top_k": 10},
-                    {"type": "video", "top_k": 10},
-                ],
             },
+            options,
         )
         references = require_list(root.get("references"), self.name, stage, "references")
         counts = CandidateCounts(len(references))
@@ -207,9 +262,12 @@ class BaiduQianfanAdapter:
             return require_object(record.get(str(kind)), self.name, "web_search", f"result.{kind}")
         return record
 
-    async def _search_agentic(self, query: str) -> list[KeywordSearchHit]:
+    async def _search_agentic(
+        self, query: str, options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
         stage = "agentic_search"
-        root = await self._request(stage, {"query": query, "count": 10})
+        options = options or prepare_options(_AGENTIC_POLICY, {}, {})
+        root = await self._request(stage, {"query": query}, options)
         groups: list[tuple[str, list[object]]] = []
         for container, key, label in (
             ("web_page_result", "web_pages", ""),

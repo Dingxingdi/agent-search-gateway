@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from unittest.mock import Mock, create_autospec
 
 import httpx
@@ -13,18 +14,21 @@ from agent_search_gateway.config import (
     ResolvedLLMInvocationPool,
     ResolvedRatePolicy,
     ResolvedRateWindow,
+    resolve_config,
 )
 from agent_search_gateway.credential_pool import (
     CredentialMember,
     CredentialPool,
     CredentialReservation,
 )
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput, TruncatableMessage
 from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import LLMInvocation, OAResolution, RetryPolicy, StageDecision
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import (
     AcademicSearchProvider,
     ChatMessage,
@@ -38,9 +42,14 @@ from agent_search_gateway.providers.contracts import (
     URLFetchCandidate,
     WebAdapter,
 )
+from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
+from agent_search_gateway.providers.llm.common import ProtocolLLMClient
+from agent_search_gateway.providers.llm.gemini_interactions import GeminiInteractionsClient
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
+from agent_search_gateway.providers.llm.options import prepare_llm_invocation
 from agent_search_gateway.providers.pooled import (
     PooledAcademicProvider,
     PooledLLMClient,
@@ -51,6 +60,7 @@ from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
+from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.scheduler.test_llm import execute_text
@@ -70,14 +80,18 @@ async def test_web_search_and_fetch_share_one_pool(limit: str) -> None:
         def __init__(self, account: str) -> None:
             self.account = account
 
-        async def search(self, query: str) -> list[KeywordSearchHit]:
+        async def search(
+            self, query: str, *, effective_options: PreparedOptions | None = None
+        ) -> list[KeywordSearchHit]:
             if rate is not None:
                 await rate.permit(timeout_seconds=1)
             entered.set()
             await release.wait()
             return []
 
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             return URLFetchCandidate(self.account)
 
     first, second = Web("A"), Web("B")
@@ -111,7 +125,9 @@ async def test_web_fetch_consumes_first_reservation_and_budget() -> None:
         def __init__(self, account: str) -> None:
             self.account = account
 
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             assert consume_initial_rate_budget(rate) is budget
             return URLFetchCandidate(self.account)
 
@@ -1365,6 +1381,235 @@ async def test_llm_prepare_failure_never_selects_credential(
         assert value == ('{"ok":true}' if operation == "complete_text" else {"ok": True})
         assert hosts == ["a.example.test"]
         assert gates[0].in_use == 0
+
+
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "client_type", "auth_header"),
+    [
+        ("openai", "chat_completions", OpenAIChatCompletionsClient, "authorization"),
+        ("openai", "responses", OpenAIResponsesClient, "authorization"),
+        ("anthropic", "messages", AnthropicMessagesClient, "x-api-key"),
+        ("gemini", "interactions", GeminiInteractionsClient, "x-goog-api-key"),
+    ],
+)
+async def test_private_llm_byte_budget_and_retry_body(
+    protocol: str, endpoint: str, client_type: type[ProtocolLLMClient], auth_header: str
+) -> None:
+    marker = 'private-value中"\n'
+    plain = LLMInvocation("main", "m", {"max_tokens": 64, "vendor": {"keep": 1}})
+
+    def override(value: str) -> LLMInvocation:
+        return prepare_llm_invocation(
+            plain, protocol, endpoint, {"vendor": {"private-feature": value}}
+        )
+
+    def expected(user: str, *, private: bool = True) -> bytes:
+        body: dict[str, object] = {"model": "m"}
+        if endpoint in {"responses", "interactions"}:
+            body.update(input=user, store=False)
+        else:
+            body["messages"] = [{"role": "user", "content": user}]
+        vendor: dict[str, object] = {"keep": 1}
+        if private:
+            vendor["private-feature"] = marker
+        body.update(max_tokens=64, vendor=vendor)
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "a.test":
+            status = 503 if len(requests) == 1 else 200
+            error = {"code": "private-code", "message": marker}
+            return httpx.Response(status, json={"error": error})
+        if endpoint == "chat_completions":
+            return _completion("ok")
+        block = {"type": "text", "text": "ok"}
+        if endpoint == "messages":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "message",
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [block],
+                },
+            )
+        if endpoint == "interactions":
+            step = {"type": "model_output", "content": [block]}
+            return httpx.Response(200, json={"status": "completed", "steps": [step]})
+        message = {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "ok"}],
+        }
+        return httpx.Response(200, json={"status": "completed", "output": [message]})
+
+    policy = RetryPolicy(2, 0, 0, 1)
+    logger, stream = structured_test_logger(f"tests.private.llm.{endpoint}")
+    gates = [CapacityGate(1), CapacityGate(1)]
+    limit = len(expected(TRUNCATION_MARKER))
+    exact = "x" * len(TRUNCATION_MARKER)
+    messages = (TruncatableMessage("", exact + "x"),)
+    private = override(marker)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        clients = [
+            client_type(
+                name="main",
+                api_url=f"https://{member}.test",
+                secret=SecretValue(f"fixture-{member}"),
+                executor=HttpExecutor(http, policy, provider_name="main", logger=logger),
+                retry_policy=policy,
+                request_body_bytes=limit,
+                logger=logger,
+            )
+            for member in ("a", "b")
+        ]
+        pool = CredentialPool[PreparedLLMClient](
+            "llm", "main", [CredentialMember(c, g) for c, g in zip(clients, gates, strict=True)]
+        )
+        provider = PooledLLMClient(pool, clients[0].prepare_request)
+        plain_input = provider.prepare_request(plain, messages)
+        assert plain_input.content == expected(exact + "x", private=False)
+        assert not plain_input.input_truncated
+        exact_input = provider.prepare_request(private, (TruncatableMessage("", exact),))
+        assert exact_input.content == expected(exact)
+        assert not exact_input.input_truncated
+        fitted = provider.prepare_request(private, messages)
+        assert fitted.original_bytes == limit + 1
+        assert fitted.content == expected(TRUNCATION_MARKER)
+        assert fitted.input_truncated and fitted.preview_body is None
+        with pytest.raises(ExecutionFailure) as caught:
+            await provider.complete_text(override(marker + "x"), messages)
+        assert caught.value.code is ErrorCode.LLM_STAGE_FAILED
+        assert caught.value.reason == "input_budget_unfit"
+        assert not requests and all(gate.max_observed_in_use == 0 for gate in gates)
+        async with asyncio.timeout(2):
+            assert await provider.complete_text(private, messages) == "ok"
+
+    for request, member in zip(requests, "aaab", strict=True):
+        assert request.content == fitted.content
+        assert request.url.host == f"{member}.test"
+        prefix = "Bearer " if auth_header == "authorization" else ""
+        assert request.headers[auth_header] == f"{prefix}fixture-{member}"
+    assert all(gate.in_use == 0 for gate in gates)
+    logged = stream.getvalue()
+    assert "private-" not in logged
+    assert logged.count("request_body_preview=null") == 4
+    assert logged.count("response_body_preview=null") == 4
+    assert logged.count("event=http_retrying") == logged.count("event=provider_retrying") == 1
+
+
+async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def invocation(model: str) -> dict[str, object]:
+        return {"provider": "main", "model": model, "extra_body": {"vendor": {"default": model}}}
+
+    raw = {
+        "llm_providers": {
+            "main": {
+                "protocol": "openai",
+                "api_endpoint": "chat_completions",
+                "credentials": [{"api_url": "https://llm.test", "api_key_env": "FIXTURE"}],
+            },
+            "last": {
+                "protocol": "anthropic",
+                "api_endpoint": "messages",
+                "credentials": [{"api_url": "https://last.test", "api_key_env": "FIXTURE"}],
+            },
+        },
+        "search_llm": {
+            "providers": [
+                invocation("search"),
+                {"provider": "last", "model": "alt", "extra_body": {"max_tokens": 64}},
+            ]
+        },
+        "fetch_llm": {
+            stage: {"providers": [invocation(stage)]}
+            for stage in ("judge", "content_clean", "safety", "focus_summary")
+        },
+        "retry": {"max_attempts": 1},
+    }
+    config = resolve_config(raw, build_default_registry(), {"FIXTURE": "test"})
+    entered = {name: asyncio.Event() for name in ("first", "second")}
+    release = {name: asyncio.Event() for name in ("first", "second")}
+    calls: list[tuple[str, object]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        model, vendor = payload["model"], payload["vendor"]
+        calls.append((model, vendor))
+        if model == "search":
+            name = vendor.get("name")
+            if name is not None:
+                entered[name].set()
+                await release[name].wait()
+            return _completion("## Result\nURL: https://example.com/web\nAbstract: text")
+        return _completion('{"ok": true}' if model in {"judge", "safety"} else model)
+
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    search = runtime.search_orchestrator.llm_search
+    stages = runtime.search_orchestrator._stages
+    try:
+        with (
+            caplog.at_level(logging.DEBUG, logger="agent_search_gateway.credential_pool"),
+            pytest.raises(InputFailure) as rejected,
+        ):
+            await search(
+                "prompt",
+                scope="all",
+                request_id="00000000",
+                options={"main": {"temperature": 0.5}, "last": {"system": "forbidden"}},
+            )
+        assert rejected.value.code is ErrorCode.BAD_REQUEST
+        assert not calls
+        assert not any(
+            vars(record).get("gateway_event") == "credential_selected" for record in caplog.records
+        )
+
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            tasks = {}
+            for name, request_id in (("first", "11111111"), ("second", "22222222")):
+                tasks[name] = group.create_task(
+                    search(
+                        "prompt",
+                        request_id=request_id,
+                        model="search",
+                        options={"main": {"vendor": {"name": name}}},
+                    )
+                )
+                await entered[name].wait()
+            try:
+                assert (await stages.judge("candidate")).ok
+                assert await stages.content_clean("candidate") == "content_clean"
+                assert (await stages.safety("clean")).ok
+                assert await stages.focus_summary("clean", "question") == "focus_summary"
+                release["second"].set()
+                await tasks["second"]
+                assert not tasks["first"].done()
+            finally:
+                for event in release.values():
+                    event.set()
+        await search("plain", request_id="33333333", provider="main")
+    finally:
+        await runtime.aclose()
+
+    assert calls == [
+        ("search", {"default": "search", "name": "first"}),
+        ("search", {"default": "search", "name": "second"}),
+        ("judge", {"default": "judge"}),
+        ("content_clean", {"default": "content_clean"}),
+        ("safety", {"default": "safety"}),
+        ("focus_summary", {"default": "focus_summary"}),
+        ("search", {"default": "search"}),
+    ]
 
 
 async def test_all_llm_stages_share_alias_pool_and_keep_model_selection() -> None:

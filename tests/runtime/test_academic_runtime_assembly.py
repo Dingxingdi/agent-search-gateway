@@ -272,12 +272,90 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(tmp_path: Path)
         await runtime.aclose()
 
 
+async def test_unpaywall_defaults_apply_only_to_cache_misses(tmp_path: Path) -> None:
+    entered = asyncio.Event()
+    joined = asyncio.Event()
+    release = asyncio.Event()
+    requests: list[httpx.Request] = []
+
+    unavailable = True
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/works":
+            return openalex_response("retry")
+        requests.append(request)
+        if len(requests) == 1:
+            entered.set()
+            await release.wait()
+        if request.url.path.endswith("/missing"):
+            return httpx.Response(404)
+        if request.url.path.endswith("/retry") and unavailable:
+            return httpx.Response(503, headers={"Retry-After": "0"})
+        return httpx.Response(200, json={"is_oa": True})
+
+    runtime = await build_oa_runtime(
+        RuntimePaths.from_home(tmp_path),
+        httpx.MockTransport(respond),
+        credentials=[{"api_url": "https://oa.test/v2"}],
+        resolve_defaults={"fixture_filter": "native value"},
+    )
+    try:
+        resolver = runtime.oa_resolver
+        assert resolver is not None
+
+        async def wait_for_shared_lookup() -> None:
+            joined.set()
+            await resolver.resolve("doi:10.1234/Example")
+
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            leader = group.create_task(resolver.resolve("https://doi.org/10.1234/EXAMPLE"))
+            await entered.wait()
+            follower = group.create_task(resolver.resolve("10.1234/example"))
+            waiter = group.create_task(wait_for_shared_lookup())
+            await joined.wait()
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            release.set()
+        result = leader.result()
+        assert result is not None and result.is_open_access is True
+        assert follower.result() is result
+        assert await resolver.resolve("10.1234/example") is result
+        assert await resolver.resolve("10.1234/missing") is None
+        assert await resolver.resolve("10.1234/MISSING") is None
+
+        path = await runtime.paper_search_orchestrator.paper_search("q", request_id="11111111")
+        [paper] = [json.loads(line) for line in Path(path).read_text().splitlines()]
+        assert paper["identifiers"]["doi"] == "10.1234/retry"
+        assert paper["is_open_access"] is None
+        assert runtime.store.get(normalize_url("https://publisher.test/retry")) is not None
+        unavailable = False
+        recovered = await resolver.resolve("10.1234/RETRY")
+        assert recovered is not None and recovered.is_open_access is True
+        assert await resolver.resolve("10.1234/retry") is recovered
+        assert [r.url.raw_path.partition(b"?")[0] for r in requests] == [
+            b"/v2/10.1234%2Fexample",
+            b"/v2/10.1234%2Fmissing",
+            *[b"/v2/10.1234%2Fretry"] * 3,
+        ]
+        for request in requests:
+            assert request.method == "GET" and request.url.host == "oa.test"
+            assert request.url.params.multi_items() == [
+                ("email", "fixture@example.test"),
+                ("fixture_filter", "native value"),
+            ]
+    finally:
+        release.set()
+        await runtime.aclose()
+
+
 async def build_oa_runtime(
     paths: RuntimePaths,
     transport: httpx.MockTransport,
     *,
     credentials: list[dict[str, object]],
     command: Path | None = None,
+    resolve_defaults: dict[str, object] | None = None,
 ) -> Runtime:
     raw = _config()
     raw["web_providers"] = {}
@@ -287,6 +365,7 @@ async def build_oa_runtime(
     raw["oa_resolvers"] = {
         "unpaywall": {
             "enabled": True,
+            "extra_body": {"resolve": resolve_defaults} if resolve_defaults is not None else {},
             "credentials": [
                 {"contact_email_env": "CONTACT", **credential} for credential in credentials
             ],

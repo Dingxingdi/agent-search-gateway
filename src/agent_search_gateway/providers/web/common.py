@@ -1,17 +1,73 @@
 """Shared pure helpers for built-in web provider adapters."""
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Literal, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from ...errors import ErrorCode, ExecutionFailure
 from ...observability import log_event
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
-from ..http import RequestHeaders, ResponseDecoder, ResponseDiagnosticExtractor, ResponseInspector
+from ..http import (
+    RequestHeaders,
+    ResponseDecoder,
+    ResponseDiagnosticExtractor,
+    ResponseInspector,
+    append_query,
+    join_endpoint,
+)
 from ..response import ResponseContext
+
+OUT_OF_BAND_ACTIONS = (
+    ("webhook",),
+    ("webhook_url",),
+    ("webhookUrl",),
+    ("callback",),
+    ("callback_url",),
+    ("callbackUrl",),
+    ("actions",),
+)
+
+
+# Proxy adapters bind a single target and a synchronous response parser.
+PROXY_CONTROLS = (
+    ("url",),
+    ("urls",),
+    ("target_url",),
+    ("targetUrl",),
+    ("q",),
+    ("query",),
+    ("queries",),
+    ("method",),
+    ("body",),
+    ("format",),
+    ("output",),
+    ("output_format",),
+    ("outputFormat",),
+    ("response_type",),
+    ("responseType",),
+    ("response_format",),
+    ("responseFormat",),
+    ("async",),
+    *OUT_OF_BAND_ACTIONS,
+)
+
+
+@contextmanager
+def parser_diagnostics(*, private_options: bool) -> Iterator[None]:
+    """Keep parser classifications but discard reflected fields before pool handling."""
+    try:
+        yield
+    except ExecutionFailure as exc:
+        if private_options:
+            exc.diagnostics = safe_diagnostic_fields(exc.diagnostics, private_options=True)
+            # URL conversion errors can carry the reflected URL in an exception chain.
+            exc.__cause__ = None
+            exc.__context__ = None
+        raise
 
 
 class JsonRequester(Protocol):
@@ -28,6 +84,7 @@ class JsonRequester(Protocol):
         response_decoder: ResponseDecoder | None = None,
         max_response_bytes: int | None = None,
         preview_bodies: bool = True,
+        private_options: bool = False,
         inherit_client_defaults: bool = True,
     ) -> object: ...
 
@@ -42,6 +99,8 @@ class TextRequester(Protocol):
         headers: Mapping[str, str] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> str: ...
 
 
@@ -50,7 +109,11 @@ class HttpRequester(JsonRequester, TextRequester, Protocol):
 
 
 def endpoint(base_url: str, suffix: str) -> str:
-    return f"{base_url.rstrip('/')}/{suffix.lstrip('/')}"
+    return join_endpoint(base_url, suffix)
+
+
+def query_url(url: str, parameters: Mapping[str, object]) -> str:
+    return append_query(url, urlencode(parameters))
 
 
 def configured_string(value: object, label: str) -> str:

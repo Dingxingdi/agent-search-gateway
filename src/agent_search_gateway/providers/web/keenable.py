@@ -3,16 +3,23 @@
 import logging
 from collections.abc import Mapping
 from functools import partial
-from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_encoded_query,
+)
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
@@ -21,6 +28,8 @@ from .common import (
     non_empty_string,
     optional_string,
     parse_fetch_with_diagnostics,
+    parser_diagnostics,
+    query_url,
     require_list,
     require_object,
     require_string,
@@ -89,6 +98,23 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 class KeenableAdapter:
+    search_policy = OperationPolicy(
+        defaults={"max_results": 10},
+        protected=(
+            ("query",),
+            ("queries",),
+            ("q",),
+            ("format",),
+            ("output",),
+            *OUT_OF_BAND_ACTIONS,
+        ),
+    )
+
+    fetch_policy = OperationPolicy(
+        protected=(("url",), ("urls",), ("format",), ("output",), *OUT_OF_BAND_ACTIONS),
+        query_paths=((),),
+    )
+
     def __init__(
         self,
         *,
@@ -102,16 +128,24 @@ class KeenableAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/search"),
             stage="search",
+            private_options=options.private,
             headers={"X-API-Key": self._secret.reveal()},
-            json_body={"query": query, "max_results": 10},
+            json_body=compose_parameters({"query": query}, options.values),
             response_inspector=lambda response: self._inspect_response(response, "search"),
             response_diagnostics=_search_response_diagnostics,
         )
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_search(payload)
+
+    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
         root = require_object(payload, self.name, "search", "response")
         code = _error_code(root)
         if code is not None:
@@ -154,17 +188,28 @@ class KeenableAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
-        request_url = f"{endpoint(self._api_url, '/v1/fetch')}?{urlencode({'url': str(url)})}"
+    def _fetch_url(self, url: str, options: PreparedOptions) -> str:
+        parameters = compose_parameters({"url": str(url)}, options.values)
+        return query_url(endpoint(self._api_url, "/v1/fetch"), parameters)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._fetch_url(target, options))
+
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         payload = await self._http.request_json(
             "GET",
-            request_url,
+            self._fetch_url(url, options),
             stage="fetch",
+            private_options=options.private,
             headers={"X-API-Key": self._secret.reveal()},
             response_inspector=lambda response: self._inspect_response(response, "fetch"),
             response_diagnostics=partial(fetch_response_diagnostics, parse=self._parse_fetch),
         )
-        return parse_fetch_with_diagnostics(payload, self._parse_fetch)
+        with parser_diagnostics(private_options=options.private):
+            return parse_fetch_with_diagnostics(payload, self._parse_fetch)
 
     def _parse_fetch(self, payload: object) -> URLFetchCandidate:
         root = require_object(payload, self.name, "fetch", "response")

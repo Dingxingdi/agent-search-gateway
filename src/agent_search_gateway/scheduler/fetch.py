@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..concurrency import join_cleanup
@@ -12,6 +12,7 @@ from ..errors import ErrorCode, ExecutionFailure
 from ..llm.stages import LLMStages, cheap_check
 from ..models import FetchOutcome
 from ..observability import elapsed_ms, log_event, target_url_for_log
+from ..provider_options import OptionsMap, PreparedOptions, prepare_selected_options
 from ..providers.contracts import ReservableFetchProvider, URLFetchCandidate, WebAdapter
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..providers.http import seconds_to_ms
@@ -45,7 +46,16 @@ class FetchScheduler:
     def provider_names(self) -> tuple[str, ...]:
         return tuple(provider.name for provider in self._providers)
 
-    async def fetch_until_accepted(self, url: NormalizedURL) -> FetchOutcome:
+    def prepare_fetch_options(
+        self, options: OptionsMap | None, *, url: NormalizedURL | None = None
+    ) -> dict[str, PreparedOptions]:
+        return prepare_selected_options(self._providers, "fetch", options, target=url)
+
+    async def fetch_until_accepted(
+        self, url: NormalizedURL, *, prepared: Mapping[str, PreparedOptions] | None = None
+    ) -> FetchOutcome:
+        if prepared is None:
+            prepared = self.prepare_fetch_options(None, url=url)
         semantic_failure_seen = False
         failures: list[ExecutionFailure] = []
         remaining = [
@@ -68,7 +78,7 @@ class FetchScheduler:
                     url=target_url_for_log(str(url)),
                     candidate_count=len(remaining) + 1,
                 )
-                outcome = await self._attempt(candidate, first, url)
+                outcome = await self._attempt(candidate, first, url, prepared.get(provider.name))
             finally:
                 await first.release()
             if outcome.kind == "accepted":
@@ -166,6 +176,7 @@ class FetchScheduler:
         selected: _Candidate,
         first: CredentialReservation[WebAdapter],
         url: NormalizedURL,
+        effective_options: PreparedOptions | None,
     ) -> FetchOutcome:
         provider = selected.provider
         started = self._monotonic()
@@ -178,14 +189,28 @@ class FetchScheduler:
             url=target_url_for_log(str(url)),
         )
         try:
-            candidate = await provider.fetch_reserved(url, first, selected.budget)
+            if effective_options is None:
+                candidate = await provider.fetch_reserved(url, first, selected.budget)
+            else:
+                candidate = await provider.fetch_reserved(
+                    url, first, selected.budget, effective_options=effective_options
+                )
             self._validate_candidate(candidate)
         except asyncio.CancelledError as exc:
             self._log_provider_failed(provider.name, url, started, exc)
             raise
         except ExecutionFailure as exc:
-            self._log_provider_failed(provider.name, url, started, exc)
-            return FetchOutcome("execution_failure", failures=(exc,))
+            failure = exc
+            if effective_options is not None and effective_options.private:
+                # The last failure can also become the workflow exception's cause.
+                failure = ExecutionFailure(
+                    exc.code,
+                    "Fetch provider execution failed",
+                    reason=safe_failure_reason(exc),
+                    diagnostics=diagnostic_fields_from_failure(exc, private_options=True),
+                )
+            self._log_provider_failed(provider.name, url, started, failure)
+            return FetchOutcome("execution_failure", failures=(failure,))
         except Exception as exc:
             self._log_provider_failed(provider.name, url, started, exc)
             failure = ExecutionFailure(

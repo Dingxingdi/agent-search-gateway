@@ -22,6 +22,7 @@ from agent_search_gateway.config import ResolvedConfig, load_toml, resolve_confi
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.response import ResponseHeaders
@@ -209,16 +210,20 @@ class _Probe:
             raise _Rejected("wrong_adapter")
         search, fetch = adapter.search, adapter.fetch
 
-        async def observed_search(query: str) -> list[KeywordSearchHit]:
-            hits = await search(query)
+        async def observed_search(
+            query: str, *, effective_options: PreparedOptions | None = None
+        ) -> list[KeywordSearchHit]:
+            hits = await search(query, effective_options=effective_options)
             self.adapter_count = len(hits)
             self.adapter_pairs = _pairs(
                 [{"link": h.url, "title": h.title, "description": h.snippet} for h in hits]
             )
             return hits
 
-        async def observed_fetch(url: NormalizedURL) -> URLFetchCandidate:
-            candidate = await fetch(url)
+        async def observed_fetch(
+            url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
+            candidate = await fetch(url, effective_options=effective_options)
             if candidate.raw_content == candidate.content and candidate.content.strip():
                 self.adapter_body = _body(candidate.content)
                 self.adapter_count = 1

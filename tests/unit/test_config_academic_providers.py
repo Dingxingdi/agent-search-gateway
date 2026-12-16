@@ -8,6 +8,7 @@ from agent_search_gateway.config import (
     resolve_oa_resolver_config,
 )
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     AcademicProviderRegistry,
@@ -653,24 +654,33 @@ def test_academic_and_oa_provider_use_proxy_is_strict_boolean(
         ("max_results", 1),
         ("max_results", 10),
         ("max_results", 100),
-        ("sort_by", "relevance"),
-        ("sort_by", "submittedDate"),
-        ("sort_by", "lastUpdatedDate"),
-        ("sort_order", "ascending"),
-        ("sort_order", "descending"),
+        ("sortBy", "relevance"),
+        ("sortBy", "submittedDate"),
+        ("sortBy", "lastUpdatedDate"),
+        ("sortOrder", "ascending"),
+        ("sortOrder", "descending"),
     ],
 )
 def test_config_accepts_arxiv_search_options(enabled: bool, option: str, value: object) -> None:
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
+    registry = build_default_academic_registry()
+    fields = {option: value}
+    settings = fields if option == "query_fields" else {"extra_body": {"search": fields}}
+    table = {"enabled": enabled, "credentials": [{}], **settings}
     [provider] = resolve_academic_provider_config(
-        {"academic_providers": {"arxiv": {"enabled": enabled, "credentials": [{}], option: value}}},
-        build_default_academic_registry(),
-        {},
+        {"academic_providers": {"arxiv": table}}, registry, {}
     ).providers
     assert provider.enabled is enabled
-    expected = tuple(value) if isinstance(value, list) else value
-    assert dict(provider.options) == {option: expected}
+    if option == "query_fields":
+        assert isinstance(value, list)
+        assert provider.options == {option: tuple(value)}
+        assert provider.extra_body == {}
+    else:
+        assert provider.options == {}
+        assert provider.extra_body == {"search": fields}
+        policy = registry.require("arxiv").operation_policies["search"]
+        assert prepare_options(policy, {}, fields).values[option] == value
 
 
 def test_config_omitted_arxiv_search_options_remain_empty() -> None:
@@ -682,6 +692,7 @@ def test_config_omitted_arxiv_search_options_remain_empty() -> None:
         {},
     ).providers
     assert dict(provider.options) == {}
+    assert provider.extra_body == {}
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -712,27 +723,31 @@ def test_config_omitted_arxiv_search_options_remain_empty() -> None:
         ("max_results", None),
         ("max_results", []),
         ("max_results", {}),
-        ("sort_by", "PRIVATE_INVALID_OPTION"),
-        ("sort_by", ""),
-        ("sort_by", True),
-        ("sort_by", 1),
-        ("sort_by", 1.0),
-        ("sort_by", None),
-        ("sort_by", []),
-        ("sort_by", {}),
-        ("sort_order", "PRIVATE_INVALID_OPTION"),
-        ("sort_order", ""),
-        ("sort_order", True),
-        ("sort_order", 1),
-        ("sort_order", 1.0),
-        ("sort_order", None),
-        ("sort_order", []),
-        ("sort_order", {}),
-        ("sort_by", "Relevance"),
-        ("sort_by", "submitteddate"),
-        ("sort_by", "lastupdateddate"),
-        ("sort_order", "Ascending"),
-        ("sort_order", "Descending"),
+        ("sortBy", "PRIVATE_INVALID_OPTION"),
+        ("sortBy", ""),
+        ("sortBy", True),
+        ("sortBy", 1),
+        ("sortBy", 1.0),
+        ("sortBy", None),
+        ("sortBy", []),
+        ("sortBy", {}),
+        ("sortOrder", "PRIVATE_INVALID_OPTION"),
+        ("sortOrder", ""),
+        ("sortOrder", True),
+        ("sortOrder", 1),
+        ("sortOrder", 1.0),
+        ("sortOrder", None),
+        ("sortOrder", []),
+        ("sortOrder", {}),
+        ("sortBy", "Relevance"),
+        ("sortBy", "submitteddate"),
+        ("sortBy", "lastupdateddate"),
+        ("sortOrder", "Ascending"),
+        ("sortOrder", "Descending"),
+        ("futureFilter", ["value"]),
+        ("futureFilter", []),
+        ("futureFilter", {"nested": 1}),
+        ("futureFilter", None),
     ],
 )
 def test_config_rejects_invalid_arxiv_search_options(
@@ -740,19 +755,20 @@ def test_config_rejects_invalid_arxiv_search_options(
 ) -> None:
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
+    registry = build_default_academic_registry()
+    fields = {option: value}
+    settings = fields if option == "query_fields" else {"extra_body": {"search": fields}}
+    table = {"enabled": enabled, "credentials": [{}], **settings}
     with pytest.raises(ConfigFailure) as caught:
-        resolve_academic_provider_config(
-            {
-                "academic_providers": {
-                    "arxiv": {"enabled": enabled, "credentials": [{}], option: value}
-                }
-            },
-            build_default_academic_registry(),
-            {},
-        )
+        resolve_academic_provider_config({"academic_providers": {"arxiv": table}}, registry, {})
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert f"academic_providers.arxiv.{option}" in str(caught.value)
+    path = "query_fields" if option == "query_fields" else "extra_body.search"
+    assert f"academic_providers.arxiv.{path}" in str(caught.value)
     assert "PRIVATE_INVALID_OPTION" not in str(caught.value)
+    policy = registry.require("arxiv").operation_policies["search"]
+    with pytest.raises(OptionError) as invalid:
+        prepare_options(policy, {}, fields)
+    assert "PRIVATE_INVALID_OPTION" not in str(invalid.value)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -1064,7 +1080,17 @@ def test_academic_and_oa_disabled_credentials_do_not_resolve_environment(kind: s
 
 
 @pytest.mark.parametrize(
-    "field", ["query_fields", "max_results", "use_proxy", "do-not-echo-option", "api_key"]
+    "field",
+    [
+        "query_fields",
+        "max_results",
+        "sortBy",
+        "sortOrder",
+        "extra_body",
+        "use_proxy",
+        "do-not-echo-option",
+        "api_key",
+    ],
 )
 def test_academic_credentials_do_not_accept_business_or_unregistered_fields(field: str) -> None:
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
@@ -1083,7 +1109,7 @@ def test_academic_credentials_do_not_accept_business_or_unregistered_fields(fiel
     assert "do-not-echo-" not in str(caught.value)
 
 
-def test_arxiv_credentials_merge_validated_provider_business_options() -> None:
+def test_arxiv_credentials_inherit_compiler_settings_only() -> None:
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
     [provider] = resolve_academic_provider_config(
@@ -1092,7 +1118,7 @@ def test_arxiv_credentials_merge_validated_provider_business_options() -> None:
                 "arxiv": {
                     "enabled": True,
                     "query_fields": ["ti", "abs"],
-                    "max_results": 10,
+                    "extra_body": {"search": {"max_results": 10}},
                     "credentials": [
                         {"api_url": "https://first.example.test"},
                         {"api_url": "https://second.example.test"},
@@ -1103,11 +1129,12 @@ def test_arxiv_credentials_merge_validated_provider_business_options() -> None:
         build_default_academic_registry(),
         {},
     ).providers
-    assert provider.options == {"query_fields": ("ti", "abs"), "max_results": 10}
+    assert provider.options == {"query_fields": ("ti", "abs")}
+    assert provider.extra_body == {"search": {"max_results": 10}}
     for member in provider.credentials:
         assert member.api_key is None
         assert member.options["query_fields"] == ("ti", "abs")
-        assert member.options["max_results"] == 10
+        assert set(member.options) == {"api_url", "query_fields"}
     assert provider.credentials[0].options["api_url"] != provider.credentials[1].options["api_url"]
 
 

@@ -2,19 +2,28 @@
 
 import logging
 from collections.abc import Mapping
-from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_encoded_query,
+)
 from ...providers.contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
+    query_url,
     require_list,
     require_object,
 )
@@ -42,6 +51,20 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 class BraveAdapter:
+    search_policy = OperationPolicy(
+        defaults={"count": 10},
+        protected=(
+            ("q",),
+            ("query",),
+            ("queries",),
+            ("result_filter",),
+            ("format",),
+            ("output",),
+            *OUT_OF_BAND_ACTIONS,
+        ),
+        query_paths=((),),
+    )
+
     def __init__(
         self,
         *,
@@ -55,16 +78,30 @@ class BraveAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    def _search_url(self, query: str, options: PreparedOptions) -> str:
         base = endpoint(self._api_url, "/res/v1/web/search")
-        request_url = f"{base}?{urlencode({'q': query, 'count': 10})}"
+        parameters = compose_parameters({"q": query}, options.values)
+        return query_url(base, parameters)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._search_url(target, options))
+
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "GET",
-            request_url,
+            self._search_url(query, options),
             stage="search",
+            private_options=options.private,
             response_diagnostics=_search_response_diagnostics,
             headers={"X-Subscription-Token": self._secret.reveal()},
         )
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_search(payload)
+
+    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
         root = require_object(payload, self.name, "search", "response")
         web_value = root.get("web")
         results: list[object] = []

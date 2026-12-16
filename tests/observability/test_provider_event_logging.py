@@ -36,6 +36,7 @@ from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
+from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import ChatMessage, KeywordSearchHit, PaperSearchHit
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
@@ -442,7 +443,9 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
         await asyncio.Event().wait()
 
     class Keyword(FakeKeywordSearchProvider):
-        async def search(self, query: str) -> list[KeywordSearchHit]:
+        async def search(
+            self, query: str, *, effective_options: PreparedOptions | None = None
+        ) -> list[KeywordSearchHit]:
             if phase == "keyword":
                 await block()
             return [
@@ -450,7 +453,9 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
             ]
 
     class Academic(FakeAcademicSearchProvider):
-        async def search(self, query: str) -> list[PaperSearchHit]:
+        async def search(
+            self, query: str, *, effective_options: PreparedOptions | None = None
+        ) -> list[PaperSearchHit]:
             await block()
             return []
 

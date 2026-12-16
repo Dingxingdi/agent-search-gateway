@@ -10,6 +10,7 @@ from agent_search_gateway.credential_pool import CredentialMember, CredentialPoo
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
 from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
@@ -302,6 +303,50 @@ async def test_fetch_failure_terminal_preserves_diagnostics_before_successful_fa
     assert "SENTINEL" not in logged
 
 
+async def test_fetch_private_diagnostics_apply_only_to_selected_attempt() -> None:
+    logger, stream = structured_test_logger("tests.fetch.private-diagnostics")
+    private = FakeURLFetchProvider(
+        "first",
+        failure=ExecutionFailure(
+            ErrorCode.ALL_PROVIDERS_FAILED,
+            "private-marker",
+            reason="private-marker",
+            diagnostics={"upstream_code": "private-marker", "http_status": 400},
+        ),
+    )
+    plain = FakeURLFetchProvider(
+        "plain",
+        failure=ExecutionFailure(
+            ErrorCode.ALL_PROVIDERS_FAILED,
+            "failure",
+            diagnostics={"upstream_code": "plain_code"},
+        ),
+    )
+    invocation = LLMInvocation("judge", "model", {})
+    stages = make_llm_stages(
+        {"judge": _JudgeClient()},
+        judge=invocation,
+        safety=invocation,
+        content_clean=invocation,
+        focus_summary=invocation,
+    )
+    policies = {"fetch": OperationPolicy()}
+    scheduler = FetchScheduler(
+        [pooled_web(p, policies=policies) for p in (private, plain)], stages, logger=logger
+    )
+    prepared = scheduler.prepare_fetch_options({"first": {"objective": "private-marker"}})
+    outcome = await scheduler.fetch_until_accepted(
+        normalize_url("https://example.test"), prepared=prepared
+    )
+    assert outcome.kind == "execution_failure"
+    assert "private-marker" not in stream.getvalue()
+    assert "plain_code" in stream.getvalue()
+    first, second = outcome.failures
+    assert first.diagnostics == {"http_status": 400}
+    assert "private-marker" not in repr((first, first.reason))
+    assert second is plain.failure
+
+
 async def test_all_failed_fetch_attempts_each_own_one_terminal() -> None:
     logger, stream = structured_test_logger("tests.fetch.all-failed-terminals")
     failures = [
@@ -444,7 +489,9 @@ async def test_fetch_cancellation_records_one_terminal_and_never_falls_back(phas
     entered = asyncio.Event()
 
     class BlockingProvider(FakeURLFetchProvider):
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             if phase == "adapter":
                 entered.set()
                 await asyncio.Event().wait()
@@ -549,12 +596,16 @@ async def test_other_providers_fetch_and_judge_do_not_spend_a_blocked_candidates
     failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "other failed")
 
     class LaterReady(FakeURLFetchProvider):
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             budgets.append(consume_initial_rate_budget(gate))
-            return await super().fetch(url)
+            return await super().fetch(url, effective_options=effective_options)
 
     class Other(FakeURLFetchProvider):
-        async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
             if phase == "provider":
                 await clock.advance_to(0.8)
                 raise failure
@@ -604,7 +655,9 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
                 CredentialMember(first, CapacityGate(1)),
                 CredentialMember(second, CapacityGate(1)),
             ],
-        )
+        ),
+        policies={"fetch": OperationPolicy()},
+        extra_body={"fetch": {"nested": {"bound": 1}}},
     )
     invocation = LLMInvocation("judge", "model", {})
     stages = make_llm_stages(
@@ -614,11 +667,24 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
         content_clean=invocation,
         focus_summary=invocation,
     )
-    scheduler = FetchScheduler([pool, pooled_web(later)], stages)
+    scheduler = FetchScheduler(
+        [pool, pooled_web(later, policies={"fetch": OperationPolicy()})], stages
+    )
+    prepared = scheduler.prepare_fetch_options(
+        {"a": {"nested": {"override": 2}}, "b": {"other": True}}
+    )
     url = normalize_url("https://example.test")
     async with asyncio.timeout(1):
-        outcome = await scheduler.fetch_until_accepted(url)
+        outcome = await scheduler.fetch_until_accepted(url, prepared=prepared)
     assert outcome.kind == "accepted" and first.calls == [url]
+    expected = PreparedOptions({"nested": {"bound": 1, "override": 2}}, private=True)
+    assert first.options_calls == [expected]
+    assert second.options_calls == ([expected] if first_result == "execution_failure" else [])
+    assert later.options_calls == (
+        [PreparedOptions({"other": True}, private=True)]
+        if first_result == "semantic_failure"
+        else []
+    )
     assert second.calls == ([url] if first_result == "execution_failure" else [])
     assert later.calls == ([url] if first_result == "semantic_failure" else [])
     if first_result == "accepted":
@@ -626,3 +692,5 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
         assert next_reservation is not None
         assert next_reservation.member.adapter is second
         await next_reservation.release()
+        assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
+        assert first.options_calls[-1] == PreparedOptions({"nested": {"bound": 1}}, private=True)

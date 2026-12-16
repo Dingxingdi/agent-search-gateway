@@ -28,17 +28,44 @@ The optional `agent-search-gateway-mcp` executable uses STDIO by default (`--tra
 
 | Tool and arguments | Operation |
 |---|---|
-| `keyword_search(query, provider=null)` | Search enabled web providers by keyword. |
-| `paper_search(query, provider=null)` | Search enabled academic providers. |
-| `llm_search(prompt, scope="web", provider=null, model=null)` | Search with configured LLM invocations. |
+| `keyword_search(query, provider=null, options={})` | Search enabled web providers by keyword. |
+| `paper_search(query, provider=null, options={})` | Search enabled academic providers. |
+| `llm_search(prompt, scope="web", provider=null, model=null, options={})` | Search with configured LLM invocations. |
 | `agent_search(prompt, scope="web", provider=null, model=null)` | Search with configured Agent invocations. |
-| `url_fetch(url, focus=null)` | Fetch an HTTP(S) URL directly, with an optional focus. |
+| `url_fetch(url, focus=null, options={})` | Fetch an HTTP(S) URL directly, with an optional focus. |
 
 Arguments are named JSON fields with strict types. The required `query`, `prompt`, or `url` must be a nonblank string. The allowed `scope` strings are `web` (default), `paper`, and `all`. Omit `provider`, `model`, or `focus` or pass JSON `null` to use the default. A supplied provider or model must be a string and is matched exactly and case-sensitively after trimming. A blank selector is rejected. Supplying both filters selects their intersection. Focus is trimmed, and a blank focus is equivalent to null.
+
+The `options={}` argument is an optional object. Omit it for configured defaults. JSON `null` is invalid. Use exact provider aliases as keys and put each provider's native fields in its own object. With an explicit `provider`, you can instead send those fields directly. If the object contains the selected alias, it must be the sole key and wrap the native object. Fetch and model-only searches always require an alias map. Options never select providers or translate fields between APIs. A cached Fetch result can be reused without applying overrides. Keep secrets out of options. Agent does not accept options.
 
 A successful call returns one `TextContent` with `isError` false. Each search returns the complete JSONL text, preserving row order, whitespace, and final newlines. An empty search returns the empty string. Fetch returns the daemon's literal text, including the successful unavailable message `URL unavailable: it may have failed content validation or been flagged as unsafe.` Fetch text is never interpreted as a filename.
 
 Unknown tools and schema violations (including extra fields, wrong types, or an invalid scope) produce a JSON-RPC `INVALID_PARAMS` error. Business failures return one `TextContent` with `isError` true, safe guidance, and the existing gateway error code when applicable. For client configuration, lifecycle and the HTTP trust boundary, see [MCP client setup](../README.md#mcp-client-setup).
+
+### Provider options
+
+**Unreleased breaking TOML change.** These options require a new major release. If you are running a published version, use its matching documentation and sample. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
+
+Each operation accepts the native fields of its own API. See the [runnable examples](../README.md#provider-options). CLI `--options` accepts one JSON object. MCP takes the object directly as `options`. Omit either input to use configured defaults.
+
+| Command | Configuration location | Request target |
+|---|---|---|
+| `keyword-search` | `web_providers.<name>.extra_body.search` | Enabled Web Search provider |
+| `paper-search` | `academic_providers.<name>.extra_body.search` | Enabled academic provider |
+| `llm-search` | `extra_body` on each `[[search_llm.providers]]` invocation | Every selected invocation of that alias |
+| `url-fetch` | `web_providers.<name>.extra_body.fetch` | Enabled Web Fetch provider, if attempted |
+| OA lookup | `oa_resolvers.<name>.extra_body.resolve` | Configuration only, on a normalized DOI cache miss |
+| Fetch LLM stages | `extra_body` on each public or stage invocation | Configuration only |
+
+Agent has no options field. Use the same [targeting rules](#mcp-server) in CLI and MCP. A map never narrows Search or translates between APIs. Its keys name providers within the operation’s namespace. To pass a native field with the same name as a selected alias, nest the field inside the alias wrapper. LLM duplicates retain their independent defaults and both branches of `scope=all` get the override.
+
+Resolve adapter defaults, then configured defaults, then the request. Merge objects recursively, replace whole arrays and scalars, preserve omitted fields and treat a supported nested JSON `null` literally. There is no deletion syntax. Authentication, routing, gateway controls, original inputs, required projections and output controls remain protected. Conflicts, including attempts to replace a protected field's enclosing object with a scalar, fail locally. Options cannot expand environment variables or read files.
+
+Baidu Qianfan accepts `web_search` and `agentic_search` objects within Search. Zhihu accepts `zhihu_search` and `global_search`. You.com uses one logical object for REST JSON and free MCP tool arguments, including on credential fallback. Fields must work with every eligible transport. Unsupported operations, unselected aliases and invalid options fail before dispatch. An upstream rejection can still leave successful results from other providers or lead to Fetch fallback.
+
+Use nonblank string keys, finite JSON values and objects for both the outer input and each provider entry. Reject repeated `--options`, duplicate keys in raw JSON and TOML, and TOML dates or times. MCP cannot recover duplicate keys already collapsed by the SDK. Count up to 32 nested objects and arrays starting at each native root (level 1). The encoded daemon request including options is limited to 1 MiB before the newline. HTTPX query transports accept supported non-null scalars. They check a limit of 65,536 characters in the constructed URL or 65,536 bytes of separately encoded query parameters, including static endpoint bindings where applicable. A static binding cannot be overridden. The serialized LLM body has its own byte budget after merging.
+
+Keep secrets in the credential system. Option values go to the provider and can appear in shell history or process lists. Gateway body previews are suppressed for calls with new options, but ordinary results remain visible. Independently enabled HTTPX INFO logs can expose query URLs.
 
 ### HTTP provider configuration
 
@@ -71,9 +98,11 @@ Even authentication-free endpoints require credential members. arXiv, anonymous 
 
 Web, academic, OA resolver and LLM provider tables accept `use_proxy` as a strict boolean, defaulting to `true`. The default preserves HTTPX environment proxies and `NO_PROXY`. Setting it to `false` connects that provider directly while preserving TLS certificate and hostname verification and CA environment settings: `SSL_CERT_FILE` takes precedence over `SSL_CERT_DIR`. This field applies only to HTTP providers and does not affect external Agent subprocess networking or its `pass_env` rules. Edit the existing configuration and restart the daemon normally to apply changes; upgrades do not rewrite user configuration.
 
-Firecrawl Search returns metadata without requesting page scraping; page bodies require explicit Fetch. Its documented options are `search_limit` (integer 1–100, default 10), `search_highlights` (boolean, default true), `scrape_formats` (nonempty unique list of `markdown`/`rawHtml`, default `["markdown"]`) and `scrape_parsers` (unique list of `pdf`/`image`, default `[]`). Parser choices affect supplier costs; base64-only PDF responses are not usable text and can use existing Fetch fallback. See the [README](../README.md#firecrawl-search-and-explicit-fetch) for current supplier rules and billing caveats.
+Firecrawl Search reserves `sources` for Web results and excludes `scrapeOptions`. Its `extra_body.search` accepts `limit` (integer 1–100, default 10) and `highlights` (boolean, default true). Scraping requires explicit Fetch. Set `formats` (nonempty unique list of `markdown`/`rawHtml`, default `["markdown"]`) and `parsers` (unique list of `pdf`/`image`, default `[]`) in `extra_body.fetch`. Parser choices affect supplier costs; base64-only PDF responses are not usable text and can use existing Fetch fallback. See the [README](../README.md#firecrawl-search-and-explicit-fetch) for current supplier rules and billing caveats.
 
-arXiv supports `query_fields` (nonempty ordered unique list of `ti`/`abs`, default `["ti", "abs"]`), `max_results` (integer 1–100, default 10), `sort_by` (`relevance`/`submittedDate`/`lastUpdatedDate`, default `relevance`) and `sort_order` (`ascending`/`descending`, default `descending`). Ordinary terms are AND-connected, fields within each term are OR-connected, and quoted phrases stay grouped. There is one logical query with existing retries, without LLM rewriting or a second retrieval pass. Literal inputs that cannot preserve their meaning in upstream syntax fail the arXiv provider with `PROTOCOL_ERROR` before HTTP; successful sibling providers remain usable. Long natural-language AND queries may reduce recall.
+Parallel Search can add `objective` while the gateway supplies `search_queries`. Extract always requests full content. For open-webSearch, `extra_body.search.engines` adds a shared default `limit` of 50 when no limit is set. Omitting both sends neither.
+
+arXiv keeps its compiler setting `query_fields` (nonempty ordered unique list of `ti`/`abs`, default `["ti", "abs"]`) on the provider. Set native fields under `extra_body.search`. These include `max_results` (integer 1–100, default 10), `sortBy` (`relevance`/`submittedDate`/`lastUpdatedDate`, default `relevance`) and `sortOrder` (`ascending`/`descending`, default `descending`). Ordinary terms are AND-connected, fields within each term are OR-connected, and quoted phrases stay grouped. There is one logical query with existing retries, without LLM rewriting or a second retrieval pass. Literal inputs that cannot preserve their meaning in upstream syntax fail the arXiv provider with `PROTOCOL_ERROR` before HTTP; successful sibling providers remain usable. Long natural-language AND queries may reduce recall.
 
 Nimble (`nimble`), Context.dev (`context_dev`) and Valyu (`valyu`) each support independently enabled Web Search and Fetch. Keyword search retains metadata only. Fetching a body requires an explicit `url-fetch`. Select an enabled Search provider with `--provider`; configure Fetch enablement and `fetch_order` to select or prioritize Fetch providers.
 
@@ -122,7 +151,7 @@ Other Actors can reuse an adapter when their method, URL construction, authentic
 
 `[web_providers.deepseek]` supports independent `enable_search` and `enable_fetch` flags, both false in the example. Each member of `credentials` supplies `api_url` and an `api_key_env` environment reference. `DEEPSEEK_API_KEY` is the example name; the resolver accepts another configured environment name and resolves no key while both stages are disabled. Enable the needed stages, supply the configured variable to the daemon and restart it. Existing installed configurations are not rewritten automatically.
 
-The official base is `https://api.deepseek.com`. Search posts to `/v1/tools/search` and Fetch to `/v1/tools/fetch`, using the same member's Bearer key. Endpoint joining preserves a configured path prefix and handles the boundary slash; configure the base without either operation suffix. There are no additional DeepSeek request knobs. The existing `credential_strategy` and `use_proxy` controls retain their meaning. See the official [Search](https://api-docs.deepseek.com/api/search/) and [Fetch](https://api-docs.deepseek.com/api/fetch/) contracts, reviewed 2026-12-13.
+The official base is `https://api.deepseek.com`. Search posts to `/v1/tools/search` and Fetch to `/v1/tools/fetch`, using the same member's Bearer key. Endpoint joining preserves a configured path prefix and handles the boundary slash; configure the base without either operation suffix. Optional DeepSeek fields follow the [provider options](#provider-options) contract. The existing `credential_strategy` and `use_proxy` controls retain their meaning. See the official [Search](https://api-docs.deepseek.com/api/search/) and [Fetch](https://api-docs.deepseek.com/api/fetch/) contracts, reviewed 2026-12-13.
 
 ```bash
 agent-search-gateway keyword-search "retrieval evaluation" --provider deepseek
@@ -131,9 +160,9 @@ agent-search-gateway url-fetch https://example.org/
 
 `--provider deepseek` selects enabled Search. `url-fetch` has no `--provider` flag: enabled Fetch providers and `web_providers.fetch_order` determine selection. To isolate DeepSeek Fetch, use a temporary configuration that enables Fetch only for DeepSeek. An order entry alone still allows other enabled Fetch providers.
 
-Search accepts nonblank queries of 1–128 characters after the normal outer-whitespace trim. It preserves the remaining text, including operators and internal whitespace, with no rewriting or truncation. Its JSON request contains exactly `query`; it does not request bodies or override `count`, `need_content`, `ori_question` or localization. A nonblank `summary` supplies the abstract before `snippet`; neither becomes a body. The documented Search default `need_content=false` leaves `content` empty. If an actual body arrives, defensive parsing passes it only through the existing deferred cache pipeline; this is not a guarantee that Search returns page content.
+Search accepts nonblank queries of 1–128 characters after the normal outer-whitespace trim. It preserves the remaining text, including operators and internal whitespace, with no rewriting or truncation. By default it sends only `query`. The gateway reserves `query`, `ori_question` and `need_content`. A native override can change `count`. A nonblank `summary` supplies the abstract before `snippet`; neither becomes a body. The documented Search default `need_content=false` leaves `content` empty. If an actual body arrives, defensive parsing passes it only through the existing deferred cache pipeline; this is not a guarantee that Search returns page content.
 
-Fetch sends exactly the normalized `url`, limited to 8192 characters with no userinfo. A nonblank, UTF-8-encodable Markdown `content` becomes a candidate for the normal Judge and Safety stages. The native Fetch response documents no URL field: acceptance creates no returned-URL identity guarantee or redirect alias. The gateway's fixed safe errors do not forward arbitrary upstream text. Both request and response body previews are suppressed; HTTP status, safe error identifiers and existing candidate diagnostics remain available.
+Fetch sends the normalized `url` by default, limited to 8192 characters with no userinfo. A nonblank, UTF-8-encodable Markdown `content` becomes a candidate for the normal Judge and Safety stages. The native Fetch response documents no URL field: acceptance creates no returned-URL identity guarantee or redirect alias. The gateway's fixed safe errors do not forward arbitrary upstream text. Both request and response body previews are suppressed; HTTP status, safe error identifiers and existing candidate diagnostics remain available.
 
 The example uses the existing shared member gate at 25 requests/1 second, including Search, Fetch and retries. It adds no account-wide limiter. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for the separate upstream quotas, per-domain Fetch throttling, successful-result billing and 402/429 meanings.
 
@@ -280,11 +309,13 @@ stable SDK.
 
 ### Deferred URL body processing
 
-Search does not request full page text and performs no cheap check, Judge, Clean, Safety or Focus stage. Naturally returned bodies are retained as candidates. Tavily Search omits `include_raw_content` and Exa Search omits `contents.text`; their Fetch behavior is unchanged. Exa summaries retain the first highlight, then summary/title fallback; Firecrawl uses description metadata.
+Search performs no cheap check, Judge, Clean, Safety or Focus stage. Where supported, returned bodies are retained as candidates. By default Tavily Search omits `include_raw_content` and Exa Search omits `contents.text`. Exa summaries retain the first highlight, then summary/title fallback; Firecrawl uses description metadata.
 
 URL records hold exactly URL, raw content, content, abstract and status. The six statuses are `need_fetch`, `need_judge`, `need_clean`, `need_safety`, `ready` and `unavailable`. Metadata-only Search admission starts at `need_fetch`; natural body candidates start at `need_judge`.
 
 CLI `url-fetch` and MCP `url_fetch` accept a valid HTTP(S) URL without prior Search. For example, `asg url-fetch https://www.iana.org/help/example-domains` works from an empty store. Each unknown URL adds an in-memory record at `need_fetch` with an empty abstract. If Search later finds the same normalized URL, its first valid abstract fills that field and preserves the Fetch state and body. Fetch may consume provider and LLM quota. Under the per-URL lock, Fetch rereads state, judges cached candidates, fetches a replacement if needed, cleans raw text when required and runs Safety on the final body.
+
+Fetch validates the map against every enabled candidate before cache lookup. It has no provider selector or refresh guarantee. The cache stays keyed by normalized URL. A cached candidate, ready body or unavailable record can avoid all provider calls. Concurrent requests with the same normalized URL and normalized focus (trimmed, blank treated as absent) share one execution. Only the leader's options apply. Different focuses can reuse a body. Retries retain the same fields, and a different fallback provider uses its own settings.
 
 Provider exhaustion without usable content or a Safety rejection can return a successful unavailable response. An `unavailable` record has no TTL. With no enabled Fetch provider, a direct Fetch returns `no_url_fetch_providers`. If every provider pipeline fails during execution, it returns `all_providers_failed`. Execution failures leave the last completed state available for retry. A plain Fetch reuses a `ready` body and its Safety result. The optional focus produces a request-specific summary. Restarting clears all URL state, and the same URL can be fetched directly again.
 

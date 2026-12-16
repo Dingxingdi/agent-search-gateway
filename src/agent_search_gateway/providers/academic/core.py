@@ -7,9 +7,17 @@ from collections.abc import Mapping
 
 from ...academic.normalization import normalize_core_id
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ..contracts import PaperSearchHit
+from ..http import validate_query_params
 from ..response import ResponseContext
 from .common import (
+    SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
     as_mapping,
@@ -31,6 +39,11 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 
 class CoreProvider:
     name = "core"
+    search_policy = OperationPolicy(
+        defaults={"limit": 10, "offset": 0},
+        protected=(("q",), ("fields",), *SEARCH_RESPONSE_CONTROLS),
+        query_paths=((),),
+    )
 
     def __init__(
         self,
@@ -43,13 +56,25 @@ class CoreProvider:
         self._api_url = api_url
         self._credential = api_key
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
+    def _search_params(self, query: str, options: PreparedOptions) -> tuple[str, dict[str, object]]:
+        params = compose_parameters({"q": query}, options.values)
+        return join_url(self._api_url, "search/works/"), params
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_query_params(*self._search_params(target, options))
+
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
+        url, params = self._search_params(query, options)
         payload = await self._executor.request_json(
             "GET",
-            join_url(self._api_url, "search/works/"),
+            url,
             stage="paper_search",
             headers=self._request_headers(),
-            params={"q": query, "limit": 10, "offset": 0},
+            params=params,
+            private_options=options.private,
             response_diagnostics=_response_diagnostics,
         )
         envelope = as_mapping(payload)

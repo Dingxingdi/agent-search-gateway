@@ -20,6 +20,7 @@ from .models import (
     SuccessResponse,
     URLFetchRequest,
 )
+from .provider_options import OptionError, OptionsMap, strict_json_loads, validate_options_map
 
 DecodedRequest: TypeAlias = Request | ErrorResponse
 RequestParser = Callable[[Mapping[str, object]], Request]
@@ -46,39 +47,49 @@ def _optional_string(payload: Mapping[str, object], key: str) -> str | None:
     return value
 
 
+def _options(payload: Mapping[str, object]) -> OptionsMap:
+    return validate_options_map(payload["options"]) if "options" in payload else {}
+
+
 def _parse_keyword(payload: Mapping[str, object]) -> Request:
-    if not {"type", "query"} <= set(payload) <= {"type", "query", "provider"}:
+    if not {"type", "query"} <= set(payload) <= {"type", "query", "provider", "options"}:
         raise ValueError("request fields do not match schema")
     query = payload["query"]
     if not isinstance(query, str):
         raise ValueError("query must be a string")
-    return KeywordSearchRequest(query, provider=_optional_string(payload, "provider"))
+    return KeywordSearchRequest(
+        query, provider=_optional_string(payload, "provider"), options=_options(payload)
+    )
 
 
 def _parse_paper(payload: Mapping[str, object]) -> Request:
-    if not {"type", "query"} <= set(payload) <= {"type", "query", "provider"}:
+    if not {"type", "query"} <= set(payload) <= {"type", "query", "provider", "options"}:
         raise ValueError("request fields do not match schema")
     query = payload["query"]
     if not isinstance(query, str):
         raise ValueError("query must be a string")
-    return PaperSearchRequest(query, provider=_optional_string(payload, "provider"))
+    return PaperSearchRequest(
+        query, provider=_optional_string(payload, "provider"), options=_options(payload)
+    )
 
 
 def _parse_llm(payload: Mapping[str, object]) -> Request:
-    if not {"type", "prompt"} <= set(payload) <= {"type", "prompt", "scope", "provider", "model"}:
+    allowed = {"type", "prompt", "scope", "provider", "model", "options"}
+    if not {"type", "prompt"} <= set(payload) <= allowed:
         raise ValueError("request fields do not match schema")
     prompt = payload["prompt"]
     if not isinstance(prompt, str):
         raise ValueError("prompt must be a string")
     provider = _optional_string(payload, "provider")
     model = _optional_string(payload, "model")
+    options = _options(payload)
     scope = payload.get("scope", "web")
     if scope == "web":
-        return LLMSearchRequest(prompt, "web", provider=provider, model=model)
+        return LLMSearchRequest(prompt, "web", provider=provider, model=model, options=options)
     if scope == "paper":
-        return LLMSearchRequest(prompt, "paper", provider=provider, model=model)
+        return LLMSearchRequest(prompt, "paper", provider=provider, model=model, options=options)
     if scope == "all":
-        return LLMSearchRequest(prompt, "all", provider=provider, model=model)
+        return LLMSearchRequest(prompt, "all", provider=provider, model=model, options=options)
     raise ValueError("scope must be web, paper, or all")
 
 
@@ -101,14 +112,15 @@ def _parse_agent(payload: Mapping[str, object]) -> Request:
 
 
 def _parse_fetch(payload: Mapping[str, object]) -> Request:
-    _require_exact_keys(payload, {"type", "url", "focus"})
+    if not {"type", "url", "focus"} <= set(payload) <= {"type", "url", "focus", "options"}:
+        raise ValueError("request fields do not match schema")
     url = payload["url"]
     focus = payload["focus"]
     if not isinstance(url, str):
         raise ValueError("url must be a string")
     if focus is not None and not isinstance(focus, str):
         raise ValueError("focus must be a string or null")
-    return URLFetchRequest(url, focus)
+    return URLFetchRequest(url, focus, options=_options(payload))
 
 
 def _parse_shutdown(payload: Mapping[str, object]) -> Request:
@@ -129,8 +141,8 @@ _REQUEST_PARSERS: dict[str, RequestParser] = {
 def decode_request_frame(frame: bytes) -> DecodedRequest:
     try:
         text = frame.decode("utf-8")
-        payload = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = strict_json_loads(text)
+    except (UnicodeDecodeError, OptionError):
         return _bad_request("Request must be valid UTF-8 JSON")
     if not isinstance(payload, dict):
         return _bad_request("Request must be a JSON object")
@@ -202,13 +214,15 @@ def _request_payload(request: Request) -> dict[str, object]:
         if request.scope != "web":
             payload["scope"] = request.scope
     elif isinstance(request, URLFetchRequest):
-        return {"type": "url_fetch", "url": request.url, "focus": request.focus}
+        payload = {"type": "url_fetch", "url": request.url, "focus": request.focus}
     else:
         return {"type": "shutdown"}
-    if request.provider is not None:
+    if not isinstance(request, URLFetchRequest) and request.provider is not None:
         payload["provider"] = request.provider
     if isinstance(request, (LLMSearchRequest, AgentSearchRequest)) and request.model is not None:
         payload["model"] = request.model
+    if not isinstance(request, AgentSearchRequest) and request.options:
+        payload["options"] = request.options
     return payload
 
 

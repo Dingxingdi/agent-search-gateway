@@ -42,17 +42,10 @@ def test_default_academic_registry_has_exact_order_factories_and_requirements() 
         ("required", "none"),
         ("required", "none"),
     ]
-    assert registrations[0].allowed_config_keys == frozenset(
-        {"api_url", "query_fields", "max_results", "sort_by", "sort_order"}
-    )
+    assert registrations[0].allowed_config_keys == frozenset({"api_url", "query_fields"})
+    assert set(registrations[0].operation_policies) == {"search"}
     assert all(item.allowed_config_keys == frozenset({"api_url"}) for item in registrations[1:])
     assert all(item.credential_option_keys == frozenset({"api_url"}) for item in registrations)
-    assert registrations[0].allowed_config_keys - registrations[0].credential_option_keys == {
-        "query_fields",
-        "max_results",
-        "sort_by",
-        "sort_order",
-    }
 
 
 def test_default_oa_registry_registers_unpaywall_with_required_contact() -> None:

@@ -5,9 +5,10 @@ import asyncio
 import os
 import signal
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Protocol, TextIO
+from typing import Any, Never, Protocol, TextIO
 
 from . import __version__
 from .daemon import ForegroundDaemon
@@ -28,6 +29,7 @@ from .models import (
 from .observability import DebugLoggingSession, configure_debug_logging
 from .paths import RuntimePaths
 from .protocol import send_request
+from .provider_options import OptionError, OptionsMap, normalize_options, strict_json_loads
 from .status import run_status
 from .url_normalization import normalize_url
 
@@ -48,8 +50,57 @@ DoctorRunner = Callable[..., Awaitable[DoctorReport]]
 StatusRunner = Callable[..., Awaitable[int]]
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    # The root and child parsers can both report errors for the same invocation.
+    _redact = ContextVar("redact_options", default=False)
+
+    def parse_args(self, args: Sequence[str] | None = None, namespace: Any = None) -> Any:
+        argv = sys.argv[1:] if args is None else list(args)
+        redact = False
+        for index, arg in enumerate(argv):
+            name = arg.partition("=")[0]
+            if name.startswith("--options"):
+                redact = True
+            elif name.startswith("--o") and "--options".startswith(name):
+                if "--" not in argv[:index]:
+                    self.error("Use the full --options flag.")
+                redact = True
+
+        # argparse skips optional focus when a flag separates it from the URL.
+        if len(argv) >= 4 and argv[0] == "url-fetch" and not argv[1].startswith("-"):
+            url, flag = argv[1:3]
+            if flag == "--options":
+                argv[1:4] = [flag, argv[3], url]
+            elif flag.startswith("--options="):
+                argv[1:3] = [flag, url]
+
+        token = self._redact.set(redact)
+        try:
+            return super().parse_args(argv, namespace)
+        finally:
+            self._redact.reset(token)
+
+    def error(self, message: str) -> Never:
+        if self._redact.get():
+            message = "Invalid arguments. See --help for usage."
+        super().error(message)
+
+
+class _OptionsOnce(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if namespace.options is not None:
+            parser.error("--options may only be supplied once")
+        namespace.options = values
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agent-search-gateway")
+    parser = _ArgumentParser(prog="agent-search-gateway")
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
     start = subparsers.add_parser("start")
@@ -87,6 +138,22 @@ def build_parser() -> argparse.ArgumentParser:
     fetch = subparsers.add_parser("url-fetch")
     fetch.add_argument("url")
     fetch.add_argument("focus", nargs="?")
+    for command in (keyword, paper, llm, fetch):
+        syntax = (
+            "Fetch accepts a map only."
+            if command is fetch
+            else """With --provider alias, you can also use '{"field":1}'."""
+        )
+        command.add_argument(
+            "--options",
+            metavar="JSON",
+            action=_OptionsOnce,
+            help=(
+                """Native options by exact alias in one JSON map, e.g. '{"alias":{"field":1}}'. """
+                f"The map does not select providers. {syntax} "
+                "Never include secrets. Arguments may appear in shell history and process listings."
+            ),
+        )
     return parser
 
 
@@ -99,28 +166,38 @@ def _normalize_selector(value: str | None, label: str) -> str | None:
     return value
 
 
+def _parse_options(text: str | None, provider: str | None) -> OptionsMap:
+    if text is None:
+        return {}
+    try:
+        return normalize_options(provider, strict_json_loads(text))
+    except OptionError as exc:
+        raise InputFailure(ErrorCode.BAD_REQUEST, f"Invalid --options: {exc}") from None
+
+
 def _request_from_args(args: argparse.Namespace) -> Request:
     if args.command == "stop":
         return ShutdownRequest()
-    if args.command == "keyword-search":
+    if args.command in ("keyword-search", "paper-search"):
         query = args.query.strip()
         if not query:
             raise InputFailure(ErrorCode.EMPTY_QUERY, "Query must not be empty")
-        return KeywordSearchRequest(query, provider=_normalize_selector(args.provider, "Provider"))
-    if args.command == "paper-search":
-        query = args.query.strip()
-        if not query:
-            raise InputFailure(ErrorCode.EMPTY_QUERY, "Query must not be empty")
-        return PaperSearchRequest(query, provider=_normalize_selector(args.provider, "Provider"))
+        provider = _normalize_selector(args.provider, "Provider")
+        options = _parse_options(args.options, provider)
+        if args.command == "keyword-search":
+            return KeywordSearchRequest(query, provider=provider, options=options)
+        return PaperSearchRequest(query, provider=provider, options=options)
     if args.command == "llm-search":
         prompt = args.prompt.strip()
         if not prompt:
             raise InputFailure(ErrorCode.EMPTY_QUERY, "Prompt must not be empty")
+        provider = _normalize_selector(args.provider, "Provider")
         return LLMSearchRequest(
             prompt,
             args.scope,
-            provider=_normalize_selector(args.provider, "Provider"),
+            provider=provider,
             model=_normalize_selector(args.model, "Model"),
+            options=_parse_options(args.options, provider),
         )
     if args.command == "agent-search":
         prompt = args.prompt.strip()
@@ -135,7 +212,7 @@ def _request_from_args(args: argparse.Namespace) -> Request:
     if args.command == "url-fetch":
         url = normalize_url(args.url)
         focus = args.focus.strip() if args.focus is not None and args.focus.strip() else None
-        return URLFetchRequest(str(url), focus)
+        return URLFetchRequest(str(url), focus, options=_parse_options(args.options, None))
     raise InputFailure(ErrorCode.BAD_REQUEST, "Unknown command")
 
 

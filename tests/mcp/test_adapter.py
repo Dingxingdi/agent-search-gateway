@@ -27,6 +27,7 @@ from agent_search_gateway.models import (
 )
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import decode_request_frame, encode_response
+from agent_search_gateway.provider_options import OptionError
 from tests.mcp._support import RecordingClient, unix_peer
 
 
@@ -75,6 +76,19 @@ async def test_query_request_mapping(
     await assert_request(
         search("  two words\t", **selectors), paths, client, request_type("two words", provider)
     )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [None, {"P": None}, {"P": {"n": float("inf")}}, {"P": {3: "private-marker"}}],
+)
+async def test_invalid_materialized_options_never_reach_socket(
+    adapter: GatewayAdapter, client: RecordingClient, invalid: object
+) -> None:
+    with pytest.raises(OptionError) as caught:
+        await adapter.keyword_search("q", provider=" P ", options=invalid)
+    assert client.calls == []
+    assert "private-marker" not in str(caught.value)
 
 
 class PromptOptions(TypedDict, total=False):
@@ -224,7 +238,7 @@ async def test_fetch_text(paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, 
 
 _PRIVATE_DETAIL = "/fixture/private token=fixture-secret"
 _GUIDANCE = {
-    ErrorCode.BAD_REQUEST: "request",
+    ErrorCode.BAD_REQUEST: "selectors, scope and options",
     ErrorCode.EMPTY_QUERY: "query",
     ErrorCode.INVALID_URL: "url",
     ErrorCode.URL_NOT_ADMITTED: "search",

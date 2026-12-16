@@ -5,17 +5,25 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
     failure,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
     require_list,
     require_object,
     selected_error_fields,
@@ -33,6 +41,15 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 class LinkupAdapter:
+    search_policy = OperationPolicy(
+        defaults={"depth": "standard"},
+        protected=(("q",), ("query",), ("queries",), ("outputType",), *OUT_OF_BAND_ACTIONS),
+    )
+    fetch_policy = OperationPolicy(
+        defaults={"extractImages": False},
+        protected=(("url",), ("urls",), ("includeRawContent",), *OUT_OF_BAND_ACTIONS),
+    )
+
     def __init__(
         self,
         *,
@@ -50,14 +67,20 @@ class LinkupAdapter:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._secret.reveal()}"}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
-            json_body={"q": query, "depth": "standard", "outputType": "searchResults"},
+            json_body=compose_parameters(
+                {"q": query, "outputType": "searchResults"}, options.values
+            ),
+            private_options=options.private,
         )
         root = require_object(payload, self.name, "search", "response")
         results = require_list(root.get("results"), self.name, "search", "results")
@@ -93,20 +116,23 @@ class LinkupAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/fetch"),
             stage="fetch",
             response_diagnostics=self._fetch_response_diagnostics,
             headers=self._headers,
-            json_body={
-                "url": str(url),
-                "includeRawContent": True,
-                "extractImages": False,
-            },
+            json_body=compose_parameters(
+                {"url": str(url), "includeRawContent": True}, options.values
+            ),
+            private_options=options.private,
         )
-        return self._parse_fetch(payload)
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_fetch(payload)
 
     def _fetch_response_diagnostics(
         self, response: ResponseContext[object]

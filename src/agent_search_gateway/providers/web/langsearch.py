@@ -5,16 +5,24 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ..contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
     failure,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
     require_list,
     require_object,
     selected_error_fields,
@@ -58,6 +66,11 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 class LangSearchAdapter:
+    search_policy = OperationPolicy(
+        defaults={"count": 10},
+        protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS),
+    )
+
     def __init__(
         self,
         *,
@@ -71,15 +84,23 @@ class LangSearchAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/web-search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers={"Authorization": f"Bearer {self._secret.reveal()}"},
-            json_body={"query": query, "count": 10},
+            json_body=compose_parameters({"query": query}, options.values),
+            private_options=options.private,
         )
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_search(payload)
+
+    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
         root = require_object(payload, self.name, "search", "response")
         code = root.get("code")
         if not _is_success_code(code):

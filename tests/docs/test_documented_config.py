@@ -27,6 +27,7 @@ from agent_search_gateway.providers.academic.defaults import (
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.provider_option_cases import PARALLEL_EXAMPLE_FETCH, PARALLEL_EXAMPLE_SEARCH
 
 _ROOT = Path(__file__).parents[2]
 
@@ -568,6 +569,145 @@ def test_request_selectors_are_documented_in_public_policy_and_changelog() -> No
         assert command in public and command in changelog
 
 
+def test_provider_option_migration_and_examples_match_runtime() -> None:
+    from agent_search_gateway.cli import _request_from_args
+    from agent_search_gateway.models import (
+        KeywordSearchRequest,
+        LLMSearchRequest,
+        PaperSearchRequest,
+        URLFetchRequest,
+    )
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    _check_provider_option_migration(readme)
+    section = readme.split("## Provider options\n", 1)[1].split("\n## ", 1)[0]
+    _check_provider_option_defaults(section)
+
+    parser = build_parser()
+    commands = re.findall(r"^asg (.+)$", section, re.M)
+    assert [_request_from_args(parser.parse_args(shlex.split(line))) for line in commands] == [
+        KeywordSearchRequest(
+            "retrieval",
+            provider="parallel",
+            options={
+                "parallel": {
+                    "objective": "Find benchmark reports",
+                    "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
+                }
+            },
+        ),
+        KeywordSearchRequest(
+            "retrieval", options={"parallel": {"mode": "fast"}, "tavily": {"max_results": 5}}
+        ),
+        PaperSearchRequest(
+            "retrieval",
+            provider="semantic_scholar",
+            options={"semantic_scholar": {"year": "2024-2025", "limit": 5}},
+        ),
+        LLMSearchRequest(
+            "retrieval",
+            "web",
+            model="gpt-4o-mini",
+            options={"openai_main": {"temperature": 0.2}},
+        ),
+        URLFetchRequest("https://example.org/", options={"firecrawl": {"parsers": ["pdf"]}}),
+    ]
+
+
+def _check_provider_option_migration(readme: str) -> None:
+    heading = "### Provider options migration"
+    assert heading in readme
+    migration = readme.split(heading, 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\| `([\w.]+)` \| `(\w+)` \| `([\w.]+)` \|", migration, re.M)
+    assert rows == [
+        ("web_providers.parallel", "mode", "extra_body.search.mode"),
+        (
+            "web_providers.parallel",
+            "search_fetch_policy",
+            "extra_body.search.advanced_settings.fetch_policy",
+        ),
+        (
+            "web_providers.parallel",
+            "extract_fetch_policy",
+            "extra_body.fetch.advanced_settings.fetch_policy",
+        ),
+        ("web_providers.firecrawl", "search_limit", "extra_body.search.limit"),
+        ("web_providers.firecrawl", "search_highlights", "extra_body.search.highlights"),
+        ("web_providers.firecrawl", "scrape_formats", "extra_body.fetch.formats"),
+        ("web_providers.firecrawl", "scrape_parsers", "extra_body.fetch.parsers"),
+        ("web_providers.open_websearch", "engines", "extra_body.search.engines"),
+        ("academic_providers.arxiv", "max_results", "extra_body.search.max_results"),
+        ("academic_providers.arxiv", "sort_by", "extra_body.search.sortBy"),
+        ("academic_providers.arxiv", "sort_order", "extra_body.search.sortOrder"),
+    ]
+    changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    unreleased = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
+    assert "breaking" in unreleased.lower() and "README.md#provider-options-migration" in unreleased
+
+
+def _check_provider_option_defaults(section: str) -> None:
+    blocks = re.findall(r"```toml\n(.*?)```", section, re.S)
+    assert len(blocks) == 1
+    data = tomllib.loads(blocks[0])
+    sample = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    data["llm_providers"] = sample["llm_providers"]
+    for group, name in (
+        ("web_providers", "parallel"),
+        ("academic_providers", "semantic_scholar"),
+        ("oa_resolvers", "unpaywall"),
+    ):
+        data[group][name] = sample[group][name] | data[group][name]
+    resolver = data["oa_resolvers"]["unpaywall"]
+    resolver["enabled"] = True
+    resolver["credentials"][0]["contact_email_env"] = "DOCS_CONTACT_EMAIL"
+    free = tomllib.loads((_ROOT / "config.youcom-free.fragment.toml").read_text(encoding="utf-8"))
+    data["web_providers"].update(free["web_providers"])
+
+    config = resolve_config(
+        data,
+        build_default_registry(),
+        _stub_environment(data),
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+    web = {p.name: p for p in config.web.providers}
+    assert web["youcom"].credentials[0].api_key is None
+    assert web["parallel"].extra_body["search"] == {
+        "mode": "turbo",
+        "advanced_settings": {"fetch_policy": {"max_age_seconds": 3600, "timeout_seconds": 15}},
+    }
+    assert config.academic.providers[0].extra_body["search"] == {"limit": 20}
+    assert config.oa_resolver and config.oa_resolver.extra_body == {"resolve": {}}
+    assert config.llm.search_invocations[0].extra_body == {"temperature": 0.3}
+    assert config.llm.public_pool.invocations[0].extra_body == {"temperature": 0}
+
+
+def test_updated_provider_tables_in_readme_resolve() -> None:
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    examples = re.findall(r"^```toml\n(.*?)^```", readme, re.S | re.M)
+    sample = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    data = {name: sample[name] for name in ("llm_providers", "fetch_llm")}
+    for header in ("[web_providers.open_websearch]", "[academic_providers.arxiv]"):
+        (block,) = (example for example in examples if header in example)
+        data.update(tomllib.loads(block))
+    data["web_providers"]["open_websearch"]["enable_search"] = True
+    resolved = resolve_config(
+        data,
+        build_default_registry(),
+        _stub_environment(data),
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+    assert resolved.web.providers[0].extra_body == {"search": {"engines": ["bing", "duckduckgo"]}}
+    arxiv = next(p for p in resolved.academic.providers if p.name == "arxiv")
+    assert arxiv.options["query_fields"] == ("ti", "abs")
+    assert arxiv.extra_body["search"] == {
+        "max_results": 10,
+        "sortBy": "relevance",
+        "sortOrder": "descending",
+    }
+
+
 def _stub_environment(data: dict[str, object]) -> dict[str, str]:
     names: set[str] = set()
 
@@ -610,22 +750,13 @@ async def test_example_http_options_reach_runtime_requests(
     assert firecrawl["use_proxy"] is True
     assert zhihu["use_proxy"] is False
     assert arxiv["use_proxy"] is unpaywall["use_proxy"] is chat["use_proxy"] is True
-    assert {
-        key: firecrawl[key]
-        for key in ("search_limit", "search_highlights", "scrape_formats", "scrape_parsers")
-    } == {
-        "search_limit": 10,
-        "search_highlights": True,
-        "scrape_formats": ["markdown"],
-        "scrape_parsers": [],
+    assert firecrawl["extra_body"] == {
+        "search": {"limit": 10, "highlights": True},
+        "fetch": {"formats": ["markdown"], "parsers": []},
     }
-    assert {
-        key: arxiv[key] for key in ("query_fields", "max_results", "sort_by", "sort_order")
-    } == {
-        "query_fields": ["ti", "abs"],
-        "max_results": 10,
-        "sort_by": "relevance",
-        "sort_order": "descending",
+    assert arxiv["query_fields"] == ["ti", "abs"]
+    assert arxiv["extra_body"] == {
+        "search": {"max_results": 10, "sortBy": "relevance", "sortOrder": "descending"}
     }
     # Retain the example's policies; only one arXiv request is made per case.
     data["web_providers"] = {"firecrawl": firecrawl, "zhihu": zhihu}
@@ -636,18 +767,16 @@ async def test_example_http_options_reach_runtime_requests(
         for table in (firecrawl, arxiv, unpaywall, chat):
             table["use_proxy"] = False
         zhihu["use_proxy"] = True
-        firecrawl.update(
-            search_limit=7,
-            search_highlights=False,
-            scrape_formats=["rawHtml", "markdown"],
-            scrape_parsers=["pdf", "image"],
-        )
-        arxiv.update(
-            query_fields=["abs"],
-            max_results=8,
-            sort_by="lastUpdatedDate",
-            sort_order="ascending",
-        )
+        firecrawl["extra_body"] = {
+            "search": {"limit": 7, "highlights": False},
+            "fetch": {"formats": ["rawHtml", "markdown"], "parsers": ["pdf", "image"]},
+        }
+        arxiv["query_fields"] = ["abs"]
+        arxiv["extra_body"]["search"] = {
+            "max_results": 8,
+            "sortBy": "lastUpdatedDate",
+            "sortOrder": "ascending",
+        }
     config = resolve_config(
         data,
         build_default_registry(),
@@ -748,6 +877,44 @@ async def test_example_http_options_reach_runtime_requests(
     assert json.loads(by_path["/v1/chat/completions"].content)["model"] == "example-model"
 
 
+async def test_migrated_parallel_example_preserves_search_and_extract(tmp_path: Path) -> None:
+    data = load_toml(_ROOT / "config.example.toml")
+    web = data["web_providers"]
+    assert isinstance(web, dict)
+    data["web_providers"] = {"parallel": web["parallel"]}
+    config = resolve_config(data, build_default_registry(), _stub_environment(data))
+    requests: list[httpx.Request] = []
+    fixtures = _ROOT / "tests/fixtures/providers/parallel"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        filename = {"/v1/search": "search.json", "/v1/extract": "extract.json"}[request.url.path]
+        return httpx.Response(200, content=(fixtures / filename).read_bytes())
+
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        [search] = runtime.web_search_providers
+        [fetch] = runtime.web_fetch_providers
+        [hit] = await search.search("hello world")
+        result = await fetch.fetch(normalize_url(hit.url))
+        assert result.content == "# Parallel page\n\nFull page content."
+    finally:
+        await runtime.aclose()
+    assert [str(request.url) for request in requests] == [
+        "https://api.parallel.ai/v1/search",
+        "https://api.parallel.ai/v1/extract",
+    ]
+    assert all(request.method == "POST" for request in requests)
+    assert [json.loads(request.content) for request in requests] == [
+        PARALLEL_EXAMPLE_SEARCH,
+        PARALLEL_EXAMPLE_FETCH,
+    ]
+
+
 def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_help() -> None:
     config_path = _ROOT / "config.example.toml"
     readme_path = _ROOT / "README.md"
@@ -775,20 +942,9 @@ def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_he
     parallel = next(item for item in resolved.web.providers if item.name == "parallel")
     assert parallel.enable_search is True
     assert parallel.enable_fetch is True
-    assert dict(parallel.credentials[0].options) == {
-        "api_url": "https://api.parallel.ai",
-        "mode": "turbo",
-        "search_fetch_policy": {
-            "max_age_seconds": 3600,
-            "timeout_seconds": 15,
-            "disable_cache_fallback": False,
-        },
-        "extract_fetch_policy": {
-            "max_age_seconds": 600,
-            "timeout_seconds": 30,
-            "disable_cache_fallback": True,
-        },
-    }
+    assert parallel.options == {}
+    assert dict(parallel.credentials[0].options) == {"api_url": "https://api.parallel.ai"}
+    assert set(parallel.extra_body) == {"search", "fetch"}
 
     readme = readme_path.read_text(encoding="utf-8")
     documented = set(
@@ -1329,11 +1485,12 @@ async def test_open_websearch_example_has_explicit_multi_engine_list(
         "juejin",
         "hackernews",
     ]
-    assert table["engines"] == engines
+    assert "engines" not in table
+    assert table["extra_body"] == {"search": {"engines": engines}}
     assert len(engines) == len(set(engines))
     assert table["enable_search"] is False and table["enable_fetch"] is False
     if not explicit:
-        table.pop("engines")
+        table["extra_body"]["search"].pop("engines")
     table["enable_search"] = True
     data["web_providers"] = {"open_websearch": table}
     resolved = resolve_config(data, build_default_registry(), _stub_environment(data))

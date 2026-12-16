@@ -25,6 +25,34 @@ from agent_search_gateway.models import (
 )
 from agent_search_gateway.observability import DebugLoggingSession
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.runtime import Runtime
+from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
+
+
+@pytest.mark.parametrize("migration", MIGRATIONS, ids=lambda row: row.legacy)
+@pytest.mark.parametrize("variant", ["alone", "equal", "conflict", "disabled"])
+async def test_start_rejects_removed_provider_option_before_runtime(
+    tmp_path: Path, migration: MigrationCase, variant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+    original = migration.toml(variant)
+    paths.config_file.write_bytes(original)
+    stdout, stderr = StringIO(), StringIO()
+
+    def unexpected_build(*args: object, **kwargs: object) -> None:
+        pytest.fail("Invalid config reached Runtime assembly")
+
+    monkeypatch.setattr(Runtime, "build", unexpected_build)
+    code = await run_command(
+        build_parser().parse_args(["start"]), paths, stdout=stdout, stderr=stderr
+    )
+
+    assert code == 1
+    assert stdout.getvalue() == ""
+    assert stderr.getvalue() == migration.hint + "\n"
+    assert paths.config_file.read_bytes() == original
+    assert not paths.socket_file.exists()
 
 
 @pytest.mark.parametrize("flag", ["--version", "-v"])
@@ -103,6 +131,262 @@ async def _invoke_selector_cli(
         build_parser().parse_args(argv), paths, client=client, stdout=stdout, stderr=stderr
     )
     return code, stdout.getvalue(), stderr.getvalue(), calls
+
+
+async def test_options_shorthand_sends_one_canonical_map(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        build_parser().parse_args(["keyword-search", "--help"])
+    assert caught.value.code == 0
+    assert "--options JSON" in capsys.readouterr().out
+
+    argv = ["keyword-search", " retrieval ", "--provider", " parallel "]
+    expected = KeywordSearchRequest(
+        "retrieval", provider="parallel", options={"parallel": {"objective": "Find reports"}}
+    )
+    for value in ('{"objective":"Find reports"}', '{"parallel":{"objective":"Find reports"}}'):
+        assert await _invoke_selector_cli(tmp_path, [*argv, "--options", value]) == (
+            0,
+            "/tmp/result.jsonl\n",
+            "",
+            [expected],
+        )
+
+
+@pytest.mark.parametrize(
+    ("argv", "raw", "expected"),
+    [
+        (
+            ["paper-search", " topic ", "--provider", " semantic_scholar "],
+            '{"limit":5}',
+            PaperSearchRequest(
+                "topic", provider="semantic_scholar", options={"semantic_scholar": {"limit": 5}}
+            ),
+        ),
+        (
+            ["llm-search", " topic ", "--scope", "paper", "--model", " Model "],
+            '{"Main":{"temperature":0.2}}',
+            LLMSearchRequest(
+                "topic", "paper", model="Model", options={"Main": {"temperature": 0.2}}
+            ),
+        ),
+        (
+            ["llm-search", "topic", "--provider", " Main "],
+            '{"Main":{"Main":{"native":true}}}',
+            LLMSearchRequest(
+                "topic", provider="Main", options={"Main": {"Main": {"native": True}}}
+            ),
+        ),
+        (
+            ["url-fetch", " https://EXAMPLE.com/a ", " focus "],
+            '{"firecrawl":{"parsers":["pdf"]}}',
+            URLFetchRequest(
+                "https://example.com/a", "focus", options={"firecrawl": {"parsers": ["pdf"]}}
+            ),
+        ),
+        (
+            ["keyword-search", "topic"],
+            '{"parallel":{"mode":"fast"},"tavily":{"max_results":5}}',
+            KeywordSearchRequest(
+                "topic", options={"parallel": {"mode": "fast"}, "tavily": {"max_results": 5}}
+            ),
+        ),
+        (
+            ["keyword-search", "topic"],
+            '{"parallel":{}}',
+            KeywordSearchRequest("topic", options={"parallel": {}}),
+        ),
+        (
+            ["keyword-search", "topic", "--provider", "parallel"],
+            '{"settings":{"native":true}}',
+            KeywordSearchRequest(
+                "topic", provider="parallel", options={"parallel": {"settings": {"native": True}}}
+            ),
+        ),
+    ],
+    ids=["paper", "model", "wrapped", "focus", "multiple", "single", "nested"],
+)
+async def test_options_preserve_selection_and_positionals(
+    tmp_path: Path, argv: list[str], raw: str, expected: Request
+) -> None:
+    assert await _invoke_selector_cli(tmp_path, [*argv, f"--options={raw}"]) == (
+        0,
+        "/tmp/result.jsonl\n",
+        "",
+        [expected],
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "focus"),
+    [
+        (["--options", '{"firecrawl":{}}', " focus "], "focus"),
+        (['--options={"firecrawl":{}}', " focus "], "focus"),
+        (["--options", '{"firecrawl":{}}'], None),
+        (["--options", '{"firecrawl":{}}', "--", "--options=literal"], "--options=literal"),
+    ],
+)
+async def test_fetch_options_after_url(
+    tmp_path: Path, arguments: list[str], focus: str | None
+) -> None:
+    url = "https://example.com/a"
+    assert await _invoke_selector_cli(tmp_path, ["url-fetch", url, *arguments]) == (
+        0,
+        "/tmp/result.jsonl\n",
+        "",
+        [URLFetchRequest(url, focus, options={"firecrawl": {}})],
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["keyword-search", "query", "--options", "{}", "--options=private-marker"],
+        ["llm-search", "prompt", "--options=private-marker", "--options", "{}"],
+        ["url-fetch", "https://example.com", "--options"],
+        ["url-fetch", "https://example.com", "--options={}", "focus", "--options=private-marker"],
+        ["url-fetch", "https://example.com", "--options={}", "focus", "private-marker"],
+        ["paper-search", "query", "--opt=private-marker"],
+        ["keyword-search", "query", "--o", "private-marker"],
+        ["agent-search", "--option", "private-marker", "prompt"],
+        ["--opt=private-marker", "doctor"],
+        ["status", "--options-private-marker"],
+        ["stop", "--", "--options", "private-marker"],
+        ["agent-search", "--options", "private-marker", "prompt"],
+        ["agent-search", "prompt", "--options=private-marker"],
+        ["start", "--options", "private-marker"],
+        ["stop", "--options=private-marker"],
+        ["doctor", "--options", "private-marker"],
+        ["status", "--options=private-marker"],
+        ["--options", "private-marker", "paper-search", "query"],
+        ["keyword-search", "query", "--options", "{}", "private-marker"],
+        ["llm-search", "q", "--options", "{}", "--scope", "private-marker"],
+    ],
+    ids=[
+        "repeat",
+        "repeat-first-attached",
+        "missing",
+        "fetch-repeat",
+        "fetch-extra",
+        "abbreviation",
+        "shortest-prefix",
+        "agent-prefix",
+        "global-prefix",
+        "malformed-flag",
+        "after-separator",
+        "agent-positional",
+        "agent-attached",
+        "start",
+        "stop",
+        "doctor",
+        "status",
+        "global",
+        "extra",
+        "scope",
+    ],
+)
+def test_options_usage_is_safe(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        build_parser().parse_args(argv)
+    captured = capsys.readouterr()
+    assert caught.value.code == 2
+    assert captured.out == ""
+    assert "usage:" in captured.err
+    assert "private-marker" not in captured.err
+
+
+def test_parser_keeps_legacy_diagnostics_after_rejected_options(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = build_parser()
+    with pytest.raises(SystemExit) as caught:
+        parser.parse_args(["--options", "private-marker", "doctor"])
+    assert caught.value.code == 2
+    assert "private-marker" not in capsys.readouterr().err
+
+    for argv, detail in (
+        (["keyword-search"], "required: query"),
+        (["llm-search", "q", "--scope", "typo"], "invalid choice"),
+        (["status", "--json"], "unrecognized arguments: --json"),
+    ):
+        with pytest.raises(SystemExit) as caught:
+            parser.parse_args(argv)
+        assert caught.value.code == 2
+        assert detail in capsys.readouterr().err
+
+
+def test_parser_keeps_legacy_flag_abbreviations() -> None:
+    parser = build_parser()
+    for command in ("keyword-search", "paper-search"):
+        assert parser.parse_args([command, "q", "--prov", "p"]).provider == "p"
+    args = parser.parse_args(["llm-search", "q", "--prov=p", "--sc", "paper", "--mod", "m"])
+    assert (args.provider, args.scope, args.model) == ("p", "paper", "m")
+    assert parser.parse_args(["keyword-search", "--", "--opt"]).query == "--opt"
+
+
+def test_options_usage_is_safe_from_sys_argv(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.argv", ["asg", "status", "--options", "private-marker"])
+    with pytest.raises(SystemExit) as caught:
+        main()
+    assert caught.value.code == 2
+    assert "private-marker" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("argv", "raw"),
+    [
+        (["keyword-search", "q"], '{"private-marker":'),
+        (["keyword-search", "q"], r'{"a":{"private-marker":0,"\u0070rivate-marker":1}}'),
+        (["keyword-search", "q"], '{"a":{"private-marker":' + "[" * 32 + "]" * 32 + "}}"),
+        (["paper-search", "q"], r'{"a":{"private-marker":"\ud800"}}'),
+        (["paper-search", "q"], "null"),
+        (["url-fetch", "https://example.com"], '["private-marker"]'),
+        (["url-fetch", "https://example.com"], '{"objective":"private-marker"}'),
+        (["llm-search", "q", "--model", "m"], '{"private-marker":1}'),
+        (["llm-search", "q", "--provider", "a"], '{"a":"private-marker"}'),
+        (["llm-search", "q", "--provider", "a"], '{"a":{},"private-marker":{}}'),
+        (["keyword-search", "q", "--provider", "a"], '{"private-marker":1e999}'),
+    ],
+    ids=[
+        "syntax",
+        "duplicate",
+        "depth",
+        "surrogate",
+        "null",
+        "array",
+        "fetch-shorthand",
+        "model-shorthand",
+        "scalar-wrapper",
+        "mixed-wrapper",
+        "nonfinite",
+    ],
+)
+async def test_options_rejected_before_socket(tmp_path: Path, argv: list[str], raw: str) -> None:
+    code, stdout, stderr, calls = await _invoke_selector_cli(tmp_path, [*argv, "--options", raw])
+    assert (code, stdout, calls) == (1, "", [])
+    assert stderr.startswith("Invalid --options: ")
+    assert "private-marker" not in stderr
+
+
+@pytest.mark.parametrize("command", ["keyword-search", "paper-search", "llm-search", "url-fetch"])
+def test_options_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        build_parser().parse_args([command, "--help"])
+    assert caught.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "--options JSON" in help_text
+    assert '{"alias":{"field":1}}' in help_text
+    assert "does not select providers" in help_text
+    assert "secrets" in help_text
+    if command == "url-fetch":
+        assert "map only" in help_text
+        assert "--provider" not in help_text
+    else:
+        assert "--provider" in help_text
+        assert """use '{"field":1}'""" in help_text
 
 
 async def test_keyword_cli_forwards_trimmed_provider(tmp_path: Path) -> None:

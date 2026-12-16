@@ -7,6 +7,13 @@
 # All HTTP Web, academic, OA and LLM provider tables accept use_proxy (boolean, default true).
 # true honors HTTPX environment proxies/NO_PROXY; false connects directly with TLS verification.
 # Both modes keep SSL_CERT_FILE (preferred) / SSL_CERT_DIR CA settings. Restart after edits.
+#
+# See README.md#provider-options-migration before upgrading an existing configuration.
+# Put native defaults in extra_body.search or extra_body.fetch on the Web provider,
+# extra_body.search on academic providers, or extra_body.resolve on an OA resolver.
+# Keep LLM extra_body on each invocation. Never put secrets or credentials in options.
+# CLI --options and MCP options override individual fields for one call after selection.
+# OA and Fetch LLM settings are configuration only. Fetch may reuse cached content.
 [web_providers]
 # Optional fetch priority; unlisted enabled Fetch providers follow in declaration order.
 # fetch_order = ["jina", "firecrawl", "tavily"]
@@ -23,13 +30,17 @@ api_key_env = "TAVILY_API_KEY"
 
 [web_providers.firecrawl]
 use_proxy = true
-# Search returns metadata; only explicit Fetch requests page content.
-search_limit = 10
-search_highlights = true
-scrape_formats = ["markdown"]
-scrape_parsers = []
 enable_search = true
 enable_fetch = true
+
+# Search returns metadata. Only explicit Fetch requests page content.
+[web_providers.firecrawl.extra_body.search]
+limit = 10
+highlights = true
+
+[web_providers.firecrawl.extra_body.fetch]
+formats = ["markdown"]
+parsers = []
 
 [[web_providers.firecrawl.credentials]]
 # Authenticated Free Search and Scrape, each 10/min. Browser workers use a separate queue.
@@ -95,7 +106,6 @@ api_key_env = "TINYFISH_API_KEY"
 [web_providers.parallel]
 enable_search = true
 enable_fetch = true
-mode = "turbo"
 
 [[web_providers.parallel.credentials]]
 # Keyed Build API Search and Extract. Launch MCP has a different policy.
@@ -103,12 +113,15 @@ rate_limits = [{ requests = 600, period_seconds = 60 }]
 api_url = "https://api.parallel.ai"
 api_key_env = "PARALLEL_API_KEY"
 
-[web_providers.parallel.search_fetch_policy]
+[web_providers.parallel.extra_body.search]
+mode = "turbo"
+
+[web_providers.parallel.extra_body.search.advanced_settings.fetch_policy]
 max_age_seconds = 3600
 timeout_seconds = 15
 disable_cache_fallback = false
 
-[web_providers.parallel.extract_fetch_policy]
+[web_providers.parallel.extra_body.fetch.advanced_settings.fetch_policy]
 max_age_seconds = 600
 timeout_seconds = 30
 disable_cache_fallback = true
@@ -247,8 +260,10 @@ api_key_env = "KEENABLE_API_KEY"
 [web_providers.open_websearch]
 enable_search = false
 enable_fetch = false
-# User-editable example, not a built-in default or engine availability guarantee.
-# Omit engines to use the daemon's single default; explicit engines share limit=50.
+
+[web_providers.open_websearch.extra_body.search]
+# The daemon determines which engines are available.
+# Omit engines for the daemon default. With engines, limit defaults to 50 unless set here.
 engines = [
   "bing", "duckduckgo", "brave", "startpage", "baidu", "sogou",
   "exa", "keenable", "csdn", "juejin", "hackernews",
@@ -344,11 +359,13 @@ api_key_env = "DEEPSEEK_API_KEY"
 
 [academic_providers.arxiv]
 use_proxy = true
-query_fields = ["ti", "abs"]
-max_results = 10
-sort_by = "relevance"
-sort_order = "descending"
 enabled = true
+query_fields = ["ti", "abs"]
+
+[academic_providers.arxiv.extra_body.search]
+max_results = 10
+sortBy = "relevance"
+sortOrder = "descending"
 
 [[academic_providers.arxiv.credentials]]
 # Legacy API courtesy rules: one connection and three seconds between requests.

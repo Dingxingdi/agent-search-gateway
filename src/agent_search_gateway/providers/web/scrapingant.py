@@ -1,26 +1,47 @@
 """ScrapingAnt v2 Markdown fetch adapter."""
 
 from collections.abc import Mapping
-from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_encoded_query,
+)
 from ...providers.contracts import URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    PROXY_CONTROLS,
     JsonRequester,
     configured_string,
     endpoint,
     failure,
     non_empty_string,
+    parser_diagnostics,
+    query_url,
     require_object,
     selected_error_fields,
 )
 
 
 class ScrapingAntAdapter:
+    fetch_policy = OperationPolicy(
+        protected=(
+            ("x-api-key",),
+            ("js_snippet",),
+            ("jsSnippet",),
+            ("return_page_source",),
+            ("returnPageSource",),
+            *PROXY_CONTROLS,
+        ),
+        query_paths=((),),
+    )
+
     def __init__(
         self,
         *,
@@ -30,22 +51,32 @@ class ScrapingAntAdapter:
         http_executor: JsonRequester,
     ) -> None:
         self.name = name
-        self._api_url = configured_string(api_url, "api_url").rstrip("/")
+        self._api_url = configured_string(api_url, "api_url")
         self._secret = secret
         self._http = http_executor
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
-        request_url = (
-            f"{endpoint(self._api_url, '/v2/markdown')}?"
-            f"{urlencode({'url': str(url), 'x-api-key': self._secret.reveal()})}"
+    def _fetch_url(self, url: str, options: PreparedOptions) -> str:
+        parameters = compose_parameters(
+            {"url": str(url), "x-api-key": self._secret.reveal()}, options.values
         )
+        return query_url(endpoint(self._api_url, "/v2/markdown"), parameters)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._fetch_url(target, options))
+
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         payload = await self._http.request_json(
             "GET",
-            request_url,
+            self._fetch_url(url, options),
             stage="fetch",
+            private_options=options.private,
             response_diagnostics=self._fetch_response_diagnostics,
         )
-        return self._parse_fetch(payload)
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_fetch(payload)
 
     def _fetch_response_diagnostics(
         self, response: ResponseContext[object]

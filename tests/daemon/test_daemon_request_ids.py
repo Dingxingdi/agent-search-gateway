@@ -11,7 +11,9 @@ from agent_search_gateway.models import (
 )
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
+from agent_search_gateway.provider_options import OptionsMap
 from agent_search_gateway.request_ids import current_request_id
+from agent_search_gateway.runtime import OptionPrivacy
 
 
 class _RecordingSearch:
@@ -19,7 +21,12 @@ class _RecordingSearch:
         self.calls: list[tuple[str, str, str | None]] = []
 
     async def keyword_search(
-        self, query: str, *, request_id: str, provider: str | None = None
+        self,
+        query: str,
+        *,
+        request_id: str,
+        provider: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         self.calls.append(("keyword", request_id, current_request_id()))
         return f"keyword-{request_id}.jsonl"
@@ -32,6 +39,7 @@ class _RecordingSearch:
         scope: str = "web",
         provider: str | None = None,
         model: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         self.calls.append(("llm", request_id, current_request_id()))
         return f"llm-{request_id}.jsonl"
@@ -50,7 +58,12 @@ class _RecordingSearch:
 
 class _RecordingPaper:
     async def paper_search(
-        self, query: str, *, request_id: str, provider: str | None = None
+        self,
+        query: str,
+        *,
+        request_id: str,
+        provider: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
         return f"paper-{request_id}.jsonl"
 
@@ -59,12 +72,16 @@ class _RecordingFetch:
     def __init__(self) -> None:
         self.calls: list[str | None] = []
 
-    async def url_fetch(self, url: str, focus: str | None = None) -> str:
+    async def url_fetch(
+        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
+    ) -> str:
         self.calls.append(current_request_id())
         return url
 
 
 class _Runtime:
+    option_privacy = OptionPrivacy()
+
     def __init__(self) -> None:
         self.search_orchestrator = _RecordingSearch()
         self.paper_search_orchestrator = _RecordingPaper()

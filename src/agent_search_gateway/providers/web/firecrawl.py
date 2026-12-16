@@ -1,19 +1,29 @@
 """Firecrawl v2 search and scrape adapter."""
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
     failure,
+    fetch_response_diagnostics,
     non_empty_string,
     optional_string,
     require_list,
@@ -77,7 +87,50 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
     return {"semantic_result": "success", "response_kind": "object"}
 
 
+def _validate_search(fields: NativeOptions) -> None:
+    limit = fields["limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise OptionError("limit must be an integer from 1 to 100")
+    if not isinstance(fields["highlights"], bool):
+        raise OptionError("highlights must be boolean")
+
+
+def _validate_fetch(fields: NativeOptions) -> None:
+    for key, allowed in (("formats", ("markdown", "rawHtml")), ("parsers", ("pdf", "image"))):
+        items = fields[key]
+        if not isinstance(items, list) or (key == "formats" and not items):
+            raise OptionError(f"Invalid {key} array")
+        if any(not isinstance(item, str) or item not in allowed for item in items):
+            raise OptionError(f"Unsupported {key} value")
+        if len(set(items)) != len(items):
+            raise OptionError(f"Duplicate {key} value")
+
+
 class FirecrawlAdapter:
+    search_policy = OperationPolicy(
+        defaults={"limit": 10, "highlights": True},
+        protected=(
+            ("query",),
+            ("queries",),
+            ("sources",),
+            ("scrapeOptions",),
+            ("scrape_options",),
+            ("scrape",),
+            ("fetchPageContent",),
+            ("formats",),
+            ("parsers",),
+            *OUT_OF_BAND_ACTIONS,
+        ),
+        validate=_validate_search,
+        removed_config_keys={"search_limit": "limit", "search_highlights": "highlights"},
+    )
+    fetch_policy = OperationPolicy(
+        defaults={"formats": ["markdown"], "parsers": []},
+        protected=(("url",), ("urls",), *OUT_OF_BAND_ACTIONS),
+        validate=_validate_fetch,
+        removed_config_keys={"scrape_formats": "formats", "scrape_parsers": "parsers"},
+    )
+
     def __init__(
         self,
         *,
@@ -85,39 +138,30 @@ class FirecrawlAdapter:
         api_url: str,
         secret: SecretValue,
         http_executor: JsonRequester,
-        search_limit: int = 10,
-        search_highlights: bool = True,
-        scrape_formats: Sequence[str] = ("markdown",),
-        scrape_parsers: Sequence[str] = (),
     ) -> None:
         self.name = name
         self._api_url = api_url
         self._secret = secret
         self._http = http_executor
-        self._search_limit = search_limit
-        self._search_highlights = search_highlights
-        self._scrape_formats = tuple(scrape_formats)
-        self._scrape_parsers = tuple(scrape_parsers)
 
     @property
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._secret.reveal()}"}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             _v2_endpoint(self._api_url, "search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
-            json_body={
-                "query": query,
-                "sources": ["web"],
-                "limit": self._search_limit,
-                "highlights": self._search_highlights,
-            },
+            json_body=compose_parameters({"query": query, "sources": ["web"]}, options.values),
+            private_options=options.private,
         )
-        root = self._successful_root(payload, "search")
+        root = self._successful_root(payload, "search", private=options.private)
         data = require_object(root.get("data"), self.name, "search", "data")
         web = require_list(data.get("web"), self.name, "search", "data.web")
         counts = CandidateCounts(len(web))
@@ -158,42 +202,31 @@ class FirecrawlAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
+        body = compose_parameters({"url": str(url)}, options.values)
+        parsers = body["parsers"]
+        pdf_parser_enabled = isinstance(parsers, list) and "pdf" in parsers
+
+        def parse(value: object) -> URLFetchCandidate:
+            root = self._successful_root(value, "fetch", private=options.private)
+            data = require_object(root.get("data"), self.name, "fetch", "data")
+            return _page_body(data, self.name, "fetch", pdf_parser_enabled=pdf_parser_enabled)
+
         payload = await self._http.request_json(
             "POST",
             _v2_endpoint(self._api_url, "scrape"),
             stage="fetch",
-            response_diagnostics=self._fetch_response_diagnostics,
+            response_diagnostics=lambda response: fetch_response_diagnostics(response, parse),
             headers=self._headers,
-            json_body={
-                "url": str(url),
-                "formats": list(self._scrape_formats),
-                "parsers": list(self._scrape_parsers),
-            },
+            json_body=body,
+            private_options=options.private,
         )
-        return self._parse_fetch(payload)
+        return parse(payload)
 
-    def _fetch_response_diagnostics(
-        self, response: ResponseContext[object]
-    ) -> Mapping[str, object]:
-        try:
-            payload = response.payload
-        except ValueError:
-            return {"category": "decode", "semantic_result": "unknown"}
-        try:
-            self._parse_fetch(payload)
-        except ExecutionFailure as exc:
-            return {"category": "invalid_envelope", "semantic_result": "error", **exc.diagnostics}
-        return {"response_kind": "object", "semantic_result": "success"}
-
-    def _parse_fetch(self, payload: object) -> URLFetchCandidate:
-        root = self._successful_root(payload, "fetch")
-        data = require_object(root.get("data"), self.name, "fetch", "data")
-        return _page_body(
-            data, self.name, "fetch", pdf_parser_enabled="pdf" in self._scrape_parsers
-        )
-
-    def _successful_root(self, payload: object, stage: str) -> dict[str, object]:
+    def _successful_root(self, payload: object, stage: str, *, private: bool) -> dict[str, object]:
         root = require_object(payload, self.name, stage, "response")
         if root.get("success") is not True:
             raise failure(
@@ -205,7 +238,8 @@ class FirecrawlAdapter:
                         "category": "provider_response",
                         "semantic_result": "error",
                         **selected_error_fields(root.get("error")),
-                    }
+                    },
+                    private_options=private,
                 ),
             )
         return root

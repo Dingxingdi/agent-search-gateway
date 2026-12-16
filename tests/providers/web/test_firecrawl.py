@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -6,6 +7,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_web_provider_config
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import (
@@ -14,11 +16,14 @@ from agent_search_gateway.observability import (
     SecretRedactor,
     SecretValue,
 )
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.provider_options import prepare_options
+from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate, WebAdapter
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.academic_diagnostics import event_fields
 from tests.support.http import RecordingJsonExecutor
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/firecrawl"
@@ -28,15 +33,86 @@ def _fixture(name: str) -> object:
     return json.loads((_FIXTURES / name).read_text(encoding="utf-8"))
 
 
+async def test_concurrent_fetches_keep_independent_pdf_parser_decisions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    policies = build_default_registry().require("firecrawl").operation_policies
+    assert "fetch" in policies
+    caplog.set_level(logging.DEBUG)
+    first, second, plain = (f"https://example.com/{name}" for name in ("one", "two", "plain"))
+    started = {url: asyncio.Event() for url in (first, second)}
+    release = {url: asyncio.Event() for url in (first, second)}
+    attempts: dict[str, list[dict[str, object]]] = {first: [], second: [], plain: []}
+    page = {"metadata": {"contentType": "application/pdf"}, "markdown": "PDF text"}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        url = body["url"]
+        attempts[url].append(body)
+        if url != plain and len(attempts[url]) == 1:
+            started[url].set()
+            await release[url].wait()
+            return httpx.Response(503, json={"success": False})
+        return httpx.Response(200, json={"success": True, "data": page})
+
+    configured = {"future": {"labels": ["base"]}}
+    parsed = prepare_options(
+        policies["fetch"], configured, {"parsers": ["pdf"], "future": {"labels": ["one"]}}
+    )
+    unparsed = prepare_options(policies["fetch"], configured, {"future": {"labels": ["two"]}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter = FirecrawlAdapter(
+            name="firecrawl",
+            api_url="https://fire.example.test",
+            secret=SecretValue("x"),
+            http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="firecrawl"),
+        )
+
+        async def fetch_unparsed() -> None:
+            with pytest.raises(ExecutionFailure, match="page body is empty") as caught:
+                await adapter.fetch(normalize_url(second), effective_options=unparsed)
+            assert caught.value.diagnostics["semantic_result"] == "empty"
+
+        async with asyncio.timeout(5):
+            async with asyncio.TaskGroup() as tasks:
+                task = tasks.create_task(
+                    adapter.fetch(normalize_url(first), effective_options=parsed)
+                )
+                await started[first].wait()
+                other = tasks.create_task(fetch_unparsed())
+                await started[second].wait()
+                release[second].set()
+                await other
+                release[first].set()
+            assert task.result() == URLFetchCandidate("PDF text", "PDF text")
+            with pytest.raises(ExecutionFailure, match="page body is empty"):
+                await adapter.fetch(normalize_url(plain))
+
+    assert configured == {"future": {"labels": ["base"]}}
+    for url, label, parsers in [(first, "one", ["pdf"]), (second, "two", [])]:
+        expected = {"formats": ["markdown"], "parsers": parsers, "future": {"labels": [label]}}
+        assert attempts[url] == [{"url": url, **expected}] * 2
+        assert (parsed if url == first else unparsed).values == expected
+    assert attempts[plain] == [{"url": plain, "formats": ["markdown"], "parsers": []}]
+    diagnostics = event_fields(caplog.records, "provider_response_diagnostic")
+    assert [fields["semantic_result"] for fields in diagnostics] == [
+        "error",
+        "empty",
+        "error",
+        "success",
+        "empty",
+    ]
+
+
 @pytest.mark.parametrize(
     "options",
     [
         {},
         {
-            "search_limit": 25,
-            "search_highlights": False,
-            "scrape_formats": ["rawHtml", "markdown"],
-            "scrape_parsers": ["image", "pdf"],
+            "extra_body": {
+                "search": {"limit": 25, "highlights": False},
+                "fetch": {"formats": ["rawHtml", "markdown"], "parsers": ["image", "pdf"]},
+            }
         },
     ],
 )
@@ -59,6 +135,7 @@ def test_firecrawl_registry_factory_accepts_resolved_options(options: dict[str, 
         {"TEST_KEY": "[REDACTED_SECRET]"},
     ).providers
     [member] = provider.credentials
+    assert set(member.options) == {"api_url"}
     adapter = registry.require(provider.name).factory(
         name=provider.name,
         secret=member.api_key,
@@ -77,15 +154,14 @@ async def test_firecrawl_resolved_options_snapshot_lists_before_factory(
     table = {
         "enable_fetch": True,
         "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://fire.example.test"}],
-        "scrape_formats": formats,
-        "scrape_parsers": parsers,
+        "extra_body": {"fetch": {"formats": formats, "parsers": parsers}},
     }
     registry = build_default_registry()
     [config] = resolve_web_provider_config(
         {"web_providers": {"firecrawl": table}}, registry, {"TEST_KEY": "[REDACTED_SECRET]"}
     ).providers
-    assert table["scrape_formats"] == ["rawHtml", "markdown"]
-    assert table["scrape_parsers"] == list(original_parsers)
+    assert formats == ["rawHtml", "markdown"]
+    assert parsers == list(original_parsers)
     formats.clear()
     parsers[:] = ["pdf"] if not original_parsers else []
     executor = RecordingJsonExecutor([_fixture("scrape.json")])
@@ -98,7 +174,8 @@ async def test_firecrawl_resolved_options_snapshot_lists_before_factory(
     )
     assert isinstance(adapter, FirecrawlAdapter)
 
-    await adapter.fetch(normalize_url("https://example.com/fire"))
+    prepared = prepare_options(adapter.fetch_policy, config.extra_body["fetch"], {})
+    await adapter.fetch(normalize_url("https://example.com/fire"), effective_options=prepared)
 
     [request] = executor.requests
     assert request.url.endswith("/v2/scrape")
@@ -109,24 +186,40 @@ async def test_firecrawl_resolved_options_snapshot_lists_before_factory(
     }
 
 
-@pytest.mark.parametrize("as_tuple", [False, True])
-def test_firecrawl_constructor_copies_scrape_sequences(as_tuple: bool) -> None:
-    formats = ["rawHtml", "markdown"]
-    parsers = ["image", "pdf"]
-    adapter = FirecrawlAdapter(
-        name="firecrawl",
-        api_url="https://fire.example.test",
-        secret=SecretValue("x"),
-        http_executor=RecordingJsonExecutor([]),
-        search_limit=25,
-        search_highlights=False,
-        scrape_formats=tuple(formats) if as_tuple else formats,
-        scrape_parsers=tuple(parsers) if as_tuple else parsers,
-    )
-    formats.clear()
-    parsers.clear()
-    assert adapter._scrape_formats == ("rawHtml", "markdown")
-    assert adapter._scrape_parsers == ("image", "pdf")
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_firecrawl_private_failure_hides_reflected_fields(
+    stage: str, pooled: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    marker = "private-firecrawl-marker"
+    response = {"success": False, "error": {"message": marker, "code": marker}}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response))
+    ) as client:
+        adapter = FirecrawlAdapter(
+            name="firecrawl",
+            api_url="https://fire.example.test",
+            secret=SecretValue("x"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="firecrawl"),
+        )
+        policies = build_default_registry().require("firecrawl").operation_policies
+        assert stage in policies
+        native: dict[str, object] = {"future": marker}
+        provider: FirecrawlAdapter | PooledWebProvider = adapter
+        if pooled:
+            pool = CredentialPool[WebAdapter]("web", "firecrawl", [CredentialMember(adapter)])
+            provider = PooledWebProvider(pool, policies=policies, extra_body={stage: native})
+        options = None if pooled else prepare_options(policies[stage], {}, native)
+        with pytest.raises(ExecutionFailure) as caught:
+            if stage == "search":
+                await provider.search("query", effective_options=options)
+            else:
+                target = normalize_url("https://example.com/")
+                await provider.fetch(target, effective_options=options)
+    assert caught.value.message == f"firecrawl/{stage}: provider reported failure"
+    assert caught.value.diagnostics == {"category": "provider_response", "semantic_result": "error"}
+    assert marker not in repr((vars(caught.value), [vars(record) for record in caplog.records]))
 
 
 async def test_firecrawl_adapter_maps_v2_search_and_scrape_payloads() -> None:
@@ -265,11 +358,12 @@ async def test_firecrawl_search_uses_custom_metadata_parameters(
         api_url="https://fire.example.test/v2",
         secret=SecretValue("x"),
         http_executor=executor,
-        search_limit=search_limit,
-        search_highlights=search_highlights,
+    )
+    options = prepare_options(
+        adapter.search_policy, {}, {"limit": search_limit, "highlights": search_highlights}
     )
 
-    assert await adapter.search("query") == []
+    assert await adapter.search("query", effective_options=options) == []
 
     [request] = executor.requests
     assert request.method == "POST"
@@ -424,15 +518,16 @@ async def test_firecrawl_scrape_options_only_affect_fetch(
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
         http_executor=executor,
-        scrape_formats=formats,
-        scrape_parsers=parsers,
+    )
+    options = prepare_options(
+        adapter.fetch_policy, {}, {"formats": list(formats), "parsers": list(parsers)}
     )
 
     hits = await adapter.search("query")
     assert all(hit.raw_content == hit.content == "" for hit in hits)
-    assert await adapter.fetch(normalize_url("https://example.com/fire")) == URLFetchCandidate(
-        "<article>Fetched raw</article>", "Fetched markdown"
-    )
+    assert await adapter.fetch(
+        normalize_url("https://example.com/fire"), effective_options=options
+    ) == URLFetchCandidate("<article>Fetched raw</article>", "Fetched markdown")
 
     search, fetch = executor.requests
     assert search.json_body == {
@@ -484,9 +579,11 @@ async def test_firecrawl_fetch_accepts_parsed_pdf_markdown() -> None:
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
         http_executor=RecordingJsonExecutor([{"success": True, "data": page}]),
-        scrape_parsers=["pdf"],
     )
-    candidate = await adapter.fetch(normalize_url("https://example.com/document"))
+    options = prepare_options(adapter.fetch_policy, {}, {"parsers": ["pdf"]})
+    candidate = await adapter.fetch(
+        normalize_url("https://example.com/document"), effective_options=options
+    )
     assert candidate == URLFetchCandidate("# Extracted PDF", "# Extracted PDF")
 
 

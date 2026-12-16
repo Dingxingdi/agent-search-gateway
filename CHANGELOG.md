@@ -8,6 +8,14 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking configuration change (#131).** Move 11 Parallel, Firecrawl, open-webSearch and arXiv settings to operation-specific `extra_body` tables. Old locations fail even on disabled providers. Follow the [migration table](README.md#provider-options-migration), run `asg doctor` and restart with matching versions. This change requires a major release.
+
+### Added
+
+- Set native provider defaults in TOML and override them with CLI `--options` or MCP `options` for keyword, paper and LLM search and URL fetch. Overrides preserve provider selection and cache reuse. See [provider options](README.md#provider-options).
+
 ## [7.2.0] - 2026-12-15
 
 ### Added

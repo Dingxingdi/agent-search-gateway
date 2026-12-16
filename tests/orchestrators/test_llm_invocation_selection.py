@@ -26,6 +26,9 @@ def _orchestrator(tmp_path: Path, invocations: tuple[LLMInvocation, ...]) -> Sea
     return SearchOrchestrator(
         keyword_providers=(),
         llm_invocations=invocations,
+        llm_protocols={
+            item.provider: ("openai", "chat_completions") for item in (*invocations, fallback)
+        },
         stages=make_llm_stages(
             {client.name: client},
             judge=fallback,
@@ -149,3 +152,27 @@ def test_llm_empty_runtime_precedes_selector_errors(
         _orchestrator(tmp_path, ())._select_llm_invocations(provider=provider, model=model)
     assert error.value.code is ErrorCode.NO_LLM_SEARCH_PROVIDERS
     assert error.value.message == "No LLM search providers are configured"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "target"),
+    [
+        ("openai_main", "gpt-5", "azure_main"),
+        (None, "deepseek-v3", "openai_main"),
+        (None, None, "fetch_only"),
+    ],
+)
+async def test_llm_options_must_target_the_selected_intersection(
+    tmp_path: Path, provider: str | None, model: str | None, target: str
+) -> None:
+    orchestrator = _orchestrator(tmp_path, _invocations())
+    with pytest.raises(InputFailure) as error:
+        await orchestrator.llm_search(
+            "prompt",
+            request_id="01234567",
+            provider=provider,
+            model=model,
+            options={target: {}},
+        )
+    assert error.value.code is ErrorCode.BAD_REQUEST
+    assert not list((tmp_path / "results").glob("*"))

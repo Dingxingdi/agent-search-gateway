@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import socket
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -19,17 +20,27 @@ from agent_search_gateway.models import (
 )
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
+from agent_search_gateway.provider_options import OptionsMap
+from agent_search_gateway.runtime import OptionPrivacy
 
 
 class _FakeSearch:
     def __init__(self) -> None:
+        self.keyword_options: list[OptionsMap | None] = []
+        self.llm_options: list[OptionsMap | None] = []
         self.keyword_calls: list[tuple[str, str, str | None]] = []
         self.llm_calls: list[tuple[str, str, str, str | None, str | None]] = []
         self.agent_calls: list[tuple[str, str, str, str | None, str | None]] = []
 
     async def keyword_search(
-        self, query: str, *, request_id: str, provider: str | None = None
+        self,
+        query: str,
+        *,
+        request_id: str,
+        provider: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
+        self.keyword_options.append(deepcopy(options))
         self.keyword_calls.append((query, request_id, provider))
         if query == "typed-failure":
             raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "typed failure")
@@ -45,7 +56,9 @@ class _FakeSearch:
         scope: str = "web",
         provider: str | None = None,
         model: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
+        self.llm_options.append(deepcopy(options))
         self.llm_calls.append((prompt, request_id, scope, provider, model))
         return f"llm:{prompt}" if scope == "web" else f"llm:{scope}:{prompt}"
 
@@ -131,21 +144,36 @@ async def test_daemon_dispatches_agent_request_with_selectors_and_reserved_id(
 
 class _FakePaper:
     def __init__(self) -> None:
+        self.options: list[OptionsMap | None] = []
         self.calls: list[tuple[str, str, str | None]] = []
 
     async def paper_search(
-        self, query: str, *, request_id: str, provider: str | None = None
+        self,
+        query: str,
+        *,
+        request_id: str,
+        provider: str | None = None,
+        options: OptionsMap | None = None,
     ) -> str:
+        self.options.append(deepcopy(options))
         self.calls.append((query, request_id, provider))
         return f"paper:{query}:{request_id}"
 
 
 class _FakeFetch:
-    async def url_fetch(self, url: str, focus: str | None = None) -> str:
+    def __init__(self) -> None:
+        self.options: list[OptionsMap | None] = []
+
+    async def url_fetch(
+        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
+    ) -> str:
+        self.options.append(deepcopy(options))
         return f"fetch:{url}:{focus or '-'}"
 
 
 class _FakeRuntime:
+    option_privacy = OptionPrivacy()
+
     def __init__(self) -> None:
         self.search_orchestrator = _FakeSearch()
         self.paper_search_orchestrator = _FakePaper()
@@ -154,6 +182,34 @@ class _FakeRuntime:
 
     async def aclose(self) -> None:
         self.close_calls += 1
+
+
+async def test_daemon_forwards_canonical_options_only_to_the_matching_workflow(
+    tmp_path: Path,
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _FakeRuntime()
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    task = asyncio.create_task(daemon.start())
+    requests = (
+        KeywordSearchRequest("one", "p", options={"p": {"objective": "find"}}),
+        PaperSearchRequest("two", options={"arxiv": {"order": "newest"}}),
+        LLMSearchRequest("three", "all", "llm", "m", options={"llm": {"top_p": 0.8}}),
+        URLFetchRequest("https://example.com", options={"p": {"p": {"list": [True]}}}),
+        KeywordSearchRequest("default"),
+    )
+    try:
+        async with asyncio.timeout(3):
+            await daemon.ready.wait()
+            for item in requests:
+                assert isinstance(await send_request(paths.socket_file, item), SuccessResponse)
+        assert runtime.search_orchestrator.keyword_options == [{"p": {"objective": "find"}}, {}]
+        assert runtime.paper_search_orchestrator.options == [{"arxiv": {"order": "newest"}}]
+        assert runtime.search_orchestrator.llm_options == [{"llm": {"top_p": 0.8}}]
+        assert runtime.fetch_orchestrator.options == [{"p": {"p": {"list": [True]}}}]
+    finally:
+        await daemon.stop_for_test()
+        await task
 
 
 async def test_daemon_forwards_selectors_and_defaults_over_socket(tmp_path: Path) -> None:

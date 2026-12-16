@@ -245,6 +245,19 @@ def test_messages_requires_positive_integer_output_budget(options: dict[str, obj
     _assert_native_option_error("anthropic", "messages", options, "max_tokens")
 
 
+@pytest.mark.parametrize("scope", ["search_llm", "fetch_llm", *[f"fetch_llm.{s}" for s in _STAGES]])
+def test_messages_requires_budget_in_each_configured_pool(scope: str) -> None:
+    data = _native_config("anthropic", "messages", {"max_tokens": 64})
+    fetch = data["fetch_llm"]
+    assert isinstance(fetch, dict)
+    table = fetch[scope.split(".")[1]] if "." in scope else data[scope]
+    assert isinstance(table, dict)
+    table["providers"][0] = {"provider": "primary", "model": "missing-budget"}
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_llm_config(data, _environment())
+    assert f"{scope}.providers[0].extra_body.max_tokens" in str(caught.value)
+
+
 def test_unknown_native_invocation_reports_path_without_alias_value() -> None:
     data = _native_config("openai", "responses", {})
     search = data["search_llm"]

@@ -8,8 +8,7 @@ from ..contracts import ChatMessage
 from ..diagnostics import best_effort_diagnostics
 from ..response import ResponseContext
 from .common import ProtocolLLMClient
-
-_RESERVED_EXTRA_BODY_KEYS = frozenset({"model", "messages"})
+from .options import CHAT_RESERVED_FIELDS
 
 
 def _payload_diagnostics(payload: object) -> Mapping[str, object]:
@@ -55,7 +54,7 @@ class OpenAIChatCompletionsClient(ProtocolLLMClient):
                 ErrorCode.LLM_STAGE_FAILED,
                 f"LLM invocation provider {invocation.provider} does not match {self.name}",
             )
-        collisions = _RESERVED_EXTRA_BODY_KEYS.intersection(invocation.extra_body)
+        collisions = CHAT_RESERVED_FIELDS.intersection(invocation.extra_body)
         if collisions:
             raise ExecutionFailure(
                 ErrorCode.LLM_STAGE_FAILED,

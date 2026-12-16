@@ -11,17 +11,19 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.stdio import stdio_server
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from starlette.applications import Starlette
 
 from ..models import SearchScope
 from ..paths import RuntimePaths
+from ..provider_options import OptionError
 from .adapter import AdapterFailure, GatewayAdapter
 
 
 class _QueryArgs(BaseModel, strict=True, extra="forbid"):
     query: str
     provider: str | None = None
+    options: dict[str, object] = Field(default_factory=dict)
 
 
 class _PromptArgs(BaseModel, strict=True, extra="forbid"):
@@ -31,9 +33,14 @@ class _PromptArgs(BaseModel, strict=True, extra="forbid"):
     model: str | None = None
 
 
+class _LLMArgs(_PromptArgs):
+    options: dict[str, object] = Field(default_factory=dict)
+
+
 class _FetchArgs(BaseModel, strict=True, extra="forbid"):
     url: str
     focus: str | None = None
+    options: dict[str, object] = Field(default_factory=dict)
 
 
 _QUERY_FILTER = "Filter by an exact, case-sensitive provider alias."
@@ -41,17 +48,29 @@ _PROMPT_FILTERS = (
     "Choose a web, paper, or all scope. Filter by an exact, case-sensitive provider alias "
     "or model, or supply both filters to select their intersection."
 )
+_SEARCH_OPTIONS = (
+    "Pass native options as an object keyed by exact provider alias. With a provider filter, "
+    "you may pass its fields directly. Options do not select providers. Never include secrets."
+)
 _TOOLS: dict[str, tuple[type[_QueryArgs | _PromptArgs | _FetchArgs], str]] = {
     "keyword_search": (
         _QueryArgs,
-        f"Search the web by keyword and return JSONL text. {_QUERY_FILTER}",
+        f"Search the web by keyword and return JSONL text. {_QUERY_FILTER} {_SEARCH_OPTIONS}",
     ),
-    "paper_search": (_QueryArgs, f"Search academic papers and return JSONL text. {_QUERY_FILTER}"),
-    "llm_search": (_PromptArgs, f"Search with an LLM and return JSONL text. {_PROMPT_FILTERS}"),
+    "paper_search": (
+        _QueryArgs,
+        f"Search academic papers and return JSONL text. {_QUERY_FILTER} {_SEARCH_OPTIONS}",
+    ),
+    "llm_search": (
+        _LLMArgs,
+        f"Search with an LLM and return JSONL text. {_PROMPT_FILTERS} {_SEARCH_OPTIONS}",
+    ),
     "agent_search": (_PromptArgs, f"Search with an agent and return JSONL text. {_PROMPT_FILTERS}"),
     "url_fetch": (
         _FetchArgs,
-        "Fetch an HTTP(S) URL directly and return its final text, optionally focused on a topic.",
+        "Fetch an HTTP(S) URL directly and return its final text, optionally focused on a topic. "
+        "Pass native options only as an object keyed by exact provider alias. Options do not "
+        "select providers or bypass cached content. Never include secrets.",
     ),
 }
 
@@ -62,16 +81,24 @@ def _text_result(text: str, *, is_error: bool) -> types.CallToolResult:
     )
 
 
+def _supplied_options(args: _QueryArgs | _LLMArgs | _FetchArgs) -> dict[str, object]:
+    # An explicit {} with a provider targets that alias. Omission targets none.
+    return {"options": args.options} if "options" in args.model_fields_set else {}
+
+
 async def _dispatch(
     adapter: GatewayAdapter, name: str, args: _QueryArgs | _PromptArgs | _FetchArgs
 ) -> str:
     if isinstance(args, _QueryArgs):
         query_search = adapter.keyword_search if name == "keyword_search" else adapter.paper_search
-        return await query_search(args.query, args.provider)
+        return await query_search(args.query, args.provider, **_supplied_options(args))
+    if isinstance(args, _LLMArgs):
+        return await adapter.llm_search(
+            args.prompt, args.scope, args.provider, args.model, **_supplied_options(args)
+        )
     if isinstance(args, _PromptArgs):
-        prompt_search = adapter.llm_search if name == "llm_search" else adapter.agent_search
-        return await prompt_search(args.prompt, args.scope, args.provider, args.model)
-    return await adapter.url_fetch(args.url, args.focus)
+        return await adapter.agent_search(args.prompt, args.scope, args.provider, args.model)
+    return await adapter.url_fetch(args.url, args.focus, **_supplied_options(args))
 
 
 def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
@@ -103,6 +130,8 @@ def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
             raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments.") from None
         try:
             text = await _dispatch(adapter, params.name, args)
+        except OptionError:
+            raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments.") from None
         except AdapterFailure as exc:
             message = exc.safe_message
             if exc.code is not None:

@@ -5,11 +5,18 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...url_normalization import NormalizedURL
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
@@ -19,6 +26,7 @@ from .common import (
     normalized_match,
     optional_string,
     parse_fetch_with_diagnostics,
+    parser_diagnostics,
     require_list,
     require_object,
 )
@@ -37,6 +45,20 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 class NimbleAdapter:
+    search_policy = OperationPolicy(
+        defaults={"max_results": 10, "search_depth": "lite"},
+        protected=(
+            ("query",),
+            ("queries",),
+            ("full_content",),
+            ("include_answer",),
+            *OUT_OF_BAND_ACTIONS,
+        ),
+    )
+    fetch_policy = OperationPolicy(
+        protected=(("url",), ("urls",), ("formats",), ("browser_actions",), *OUT_OF_BAND_ACTIONS)
+    )
+
     def __init__(
         self,
         *,
@@ -54,20 +76,20 @@ class NimbleAdapter:
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._secret.reveal()}"}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v2/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
-            json_body={
-                "query": query,
-                "max_results": 10,
-                "search_depth": "lite",
-                "full_content": False,
-                "include_answer": False,
-            },
+            json_body=compose_parameters(
+                {"query": query, "full_content": False, "include_answer": False}, options.values
+            ),
+            private_options=options.private,
         )
         root = require_object(payload, self.name, "search", "response")
         results = require_list(root.get("results"), self.name, "search", "results")
@@ -103,7 +125,11 @@ class NimbleAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
+
         def parse(payload: object) -> URLFetchCandidate:
             return self._parse_fetch(payload, url)
 
@@ -118,9 +144,13 @@ class NimbleAdapter:
             stage="fetch",
             response_diagnostics=diagnostics,
             headers=self._headers,
-            json_body={"url": str(url), "formats": ["markdown"]},
+            json_body=compose_parameters(
+                {"url": str(url), "formats": ["markdown"]}, options.values
+            ),
+            private_options=options.private,
         )
-        return parse_fetch_with_diagnostics(payload, parse)
+        with parser_diagnostics(private_options=options.private):
+            return parse_fetch_with_diagnostics(payload, parse)
 
     def _parse_fetch(self, payload: object, url: NormalizedURL) -> URLFetchCandidate:
         root = require_object(payload, self.name, "fetch", "response")

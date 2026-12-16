@@ -6,11 +6,19 @@ from urllib.parse import urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+    validate_encoded_query,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (
+    PROXY_CONTROLS,
     HttpRequester,
     candidate_rejection_reason,
     configured_string,
@@ -18,6 +26,8 @@ from .common import (
     failure,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
+    query_url,
     require_list,
     require_object,
     require_string,
@@ -51,6 +61,25 @@ def _search_results(payload: object, provider: str) -> list[object]:
 
 
 class ZenRowsAdapter:
+    search_policy = OperationPolicy(
+        protected=(
+            ("apikey",),
+            ("mode",),
+            ("extract",),
+            ("autoparse",),
+            ("css_extractor",),
+            ("json_response",),
+            ("js_instructions",),
+            ("jsInstructions",),
+            ("screenshot",),
+            ("screenshot_fullpage",),
+            ("screenshot_selector",),
+            *PROXY_CONTROLS,
+        ),
+        query_paths=((),),
+    )
+    fetch_policy = search_policy
+
     def __init__(
         self,
         *,
@@ -64,16 +93,20 @@ class ZenRowsAdapter:
         self._secret = secret
         self._http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
-        google_url = f"https://www.google.com/search?{urlencode({'q': query})}"
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "GET",
-            self._request_url(google_url, extract="auto"),
+            self._request_url("search", query, options),
             stage="search",
+            private_options=options.private,
             response_diagnostics=self._search_response_diagnostics,
             preview_bodies=False,
         )
-        results = _search_results(payload, self.name)
+        with parser_diagnostics(private_options=options.private):
+            results = _search_results(payload, self.name)
         counts = CandidateCounts(len(results))
         hits: list[KeywordSearchHit] = []
         for item in results:
@@ -104,11 +137,15 @@ class ZenRowsAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         markdown = await self._http.request_text(
             "GET",
-            self._request_url(str(url), response_type="markdown"),
+            self._request_url("fetch", url, options),
             stage="fetch",
+            private_options=options.private,
         )
         text = require_string(markdown, self.name, "fetch", "page body")
         if not text.strip():
@@ -137,13 +174,18 @@ class ZenRowsAdapter:
             }
         return {"semantic_result": "success", "response_kind": "object"}
 
-    def _request_url(self, url: str, **options: str) -> str:
-        params = urlencode(
-            {
-                "apikey": self._secret.reveal(),
-                "url": url,
-                "mode": "auto",
-                **options,
-            }
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._request_url(operation, target, options))
+
+    def _request_url(self, operation: str, target: str, options: PreparedOptions) -> str:
+        if operation == "search":
+            url = f"https://www.google.com/search?{urlencode({'q': target})}"
+            output = {"extract": "auto"}
+        else:
+            url = target
+            output = {"response_type": "markdown"}
+        parameters = compose_parameters(
+            {"apikey": self._secret.reveal(), "url": url, "mode": "auto", **output},
+            options.values,
         )
-        return f"{endpoint(self._api_url, '/v1/')}?{params}"
+        return query_url(endpoint(self._api_url, "/v1/"), parameters)

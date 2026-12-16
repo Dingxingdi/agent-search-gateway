@@ -11,6 +11,14 @@ import httpx
 
 from ...errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
@@ -18,6 +26,7 @@ from ..http import ProviderResponseFailure
 from ..response import ResponseContext
 from ._youcom_mcp import _FREE_ENDPOINT, decode_tool_response, tool_request
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
@@ -27,6 +36,7 @@ from .common import (
     normalized_match,
     optional_string,
     parse_fetch_with_diagnostics,
+    parser_diagnostics,
     require_list,
     require_object,
     require_string,
@@ -128,10 +138,58 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
     return {"category": "invalid_envelope", "semantic_result": "unknown"}
 
 
+# Reserve the RPC envelope even before a credential has been selected.
+_CONTROLS = (
+    ("jsonrpc",),
+    ("method",),
+    ("id",),
+    ("name",),
+    ("tool",),
+    ("tool_name",),
+    ("toolName",),
+    ("params",),
+    ("arguments",),
+    ("_meta",),
+    ("metadata",),
+    *OUT_OF_BAND_ACTIONS,
+)
+
+_MCP_HEADERS = {
+    "mcpmethod",
+    "mcpname",
+    "mcpprotocolversion",
+    "mcpsessionid",
+    "payment",
+    "paymentsignature",
+}
+
+
+def _validate_transport(fields: NativeOptions, kind: str) -> None:
+    for key in fields:
+        header = key.casefold().replace("-", "").replace("_", "")
+        if header in {"accept", "contenttype"}:
+            raise OptionError("Protected HTTP control")
+        if kind == "free_mcp" and (
+            header in _MCP_HEADERS or key.startswith("io.modelcontextprotocol/")
+        ):
+            raise OptionError("Protected MCP control")
+
+
 class YouComAdapter:
+    search_policy = OperationPolicy(
+        defaults={"count": 10},
+        protected=(("query",), ("queries",), ("q",), *_CONTROLS),
+        validate_transport=_validate_transport,
+    )
+    fetch_policy = OperationPolicy(
+        protected=(("url",), ("urls",), ("formats",), *_CONTROLS),
+        validate_transport=_validate_transport,
+    )
+
     @staticmethod
-    def validate_config(options: Mapping[str, object], has_api_key: bool) -> None:
-        _use_free_mcp(options.get("api_url", _DEFAULT_API_URL), has_api_key)
+    def transport_kind(options: Mapping[str, object], has_api_key: bool) -> str:
+        use_mcp = _use_free_mcp(options.get("api_url", _DEFAULT_API_URL), has_api_key)
+        return "free_mcp" if use_mcp else "rest"
 
     def __init__(
         self,
@@ -152,18 +210,38 @@ class YouComAdapter:
             raise ConfigFailure(ErrorCode.CONFIG_ERROR, "You.com REST requires an API key")
         return {"X-API-Key": self._secret.reveal()}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
+        arguments = compose_parameters({"query": query}, options.values)
         if self._use_mcp:
-            return await self._search_mcp(query)
+            decoded = await self._call_mcp(
+                "you-search",
+                arguments,
+                "search",
+                self._parse_mcp_search,
+                private_options=options.private,
+            )
+            if not isinstance(decoded, list) or not all(
+                isinstance(hit, KeywordSearchHit) for hit in decoded
+            ):
+                raise failure(self.name, "search", "invalid decoded search results")
+            return cast(list[KeywordSearchHit], decoded)
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/search"),
             stage="search",
             headers=self._rest_headers(),
-            json_body={"query": query, "count": 10},
+            json_body=arguments,
+            private_options=options.private,
             response_inspector=lambda response: self._inspect_response(response, "search"),
             response_diagnostics=_search_response_diagnostics,
         )
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_search(payload)
+
+    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
         root = require_object(payload, self.name, "search", "response")
         code = _error_code(root)
         if code is not None:
@@ -216,22 +294,14 @@ class YouComAdapter:
         )
         return hits
 
-    async def _search_mcp(self, query: str) -> list[KeywordSearchHit]:
-        decoded = await self._call_mcp(
-            "you-search", {"query": query, "count": 10}, "search", self._parse_mcp_search
-        )
-        if not isinstance(decoded, list) or not all(
-            isinstance(hit, KeywordSearchHit) for hit in decoded
-        ):
-            raise failure(self.name, "search", "invalid decoded search results")
-        return cast(list[KeywordSearchHit], decoded)
-
     async def _call_mcp(
         self,
         tool_name: Literal["you-search", "you-extract"],
         arguments: Mapping[str, object],
         stage: str,
         parse: Callable[[object], object],
+        *,
+        private_options: bool,
     ) -> object:
         rpc_id = uuid4().hex
         headers, body = tool_request(rpc_id, tool_name, arguments)
@@ -253,6 +323,7 @@ class YouComAdapter:
             response_diagnostics=lambda response: diagnostics,
             max_response_bytes=_MCP_MAX_RESPONSE_BYTES,
             preview_bodies=False,
+            private_options=private_options,
             inherit_client_defaults=False,
         )
 
@@ -339,15 +410,19 @@ class YouComAdapter:
             diagnostics=_error_diagnostics(code),
         )
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         if self._use_mcp:
             decoded = await self._call_mcp(
                 "you-extract",
-                {"url": str(url)},
+                compose_parameters({"url": str(url)}, options.values),
                 "fetch",
                 lambda payload: parse_fetch_with_diagnostics(
                     payload, lambda value: self._parse_mcp_fetch(value, url)
                 ),
+                private_options=options.private,
             )
             if not isinstance(decoded, URLFetchCandidate):
                 raise failure(self.name, "fetch", "invalid decoded fetch result")
@@ -357,11 +432,17 @@ class YouComAdapter:
             endpoint(self._api_url, "/v1/contents"),
             stage="fetch",
             headers=self._rest_headers(),
-            json_body={"urls": [str(url)], "formats": ["markdown"]},
+            json_body=compose_parameters(
+                {"urls": [str(url)], "formats": ["markdown"]}, options.values
+            ),
+            private_options=options.private,
             response_diagnostics=lambda response: self._fetch_response_diagnostics(response, url),
             response_inspector=lambda response: self._inspect_response(response, "fetch"),
         )
-        return parse_fetch_with_diagnostics(payload, lambda value: self._parse_fetch(value, url))
+        with parser_diagnostics(private_options=options.private):
+            return parse_fetch_with_diagnostics(
+                payload, lambda value: self._parse_fetch(value, url)
+            )
 
     def _parse_mcp_fetch(self, payload: object, target: NormalizedURL) -> URLFetchCandidate:
         root = require_object(payload, self.name, "fetch", "response")

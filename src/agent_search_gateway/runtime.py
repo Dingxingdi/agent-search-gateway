@@ -22,6 +22,7 @@ from .config import (
     ResolvedCredential,
     ResolvedOAResolverConfig,
     ResolvedWebProviderConfig,
+    bind_endpoint_queries,
 )
 from .credential_pool import CredentialMember, CredentialPool
 from .errors import ConfigFailure, ErrorCode
@@ -32,6 +33,7 @@ from .orchestrators.fetch import FetchOrchestrator
 from .orchestrators.paper import PaperSearchOrchestrator
 from .orchestrators.search import SearchOrchestrator
 from .paths import RuntimePaths
+from .provider_options import prepare_options
 from .providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -44,6 +46,7 @@ from .providers.contracts import (
     KeywordSearchProvider,
     LLMClient,
     OAResolver,
+    OAResolverMember,
     PreparedLLMClient,
     ReservableFetchProvider,
     ReservableLLMClient,
@@ -315,6 +318,16 @@ def _academic_adapter(
     )
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class OptionPrivacy:
+    """Which enabled operations can use private configuration, without their values."""
+
+    keyword: frozenset[str] = frozenset()
+    paper: frozenset[str] = frozenset()
+    fetch: bool = False
+    resolve: bool = False
+
+
 class Runtime:
     """Owns one in-memory gateway runtime and its transport clients."""
 
@@ -332,7 +345,9 @@ class Runtime:
         paper_search_orchestrator: PaperSearchOrchestrator,
         fetch_orchestrator: FetchOrchestrator,
         resources: _RuntimeResources,
+        option_privacy: OptionPrivacy,
     ) -> None:
+        self.option_privacy = option_privacy
         self.quotas = quotas
         self.web_search_providers = web_search_providers
         self.web_fetch_providers = web_fetch_providers
@@ -414,6 +429,9 @@ class Runtime:
             search_orchestrator = SearchOrchestrator(
                 keyword_providers=web_search,
                 llm_invocations=config.llm.search_invocations,
+                llm_protocols={
+                    item.name: (item.protocol, item.api_endpoint) for item in config.llm.providers
+                },
                 agent_invocations=config.agent.search_invocations,
                 stages=stages,
                 store=store,
@@ -449,6 +467,18 @@ class Runtime:
                 paper_search_orchestrator=paper_search_orchestrator,
                 fetch_orchestrator=fetch_orchestrator,
                 resources=resources,
+                option_privacy=OptionPrivacy(
+                    keyword=frozenset(
+                        p.name
+                        for p in enabled_web
+                        if p.enable_search and p.extra_body.get("search")
+                    ),
+                    paper=frozenset(p.name for p in enabled_academic if p.extra_body.get("search")),
+                    fetch=any(p.enable_fetch and p.extra_body.get("fetch") for p in enabled_web),
+                    resolve=bool(
+                        config.oa_resolver and config.oa_resolver.extra_body.get("resolve")
+                    ),
+                ),
             )
             log_event(
                 logging.getLogger(__name__),
@@ -504,7 +534,12 @@ class Runtime:
 
             create = partial(_web_adapter, registration)
             pool, _ = await assembly.build_pool("web", provider, create)
-            facade = PooledWebProvider(pool)
+            facade = PooledWebProvider(
+                pool,
+                policies=bind_endpoint_queries(registration, provider.credentials),
+                extra_body=provider.extra_body,
+                transport_kinds=provider.transport_kinds,
+            )
             if provider.enable_search and registration.capabilities.search:
                 search.append(facade)
             if provider.enable_fetch and registration.capabilities.fetch:
@@ -533,7 +568,13 @@ class Runtime:
                 provider,
                 cast(Callable[[ResolvedCredential, HttpExecutor], AcademicSearchProvider], create),
             )
-            search.append(PooledAcademicProvider(pool))
+            search.append(
+                PooledAcademicProvider(
+                    pool,
+                    policies=bind_endpoint_queries(registration, provider.credentials),
+                    extra_body=provider.extra_body,
+                )
+            )
         return tuple(search)
 
     @staticmethod
@@ -553,9 +594,15 @@ class Runtime:
         pool, _ = await assembly.build_pool(
             "oa",
             provider,
-            cast(Callable[[ResolvedCredential, HttpExecutor], OAResolver], create),
+            cast(Callable[[ResolvedCredential, HttpExecutor], OAResolverMember], create),
         )
-        return CachedOAResolver(PooledOAResolver(pool))
+        policy = bind_endpoint_queries(registration, provider.credentials).get("resolve")
+        options = (
+            prepare_options(policy, provider.extra_body.get("resolve", {}), {})
+            if policy is not None
+            else None
+        )
+        return CachedOAResolver(PooledOAResolver(pool, effective_options=options))
 
     @staticmethod
     def _build_agent_runners(

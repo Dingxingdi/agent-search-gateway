@@ -8,11 +8,18 @@ import httpx
 
 from ...errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...url_normalization import NormalizedURL, normalize_url
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     failure,
     fetch_response_diagnostics,
@@ -20,12 +27,25 @@ from .common import (
     non_empty_string,
     normalized_match,
     parse_fetch_with_diagnostics,
+    parser_diagnostics,
     require_list,
     require_object,
 )
 
+_ACTOR_CONTROLS = (
+    ("actor",),
+    ("actorId",),
+    ("actor_id",),
+    ("unwrap",),
+    ("webhooks",),
+    *OUT_OF_BAND_ACTIONS,
+)
+
 
 class ApifyAdapter:
+    search_policy = OperationPolicy(protected=(("query",), ("queries",), *_ACTOR_CONTROLS))
+    fetch_policy = OperationPolicy(protected=(("url",), ("urls",), ("formats",), *_ACTOR_CONTROLS))
+
     @staticmethod
     def validate_config(options: Mapping[str, object], has_api_key: bool) -> None:
         for field in ("search_api_url", "fetch_api_url"):
@@ -106,20 +126,29 @@ class ApifyAdapter:
             return exc.diagnostics
         return {"response_kind": "object", "semantic_result": "success"}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             self._search_api_url,
             stage="search",
             headers=self._headers,
-            json_body={"query": query},
+            json_body=compose_parameters({"query": query}, options.values),
+            private_options=options.private,
             preview_bodies=False,
             response_diagnostics=self._search_response_diagnostics,
         )
-        results = self._search_results(payload)
+        with parser_diagnostics(private_options=options.private):
+            results = self._search_results(payload)
         return keyword_hits_from_results(results, self.name, logger=logging.getLogger(__name__))
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
+
         def parse(payload: object) -> URLFetchCandidate:
             root = self._response_root(payload, "fetch")
             if not normalized_match(
@@ -145,8 +174,12 @@ class ApifyAdapter:
             self._fetch_api_url,
             stage="fetch",
             headers=self._headers,
-            json_body={"url": str(url), "formats": ["markdown"]},
+            json_body=compose_parameters(
+                {"url": str(url), "formats": ["markdown"]}, options.values
+            ),
+            private_options=options.private,
             preview_bodies=False,
             response_diagnostics=partial(fetch_response_diagnostics, parse=parse),
         )
-        return parse_fetch_with_diagnostics(payload, parse)
+        with parser_diagnostics(private_options=options.private):
+            return parse_fetch_with_diagnostics(payload, parse)

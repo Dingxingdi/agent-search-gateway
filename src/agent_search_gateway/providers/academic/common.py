@@ -12,10 +12,26 @@ from ...errors import ErrorCode, ProtocolFailure
 from ...observability import log_event
 from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
-from ..http import ResponseDiagnosticExtractor
+from ..http import ResponseDiagnosticExtractor, join_endpoint
 from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
+
+# These discovery adapters require synchronous, fixed-format paper responses.
+SEARCH_RESPONSE_CONTROLS = (
+    ("format",),
+    ("response_mode",),
+    ("response_format",),
+    ("output",),
+    ("output_format",),
+    ("callback",),
+    ("callback_url",),
+    ("callbackUrl",),
+    ("webhook",),
+    ("webhook_url",),
+    ("webhookUrl",),
+    ("actions",),
+)
 
 
 class AcademicHttpExecutor(Protocol):
@@ -29,6 +45,8 @@ class AcademicHttpExecutor(Protocol):
         params: Mapping[str, Any] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> object: ...
 
     async def request_text(
@@ -41,6 +59,8 @@ class AcademicHttpExecutor(Protocol):
         params: Mapping[str, Any] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> str: ...
 
     async def request_xml(
@@ -53,6 +73,8 @@ class AcademicHttpExecutor(Protocol):
         params: Mapping[str, object] | None = None,
         json_body: object | None = None,
         response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
     ) -> ET.Element: ...
 
 
@@ -163,4 +185,4 @@ def nonnegative_int(value: object) -> int | None:
 
 
 def join_url(base: str, path: str) -> str:
-    return f"{base.rstrip('/')}/{path.lstrip('/')}"
+    return join_endpoint(base, path)

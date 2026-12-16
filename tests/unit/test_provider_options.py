@@ -1,0 +1,536 @@
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, time
+
+import pytest
+
+from agent_search_gateway.provider_options import (
+    OperationPolicy,
+    OptionError,
+    compose_parameters,
+    normalize_options,
+    resolve_options,
+    strict_json_loads,
+    validate_native,
+    validate_options_map,
+    validate_query_scalars,
+    validate_targets,
+)
+
+
+def test_query_scalars_must_fit_the_encoded_httpx_query_limit() -> None:
+    # "x=" occupies two bytes. Each percent-encoded snow character occupies nine.
+    validate_query_scalars({"x": "a" * 65534})
+    with pytest.raises(OptionError):
+        validate_query_scalars({"x": "a" * 65535})
+    with pytest.raises(OptionError):
+        validate_query_scalars({"x": "雪" * 7282})
+    with pytest.raises(OptionError):
+        validate_query_scalars({"x": "a" * 32766, "y": "b" * 32766})
+    value = {"x": "雪" * 7282}
+    assert resolve_options(OperationPolicy(), {}, value) == value
+
+
+def test_explicit_alias_wrapper_is_consumed_once() -> None:
+    fields = {"max_results": 5}
+    expected = {"tavily": {"max_results": 5}}
+    assert normalize_options("tavily", fields) == expected
+    assert normalize_options("tavily", expected) == expected
+    nested = {"tavily": {"tavily": {"max_results": 5}}}
+    assert normalize_options("tavily", nested) == nested
+    assert normalize_options("tavily", {"exa": fields}) == {"tavily": {"exa": fields}}
+
+
+@pytest.mark.parametrize("value", [None, [], 5, False, "private-value"])
+def test_options_and_each_alias_value_must_be_objects(value: object) -> None:
+    with pytest.raises(OptionError):
+        validate_options_map(value)
+    with pytest.raises(OptionError):
+        validate_options_map({"tavily": value})
+    with pytest.raises(OptionError):
+        normalize_options("tavily", value)
+    with pytest.raises(OptionError):
+        normalize_options("tavily", {"tavily": value})
+
+
+def test_matching_wrapper_cannot_have_siblings() -> None:
+    with pytest.raises(OptionError) as error:
+        normalize_options("tavily", {"tavily": {}, "private-name": "private-value"})
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("alias", [None, 2, "", " \t", "private-name\ud800"])
+def test_alias_is_a_nonblank_utf8_string(alias: object) -> None:
+    with pytest.raises(OptionError) as error:
+        validate_options_map({alias: {}})
+    assert "private" not in str(error.value)
+
+
+def test_normalization_excludes_the_alias_map_from_native_depth() -> None:
+    fields: dict[str, object] = {"limit": 5}
+    for _ in range(31):
+        fields = {"nested": fields}
+    wrapped = {"tavily": fields}
+    assert normalize_options("tavily", fields) == wrapped
+    assert normalize_options("tavily", wrapped) == wrapped
+    assert validate_options_map({"exa": {}, **wrapped}) == {"exa": {}, **wrapped}
+    too_deep = {"nested": fields}
+    with pytest.raises(OptionError):
+        normalize_options("tavily", too_deep)
+    with pytest.raises(OptionError):
+        normalize_options("tavily", {"tavily": too_deep})
+    with pytest.raises(OptionError):
+        validate_options_map({"exa": {}, "tavily": too_deep})
+
+
+def test_without_selector_only_a_canonical_alias_map_is_valid() -> None:
+    labels = ["original"]
+    shared = {"labels": labels}
+    supplied = {"tavily": shared, "exa": shared, "foreign": {}}
+    options = normalize_options(None, supplied)
+    assert options == supplied
+    assert normalize_options(None, {}) == {}
+    labels.clear()
+    assert options["tavily"]["labels"] == ["original"]
+    options["tavily"].clear()
+    assert options["exa"] == {"labels": ["original"]}
+    with pytest.raises(OptionError):
+        normalize_options(None, {"temperature": 0.2})
+
+
+@pytest.mark.parametrize("alias", ["private-name", "Tavily", " tavily "])
+def test_target_check_rejects_unselected_alias_even_when_empty(alias: str) -> None:
+    options = validate_options_map({"tavily": {"limit": 5}, alias: {}})
+    with pytest.raises(OptionError, match="^Options target an unselected provider$"):
+        validate_targets(options, ["tavily", "exa"])
+    assert options == {"tavily": {"limit": 5}, alias: {}}
+
+
+def test_target_check_allows_partial_overrides_without_changing_selection() -> None:
+    selected = ["first", "second", "first"]
+    options = normalize_options(None, {"second": {"limit": 5}})
+    validate_targets(options, selected)
+    assert selected == ["first", "second", "first"]
+    assert options == {"second": {"limit": 5}}
+    validate_targets({}, [])
+    with pytest.raises(OptionError):
+        validate_targets(options, [])
+
+
+def test_nested_override_retains_sibling_and_replaces_array() -> None:
+    policy = OperationPolicy(defaults={"tuning": {"age": 600, "labels": ["default"]}})
+    configured = {"tuning": {"age": 3600}}
+    override: dict[str, object] = {"tuning": {"labels": []}}
+
+    for _ in range(2):
+        result = resolve_options(policy, configured, override)
+        assert result == {"tuning": {"age": 3600, "labels": []}}
+        tuning = result["tuning"]
+        assert isinstance(tuning, dict)
+        assert type(tuning["age"]) is int
+        assert isinstance(tuning["labels"], list)
+        tuning["age"] = 42
+        tuning["labels"].append("mutated")
+
+
+def test_empty_and_omitted_objects_preserve_siblings() -> None:
+    policy = OperationPolicy(defaults={"tuning": {"age": 600}})
+    assert resolve_options(policy, {}, {}) == {"tuning": {"age": 600}}
+    assert resolve_options(policy, {"tuning": {"age": 700}}, {"tuning": {}}) == {
+        "tuning": {"age": 700}
+    }
+    assert resolve_options(policy, {}, {"extra": {}}) == {"tuning": {"age": 600}, "extra": {}}
+    assert resolve_options(OperationPolicy(), {}, {"tuning": {"age": 800}}) == {
+        "tuning": {"age": 800}
+    }
+
+
+def test_value_replacements_preserve_types_and_literal_null() -> None:
+    policy = OperationPolicy(defaults={"switch": False, "items": [{"id": 42}, {"id": 2}]})
+    source = {"switch": {"key": 1}, "count": False, "remove": {"child": "original"}}
+    updates = {"count": 0, "active": False, "note": "", "remove": None, "items": [{"id": 3}]}
+    result = resolve_options(policy, source, updates)
+    assert result == {
+        "switch": {"key": 1},
+        "count": 0,
+        "active": False,
+        "note": "",
+        "remove": None,
+        "items": [{"id": 3}],
+    }
+    assert type(result["count"]) is int
+    assert result["active"] is False
+    assert resolve_options(policy, source, {"switch": "new"})["switch"] == "new"
+
+
+def test_concurrent_resolutions_own_each_nested_container() -> None:
+    shared: list[dict[str, list[str]]] = [{"items": []}]
+    policy = OperationPolicy(defaults={"default": shared})
+    configured = {"configured": shared}
+    override = {"override": shared}
+
+    def prepare(label: str) -> dict[str, object]:
+        result = resolve_options(policy, configured, override)
+        for key, records in result.items():
+            assert isinstance(records, list)
+            records[0]["items"].append(f"{label}-{key}")
+        return result
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = executor.map(prepare, ("first", "second"))
+    assert shared == [{"items": []}]
+    for label, result in (("first", first), ("second", second)):
+        assert result == {
+            "default": [{"items": [f"{label}-default"]}],
+            "configured": [{"items": [f"{label}-configured"]}],
+            "override": [{"items": [f"{label}-override"]}],
+        }
+
+
+def test_override_cannot_repair_invalid_config() -> None:
+    def require_query_scalar(fields: dict[str, object]) -> None:
+        if "limit" in fields and type(fields["limit"]) is not int:
+            raise OptionError("Expected an integer")
+
+    policy = OperationPolicy(validate=require_query_scalar)
+    with pytest.raises(OptionError):
+        resolve_options(policy, {"limit": None}, {"limit": 10})
+    with pytest.raises(OptionError):
+        resolve_options(policy, {"limit": 10}, {"limit": None})
+    assert resolve_options(policy, {"limit": 10}, {"limit": 15}) == {"limit": 15}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"fixed": True}, {"fixed": {"nested": 2}}, None, ["item"], 0],
+    ids=["equal", "subtree", "null", "array", "scalar"],
+)
+def test_protected_path_reserves_subtree_and_requires_object_ancestors(value: object) -> None:
+    policy = OperationPolicy(protected=(("tuning", "fixed"),))
+    with pytest.raises(OptionError):
+        resolve_options(policy, {}, {"tuning": value})
+    with pytest.raises(OptionError):
+        resolve_options(policy, {"tuning": value}, {"tuning": {"sibling": 1}})
+
+
+def test_protection_preserves_spelling_and_allows_only_unrelated_paths() -> None:
+    policy = OperationPolicy(
+        protected=(("query",), ("targetQuery",), ("tuning", "fixed"), ("callback",))
+    )
+    fields = {
+        "details": {"query": 1},
+        "Query": "distinct casing",
+        "tuning": {"timeout_seconds": 2},
+        "tuning.fixed": "literal",
+        "question": "${UNEXPANDED}",
+        "unknown": ["@file"],
+    }
+    assert resolve_options(policy, {}, fields) == fields
+    for key in ("query", "targetQuery", "callback"):
+        with pytest.raises(OptionError):
+            resolve_options(policy, {}, {key: "private-value"})
+    dotted = OperationPolicy(protected=(("tuning.fixed",),))
+    with pytest.raises(OptionError):
+        resolve_options(dotted, {}, fields)
+
+
+def test_policy_additions_are_rechecked_without_leaking_conditional_defaults() -> None:
+    def add_limit(fields: dict[str, object]) -> None:
+        if fields.get("enabled_feature"):
+            fields.setdefault("limit", 50)
+
+    policy = OperationPolicy(validate=add_limit)
+    configured = {"enabled_feature": True}
+    assert resolve_options(policy, configured, {}) == {"enabled_feature": True, "limit": 50}
+    assert resolve_options(policy, configured, {"enabled_feature": False}) == {
+        "enabled_feature": False
+    }
+    assert configured == {"enabled_feature": True}
+
+    def invalid(fields: dict[str, object]) -> None:
+        fields["nested"] = {"key": float("inf")}
+
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(validate=invalid), {}, {})
+
+    def colliding(fields: dict[str, object]) -> None:
+        fields["fixed"] = 1
+
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(protected=(("fixed",),), validate=colliding), {}, {})
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "api_key",
+        "ApiKey",
+        "X-API-Key",
+        "X-Subscription-Token",
+        "x-goog-api-key",
+        "SGAI-APIKEY",
+        "token",
+        "access.Token",
+        "X-Auth-Token",
+        "x_accessToken",
+        "ID_TOKEN",
+        "session-token",
+        "JWT",
+        "accessSecret",
+        "authORIZATION",
+        "ApiKeyEnv",
+        "credential",
+        "contact-email_env",
+        "MAILTO",
+        "api.Endpoint",
+        "base_url",
+        "search_api_url",
+        "Fetch-API.Url",
+        "use-Proxy",
+        "HTTP_PROXY",
+        "allProxy",
+        "NO_PROXY",
+        "trust_env",
+        "proxyUsername",
+        "PROXY-password",
+        "proxy_auth",
+        "cookies",
+        "X_API_TOKEN",
+        "requestHeaders",
+        "headers",
+        "env",
+    ],
+)
+def test_restricted_names_are_checked_at_root_and_inside_array_members(name: str) -> None:
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(), {name: "private-value"}, {})
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(), {}, {name: "private-value"})
+    fields = {"private-fields": [[{name: "private-value"}]]}
+    with pytest.raises(OptionError) as error:
+        resolve_options(OperationPolicy(), fields, {"private-fields": []})
+    assert "private" not in str(error.value)
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(), {}, fields)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "credential_strategy",
+        "providerStrategy",
+        "provider",
+        "enable_search",
+        "max-concurrency",
+        "rate_limits",
+        "quota",
+        "retry",
+        "request_timeout_seconds",
+        "min_interval_seconds",
+    ],
+)
+def test_gateway_controls_cannot_become_native_fields(name: str) -> None:
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(), {name: True}, {})
+    with pytest.raises(OptionError):
+        resolve_options(OperationPolicy(), {}, {name: True})
+
+
+@pytest.mark.parametrize(
+    "name", ["fetch_order", "Input-Limits", "llmRequestBodyBytes", "AGENT.prompt_bytes"]
+)
+def test_gateway_order_and_input_limits_are_reserved_only_at_root(name: str) -> None:
+    policy = OperationPolicy()
+    fields = {name: 1}
+    with pytest.raises(OptionError):
+        resolve_options(policy, fields, {})
+    with pytest.raises(OptionError):
+        resolve_options(policy, {}, fields)
+    nested = {"tuning": [fields]}
+    assert resolve_options(policy, nested, {}) == nested
+    assert resolve_options(policy, {}, nested) == nested
+
+
+def test_restricted_spelling_checks_do_not_ban_substrings_or_rewrite_keys() -> None:
+    fields = {
+        "max_tokens": 20,
+        "tuning": {"timeout_seconds": 15, "strategy": "fast", "enabled": True},
+        "profile.headers": "literal",
+        "header_summary": True,
+        "apiKeyCount": 4,
+        "proxy_region": "region",
+        "search_api_url_hint": "literal",
+        "continuation_token": "next",
+        "proxy_username_hint": "literal",
+        "fetch_policy": {"disable_cache_fallback": False},
+    }
+    assert resolve_options(OperationPolicy(), {}, fields) == fields
+
+
+@pytest.mark.parametrize(
+    "native",
+    [
+        {"private-name": "private-value"},
+        {"private-name": {"child": []}},
+        {"outer": {"fixed": 2}},
+        {"outer": None},
+        {"outer": []},
+    ],
+    ids=["equal", "subtree", "leaf", "null", "array"],
+)
+def test_composition_rejects_undeclared_collisions_before_send(native: dict[str, object]) -> None:
+    core = {"private-name": "private-value", "outer": {"fixed": 1}}
+    effective = resolve_options(OperationPolicy(), {}, native)
+    sent: list[dict[str, object]] = []
+    with pytest.raises(RuntimeError, match="^Provider parameter collision$"):
+        sent.append(compose_parameters(core, effective))
+    assert not sent
+
+
+def test_composition_preserves_shared_parents_and_copies_both_trees() -> None:
+    core = {"query": ["core"], "outer": {"fixed": True}}
+    native = {"outer": {"filters": [{"new": "option"}]}}
+    for _ in range(2):
+        result = compose_parameters(core, native)
+        assert result == {
+            "query": ["core"],
+            "outer": {"fixed": True, "filters": [{"new": "option"}]},
+        }
+        query, outer = result["query"], result["outer"]
+        assert isinstance(query, list) and isinstance(outer, dict)
+        query.append("modified")
+        outer["fixed"] = False
+        outer["filters"][0].clear()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "-1e999",
+        r'"\ud800"',
+        r'{"\udfff":true}',
+        r'[{"same":0,"s\u0061me":1}]',
+        '"unterminated',
+        "[" * 10_000 + "]" * 10_000,
+    ],
+    ids=[
+        "nan",
+        "inf",
+        "negative-inf",
+        "overflow",
+        "surrogate",
+        "key",
+        "duplicate",
+        "syntax",
+        "depth",
+    ],
+)
+def test_strict_json_errors_do_not_expose_input_or_parser_errors(value: str) -> None:
+    with pytest.raises(OptionError) as error:
+        strict_json_loads('{"private-key":["private-value",' + value + "]}")
+    assert "private" not in str(error.value)
+    assert error.value.__context__ is None
+
+
+def test_strict_json_rejects_excessive_integer_digits() -> None:
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("No interpreter integer digit limit")
+    with pytest.raises(OptionError):
+        strict_json_loads("9" * (limit + 1))
+
+
+def test_strict_json_preserves_valid_text_and_numbers() -> None:
+    assert strict_json_loads(r'{"n":-3.25e2,"array":["\ud83d\ude00",true,0,null]}') == {
+        "n": -325.0,
+        "array": ["😀", True, 0, None],
+    }
+
+
+def test_native_object_preserves_types_and_owns_each_container() -> None:
+    scalars = [False, True, 1, 2.25, "0", "", None, "☕"]
+    nested = {"values": scalars}
+    source = {" key ": [nested], "other": nested}
+    result = validate_native(source)
+    assert result == source
+    scalars.clear()
+    nested.clear()
+    source.clear()
+    first = result[" key "]
+    assert isinstance(first, list)
+    values = first[0]["values"]
+    assert values == [False, True, 1, 2.25, "0", "", None, "☕"]
+    assert values[0] is False and values[1] is True
+    assert type(values[2]) is int
+    values.append("more")
+    assert result["other"] == {"values": [False, True, 1, 2.25, "0", "", None, "☕"]}
+
+
+@pytest.mark.parametrize("value", [None, [], 0, False, "object"])
+def test_native_requires_an_object(value: object) -> None:
+    with pytest.raises(OptionError):
+        validate_native(value)
+
+
+@pytest.mark.parametrize("key", [None, False, 2, "", " \t\u2002", "private-key\ud800"])
+def test_native_requires_nonblank_utf8_string_keys(key: object) -> None:
+    with pytest.raises(OptionError) as error:
+        validate_native({"items": [{key: "private-value"}]})
+    assert "private" not in str(error.value)
+    assert error.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "private-value\ud800",
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        date(2026, 1, 2),
+        datetime(2026, 1, 2, 12, 30),
+        time(12, 30),
+        ("private-value",),
+        b"private-value",
+    ],
+)
+def test_native_rejects_non_json_values(value: object) -> None:
+    with pytest.raises(OptionError) as error:
+        validate_native({"items": [{"private-key": value}]})
+    assert "private" not in str(error.value)
+    assert error.value.__context__ is None
+
+
+def test_native_rejects_integers_the_serializer_cannot_encode() -> None:
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("No interpreter integer digit limit")
+    with pytest.raises(OptionError) as error:
+        validate_native({"large": [10**limit]})
+    assert error.value.__context__ is None
+
+
+@pytest.mark.parametrize("levels", [31, 32, 33])
+def test_native_depth_counts_mixed_containers_without_transport_wrappers(levels: int) -> None:
+    native: object = 0
+    for level in range(levels, 0, -1):
+        native = {"child": native} if level % 2 else [native]
+    frame = strict_json_loads(json.dumps({"options": {"alias": native}}))
+    assert isinstance(frame, dict)
+    received = frame["options"]["alias"]
+    if levels == 33:
+        with pytest.raises(OptionError):
+            validate_native(received)
+    else:
+        assert validate_native(received) == native
+
+
+def test_native_rejects_a_cycle_before_exhausting_the_stack() -> None:
+    cycle: list[object] = []
+    cycle.append(cycle)
+    with pytest.raises(OptionError):
+        validate_native({"items": cycle})

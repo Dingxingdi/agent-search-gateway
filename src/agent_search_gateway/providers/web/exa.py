@@ -5,11 +5,18 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     endpoint,
@@ -18,6 +25,7 @@ from .common import (
     non_empty_string,
     normalized_match,
     optional_string,
+    parser_diagnostics,
     require_list,
     require_object,
     selected_error_fields,
@@ -31,6 +39,19 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 class ExaAdapter:
+    search_policy = OperationPolicy(
+        protected=(
+            ("query",),
+            ("queries",),
+            ("additionalQueries",),
+            ("contents", "highlights"),
+            *OUT_OF_BAND_ACTIONS,
+        )
+    )
+    fetch_policy = OperationPolicy(
+        protected=(("urls",), ("url",), ("ids",), ("text",), *OUT_OF_BAND_ACTIONS)
+    )
+
     def __init__(
         self,
         *,
@@ -48,14 +69,20 @@ class ExaAdapter:
     def _headers(self) -> dict[str, str]:
         return {"x-api-key": self._secret.reveal()}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
-            json_body={"query": query, "contents": {"highlights": True}},
+            json_body=compose_parameters(
+                {"query": query, "contents": {"highlights": True}}, options.values
+            ),
+            private_options=options.private,
         )
         root = require_object(payload, self.name, "search", "response")
         results = require_list(root.get("results"), self.name, "search", "results")
@@ -93,16 +120,21 @@ class ExaAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/contents"),
             stage="fetch",
             response_diagnostics=lambda response: self._fetch_response_diagnostics(response, url),
             headers=self._headers,
-            json_body={"urls": [str(url)], "text": True},
+            json_body=compose_parameters({"urls": [str(url)], "text": True}, options.values),
+            private_options=options.private,
         )
-        return self._parse_fetch(payload, url)
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_fetch(payload, url)
 
     def _fetch_response_diagnostics(
         self, response: ResponseContext[object], url: NormalizedURL

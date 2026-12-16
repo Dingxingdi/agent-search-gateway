@@ -10,9 +10,17 @@ from datetime import date
 
 from ...academic.normalization import normalize_doi
 from ...observability import SecretValue
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ..contracts import PaperSearchHit
+from ..http import validate_query_params
 from ..response import ResponseContext
 from .common import (
+    SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
     as_mapping,
@@ -35,6 +43,11 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 
 class CrossrefProvider:
     name = "crossref"
+    search_policy = OperationPolicy(
+        defaults={"rows": 10, "sort": "relevance", "order": "desc"},
+        protected=(("query",), ("select",), ("mailto",), *SEARCH_RESPONSE_CONTROLS),
+        query_paths=((),),
+    )
 
     def __init__(
         self,
@@ -47,21 +60,27 @@ class CrossrefProvider:
         self._api_url = api_url
         self._contact = contact_email
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
-        params: dict[str, object] = {
-            "query": query,
-            "rows": 10,
-            "sort": "relevance",
-            "order": "desc",
-        }
+    def _search_params(self, query: str, options: PreparedOptions) -> tuple[str, dict[str, object]]:
+        core: dict[str, object] = {"query": query}
         if self._contact is not None:
             reveal = self._contact.reveal
-            params["mailto"] = reveal()
+            core["mailto"] = reveal()
+        return join_url(self._api_url, "works"), compose_parameters(core, options.values)
+
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_query_params(*self._search_params(target, options))
+
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
+        url, params = self._search_params(query, options)
         payload = await self._executor.request_json(
             "GET",
-            join_url(self._api_url, "works"),
+            url,
             stage="paper_search",
             params=params,
+            private_options=options.private,
             response_diagnostics=_response_diagnostics,
         )
         envelope = as_mapping(payload)

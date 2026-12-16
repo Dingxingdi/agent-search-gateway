@@ -5,11 +5,18 @@ from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...provider_options import (
+    OperationPolicy,
+    PreparedOptions,
+    compose_parameters,
+    prepare_options,
+)
 from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
+    OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
     configured_string,
@@ -17,6 +24,7 @@ from .common import (
     failure,
     non_empty_string,
     optional_string,
+    parser_diagnostics,
     require_list,
     require_object,
     selected_error_fields,
@@ -50,6 +58,11 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 class ScrapeGraphAIAdapter:
+    search_policy = OperationPolicy(protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS))
+    fetch_policy = OperationPolicy(
+        protected=(("url",), ("urls",), ("formats",), *OUT_OF_BAND_ACTIONS)
+    )
+
     def __init__(
         self,
         *,
@@ -67,24 +80,29 @@ class ScrapeGraphAIAdapter:
     def _headers(self) -> dict[str, str]:
         return {"SGAI-APIKEY": self._secret.reveal()}
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/api/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
-            json_body={"query": query},
+            json_body=compose_parameters({"query": query}, options.values),
+            private_options=options.private,
         )
-        root = require_object(payload, self.name, "search", "response")
-        if root.get("error") is not None or root.get("detail") is not None:
-            raise failure(
-                self.name,
-                "search",
-                "provider reported failure",
-                diagnostics=best_effort_diagnostics(lambda: _search_error_fields(root)),
-            )
-        results = require_list(root.get("results"), self.name, "search", "results")
+        with parser_diagnostics(private_options=options.private):
+            root = require_object(payload, self.name, "search", "response")
+            if root.get("error") is not None or root.get("detail") is not None:
+                raise failure(
+                    self.name,
+                    "search",
+                    "provider reported failure",
+                    diagnostics=best_effort_diagnostics(lambda: _search_error_fields(root)),
+                )
+            results = require_list(root.get("results"), self.name, "search", "results")
         counts = CandidateCounts(len(results))
         hits: list[KeywordSearchHit] = []
         for item in results:
@@ -120,16 +138,23 @@ class ScrapeGraphAIAdapter:
         )
         return hits
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        options = effective_options or prepare_options(self.fetch_policy, {}, {})
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/api/scrape"),
             stage="fetch",
             response_diagnostics=self._fetch_response_diagnostics,
             headers=self._headers,
-            json_body={"url": str(url), "formats": [{"type": "markdown"}]},
+            json_body=compose_parameters(
+                {"url": str(url), "formats": [{"type": "markdown"}]}, options.values
+            ),
+            private_options=options.private,
         )
-        return self._parse_fetch(payload)
+        with parser_diagnostics(private_options=options.private):
+            return self._parse_fetch(payload)
 
     def _fetch_response_diagnostics(
         self, response: ResponseContext[object]

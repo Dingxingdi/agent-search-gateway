@@ -188,8 +188,16 @@ async def test_zhihu_branch_cancellation_cancels_and_awaits_sibling(
 
     class ControlledRequester:
         async def request_json(
-            self, method: str, url: str, *, stage: str, **kwargs: object
+            self,
+            method: str,
+            url: str,
+            *,
+            stage: str,
+            preview_bodies: bool = True,
+            private_options: bool = False,
+            **kwargs: object,
         ) -> object:
+            assert preview_bodies and not private_options
             task = asyncio.current_task()
             assert task is not None
             tasks[stage] = task

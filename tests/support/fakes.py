@@ -3,11 +3,13 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import deepcopy
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import LLMInvocation, OAResolution
+from agent_search_gateway.provider_options import NativeOptions, OperationPolicy, PreparedOptions
 from agent_search_gateway.providers.contracts import (
     ChatMessage,
     KeywordSearchHit,
@@ -31,9 +33,13 @@ class FakeKeywordSearchProvider:
         self.result = list(result)
         self.failure = failure
         self.calls: list[str] = []
+        self.options_calls: list[PreparedOptions | None] = []
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
         self.calls.append(query)
+        self.options_calls.append(deepcopy(effective_options))
         if self.failure is not None:
             raise self.failure
         return list(self.result)
@@ -50,9 +56,13 @@ class FakeAcademicSearchProvider:
         self.result = list(result)
         self.failure = failure
         self.calls: list[str] = []
+        self.options_calls: list[PreparedOptions | None] = []
 
-    async def search(self, query: str) -> list[PaperSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
         self.calls.append(query)
+        self.options_calls.append(deepcopy(effective_options))
         if self.failure is not None:
             raise self.failure
         return list(self.result)
@@ -88,9 +98,13 @@ class FakeURLFetchProvider:
         self.result = result or URLFetchCandidate(raw_content="fake raw")
         self.failure = failure
         self.calls: list[NormalizedURL] = []
+        self.options_calls: list[PreparedOptions | None] = []
 
-    async def fetch(self, url: NormalizedURL) -> URLFetchCandidate:
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
         self.calls.append(url)
+        self.options_calls.append(deepcopy(effective_options))
         if self.failure is not None:
             raise self.failure
         return self.result
@@ -142,6 +156,8 @@ def pooled_web(
     capacity: CapacityGate | None = None,
     rate: RateGate | None = None,
     *,
+    policies: Mapping[str, OperationPolicy] | None = None,
+    extra_body: Mapping[str, NativeOptions] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> PooledWebProvider:
@@ -152,5 +168,7 @@ def pooled_web(
             [CredentialMember(adapter, capacity, rate)],
             monotonic=monotonic,
             sleep=sleep,
-        )
+        ),
+        policies=policies,
+        extra_body=extra_body,
     )
