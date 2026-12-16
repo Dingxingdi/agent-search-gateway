@@ -1,7 +1,7 @@
 """Real and recording HTTP executors for provider adapter contract tests."""
 
 import xml.etree.ElementTree as ET
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -68,10 +68,62 @@ class RecordedRequest:
         object.__setattr__(self, "json_body", deepcopy(self.json_body))
 
 
-class RecordingJsonExecutor:
-    def __init__(self, responses: list[object]) -> None:
+def _pop_response(responses: list[object], error: str) -> object:
+    if not responses:
+        raise AssertionError(error)
+    response = responses.pop(0)
+    if isinstance(response, BaseException):
+        raise response
+    return response
+
+
+class _TextRecorder:
+    def __init__(self, responses: Sequence[object]) -> None:
         self._responses = list(responses)
         self.requests: list[RecordedRequest] = []
+
+    def _record(self, request: RecordedRequest) -> object:
+        self.requests.append(request)
+        return _pop_response(self._responses, "unexpected HTTP request")
+
+    async def request_text(
+        self,
+        method: str,
+        url: str,
+        *,
+        stage: str,
+        headers: Mapping[str, str] | None = None,
+        params: Mapping[str, object] | None = None,
+        json_body: object | None = None,
+        response_diagnostics: ResponseDiagnosticExtractor | None = None,
+        preview_bodies: bool = True,
+        private_options: bool = False,
+    ) -> str:
+        response = self._record(
+            RecordedRequest(
+                method,
+                url,
+                stage,
+                headers,
+                params,
+                json_body,
+                "text",
+                preview_bodies=preview_bodies,
+                private_options=private_options,
+            )
+        )
+        if not isinstance(response, str):
+            raise AssertionError("expected text response")
+        return response
+
+
+class RecordingTextExecutor(_TextRecorder):
+    def __init__(self, responses: list[str | BaseException]) -> None:
+        super().__init__(responses)
+
+
+class RecordingJsonExecutor(_TextRecorder):
+    """Consume JSON, text and XML responses in the order they were queued."""
 
     async def request_json(
         self,
@@ -91,7 +143,7 @@ class RecordingJsonExecutor:
         inherit_client_defaults: bool = True,
     ) -> object:
         request_headers = headers() if callable(headers) else headers
-        self.requests.append(
+        return self._record(
             RecordedRequest(
                 method,
                 url,
@@ -104,38 +156,6 @@ class RecordingJsonExecutor:
                 private_options=private_options,
             )
         )
-        return self._pop_response()
-
-    async def request_text(
-        self,
-        method: str,
-        url: str,
-        *,
-        stage: str,
-        headers: Mapping[str, str] | None = None,
-        params: Mapping[str, object] | None = None,
-        json_body: object | None = None,
-        response_diagnostics: ResponseDiagnosticExtractor | None = None,
-        preview_bodies: bool = True,
-        private_options: bool = False,
-    ) -> str:
-        self.requests.append(
-            RecordedRequest(
-                method,
-                url,
-                stage,
-                headers,
-                params,
-                json_body,
-                "text",
-                preview_bodies=preview_bodies,
-                private_options=private_options,
-            )
-        )
-        response = self._pop_response()
-        if not isinstance(response, str):
-            raise AssertionError("expected text response")
-        return response
 
     async def request_xml(
         self,
@@ -150,7 +170,7 @@ class RecordingJsonExecutor:
         preview_bodies: bool = True,
         private_options: bool = False,
     ) -> ET.Element:
-        self.requests.append(
+        response = self._record(
             RecordedRequest(
                 method,
                 url,
@@ -163,168 +183,25 @@ class RecordingJsonExecutor:
                 private_options=private_options,
             )
         )
-        response = self._pop_response()
         if not isinstance(response, str):
             raise AssertionError("expected XML response")
         return ET.fromstring(response)
 
-    def _pop_response(self) -> object:
-        if not self._responses:
-            raise AssertionError("unexpected HTTP request")
-        response = self._responses.pop(0)
-        if isinstance(response, BaseException):
-            raise response
-        return response
 
+class RecordingHttpExecutor(RecordingJsonExecutor):
+    """Keep JSON responses separate from the queue shared by text and XML."""
 
-class RecordingTextExecutor:
-    def __init__(self, responses: list[str | BaseException]) -> None:
-        self._responses = list(responses)
-        self.requests: list[RecordedRequest] = []
-
-    async def request_text(
-        self,
-        method: str,
-        url: str,
-        *,
-        stage: str,
-        headers: Mapping[str, str] | None = None,
-        params: Mapping[str, object] | None = None,
-        json_body: object | None = None,
-        response_diagnostics: ResponseDiagnosticExtractor | None = None,
-        preview_bodies: bool = True,
-        private_options: bool = False,
-    ) -> str:
-        self.requests.append(
-            RecordedRequest(
-                method,
-                url,
-                stage,
-                headers,
-                params,
-                json_body,
-                "text",
-                preview_bodies=preview_bodies,
-                private_options=private_options,
-            )
-        )
-        if not self._responses:
-            raise AssertionError("unexpected HTTP request")
-        response = self._responses.pop(0)
-        if isinstance(response, BaseException):
-            raise response
-        return response
-
-
-class RecordingHttpExecutor:
     def __init__(
         self,
         *,
         json_responses: list[object] | None = None,
         text_responses: list[str | BaseException] | None = None,
     ) -> None:
-        self._json_responses = list(json_responses or [])
-        self._text_responses = list(text_responses or [])
-        self.requests: list[RecordedRequest] = []
+        super().__init__(json_responses or [])
+        self._text_responses: list[object] = list(text_responses or [])
 
-    async def request_json(
-        self,
-        method: str,
-        url: str,
-        *,
-        stage: str,
-        headers: RequestHeaders | None = None,
-        params: Mapping[str, object] | None = None,
-        json_body: object | None = None,
-        response_inspector: ResponseInspector | None = None,
-        response_diagnostics: ResponseDiagnosticExtractor | None = None,
-        response_decoder: ResponseDecoder | None = None,
-        max_response_bytes: int | None = None,
-        preview_bodies: bool = True,
-        private_options: bool = False,
-        inherit_client_defaults: bool = True,
-    ) -> object:
-        request_headers = headers() if callable(headers) else headers
-        self.requests.append(
-            RecordedRequest(
-                method,
-                url,
-                stage,
-                request_headers,
-                params,
-                json_body,
-                "json",
-                preview_bodies=preview_bodies,
-                private_options=private_options,
-            )
-        )
-        if not self._json_responses:
-            raise AssertionError("unexpected JSON HTTP request")
-        response = self._json_responses.pop(0)
-        if isinstance(response, BaseException):
-            raise response
-        return response
-
-    async def request_text(
-        self,
-        method: str,
-        url: str,
-        *,
-        stage: str,
-        headers: Mapping[str, str] | None = None,
-        params: Mapping[str, object] | None = None,
-        json_body: object | None = None,
-        response_diagnostics: ResponseDiagnosticExtractor | None = None,
-        preview_bodies: bool = True,
-        private_options: bool = False,
-    ) -> str:
-        self.requests.append(
-            RecordedRequest(
-                method,
-                url,
-                stage,
-                headers,
-                params,
-                json_body,
-                "text",
-                preview_bodies=preview_bodies,
-                private_options=private_options,
-            )
-        )
-        return self._pop_text()
-
-    async def request_xml(
-        self,
-        method: str,
-        url: str,
-        *,
-        stage: str,
-        headers: Mapping[str, str] | None = None,
-        params: Mapping[str, object] | None = None,
-        json_body: object | None = None,
-        response_diagnostics: ResponseDiagnosticExtractor | None = None,
-        preview_bodies: bool = True,
-        private_options: bool = False,
-    ) -> ET.Element:
-        self.requests.append(
-            RecordedRequest(
-                method,
-                url,
-                stage,
-                headers,
-                params,
-                json_body,
-                "xml",
-                preview_bodies=preview_bodies,
-                private_options=private_options,
-            )
-        )
-        return ET.fromstring(self._pop_text())
-
-    def _pop_text(self) -> str:
-        if not self._text_responses:
-            raise AssertionError("unexpected text HTTP request")
-        response = self._text_responses.pop(0)
-        if isinstance(response, BaseException):
-            raise response
-        return response
+    def _record(self, request: RecordedRequest) -> object:
+        self.requests.append(request)
+        if request.response_mode == "json":
+            return _pop_response(self._responses, "unexpected JSON HTTP request")
+        return _pop_response(self._text_responses, "unexpected text HTTP request")
