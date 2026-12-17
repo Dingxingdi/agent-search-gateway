@@ -4,7 +4,7 @@
 
 ## Supported user-facing interfaces
 
-This policy covers the interfaces below. The unified Search changes are unreleased. For the published v8.0.0 interface use its [tagged policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/docs/public-interface.md).
+This policy covers the v9.0.0 interfaces below. For v8.0.0, see its [tagged policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/docs/public-interface.md).
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;

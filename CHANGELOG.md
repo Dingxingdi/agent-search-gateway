@@ -8,9 +8,11 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [9.0.0] - 2026-12-17
+
 ### Changed
 
-- **Breaking, unreleased.** CLI and MCP now expose `search` and `fetch`. Unfiltered searches can reach more sources. Use `--providers` to limit calls or `include_others` to retain eligible defaults. Every row in `search-<request_id>.jsonl` has a type. Replace `search_llm` and `search_agent` lists with one Search default per alias, preserve `fetch_llm` and configure Linkup depth. Follow the [unified search migration](README.md#unified-search-migration) before restarting matching clients and daemon.
+- **Breaking interface change (#149).** Upgrade the CLI, daemon and MCP server together. Use `search` in place of the four search commands and `fetch` in place of `url-fetch`. Unfiltered searches can reach more sources and increase costs. Use `--providers` to limit calls or `include_others` to retain eligible defaults. Read the `type` field on every row in `search-<request_id>.jsonl`. Replace `search_llm` and `search_agent` lists with one Search default per alias, preserve `fetch_llm` and configure Linkup depth. Follow the [unified search migration](README.md#unified-search-migration) before restarting matching clients and daemon.
 
 ## [8.0.0] - 2026-12-16
 
