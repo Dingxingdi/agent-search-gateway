@@ -7,8 +7,9 @@ from agent_search_gateway.config import resolve_config
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
-    AgentSearchRequest,
     ErrorResponse,
+    SearchEntry,
+    SearchRequest,
     ShutdownRequest,
     SuccessResponse,
 )
@@ -59,7 +60,10 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
     state: dict[str, object] = {}
     async with _running_daemon(daemon) as daemon_task:
         active = asyncio.create_task(
-            send_request(paths.socket_file, AgentSearchRequest("q", "all"))
+            send_request(
+                paths.socket_file,
+                SearchRequest(question="q", providers={"agent:primary": (SearchEntry(),)}),
+            )
         )
         try:
             async with asyncio.timeout(2):
@@ -67,7 +71,7 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
                 stop = asyncio.create_task(send_request(paths.socket_file, ShutdownRequest()))
                 await waiting.wait()
                 assert await send_request(
-                    paths.socket_file, AgentSearchRequest("new")
+                    paths.socket_file, SearchRequest(question="new")
                 ) == ErrorResponse(
                     ErrorCode.DAEMON_SHUTTING_DOWN,
                     "Daemon is shutting down",

@@ -8,13 +8,14 @@ import pytest
 from agent_search_gateway.config import resolve_web_provider_config
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.models import RetryPolicy, SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate, WebAdapter
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -24,6 +25,71 @@ _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/parallel"
 
 def _fixture(name: str) -> object:
     return json.loads((_FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def test_parallel_requires_terms_after_option_validation() -> None:
+    registration = build_default_registry().require("parallel")
+    provider = PooledWebProvider(
+        CredentialPool[WebAdapter]("web", "parallel", []),
+        policies=registration.operation_policies,
+        bind_search=registration.bind_search,
+    )
+    question = SearchInputs(None, "question?")
+    with pytest.raises(OptionError, match="mode"):
+        provider.prepare_search(question, SearchEntry(extra_body={"mode": "invalid"}))
+    with pytest.raises(OptionError, match="fetch_policy"):
+        provider.prepare_search(
+            question, SearchEntry(extra_body={"advanced_settings": {"fetch_policy": []}})
+        )
+    assert provider.prepare_search(question, SearchEntry()) is None
+
+
+@pytest.mark.parametrize(
+    ("question", "configured", "override", "expected"),
+    [
+        pytest.param(None, {}, {}, {}, id="terms"),
+        pytest.param("graph", {}, {}, {}, id="identical"),
+        pytest.param("问" * 5000, {}, {}, {"objective": "问" * 5000}, id="limit"),
+        pytest.param("问" * 5001, {}, {}, {}, id="over"),
+        pytest.param("why?", {"objective": "old"}, {}, {"objective": "old"}, id="configured"),
+        pytest.param(
+            "why?", {"objective": "old"}, {"objective": None}, {"objective": None}, id="null"
+        ),
+        pytest.param(
+            "why?", {}, {"objective": "x" * 5001}, {"objective": "x" * 5001}, id="explicit"
+        ),
+    ],
+)
+async def test_parallel_preserves_primary_and_explicit_objective(
+    question: str | None,
+    configured: dict[str, object],
+    override: dict[str, object],
+    expected: dict[str, object],
+) -> None:
+    registration = build_default_registry().require("parallel")
+    executor = RecordingJsonExecutor([{"results": []}])
+    adapter = ParallelAdapter(
+        name="parallel",
+        api_url="https://parallel.example.test/",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+    provider = PooledWebProvider(
+        CredentialPool[WebAdapter]("web", "parallel", [CredentialMember(adapter)]),
+        policies=registration.operation_policies,
+        extra_body={"search": {"mode": "fast", **configured}},
+        bind_search=registration.bind_search,
+    )
+    binding = provider.prepare_search(
+        SearchInputs("graph", question), SearchEntry(extra_body=override)
+    )
+    assert binding is not None and binding.options is not None
+    assert binding.options.values == {"mode": "fast", **configured, **override}
+    expected_goal = None if configured or override else expected.get("objective")
+    assert binding.options.goal == expected_goal
+    await provider.search(binding.query, effective_options=binding.options)
+    [request] = executor.requests
+    assert request.json_body == {"search_queries": ["graph"], "mode": "fast", **expected}
 
 
 async def test_parallel_search_builds_minimal_v1_request_and_maps_excerpts() -> None:

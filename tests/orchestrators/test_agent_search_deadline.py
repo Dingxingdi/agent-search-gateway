@@ -8,9 +8,14 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import AgentInvocation, OAResolution, SearchScope
+from agent_search_gateway.models import AgentInvocation, OAResolution, SearchEntry, SearchRequest
 from agent_search_gateway.providers.contracts import ChatMessage
-from tests.support.agent_search import agent_orchestrator, paper_markdown, web_markdown
+from tests.support.agent_search import (
+    SHARED_PAPER_ROW,
+    WaitingAcademicProvider,
+    agent_orchestrator,
+    web_markdown,
+)
 
 
 async def _with_real_watchdog(work: Awaitable[str]) -> str:
@@ -35,11 +40,14 @@ async def _with_real_watchdog(work: Awaitable[str]) -> str:
         await asyncio.gather(task, guard, return_exceptions=True)
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
+@pytest.mark.parametrize(
+    ("with_agent", "with_academic"), [(True, False), (False, True), (True, True)]
+)
 async def test_agent_workflow_can_complete_after_old_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    scope: SearchScope,
+    with_agent: bool,
+    with_academic: bool,
 ) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
     calls: list[str] = []
@@ -47,19 +55,29 @@ async def test_agent_workflow_can_complete_after_old_deadline(
     real_time = loop.time
     clock_offset = 0.0
 
-    async def runner(model: str | None, messages: Sequence[ChatMessage]) -> str:
-        branch = "paper" if "## Paper" in messages[0]["content"] else "web"
+    async def wait(branch: str) -> None:
         calls.append(branch)
-        if len(calls) == (2 if scope == "all" else 1):
+        if len(calls) == int(with_agent) + int(with_academic):
             entered.set()
         await release.wait()
-        return paper_markdown() if branch == "paper" else web_markdown()
 
-    search = agent_orchestrator(tmp_path, [AgentInvocation("a")], {"a": runner})
+    async def runner(model: str | None, messages: Sequence[ChatMessage]) -> str:
+        await wait("web")
+        return web_markdown()
+
+    paper = WaitingAcademicProvider(lambda: wait("paper"))
+    search = agent_orchestrator(
+        tmp_path,
+        [AgentInvocation("a")] if with_agent else [],
+        {"a": runner},
+        academic_providers=[paper] if with_academic else [],
+    )
 
     async def exercise() -> str:
         nonlocal clock_offset
-        task = asyncio.create_task(search.agent_search("q", request_id="11111111", scope=scope))
+        task = asyncio.create_task(
+            search.search(SearchRequest(question="q"), request_id="11111111")
+        )
         try:
             await entered.wait()
             clock_offset = 1141.0
@@ -76,22 +94,16 @@ async def test_agent_workflow_can_complete_after_old_deadline(
         path = Path(await _with_real_watchdog(exercise()))
 
     rows = [json.loads(line) for line in path.read_text().splitlines()]
-    expected_branches = ["web", "paper"] if scope == "all" else [scope]
-    assert sorted(calls) == sorted(expected_branches)
-    assert path.name == "agent-11111111.jsonl"
-    assert len(rows) == len(expected_branches)
-    if scope == "all":
-        assert [row["type"] for row in rows] == expected_branches
-    else:
-        assert "type" not in rows[0]
-    for branch, row in zip(expected_branches, rows, strict=True):
-        assert row["url"] == f"https://example.test/{branch}"
-        if branch == "web":
-            assert row["abstract"] == "Agent result"
-        else:
-            assert row["title"] == "Shared Paper"
-            assert row["identifiers"]["doi"] == "10.1000/shared"
-            assert row["sources"] == ["agent:a"]
+    expected: list[dict[str, object]] = []
+    if with_agent:
+        expected.append(
+            {"type": "web", "url": "https://example.test/web", "abstract": "Agent result"}
+        )
+    if with_academic:
+        expected.append(SHARED_PAPER_ROW)
+    assert sorted(calls) == sorted(str(row["type"]) for row in expected)
+    assert path.name == "search-11111111.jsonl"
+    assert rows == expected
 
 
 async def test_queued_invocation_gets_its_own_budget_after_old_deadline(
@@ -127,13 +139,23 @@ async def test_queued_invocation_gets_its_own_budget_after_old_deadline(
 
     search = agent_orchestrator(
         tmp_path,
-        [AgentInvocation("a", "first"), AgentInvocation("a", "second")],
+        [AgentInvocation("a")],
         {"a": runner},
     )
 
     async def exercise() -> str:
         nonlocal clock_offset
-        task = asyncio.create_task(search.agent_search("q", request_id="11111111"))
+        task = asyncio.create_task(
+            search.search(
+                SearchRequest(
+                    question="q",
+                    providers={
+                        "agent:a": (SearchEntry(model="first"), SearchEntry(model="second"))
+                    },
+                ),
+                request_id="11111111",
+            )
+        )
         try:
             await first_entered.wait()
             await second_queued.wait()
@@ -155,8 +177,8 @@ async def test_queued_invocation_gets_its_own_budget_after_old_deadline(
         path = Path(await _with_real_watchdog(exercise()))
 
     assert [json.loads(line) for line in path.read_text().splitlines()] == [
-        {"url": "https://example.test/first", "abstract": "first"},
-        {"url": "https://example.test/second", "abstract": "second"},
+        {"type": "web", "url": "https://example.test/first", "abstract": "first"},
+        {"type": "web", "url": "https://example.test/second", "abstract": "second"},
     ]
     assert starts[1] - starts[0] >= 1141
     assert gate.in_use == 0 and gate.max_observed_in_use == 1
@@ -186,21 +208,27 @@ async def test_completed_web_waits_for_paper_finalization_after_old_deadline(
             )
 
     async def runner(model: str | None, messages: Sequence[ChatMessage]) -> str:
-        if "## Paper" not in messages[0]["content"]:
-            web_finished.set()
-            return web_markdown()
+        web_finished.set()
+        return web_markdown()
+
+    async def wait_for_paper() -> None:
         if slow_phase == "paper":
             phase_entered.set()
             await release.wait()
-        return paper_markdown()
 
     search = agent_orchestrator(
-        tmp_path, [AgentInvocation("a")], {"a": runner}, resolver=Resolver()
+        tmp_path,
+        [AgentInvocation("a")],
+        {"a": runner},
+        resolver=Resolver(),
+        academic_providers=[WaitingAcademicProvider(wait_for_paper)],
     )
 
     async def exercise() -> str:
         nonlocal clock_offset
-        task = asyncio.create_task(search.agent_search("q", request_id="11111111", scope="all"))
+        task = asyncio.create_task(
+            search.search(SearchRequest(question="q"), request_id="11111111")
+        )
         try:
             await web_finished.wait()
             await phase_entered.wait()
@@ -221,55 +249,64 @@ async def test_completed_web_waits_for_paper_finalization_after_old_deadline(
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert [row["type"] for row in rows] == ["web", "paper"]
     assert rows[0] == {"type": "web", "url": "https://example.test/web", "abstract": "Agent result"}
-    assert rows[1]["url"] == "https://example.test/paper"
-    assert rows[1]["sources"] == ["agent:a"]
-    assert rows[1]["is_open_access"] is True
-    assert rows[1]["oa_status"] == "gold"
+    assert rows[1] == {**SHARED_PAPER_ROW, "is_open_access": True, "oa_status": "gold"}
 
 
 async def test_external_cancellation_remains_cancellation_and_awaits_cleanup(
     tmp_path: Path,
 ) -> None:
-    entered, cleaned = asyncio.Event(), asyncio.Event()
+    entered = asyncio.Barrier(3)
+    cleaned: list[str | None] = []
 
     async def runner(model: str | None, messages: Sequence[ChatMessage]) -> str:
-        entered.set()
         try:
+            await entered.wait()
             await asyncio.Event().wait()
         finally:
             await asyncio.sleep(0)
-            cleaned.set()
+            cleaned.append(model)
         return web_markdown()
 
     search = agent_orchestrator(tmp_path, [AgentInvocation("a")], {"a": runner})
-    task = asyncio.create_task(search.agent_search("q", request_id="11111111", scope="all"))
+    task = asyncio.create_task(
+        search.search(
+            SearchRequest(
+                question="q",
+                providers={"agent:a": (SearchEntry(model="first"), SearchEntry(model="second"))},
+            ),
+            request_id="11111111",
+        )
+    )
     async with asyncio.timeout(1):
         await entered.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert cleaned.is_set() and not list(tmp_path.glob("*.jsonl"))
-
-
-async def test_llm_search_still_completes_both_scopes(tmp_path: Path) -> None:
-    from tests.orchestrators.test_scoped_llm_search import ScopedClient, make_orchestrator
-
-    client = ScopedClient("old", synchronize_branches=True)
-    search = make_orchestrator(tmp_path, {"old": client})
-    path = Path(await search.llm_search("q", request_id="11111111", scope="all"))
-    assert path.exists() and client.calls == ["web", "paper"]
+    assert set(cleaned) == {"first", "second"} and not list(tmp_path.glob("*.jsonl"))
 
 
 async def test_single_agent_timeout_keeps_partial_success_semantics(tmp_path: Path) -> None:
+    calls: list[str | None] = []
+
     async def runner(model: str | None, messages: Sequence[ChatMessage]) -> str:
-        if "## Paper" in messages[0]["content"]:
+        calls.append(model)
+        if model == "slow":
             raise ExecutionFailure(
                 ErrorCode.ALL_PROVIDERS_FAILED, "Agent invocation failed", reason="timeout"
             )
         return web_markdown()
 
     search = agent_orchestrator(tmp_path, [AgentInvocation("a")], {"a": runner})
-    path = Path(await search.agent_search("q", request_id="11111111", scope="all"))
+    path = Path(
+        await search.search(
+            SearchRequest(
+                question="q", providers={"agent:a": (SearchEntry(), SearchEntry(model="slow"))}
+            ),
+            request_id="11111111",
+        )
+    )
     assert path.read_bytes() == (
         b'{"type":"web","url":"https://example.test/web","abstract":"Agent result"}\n'
     )
+
+    assert calls == [None, "slow"]

@@ -7,7 +7,6 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import LLMInvocation, OAResolution
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.contracts import (
@@ -48,25 +47,6 @@ class _AcceptanceLLMClient:
         messages: Sequence[ChatMessage],
     ) -> str:
         if invocation.model == "search-model":
-            if "## Paper" in messages[0]["content"]:
-                return (
-                    "## Paper\n"
-                    "Title: LLM Academic Paper\n"
-                    "Authors: L. Author\n"
-                    "Abstract: LLM paper abstract\n"
-                    "DOI: \n"
-                    "arXiv: \n"
-                    "Published: 2024-01-03\n"
-                    "Updated: \n"
-                    "URL: https://example.com/llm-paper\n"
-                    "PDF: \n"
-                    "Venue: Example Workshop\n"
-                    "Topics: AI\n"
-                    "Citations: 3\n"
-                    "Open Access: unknown\n"
-                    "OA Status: \n"
-                    "License: "
-                )
             return "## Result\nURL: https://example.com/llm\nAbstract: LLM abstract\n"
         if invocation.model == "focus-model":
             prompt = messages[-1]["content"]
@@ -166,22 +146,17 @@ class AcceptanceRuntime:
             focus_summary=focus,
         )
         result_writer = ResultWriter(paths.results_dir)
-        paper_aggregator = PaperAggregator(("openalex", "crossref", "core", "llm:llm"))
+        paper_aggregator = PaperAggregator(("openalex", "crossref", "core"))
         self.search_orchestrator = SearchOrchestrator(
             keyword_providers=[keyword_provider],
+            academic_providers=self.academic_providers,
             llm_invocations=[search],
+            llm_protocols={"llm": ("openai", "chat_completions")},
             stages=stages,
             store=self.store,
             result_writer=result_writer,
             paper_aggregator=paper_aggregator,
             paper_resolver=self.oa_resolver,
-        )
-        self.paper_search_orchestrator = PaperSearchOrchestrator(
-            providers=self.academic_providers,
-            aggregator=paper_aggregator,
-            resolver=self.oa_resolver,
-            store=self.store,
-            result_writer=result_writer,
         )
         self.fetch_orchestrator = FetchOrchestrator(
             store=self.store,
@@ -267,13 +242,6 @@ class DebugAcceptanceRuntime:
             store=store,
             result_writer=result_writer,
         )
-        self.paper_search_orchestrator = PaperSearchOrchestrator(
-            providers=(),
-            aggregator=PaperAggregator(()),
-            resolver=None,
-            store=store,
-            result_writer=result_writer,
-        )
         self.fetch_orchestrator = FetchOrchestrator(
             store=store,
             scheduler=FetchScheduler([], stages),
@@ -327,7 +295,6 @@ class FilteringAcceptanceRuntime:
         )
         self.llm_invocations = (
             LLMInvocation("openai_main", "gpt-5"),
-            LLMInvocation("openai_main", "gpt-5-mini"),
             LLMInvocation("deepseek_main", "deepseek-v3"),
             LLMInvocation("azure_main", "gpt-5"),
         )
@@ -351,24 +318,19 @@ class FilteringAcceptanceRuntime:
         )
         self.oa_resolver = FakeOAResolver()
         result_writer = ResultWriter(paths.results_dir)
-        aggregator = PaperAggregator(
-            ("arxiv", "openalex", "llm:openai_main", "llm:deepseek_main", "llm:azure_main")
-        )
+        aggregator = PaperAggregator(("arxiv", "openalex"))
         self.search_orchestrator = SearchOrchestrator(
             keyword_providers=self.keyword_providers,
+            academic_providers=self.academic_providers,
             llm_invocations=self.llm_invocations,
+            llm_protocols={
+                item.provider: ("openai", "chat_completions") for item in self.llm_invocations
+            },
             stages=stages,
             store=self.store,
             result_writer=result_writer,
             paper_aggregator=aggregator,
             paper_resolver=self.oa_resolver,
-        )
-        self.paper_search_orchestrator = PaperSearchOrchestrator(
-            providers=self.academic_providers,
-            aggregator=aggregator,
-            resolver=self.oa_resolver,
-            store=self.store,
-            result_writer=result_writer,
         )
         self.fetch_orchestrator = FetchOrchestrator(
             store=self.store,

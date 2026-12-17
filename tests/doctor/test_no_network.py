@@ -86,7 +86,7 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
         target.write(
             '[agent_providers.local]\nharness = "antigravity"\n'
             'command = "/missing/agy"\n'
-            '[[search_agent.providers]]\nprovider = "local"\n'
+            "[agent_providers.local.search]\n"
         )
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -111,7 +111,7 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
     field = "api_" + "key_env"
     with paths.config_file.open("a") as target:
         target.write(
-            '[[search_llm.providers]]\nprovider = "primary"\nmodel = "search"\n'
+            '[llm_providers.primary.search]\nmodel = "search"\n'
             '[[fetch_llm.providers]]\nprovider = "public_only"\nmodel = "unknown-public-model"\n'
         )
         for stage in ("judge", "safety", "content_clean", "focus_summary"):

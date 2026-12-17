@@ -17,8 +17,8 @@ def extract(root: dict[str, Any]) -> tuple[str, str]:
     return markdown(data.get("markdown")) if isinstance(data, dict) else ("schema", "")
 
 
-SEARCH = Case("L1", "nimble", "keyword-search")
-FETCH = Case("L2", "nimble", "url-fetch", extract=extract)
+SEARCH = Case("L1", "nimble", "search", "web")
+FETCH = Case("L2", "nimble", "fetch", "web", extract=extract)
 
 
 async def test_live_nimble_search(tmp_path: Path) -> None:

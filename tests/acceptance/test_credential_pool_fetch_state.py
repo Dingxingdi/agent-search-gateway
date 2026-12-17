@@ -11,15 +11,23 @@ import pytest
 from agent_search_gateway import runtime as runtime_module
 from agent_search_gateway.credential_pool import CredentialPool
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
-from agent_search_gateway.models import ErrorResponse, URLFetchRequest, URLStatus
+from agent_search_gateway.models import (
+    ErrorResponse,
+    SuccessResponse,
+    URLFetchRequest,
+    URLRecord,
+    URLStatus,
+)
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.rate_limit import make_rate_gate
-from agent_search_gateway.url_normalization import normalize_url
+from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _successful_path
 from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _CHAT,
+    _EXTRACT,
+    _SCRAPE,
     _SEARCH,
     _TARGET,
     _completion,
@@ -40,7 +48,7 @@ def paths(tmp_path: Path) -> RuntimePaths:
 _RETRY = {"max_attempts": 2, "base_delay_seconds": 0.001, "max_delay_seconds": 0.001}
 
 
-@pytest.mark.parametrize("provider_args", [[], ["--provider", "langsearch"]])
+@pytest.mark.parametrize("provider_args", [[], ["--providers", '{"web:langsearch":[{}]}']])
 async def test_langsearch_search_requires_explicit_fetch(
     paths: RuntimePaths, provider_args: list[str]
 ) -> None:
@@ -81,9 +89,13 @@ async def test_langsearch_search_requires_explicit_fetch(
         },
     ) as runtime:
         path = _successful_path(
-            await _filtering_cli(paths, ["keyword-search", "article", *provider_args])
+            await _filtering_cli(paths, ["search", "--keywords", "article", *provider_args])
         )
-        assert json.loads(path.read_text()) == {"url": _TARGET, "abstract": "Abstract"}
+        assert json.loads(path.read_text()) == {
+            "type": "web",
+            "url": _TARGET,
+            "abstract": "Abstract",
+        }
         record = runtime.store.get(normalize_url(_TARGET))
         assert record is not None and record.status is URLStatus.NEED_FETCH
         assert (record.raw_content, record.content) == ("", "")
@@ -91,7 +103,7 @@ async def test_langsearch_search_requires_explicit_fetch(
         assert [str(request.url) for request in calls] == [search_url]
         assert stages == []
 
-        fetch_args = ["url-fetch", _TARGET]
+        fetch_args = ["fetch", _TARGET]
         assert await _filtering_cli(paths, fetch_args) == (0, body + "\n", "")
         ready = runtime.store.get(normalize_url(_TARGET))
         assert ready is not None and ready.status is URLStatus.READY
@@ -136,7 +148,7 @@ async def test_ordered_fetch_exhausts_member_retry_before_fallback(paths: Runtim
         overrides={"retry": _RETRY},
     ) as runtime:
         await _keyword(paths, "firecrawl")
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
             0,
             "Second member article\n",
             "",
@@ -170,7 +182,7 @@ async def test_omitted_limits_allow_independent_searches_to_enter_together(
 
     async with _gateway(paths, httpx.MockTransport(respond), web=("firecrawl",)):
         tasks = [
-            asyncio.create_task(_filtering_cli(paths, ["keyword-search", f"query-{index}"]))
+            asyncio.create_task(_filtering_cli(paths, ["search", "--keywords", f"query-{index}"]))
             for index in range(count)
         ]
         try:
@@ -254,11 +266,11 @@ async def test_independent_member_windows_count_physical_retries(
         },
         overrides={"retry": _RETRY},
     ):
-        code, _, stderr = await _filtering_cli(paths, ["keyword-search", "articles"])
+        code, _, stderr = await _filtering_cli(paths, ["search", "--keywords", "articles"])
         assert (code, stderr) == (0, "")
         for url in urls[:4]:
-            assert await _filtering_cli(paths, ["url-fetch", url]) == (0, "Article\n", "")
-        pending = asyncio.create_task(_filtering_cli(paths, ["url-fetch", urls[4]]))
+            assert await _filtering_cli(paths, ["fetch", url]) == (0, "Article\n", "")
+        pending = asyncio.create_task(_filtering_cli(paths, ["fetch", urls[4]]))
         try:
             await asyncio.wait_for(waiting.wait(), timeout=2)
             await clock.advance_to(period - 1)
@@ -268,11 +280,146 @@ async def test_independent_member_windows_count_physical_retries(
         finally:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
-        assert await _filtering_cli(paths, ["url-fetch", urls[5]]) == (0, "Article\n", "")
+        assert await _filtering_cli(paths, ["fetch", urls[5]]) == (0, "Article\n", "")
     retried_at = period + _RETRY["base_delay_seconds"]
     assert sent_at == [0, 0, 0, 0, period, retried_at, retried_at]
     assert sends == [*initial, "a", "a", "b"]
     assert attempts == [*urls[:5], urls[4], urls[5]]
+
+
+@pytest.mark.parametrize("candidate_first", [False, True], ids=["metadata-first", "body-first"])
+@pytest.mark.parametrize("failed", [False, True], ids=["ready", "retryable"])
+async def test_metadata_and_candidate_arrive_during_direct_fetch(
+    paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, candidate_first: bool, failed: bool
+) -> None:
+    entered, release, admitting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+    url = normalize_url(_TARGET)
+    body = "Search candidate"
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        endpoint = str(request.url)
+        if endpoint == _EXTRACT:
+            calls.append("fetch")
+            entered.set()
+            await release.wait()
+            if failed:
+                return httpx.Response(503)
+            hit = {"url": _TARGET, "raw_content": "Direct raw"}
+            return httpx.Response(200, json={"results": [hit]})
+        if endpoint == _SEARCH:
+            calls.append("metadata")
+            return _metadata()
+        if endpoint == "https://exa.test/search":
+            calls.append("body")
+            row = {"url": _TARGET, "highlights": ["Body abstract"], "text": body}
+            return httpx.Response(200, json={"results": [row]})
+        assert endpoint == _CHAT
+        calls.append(json.loads(request.content)["model"])
+        return _completion(request)
+
+    async with (
+        asyncio.timeout(5),
+        _gateway(
+            paths,
+            httpx.MockTransport(respond),
+            web=("firecrawl", "exa", "tavily"),
+            web_options={
+                "firecrawl": {"enable_fetch": False},
+                "exa": {"enable_fetch": False},
+                "tavily": {"enable_search": False},
+            },
+        ) as runtime,
+        asyncio.TaskGroup() as tasks,
+    ):
+        admit = runtime.store.admit_candidate
+
+        async def observe(
+            target: NormalizedURL, abstract: str, *, raw_content: str = "", content: str = ""
+        ) -> URLRecord:
+            admitting.set()
+            return await admit(target, abstract, raw_content=raw_content, content=content)
+
+        monkeypatch.setattr(runtime.store, "admit_candidate", observe)
+        direct = tasks.create_task(send_request(paths.socket_file, URLFetchRequest(_TARGET, None)))
+        await entered.wait()
+        if not candidate_first:
+            await _keyword(paths, "firecrawl")
+        candidate = tasks.create_task(_keyword(paths, "exa"))
+        await admitting.wait()
+        if candidate_first:
+            assert runtime.store.get(url) == URLRecord(url)
+            await _keyword(paths, "firecrawl")
+        assert not candidate.done() and not direct.done()
+        assert runtime.store.get(url) == URLRecord(url, abstract="Abstract")
+        order = ["body", "metadata"] if candidate_first else ["metadata", "body"]
+        assert calls == ["fetch", *order]
+        release.set()
+        await candidate
+        result = await direct
+        if failed:
+            assert result == ErrorResponse(
+                ErrorCode.ALL_PROVIDERS_FAILED, "All URL fetch provider pipelines failed"
+            )
+            assert runtime.store.get(url) == URLRecord(
+                url, body, body, "Abstract", URLStatus.NEED_JUDGE
+            )
+            assert calls == ["fetch", *order]
+            raw, clean = body, body
+            stages = ["judge", "safety"]
+        else:
+            raw, clean = "Direct raw", "Clean article"
+            assert result == SuccessResponse(clean)
+            assert runtime.store.get(url) == URLRecord(url, raw, clean, "Abstract", URLStatus.READY)
+            stages = ["judge", "content_clean", "safety"]
+            assert calls == ["fetch", *order, *stages]
+
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, clean + "\n", "")
+        assert calls == ["fetch", *order, *stages]
+        assert runtime.store.get(url) == URLRecord(url, raw, clean, "Abstract", URLStatus.READY)
+
+
+@pytest.mark.parametrize("search_first", [False, True], ids=["direct", "after-search"])
+async def test_semantic_rejection_then_execution_failure_caches_unavailable(
+    paths: RuntimePaths, search_first: bool
+) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        endpoint = str(request.url)
+        calls.append(endpoint)
+        if endpoint == _SEARCH:
+            return _metadata()
+        if endpoint == _EXTRACT:
+            hit = {"url": _TARGET, "raw_content": "Rejected page"}
+            return httpx.Response(200, json={"results": [hit]})
+        if endpoint == _CHAT:
+            payload = json.loads(request.content)
+            assert payload["model"] == "judge"
+            assert payload["messages"][-1]["content"].endswith("Rejected page")
+            return _completion(request, '{"ok":false}')
+        assert endpoint == _SCRAPE
+        return httpx.Response(503)
+
+    async with _gateway(
+        paths,
+        httpx.MockTransport(respond),
+        web=("tavily", "firecrawl"),
+        fetch_order=["tavily", "firecrawl"],
+    ) as runtime:
+        if search_first:
+            await _keyword(paths, "firecrawl")
+        result = await send_request(paths.socket_file, URLFetchRequest(_TARGET, None))
+        assert result == SuccessResponse(UNAVAILABLE_MESSAGE)
+        url = normalize_url(_TARGET)
+        record = runtime.store.get(url)
+        assert record is not None and record.status is URLStatus.UNAVAILABLE
+        assert record.raw_content == record.content == ""
+        repeat = await _filtering_cli(paths, ["fetch", _TARGET])
+        assert repeat == (0, UNAVAILABLE_MESSAGE + "\n", "")
+        assert runtime.store.get(url) is record
+        prefix = [_SEARCH] if search_first else []
+        assert calls == [*prefix, _EXTRACT, _CHAT, _SCRAPE]
 
 
 async def test_search_candidate_has_request_local_focus_and_ready_fulltext(
@@ -295,7 +442,7 @@ async def test_search_candidate_has_request_local_focus_and_ready_fulltext(
         record = runtime.store.get(normalize_url(_TARGET))
         assert record is not None and record.status is URLStatus.NEED_JUDGE
         assert not models
-        fetch = ["url-fetch", _TARGET]
+        fetch = ["fetch", _TARGET]
         assert await _filtering_cli(paths, fetch) == (0, "Clean article\n", "")
         fulltext_stages = ["judge", "content_clean", "safety"]
         assert models == fulltext_stages
@@ -354,7 +501,7 @@ async def test_cached_rejection_clears_both_fields_before_actual_fetch(
         cached = runtime.store.get(normalize_url(_TARGET))
         assert cached is not None and cached.status is URLStatus.NEED_JUDGE
         assert cached.raw_content == cached.content == "Old rejected article"
-        code, stdout, stderr = await _filtering_cli(paths, ["url-fetch", _TARGET])
+        code, stdout, stderr = await _filtering_cli(paths, ["fetch", _TARGET])
         record = runtime.store.get(normalize_url(_TARGET))
         assert record is not None
         assert snapshots == [(URLStatus.NEED_FETCH, "", "")]
@@ -405,6 +552,7 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
     }
     llm = {
         "protocol": "openai",
+        "search": {"model": "other"},
         "api_endpoint": "chat_completions",
         "credentials": [
             dict(member, api_key_env=f"MEMBER_{index}")
@@ -418,9 +566,6 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
     overrides = {
         "oa_resolvers": {"unpaywall": oa},
         "llm_providers": {"chat": llm},
-        "search_llm": {
-            "providers": [{"provider": "chat", "model": m} for m in ("lookup", "other")]
-        },
     }
     async with _gateway(
         paths,
@@ -438,19 +583,33 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
         # A cache hit must not consume the next resolver credential.
         for doi in ("10.1000/example", "10.1000/example", "10.1000/other"):
             path = _successful_path(
-                await _filtering_cli(paths, ["paper-search", "papers", "--provider", "crossref"])
+                await _filtering_cli(
+                    paths,
+                    ["search", "--keywords", "papers", "--providers", '{"academic:crossref":[{}]}'],
+                )
             )
             paper = json.loads(path.read_text())
+            assert paper["type"] == "paper"
             assert paper["identifiers"]["doi"] == doi
             assert (paper["sources"], paper["is_open_access"]) == (["crossref"], True)
         path = _successful_path(
             await _filtering_cli(
                 paths,
-                ["llm-search", "find", "--provider", "chat", "--model", "lookup", "--scope", "web"],
+                [
+                    "search",
+                    "--question",
+                    "find",
+                    "--providers",
+                    '{"llm:chat":[{"model":"lookup"}]}',
+                ],
             )
         )
-        assert json.loads(path.read_text())["abstract"] == "Agent result"
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, "Clean article\n", "")
+        assert json.loads(path.read_text()) == {
+            "type": "web",
+            "url": "https://example.test/web",
+            "abstract": "Agent result",
+        }
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, "Clean article\n", "")
     assert calls == [
         ("web", "tavily.test"),
         ("academic", "crossref-1.test"),
@@ -504,10 +663,10 @@ async def test_stop_releases_retry_lease_and_pending_fetch_selection(
         web_options=options,
         overrides={"retry": retry},
     ) as runtime:
-        _successful_path(await _filtering_cli(paths, ["keyword-search", "articles"]))
-        first = asyncio.create_task(_filtering_cli(paths, ["url-fetch", urls[0]]))
+        _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
+        first = asyncio.create_task(_filtering_cli(paths, ["fetch", urls[0]]))
         await wait_event("http_retrying")
-        second = asyncio.create_task(_filtering_cli(paths, ["url-fetch", urls[1]]))
+        second = asyncio.create_task(_filtering_cli(paths, ["fetch", urls[1]]))
         await wait_event("scheduler_waiting")
         assert await _filtering_cli(paths, ["stop"]) == (0, "Daemon stopped.\n", "")
         for code, stdout, stderr in await asyncio.gather(first, second):
@@ -524,8 +683,8 @@ async def test_stop_releases_retry_lease_and_pending_fetch_selection(
     async with _gateway(
         paths, httpx.MockTransport(respond), web=("firecrawl", "jina"), web_options=options
     ):
-        _successful_path(await _filtering_cli(paths, ["keyword-search", "articles"]))
-        assert await _filtering_cli(paths, ["url-fetch", urls[1]]) == (0, "Recovered\n", "")
+        _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
+        assert await _filtering_cli(paths, ["fetch", urls[1]]) == (0, "Recovered\n", "")
     assert sends == urls
 
 
@@ -561,7 +720,7 @@ async def test_cancelled_safety_resumes_from_its_stage_on_the_next_request(
         assert cancelled.is_set()
         record = runtime.store.get(normalize_url(_TARGET))
         assert record is not None and record.status is URLStatus.NEED_SAFETY
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, "Clean article\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, "Clean article\n", "")
         assert stages == ["judge", "content_clean", "safety", "safety"]
 
 
@@ -631,7 +790,7 @@ async def test_unavailable_text_and_error_envelope_keep_page_content_private(
         if not retry_directly:
             await _keyword(paths, "tavily")
         for focus_args in ([], ["topic"]):
-            assert await _filtering_cli(paths, ["url-fetch", _TARGET, *focus_args]) == (
+            assert await _filtering_cli(paths, ["fetch", _TARGET, *focus_args]) == (
                 0,
                 UNAVAILABLE_MESSAGE + "\n",
                 "",

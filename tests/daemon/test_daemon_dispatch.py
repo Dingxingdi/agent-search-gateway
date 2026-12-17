@@ -8,92 +8,54 @@ import pytest
 from _pytest.logging import LogCaptureFixture
 
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import (
     ErrorResponse,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    LLMSearchScope,
-    PaperSearchRequest,
+    SearchEntry,
+    SearchRequest,
     SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.provider_options import OptionsMap
+from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.runtime import OptionPrivacy
+from agent_search_gateway.url_normalization import normalize_url
+from tests.support.acceptance import build_acceptance_runtime, build_filtering_acceptance_runtime
 
 
 class _FakeSearch:
     def __init__(self) -> None:
-        self.keyword_options: list[OptionsMap | None] = []
-        self.llm_options: list[OptionsMap | None] = []
-        self.keyword_calls: list[tuple[str, str, str | None]] = []
-        self.llm_calls: list[tuple[str, str, str, str | None, str | None]] = []
-        self.agent_calls: list[tuple[str, str, str, str | None, str | None]] = []
+        self.calls: list[tuple[SearchRequest, str]] = []
+        self.children: list[str | None] = []
 
-    async def keyword_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        self.keyword_options.append(deepcopy(options))
-        self.keyword_calls.append((query, request_id, provider))
-        if query == "typed-failure":
+    async def search(self, request: SearchRequest, *, request_id: str) -> str:
+        self.calls.append((deepcopy(request), request_id))
+
+        async def child() -> None:
+            self.children.append(current_request_id())
+
+        await asyncio.gather(child(), child())
+        if request.keywords == ("typed-failure",):
             raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "typed failure")
-        if query == "unexpected":
+        if request.question == "no-config":
+            raise ExecutionFailure(ErrorCode.NO_SEARCH_PROVIDERS, "No enabled search providers")
+        if request.question == "bad-filter":
+            raise InputFailure(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
+        if request.question == "unexpected":
             raise RuntimeError("sensitive unexpected detail")
-        return f"keyword:{query}"
-
-    async def llm_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: str = "web",
-        provider: str | None = None,
-        model: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        self.llm_options.append(deepcopy(options))
-        self.llm_calls.append((prompt, request_id, scope, provider, model))
-        return f"llm:{prompt}" if scope == "web" else f"llm:{scope}:{prompt}"
-
-    async def agent_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: str = "web",
-        provider: str | None = None,
-        model: str | None = None,
-    ) -> str:
-        from agent_search_gateway.errors import InputFailure
-
-        self.agent_calls.append((prompt, request_id, scope, provider, model))
-        if prompt == "no-config":
-            raise ExecutionFailure(
-                ErrorCode.NO_AGENT_SEARCH_PROVIDERS, "No Agent search providers are configured"
-            )
-        if prompt == "bad-filter":
-            raise InputFailure(
-                ErrorCode.BAD_REQUEST, "No Agent search invocation matches provider 'missing'"
-            )
-        return f"agent:{prompt}"
+        return f"/results/search-{request_id}.jsonl"
 
 
 async def test_daemon_dispatches_agent_request_with_selectors_and_reserved_id(
     tmp_path: Path,
 ) -> None:
-    from agent_search_gateway.models import AgentSearchRequest
     from tests.support.logging import structured_test_logger
 
     paths = RuntimePaths.from_home(tmp_path)
     paths.results_dir.mkdir(parents=True)
-    collision = paths.results_dir / "agent-11111111.jsonl"
+    collision = paths.results_dir / "search-11111111.jsonl"
     collision.write_text("existing\n")
     runtime = _FakeRuntime()
     ids = iter(["11111111", "22222222", "33333333", "44444444", "55555555", "66666666"])
@@ -108,56 +70,39 @@ async def test_daemon_dispatches_agent_request_with_selectors_and_reserved_id(
     try:
         async with asyncio.timeout(2):
             await daemon.ready.wait()
+            one = SearchRequest(question="one", providers={"agent:a": (SearchEntry("m"),)})
+            two = SearchRequest(question="two", providers={"agent:b": (SearchEntry(),)})
+            three = SearchRequest(question="three")
             results = await asyncio.gather(
-                send_request(paths.socket_file, AgentSearchRequest("one", "all", "a", "m")),
-                send_request(paths.socket_file, AgentSearchRequest("two", "paper", "b")),
+                send_request(paths.socket_file, one),
+                send_request(paths.socket_file, two),
             )
-            assert list(results) == [SuccessResponse("agent:one"), SuccessResponse("agent:two")]
-            assert await send_request(
-                paths.socket_file, AgentSearchRequest("three")
-            ) == SuccessResponse("agent:three")
-            assert await send_request(
-                paths.socket_file, AgentSearchRequest("no-config")
-            ) == ErrorResponse(
-                ErrorCode.NO_AGENT_SEARCH_PROVIDERS,
-                "No Agent search providers are configured",
+            assert list(results) == [
+                SuccessResponse("/results/search-22222222.jsonl"),
+                SuccessResponse("/results/search-33333333.jsonl"),
+            ]
+            assert await send_request(paths.socket_file, three) == SuccessResponse(
+                "/results/search-44444444.jsonl"
             )
             assert await send_request(
-                paths.socket_file, AgentSearchRequest("bad-filter")
-            ) == ErrorResponse(
-                ErrorCode.BAD_REQUEST,
-                "No Agent search invocation matches provider 'missing'",
-            )
-        assert runtime.search_orchestrator.agent_calls[:3] == [
-            ("one", "22222222", "all", "a", "m"),
-            ("two", "33333333", "paper", "b", None),
-            ("three", "44444444", "web", None, None),
+                paths.socket_file, SearchRequest(question="no-config")
+            ) == ErrorResponse(ErrorCode.NO_SEARCH_PROVIDERS, "No enabled search providers")
+            assert await send_request(
+                paths.socket_file,
+                SearchRequest(question="bad-filter", providers={"agent:missing": (SearchEntry(),)}),
+            ) == ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
+        assert runtime.search_orchestrator.calls[:3] == [
+            (one, "22222222"),
+            (two, "33333333"),
+            (three, "44444444"),
         ]
-        assert not runtime.search_orchestrator.llm_calls
+        assert len(runtime.search_orchestrator.calls) == 5
         assert collision.read_text() == "existing\n"
-        assert "command=agent-search" in stream.getvalue()
+        assert "command=search" in stream.getvalue()
     finally:
         await daemon.stop_for_test()
         await task
     assert runtime.close_calls == 1
-
-
-class _FakePaper:
-    def __init__(self) -> None:
-        self.options: list[OptionsMap | None] = []
-        self.calls: list[tuple[str, str, str | None]] = []
-
-    async def paper_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        self.options.append(deepcopy(options))
-        self.calls.append((query, request_id, provider))
-        return f"paper:{query}:{request_id}"
 
 
 class _FakeFetch:
@@ -176,12 +121,48 @@ class _FakeRuntime:
 
     def __init__(self) -> None:
         self.search_orchestrator = _FakeSearch()
-        self.paper_search_orchestrator = _FakePaper()
         self.fetch_orchestrator = _FakeFetch()
         self.close_calls = 0
 
     async def aclose(self) -> None:
         self.close_calls += 1
+
+
+async def test_one_search_frame_owns_one_id_and_one_workflow(tmp_path: Path) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _FakeRuntime()
+    daemon = ForegroundDaemon(
+        paths, runtime_factory=lambda: runtime, request_id_factory=lambda: "ba5eba11"
+    )
+    request = SearchRequest(
+        keywords=("one", "two"),
+        question="compare",
+        providers={
+            "web:main": (SearchEntry(extra_body={"nested": [1]}),),
+            "llm:main": (SearchEntry("first"), SearchEntry("second")),
+        },
+        include_others=True,
+    )
+    task = asyncio.create_task(daemon.start())
+    try:
+        async with asyncio.timeout(3):
+            await daemon.ready.wait()
+            assert await send_request(paths.socket_file, request) == SuccessResponse(
+                "/results/search-ba5eba11.jsonl"
+            )
+            assert runtime.search_orchestrator.calls == [(request, "ba5eba11")]
+            assert runtime.search_orchestrator.children == ["ba5eba11", "ba5eba11"]
+            assert not daemon._active_workflows and not daemon._request_ids._active
+
+            failure = SearchRequest(question="unexpected")
+            assert await send_request(paths.socket_file, failure) == ErrorResponse(
+                ErrorCode.PROTOCOL_ERROR, "Internal daemon error"
+            )
+            assert runtime.search_orchestrator.calls[-1] == (failure, "ba5eba11")
+            assert not daemon._active_workflows and not daemon._request_ids._active
+    finally:
+        await daemon.stop_for_test()
+        await task
 
 
 async def test_daemon_forwards_canonical_options_only_to_the_matching_workflow(
@@ -192,20 +173,22 @@ async def test_daemon_forwards_canonical_options_only_to_the_matching_workflow(
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     task = asyncio.create_task(daemon.start())
     requests = (
-        KeywordSearchRequest("one", "p", options={"p": {"objective": "find"}}),
-        PaperSearchRequest("two", options={"arxiv": {"order": "newest"}}),
-        LLMSearchRequest("three", "all", "llm", "m", options={"llm": {"top_p": 0.8}}),
-        URLFetchRequest("https://example.com", options={"p": {"p": {"list": [True]}}}),
-        KeywordSearchRequest("default"),
+        SearchRequest(
+            ("one",), providers={"web:p": (SearchEntry(extra_body={"objective": "find"}),)}
+        ),
+        SearchRequest(
+            ("two",), providers={"academic:arxiv": (SearchEntry(extra_body={"order": "newest"}),)}
+        ),
+        SearchRequest(question="three", providers={"llm:llm": (SearchEntry("m", {"top_p": 0.8}),)}),
+        SearchRequest(("default",)),
     )
+    fetch = URLFetchRequest("https://example.com", options={"p": {"p": {"list": [True]}}})
     try:
         async with asyncio.timeout(3):
             await daemon.ready.wait()
-            for item in requests:
+            for item in (*requests, fetch):
                 assert isinstance(await send_request(paths.socket_file, item), SuccessResponse)
-        assert runtime.search_orchestrator.keyword_options == [{"p": {"objective": "find"}}, {}]
-        assert runtime.paper_search_orchestrator.options == [{"arxiv": {"order": "newest"}}]
-        assert runtime.search_orchestrator.llm_options == [{"llm": {"top_p": 0.8}}]
+        assert [request for request, _ in runtime.search_orchestrator.calls] == list(requests)
         assert runtime.fetch_orchestrator.options == [{"p": {"p": {"list": [True]}}}]
     finally:
         await daemon.stop_for_test()
@@ -220,34 +203,23 @@ async def test_daemon_forwards_selectors_and_defaults_over_socket(tmp_path: Path
         paths, runtime_factory=lambda: runtime, request_id_factory=ids.__next__
     )
     task = asyncio.create_task(daemon.start())
-    requests: list[KeywordSearchRequest | PaperSearchRequest | LLMSearchRequest] = [
-        KeywordSearchRequest("query", provider="exa"),
-        KeywordSearchRequest("query"),
-        PaperSearchRequest("query", provider="arxiv"),
-        PaperSearchRequest("query"),
-        LLMSearchRequest("prompt", "paper", provider="openai_main"),
-        LLMSearchRequest("prompt", "all", model="gpt-5"),
-        LLMSearchRequest("prompt", provider="openai_main", model="gpt-5"),
-        LLMSearchRequest("prompt"),
+    requests = [
+        SearchRequest(("query",), providers={"web:exa": (SearchEntry(),)}),
+        SearchRequest(("query",)),
+        SearchRequest(("query",), providers={"academic:arxiv": (SearchEntry(),)}),
+        SearchRequest(("query",), include_others=False),
+        SearchRequest(question="prompt", providers={"llm:openai_main": (SearchEntry(),)}),
+        SearchRequest(question="prompt", providers={"openai_main": (SearchEntry("gpt-5"),)}),
+        SearchRequest(question="prompt", providers={"llm:openai_main": (SearchEntry("gpt-5"),)}),
+        SearchRequest(question="prompt"),
     ]
     try:
         await asyncio.wait_for(daemon.ready.wait(), timeout=1)
         for request in requests:
             response = await asyncio.wait_for(send_request(paths.socket_file, request), timeout=1)
             assert isinstance(response, SuccessResponse)
-        assert runtime.search_orchestrator.keyword_calls == [
-            ("query", "00000001", "exa"),
-            ("query", "00000002", None),
-        ]
-        assert runtime.paper_search_orchestrator.calls == [
-            ("query", "00000003", "arxiv"),
-            ("query", "00000004", None),
-        ]
-        assert runtime.search_orchestrator.llm_calls == [
-            ("prompt", "00000005", "paper", "openai_main", None),
-            ("prompt", "00000006", "all", None, "gpt-5"),
-            ("prompt", "00000007", "web", "openai_main", "gpt-5"),
-            ("prompt", "00000008", "web", None, None),
+        assert runtime.search_orchestrator.calls == [
+            (request, f"{index:08x}") for index, request in enumerate(requests, 1)
         ]
     finally:
         await daemon.stop_for_test()
@@ -255,10 +227,7 @@ async def test_daemon_forwards_selectors_and_defaults_over_socket(tmp_path: Path
     assert runtime.close_calls == 1
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-async def test_daemon_concurrent_llm_selectors_keep_scope_and_request_identity(
-    tmp_path: Path, scope: LLMSearchScope
-) -> None:
+async def test_daemon_concurrent_llm_selectors_keep_request_identity(tmp_path: Path) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     runtime = _FakeRuntime()
     ids = iter(f"{index:08x}" for index in range(1, 5))
@@ -267,10 +236,10 @@ async def test_daemon_concurrent_llm_selectors_keep_scope_and_request_identity(
     )
     task = asyncio.create_task(daemon.start())
     requests = [
-        LLMSearchRequest("provider-only", scope, provider="openai_main"),
-        LLMSearchRequest("model-only", scope, model="gpt-5"),
-        LLMSearchRequest("both", scope, provider="azure_main", model="gpt-5"),
-        LLMSearchRequest("default", scope),
+        SearchRequest(question="provider-only", providers={"llm:openai_main": (SearchEntry(),)}),
+        SearchRequest(question="model", providers={"llm:openai_main": (SearchEntry("gpt-5"),)}),
+        SearchRequest(question="both", providers={"llm:azure_main": (SearchEntry("gpt-5"),)}),
+        SearchRequest(question="default"),
     ]
     try:
         await asyncio.wait_for(daemon.ready.wait(), timeout=1)
@@ -279,16 +248,11 @@ async def test_daemon_concurrent_llm_selectors_keep_scope_and_request_identity(
             timeout=1,
         )
         assert all(isinstance(response, SuccessResponse) for response in responses)
-        calls = runtime.search_orchestrator.llm_calls
+        calls = runtime.search_orchestrator.calls
         assert len(calls) == len(requests)
-        assert {request_id for _, request_id, _, _, _ in calls} == {
-            f"{index:08x}" for index in range(1, 5)
-        }
-        assert {
-            prompt: (received_scope, provider, model)
-            for prompt, _, received_scope, provider, model in calls
-        } == {
-            request.prompt: (request.scope, request.provider, request.model) for request in requests
+        assert {request_id for _, request_id in calls} == {f"{index:08x}" for index in range(1, 5)}
+        assert {item.question: item for item, _ in calls} == {
+            item.question: item for item in requests
         }
     finally:
         await daemon.stop_for_test()
@@ -309,27 +273,27 @@ async def test_daemon_loads_runtime_binds_socket_and_dispatches_typed_requests(
 
     assert paths.socket_file.exists()
     assert paths.results_dir.exists()
-    assert await send_request(paths.socket_file, KeywordSearchRequest("hello")) == SuccessResponse(
-        "keyword:hello"
-    )
-    assert await send_request(paths.socket_file, LLMSearchRequest("find")) == SuccessResponse(
-        "llm:find"
-    )
-    paper_response = await send_request(paths.socket_file, PaperSearchRequest("papers"))
-    assert isinstance(paper_response, SuccessResponse)
-    assert paper_response.text.startswith("paper:papers:")
-    assert len(paper_response.text.rsplit(":", 1)[1]) == 8
+    for request in (
+        SearchRequest(("hello",)),
+        SearchRequest(question="find"),
+        SearchRequest(("papers",), providers={"academic:arxiv": (SearchEntry(),)}),
+    ):
+        response = await send_request(paths.socket_file, request)
+        assert isinstance(response, SuccessResponse)
+        request_id = runtime.search_orchestrator.calls[-1][1]
+        assert len(request_id) == 8
+        assert response.text == f"/results/search-{request_id}.jsonl"
     assert await send_request(
         paths.socket_file,
         URLFetchRequest("https://example.com", "topic"),
     ) == SuccessResponse("fetch:https://example.com:topic")
     assert await send_request(
         paths.socket_file,
-        KeywordSearchRequest("typed-failure"),
+        SearchRequest(("typed-failure",)),
     ) == ErrorResponse(ErrorCode.ALL_PROVIDERS_FAILED, "typed failure")
     unexpected = await send_request(
         paths.socket_file,
-        KeywordSearchRequest("unexpected"),
+        SearchRequest(question="unexpected"),
     )
     assert unexpected == ErrorResponse(ErrorCode.PROTOCOL_ERROR, "Internal daemon error")
     assert "sensitive unexpected detail" not in caplog.text
@@ -350,6 +314,55 @@ async def test_daemon_loads_runtime_binds_socket_and_dispatches_typed_requests(
     assert not paths.socket_file.exists()
 
 
+async def test_restart_discards_mixed_search_admissions_and_keeps_results(tmp_path: Path) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    first = build_acceptance_runtime(paths)
+    daemon = ForegroundDaemon(
+        paths, runtime_factory=lambda: first, request_id_factory=lambda: "11111111"
+    )
+    task = asyncio.create_task(daemon.start())
+    path = paths.results_dir / "search-11111111.jsonl"
+    url = normalize_url("https://example.com/article")
+    try:
+        async with asyncio.timeout(3):
+            await daemon.ready.wait()
+            request = SearchRequest(("term",), question="compare")
+            assert await send_request(paths.socket_file, request) == SuccessResponse(str(path))
+            assert first.store.get(url) is not None
+            assert [p.calls for p in first.academic_providers] == [["compare"]] * 3
+            assert first.oa_resolver.calls == ["10.1000/acceptance-shared"]
+            saved = path.read_bytes()
+            assert b"https://example.com/llm" in saved
+    finally:
+        await daemon.stop_for_test()
+        await task
+
+    fresh = build_filtering_acceptance_runtime(paths)
+    ids = iter(["11111111", "22222222"])
+    restarted = ForegroundDaemon(
+        paths, runtime_factory=lambda: fresh, request_id_factory=ids.__next__
+    )
+    task = asyncio.create_task(restarted.start())
+    try:
+        async with asyncio.timeout(3):
+            await restarted.ready.wait()
+            assert fresh.store.get(url) is None
+            repeated = SearchRequest(
+                question="compare",
+                providers={"llm:openai_main": (SearchEntry(), SearchEntry("gpt-5-mini"))},
+            )
+            assert await send_request(paths.socket_file, repeated) == SuccessResponse(
+                str(paths.results_dir / "search-22222222.jsonl")
+            )
+            calls = fresh.llm_clients["openai_main"].text_calls
+            assert [invocation.model for invocation, _ in calls] == ["gpt-5", "gpt-5-mini"]
+            assert path.read_bytes() == saved
+    finally:
+        await restarted.stop_for_test()
+        await task
+    assert first.close_calls == fresh.close_calls == 1
+
+
 async def test_daemon_rejects_live_socket_and_recovers_stale_socket(tmp_path: Path) -> None:
     live_paths = RuntimePaths(
         config_file=tmp_path / "live.toml",
@@ -357,7 +370,9 @@ async def test_daemon_rejects_live_socket_and_recovers_stale_socket(tmp_path: Pa
         results_dir=tmp_path / "live-results",
     )
     live_runtime = _FakeRuntime()
-    live_daemon = ForegroundDaemon(live_paths, runtime_factory=lambda: live_runtime)
+    live_daemon = ForegroundDaemon(
+        live_paths, runtime_factory=lambda: live_runtime, request_id_factory=lambda: "11111111"
+    )
     live_task = asyncio.create_task(live_daemon.start())
     await asyncio.wait_for(live_daemon.ready.wait(), timeout=1.0)
 
@@ -369,8 +384,8 @@ async def test_daemon_rejects_live_socket_and_recovers_stale_socket(tmp_path: Pa
         assert duplicate_runtime.close_calls == 0
         assert await send_request(
             live_paths.socket_file,
-            KeywordSearchRequest("still-live"),
-        ) == SuccessResponse("keyword:still-live")
+            SearchRequest(("still-live",)),
+        ) == SuccessResponse("/results/search-11111111.jsonl")
     finally:
         await live_daemon.stop_for_test()
         await live_task

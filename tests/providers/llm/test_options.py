@@ -1,29 +1,78 @@
+import json
+
+import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_llm_config
-from agent_search_gateway.models import LLMInvocation
+from agent_search_gateway.config import _llm_search_invocations, resolve_llm_config
+from agent_search_gateway.errors import ConfigFailure, ProtocolFailure
+from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry
+from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.provider_options import OptionError
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.llm import options
+from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
+from agent_search_gateway.providers.llm.common import ProtocolLLMClient
+from agent_search_gateway.providers.llm.gemini_interactions import GeminiInteractionsClient
+from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.llm.options import prepare_llm_invocation
+from tests.support.llm_stages import make_llm_stages
+from tests.support.logging import structured_test_logger
 
 
-def test_anthropic_partial_override_inherits_required_max_tokens() -> None:
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "body", "field"),
+    [
+        pytest.param("openai", "chat_completions", {"model": "private"}, "model", id="model"),
+        pytest.param("openai", "chat_completions", {"messages": []}, "messages", id="messages"),
+        pytest.param(
+            "openai", "responses", {"conversation": "private"}, "conversation", id="session"
+        ),
+        pytest.param("openai", "responses", {"store": True}, "store", id="store"),
+        pytest.param("gemini", "interactions", {"background": 0}, "background", id="background"),
+        pytest.param(
+            "gemini",
+            "interactions",
+            {"previous_interaction_id": "private"},
+            "previous_interaction_id",
+            id="interaction",
+        ),
+        pytest.param("anthropic", "messages", {}, "max_tokens", id="absent"),
+        pytest.param("anthropic", "messages", {"max_tokens": True}, "max_tokens", id="bool"),
+        pytest.param("anthropic", "messages", {"max_tokens": 0}, "max_tokens", id="zero"),
+        pytest.param("anthropic", "messages", {"max_tokens": -1}, "max_tokens", id="negative"),
+        pytest.param(
+            "anthropic", "messages", {"max_tokens": 1, "stream": True}, "stream", id="stream"
+        ),
+    ],
+)
+def test_search_defaults_fail_before_request_options_can_repair_them(
+    protocol: str, endpoint: str, body: dict[str, object], field: str
+) -> None:
+    alias = {
+        "protocol": protocol,
+        "api_endpoint": endpoint,
+        "search": {"model": "configured", "extra_body": body},
+    }
+    with pytest.raises(ConfigFailure) as caught:
+        _llm_search_invocations({"llm_providers": {"main": alias}})
+    assert f"llm_providers.main.search.extra_body.{field}" in str(caught.value)
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.parametrize("budget", [64, 128])
+def test_anthropic_partial_override_inherits_required_max_tokens(budget: int) -> None:
     data = {
         "llm_providers": {
             "primary": {
                 "protocol": "anthropic",
                 "api_endpoint": "messages",
+                "search": {
+                    "model": "same",
+                    "extra_body": {"max_tokens": budget, "vendor": {"keep": [budget], "level": 1}},
+                },
                 "credentials": [{"api_url": "https://example.test", "api_key_env": "LLM_KEY"}],
             }
-        },
-        "search_llm": {
-            "providers": [
-                {
-                    "provider": "primary",
-                    "model": "same",
-                    "extra_body": {"max_tokens": n, "vendor": {"keep": [n], "level": 1}},
-                }
-                for n in (64, 128)
-            ]
         },
         "fetch_llm": {
             "providers": [{"provider": "primary", "model": "same", "extra_body": {"max_tokens": 8}}]
@@ -31,22 +80,21 @@ def test_anthropic_partial_override_inherits_required_max_tokens() -> None:
     }
     resolved = resolve_llm_config(data, {"LLM_KEY": "test"})
     (provider,) = resolved.providers
-    assert all(not item.options_supplied for item in resolved.search_invocations)
-
-    for item, budget in zip(resolved.search_invocations, (64, 128), strict=True):
-        prepared = prepare_llm_invocation(
-            item, provider.protocol, provider.api_endpoint, {"vendor": {"level": 0}}
-        )
-        assert prepared.extra_body == {
-            "max_tokens": budget,
-            "vendor": {"keep": [budget], "level": 0},
-        }
-        assert prepared.options_supplied is True
-        updated = prepare_llm_invocation(
-            item, provider.protocol, provider.api_endpoint, {"max_tokens": 32}
-        )
-        assert updated.extra_body["max_tokens"] == 32
-        assert item.extra_body == {"max_tokens": budget, "vendor": {"keep": [budget], "level": 1}}
+    (item,) = resolved.search_invocations
+    assert not item.options_supplied
+    prepared = prepare_llm_invocation(
+        item, provider.protocol, provider.api_endpoint, {"vendor": {"level": 0}}
+    )
+    assert prepared.extra_body == {
+        "max_tokens": budget,
+        "vendor": {"keep": [budget], "level": 0},
+    }
+    assert prepared.options_supplied is True
+    updated = prepare_llm_invocation(
+        item, provider.protocol, provider.api_endpoint, {"max_tokens": 32}
+    )
+    assert updated.extra_body["max_tokens"] == 32
+    assert item.extra_body == {"max_tokens": budget, "vendor": {"keep": [budget], "level": 1}}
 
 
 @pytest.mark.parametrize("budget", [0, True, None, -1, 0.5, "64"])
@@ -101,6 +149,10 @@ def test_protected_fields_rejected_even_when_equal(
     for field in fields:
         with pytest.raises(OptionError):
             prepare_llm_invocation(item, protocol, endpoint, {field: "same"})
+        with pytest.raises(OptionError):
+            options.prepare_search_llm_invocation(
+                item, protocol, endpoint, SearchEntry("same", {field: "same"})
+            )
 
 
 @pytest.mark.parametrize(
@@ -196,3 +248,133 @@ def test_chat_reserved_defaults_stay_on_legacy_path_without_request() -> None:
 def test_only_empty_object_counts_as_no_override(override: object) -> None:
     with pytest.raises(OptionError):
         prepare_llm_invocation(LLMInvocation("primary", "m"), "openai", "responses", override)
+
+
+_WEB_SYSTEM = (
+    "Find relevant web results. Return only repeated blocks in this exact "
+    "restricted format:\n## Result\nURL: https://example.com/page\n"
+    "Abstract: concise non-empty summary\n"
+    "Do not use Markdown links or other result formats."
+)
+
+
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "client_type", "tool"),
+    [
+        pytest.param(
+            "openai",
+            "chat_completions",
+            OpenAIChatCompletionsClient,
+            {"type": "function", "function": {"name": "lookup"}},
+            id="chat",
+        ),
+        pytest.param(
+            "openai", "responses", OpenAIResponsesClient, {"type": "web_search"}, id="responses"
+        ),
+        pytest.param(
+            "anthropic",
+            "messages",
+            AnthropicMessagesClient,
+            {"type": "web_search_20250305", "name": "web_search"},
+            id="anthropic",
+        ),
+        pytest.param(
+            "gemini",
+            "interactions",
+            GeminiInteractionsClient,
+            {"type": "google_search"},
+            id="gemini",
+        ),
+    ],
+)
+async def test_request_model_only_is_serialized_but_hidden_on_retry(
+    protocol: str, endpoint: str, client_type: type[ProtocolLLMClient], tool: dict[str, object]
+) -> None:
+    marker = "private-model/未配置"
+    extra: dict[str, object] = {"tools": [tool]}
+    if endpoint == "messages":
+        extra["max_tokens"] = 64
+    alias = {
+        "protocol": protocol,
+        "api_endpoint": endpoint,
+        "search": {"model": "configured", "extra_body": extra},
+    }
+    (default,) = _llm_search_invocations({"llm_providers": {"main": alias}})
+    assert hasattr(options, "prepare_search_llm_invocation")
+    call = options.prepare_search_llm_invocation(default, protocol, endpoint, SearchEntry(marker))
+    user = {"role": "user", "content": "what?"}
+    expected = {"model": marker, **extra}
+    block = {"type": "text", "text": marker}
+    success: dict[str, object]
+    if endpoint == "chat_completions":
+        expected.update(messages=[{"role": "system", "content": _WEB_SYSTEM}, user])
+        success = {"choices": [{"message": {"content": marker}}]}
+    elif endpoint == "responses":
+        expected.update(instructions=_WEB_SYSTEM, input="what?", store=False)
+        message = {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": marker}],
+        }
+        success = {"status": "completed", "output": [message]}
+    elif endpoint == "messages":
+        expected.update(system=_WEB_SYSTEM, messages=[user])
+        success = {
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [block],
+        }
+    else:
+        expected.update(system_instruction=_WEB_SYSTEM, input="what?", store=False)
+        step = {"type": "model_output", "content": [block]}
+        success = {"status": "completed", "steps": [step]}
+
+    bodies: list[bytes] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        if len(bodies) != 2:
+            return httpx.Response(200, json={"error": {"code": marker, "message": marker}})
+        return httpx.Response(200, json=success)
+
+    logger, stream = structured_test_logger(f"tests.model.{endpoint}")
+    policy = RetryPolicy(2, 0, 0, 1)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        adapter = client_type(
+            name="main",
+            api_url="https://service.test",
+            secret=SecretValue("fixture"),
+            executor=HttpExecutor(http, policy, provider_name="main", logger=logger),
+            retry_policy=policy,
+            logger=logger,
+        )
+        stages = make_llm_stages(
+            {"main": adapter},
+            judge=default,
+            safety=default,
+            content_clean=default,
+            focus_summary=default,
+            logger=logger,
+        )
+        assert await stages.llm_search_markdown(call, "what?") == marker
+
+        with pytest.raises(ProtocolFailure) as rejected:
+            await stages.llm_search_markdown(call, "what?")
+        failure = rejected.value
+        assert failure.__cause__ is failure.__context__ is None
+        assert marker not in repr((str(failure), failure.args, vars(failure)))
+        assert failure.diagnostics["category"] == "provider_response"
+
+    assert [json.loads(body) for body in bodies] == [expected] * 4
+    assert len(set(bodies)) == 1
+    assert call.model_supplied and not call.options_supplied
+    assert default.model == "configured" and not default.model_supplied
+    assert marker not in repr(call) and "model_supplied" not in repr(call)
+    logged = stream.getvalue()
+    assert "private-model" not in logged
+    assert logged.count("event=provider_retrying") == 2
+    assert logged.count("request_body_preview=null") == 4
+    assert logged.count("response_body_preview=null") == 4
+    assert "extra_body_keys=tools" not in logged

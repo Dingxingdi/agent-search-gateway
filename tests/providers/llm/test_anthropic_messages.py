@@ -39,10 +39,10 @@ async def test_messages_sends_version_and_parses_final_json_after_search(tmp_pat
                 "proxy": {
                     "protocol": "anthropic",
                     "api_endpoint": "messages",
+                    "search": {"model": "m", "extra_body": options},
                     "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
                 }
             },
-            "search_llm": {"providers": [provider]},
             "fetch_llm": {"providers": [provider]},
             "retry": {"max_attempts": 1},
         },

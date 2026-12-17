@@ -53,12 +53,13 @@ def _run(home: Path, *argv: str) -> subprocess.CompletedProcess[str]:
 
 def _check_cli_parity(cli: Path, alias: Path, home: Path) -> None:
     for flags, status, expected in [
-        (["--help"], 0, "keyword-search"),
+        (["--help"], 0, "search,fetch"),
         (["--version"], 0, f"{_CLI} {version(_CLI)}"),
         (["start", "--help"], 0, "--debug"),
-        (["keyword-search", "--help"], 0, "--provider"),
-        (["keyword-search"], 2, "query"),
-        (["keyword-search", "wheel smoke"], 1, f"{_CLI} start"),
+        (["search", "--help"], 0, "--providers"),
+        (["fetch", "--help"], 0, "--options"),
+        (["search", "--keywords"], 2, "Invalid arguments"),
+        (["search", "--keywords", "wheel smoke"], 1, f"{_CLI} start"),
     ]:
         canonical = _run(home, str(cli), *flags)
         short = _run(home, str(alias), *flags)
@@ -74,22 +75,24 @@ def _check_cli_parity(cli: Path, alias: Path, home: Path) -> None:
             else (canonical.stderr, canonical.stdout)
         )
         assert _CLI in output and expected in output and not empty, flags
+        if status == 1:
+            assert "Traceback" not in output and "/" not in output and "wheel smoke" not in output
 
 
-async def _check_url_fetch(
+async def _check_fetch(
     cli: Path, alias: Path, home: Path, socket_path: Path, events: list[str]
 ) -> None:
     for executable in (alias, cli):
         for focus, expected in [((), _FETCH_TEXT), ((_FETCH_FOCUS,), _FETCH_SUMMARY)]:
             result = await asyncio.to_thread(
-                _run, home, str(executable), "url-fetch", _FETCH_URL, *focus
+                _run, home, str(executable), "fetch", _FETCH_URL, *focus
             )
             assert (result.returncode, result.stdout, result.stderr) == (0, expected + "\n", "")
 
     async with asyncio.timeout(5):
         reader, writer = await asyncio.open_unix_connection(socket_path)
         try:
-            writer.write(b'{"type":"url_fetch","url":"https://example.com/article","focus":null}\n')
+            writer.write(b'{"type":"fetch","url":"https://example.com/article","focus":null}\n')
             await writer.drain()
             frame = await reader.readline()
             assert frame.endswith(b"\n") and json.loads(frame) == {"ok": True, "text": _FETCH_TEXT}
@@ -135,8 +138,8 @@ async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
                 200, json={"code": 200, "data": {"webPages": {"value": [article]}}}
             )
         if request.url.host == "tavily.invalid":
-            assert request.url.path == "/extract" and payload["urls"] == [_FETCH_URL]
             events.append("extract")
+            assert request.url.path == "/extract" and payload["urls"] == [_FETCH_URL]
             hit = {
                 "url": _FETCH_URL,
                 "raw_content": "Raw article body supplied by the wheel smoke test.",
@@ -149,7 +152,7 @@ async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
             assert _FETCH_FOCUS in payload["messages"][-1]["content"]
         return httpx.Response(200, json={"choices": [{"message": {"content": replies[stage]}}]})
 
-    # A second enabled provider makes a dropped --provider selector observable.
+    # A second enabled provider makes a dropped --providers selector observable.
     registry = build_default_registry()
     config = resolve_config(
         {
@@ -192,18 +195,27 @@ async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
             for executable in (cli, alias):
                 events.clear()
                 result = await asyncio.to_thread(
-                    _run, home, str(executable), "keyword-search", query, "--provider", "langsearch"
+                    _run,
+                    home,
+                    str(executable),
+                    "search",
+                    "--keywords",
+                    query,
+                    "--providers",
+                    '{"web:langsearch":[{}]}',
                 )
                 assert result.returncode == 0 and not result.stderr, result.stderr
                 assert events == ["search"]
                 (filename,) = result.stdout.splitlines()
                 path = Path(filename)
                 assert path.is_absolute() and path.resolve().parent == paths.results_dir.resolve()
-                assert re.fullmatch(r"keyword-[0-9a-f]{8}\.jsonl", path.name)
+                assert re.fullmatch(r"search-[0-9a-f]{8}\.jsonl", path.name)
                 rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-                assert rows == [{"url": article["url"], "abstract": article["snippet"]}]
+                assert rows == [
+                    {"type": "web", "url": article["url"], "abstract": article["snippet"]}
+                ]
             events.clear()
-            await _check_url_fetch(cli, alias, home, paths.socket_file, events)
+            await _check_fetch(cli, alias, home, paths.socket_file, events)
         finally:
             async with asyncio.timeout(5):
                 await daemon.stop_for_test()
@@ -220,14 +232,8 @@ async def _check_mcp(executable: Path, home: Path) -> None:
     async with asyncio.timeout(25), Client(params, cache=None) as client:
         assert client.protocol_version
         tools = (await client.list_tools()).tools
-        assert sorted(tool.name for tool in tools) == [
-            "agent_search",
-            "keyword_search",
-            "llm_search",
-            "paper_search",
-            "url_fetch",
-        ]
-        result = await client.call_tool("keyword_search", {"query": "wheel smoke"})
+        assert sorted(tool.name for tool in tools) == ["fetch", "search"]
+        result = await client.call_tool("search", {"keywords": ["wheel smoke"]})
         assert result.is_error and result.structured_content is None
         (message,) = result.content
         assert isinstance(message, types.TextContent)

@@ -48,3 +48,19 @@ Abstract: Third result
 def test_restricted_markdown_parser_rejects_malformed_required_structure(markdown: str) -> None:
     with pytest.raises(ParserFailure):
         parse_search_markdown(markdown)
+
+
+def test_restricted_markdown_parser_preserves_repeated_results() -> None:
+    block = "## Result\nURL: https://EXAMPLE.com/path\nAbstract: result"
+    single = parse_search_markdown(block)
+    assert len(single) == 1
+    assert parse_search_markdown(f"{block}\n{block}") == single * 2
+
+
+def test_parser_errors_do_not_include_raw_model_payload() -> None:
+    sentinel = "RAW_MODEL_PAYLOAD_SENTINEL"
+    valid = "## Result\nURL: https://example.com\nAbstract: valid"
+    malformed = f"## Result\nURL: ftp://example.com/{sentinel}\nAbstract: {sentinel}"
+    with pytest.raises(ParserFailure) as caught:
+        parse_search_markdown(f"{valid}\n{malformed}")
+    assert sentinel not in caught.value.message

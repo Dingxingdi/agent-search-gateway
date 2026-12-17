@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import time
+from contextlib import suppress
+from dataclasses import replace
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
@@ -26,6 +28,7 @@ from ..diagnostics import (
     safe_failure_reason,
 )
 from ..response import ResponseContext
+from ..search_inputs import BoundSearch, SearchInputs
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
@@ -67,6 +70,10 @@ def _validate_branches(fields: NativeOptions) -> None:
         fields[branch] = resolve_options(_BRANCH_POLICY, {}, fields.get(branch, {}))
 
 
+def _branch_query(target: str, branch: str, options: PreparedOptions) -> str:
+    return dict(options.branch_queries).get(branch, target)
+
+
 def _error_diagnostics(root: dict[str, object]) -> dict[str, object]:
     return best_effort_diagnostics(
         lambda: selected_error_fields({"code": root.get("Code"), "message": root.get("Message")})
@@ -102,6 +109,20 @@ class ZhihuAdapter:
         validate=_validate_branches, query_paths=tuple((branch,) for branch in _BRANCHES)
     )
 
+    @staticmethod
+    def bind_search(
+        inputs: SearchInputs, options: PreparedOptions | None, policy: OperationPolicy | None
+    ) -> BoundSearch | None:
+        if options is None:
+            raise OptionError("Missing Zhihu search options")
+        site = inputs.terms or inputs.question
+        global_query = inputs.question or inputs.terms
+        if site is None or global_query is None:
+            return None
+        queries = ((_BRANCHES[0], site), (_BRANCHES[1], global_query))
+        private = options.private or site != global_query
+        return BoundSearch(site, replace(options, branch_queries=queries, private=private))
+
     def __init__(
         self,
         *,
@@ -126,22 +147,29 @@ class ZhihuAdapter:
         ) -> list[KeywordSearchHit] | Exception:
             try:
                 with parser_diagnostics(private_options=options.private):
+                    branch_query = _branch_query(query, branch, options)
                     branch_options = PreparedOptions(fields, options.private)
-                    return await self._search_branch(query, branch, branch_options)
+                    return await self._search_branch(branch_query, branch, branch_options)
             except Exception as exc:
                 return exc
 
         site = asyncio.create_task(run_branch(_BRANCHES[0], site_fields))
         global_search = asyncio.create_task(run_branch(_BRANCHES[1], global_fields))
+        tasks = (site, global_search)
         try:
-            results = await asyncio.gather(site, global_search)
+            for finished in asyncio.as_completed(tasks):
+                await finished
         except asyncio.CancelledError:
-            for task in (site, global_search):
-                # gather may already have cancelled a branch that is still cleaning up.
+            for task in tasks:
                 if not task.done() and not task.cancelling():
                     task.cancel()
-            await asyncio.gather(site, global_search, return_exceptions=True)
+            cleanup = asyncio.gather(*tasks, return_exceptions=True)
+            while not cleanup.done():
+                # Defer repeated cancellation until both branch finalizers finish.
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
             raise
+        results = site.result(), global_search.result()
         first, second = results
         if isinstance(first, Exception) and isinstance(second, Exception):
             raise failure(
@@ -177,7 +205,8 @@ class ZhihuAdapter:
     def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
         for branch in _BRANCHES:
             fields = validate_native(options.values[branch])
-            validate_encoded_query(self._branch_url(target, branch, fields))
+            query = _branch_query(target, branch, options)
+            validate_encoded_query(self._branch_url(query, branch, fields))
 
     async def _search_branch(
         self, query: str, branch: str, options: PreparedOptions

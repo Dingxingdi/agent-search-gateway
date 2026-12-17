@@ -134,14 +134,14 @@ class ProtocolLLMClient(ABC):
                 stage="llm",
                 headers=self._headers(),
                 prepared_body=prepared,
-                private_options=invocation.options_supplied,
+                private_options=invocation.private,
                 protocol_attempt=protocol_attempt,
                 response_diagnostics=partial(self._response_diagnostics, invocation),
             )
             try:
                 return decode(self._extract_content(invocation, payload))
             except ProtocolFailure as exc:
-                if not invocation.options_supplied:
+                if not invocation.private:
                     raise
                 fields = safe_diagnostic_fields(exc.diagnostics, private_options=True)
             # Drop upstream echoes and decoder exception chains before retry and stage logging.
@@ -198,7 +198,7 @@ class ProtocolLLMClient(ABC):
             "llm_protocol_attempt_started",
             provider=self.name,
             stage="llm",
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             message_count=message_count,
             input_chars=input_chars,
             extra_body_keys=extra_body_keys,
@@ -220,7 +220,7 @@ class ProtocolLLMClient(ABC):
             "provider_retrying",
             provider=self.name,
             stage="llm",
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             message_count=message_count,
             input_chars=input_chars,
             extra_body_keys=extra_body_keys,
@@ -231,7 +231,7 @@ class ProtocolLLMClient(ABC):
             next_attempt=attempt + 1,
             retry_scope="protocol",
             exc_info=False,
-            **diagnostic_fields_from_failure(exc, private_options=invocation.options_supplied),
+            **diagnostic_fields_from_failure(exc, private_options=invocation.private),
         )
 
     def _log_protocol_completed(
@@ -248,7 +248,7 @@ class ProtocolLLMClient(ABC):
             "llm_protocol_completed",
             provider=self.name,
             stage="llm",
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             message_count=message_count,
             input_chars=input_chars,
             extra_body_keys=extra_body_keys,
@@ -263,7 +263,7 @@ class ProtocolLLMClient(ABC):
         return (
             len(messages),
             sum(len(value) for message in messages for value in message.values()),
-            "-" if invocation.options_supplied else ",".join(sorted(invocation.extra_body)) or "-",
+            "-" if invocation.private else ",".join(sorted(invocation.extra_body)) or "-",
         )
 
     async def aclose(self) -> None:
@@ -291,9 +291,7 @@ class ProtocolLLMClient(ABC):
                 max_bytes=self._request_body_bytes,
                 encode=encode,
                 preview_projector=(
-                    None
-                    if invocation.options_supplied
-                    else self._executor.input_preview_projector()
+                    None if invocation.private else self._executor.input_preview_projector()
                 ),
             )
         except InputBudgetUnfit:

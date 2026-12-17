@@ -14,7 +14,7 @@ import pytest
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.llm.stages import cheap_check
-from agent_search_gateway.models import KeywordSearchRequest, SearchRecord, URLStatus
+from agent_search_gateway.models import SearchEntry, SearchRequest, URLStatus
 from agent_search_gateway.orchestrators import fetch
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import encode_request
@@ -23,7 +23,6 @@ from agent_search_gateway.providers.academic.defaults import (
     build_default_oa_resolver_registry,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.request_ids import ResultKind
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
@@ -163,9 +162,18 @@ def _metadata(**extra: str) -> httpx.Response:
 
 async def _keyword(paths: RuntimePaths, provider: str) -> None:
     path = _successful_path(
-        await _filtering_cli(paths, ["keyword-search", "article", "--provider", provider])
+        await _filtering_cli(
+            paths,
+            [
+                "search",
+                "--keywords",
+                "article",
+                "--providers",
+                json.dumps({f"web:{provider}": [{}]}),
+            ],
+        )
     )
-    assert json.loads(path.read_text()) == {"url": _TARGET, "abstract": "Abstract"}
+    assert json.loads(path.read_text()) == {"type": "web", "url": _TARGET, "abstract": "Abstract"}
 
 
 def _assert_no_cached_body(runtime: Runtime) -> None:
@@ -207,24 +215,35 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
         },
         "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
     }
-    query = ["keyword-search", "retrieval"]
-    selected = [*query, "--provider", "parallel"]
+    query = ["search", "--keywords", "retrieval"]
     async with _gateway(
         paths, upstream, web=("parallel",), web_options={"parallel": {"extra_body": defaults}}
     ):
-        for invalid in (
-            [*query, "--options", '{"Parallel":{}}'],
-            [*selected, "--options", '{"search_queries":["private-marker"]}'],
+        for raw, message in (
+            ('{"web:Parallel":[{}]}', "Search selector has no enabled match"),
+            (
+                '{"web:parallel":[{"extra_body":{"search_queries":["private-marker"]}}]}',
+                "Invalid provider options",
+            ),
         ):
-            assert await _filtering_cli(paths, invalid) == (1, "", "Invalid provider options\n")
+            assert await _filtering_cli(paths, [*query, "--providers", raw]) == (
+                1,
+                "",
+                message + "\n",
+            )
         assert calls == []
 
         raw = (
-            '{"objective":"Find benchmark reports","advanced_settings":{"fetch_policy":'
-            '{"timeout_seconds":8,"disable_cache_fallback":false}}}'
+            '{"web:parallel":[{"extra_body":{"objective":"Find benchmark reports",'
+            '"advanced_settings":{"fetch_policy":{"timeout_seconds":8,'
+            '"disable_cache_fallback":false}}}}]}'
         )
-        path = _successful_path(await _filtering_cli(paths, [*selected, "--options", raw]))
-        assert json.loads(path.read_text()) == {"url": _TARGET, "abstract": "Abstract"}
+        path = _successful_path(await _filtering_cli(paths, [*query, "--providers", raw]))
+        assert json.loads(path.read_text()) == {
+            "type": "web",
+            "url": _TARGET,
+            "abstract": "Abstract",
+        }
         assert "objective" not in path.name and "benchmark" not in path.name
         assert [(r.method, str(r.url)) for r in calls] == [("POST", search)]
         assert json.loads(calls[0].content) == {
@@ -240,6 +259,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
             },
         }
 
+        selected = [*query, "--providers", '{"web:parallel":[{}]}']
         _successful_path(await _filtering_cli(paths, selected))
         assert len(calls) == 2
         assert json.loads(calls[1].content) == {
@@ -255,7 +275,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
         }
 
         fetch_options = '{"parallel":{"advanced_settings":{"fetch_policy":{"timeout_seconds":6}}}}'
-        argv = ["url-fetch", fresh, "--options", fetch_options]
+        argv = ["fetch", fresh, "--options", fetch_options]
         assert await _filtering_cli(paths, argv) == (0, "Article\n", "")
         assert json.loads(calls[2].content) == {
             "urls": [fresh],
@@ -313,7 +333,7 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
             "limit": 10,
             "highlights": True,
         }
-        fetch_args = ["url-fetch", _TARGET]
+        fetch_args = ["fetch", _TARGET]
         assert await _filtering_cli(paths, fetch_args) == (0, f"{content}\n", "")
         assert json.loads(calls[1].content) == {
             "url": _TARGET,
@@ -364,7 +384,7 @@ async def test_firecrawl_base64_only_fetch_uses_existing_fallback(
         await _keyword(paths, "firecrawl")
         _assert_no_cached_body(runtime)
         assert [str(r.url) for r in calls] == [_SEARCH]
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, "Clean article\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, "Clean article\n", "")
         row = runtime.store.get(normalize_url(_TARGET))
         assert row is not None and (row.raw_content, row.content) == (
             "Tavily body",
@@ -395,7 +415,7 @@ async def test_tavily_search_body_defers_cheap_check_and_judge_until_fetch(
         assert row.status is URLStatus.NEED_JUDGE
         cheap.assert_not_called()
         assert [str(r.url) for r in calls] == [url]
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, "Clean article\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, "Clean article\n", "")
     cheap.assert_called_once_with("Tavily body")
     assert _chat_models(calls) == ["judge", "content_clean", "safety"]
 
@@ -444,7 +464,9 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
     )
     async with _gateway(paths, upstream, academic=_academic(options)):
         output = _successful_path(
-            await _filtering_cli(paths, ["paper-search", query, "--provider", "arxiv"])
+            await _filtering_cli(
+                paths, ["search", "--keywords", query, "--providers", '{"academic:arxiv":[{}]}']
+            )
         )
     [request] = calls
     assert request.method == "GET" and str(request.url.copy_with(query=None)) == _ARXIV
@@ -456,6 +478,7 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
     }
     [row] = [json.loads(line) for line in output.read_text().splitlines()]
     assert row == {
+        "type": "paper",
         "title": "Example arXiv Paper",
         "authors": ["Alice Example", "Bob Example"],
         "abstract": "Example abstract.",
@@ -491,9 +514,9 @@ async def test_unrepresentable_arxiv_query_preserves_other_provider_results(
         calls, {_CROSSREF: httpx.Response(200, json={"message": {"items": [item]}})}
     )
     query = 'a"b'
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.paper")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
     async with _gateway(paths, upstream, academic=_academic({})):
-        output = _successful_path(await _filtering_cli(paths, ["paper-search", query]))
+        output = _successful_path(await _filtering_cli(paths, ["search", "--keywords", query]))
     [failure] = [
         vars(record)["gateway_fields"]
         for record in caplog.records
@@ -504,6 +527,7 @@ async def test_unrepresentable_arxiv_query_preserves_other_provider_results(
     assert request.method == "GET" and str(request.url.copy_with(query=None)) == _CROSSREF
     assert request.url.params["query"] == query
     [row] = [json.loads(line) for line in output.read_text().splitlines()]
+    assert row["type"] == "paper"
     assert (row["sources"], row["title"], row["identifiers"]["doi"]) == (
         ["crossref"],
         "Crossref paper",
@@ -516,17 +540,15 @@ async def test_client_disconnect_does_not_cancel_running_workflow(
 ) -> None:
     entered, release, written = asyncio.Event(), asyncio.Event(), asyncio.Event()
     outputs: list[Path] = []
-    original = ResultWriter.write_results
+    original = ResultWriter._write_serialized
 
-    def observe_write(
-        writer: ResultWriter, kind: ResultKind, records: Iterable[SearchRecord], *, request_id: str
-    ) -> Path:
-        path = original(writer, kind, records, request_id=request_id)
+    def observe_write(writer: ResultWriter, filename: str, serialized: Iterable[str]) -> Path:
+        path = original(writer, filename, serialized)
         outputs.append(path)
         written.set()
         return path
 
-    monkeypatch.setattr(ResultWriter, "write_results", observe_write)
+    monkeypatch.setattr(ResultWriter, "_write_serialized", observe_write)
 
     async def respond(request: httpx.Request) -> httpx.Response:
         assert (request.method, str(request.url)) == ("POST", _SEARCH)
@@ -537,7 +559,13 @@ async def test_client_disconnect_does_not_cancel_running_workflow(
     async with _gateway(paths, httpx.MockTransport(respond), web=("firecrawl",)):
         _, writer = await asyncio.open_unix_connection(paths.socket_file)
         try:
-            writer.write(encode_request(KeywordSearchRequest("article", provider="firecrawl")))
+            writer.write(
+                encode_request(
+                    SearchRequest(
+                        keywords=("article",), providers={"web:firecrawl": (SearchEntry(),)}
+                    )
+                )
+            )
             await writer.drain()
             await asyncio.wait_for(entered.wait(), timeout=2)
             assert not written.is_set()
@@ -549,5 +577,9 @@ async def test_client_disconnect_does_not_cancel_running_workflow(
                 release.set()
         await asyncio.wait_for(written.wait(), timeout=2)
         [path] = outputs
-        assert path.parent == paths.results_dir and path.name.startswith("keyword-")
-        assert json.loads(path.read_text()) == {"url": _TARGET, "abstract": "Abstract"}
+        assert path.parent == paths.results_dir and path.name.startswith("search-")
+        assert json.loads(path.read_text()) == {
+            "type": "web",
+            "url": _TARGET,
+            "abstract": "Abstract",
+        }

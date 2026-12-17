@@ -30,7 +30,7 @@ from agent_search_gateway.search_result_urls import (
 )
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_nimble_context_valyu import _FETCH, _SEARCH
-from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown
+from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
 from tests.runtime.test_new_web_runtime_assembly import _config
 
 opt_in = pytest.mark.skipif(
@@ -55,12 +55,14 @@ class Case:
     label: str
     provider: str
     operation: str
+    family: str
     extract: Callable[[dict[str, Any]], tuple[str, str]] | None = None
     papers: Callable[[Path, RuntimePaths, list[Any]], tuple[int, dict[str, int]]] | None = None
 
 
-def _contract(provider: str, operation: str, query: str) -> tuple[str, dict[str, object]]:
-    if operation == "url-fetch":
+def _contract(case: Case, query: str) -> tuple[str, dict[str, object]]:
+    provider, operation = case.provider, case.operation
+    if operation == "fetch":
         endpoint, original = _FETCH[provider]
         if not isinstance(original, dict):
             raise TypeError("invalid Fetch fixture")
@@ -72,26 +74,26 @@ def _contract(provider: str, operation: str, query: str) -> tuple[str, dict[str,
     if not isinstance(original, dict):
         raise TypeError("invalid Search fixture")
     body = {**original, "query": query}
-    if operation == "paper-search":
+    if case.family == "academic":
         body.update(search_type="proprietary", included_sources=["academic"])
     return endpoint, body
 
 
-def _resolved(provider: str, operation: str, base: str, ref: str, key: str) -> ResolvedConfig:
+def _resolved(case: Case, base: str, ref: str, key: str) -> ResolvedConfig:
+    provider, operation = case.provider, case.operation
     members = [{"api_key_env": ref, "api_url": base}]
     raw = _config({})
     # The config resolves one inert LLM for the required Fetch stages.
-    raw.pop("search_llm")
     llms = raw["llm_providers"]
     if isinstance(llms, dict):
         llms.pop("secondary")
-    if operation == "paper-search":
+    if case.family == "academic":
         raw["academic_providers"] = {provider: {"enabled": True, "credentials": members}}
     else:
         raw["web_providers"] = {
             provider: {
-                "enable_fetch": operation == "url-fetch",
-                "enable_search": operation == "keyword-search",
+                "enable_fetch": operation == "fetch",
+                "enable_search": operation == "search",
                 "credentials": members,
             }
         }
@@ -121,6 +123,7 @@ class Evidence:
     label: str
     provider: str
     operation: str
+    family: str
     endpoint: str
     method: str = "POST"
     category: str = "workflow"
@@ -163,7 +166,7 @@ class Probe:
 
     async def request(self, request: httpx.Request) -> None:
         e = self.report
-        endpoint, body = _contract(e.provider, e.operation, self.query)
+        endpoint, body = _contract(self.case, self.query)
         try:
             # JSON tokens distinguish true and 1 (Python dictionary equality does not).
             credential_ok = (
@@ -212,7 +215,7 @@ class Probe:
             if self.report.provider == "context_dev" and obj.get("error_code") is not None:
                 attempt.outcome = "business_failure"
                 return
-            if self.report.operation == "url-fetch":
+            if self.report.operation == "fetch":
                 if self.case.extract is None:
                     return
                 attempt.outcome, self.extracted = self.case.extract(obj)
@@ -263,9 +266,9 @@ async def _command(paths: RuntimePaths, e: Evidence, arg: str) -> tuple[int, str
             e.control_error = response.error.value
         return response
 
-    argv = [e.operation, arg]
-    if e.operation != "url-fetch":
-        argv.extend(["--provider", e.provider])
+    argv = (
+        ["fetch", arg] if e.operation == "fetch" else _search_argv(f"{e.family}:{e.provider}", arg)
+    )
     output = io.StringIO()
     e.commands += 1
     e.control_error = None
@@ -321,10 +324,10 @@ async def _exercise_papers(probe: Probe, paths: RuntimePaths) -> None:
 
 async def _exercise(probe: Probe, runtime: Runtime, paths: RuntimePaths) -> None:
     e = probe.report
-    if e.operation == "paper-search":
+    if e.family == "academic":
         await _exercise_papers(probe, paths)
         return
-    fetch = e.operation == "url-fetch"
+    fetch = e.operation == "fetch"
     if fetch:
         target = normalize_url(_TARGET)
         if runtime.store.get(target) is not None:
@@ -396,7 +399,7 @@ async def _run(
     label, provider, operation = case.label, case.provider, case.operation
     ref = provider.upper() + "_API_KEY"
     base = base or _BASE[provider]
-    e = Evidence(label, provider, operation, _contract(provider, operation, "")[0])
+    e = Evidence(label, provider, operation, case.family, _contract(case, "")[0])
     if not env.get(ref, "").strip():
         pytest.skip(f"{label} missing_key {ref} (0 attempts)")
     probe = Probe(case, e, base, env[ref])
@@ -427,12 +430,12 @@ async def _run(
     try:
         async with AsyncExitStack() as stack, asyncio.timeout_at(deadline):
             runtime = await Runtime.build(
-                _resolved(provider, operation, base, ref, env[ref]),
+                _resolved(case, base, ref, env[ref]),
                 paths=paths,
                 http_client_factory=factory,
             )
             async with _private_daemon(runtime, paths):
-                if operation == "url-fetch":
+                if operation == "fetch":
                     for name in ("judge", "safety"):
                         stack.enter_context(
                             patch.object(

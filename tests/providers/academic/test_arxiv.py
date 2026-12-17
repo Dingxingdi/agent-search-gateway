@@ -9,11 +9,13 @@ import pytest
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.models import RetryPolicy, SearchEntry
 from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
+from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
+from agent_search_gateway.providers.search_inputs import SearchInputs
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_candidate_counts,
@@ -27,6 +29,61 @@ FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "academic" / "
 
 _DEFAULT_FIELDS = ("ti", "abs")
 _GRAPH_TRANSFORMERS = "(ti:graph OR abs:graph) AND (ti:transformers OR abs:transformers)"
+
+
+def _registered_arxiv(adapter: ArxivProvider) -> PooledAcademicProvider:
+    registration = build_default_academic_registry().require("arxiv")
+    return PooledAcademicProvider(
+        CredentialPool("academic", "arxiv", [CredentialMember(adapter)]),
+        policies=registration.operation_policies,
+        bind_search=registration.bind_search,
+    )
+
+
+async def test_arxiv_binds_one_expression_for_configured_fields() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text='<feed xmlns="http://www.w3.org/2005/Atom"/>')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
+        provider = _registered_arxiv(ArxivProvider(executor, query_fields=("abs", "ti")))
+        terms = '-graph "" "图 + 50% &" OR'
+        binding = provider.prepare_search(SearchInputs(terms, "question?"), SearchEntry())
+        assert binding is not None
+        assert binding.query == terms
+        assert await provider.search(binding.query, effective_options=binding.options) == []
+
+    [request] = requests
+    assert request.method == "GET"
+    expected = {
+        "search_query": '(abs:-graph OR ti:-graph) AND (abs:"图 + 50% &" OR ti:"图 + 50% &")'
+        ' AND (abs:"OR" OR ti:"OR")',
+        "max_results": "10",
+        "sortBy": "relevance",
+        "sortOrder": "descending",
+    }
+    assert request.url.query == urlencode(expected).encode("ascii")
+
+
+def test_arxiv_requires_terms_and_validates_compiled_size() -> None:
+    provider = _registered_arxiv(ArxivProvider(RecordingJsonExecutor([])))
+    assert provider.prepare_search(SearchInputs(None, "question?"), SearchEntry()) is None
+    with pytest.raises(OptionError):
+        provider.prepare_search(SearchInputs("a " * 2500 + "b", "question?"), SearchEntry())
+
+
+@pytest.mark.parametrize("terms", ['""', '"open'], ids=["empty", "unrepresentable"])
+async def test_arxiv_compiler_failure_remains_an_invocation_error(terms: str) -> None:
+    executor = RecordingJsonExecutor([])
+    provider = _registered_arxiv(ArxivProvider(executor))
+    binding = provider.prepare_search(SearchInputs(terms, "question?"), SearchEntry())
+    assert binding is not None
+    with pytest.raises(ProtocolFailure):
+        await provider.search(binding.query, effective_options=binding.options)
+    assert executor.requests == []
 
 
 @pytest.mark.parametrize(
@@ -232,7 +289,6 @@ async def test_runtime_arxiv_options_reach_real_http_request(
     from agent_search_gateway.config import resolve_config
     from agent_search_gateway.paths import RuntimePaths
     from agent_search_gateway.providers.academic.defaults import (
-        build_default_academic_registry,
         build_default_oa_resolver_registry,
     )
     from agent_search_gateway.providers.defaults import build_default_registry
@@ -516,7 +572,6 @@ async def test_xml_provider_reports_response_and_candidate_diagnostics(
 @pytest.mark.parametrize("custom_options", [False, True])
 async def test_arxiv_registry_constructs_resolved_search_options(custom_options: bool) -> None:
     from agent_search_gateway.config import resolve_academic_provider_config
-    from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
     registry = build_default_academic_registry()
     options: dict[str, object] = (
@@ -572,7 +627,6 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
 @pytest.mark.parametrize("enabled", [False, True])
 def test_arxiv_resolved_options_snapshot_lists_before_factory(enabled: bool) -> None:
     from agent_search_gateway.config import resolve_academic_provider_config
-    from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
     fields = ["abs", "ti"]
     table = {"enabled": enabled, "query_fields": fields, "credentials": [{}]}

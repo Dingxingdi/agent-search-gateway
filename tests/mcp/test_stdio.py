@@ -9,12 +9,13 @@ from mcp import types
 from mcp.shared.exceptions import MCPError
 
 from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.models import (
-    AgentSearchRequest,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    PaperSearchRequest,
+    ErrorResponse,
     Request,
+    SearchEntry,
+    SearchRequest,
+    SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.paths import RuntimePaths
@@ -38,7 +39,9 @@ async def test_stdio_lifecycle(mcp_home: Path, args: tuple[str, ...]) -> None:
     async with asyncio.timeout(20), _running_daemon(daemon) as running:
         with captured_stdio(mcp_home, *args) as capture:
             async with capture.client as client:
-                result = await client.call_tool("keyword_search", {"query": "find article"})
+                result = await client.call_tool(
+                    "search", {"keywords": ["find article"], "providers": {"web:keyword": [{}]}}
+                )
                 assert "Keyword abstract" in _text(result)
 
             assert capture.process is not None and capture.process.get_returncode() == 0
@@ -50,7 +53,9 @@ async def test_stdio_lifecycle(mcp_home: Path, args: tuple[str, ...]) -> None:
             assert "Traceback" not in capture.stderr.read()
 
         assert not running.done()
-        code, output, errors = await _filtering_cli(paths, ["keyword-search", "still running"])
+        code, output, errors = await _filtering_cli(
+            paths, ["search", "--keywords", "still running", "--providers", '{"web:keyword":[{}]}']
+        )
         assert code == 0 and errors == ""
         assert "Keyword abstract" in Path(output.strip()).read_text(encoding="utf-8")
 
@@ -67,39 +72,29 @@ def _text(result: types.CallToolResult, *, error: bool = False) -> str:
 
 
 def _assert_schemas(tools: list[types.Tool]) -> None:
-    required = {
-        "keyword_search": "query",
-        "paper_search": "query",
-        "llm_search": "prompt",
-        "agent_search": "prompt",
-        "url_fetch": "url",
-    }
-    assert sorted(tool.name for tool in tools) == sorted(required)
+    assert sorted(tool.name for tool in tools) == ["fetch", "search"]
     for tool in tools:
         schema = tool.input_schema
-        field = required[tool.name]
-        nullable = {"focus"} if field == "url" else {"provider"}
-        if field == "url":
+        properties = schema["properties"]
+        assert schema["type"] == "object" and schema["additionalProperties"] is False
+        assert tool.output_schema is None
+        if tool.name == "fetch":
             description = tool.description or ""
             assert "HTTP(S) URL directly" in description
             assert "optionally" in description and "focus" in description
-        if field == "prompt":
-            nullable.add("model")
-        properties = schema["properties"]
-        assert schema["type"] == "object" and schema["additionalProperties"] is False
-        assert schema["required"] == [field] and properties[field]["type"] == "string"
-        expected = {field} | nullable | ({"scope"} if field == "prompt" else set())
-        if tool.name != "agent_search":
-            expected.add("options")
+            assert schema["required"] == ["url"] and properties["url"]["type"] == "string"
+            assert set(properties) == {"url", "focus", "options"}
             assert properties["options"]["type"] == "object"
-        assert set(properties) == expected
-        for name in nullable:
-            assert properties[name]["default"] is None
-            assert {option["type"] for option in properties[name]["anyOf"]} == {"string", "null"}
-        if field == "prompt":
-            assert properties["scope"]["default"] == "web"
-            assert set(properties["scope"]["enum"]) == {"web", "paper", "all"}
-        assert tool.output_schema is None
+            assert properties["focus"]["default"] is None
+            assert {option["type"] for option in properties["focus"]["anyOf"]} == {"string", "null"}
+        else:
+            assert set(properties) == {"keywords", "question", "providers", "include_others"}
+            assert not schema.get("required")
+            assert properties["keywords"]["minItems"] == 1
+            assert properties["providers"]["minProperties"] == 1
+            assert properties["providers"]["additionalProperties"]["minItems"] == 1
+            assert properties["question"]["type"] == "string"
+            assert properties["include_others"]["type"] == "boolean"
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
@@ -107,12 +102,12 @@ async def test_transport_recovery_and_handshake(
     frontend: Frontend, mcp_home: Path, mode: ClientMode
 ) -> None:
     paths = RuntimePaths.from_home(mcp_home)
-    arguments = {"query": "find article"}
+    arguments = {"keywords": ["find article"], "providers": {"web:keyword": [{}]}}
     async with asyncio.timeout(25), frontend(mode) as client:
         if mode == "legacy":
             assert client.protocol_version == "2025-11-25"
         _assert_schemas((await client.list_tools()).tools)
-        missing = await client.call_tool("keyword_search", arguments)
+        missing = await client.call_tool("search", arguments)
         assert "agent-search-gateway start" in _text(missing, error=True)
         assert list(mcp_home.iterdir()) == []
 
@@ -120,17 +115,18 @@ async def test_transport_recovery_and_handshake(
         daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
         async with _running_daemon(daemon):
             fetch_args = {"url": "https://example.com/article"}
-            assert _text(await client.call_tool("url_fetch", fetch_args)) == "Full article content"
+            assert _text(await client.call_tool("fetch", fetch_args)) == "Full article content"
             assert runtime.fetch_provider.calls == [fetch_args["url"]]
-            search = await client.call_tool("keyword_search", arguments)
-            (written,) = paths.results_dir.glob("keyword-*.jsonl")
+            search = await client.call_tool("search", arguments)
+            (written,) = paths.results_dir.glob("search-*.jsonl")
             original = written.read_bytes().decode("utf-8")
             assert json.loads(original) == {
+                "type": "web",
                 "url": fetch_args["url"],
                 "abstract": "Keyword abstract",
             }
             assert _text(search) == original
-            assert _text(await client.call_tool("url_fetch", fetch_args)) == "Full article content"
+            assert _text(await client.call_tool("fetch", fetch_args)) == "Full article content"
             assert len(runtime.fetch_provider.calls) == 1
 
 
@@ -139,42 +135,61 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
     paths.socket_file.parent.mkdir(parents=True, exist_ok=True)
     large = '{"abstract":"雪' + "x" * (1024 * 1024) + '"}\r\n'
     assert len(large.encode("utf-8")) > 1024 * 1024
+    canonical = {
+        "keywords": ["GRPO", "DAPO"],
+        "question": "Compare the published evidence on GRPO and DAPO",
+        "providers": {
+            "web:tavily": [{"extra_body": {"max_results": 8}}],
+            "academic:arxiv": [{}],
+            "llm:main": [{"model": "small"}, {"model": "large"}],
+        },
+        "include_others": False,
+    }
     cases: list[tuple[str, dict[str, object], Request, str]] = [
         (
-            "keyword_search",
-            {"query": " q ", "provider": " alpha "},
-            KeywordSearchRequest("q", "alpha"),
+            "search",
+            canonical,
+            SearchRequest(
+                ("GRPO", "DAPO"),
+                "Compare the published evidence on GRPO and DAPO",
+                {
+                    "web:tavily": (SearchEntry(extra_body={"max_results": 8}),),
+                    "academic:arxiv": (SearchEntry(),),
+                    "llm:main": (SearchEntry("small"), SearchEntry("large")),
+                },
+                False,
+            ),
             large,
         ),
         (
-            "paper_search",
-            {"query": " papers ", "provider": " core "},
-            PaperSearchRequest("papers", "core"),
+            "search",
+            {"keywords": [" papers "], "providers": {"academic:core": [{}]}},
+            SearchRequest(("papers",), providers={"academic:core": (SearchEntry(),)}),
             "",
         ),
         (
-            "llm_search",
-            {"prompt": " p ", "provider": " llm ", "model": " m "},
-            LLMSearchRequest("p", "web", "llm", "m"),
+            "search",
+            {"question": " p ", "providers": {"llm:llm": [{"model": "m", "extra_body": {}}]}},
+            SearchRequest(question="p", providers={"llm:llm": (SearchEntry("m", {}),)}),
             ' {"abstract":"雪"}\r\n',
         ),
         (
-            "agent_search",
-            {"prompt": " a ", "scope": "all", "provider": " agent ", "model": " m2 "},
-            AgentSearchRequest("a", "all", "agent", "m2"),
+            "search",
+            {"question": " a ", "providers": {"agent:agent": [{"model": "m2"}]}},
+            SearchRequest(question="a", providers={"agent:agent": (SearchEntry("m2"),)}),
             '{"type":"paper"}\n{"type":"web"}\n',
         ),
         (
-            "url_fetch",
+            "fetch",
             {"url": "https://example.org/", "focus": " focus "},
             URLFetchRequest("https://example.org/", "focus"),
             " full text\r\nsecond line\n",
         ),
         (
-            "url_fetch",
+            "fetch",
             {"url": "https://example.org/"},
             URLFetchRequest("https://example.org/", None),
-            str(paths.results_dir / "keyword-1234abcd.jsonl"),
+            str(paths.results_dir / "search-1234abcd.jsonl"),
         ),
     ]
     async with (
@@ -183,16 +198,20 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         frontend("auto") as client,
     ):
         with pytest.raises(MCPError) as rejected:
-            await client.call_tool("keyword_search", {"query": 1})
+            await client.call_tool("keyword_search", {"query": "q"})
         assert rejected.value.code == types.INVALID_PARAMS
         assert connections.empty()
+        empty = await client.call_tool("search", {})
+        assert _text(empty, error=True) == "empty_query: Provide keywords or a question"
+        assert connections.empty()
         for invalid in (
-            {"query": "q", "options": ["private-marker"]},
-            {"query": "q", "options": None},
-            {"query": "q", "provider": "P", "options": {"P": {}, "private-marker": {}}},
+            {"question": "q", "options": ["private-marker"]},
+            {"question": "q", "include_others": 1},
+            {"question": "q", "providers": None},
+            {"question": "q", "providers": {"P": [{"extra_body": None}]}},
         ):
             with pytest.raises(MCPError) as rejected:
-                await client.call_tool("keyword_search", invalid)
+                await client.call_tool("search", invalid)
             assert rejected.value.code == types.INVALID_PARAMS
             assert rejected.value.message == "Invalid tool arguments."
             assert rejected.value.data is None
@@ -201,9 +220,32 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
             async with asyncio.TaskGroup() as tasks:
                 call = tasks.create_task(client.call_tool(name, arguments))
                 reader, writer = await connections.get()
-                assert decode_request_frame(await reader.readline()) == expected
+                frame = await reader.readline()
+                assert decode_request_frame(frame) == expected
+                if arguments is canonical:
+                    assert json.loads(frame) == {"type": "search", **canonical}
                 writer.write(encode_response(successful_response(paths, name, text)))
                 await writer.drain()
                 writer.close()
             assert _text(call.result()) == text
+            assert connections.empty()
+
+        # Exercise a failed read and a private daemon error without reconnecting or replaying.
+        result = paths.results_dir / "search-1234abcd.jsonl"
+        result.write_bytes(b"private-marker\xff")
+        for response, message in (
+            (SuccessResponse(str(result)), "Search result unavailable or invalid"),
+            (
+                ErrorResponse(ErrorCode.BAD_REQUEST, "private-marker"),
+                "bad_request: Invalid request. Check the supplied selectors and options.",
+            ),
+        ):
+            async with asyncio.TaskGroup() as tasks:
+                call = tasks.create_task(client.call_tool("search", {"question": "q"}))
+                reader, writer = await connections.get()
+                assert json.loads(await reader.readline()) == {"type": "search", "question": "q"}
+                writer.write(encode_response(response))
+                await writer.drain()
+                writer.close()
+            assert _text(call.result(), error=True) == message
             assert connections.empty()

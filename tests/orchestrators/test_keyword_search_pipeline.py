@@ -6,11 +6,12 @@ import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, URLStatus
+from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest, URLStatus
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import ProviderResponseFailure
 from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
@@ -54,10 +55,12 @@ async def test_keyword_hit_uses_google_goto_destination(tmp_path: Path) -> None:
         ],
     )
     path = Path(
-        await _orchestrator(tmp_path, [provider]).keyword_search("query", request_id="00000007")
+        await _orchestrator(tmp_path, [provider]).search(
+            SearchRequest(keywords=("query",)), request_id="00000007"
+        )
     )
     assert path.read_text(encoding="utf-8") == (
-        '{"url":"https://example.org/paper?x=1","abstract":"Paper"}\n'
+        '{"type":"web","url":"https://example.org/paper?x=1","abstract":"Paper"}\n'
     )
 
 
@@ -68,10 +71,12 @@ async def test_opaque_google_goto_hit_keeps_wrapper_identity(
     wrapper = "https://google.com/goto?url=CAESAA_bb-12"
     provider = FakeKeywordSearchProvider("web", [KeywordSearchHit(wrapper, snippet="Paper")])
     path = Path(
-        await _orchestrator(tmp_path, [provider]).keyword_search("query", request_id="00000021")
+        await _orchestrator(tmp_path, [provider]).search(
+            SearchRequest(keywords=("query",)), request_id="00000021"
+        )
     )
     assert path.read_text(encoding="utf-8") == (
-        '{"url":"https://google.com/goto?url=CAESAA_bb-12","abstract":"Paper"}\n'
+        '{"type":"web","url":"https://google.com/goto?url=CAESAA_bb-12","abstract":"Paper"}\n'
     )
     summaries = [
         vars(record)["gateway_fields"]
@@ -95,7 +100,9 @@ async def test_invalid_google_goto_is_rejected_before_abstract(
         [KeywordSearchHit("https://google.com/goto?url=opaque-test-value", snippet=snippet)],
     )
     path = Path(
-        await _orchestrator(tmp_path, [provider]).keyword_search("query", request_id="00000008")
+        await _orchestrator(tmp_path, [provider]).search(
+            SearchRequest(keywords=("query",)), request_id="00000008"
+        )
     )
     assert path.read_text(encoding="utf-8") == ""
     rejections = [
@@ -105,6 +112,9 @@ async def test_invalid_google_goto_is_rejected_before_abstract(
     ]
     assert len(rejections) == 1
     assert getattr(rejections[0], "gateway_fields", None) == {
+        "family": "web",
+        "alias": "web",
+        "ordinal": 0,
         "provider": "web",
         "reason": "recognized_invalid_redirect",
     }
@@ -129,7 +139,9 @@ async def test_keyword_staging_reports_redirect_rewrites_and_rejections(
         ],
     )
     path = Path(
-        await _orchestrator(tmp_path, [provider]).keyword_search("query", request_id="00000009")
+        await _orchestrator(tmp_path, [provider]).search(
+            SearchRequest(keywords=("query",)), request_id="00000009"
+        )
     )
     assert len(path.read_text(encoding="utf-8").splitlines()) == 3
     summaries = [
@@ -139,6 +151,9 @@ async def test_keyword_staging_reports_redirect_rewrites_and_rejections(
     ]
     assert summaries == [
         {
+            "family": "web",
+            "alias": "web",
+            "ordinal": 0,
             "provider": "web",
             "phase": "staging",
             "received": 4,
@@ -166,7 +181,9 @@ async def test_keyword_staging_counts_rewrite_before_empty_abstract(
             KeywordSearchHit("https://example.org/direct", snippet="Direct"),
         ],
     )
-    await _orchestrator(tmp_path, [provider]).keyword_search("query", request_id="00000010")
+    await _orchestrator(tmp_path, [provider]).search(
+        SearchRequest(keywords=("query",)), request_id="00000010"
+    )
     summaries = [
         vars(record)["gateway_fields"]
         for record in caplog.records
@@ -182,12 +199,19 @@ async def test_keyword_search_uses_pipeline_completion_rules(
     tmp_path: Path, header_failure: bool
 ) -> None:
     with pytest.raises(InputFailure) as empty:
-        await _orchestrator(tmp_path, []).keyword_search("   ", request_id="00000001")
-    assert empty.value.code is ErrorCode.EMPTY_QUERY
+        await _orchestrator(tmp_path, []).search(
+            parse_search_request({"keywords": ["   "]}), request_id="00000001"
+        )
+    assert empty.value.code is ErrorCode.BAD_REQUEST
+    with pytest.raises(InputFailure) as missing_text:
+        parse_search_request({})
+    assert missing_text.value.code is ErrorCode.EMPTY_QUERY
 
     with pytest.raises(ExecutionFailure) as absent:
-        await _orchestrator(tmp_path, []).keyword_search("query", request_id="00000002")
-    assert absent.value.code is ErrorCode.NO_KEYWORD_SEARCH_PROVIDERS
+        await _orchestrator(tmp_path, []).search(
+            SearchRequest(keywords=("query",)), request_id="00000002"
+        )
+    assert absent.value.code is ErrorCode.NO_SEARCH_PROVIDERS
 
     failure = (
         ProviderResponseFailure(
@@ -207,16 +231,24 @@ async def test_keyword_search_uses_pipeline_completion_rules(
         [KeywordSearchHit("https://example.com/a", snippet="A")],
     )
     orchestrator = _orchestrator(tmp_path, [failed, success])
-    path = Path(await orchestrator.keyword_search(" query ", request_id="00000003"))
+    path = Path(
+        await orchestrator.search(
+            parse_search_request({"keywords": [" query "]}), request_id="00000003"
+        )
+    )
     assert path.exists()
-    assert path.read_text(encoding="utf-8") == '{"url":"https://example.com/a","abstract":"A"}\n'
+    assert path.name == "search-00000003.jsonl"
+    assert (
+        path.read_text(encoding="utf-8")
+        == '{"type":"web","url":"https://example.com/a","abstract":"A"}\n'
+    )
     assert failed.calls == ["query"]
     assert success.calls == ["query"]
 
     empty_provider = FakeKeywordSearchProvider("empty", [])
     empty_path = Path(
-        await _orchestrator(tmp_path, [failed, empty_provider]).keyword_search(
-            "query", request_id="00000004"
+        await _orchestrator(tmp_path, [failed, empty_provider]).search(
+            SearchRequest(keywords=("query",)), request_id="00000004"
         )
     )
     assert empty_path.exists()
@@ -237,20 +269,23 @@ async def test_keyword_search_uses_pipeline_completion_rules(
         ],
         store,
     )
-    before = set((tmp_path / "results").glob("keyword-*.jsonl"))
+    before = set((tmp_path / "results").glob("search-*.jsonl"))
     with pytest.raises(ExecutionFailure) as all_failed_error:
-        await all_failed.keyword_search("query", request_id="00000005")
-    after = set((tmp_path / "results").glob("keyword-*.jsonl"))
+        await all_failed.search(SearchRequest(keywords=("query",)), request_id="00000005")
+    after = set((tmp_path / "results").glob("search-*.jsonl"))
     assert all_failed_error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-    assert all_failed_error.value.message == "All keyword search provider pipelines failed"
+    assert all_failed_error.value.message == "All search providers failed"
     assert after == before
 
     with pytest.raises(ExecutionFailure) as selected_error:
-        await orchestrator.keyword_search("query", request_id="00000006", provider="failed")
+        await orchestrator.search(
+            SearchRequest(keywords=("query",), providers={"web:failed": (SearchEntry(),)}),
+            request_id="00000006",
+        )
     assert type(selected_error.value) is ExecutionFailure
     assert selected_error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-    assert selected_error.value.message == "All keyword search provider pipelines failed"
-    assert set((tmp_path / "results").glob("keyword-*.jsonl")) == before
+    assert selected_error.value.message == "All search providers failed"
+    assert set((tmp_path / "results").glob("search-*.jsonl")) == before
     assert success.calls == ["query"]
     assert failed.calls == ["query", "query", "query"]
 
@@ -279,7 +314,9 @@ async def test_keyword_staging_strict_abort_counts_only_processed_hits(
         ],
     )
     with pytest.raises(ExecutionFailure):
-        await _orchestrator(tmp_path, [provider]).keyword_search("query", request_id="00000011")
+        await _orchestrator(tmp_path, [provider]).search(
+            SearchRequest(keywords=("query",)), request_id="00000011"
+        )
     summaries = [
         vars(record)["gateway_fields"]
         for record in caplog.records
@@ -287,6 +324,9 @@ async def test_keyword_staging_strict_abort_counts_only_processed_hits(
     ]
     assert len(summaries) == 1
     assert summaries[0] == {
+        "family": "web",
+        "alias": "web",
+        "ordinal": 0,
         "provider": "web",
         "phase": "staging",
         "received": 3,
@@ -312,10 +352,14 @@ async def test_keyword_staging_counts_only_recognized_goto_rewrites(
     caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
     provider = FakeKeywordSearchProvider("web", [KeywordSearchHit(url, snippet="Abstract")])
     path = Path(
-        await _orchestrator(tmp_path, [provider]).keyword_search("query", request_id="00000012")
+        await _orchestrator(tmp_path, [provider]).search(
+            SearchRequest(keywords=("query",)), request_id="00000012"
+        )
     )
     assert path.read_text() == (
-        '{"url":"' + url.replace("EXAMPLE.org", "example.org") + '","abstract":"Abstract"}\n'
+        '{"type":"web","url":"'
+        + url.replace("EXAMPLE.org", "example.org")
+        + '","abstract":"Abstract"}\n'
     )
     summaries = [
         vars(record)["gateway_fields"]
@@ -333,8 +377,8 @@ async def test_keyword_staging_reports_empty_and_all_rejected_lists(
     caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
     hits = [] if empty_list else [KeywordSearchHit("https://google.com/goto?url=invalid")]
     path = Path(
-        await _orchestrator(tmp_path, [FakeKeywordSearchProvider("web", hits)]).keyword_search(
-            "query", request_id="00000013"
+        await _orchestrator(tmp_path, [FakeKeywordSearchProvider("web", hits)]).search(
+            SearchRequest(keywords=("query",)), request_id="00000013"
         )
     )
     assert path.read_text() == ""
@@ -354,7 +398,9 @@ async def test_keyword_non_list_provider_response_fails_its_pipeline(
     provider = FakeKeywordSearchProvider("invalid")
     monkeypatch.setattr(provider, "search", AsyncMock(return_value=()))
     with pytest.raises(ExecutionFailure) as error:
-        await _orchestrator(tmp_path, [provider]).keyword_search("query", request_id="00000014")
+        await _orchestrator(tmp_path, [provider]).search(
+            SearchRequest(keywords=("query",)), request_id="00000014"
+        )
     assert error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert not list((tmp_path / "results").glob("*.jsonl"))
 
@@ -365,13 +411,13 @@ async def test_keyword_writer_failure_preserves_candidate_admission(tmp_path: Pa
         "web", [KeywordSearchHit(url, title="Title", raw_content="natural body")]
     )
     store = URLStore()
-    target = tmp_path / "results" / "keyword-00000015.jsonl"
+    target = tmp_path / "results" / "search-00000015.jsonl"
     target.parent.mkdir()
     target.write_text("existing result")
 
     with pytest.raises(FileExistsError):
-        await _orchestrator(tmp_path, [provider], store).keyword_search(
-            "query", request_id="00000015"
+        await _orchestrator(tmp_path, [provider], store).search(
+            SearchRequest(keywords=("query",)), request_id="00000015"
         )
 
     record = store.get(url)

@@ -4,6 +4,7 @@ import asyncio
 import sys
 from collections.abc import Mapping
 from ipaddress import ip_address
+from typing import Annotated
 
 from mcp import types
 from mcp.server import Server
@@ -11,30 +12,33 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.stdio import stdio_server
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, with_config
 from starlette.applications import Starlette
+from typing_extensions import TypedDict
 
-from ..models import SearchScope
+from ..errors import InputFailure
 from ..paths import RuntimePaths
 from ..provider_options import OptionError
 from .adapter import AdapterFailure, GatewayAdapter
 
 
-class _QueryArgs(BaseModel, strict=True, extra="forbid"):
-    query: str
-    provider: str | None = None
-    options: dict[str, object] = Field(default_factory=dict)
+@with_config(strict=True, extra="forbid")
+class _SearchEntry(TypedDict, total=False):
+    model: str
+    extra_body: dict[str, object]
 
 
-class _PromptArgs(BaseModel, strict=True, extra="forbid"):
-    prompt: str
-    scope: SearchScope = "web"
-    provider: str | None = None
-    model: str | None = None
+@with_config(strict=True, extra="forbid")
+class _SearchArgs(TypedDict, total=False):
+    keywords: Annotated[list[str], Field(min_length=1)]
+    question: str
+    providers: Annotated[
+        dict[str, Annotated[list[_SearchEntry], Field(min_length=1)]], Field(min_length=1)
+    ]
+    include_others: bool
 
 
-class _LLMArgs(_PromptArgs):
-    options: dict[str, object] = Field(default_factory=dict)
+_SEARCH_ARGS = TypeAdapter(_SearchArgs)
 
 
 class _FetchArgs(BaseModel, strict=True, extra="forbid"):
@@ -43,31 +47,16 @@ class _FetchArgs(BaseModel, strict=True, extra="forbid"):
     options: dict[str, object] = Field(default_factory=dict)
 
 
-_QUERY_FILTER = "Filter by an exact, case-sensitive provider alias."
-_PROMPT_FILTERS = (
-    "Choose a web, paper, or all scope. Filter by an exact, case-sensitive provider alias "
-    "or model, or supply both filters to select their intersection."
-)
-_SEARCH_OPTIONS = (
-    "Pass native options as an object keyed by exact provider alias. With a provider filter, "
-    "you may pass its fields directly. Options do not select providers. Never include secrets."
-)
-_TOOLS: dict[str, tuple[type[_QueryArgs | _PromptArgs | _FetchArgs], str]] = {
-    "keyword_search": (
-        _QueryArgs,
-        f"Search the web by keyword and return JSONL text. {_QUERY_FILTER} {_SEARCH_OPTIONS}",
+_TOOLS = {
+    "search": (
+        _SEARCH_ARGS.json_schema(),
+        "Search with keywords, a question, or both. Return JSONL text. Map each exact provider "
+        "alias (e.g. web:alias) to an array of calls. Each call can set a model or native options "
+        "in extra_body where supported. Set include_others to also run other eligible providers. "
+        "Never include secrets.",
     ),
-    "paper_search": (
-        _QueryArgs,
-        f"Search academic papers and return JSONL text. {_QUERY_FILTER} {_SEARCH_OPTIONS}",
-    ),
-    "llm_search": (
-        _LLMArgs,
-        f"Search with an LLM and return JSONL text. {_PROMPT_FILTERS} {_SEARCH_OPTIONS}",
-    ),
-    "agent_search": (_PromptArgs, f"Search with an agent and return JSONL text. {_PROMPT_FILTERS}"),
-    "url_fetch": (
-        _FetchArgs,
+    "fetch": (
+        _FetchArgs.model_json_schema(),
         "Fetch an HTTP(S) URL directly and return its final text, optionally focused on a topic. "
         "Pass native options only as an object keyed by exact provider alias. Options do not "
         "select providers or bypass cached content. Never include secrets.",
@@ -81,30 +70,10 @@ def _text_result(text: str, *, is_error: bool) -> types.CallToolResult:
     )
 
 
-def _supplied_options(args: _QueryArgs | _LLMArgs | _FetchArgs) -> dict[str, object]:
-    # An explicit {} with a provider targets that alias. Omission targets none.
-    return {"options": args.options} if "options" in args.model_fields_set else {}
-
-
-async def _dispatch(
-    adapter: GatewayAdapter, name: str, args: _QueryArgs | _PromptArgs | _FetchArgs
-) -> str:
-    if isinstance(args, _QueryArgs):
-        query_search = adapter.keyword_search if name == "keyword_search" else adapter.paper_search
-        return await query_search(args.query, args.provider, **_supplied_options(args))
-    if isinstance(args, _LLMArgs):
-        return await adapter.llm_search(
-            args.prompt, args.scope, args.provider, args.model, **_supplied_options(args)
-        )
-    if isinstance(args, _PromptArgs):
-        return await adapter.agent_search(args.prompt, args.scope, args.provider, args.model)
-    return await adapter.url_fetch(args.url, args.focus, **_supplied_options(args))
-
-
 def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
     tools = {
-        name: types.Tool(name=name, description=description, input_schema=model.model_json_schema())
-        for name, (model, description) in _TOOLS.items()
+        name: types.Tool(name=name, description=description, input_schema=schema)
+        for name, (schema, description) in _TOOLS.items()
     }
 
     async def list_tools(
@@ -120,18 +89,17 @@ def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
     async def call_tool(
         ctx: ServerRequestContext[dict[str, object], object], params: types.CallToolRequestParams
     ) -> types.CallToolResult:
-        definition = _TOOLS.get(params.name)
-        if definition is None:
+        if params.name not in tools:
             raise MCPError(types.INVALID_PARAMS, "Unknown gateway tool.")
-        model, _ = definition
         try:
-            args = model.model_validate(params.arguments)
-        except ValidationError:
-            raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments.") from None
-        try:
-            text = await _dispatch(adapter, params.name, args)
-        except OptionError:
-            raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments.") from None
+            if params.name == "search":
+                fields = _SEARCH_ARGS.validate_python(params.arguments)
+                text = await adapter.search(fields)
+            else:
+                args = _FetchArgs.model_validate(params.arguments)
+                text = await adapter.fetch(args.url, args.focus, options=args.options)
+        except (ValidationError, InputFailure, OptionError):
+            pass
         except AdapterFailure as exc:
             message = exc.safe_message
             if exc.code is not None:
@@ -140,7 +108,10 @@ def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
         except Exception:
             print("Unexpected gateway tool failure", file=sys.stderr)
             return _text_result("Unexpected gateway tool failure.", is_error=True)
-        return _text_result(text, is_error=False)
+        else:
+            return _text_result(text, is_error=False)
+        # A validation error can retain the entire input, even with `raise ... from None`.
+        raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments.")
 
     return Server(
         "agent-search-gateway",

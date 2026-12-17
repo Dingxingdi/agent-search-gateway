@@ -3,8 +3,7 @@ from pathlib import Path
 
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.models import (
-    KeywordSearchRequest,
-    LLMSearchRequest,
+    SearchRequest,
     ShutdownRequest,
     SuccessResponse,
     URLFetchRequest,
@@ -20,52 +19,9 @@ class _RecordingSearch:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, str | None]] = []
 
-    async def keyword_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        self.calls.append(("keyword", request_id, current_request_id()))
-        return f"keyword-{request_id}.jsonl"
-
-    async def llm_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: str = "web",
-        provider: str | None = None,
-        model: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        self.calls.append(("llm", request_id, current_request_id()))
-        return f"llm-{request_id}.jsonl"
-
-    async def agent_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: str = "web",
-        provider: str | None = None,
-        model: str | None = None,
-    ) -> str:
-        return f"agent:{prompt}"
-
-
-class _RecordingPaper:
-    async def paper_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        return f"paper-{request_id}.jsonl"
+    async def search(self, request: SearchRequest, *, request_id: str) -> str:
+        self.calls.append(("search", request_id, current_request_id()))
+        return f"search-{request_id}.jsonl"
 
 
 class _RecordingFetch:
@@ -84,7 +40,6 @@ class _Runtime:
 
     def __init__(self) -> None:
         self.search_orchestrator = _RecordingSearch()
-        self.paper_search_orchestrator = _RecordingPaper()
         self.fetch_orchestrator = _RecordingFetch()
 
     async def aclose(self) -> None:
@@ -96,7 +51,9 @@ async def test_daemon_allocates_one_id_per_business_request_and_binds_context(
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     runtime = _Runtime()
-    ids = iter(["11111111", "22222222", "33333333"])
+    paths.results_dir.mkdir(parents=True, exist_ok=True)
+    (paths.results_dir / "search-00000000.jsonl").touch()
+    ids = iter(["00000000", "11111111", "22222222", "33333333"])
     daemon = ForegroundDaemon(
         paths,
         runtime_factory=lambda: runtime,
@@ -105,11 +62,11 @@ async def test_daemon_allocates_one_id_per_business_request_and_binds_context(
     daemon_task = asyncio.create_task(daemon.start())
     await daemon.ready.wait()
 
-    assert await send_request(paths.socket_file, KeywordSearchRequest("one")) == SuccessResponse(
-        "keyword-11111111.jsonl"
+    assert await send_request(paths.socket_file, SearchRequest(("one",))) == SuccessResponse(
+        "search-11111111.jsonl"
     )
-    assert await send_request(paths.socket_file, LLMSearchRequest("two")) == SuccessResponse(
-        "llm-22222222.jsonl"
+    assert await send_request(paths.socket_file, SearchRequest(question="two")) == SuccessResponse(
+        "search-22222222.jsonl"
     )
     assert await send_request(
         paths.socket_file,
@@ -117,8 +74,8 @@ async def test_daemon_allocates_one_id_per_business_request_and_binds_context(
     ) == SuccessResponse("https://example.com")
 
     assert runtime.search_orchestrator.calls == [
-        ("keyword", "11111111", "11111111"),
-        ("llm", "22222222", "22222222"),
+        ("search", "11111111", "11111111"),
+        ("search", "22222222", "22222222"),
     ]
     assert runtime.fetch_orchestrator.calls == ["33333333"]
     assert current_request_id() is None

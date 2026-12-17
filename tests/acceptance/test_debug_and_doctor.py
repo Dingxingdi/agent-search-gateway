@@ -17,7 +17,7 @@ import pytest
 
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, URLStatus
+from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchRequest, URLStatus
 from agent_search_gateway.observability import (
     DebugLoggingSession,
     SecretValue,
@@ -148,7 +148,7 @@ async def test_debug_cli_workflow_preserves_public_contract_and_correlates_trace
     business_stdout = StringIO()
     business_stderr = StringIO()
     keyword_code = await run_command(
-        parser.parse_args(["keyword-search", DEBUG_QUERY_SENTINEL]),
+        parser.parse_args(["search", "--keywords", DEBUG_QUERY_SENTINEL]),
         paths,
         stdout=business_stdout,
         stderr=business_stderr,
@@ -166,21 +166,23 @@ async def test_debug_cli_workflow_preserves_public_contract_and_correlates_trace
     assert keyword_code == 0
     assert business_stderr.getvalue() == ""
     result_path = Path(business_stdout.getvalue().strip())
-    assert result_path.name == "keyword-a1b2c3d4.jsonl"
+    assert result_path.name == "search-a1b2c3d4.jsonl"
     assert business_stdout.getvalue() == f"{result_path}\n"
     lines = result_path.read_text(encoding="utf-8").splitlines()
     records = [json.loads(line) for line in lines]
     assert records == [
         {
+            "type": "web",
             "url": "https://example.com/accepted?id=42&mode=test",
             "abstract": "Accepted abstract",
         },
         {
+            "type": "web",
             "url": "https://example.com/rejected?id=43&mode=test",
             "abstract": "Rejected abstract",
         },
     ]
-    assert all(set(record) == {"url", "abstract"} for record in records)
+    assert all(set(record) == {"type", "url", "abstract"} for record in records)
     assert stop_code == 0
     assert stop_stdout.getvalue() == "Daemon stopped.\n"
     assert stop_stderr.getvalue() == ""
@@ -260,7 +262,7 @@ async def test_normal_mode_equivalent_workflow_creates_no_debug_log(tmp_path: Pa
     stdout = StringIO()
     stderr = StringIO()
     keyword_code = await run_command(
-        parser.parse_args(["keyword-search", "normal query"]),
+        parser.parse_args(["search", "--keywords", "normal query"]),
         paths,
         stdout=stdout,
         stderr=stderr,
@@ -274,7 +276,7 @@ async def test_normal_mode_equivalent_workflow_creates_no_debug_log(tmp_path: Pa
     start_code = await asyncio.wait_for(start_task, timeout=2.0)
 
     assert keyword_code == 0
-    assert Path(stdout.getvalue().strip()).name == "keyword-b1b2c3d4.jsonl"
+    assert Path(stdout.getvalue().strip()).name == "search-b1b2c3d4.jsonl"
     assert stderr.getvalue() == ""
     assert stop_code == 0
     assert start_code == 0
@@ -310,7 +312,7 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
         pytest.fail("doctor unexpectedly built the runtime, ran a search, or spawned a process")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(SearchOrchestrator, "keyword_search", forbidden)
+    monkeypatch.setattr(SearchOrchestrator, "search", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden)
     monkeypatch.setattr(Popen, "__init__", forbidden)
@@ -1004,7 +1006,7 @@ async def test_concurrent_workflows_isolate_terminal_counts_and_private_rotated_
                 codes = await asyncio.gather(
                     *(
                         run_command(
-                            build_parser().parse_args(["keyword-search", query]),
+                            build_parser().parse_args(["search", "--keywords", query]),
                             paths,
                             stdout=outputs[label][0],
                             stderr=outputs[label][1],
@@ -1024,10 +1026,10 @@ async def test_concurrent_workflows_isolate_terminal_counts_and_private_rotated_
         assert business_stderr.getvalue() == ""
         result_path = Path(stdout.getvalue().strip())
         assert stdout.getvalue() == f"{result_path}\n"
-        request_ids[label] = result_path.stem.removeprefix("keyword-")
+        request_ids[label] = result_path.stem.removeprefix("search-")
         records = [json.loads(line) for line in result_path.read_text().splitlines()]
         assert len(records) == (2 if label == "alpha" else 3)
-        assert all(set(record) == {"url", "abstract"} for record in records)
+        assert all(set(record) == {"type", "url", "abstract"} for record in records)
         assert all(f"/{label}/" in record["url"] for record in records)
     assert len(set(request_ids.values())) == 2
     if not debug:
@@ -1142,10 +1144,11 @@ async def test_preview_fault_preserves_keyword_workflow_result_and_error_code(
                 store=URLStore(),
                 result_writer=ResultWriter(paths.results_dir),
             )
-            workflow = search.keyword_search("public", request_id="aaaabbbb")
+            workflow = search.search(SearchRequest(keywords=("public",)), request_id="aaaabbbb")
             if status == 200:
                 path = Path(await workflow)
                 assert json.loads(path.read_text()) == {
+                    "type": "web",
                     "url": "https://example.test/paper",
                     "abstract": "Abstract",
                 }
@@ -1194,11 +1197,15 @@ async def test_keyword_redirect_body_rejection_logs_omit_signed_target_query(
             store=store,
             result_writer=ResultWriter(tmp_path / "results"),
         )
-        path = Path(await search.keyword_search("query", request_id="ac000001"))
+        path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac000001"))
     finally:
         session.close()
 
-    assert json.loads(path.read_text()) == {"url": target, "abstract": "Retained abstract"}
+    assert json.loads(path.read_text()) == {
+        "type": "web",
+        "url": target,
+        "abstract": "Retained abstract",
+    }
     snapshot = store.get(normalize_url(target))
     assert snapshot is not None
     assert snapshot.raw_content == "Rejected body" and snapshot.content == ""
@@ -1220,3 +1227,102 @@ async def test_keyword_redirect_body_rejection_logs_omit_signed_target_query(
     assert "[REDACTED_SECRET]" not in logged
     assert "signature=" not in logged and "token=" not in logged
     assert "Rejected body" not in logged and "Retained abstract" not in logged
+
+
+@pytest.mark.parametrize("debug", [True, False])
+async def test_private_search_failures_across_cli_and_daemon(
+    debug: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    from tests.support.agent_cli import write_fake_cli
+    from tests.support.unified_search import gateway_events, model_gateway
+
+    attempts: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        attempts.append(body)
+        message = request.headers["Authorization"] + request.content.decode()
+        return httpx.Response(200, json={"error": {"type": "private-type", "message": message}})
+
+    providers = {
+        "llm:main": [
+            {"model": "private-model"},
+            {"model": "configured-default", "extra_body": {"private-feature": ["private-value"]}},
+        ],
+        "agent:helper": [{"model": "assistant"}, {"model": "private-agent"}],
+    }
+    with TemporaryDirectory(dir="/tmp") as directory, gateway_events() as events:
+        home = Path(directory)
+        paths = RuntimePaths.from_home(home)
+        argv = home / "received"
+        command = write_fake_cli(
+            home,
+            f"""
+            with open({str(argv)!r}, "a") as output:
+                print(json.dumps(sys.argv[1:]), file=output)
+            print("private-stderr", sys.argv, file=sys.stderr)
+            print("private-malformed", sys.argv)
+            if sys.argv[-1] == "private-agent":
+                sys.exit(7)
+            """,
+        )
+        stream = StringIO()
+        session = configure_debug_logging(paths.debug_log_file, stderr=stream) if debug else None
+        try:
+            async with model_gateway(home, command, respond):
+                for raw in (
+                    '{"private-broken":',
+                    '{"private-selector":[{}]}',
+                    json.dumps(providers),
+                ):
+                    args = ["search", "--question", "private-question", "--providers", raw]
+                    out, err = StringIO(), StringIO()
+                    code = await run_command(
+                        build_parser().parse_args(args), paths, stdout=out, stderr=err
+                    )
+                    assert code == 1 and not out.getvalue()
+                    assert err.getvalue() and "private-" not in err.getvalue()
+                assert err.getvalue() == "All search providers failed\n"
+                assert not list(paths.results_dir.glob("*"))
+        finally:
+            if session is not None:
+                session.close()
+
+        assert len(attempts) == 4
+        for model in ("private-model", "configured-default"):
+            first, retry = [body for body in attempts if body["model"] == model]
+            assert first == retry
+            if model == "configured-default":
+                assert first["private-feature"] == ["private-value"]
+            else:
+                assert "private-feature" not in first
+        launches = [json.loads(line) for line in argv.read_text().splitlines()]
+        assert sorted(args[-1] for args in launches) == ["assistant", "private-agent"]
+        assert all(args[-2] == "--model" and "private-question" in args[1] for args in launches)
+
+        logs = stream.getvalue() + caplog.text + repr(events)
+        if debug:
+            logs += paths.debug_log_file.read_text()
+            terminal = [(rid, f) for rid, name, f in events if name == "search_call_finished"]
+            assert len(terminal) == 4
+            assert len({rid for rid, _ in terminal}) == 1 and terminal[0][0] is not None
+            assert {(f["family"], f["alias"], f["ordinal"], f["outcome"]) for _, f in terminal} == {
+                ("llm", "main", 0, "failure"),
+                ("llm", "main", 1, "failure"),
+                ("agent", "helper", 0, "failure"),
+                ("agent", "helper", 1, "failure"),
+            }
+            processes = [f for _, name, f in events if name == "agent_process_diagnostic"]
+            assert sorted(f["exit_code"] for f in processes) == [0, 7]
+            assert {f["reason"] for f in processes} == {"nonzero_exit", "invalid_json"}
+            assert all(f["stdout_bytes"] > 0 and f["stderr_bytes"] > 0 for f in processes)
+            assert sum(name == "provider_retrying" for _, name, _ in events) == 2
+            previews = [f for _, name, f in events if name == "upstream_body_preview"]
+            assert len(previews) == 4
+            for fields in previews:
+                assert fields["family"] == "llm"
+                assert fields["request_body_preview"] is fields["response_body_preview"] is None
+        else:
+            assert not paths.debug_log_file.exists()
+        for marker in ("private-", "assistant", "configured-default", "--model", str(command)):
+            assert marker not in logs

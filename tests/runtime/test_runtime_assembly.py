@@ -11,16 +11,15 @@ import pytest
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.credential_pool import CredentialPool
-from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
     focus_summary_messages,
     judge_messages,
-    llm_paper_search_messages,
     llm_search_messages,
     safety_messages,
 )
-from agent_search_gateway.models import LLMInvocation
+from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -39,6 +38,7 @@ from agent_search_gateway.providers.pooled import (
     PooledWebProvider,
 )
 from agent_search_gateway.providers.registry import WebProviderRegistration
+from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.jina import JinaReaderAdapter
@@ -157,6 +157,7 @@ def _config() -> dict[str, object]:
             "secondary": {
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
+                "search": {"model": "search"},
                 "credentials": [
                     {
                         "api_url": "https://llm-secondary.example.test",
@@ -166,7 +167,6 @@ def _config() -> dict[str, object]:
                 ],
             },
         },
-        "search_llm": {"providers": [{"provider": "secondary", "model": "search"}]},
         "fetch_llm": {"providers": [{"provider": "primary", "model": "global"}]},
         "retry": {"max_attempts": 2},
     }
@@ -191,7 +191,6 @@ def _environment() -> dict[str, str]:
         safety_messages,
         partial(focus_summary_messages, focus="完整🙂 focus"),
         llm_search_messages,
-        llm_paper_search_messages,
     ],
 )
 async def test_runtime_llm_caps_each_stage_request(
@@ -375,8 +374,9 @@ async def test_runtime_exhausted_web_rate_allows_same_named_llm_and_agent(tmp_pa
         tmp_path,
         f'print(json.dumps({{"status": "SUCCESS", "response": {web_markdown()!r}}}))',
     )
-    raw["agent_providers"] = {"tavily": {"harness": "antigravity", "command": str(command)}}
-    raw["search_agent"] = {"providers": [{"provider": "tavily"}]}
+    raw["agent_providers"] = {
+        "tavily": {"harness": "antigravity", "command": str(command), "search": {}}
+    }
     registry = build_default_registry()
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -398,8 +398,9 @@ async def test_runtime_exhausted_web_rate_allows_same_named_llm_and_agent(tmp_pa
                 await runtime.llm_clients["tavily"].complete_text(LLMInvocation("tavily", "m"), [])
                 == "ok"
             )
-            result = await runtime.search_orchestrator.agent_search(
-                "q", request_id="11111111", provider="tavily"
+            result = await runtime.search_orchestrator.search(
+                SearchRequest(question="q", providers={"agent:tavily": (SearchEntry(),)}),
+                request_id="11111111",
             )
             assert Path(result).is_file()
         gate = only_member(runtime.web_search_providers[0]).rate
@@ -707,6 +708,66 @@ async def test_runtime_maps_invalid_brightdata_zone_to_config_failure(
         resolve_config(raw, registry, environment)
 
 
+async def test_linkup_pool_binds_depth_per_entry_before_dispatch(tmp_path: Path) -> None:
+    raw = _config()
+    raw["web_providers"] = {
+        "linkup": {
+            "enable_search": True,
+            "extra_body": {"search": {"depth": "standard"}},
+            "credentials": [{"api_key_env": "ENV_A", "api_url": "https://linkup.example.test"}],
+        }
+    }
+    requests: list[dict[str, object]] = []
+    completed: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        if body["depth"] == "fast":
+            started.set()
+            await release.wait()
+        completed.append(body["depth"])
+        return httpx.Response(200, json={"results": []})
+
+    config = resolve_config(raw, build_default_registry(), _environment())
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        [provider] = runtime.web_search_providers
+        assert isinstance(provider, PooledWebProvider)
+        fast = SearchEntry(extra_body={"depth": "fast"})
+        deep = SearchEntry(extra_body={"depth": "deep"})
+        question = SearchInputs(None, "question?")
+        assert provider.prepare_search(question, fast) is None
+        eligible = provider.prepare_search(question, deep)
+        assert eligible is not None
+        assert await provider.search(eligible.query, effective_options=eligible.options) == []
+        assert requests == [{"q": "question?", "depth": "deep", "outputType": "searchResults"}]
+
+        both = SearchInputs("terms", "question?")
+        first = provider.prepare_search(both, fast)
+        second = provider.prepare_search(both, deep)
+        assert first is not None and second is not None
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            task = group.create_task(provider.search(first.query, effective_options=first.options))
+            await started.wait()
+            assert await provider.search(second.query, effective_options=second.options) == []
+            release.set()
+        assert task.result() == []
+        assert requests[1:] == [
+            {"q": "terms", "depth": "fast", "outputType": "searchResults"},
+            {"q": "question?", "depth": "deep", "outputType": "searchResults"},
+        ]
+        assert completed == ["deep", "deep", "fast"]
+    finally:
+        await runtime.aclose()
+
+
 def test_invalid_parallel_options_fail_before_runtime_assembly() -> None:
     raw = _config()
     web = raw["web_providers"]
@@ -853,9 +914,11 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
     assert isinstance(runtime.oa_resolver._resolver, PooledOAResolver)
     assert runtime.search_orchestrator._paper_resolver is runtime.oa_resolver
     assert runtime.oa_resolver.name == "unpaywall"
-    assert runtime.paper_search_orchestrator.providers == runtime.academic_search_providers
-    assert runtime.paper_search_orchestrator.resolver is runtime.oa_resolver
-    assert runtime.paper_search_orchestrator.store is runtime.store
+    assert (
+        tuple(runtime.search_orchestrator._catalog.academic.values())
+        == runtime.academic_search_providers
+    )
+    assert runtime.search_orchestrator._store is runtime.store
     for provider in (*runtime.academic_search_providers, runtime.oa_resolver):
         member = only_member(provider)
         assert member.rate is None
@@ -879,7 +942,6 @@ async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path)
     }
     providers = {}
     environment = {}
-    invocations = []
     for name, (protocol, endpoint, _, _) in routes.items():
         credentials = []
         hosts = ("shared-a", "shared-b") if name == "shared" else (name,)
@@ -895,19 +957,18 @@ async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path)
                     max_concurrency=1, rate_limits=[{"requests": 3, "period_seconds": 3600}]
                 )
             credentials.append(credential)
+        default: dict[str, object] = {"model": "same"}
+        if name == "claude":
+            default["extra_body"] = {"max_tokens": 128}
         providers[name] = {
             "protocol": protocol,
             "api_endpoint": endpoint,
             "credentials": credentials,
             "use_proxy": name != "shared",
+            "search": default,
         }
-        invocation_entry: dict[str, object] = {"provider": name, "model": "same"}
-        if name == "claude":
-            invocation_entry["extra_body"] = {"max_tokens": 128}
-        invocations.append(invocation_entry)
     raw = {
         "llm_providers": providers,
-        "search_llm": {"providers": invocations},
         "fetch_llm": {"providers": [{"provider": "shared", "model": "second"}]},
         "retry": {"max_attempts": 1, "request_timeout_seconds": 1},
     }
@@ -1065,6 +1126,136 @@ async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None
     assert clients[0].is_closed and clients[0].close_calls == 1
 
 
+async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: Path) -> None:
+    from tests.runtime.test_academic_runtime_assembly import openalex_response
+
+    command = write_fake_cli(
+        tmp_path,
+        f'print(json.dumps({{"status": "SUCCESS", "response": {web_markdown()!r}}}))',
+    )
+    raw = _config()
+    web, llm = raw["web_providers"], raw["llm_providers"]
+    assert isinstance(web, dict) and isinstance(llm, dict)
+    raw["web_providers"] = {"tavily": web["tavily"]}
+    raw["academic_providers"] = {
+        "openalex": {"enabled": True, "credentials": [{"api_key_env": "ENV_A"}]}
+    }
+    llm["secondary"]["credentials"][0]["max_concurrency"] = 1
+    llm["secondary"]["search"] = {"model": "default", "extra_body": {"stop": ["end"]}}
+    raw["agent_providers"] = {
+        "cli": {
+            "harness": "antigravity",
+            "command": str(command),
+            "max_concurrency": 1,
+            "timeout_seconds": 10,
+            "search": {"model": "agent-model"},
+        }
+    }
+    raw["fetch_llm"] = {
+        "providers": [{"provider": "primary", "model": "fallback"}],
+        "judge": {"providers": [{"provider": "secondary", "model": "judge"}]},
+    }
+    config = resolve_config(
+        raw,
+        build_default_registry(),
+        _environment(),
+        academic_registry=build_default_academic_registry(),
+    )
+    stops = config.llm.search_invocations[0].extra_body["stop"]
+    assert isinstance(stops, list)
+    target = "https://example.test/article"
+    started, release = asyncio.Event(), asyncio.Event()
+    sends: list[tuple[int, str, object]] = []
+    clients: list[httpx.AsyncClient] = []
+
+    def factory(**_: object) -> httpx.AsyncClient:
+        index = len(clients)
+
+        async def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/works":
+                return openalex_response("study")
+            if request.url.path == "/search":
+                return httpx.Response(200, json={"results": [{"url": target, "title": "Article"}]})
+            if request.url.path == "/extract":
+                return httpx.Response(
+                    200, json={"results": [{"url": target, "raw_content": "raw"}]}
+                )
+            assert request.url.path == "/v1/chat/completions"
+            body = json.loads(request.content)
+            model = body["model"]
+            sends.append((index, model, body.get("stop")))
+            if model == "override":
+                started.set()
+                await release.wait()
+                return httpx.Response(401, json={})
+            content = {
+                "fallback": '{"ok":true}',
+                "judge": '{"ok":true}',
+                "default": web_markdown("https://example.test/default"),
+            }[model]
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        clients.append(client)
+        return client
+
+    runtime = await Runtime.build(
+        config, RuntimePaths.from_home(tmp_path), http_client_factory=factory
+    )
+    try:
+        stops.append("mutated-after-build")
+        search, fetch = runtime.search_orchestrator, runtime.fetch_orchestrator
+        [tavily] = runtime.web_search_providers
+        assert isinstance(tavily, PooledWebProvider) and tavily is runtime.web_fetch_providers[0]
+        assert search._stages is fetch._stages
+        assert search._store is fetch._store is runtime.store
+        assert len(clients) == 4
+        path = await search.search(SearchRequest(question="topic"), request_id="11111111")
+        assert [json.loads(row)["url"] for row in Path(path).read_text().splitlines()] == [
+            target,
+            "https://example.test/default",
+            "https://example.test/web",
+            "https://publisher.test/study",
+        ]
+        gate = runtime.quotas.get_agent("cli")
+        assert gate is not None and gate.max_observed_in_use == 1
+        with pytest.raises(InputFailure) as caught:
+            await search.search(
+                SearchRequest(question="q", providers={"llm:primary": (SearchEntry(),)}),
+                request_id="22222222",
+            )
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        capacity = configured_capacity(runtime.llm_clients["secondary"])
+        request = SearchRequest(
+            question="q",
+            providers={"llm:secondary": (SearchEntry(model="override"), SearchEntry())},
+        )
+        pending = asyncio.create_task(search.search(request, request_id="33333333"))
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+                assert capacity.in_use == 1
+                assert await fetch.url_fetch(target) == '{"ok":true}'
+        finally:
+            release.set()
+            result = await pending
+        assert json.loads(Path(result).read_text())["url"] == "https://example.test/default"
+        assert (await fetch._stages.judge("next")).ok
+        assert sends == [
+            (3, "default", ["end"]),
+            (3, "override", ["end"]),
+            (2, "fallback", None),  # Judge, Clean, Safety use the public pool during contention.
+            (2, "fallback", None),
+            (2, "fallback", None),
+            (3, "default", ["end"]),
+            (3, "judge", None),
+        ]
+        assert capacity.in_use == 0 and capacity.max_observed_in_use == 1
+    finally:
+        await runtime.aclose()
+    assert len(clients) == 4 and all(client.is_closed for client in clients)
+
+
 async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
     tmp_path: Path,
 ) -> None:
@@ -1077,7 +1268,8 @@ async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
     )
     shared = {"provider": "primary", "model": "shared"}
     other = {"provider": "primary", "model": "other"}
-    raw["search_llm"] = {"providers": [shared]}
+    llm["secondary"].pop("search")
+    llm["primary"]["search"] = {"model": "shared"}
     raw["fetch_llm"] = {
         "providers": [shared, other],
         "judge": {"providers": [shared]},
@@ -1139,7 +1331,6 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
     llm["primary"]["credentials"][0]["max_concurrency"] = 1
     if gate == "rate":
         llm["primary"]["credentials"][0]["rate_limits"] = [{"requests": 1, "period_seconds": 3600}]
-    raw["search_llm"] = {"providers": [{"provider": "secondary", "model": "search"}]}
     raw["fetch_llm"] = {
         "providers": [
             {"provider": "primary", "model": "public-a"},
@@ -1180,7 +1371,9 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
     reservation = None
     try:
         with pytest.raises(ExecutionFailure) as failed_search:
-            await first.search_orchestrator.llm_search("find", request_id="10101010")
+            await first.search_orchestrator.search(
+                SearchRequest(question="find"), request_id="10101010"
+            )
         assert failed_search.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         assert await first.fetch_orchestrator._stages.content_clean("body")
         old_client = first.llm_clients["primary"]
@@ -1198,7 +1391,9 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
         async with asyncio.timeout(1):
             assert await rebuilt.fetch_orchestrator._stages.content_clean("body")
             result = Path(
-                await rebuilt.search_orchestrator.llm_search("find", request_id="20202020")
+                await rebuilt.search_orchestrator.search(
+                    SearchRequest(question="find"), request_id="20202020"
+                )
             )
             assert await rebuilt.fetch_orchestrator._stages.focus_summary("body", "focus")
         assert result.read_text().splitlines()

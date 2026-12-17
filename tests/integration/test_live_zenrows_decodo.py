@@ -35,7 +35,7 @@ from agent_search_gateway.search_result_urls import (
     unwrap_search_result_url,
 )
 from agent_search_gateway.url_normalization import normalize_url
-from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown
+from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
 from tests.runtime.test_new_web_runtime_assembly import _config
 
 _BASE = {"zenrows": "https://api.zenrows.com", "decodo": "https://data.decodo.com"}
@@ -462,7 +462,6 @@ def _resolved(provider: str, stage: str, key: str) -> ResolvedConfig:
             },
         }
     )
-    raw.pop("search_llm")
     llms = raw["llm_providers"]
     if isinstance(llms, dict):
         llms.pop("secondary")
@@ -735,9 +734,9 @@ async def _run_case(
                                     )
                         if category != "preexisting_record":
                             argv = (
-                                ["keyword-search", _QUERY, "--provider", provider]
+                                _search_argv(f"web:{provider}", _QUERY)
                                 if stage == "search"
-                                else ["url-fetch", _TARGET]
+                                else ["fetch", _TARGET]
                             )
                             stdout, stderr = io.StringIO(), io.StringIO()
                             commands += 1

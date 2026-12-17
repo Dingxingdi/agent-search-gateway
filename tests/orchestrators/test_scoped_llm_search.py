@@ -2,333 +2,330 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, LLMSearchScope
+from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.provider_options import OptionsMap
-from agent_search_gateway.providers.contracts import ChatMessage, OAResolver
+from agent_search_gateway.providers.contracts import (
+    AcademicSearchProvider,
+    ChatMessage,
+    LLMClient,
+    OAResolver,
+)
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
-from tests.support.fakes import FakeOAResolver
-from tests.support.llm_stages import make_llm_stages
+from tests.support.agent_search import (
+    MERGED_PAPER_ROW,
+    SHARED_PAPER_ROW,
+    WaitingAcademicProvider,
+    shared_paper,
+)
+from tests.support.fakes import FakeAcademicSearchProvider, FakeLLMClient, FakeOAResolver
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 
-PAPER_BLOCK = """## Paper
-Title: Shared Paper
-Authors: Alice Example
-Abstract: Paper abstract
-DOI: 10.1000/shared
-arXiv:
-Published: 2024-01-02
-Updated:
-URL: https://example.com/paper
-PDF:
-Venue: ExampleConf
-Topics: AI
-Citations: 7
-Open Access: unknown
-OA Status:
-License:"""
 WEB_BLOCK = "## Result\nURL: https://example.com/web\nAbstract: Web abstract"
-EMPTY_WEB_BLOCK = "## Result\nURL: https://example.com/empty\nAbstract:"
-
-
-class ScopedClient:
-    def __init__(
-        self,
-        name: str,
-        *,
-        web: str = WEB_BLOCK,
-        paper: str = PAPER_BLOCK,
-        fail_web: bool = False,
-        fail_paper: bool = False,
-        synchronize_branches: bool = False,
-    ) -> None:
-        self.name = name
-        self.web = web
-        self.paper = paper
-        self.fail_web = fail_web
-        self.fail_paper = fail_paper
-        self.web_started = asyncio.Event()
-        self.paper_started = asyncio.Event()
-        self.synchronize_branches = synchronize_branches
-        self.calls: list[str] = []
-
-    async def complete_text(
-        self,
-        invocation: LLMInvocation,
-        messages: Sequence[ChatMessage],
-    ) -> str:
-        system = messages[0]["content"]
-        is_paper = "## Paper" in system
-        scope = "paper" if is_paper else "web"
-        self.calls.append(scope)
-        started = self.paper_started if is_paper else self.web_started
-        peer = self.web_started if is_paper else self.paper_started
-        started.set()
-        if self.synchronize_branches:
-            await peer.wait()
-        if (is_paper and self.fail_paper) or (not is_paper and self.fail_web):
-            raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "branch failed")
-        return self.paper if is_paper else self.web
-
-    async def complete_json(
-        self,
-        invocation: LLMInvocation,
-        messages: Sequence[ChatMessage],
-    ) -> Mapping[str, object]:
-        return {"ok": True}
-
-    async def aclose(self) -> None:
-        return None
+WEB_ROW = {"type": "web", "url": "https://example.com/web", "abstract": "Web abstract"}
 
 
 def make_orchestrator(
     tmp_path: Path,
-    clients: Mapping[str, ScopedClient],
+    clients: Mapping[str, LLMClient],
     *,
+    academic: Sequence[AcademicSearchProvider] = (),
     resolver: OAResolver | None = None,
     invocations: tuple[LLMInvocation, ...] | None = None,
 ) -> SearchOrchestrator:
     if invocations is None:
-        invocations = tuple(LLMInvocation(name, f"{name}-model", {}) for name in clients)
+        invocations = tuple(LLMInvocation(name, f"{name}-model") for name in clients)
     fallback = invocations[0]
     stages = make_llm_stages(
-        clients,
-        judge=fallback,
-        safety=fallback,
-        content_clean=fallback,
-        focus_summary=fallback,
+        clients, judge=fallback, safety=fallback, content_clean=fallback, focus_summary=fallback
     )
     return SearchOrchestrator(
         keyword_providers=(),
+        academic_providers=academic,
         llm_invocations=invocations,
         llm_protocols={name: ("openai", "chat_completions") for name in clients},
         stages=stages,
         store=URLStore(),
         result_writer=ResultWriter(tmp_path),
-        paper_aggregator=PaperAggregator(tuple(f"llm:{name}" for name in clients)),
         paper_resolver=resolver,
     )
 
 
-async def test_one_invalid_invocation_rejects_both_all_scope_branches(tmp_path: Path) -> None:
-    first, last = ScopedClient("first"), ScopedClient("last")
+async def test_one_invalid_invocation_prevents_all_selected_work(tmp_path: Path) -> None:
+    first = FakeLLMClient("first", text_result=WEB_BLOCK)
+    last = FakeLLMClient("last", text_result=WEB_BLOCK)
+    paper = FakeAcademicSearchProvider("crossref", [shared_paper()])
     resolver = FakeOAResolver()
-    orchestrator = make_orchestrator(tmp_path, {"first": first, "last": last}, resolver=resolver)
+    search = make_orchestrator(
+        tmp_path, {"first": first, "last": last}, academic=[paper], resolver=resolver
+    )
+    valid = SearchEntry(extra_body={"temperature": 0.5})
+    request = SearchRequest(
+        question="prompt",
+        providers={
+            "llm:first": (valid,),
+            "llm:last": (SearchEntry(), SearchEntry(extra_body={"messages": []})),
+        },
+        include_others=True,
+    )
     with pytest.raises(InputFailure) as error:
-        await orchestrator.llm_search(
-            "prompt",
-            request_id="12341234",
-            scope="all",
-            options={"first": {"temperature": 0.5}, "last": {"messages": []}},
-        )
+        await search.search(request, request_id="12341234")
     assert error.value.code is ErrorCode.BAD_REQUEST
-    assert first.calls == last.calls == resolver.calls == []
-    assert orchestrator._store.get(normalize_url("https://example.com/web")) is None
+    assert not first.text_calls and not last.text_calls and not paper.calls and not resolver.calls
+    assert search._store.get(normalize_url("https://example.com/web")) is None
     assert not list(tmp_path.iterdir())
 
-    path = await orchestrator.llm_search(
-        "prompt",
+    path = await search.search(
+        SearchRequest(question="prompt", providers={"llm:first": (valid,)}, include_others=True),
         request_id="43214321",
-        scope="all",
-        options={"first": {"temperature": 0.5}},
     )
-    assert first.calls == last.calls == ["web", "paper"]
-    assert [json.loads(row)["type"] for row in Path(path).read_text().splitlines()] == [
-        "web",
-        "paper",
+    assert len(first.text_calls) == len(last.text_calls) == 1
+    assert first.text_calls[0][0].extra_body == {"temperature": 0.5}
+    assert last.text_calls[0][0].extra_body == {}
+    assert paper.calls == ["prompt"] and resolver.calls == ["10.1000/shared"]
+    assert [json.loads(row) for row in Path(path).read_text().splitlines()] == [
+        WEB_ROW,
+        SHARED_PAPER_ROW,
     ]
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-@pytest.mark.parametrize("model", ["small", None])
+@pytest.mark.parametrize("include_large", [False, True])
 async def test_llm_options_preserve_each_selected_invocation(
-    tmp_path: Path, scope: LLMSearchScope, model: str | None
+    tmp_path: Path, include_large: bool
 ) -> None:
-    snapshots: list[tuple[str, LLMInvocation]] = []
+    snapshots: list[LLMInvocation] = []
 
-    class MutatingClient(ScopedClient):
+    class MutatingClient(FakeLLMClient):
         async def complete_text(
             self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
         ) -> str:
-            branch = "paper" if "## Paper" in messages[0]["content"] else "web"
-            snapshots.append((branch, deepcopy(invocation)))
+            snapshots.append(deepcopy(invocation))
             nested = invocation.extra_body["nested"]
             assert isinstance(nested, dict)
+            if "c" in nested:
+                nested["c"].append(99)
             nested.clear()
-            return await super().complete_text(invocation, messages)
+            return WEB_BLOCK
 
     clients = {alias: MutatingClient(alias) for alias in ("main", "other")}
     original = (
         LLMInvocation("main", "small", {"nested": {"a": 1}}),
         LLMInvocation("other", "small", {"nested": {"b": 2}}),
-        LLMInvocation("main", "small", {"nested": {"a": 3}}),
-        LLMInvocation("main", "large", {"nested": {"a": 4}}),
     )
     configured = deepcopy(original)
-    options: OptionsMap = {"main": {"nested": {"c": [5]}}}
-    orchestrator = make_orchestrator(tmp_path, clients, invocations=configured)
-    path = await orchestrator.llm_search(
-        "prompt", request_id="11122233", scope=scope, model=model, options=options
-    )
-
-    expected = [
-        LLMInvocation("main", "small", {"nested": {"a": 1, "c": [5]}}, options_supplied=True),
-        LLMInvocation("other", "small", {"nested": {"b": 2}}),
-        LLMInvocation("main", "small", {"nested": {"a": 3, "c": [5]}}, options_supplied=True),
+    entries = [
+        SearchEntry(extra_body={"nested": {"c": [5]}}),
+        SearchEntry(extra_body={"nested": {"a": 3, "c": [5]}}),
     ]
-    if model is None:
+    if include_large:
+        entries.append(SearchEntry(model="large", extra_body={"nested": {"a": 4, "c": [5]}}))
+    request = SearchRequest(
+        question="prompt", providers={"llm:main": tuple(entries), "llm:other": (SearchEntry(),)}
+    )
+    before = deepcopy(request)
+    search = make_orchestrator(tmp_path, clients, invocations=configured)
+    path = await search.search(request, request_id="11122233")
+    expected = [
+        LLMInvocation(
+            "main",
+            "small",
+            {"nested": {"a": 1, "c": [5]}},
+            options_supplied=True,
+            search_prepared=True,
+        ),
+        LLMInvocation(
+            "main",
+            "small",
+            {"nested": {"a": 3, "c": [5]}},
+            options_supplied=True,
+            search_prepared=True,
+        ),
+    ]
+    if include_large:
         expected.append(
-            LLMInvocation("main", "large", {"nested": {"a": 4, "c": [5]}}, options_supplied=True)
+            LLMInvocation(
+                "main",
+                "large",
+                {"nested": {"a": 4, "c": [5]}},
+                options_supplied=True,
+                model_supplied=True,
+                search_prepared=True,
+            )
         )
-    branches = ["web", "paper"] if scope == "all" else [scope]
-    assert snapshots == [(branch, item) for branch in branches for item in expected]
-    assert configured == original
-    assert options == {"main": {"nested": {"c": [5]}}}
+    expected.append(LLMInvocation("other", "small", {"nested": {"b": 2}}, search_prepared=True))
+    assert snapshots == expected
+    assert configured == original and request == before
     assert "nested" not in Path(path).read_text()
 
     snapshots.clear()
-    await orchestrator.llm_search("plain", request_id="11223344", scope=scope, model=model)
-    defaults = original if model is None else original[:3]
-    assert snapshots == [(branch, item) for branch in branches for item in defaults]
-    assert configured == original
+    await search.search(SearchRequest(question="plain"), request_id="11223344")
+    assert snapshots == [
+        LLMInvocation("main", "small", {"nested": {"a": 1}}, search_prepared=True),
+        LLMInvocation("other", "small", {"nested": {"b": 2}}, search_prepared=True),
+    ]
+    assert configured == original and request == before
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
+@pytest.mark.parametrize("count", [1, 2])
 async def test_unlimited_search_invocations_reach_barrier_concurrently(
-    tmp_path: Path, scope: LLMSearchScope
+    tmp_path: Path, count: int
 ) -> None:
-    barrier = asyncio.Barrier(4 if scope == "all" else 2)
+    barrier = asyncio.Barrier(2 * count)
 
-    class BarrierClient(ScopedClient):
+    class BarrierClient(FakeLLMClient):
         async def complete_text(
             self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
         ) -> str:
             await barrier.wait()
             return await super().complete_text(invocation, messages)
 
-    first, second = BarrierClient("first"), BarrierClient("second")
-    orchestrator = make_orchestrator(tmp_path, {"first": first, "second": second})
+    first = BarrierClient("first", text_result=WEB_BLOCK)
+    second = BarrierClient("second", text_result=WEB_BLOCK)
+    clients = {client.name: pooled_test_llm(client) for client in (first, second)}
+    search = make_orchestrator(tmp_path, clients)
+    request = SearchRequest(
+        question="prompt",
+        providers={"llm:first": (SearchEntry(),) * count, "llm:second": (SearchEntry(),) * count},
+    )
     async with asyncio.timeout(1):
-        path = Path(await orchestrator.llm_search("prompt", request_id="10101010", scope=scope))
-
-    branches = ["web", "paper"] if scope == "all" else [scope]
-    assert sorted(first.calls) == sorted(second.calls) == sorted(branches)
-    payloads = [json.loads(line) for line in path.read_text().splitlines()]
-    assert len(payloads) == len(branches)
-    if "paper" in branches:
-        assert payloads[-1]["sources"] == ["llm:first", "llm:second"]
+        path = await search.search(request, request_id="10101010")
+    assert len(first.text_calls) == len(second.text_calls) == count
+    assert json.loads(Path(path).read_text()) == WEB_ROW
 
 
-async def test_default_web_scope_is_byte_compatible_with_explicit_web(tmp_path: Path) -> None:
-    client = ScopedClient("one")
-    orchestrator = make_orchestrator(tmp_path, {"one": client})
-    default_path = Path(await orchestrator.llm_search("prompt", request_id="11111111"))
-    explicit_path = Path(
-        await orchestrator.llm_search("prompt", request_id="22222222", scope="web")
-    )
-    assert default_path.read_bytes() == explicit_path.read_bytes()
-    assert default_path.read_bytes() == (
-        b'{"url":"https://example.com/web","abstract":"Web abstract"}\n'
-    )
-    assert client.calls == ["web", "web"]
-
-
-async def test_paper_scope_aggregates_invocations_isolates_parser_failure_and_has_no_type(
+async def test_llm_implicit_and_explicit_entries_each_write_one_typed_web_row(
     tmp_path: Path,
 ) -> None:
-    good = ScopedClient("good")
-    duplicate = ScopedClient("duplicate")
-    malformed = ScopedClient("malformed", paper="not paper grammar")
-    orchestrator = make_orchestrator(
-        tmp_path,
-        {"good": good, "malformed": malformed, "duplicate": duplicate},
-    )
-
-    path = Path(await orchestrator.llm_search("prompt", request_id="33333333", scope="paper"))
-    lines = [json.loads(line) for line in path.read_text().splitlines()]
-    assert len(lines) == 1
-    assert lines[0]["title"] == "Shared Paper"
-    assert "type" not in lines[0]
-    assert lines[0]["sources"] == ["llm:good", "llm:duplicate"]
-
-    all_bad = make_orchestrator(
-        tmp_path / "all-bad",
-        {"bad": ScopedClient("bad", paper="malformed")},
-    )
-    with pytest.raises(ExecutionFailure) as caught:
-        await all_bad.llm_search("prompt", request_id="44444444", scope="paper")
-    assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-    assert not list((tmp_path / "all-bad").glob("llm-*.jsonl"))
-
-
-async def test_all_scope_schedules_branches_concurrently_and_writes_web_then_paper(
-    tmp_path: Path,
-) -> None:
-    client = ScopedClient("one", synchronize_branches=True)
-    resolver = FakeOAResolver()
-    orchestrator = make_orchestrator(tmp_path, {"one": client}, resolver=CachedOAResolver(resolver))
-    path = Path(
-        await asyncio.wait_for(
-            orchestrator.llm_search("prompt", request_id="55555555", scope="all"),
-            timeout=1,
+    client = FakeLLMClient("one", text_result=WEB_BLOCK)
+    search = make_orchestrator(tmp_path, {"one": client})
+    default = Path(await search.search(SearchRequest(question="prompt"), request_id="11111111"))
+    explicit = Path(
+        await search.search(
+            SearchRequest(question="prompt", providers={"llm:one": (SearchEntry(),)}),
+            request_id="22222222",
         )
     )
-    payloads = [json.loads(line) for line in path.read_text().splitlines()]
-    assert [payload["type"] for payload in payloads] == ["web", "paper"]
-    assert client.web_started.is_set() and client.paper_started.is_set()
-    paper = await orchestrator.llm_search("again", request_id="66666666", scope="paper")
-    assert {"type": "paper", **json.loads(Path(paper).read_text())} == payloads[1]
+    assert default.name == "search-11111111.jsonl"
+    assert (
+        default.read_bytes()
+        == explicit.read_bytes()
+        == b'{"type":"web","url":"https://example.com/web","abstract":"Web abstract"}\n'
+    )
+    assert len(client.text_calls) == 2
+    assert all("## Result" in messages[0]["content"] for _, messages in client.text_calls)
+
+
+async def test_llm_parser_failure_is_isolated_from_academic_aggregation(tmp_path: Path) -> None:
+    malformed = FakeLLMClient("malformed", text_result="not web grammar")
+    clients = {
+        "good": FakeLLMClient("good", text_result=WEB_BLOCK),
+        "malformed": malformed,
+        "duplicate": FakeLLMClient("duplicate", text_result=WEB_BLOCK),
+    }
+    first = FakeAcademicSearchProvider("crossref", [shared_paper()])
+    duplicate = FakeAcademicSearchProvider(
+        "openalex", [replace(shared_paper(), source="openalex", source_id="W1")]
+    )
+    search = make_orchestrator(tmp_path, clients, academic=[first, duplicate])
+    path = Path(await search.search(SearchRequest(question="prompt"), request_id="33333333"))
+    web, paper = [json.loads(line) for line in path.read_text().splitlines()]
+    assert web == WEB_ROW
+    assert paper == MERGED_PAPER_ROW
+    assert all(len(client.text_calls) == 1 for client in clients.values())
+
+    all_bad = make_orchestrator(tmp_path / "all-bad", {"malformed": malformed})
+    with pytest.raises(ExecutionFailure) as caught:
+        await all_bad.search(SearchRequest(question="prompt"), request_id="44444444")
+    assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+    assert not list((tmp_path / "all-bad").glob("*.jsonl"))
+
+
+async def test_llm_and_academic_calls_overlap_and_write_web_then_paper(tmp_path: Path) -> None:
+    barrier = asyncio.Barrier(2)
+
+    class Client(FakeLLMClient):
+        async def complete_text(
+            self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+        ) -> str:
+            await barrier.wait()
+            return await super().complete_text(invocation, messages)
+
+    client = Client("one", text_result=WEB_BLOCK)
+    resolver = FakeOAResolver()
+
+    async def wait_once() -> None:
+        if len(paper.calls) == 1:
+            await barrier.wait()
+
+    paper = WaitingAcademicProvider(wait_once)
+    search = make_orchestrator(
+        tmp_path, {"one": client}, academic=[paper], resolver=CachedOAResolver(resolver)
+    )
+    async with asyncio.timeout(1):
+        path = Path(await search.search(SearchRequest(question="prompt"), request_id="55555555"))
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [
+        WEB_ROW,
+        SHARED_PAPER_ROW,
+    ]
+    assert len(client.text_calls) == 1 and paper.calls == ["prompt"]
+    again = await search.search(
+        SearchRequest(question="again", providers={"academic:crossref": (SearchEntry(),)}),
+        request_id="66666666",
+    )
+    assert json.loads(Path(again).read_text()) == SHARED_PAPER_ROW
     assert resolver.calls == ["10.1000/shared"]
+    assert len(client.text_calls) == 1 and paper.calls == ["prompt", "again"]
 
 
 @pytest.mark.parametrize(
-    ("web_ok", "paper_ok", "expected_types"),
+    ("web", "paper_ok", "expected"),
     [
-        (True, True, ["web", "paper"]),
-        (True, False, ["web"]),
-        (False, True, ["paper"]),
+        ("ok", True, [WEB_ROW, SHARED_PAPER_ROW]),
+        ("ok", False, [WEB_ROW]),
+        ("failed", True, [SHARED_PAPER_ROW]),
+        ("empty", False, []),
+        ("failed", False, None),
     ],
 )
-async def test_all_scope_partial_success_matrix(
-    tmp_path: Path,
-    web_ok: bool,
-    paper_ok: bool,
-    expected_types: list[str],
+async def test_llm_and_academic_partial_success_matrix(
+    tmp_path: Path, web: str, paper_ok: bool, expected: list[dict[str, object]] | None
 ) -> None:
-    client = ScopedClient("one", fail_web=not web_ok, fail_paper=not paper_ok)
-    path = Path(
-        await make_orchestrator(tmp_path, {"one": client}).llm_search(
-            "prompt", request_id="66666666", scope="all", options={"one": {"temperature": 0.5}}
-        )
+    client = FakeLLMClient(
+        "one",
+        text_result="## Result\nURL: https://example.com/empty\nAbstract:"
+        if web == "empty"
+        else WEB_BLOCK,
+        failure=ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "model failed")
+        if web == "failed"
+        else None,
     )
-    payloads = [json.loads(line) for line in path.read_text().splitlines()]
-    assert [payload["type"] for payload in payloads] == expected_types
-
-
-async def test_all_scope_counts_successful_empty_branch_and_both_fail_has_no_file(
-    tmp_path: Path,
-) -> None:
-    empty_web = ScopedClient("one", web=EMPTY_WEB_BLOCK, fail_paper=True)
-    path = Path(
-        await make_orchestrator(tmp_path / "empty", {"one": empty_web}).llm_search(
-            "prompt", request_id="77777777", scope="all"
-        )
+    paper = FakeAcademicSearchProvider(
+        "crossref",
+        [shared_paper()],
+        failure=None
+        if paper_ok
+        else ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "paper failed"),
     )
-    assert path.read_text() == ""
-
-    failed = ScopedClient("one", fail_web=True, fail_paper=True)
-    root = tmp_path / "failed"
-    with pytest.raises(ExecutionFailure) as caught:
-        await make_orchestrator(root, {"one": failed}).llm_search(
-            "prompt", request_id="88888888", scope="all", options={"one": {"temperature": 0.5}}
-        )
-    assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-    assert not list(root.glob("llm-*.jsonl"))
+    search = make_orchestrator(tmp_path, {"one": client}, academic=[paper])
+    request = SearchRequest(
+        question="prompt",
+        providers={"llm:one": (SearchEntry(extra_body={"temperature": 0.5}),)},
+        include_others=True,
+    )
+    if expected is None:
+        with pytest.raises(ExecutionFailure) as caught:
+            await search.search(request, request_id="88888888")
+        assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        assert not list(tmp_path.glob("*.jsonl"))
+    else:
+        path = Path(await search.search(request, request_id="66666666"))
+        assert [json.loads(line) for line in path.read_text().splitlines()] == expected
+    assert len(client.text_calls) == 1 and paper.calls == ["prompt"]

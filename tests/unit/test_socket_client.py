@@ -5,11 +5,9 @@ import pytest
 
 from agent_search_gateway.errors import DaemonUnavailable, ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
-    AgentSearchRequest,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    PaperSearchRequest,
     Request,
+    SearchEntry,
+    SearchRequest,
     ShutdownRequest,
     SuccessResponse,
     URLFetchRequest,
@@ -22,11 +20,11 @@ from agent_search_gateway.protocol import (
 )
 
 _BUSINESS_REQUESTS: tuple[Request, ...] = (
-    KeywordSearchRequest("q"),
-    PaperSearchRequest("q"),
+    SearchRequest(keywords=("q",), providers={"web:main": (SearchEntry(),)}),
+    SearchRequest(keywords=("q",), providers={"academic:main": (SearchEntry(),)}),
     URLFetchRequest("https://example.test"),
-    LLMSearchRequest("q"),
-    AgentSearchRequest("q"),
+    SearchRequest(question="q", providers={"llm:main": (SearchEntry(),)}),
+    SearchRequest(question="q", providers={"agent:main": (SearchEntry(),)}),
 )
 
 
@@ -52,24 +50,24 @@ async def test_socket_client_sends_one_line_and_accepts_first_complete_response(
         received,
     )
     try:
-        response = await send_request(socket_path, KeywordSearchRequest("hello"))
+        response = await send_request(socket_path, SearchRequest(keywords=("hello",)))
     finally:
         server.close()
         await server.wait_closed()
 
     assert response == SuccessResponse("done")
-    assert received == [b'{"type":"keyword_search","query":"hello"}\n']
+    assert received == [b'{"type":"search","keywords":["hello"]}\n']
 
 
-async def test_socket_client_accepts_response_larger_than_default_asyncio_limit(
+async def test_socket_client_accepts_exact_response_limit_before_newline(
     tmp_path: Path,
 ) -> None:
     socket_path = tmp_path / "large.sock"
     received: list[bytes] = []
-    text = "x" * (128 * 1024)
+    text = "x" * (_MAX_RESPONSE_FRAME_BYTES - len(b'{"ok":true,"text":""}'))
     server = await _run_server(socket_path, encode_response(SuccessResponse(text)), received)
     try:
-        response = await send_request(socket_path, KeywordSearchRequest("hello"))
+        response = await send_request(socket_path, SearchRequest(keywords=("hello",)))
     finally:
         server.close()
         await server.wait_closed()
@@ -78,14 +76,15 @@ async def test_socket_client_accepts_response_larger_than_default_asyncio_limit(
 
 
 @pytest.mark.parametrize(
-    "search_request", [KeywordSearchRequest("hello"), AgentSearchRequest("hello")]
+    "search_request", [SearchRequest(keywords=("hello",)), SearchRequest(question="hello")]
 )
 async def test_socket_client_rejects_oversized_responses(
     tmp_path: Path, search_request: Request
 ) -> None:
     oversized_path = tmp_path / "oversized.sock"
     received: list[bytes] = []
-    oversized_response = b'{"ok":true,"text":"' + b"x" * (_MAX_RESPONSE_FRAME_BYTES + 1) + b'"}\n'
+    size = _MAX_RESPONSE_FRAME_BYTES + 1 - len(b'{"ok":true,"text":""}')
+    oversized_response = encode_response(SuccessResponse("x" * size))
     server = await _run_server(oversized_path, oversized_response, received)
     try:
         with pytest.raises(ProtocolFailure, match="too large"):
@@ -140,6 +139,7 @@ async def test_socket_client_explicit_timeout_closes_writer(
         b'{"ok":true}\n',
         b'{"ok":"true","text":"wrong"}\n',
         b'{"ok":false,"error":"bad_request"}\n',
+        b'{"ok":false,"error":"unknown","message":"x"}\n',
     ],
 )
 async def test_socket_client_rejects_malformed_response(tmp_path: Path, response: bytes) -> None:
@@ -148,7 +148,7 @@ async def test_socket_client_rejects_malformed_response(tmp_path: Path, response
     server = await _run_server(socket_path, response, received)
     try:
         with pytest.raises(ProtocolFailure) as caught:
-            await send_request(socket_path, KeywordSearchRequest("hello"))
+            await send_request(socket_path, SearchRequest(keywords=("hello",)))
     finally:
         server.close()
         await server.wait_closed()
@@ -158,7 +158,7 @@ async def test_socket_client_rejects_malformed_response(tmp_path: Path, response
 
 async def test_socket_client_distinguishes_missing_daemon(tmp_path: Path) -> None:
     with pytest.raises(DaemonUnavailable):
-        await send_request(tmp_path / "missing.sock", KeywordSearchRequest("hello"))
+        await send_request(tmp_path / "missing.sock", SearchRequest(keywords=("hello",)))
 
 
 @pytest.mark.parametrize("kind", ["agent", "llm", "keyword", "paper", "fetch", "shutdown"])
@@ -175,10 +175,10 @@ async def test_socket_client_defaults_to_unbounded_wait_and_honors_override(
     from collections.abc import Awaitable
 
     requests: dict[str, Request] = {
-        "agent": AgentSearchRequest("q"),
-        "llm": LLMSearchRequest("q"),
-        "keyword": KeywordSearchRequest("q"),
-        "paper": PaperSearchRequest("q"),
+        "agent": SearchRequest(question="q", providers={"agent:main": (SearchEntry(),)}),
+        "llm": SearchRequest(question="q", providers={"llm:main": (SearchEntry(),)}),
+        "keyword": SearchRequest(keywords=("q",), providers={"web:main": (SearchEntry(),)}),
+        "paper": SearchRequest(keywords=("q",), providers={"academic:main": (SearchEntry(),)}),
         "fetch": URLFetchRequest("https://example.test"),
         "shutdown": ShutdownRequest(),
     }

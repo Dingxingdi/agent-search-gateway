@@ -61,6 +61,17 @@ def test_governance_markdown_has_no_broken_local_links() -> None:
     assert not broken
 
 
+def test_unreleased_links_to_unified_search_migration() -> None:
+    changelog = (ROOT / "CHANGELOG.md").read_text()
+    release = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
+    assert "(README.md#unified-search-migration)" in release
+    readme = (ROOT / "README.md").read_text()
+    migration = readme.split("### Unified search migration\n", 1)[1].split("\n### ", 1)[0]
+    for name in ("keyword-search", "paper-search", "llm-search", "agent-search", "url-fetch"):
+        assert f"`{name}`" in migration
+        assert f"`{name.replace('-', '_')}`" in migration
+
+
 def test_python_package_metadata_is_open_source_ready() -> None:
     with (ROOT / "pyproject.toml").open("rb") as handle:
         project = tomllib.load(handle)["project"]

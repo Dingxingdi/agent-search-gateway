@@ -1,18 +1,16 @@
 """Compact JSONL persistence for search command results."""
 
 import json
+import os
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from datetime import date
 from pathlib import Path
-from typing import Literal
 
 from .errors import InputFailure
-from .models import PaperRecord, SearchRecord, TextSearchKind
-from .request_ids import ResultKind, result_filename
+from .models import PaperRecord, SearchRecord
+from .request_ids import result_filename
 from .url_normalization import normalize_url
-
-PaperResultKind = Literal["paper", "llm", "agent"]
 
 
 def _web_payload(record: SearchRecord) -> dict[str, object]:
@@ -20,14 +18,6 @@ def _web_payload(record: SearchRecord) -> dict[str, object]:
     if not abstract:
         raise ValueError("search result abstract must be non-empty")
     return {"url": str(record.url), "abstract": abstract}
-
-
-def _serialize_record(record: SearchRecord) -> str:
-    return json.dumps(
-        _web_payload(record),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
 
 
 def _normalized_url_or_error(value: object, label: str) -> str:
@@ -120,14 +110,6 @@ def _paper_payload(record: PaperRecord) -> dict[str, object]:
     }
 
 
-def _serialize_paper_record(record: PaperRecord) -> str:
-    return json.dumps(
-        _paper_payload(record),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-
-
 def _serialize_mixed_web(record: SearchRecord) -> str:
     return json.dumps(
         {"type": "web", **_web_payload(record)},
@@ -148,41 +130,14 @@ class ResultWriter:
     def __init__(self, results_dir: Path) -> None:
         self._results_dir = results_dir
 
-    def write_results(
-        self,
-        kind: ResultKind,
-        records: Iterable[SearchRecord],
-        *,
-        request_id: str,
-    ) -> Path:
-        filename = result_filename(kind, request_id)
-        serialized = tuple(_serialize_record(record) for record in records)
-        return self._write_serialized(filename, serialized)
-
-    def write_paper_results(
-        self,
-        kind: PaperResultKind,
-        records: Iterable[PaperRecord],
-        *,
-        request_id: str,
-    ) -> Path:
-        if kind not in {"paper", "llm", "agent"}:
-            raise ValueError(f"invalid paper result kind: {kind}")
-        filename = result_filename(kind, request_id)
-        serialized = tuple(_serialize_paper_record(record) for record in records)
-        return self._write_serialized(filename, serialized)
-
     def write_mixed_results(
         self,
         web_records: Iterable[SearchRecord],
         paper_records: Iterable[PaperRecord],
         *,
         request_id: str,
-        kind: TextSearchKind = "llm",
     ) -> Path:
-        if kind not in {"llm", "agent"}:
-            raise ValueError(f"invalid mixed result kind: {kind}")
-        filename = result_filename(kind, request_id)
+        filename = result_filename(request_id)
         serialized_web = tuple(_serialize_mixed_web(record) for record in web_records)
         serialized_paper = tuple(_serialize_mixed_paper(record) for record in paper_records)
         return self._write_serialized(filename, (*serialized_web, *serialized_paper))
@@ -190,16 +145,23 @@ class ResultWriter:
     def _write_serialized(self, filename: str, serialized: Iterable[str]) -> Path:
         self._results_dir.mkdir(parents=True, exist_ok=True)
         target = self._results_dir / filename
-        created = False
+        handle = target.open("x", encoding="utf-8", newline="\n")
+        created = None
         try:
-            with target.open("x", encoding="utf-8", newline="\n") as handle:
-                created = True
+            try:
+                created = os.fstat(handle.fileno())
                 for line in serialized:
                     handle.write(line)
                     handle.write("\n")
+            except BaseException:
+                # A second failure flushing buffered data must not mask the first.
+                with suppress(OSError):
+                    handle.close()
+                raise
+            handle.close()
             return target.resolve()
         except BaseException:
-            if created:
-                with suppress(OSError):
+            with suppress(OSError):
+                if created is not None and os.path.samestat(created, target.lstat()):
                     target.unlink()
             raise

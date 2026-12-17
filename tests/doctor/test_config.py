@@ -6,10 +6,105 @@ import pytest
 
 from agent_search_gateway import doctor
 from agent_search_gateway.config import load_toml, resolve_config
+from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor, run_doctor
+from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_valid_config
 from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
+
+
+@pytest.mark.parametrize("kind", ["llm", "agent"])
+async def test_doctor_rejects_mixed_search_defaults_before_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    with paths.config_file.open("a") as target:
+        target.write(
+            '[llm_providers.primary.search]\nmodel = "valid"\n'
+            '[agent_providers.primary]\nharness = "antigravity"\n'
+            "[agent_providers.primary.search]\n"
+            f'[[search_{kind}.providers]]\nprovider = "primary"\nmodel = "private-marker"\n'
+        )
+    original = paths.config_file.read_bytes()
+    environ = {environment_name(): "fixture"}
+    build = AsyncMock(side_effect=AssertionError("unexpected runtime construction"))
+    monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
+
+    report = await run_doctor(paths, environ=environ)
+    assert report.exit_code == 1
+    assert report.checks[0].status is DoctorStatus.FAIL
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
+    daemon = ForegroundDaemon(paths, environ=environ)
+    with pytest.raises(ConfigFailure) as caught:
+        await daemon.start()
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    for message in (report.checks[0].message, str(caught.value)):
+        assert f"search_{kind}.providers" in message
+        assert f"{kind}_providers.<alias>.search" in message
+        assert "one complete default" in message
+        assert "request" in message
+        assert "private-marker" not in message
+    build.assert_not_awaited()
+    assert not daemon.ready.is_set()
+    assert not paths.socket_file.exists()
+    assert paths.config_file.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("settings", "path"),
+    [
+        ("[llm_providers.primary.search]", "llm_providers.primary.search.model"),
+        ("[[llm_providers.primary.search]]", "llm_providers.primary.search"),
+        (
+            '[llm_providers.primary.search]\nmodel = "ok"\nextra_body.model = "private-marker"',
+            "llm_providers.primary.search.extra_body.model",
+        ),
+        (
+            '[llm_providers.messages]\nprotocol = "anthropic"\napi_endpoint = "messages"\n'
+            '[llm_providers.messages.search]\nmodel = "ok"',
+            "llm_providers.messages.search.extra_body.max_tokens",
+        ),
+        (
+            '[agent_providers.local]\nharness = "antigravity"\n'
+            '[agent_providers.local.search]\nmodel = "--private-marker"',
+            "agent_providers.local.search.model",
+        ),
+        (
+            "[web_providers.linkup]\nenable_search = true\n"
+            '[[web_providers.linkup.credentials]]\napi_url = "https://linkup.example.test"\n'
+            f'api_key_env = "{environment_name()}"',
+            "web_providers.linkup.extra_body.search.depth",
+        ),
+    ],
+)
+async def test_incomplete_defaults_prevent_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: str, path: str
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    with paths.config_file.open("a") as target:
+        target.write(settings + "\n")
+    build = AsyncMock(side_effect=AssertionError("unexpected provider construction"))
+    monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
+    environ = {environment_name(): "fixture"}
+    daemon = ForegroundDaemon(paths, environ=environ)
+    with pytest.raises(ConfigFailure) as caught:
+        await daemon.start()
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert path in str(caught.value)
+    assert "private-marker" not in str(caught.value)
+    build.assert_not_awaited()
+    assert not daemon.ready.is_set()
+    assert not paths.socket_file.exists()
+    report = await run_doctor(paths, environ=environ)
+    assert report.exit_code == 1
+    assert path in report.checks[0].message
+    assert "private-marker" not in repr(report)
 
 
 @pytest.mark.parametrize("migration", MIGRATIONS, ids=lambda row: row.legacy)
@@ -99,8 +194,8 @@ async def test_doctor_validates_mixed_native_protocols_locally(
                 f"[[llm_providers.{endpoint}.credentials]]\n"
                 'api_url = "https://proxy.example.test"\n'
                 f'api_key_env = "{environment_name()}"\n'
-                "[[search_llm.providers]]\n"
-                f'provider = "{endpoint}"\nmodel = "custom-model"\n'
+                f"[llm_providers.{endpoint}.search]\n"
+                'model = "custom-model"\n'
             )
             if endpoint == "messages":
                 budget = '"invalid-option-marker"' if invalid else "8"
@@ -112,7 +207,7 @@ async def test_doctor_validates_mixed_native_protocols_locally(
     assert report.exit_code == int(invalid)
     if invalid:
         assert report.checks[0].status is DoctorStatus.FAIL
-        assert "search_llm.providers[1].extra_body.max_tokens" in report.checks[0].message
+        assert "llm_providers.messages.search.extra_body.max_tokens" in report.checks[0].message
     else:
         assert report.checks[0] == DoctorCheck(DoctorStatus.OK, "configuration valid")
     assert "invalid-option-marker" not in repr(report)
@@ -227,6 +322,21 @@ async def test_doctor_checks_youcom_protocol_credentials(
     assert message in report.checks[0].message
 
 
+async def test_doctor_reports_missing_linkup_depth(tmp_path: Path) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    with paths.config_file.open("a") as target:
+        target.write(
+            "[web_providers.linkup]\nenable_search = true\n"
+            "[[web_providers.linkup.credentials]]\n"
+            'api_url = "https://linkup.example.test"\napi_key_env = "KEY"\n'
+        )
+    report = await run_doctor(paths, environ={environment_name(): "present", "KEY": "fixture"})
+    assert report.exit_code == 1
+    assert report.checks[0].status is DoctorStatus.FAIL
+    assert "web_providers.linkup.extra_body.search.depth" in report.checks[0].message
+
+
 async def test_doctor_surfaces_real_config_resolution_failure_safely(tmp_path: Path) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     write_valid_config(paths.config_file)
@@ -248,7 +358,7 @@ async def test_doctor_reports_invalid_agent_configuration(tmp_path: Path, model_
     with paths.config_file.open("a") as target:
         target.write(
             '[agent_providers.local]\nharness = "antigravity"\n'
-            '[[search_agent.providers]]\nprovider = "local"\n' + model_line + "\n"
+            "[agent_providers.local.search]\n" + model_line + "\n"
         )
     report = await run_doctor(
         paths,
@@ -276,7 +386,7 @@ async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
     primary = providers["primary"]
     members = [dict(primary["credentials"][0]), dict(primary["credentials"][0])]
     providers["fetch_only"] = {**primary, "credentials": members}
-    data["search_llm"] = {"providers": [{"provider": "primary", "model": "search"}]}
+    primary["search"] = {"model": "search"}
     candidate = {"provider": "fetch_only", "model": "unprobed-model"}
     if reference == "public":
         fetch["providers"].append(candidate)

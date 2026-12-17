@@ -367,6 +367,38 @@ def credential_context(identity: CredentialIdentity | None) -> Iterator[None]:
         _credential_identity.reset(token)
 
 
+_private_agent_model: ContextVar[bool] = ContextVar("private_agent_model", default=False)
+
+
+@contextmanager
+def agent_model_context(*, supplied: bool) -> Iterator[None]:
+    """Carry provenance through the two-argument Agent runner and its owned tasks."""
+    previous = _private_agent_model.set(supplied)
+    try:
+        yield
+    finally:
+        _private_agent_model.reset(previous)
+
+
+def agent_model_is_private() -> bool:
+    return _private_agent_model.get()
+
+
+_search_invocation: ContextVar[tuple[str, str, int] | None] = ContextVar(
+    "search_invocation", default=None
+)
+
+
+@contextmanager
+def search_invocation_context(family: str, alias: str, ordinal: int) -> Iterator[None]:
+    """Bind the planner's identity to a scheduled task and its descendants."""
+    previous = _search_invocation.set((family, alias, ordinal))
+    try:
+        yield
+    finally:
+        _search_invocation.reset(previous)
+
+
 def log_event(
     logger: logging.Logger,
     level: int,
@@ -381,6 +413,10 @@ def log_event(
     for name in fields:
         _validated_field_name(name)
     try:
+        invocation = _search_invocation.get()
+        if invocation is not None:
+            # Never let fields originating downstream override the configured identity.
+            fields["family"], fields["alias"], fields["ordinal"] = invocation
         identity = _credential_identity.get()
         if (
             identity is not None

@@ -16,10 +16,16 @@ from tempfile import TemporaryDirectory
 from ...concurrency import CapacityGate
 from ...errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ...input_limits import InputBudgetUnfit, PreparedInput, fit_messages_to_budget
-from ...observability import log_event, log_upstream_body_preview, make_input_preview_projector
+from ...observability import (
+    agent_model_is_private,
+    log_event,
+    log_upstream_body_preview,
+    make_input_preview_projector,
+)
 from ...rate_limit import RateLimitWaitTimeout
 from ..contracts import ChatMessage
 from ..diagnostics import best_effort_diagnostics, safe_diagnostic_fields
+from .options import is_safe_agent_model
 
 _BASE_ENVIRONMENT = (
     "PATH",
@@ -74,25 +80,31 @@ def _decode_terminal_response(
     try:
         envelope: object = json.loads(stdout.decode("utf-8"), parse_constant=_reject_constant)
     except (UnicodeError, ValueError, RecursionError):
-        raise ProtocolFailure(
-            ErrorCode.PROTOCOL_ERROR, "Invalid Agent terminal envelope", reason="invalid_json"
-        ) from None
+        # JSON and decoding exceptions can retain the complete reflected output.
+        envelope = None
     if not isinstance(envelope, dict) or not isinstance(envelope.get("status"), str):
         raise ProtocolFailure(
             ErrorCode.PROTOCOL_ERROR, "Invalid Agent terminal envelope", reason="invalid_json"
         )
+    private = agent_model_is_private()
     if diagnostics is not None:
         diagnostics.update(
             best_effort_diagnostics(
                 lambda: {
                     "upstream_status": envelope["status"],
                     "response_kind": "object",
-                }
+                },
+                private_options=private,
             )
         )
     if envelope["status"] != "SUCCESS":
         if diagnostics is not None:
-            diagnostics.update(best_effort_diagnostics(lambda: _terminal_error_fields(envelope)))
+            diagnostics.update(
+                best_effort_diagnostics(
+                    lambda: _terminal_error_fields(envelope),
+                    private_options=private,
+                )
+            )
         raise _execution_failure("terminal_status_failure")
     response = envelope.get("response")
     if not isinstance(response, str):
@@ -279,7 +291,11 @@ def _prepare_prompt(messages: Sequence[ChatMessage], max_bytes: int) -> Prepared
             messages,
             max_bytes=max_bytes,
             encode=encode,
-            preview_projector=make_input_preview_projector(logging.getLogger(__name__)),
+            preview_projector=(
+                None
+                if agent_model_is_private()
+                else make_input_preview_projector(logging.getLogger(__name__))
+            ),
         )
         system_limit = _system_argument_limit()
         if system_limit is not None and len(prepared.content) > system_limit:
@@ -327,6 +343,9 @@ async def run_antigravity(
     acquire_rate_permit: Callable[[], Awaitable[float]] | None = None,
     prompt_max_bytes: int = 98304,
 ) -> str:
+    if model is not None and not is_safe_agent_model(model):
+        raise _execution_failure("execution_failure")
+    private = agent_model_is_private()
     prepared = _prepare_prompt(messages, prompt_max_bytes)
     prompt = prepared.content.decode("utf-8")
     timeout_argument = format(Decimal(str(timeout_seconds)), "f")
@@ -400,7 +419,7 @@ async def run_antigravity(
                     exc_info=False,
                     **fields,
                     provider=provider_name,
-                    model=model,
+                    model="-" if private else model,
                     stage="agent_process",
                     elapsed_ms=int((asyncio.get_running_loop().time() - started) * 1000),
                     reason=reason,
@@ -469,12 +488,10 @@ async def run_antigravity(
                     return response
             except TimeoutError:
                 failure = _execution_failure("timeout")
-                raise failure from None
             except OSError as exc:
                 diagnostics["category"] = "spawn"
                 reason = "argument_limit" if exc.errno == errno.E2BIG else "spawn_failure"
                 failure = _execution_failure(reason)
-                raise failure from None
             except asyncio.CancelledError:
                 cancelled = True
                 raise
@@ -500,6 +517,7 @@ async def run_antigravity(
                 finally:
                     if spawn_attempted:
                         best_effort_diagnostics(record_diagnostic)
+                    if spawn_attempted and not private:
                         with suppress(Exception):
                             log_upstream_body_preview(
                                 logging.getLogger(__name__),
@@ -513,3 +531,6 @@ async def run_antigravity(
                                 response_body_bytes=stdout_count.observed,
                                 response_incomplete=stdout_incomplete,
                             )
+            # Raise outside the handler so a spawn error cannot expose argv via __context__.
+            assert failure is not None
+            raise failure

@@ -14,9 +14,8 @@ from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.models import (
     ErrorResponse,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    PaperSearchRequest,
+    SearchEntry,
+    SearchRequest,
     SuccessResponse,
     URLFetchRequest,
 )
@@ -27,54 +26,13 @@ from agent_search_gateway.provider_options import OptionsMap, PreparedOptions
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.runtime import OptionPrivacy, Runtime
+from tests.runtime.test_academic_runtime_assembly import build_oa_runtime
 from tests.runtime.test_provider_options import _config
 
 
 class _Search:
-    async def keyword_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        return query
-
-    async def llm_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: str = "web",
-        provider: str | None = None,
-        model: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        return prompt
-
-    async def agent_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: str = "web",
-        provider: str | None = None,
-        model: str | None = None,
-    ) -> str:
-        return f"agent:{prompt}"
-
-
-class _Paper:
-    async def paper_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        return f"paper:{query}"
+    async def search(self, request: SearchRequest, *, request_id: str) -> str:
+        return "result"
 
 
 class _Fetch:
@@ -89,7 +47,6 @@ class _Runtime:
 
     def __init__(self) -> None:
         self.search_orchestrator = _Search()
-        self.paper_search_orchestrator = _Paper()
         self.fetch_orchestrator = _Fetch()
         self.close_calls = 0
 
@@ -309,14 +266,24 @@ async def test_socket_policy_failures_keep_error_precedence_and_release_ids(
     )
     task = asyncio.create_task(daemon.start())
     foreign: OptionsMap = {"PRIVATE_ALIAS": {}}
-    protected: OptionsMap = {"tavily": {"query": "PRIVATE_QUERY"}}
+    missing = {"web:PRIVATE_ALIAS": (SearchEntry(),)}
+    protected = SearchEntry(extra_body={"query": "PRIVATE_QUERY"})
     failures = (
-        (KeywordSearchRequest("", options=foreign), ErrorCode.EMPTY_QUERY),
-        (KeywordSearchRequest("q", "missing", foreign), ErrorCode.BAD_REQUEST),
-        (KeywordSearchRequest("q", "tavily", foreign), ErrorCode.BAD_REQUEST),
-        (KeywordSearchRequest("q", options=protected), ErrorCode.BAD_REQUEST),
-        (PaperSearchRequest("q", options=foreign), ErrorCode.NO_ACADEMIC_SEARCH_PROVIDERS),
-        (LLMSearchRequest("q", options=foreign), ErrorCode.NO_LLM_SEARCH_PROVIDERS),
+        (SearchRequest(providers=missing), ErrorCode.EMPTY_QUERY),
+        (SearchRequest(("q",), providers=missing), ErrorCode.BAD_REQUEST),
+        (
+            SearchRequest(("q",), providers={"web:tavily": (SearchEntry(),), **missing}),
+            ErrorCode.BAD_REQUEST,
+        ),
+        (SearchRequest(("q",), providers={"web:tavily": (protected,)}), ErrorCode.BAD_REQUEST),
+        (
+            SearchRequest(("q",), providers={"academic:PRIVATE_ALIAS": (SearchEntry(),)}),
+            ErrorCode.BAD_REQUEST,
+        ),
+        (
+            SearchRequest(question="q", providers={"llm:PRIVATE_ALIAS": (SearchEntry(),)}),
+            ErrorCode.BAD_REQUEST,
+        ),
         (URLFetchRequest("invalid", options=foreign), ErrorCode.INVALID_URL),
         (URLFetchRequest("https://page.test", options=foreign), ErrorCode.BAD_REQUEST),
     )
@@ -338,7 +305,7 @@ async def test_socket_policy_failures_keep_error_precedence_and_release_ids(
                 writer.write(b"x" * (1 << 20))
                 await writer.drain()
                 writer.write(b'x\n{"type":"shutdown","options":{}}\n')
-                writer.write(encode_request(KeywordSearchRequest("good")))
+                writer.write(encode_request(SearchRequest(("good",))))
                 await writer.drain()
                 assert parse_response_frame(await reader.readline()) == ErrorResponse(
                     ErrorCode.BAD_REQUEST, "Request frame is too large"
@@ -347,7 +314,7 @@ async def test_socket_policy_failures_keep_error_precedence_and_release_ids(
                     ErrorCode.BAD_REQUEST, "Request fields do not match schema"
                 )
                 assert parse_response_frame(await reader.readline()) == SuccessResponse(
-                    str(paths.results_dir / "keyword-ba5eba11.jsonl")
+                    str(paths.results_dir / "search-ba5eba11.jsonl")
                 )
                 assert not daemon._active_workflows and not daemon._request_ids._active
                 assert len(calls) == 1
@@ -367,7 +334,7 @@ async def test_debug_preflight_failure_keeps_private_options_out_of_tracebacks(
     calls: list[httpx.Request] = []
     native: dict[str, object] = {"PRIVATE_NAME": {"nested": ["PRIVATE_VALUE"]}}
     runtime = await _option_runtime(paths, native if configured else {}, calls)
-    options = {} if configured else {"tavily": native}
+    entry = SearchEntry(extra_body=None if configured else native)
     provider = runtime.web_search_providers[0]
     assert isinstance(provider, PooledWebProvider)
     prepare = provider.prepare_options
@@ -392,12 +359,12 @@ async def test_debug_preflight_failure_keeps_private_options_out_of_tracebacks(
             with monkeypatch.context() as patch:
                 patch.setattr(provider, "prepare_options", broken_preflight)
                 response = await send_request(
-                    paths.socket_file, KeywordSearchRequest("query", "tavily", options)
+                    paths.socket_file, SearchRequest(("query",), providers={"web:tavily": (entry,)})
                 )
             assert response == ErrorResponse(ErrorCode.PROTOCOL_ERROR, "Internal daemon error")
             assert not calls and not daemon._active_workflows and not daemon._request_ids._active
-            result = await send_request(paths.socket_file, KeywordSearchRequest("again"))
-            assert result == SuccessResponse(str(paths.results_dir / "keyword-12345678.jsonl"))
+            result = await send_request(paths.socket_file, SearchRequest(("again",)))
+            assert result == SuccessResponse(str(paths.results_dir / "search-12345678.jsonl"))
             assert len(calls) == 1
     finally:
         await daemon.stop_for_test()
@@ -409,46 +376,66 @@ async def test_debug_preflight_failure_keeps_private_options_out_of_tracebacks(
     assert "traceback=" not in log
 
 
+async def test_failed_plan_hides_model_and_oa_defaults_before_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("preflight must run before any I/O")
+
+    runtime = await build_oa_runtime(
+        paths,
+        httpx.MockTransport(unexpected),
+        credentials=[{}],
+        command=tmp_path / "unused",
+        resolve_defaults={"fixture_filter": "PRIVATE_OA"},
+    )
+
+    def fail_plan(*args: object) -> None:
+        raise RuntimeError("PRIVATE_CONTENT") from ValueError("PRIVATE_CHAIN")
+
+    monkeypatch.setattr("agent_search_gateway.orchestrators.search.prepare_plan", fail_plan)
+    stderr = StringIO()
+    session = configure_debug_logging(paths.debug_log_file, stderr=stderr)
+    daemon = ForegroundDaemon(
+        paths, runtime_factory=lambda: runtime, debug=True, logging_session=session
+    )
+    task = asyncio.create_task(daemon.start())
+    requests = (
+        SearchRequest(question="implicit"),
+        SearchRequest(("q",), providers={"academic:openalex": (SearchEntry(),)}),
+        SearchRequest(question="agent", providers={"local": (SearchEntry(),)}),
+        SearchRequest(question="llm", providers={"llm:secondary": (SearchEntry(),)}),
+        SearchRequest(question="all", providers={"missing": (SearchEntry(),)}, include_others=True),
+        SearchRequest(question="late", providers={"missing": (SearchEntry(), SearchEntry("x"))}),
+    )
+    try:
+        async with asyncio.timeout(3):
+            await daemon.ready.wait()
+            for request in requests:
+                assert await send_request(paths.socket_file, request) == ErrorResponse(
+                    ErrorCode.PROTOCOL_ERROR, "Internal daemon error"
+                )
+    finally:
+        await daemon.stop_for_test()
+        await task
+        session.close()
+    for log in (paths.debug_log_file.read_text(encoding="utf-8"), stderr.getvalue()):
+        assert log.count("event=workflow_failed") == len(requests)
+        assert "PRIVATE_" not in log and "traceback=" not in log
+
+
 async def test_debug_workflow_lifecycle_logs_are_correlated_and_payload_safe(
     tmp_path: Path,
 ) -> None:
     class LifecycleSearch:
-        async def keyword_search(
-            self,
-            query: str,
-            *,
-            request_id: str,
-            provider: str | None = None,
-            options: OptionsMap | None = None,
-        ) -> str:
-            if query == "typed":
+        async def search(self, request: SearchRequest, *, request_id: str) -> str:
+            if request.keywords == ("typed",):
                 raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "typed failure")
-            if query == "boom":
-                raise RuntimeError("debug internal detail")
+            if request.keywords == ("boom",):
+                raise RuntimeError("PRIVATE_ERROR") from ValueError("PRIVATE_CHAIN")
             return "result"
-
-        async def llm_search(
-            self,
-            prompt: str,
-            *,
-            request_id: str,
-            scope: str = "web",
-            provider: str | None = None,
-            model: str | None = None,
-            options: OptionsMap | None = None,
-        ) -> str:
-            return "unused"
-
-        async def agent_search(
-            self,
-            prompt: str,
-            *,
-            request_id: str,
-            scope: str = "web",
-            provider: str | None = None,
-            model: str | None = None,
-        ) -> str:
-            return "unused"
 
     paths = RuntimePaths.from_home(tmp_path)
     runtime = _Runtime()
@@ -467,13 +454,13 @@ async def test_debug_workflow_lifecycle_logs_are_correlated_and_payload_safe(
 
     assert await send_request(
         paths.socket_file,
-        KeywordSearchRequest("QUERY_BODY_SENTINEL"),
+        SearchRequest(("QUERY_BODY_SENTINEL",)),
     ) == SuccessResponse("result")
-    assert await send_request(paths.socket_file, KeywordSearchRequest("typed")) == ErrorResponse(
+    assert await send_request(paths.socket_file, SearchRequest(("typed",))) == ErrorResponse(
         ErrorCode.ALL_PROVIDERS_FAILED,
         "typed failure",
     )
-    assert await send_request(paths.socket_file, KeywordSearchRequest("boom")) == ErrorResponse(
+    assert await send_request(paths.socket_file, SearchRequest(("boom",))) == ErrorResponse(
         ErrorCode.PROTOCOL_ERROR,
         "Internal daemon error",
     )
@@ -484,6 +471,7 @@ async def test_debug_workflow_lifecycle_logs_are_correlated_and_payload_safe(
 
     text = paths.debug_log_file.read_text(encoding="utf-8")
     assert "QUERY_BODY_SENTINEL" not in text
+    assert "PRIVATE_" not in text
     assert all(
         re.match(
             r"[A-Z]+ time=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z request=(?:[0-9a-f]{8}|-) ",

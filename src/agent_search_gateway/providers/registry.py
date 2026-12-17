@@ -6,6 +6,7 @@ from typing import Literal
 
 from ..provider_options import OperationPolicy
 from .contracts import ProviderCapabilities
+from .search_inputs import SearchBinder, prefer_question
 
 WEB_ENDPOINT_KEYS = frozenset({"api_url", "search_api_url", "fetch_api_url"})
 
@@ -27,6 +28,8 @@ class WebProviderRegistration:
 
     # Classify each eligible member without passing credentials to operation validators.
     transport_kind: Callable[[Mapping[str, object], bool], str] | None = None
+
+    bind_search: SearchBinder = prefer_question
 
     @property
     def credential_option_keys(self) -> frozenset[str]:

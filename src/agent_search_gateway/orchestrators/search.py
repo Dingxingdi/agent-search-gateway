@@ -1,36 +1,22 @@
-"""Keyword, LLM and Agent search workflow orchestration."""
+"""Search workflow orchestration."""
 
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from copy import deepcopy
-from dataclasses import dataclass
-from typing import TypeVar
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Literal, TypeAlias, TypeVar
 
 from ..academic.aggregator import PaperAggregator
 from ..errors import ErrorCode, ExecutionFailure, InputFailure, ParserFailure
 from ..llm.stages import LLMStages
 from ..llm_search_parser import parse_search_markdown
-from ..models import (
-    AgentInvocation,
-    LLMInvocation,
-    LLMSearchScope,
-    PaperRecord,
-    SearchRecord,
-    SearchScope,
-    TextSearchKind,
-)
-from ..observability import elapsed_ms, log_event, target_url_for_log
-from ..paper_search_parser import parse_paper_markdown
-from ..provider_options import (
-    OptionError,
-    OptionsMap,
-    PreparedOptions,
-    prepare_selected_options,
-    validate_targets,
-)
+from ..models import AgentInvocation, LLMInvocation, SearchRecord, SearchRequest
+from ..observability import elapsed_ms, log_event, search_invocation_context, target_url_for_log
+from ..provider_options import PreparedOptions
 from ..providers.contracts import (
+    AcademicSearchProvider,
     KeywordSearchHit,
     KeywordSearchProvider,
     OAResolver,
@@ -41,24 +27,64 @@ from ..providers.diagnostics import (
     diagnostic_fields_from_failure,
     safe_failure_reason,
 )
-from ..providers.llm.options import prepare_llm_invocation
 from ..request_ids import validate_request_id
 from ..result_writer import ResultWriter
 from ..search_result_urls import InvalidSearchResultRedirect, unwrap_search_result_url
 from ..url_normalization import NormalizedURL, normalize_url
 from ..url_store import URLStore
-from .paper import finalize_paper_hits
+from .paper import finalize_paper_hits, run_academic_provider
+from .search_plan import (
+    AcademicCall,
+    LLMCall,
+    SearchCall,
+    SearchKey,
+    WebCall,
+    build_catalog,
+    prepare_plan,
+)
 
 TInvocation = TypeVar("TInvocation", LLMInvocation, AgentInvocation)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class _StagedKeyword:
     url: NormalizedURL
     abstract: str
     provider: str
     raw_content: str = ""
     content: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class WebBatch:
+    key: SearchKey
+    ordinal: int
+    hits: tuple[_StagedKeyword, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class PaperBatch:
+    key: SearchKey
+    ordinal: int
+    hits: tuple[PaperSearchHit, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CallFailure:
+    key: SearchKey
+    ordinal: int
+    reason: str
+
+
+_CallOutcome: TypeAlias = WebBatch | PaperBatch | CallFailure
+
+
+class _InvalidKeywordHit(TypeError):
+    """A provider returned a hit outside the Web contract."""
+
+
+def _search_failure_reason(exc: BaseException) -> str:
+    return "invalid_markdown" if isinstance(exc, ParserFailure) else safe_failure_reason(exc)
 
 
 def _usable_keyword_body(text: str) -> str:
@@ -81,6 +107,7 @@ class SearchOrchestrator:
         stages: LLMStages,
         store: URLStore,
         result_writer: ResultWriter,
+        academic_providers: Sequence[AcademicSearchProvider] = (),
         llm_protocols: Mapping[str, tuple[str, str]] | None = None,
         agent_invocations: Sequence[AgentInvocation] = (),
         paper_aggregator: PaperAggregator | None = None,
@@ -88,421 +115,192 @@ class SearchOrchestrator:
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._keyword_providers = tuple(keyword_providers)
-        self._llm_invocations = tuple(llm_invocations)
-        self._llm_protocols = dict(llm_protocols or {})
-        self._agent_invocations = tuple(agent_invocations)
+        self._catalog = build_catalog(
+            web_providers=keyword_providers,
+            academic_providers=academic_providers,
+            llm_invocations=llm_invocations,
+            agent_invocations=agent_invocations,
+            llm_protocols=llm_protocols,
+        )
         self._stages = stages
         self._store = store
         self._result_writer = result_writer
-        self._paper_aggregator = paper_aggregator or PaperAggregator(
-            (
-                *tuple(f"llm:{invocation.provider}" for invocation in self._llm_invocations),
-                *tuple(f"agent:{invocation.provider}" for invocation in self._agent_invocations),
-            )
-        )
+        academic_names = tuple(key.alias for key in self._catalog.academic)
+        self._paper_aggregator = paper_aggregator or PaperAggregator(academic_names)
         self._paper_resolver = paper_resolver
         self._logger = logger or logging.getLogger(__name__)
         self._monotonic = monotonic
 
-    async def keyword_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
+    async def search(self, request: SearchRequest, *, request_id: str) -> str:
+        """Collect a validated request before admitting hits and publishing a single file."""
         validate_request_id(request_id)
-        normalized_query = query.strip()
-        if not normalized_query:
-            raise InputFailure(ErrorCode.EMPTY_QUERY, "Query must not be empty")
-        if not self._keyword_providers:
-            raise ExecutionFailure(
-                ErrorCode.NO_KEYWORD_SEARCH_PROVIDERS,
-                "No keyword search providers are enabled",
-            )
-
-        selected = self._keyword_providers
-        if provider is not None:
-            if not provider.strip():
-                raise InputFailure(ErrorCode.BAD_REQUEST, "Provider must not be empty")
-            selected = tuple(candidate for candidate in selected if candidate.name == provider)
-            if not selected:
-                raise InputFailure(
-                    ErrorCode.BAD_REQUEST,
-                    f"No enabled keyword-search provider matches '{provider}'",
+        plan = prepare_plan(request, self._catalog)
+        for key, ordinal in plan.skipped:
+            with search_invocation_context(key.family, key.alias, ordinal):
+                log_event(
+                    self._logger,
+                    logging.DEBUG,
+                    "search_call_skipped",
+                    reason="input_incompatible",
+                    exc_info=False,
                 )
-
-        try:
-            prepared = prepare_selected_options(
-                selected, "search", options, target=normalized_query
-            )
-        except OptionError:
-            raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options") from None
-
-        outcomes = await asyncio.gather(
-            *(
-                self._run_keyword_pipeline(
-                    candidate, normalized_query, prepared.get(candidate.name)
-                )
-                for candidate in selected
-            ),
-            return_exceptions=True,
+        batches = await self._collect_calls(plan.require_calls())
+        ordered_urls = await self._admit_web_hits(
+            hit for batch in batches if isinstance(batch, WebBatch) for hit in batch.hits
         )
-        completed = [outcome for outcome in outcomes if isinstance(outcome, list)]
-        if not completed:
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                "All keyword search provider pipelines failed",
-            )
-
-        ordered_urls: list[NormalizedURL] = []
-        seen: set[NormalizedURL] = set()
-        for outcome in outcomes:
-            if not isinstance(outcome, list):
-                continue
-            for staged in outcome:
-                if staged.raw_content or staged.content:
-                    await self._store.admit_candidate(
-                        staged.url,
-                        staged.abstract,
-                        raw_content=staged.raw_content,
-                        content=staged.content,
-                    )
-                else:
-                    self._store.admit(staged.url, staged.abstract)
-                if staged.url not in seen:
-                    seen.add(staged.url)
-                    ordered_urls.append(staged.url)
-                else:
-                    log_event(
-                        self._logger,
-                        logging.DEBUG,
-                        "candidate_rejected",
-                        provider=staged.provider,
-                        url=target_url_for_log(str(staged.url)),
-                        reason="duplicate",
-                    )
-
-        records = [self._record_from_store(url) for url in ordered_urls]
-        path = self._result_writer.write_results("keyword", records, request_id=request_id)
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "results_written",
-            kind="keyword",
-            path=str(path),
-            results=len(records),
-        )
-        return str(path)
-
-    def _select_llm_invocations(
-        self, *, provider: str | None, model: str | None
-    ) -> tuple[LLMInvocation, ...]:
-        return self._select_text_invocations(
-            self._llm_invocations,
-            provider=provider,
-            model=model,
-            label="LLM",
-            no_provider_code=ErrorCode.NO_LLM_SEARCH_PROVIDERS,
-        )
-
-    def _select_agent_invocations(
-        self, *, provider: str | None, model: str | None
-    ) -> tuple[AgentInvocation, ...]:
-        return self._select_text_invocations(
-            self._agent_invocations,
-            provider=provider,
-            model=model,
-            label="Agent",
-            no_provider_code=ErrorCode.NO_AGENT_SEARCH_PROVIDERS,
-        )
-
-    @staticmethod
-    def _select_text_invocations(
-        invocations: tuple[TInvocation, ...],
-        *,
-        provider: str | None,
-        model: str | None,
-        label: str,
-        no_provider_code: ErrorCode,
-    ) -> tuple[TInvocation, ...]:
-        """Select immutable invocations without discovering or replacing model defaults."""
-        if not invocations:
-            raise ExecutionFailure(
-                no_provider_code,
-                f"No {label} search providers are configured",
-            )
-        if provider is not None and not provider.strip():
-            raise InputFailure(ErrorCode.BAD_REQUEST, "Provider must not be empty")
-        if model is not None and not model.strip():
-            raise InputFailure(ErrorCode.BAD_REQUEST, "Model must not be empty")
-        if provider is None and model is None:
-            return invocations
-
-        provider_matches = (
-            invocations
-            if provider is None
-            else tuple(item for item in invocations if item.provider == provider)
-        )
-        model_matches = (
-            invocations
-            if model is None
-            else tuple(item for item in invocations if item.model == model)
-        )
-        if not provider_matches and not model_matches:
-            raise InputFailure(
-                ErrorCode.BAD_REQUEST,
-                f"No {label} search invocation matches provider '{provider}' or model '{model}'",
-            )
-        if not provider_matches:
-            raise InputFailure(
-                ErrorCode.BAD_REQUEST,
-                f"No {label} search invocation matches provider '{provider}'",
-            )
-        if not model_matches:
-            raise InputFailure(
-                ErrorCode.BAD_REQUEST,
-                f"No {label} search invocation matches model '{model}'",
-            )
-        selected = (
-            provider_matches
-            if model is None
-            else tuple(item for item in provider_matches if item.model == model)
-        )
-        if not selected:
-            raise InputFailure(
-                ErrorCode.BAD_REQUEST,
-                f"No {label} search invocation matches provider '{provider}' with model '{model}'",
-            )
-        return selected
-
-    async def agent_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: SearchScope = "web",
-        provider: str | None = None,
-        model: str | None = None,
-    ) -> str:
-        validate_request_id(request_id)
-        normalized_prompt = prompt.strip()
-        if not normalized_prompt:
-            raise InputFailure(ErrorCode.EMPTY_QUERY, "Prompt must not be empty")
-        if scope not in {"web", "paper", "all"}:
-            raise InputFailure(ErrorCode.BAD_REQUEST, "Agent search scope is invalid")
-        selected = self._select_agent_invocations(provider=provider, model=model)
-        return await self._text_search(
-            normalized_prompt,
-            request_id=request_id,
-            kind="agent",
-            scope=scope,
-            invocations=selected,
-            generate_web=self._stages.agent_search_markdown,
-            generate_paper=self._stages.agent_paper_search_markdown,
-        )
-
-    async def _text_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        kind: TextSearchKind,
-        scope: SearchScope,
-        invocations: tuple[TInvocation, ...],
-        generate_web: Callable[[TInvocation, str], Awaitable[str]],
-        generate_paper: Callable[[TInvocation, str], Awaitable[str]],
-        paper_invocations: tuple[TInvocation, ...] | None = None,
-    ) -> str:
-        if scope == "paper":
-            papers = await self._text_paper_records(
-                prompt, invocations=invocations, generate=generate_paper, kind=kind
-            )
-            path = self._result_writer.write_paper_results(kind, papers, request_id=request_id)
-            self._log_results_written(path=str(path), results=len(papers), kind=kind)
-            return str(path)
-        if scope == "web":
-            records = await self._text_web_records(
-                prompt, invocations=invocations, generate=generate_web, kind=kind
-            )
-            path = self._result_writer.write_results(kind, records, request_id=request_id)
-            self._log_results_written(path=str(path), results=len(records), kind=kind)
-            return str(path)
-
-        web_outcome, paper_outcome = await asyncio.gather(
-            self._text_web_records(
-                prompt, invocations=invocations, generate=generate_web, kind=kind
-            ),
-            self._text_paper_records(
-                prompt,
-                invocations=paper_invocations or invocations,
-                generate=generate_paper,
-                kind=kind,
-            ),
-            return_exceptions=True,
-        )
-        if isinstance(web_outcome, BaseException):
-            self._log_branch_failure("web", web_outcome, kind=kind)
-            web_records: list[SearchRecord] = []
-        else:
-            web_records = web_outcome
-        if isinstance(paper_outcome, BaseException):
-            self._log_branch_failure("paper", paper_outcome, kind=kind)
-            paper_records: list[PaperRecord] = []
-        else:
-            paper_records = paper_outcome
-        if isinstance(web_outcome, BaseException) and isinstance(paper_outcome, BaseException):
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                f"All {'LLM' if kind == 'llm' else 'Agent'} search branches failed",
-            )
-        path = self._result_writer.write_mixed_results(
-            web_records,
-            paper_records,
-            request_id=request_id,
-            kind=kind,
-        )
-        self._log_results_written(
-            path=str(path),
-            results=len(web_records) + len(paper_records),
-            kind=kind,
-        )
-        return str(path)
-
-    async def llm_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: LLMSearchScope = "web",
-        provider: str | None = None,
-        model: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        validate_request_id(request_id)
-        normalized_prompt = prompt.strip()
-        if not normalized_prompt:
-            raise InputFailure(ErrorCode.EMPTY_QUERY, "Prompt must not be empty")
-        if scope not in {"web", "paper", "all"}:
-            raise InputFailure(ErrorCode.BAD_REQUEST, "LLM search scope is invalid")
-        selected = self._select_llm_invocations(provider=provider, model=model)
-        paper_invocations = None
-        # Direct callers without protocol bindings retain their original invocation objects.
-        if self._llm_protocols or options:
-            overrides = options if options is not None else {}
-            try:
-                eligible = {item.provider for item in selected} & self._llm_protocols.keys()
-                validate_targets(overrides, eligible)
-                selected = tuple(
-                    prepare_llm_invocation(
-                        item, *self._llm_protocols[item.provider], overrides.get(item.provider, {})
-                    )
-                    if item.provider in eligible
-                    else deepcopy(item)
-                    for item in selected
-                )
-            except OptionError:
-                raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options") from None
-            if scope == "all":
-                paper_invocations = deepcopy(selected)
-
-        return await self._text_search(
-            normalized_prompt,
-            request_id=request_id,
-            kind="llm",
-            scope=scope,
-            invocations=selected,
-            generate_web=self._stages.llm_search_markdown,
-            generate_paper=self._stages.llm_paper_search_markdown,
-            paper_invocations=paper_invocations,
-        )
-
-    async def _text_web_records(
-        self,
-        prompt: str,
-        *,
-        invocations: tuple[TInvocation, ...],
-        generate: Callable[[TInvocation, str], Awaitable[str]],
-        kind: TextSearchKind,
-    ) -> list[SearchRecord]:
-        outcomes = await asyncio.gather(
-            *(
-                self._run_text_web_pipeline(invocation, prompt, generate=generate, kind=kind)
-                for invocation in invocations
-            ),
-            return_exceptions=True,
-        )
-        if not any(isinstance(outcome, list) for outcome in outcomes):
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                f"All {'LLM' if kind == 'llm' else 'Agent'} web search provider pipelines failed",
-            )
-        ordered_urls: list[NormalizedURL] = []
-        seen: set[NormalizedURL] = set()
-        for outcome in outcomes:
-            if not isinstance(outcome, list):
-                continue
-            for result in outcome:
-                self._store.admit(result.url, result.abstract)
-                if result.url not in seen:
-                    seen.add(result.url)
-                    ordered_urls.append(result.url)
-        return [self._record_from_store(url) for url in ordered_urls]
-
-    async def _text_paper_records(
-        self,
-        prompt: str,
-        *,
-        invocations: tuple[TInvocation, ...],
-        generate: Callable[[TInvocation, str], Awaitable[str]],
-        kind: TextSearchKind,
-    ) -> list[PaperRecord]:
-        outcomes = await asyncio.gather(
-            *(
-                self._run_text_paper_pipeline(invocation, prompt, generate=generate, kind=kind)
-                for invocation in invocations
-            ),
-            return_exceptions=True,
-        )
-        if not any(isinstance(outcome, list) for outcome in outcomes):
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                f"All {'LLM' if kind == 'llm' else 'Agent'} paper search provider pipelines failed",
-            )
-        hits: list[PaperSearchHit] = []
-        for outcome in outcomes:
-            if isinstance(outcome, list):
-                hits.extend(outcome)
-        return await finalize_paper_hits(
-            hits,
+        paper_hits = [
+            hit for batch in batches if isinstance(batch, PaperBatch) for hit in batch.hits
+        ]
+        papers = await finalize_paper_hits(
+            paper_hits,
             aggregator=self._paper_aggregator,
             resolver=self._paper_resolver,
             store=self._store,
         )
-
-    def _log_results_written(
-        self, *, path: str, results: int, kind: TextSearchKind = "llm"
-    ) -> None:
+        landings = {paper.url for paper in papers}
+        records = [self._record_from_store(url) for url in ordered_urls if url not in landings]
+        path = self._result_writer.write_mixed_results(records, papers, request_id=request_id)
         log_event(
             self._logger,
             logging.DEBUG,
             "results_written",
-            kind=kind,
-            path=path,
-            results=results,
+            kind="search",
+            path=str(path),
+            results=len(records) + len(papers),
         )
+        return str(path)
 
-    def _log_branch_failure(
-        self, scope: str, exc: BaseException, *, kind: TextSearchKind = "llm"
-    ) -> None:
+    async def _admit_web_hits(self, hits: Iterable[_StagedKeyword]) -> list[NormalizedURL]:
+        """A duplicate can still contribute the first usable body for Fetch."""
+        ordered_urls: list[NormalizedURL] = []
+        seen: set[NormalizedURL] = set()
+        for staged in hits:
+            if staged.raw_content or staged.content:
+                await self._store.admit_candidate(
+                    staged.url,
+                    staged.abstract,
+                    raw_content=staged.raw_content,
+                    content=staged.content,
+                )
+            else:
+                self._store.admit(staged.url, staged.abstract)
+            if staged.url not in seen:
+                seen.add(staged.url)
+                ordered_urls.append(staged.url)
+            else:
+                log_event(
+                    self._logger,
+                    logging.DEBUG,
+                    "candidate_rejected",
+                    provider=staged.provider,
+                    url=target_url_for_log(str(staged.url)),
+                    reason="duplicate",
+                )
+        return ordered_urls
+
+    async def _collect_calls(
+        self, calls: Sequence[SearchCall]
+    ) -> tuple[WebBatch | PaperBatch, ...]:
+        """Observe defects immediately, then reduce successful batches in plan order."""
+        tasks: list[asyncio.Task[_CallOutcome]] = []
+        try:
+            for call in calls:
+                tasks.append(self._schedule_call(call))
+            for completed in asyncio.as_completed(tasks):
+                await completed
+        except BaseException:
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            cleanup = asyncio.gather(*tasks, return_exceptions=True)
+            while not cleanup.done():
+                # A second cancellation must not interrupt provider cleanup or replace the cause.
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+            raise
+
+        outcomes = (task.result() for task in tasks)
+        batches = tuple(outcome for outcome in outcomes if not isinstance(outcome, CallFailure))
+        if not batches:
+            raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed")
+        return batches
+
+    def _schedule_call(self, call: SearchCall) -> asyncio.Task[_CallOutcome]:
+        # Task creation and callback registration each capture the current context.
+        with search_invocation_context(call.key.family, call.key.alias, call.ordinal):
+            work = self._run_call(call)
+            try:
+                task = asyncio.create_task(work)
+            except BaseException:
+                work.close()
+                raise
+            task.add_done_callback(self._log_call_finished)
+            return task
+
+    def _log_call_finished(self, task: asyncio.Task[_CallOutcome]) -> None:
+        # A callback also covers a task cancelled before its coroutine first runs.
+        fields: dict[str, object] = {}
+        if task.cancelled():
+            outcome = "cancelled"
+        elif task.exception() is not None:
+            outcome = "failure"
+            fields["reason"] = "coordinator_error"
+        else:
+            result = task.result()
+            if isinstance(result, CallFailure):
+                outcome = "failure"
+                fields["reason"] = result.reason
+            else:
+                outcome = "success" if result.hits else "empty"
+                fields["results"] = len(result.hits)
         log_event(
             self._logger,
             logging.DEBUG,
-            f"{kind}_search_branch_failed",
-            scope=scope,
-            error_type=type(exc).__name__,
+            "search_call_finished",
+            exc_info=False,
+            outcome=outcome,
+            **fields,
+        )
+
+    async def _run_call(self, call: SearchCall) -> _CallOutcome:
+        """Stage one complete invocation without admission, enrichment, or publication."""
+        try:
+            if isinstance(call, AcademicCall):
+                papers = await run_academic_provider(
+                    call.provider,
+                    call.binding.query,
+                    call.binding.options,
+                    logger=self._logger,
+                    monotonic=self._monotonic,
+                )
+                return PaperBatch(call.key, call.ordinal, tuple(papers))
+            if isinstance(call, WebCall):
+                hits = await self._run_keyword_pipeline(
+                    call.provider, call.binding.query, call.binding.options
+                )
+                return WebBatch(call.key, call.ordinal, tuple(hits))
+            if isinstance(call, LLMCall):
+                records = await self._run_text_web_pipeline(
+                    call.invocation,
+                    call.question,
+                    generate=self._stages.llm_search_markdown,
+                    kind="llm",
+                )
+            else:
+                records = await self._run_text_web_pipeline(
+                    call.invocation,
+                    call.question,
+                    generate=self._stages.agent_search_markdown,
+                    kind="agent",
+                )
+        except ExecutionFailure as exc:
+            return CallFailure(call.key, call.ordinal, _search_failure_reason(exc))
+
+        # The Web parser has already normalized model URLs. Only API hits use redirect rules.
+        return WebBatch(
+            call.key,
+            call.ordinal,
+            tuple(_StagedKeyword(row.url, row.abstract, call.key.alias) for row in records),
         )
 
     async def _run_text_web_pipeline(
@@ -511,7 +309,7 @@ class SearchOrchestrator:
         prompt: str,
         *,
         generate: Callable[[TInvocation, str], Awaitable[str]],
-        kind: TextSearchKind,
+        kind: Literal["llm", "agent"],
     ) -> list[SearchRecord]:
         started = self._monotonic()
         log_event(
@@ -520,15 +318,11 @@ class SearchOrchestrator:
             "provider_started",
             provider=invocation.provider,
             stage=f"{kind}_search",
-            model=invocation.model,
+            model=invocation.diagnostic_model,
         )
         try:
             markdown = await generate(invocation, prompt)
-            records = parse_search_markdown(markdown)
-        except asyncio.CancelledError as exc:
-            self._log_text_provider_failure(invocation, f"{kind}_search", started, exc)
-            raise
-        except ExecutionFailure as exc:
+        except (asyncio.CancelledError, ExecutionFailure) as exc:
             self._log_text_provider_failure(invocation, f"{kind}_search", started, exc)
             raise
         except Exception as exc:
@@ -538,64 +332,25 @@ class SearchOrchestrator:
                 f"{'LLM' if kind == 'llm' else 'Agent'} search provider "
                 f"{invocation.provider} returned invalid data",
             ) from exc
+        try:
+            if not isinstance(markdown, str):
+                raise ParserFailure("Search response must be text")
+            records = parse_search_markdown(markdown)
+        except ParserFailure as exc:
+            self._log_text_provider_failure(invocation, f"{kind}_search", started, exc)
+            raise
         log_event(
             self._logger,
             logging.DEBUG,
             "provider_completed",
             provider=invocation.provider,
             stage=f"{kind}_search",
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             output_chars=len(markdown),
             results=len(records),
             elapsed_ms=elapsed_ms(self._monotonic, started),
         )
         return records
-
-    async def _run_text_paper_pipeline(
-        self,
-        invocation: TInvocation,
-        prompt: str,
-        *,
-        generate: Callable[[TInvocation, str], Awaitable[str]],
-        kind: TextSearchKind,
-    ) -> list[PaperSearchHit]:
-        started = self._monotonic()
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "provider_started",
-            provider=invocation.provider,
-            stage=f"{kind}_paper_search",
-            model=invocation.model,
-        )
-        try:
-            markdown = await generate(invocation, prompt)
-            hits = parse_paper_markdown(markdown, provider=invocation.provider, source_kind=kind)
-        except asyncio.CancelledError as exc:
-            self._log_text_provider_failure(invocation, f"{kind}_paper_search", started, exc)
-            raise
-        except ExecutionFailure as exc:
-            self._log_text_provider_failure(invocation, f"{kind}_paper_search", started, exc)
-            raise
-        except Exception as exc:
-            self._log_text_provider_failure(invocation, f"{kind}_paper_search", started, exc)
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                f"{'LLM' if kind == 'llm' else 'Agent'} paper search provider "
-                f"{invocation.provider} returned invalid data",
-            ) from exc
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "provider_completed",
-            provider=invocation.provider,
-            stage=f"{kind}_paper_search",
-            model=invocation.model,
-            output_chars=len(markdown),
-            results=len(hits),
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-        )
-        return hits
 
     def _log_text_provider_failure(
         self,
@@ -604,17 +359,20 @@ class SearchOrchestrator:
         started: float,
         exc: BaseException,
     ) -> None:
-        private = isinstance(invocation, LLMInvocation) and invocation.options_supplied
-        reason = "invalid_markdown" if isinstance(exc, ParserFailure) else safe_failure_reason(exc)
+        private = (
+            invocation.private
+            if isinstance(invocation, LLMInvocation)
+            else invocation.model_supplied
+        )
         log_event(
             self._logger,
             logging.DEBUG,
             "provider_failed",
             provider=invocation.provider,
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             stage=stage,
             error_type=type(exc).__name__,
-            reason=reason,
+            reason=_search_failure_reason(exc),
             elapsed_ms=elapsed_ms(self._monotonic, started),
             exc_info=False,
             **diagnostic_fields_from_failure(exc, private_options=private),
@@ -669,7 +427,7 @@ class SearchOrchestrator:
                 provider.name, "hit_staging", started, exc, private_options=private
             )
             raise
-        except Exception as exc:
+        except (_InvalidKeywordHit, InputFailure) as exc:
             self._log_provider_failure(
                 provider.name, "hit_staging", started, exc, private_options=private
             )
@@ -709,11 +467,11 @@ class SearchOrchestrator:
     ) -> _StagedKeyword | None:
         if not isinstance(hit, KeywordSearchHit):
             counts.reject("invalid_record")
-            raise TypeError("keyword hit has invalid type")
+            raise _InvalidKeywordHit("keyword hit has invalid type")
         for value in (hit.url, hit.title, hit.snippet, hit.raw_content, hit.content):
             if not isinstance(value, str):
                 counts.reject("invalid_record")
-                raise TypeError("keyword hit fields must be strings")
+                raise _InvalidKeywordHit("keyword hit fields must be strings")
 
         try:
             result_url = unwrap_search_result_url(hit.url)

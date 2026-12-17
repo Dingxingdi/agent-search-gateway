@@ -3,12 +3,14 @@
 import logging
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...provider_options import (
     OperationPolicy,
+    OptionError,
     PreparedOptions,
     compose_parameters,
     prepare_options,
@@ -17,6 +19,7 @@ from ...url_normalization import NormalizedURL
 from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..response import ResponseContext
+from ..search_inputs import BoundSearch, SearchInputs, distinct_goal, prefer_terms
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
@@ -33,6 +36,8 @@ from .common import (
     require_object,
     require_string,
 )
+
+_MAX_ORIGINAL_QUESTION_CHARS = 128
 
 
 def _error_diagnostics(payload: object) -> dict[str, object]:
@@ -126,6 +131,17 @@ class DeepSeekAdapter:
     )
     fetch_policy = OperationPolicy(protected=(("url",), ("urls",), *OUT_OF_BAND_ACTIONS))
 
+    @staticmethod
+    def bind_search(
+        inputs: SearchInputs, options: PreparedOptions | None, policy: OperationPolicy | None
+    ) -> BoundSearch | None:
+        if options is None:
+            raise OptionError("Missing DeepSeek search options")
+        goal = distinct_goal(inputs)
+        if goal is not None and len(goal) <= _MAX_ORIGINAL_QUESTION_CHARS:
+            options = replace(options, goal=goal, private=True)
+        return prefer_terms(inputs, options, policy)
+
     def __init__(
         self,
         *,
@@ -151,12 +167,15 @@ class DeepSeekAdapter:
             raise failure(
                 self.name, "search", "query must contain 1 to 128 characters and be nonblank"
             )
+        core = {"query": query}
+        if options.goal is not None:
+            core["ori_question"] = options.goal
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/tools/search"),
             stage="search",
             headers=self._headers,
-            json_body=compose_parameters({"query": query}, options.values),
+            json_body=compose_parameters(core, options.values),
             private_options=options.private,
             response_diagnostics=lambda response: _search_response_diagnostics(response, self.name),
             preview_bodies=False,

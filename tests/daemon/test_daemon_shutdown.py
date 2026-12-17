@@ -9,14 +9,13 @@ from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
     ErrorResponse,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    PaperSearchRequest,
+    SearchEntry,
+    SearchRequest,
     ShutdownRequest,
     SuccessResponse,
 )
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import send_request
+from agent_search_gateway.protocol import encode_request, parse_response_frame, send_request
 from agent_search_gateway.provider_options import OptionsMap
 from agent_search_gateway.runtime import OptionPrivacy
 from tests.runtime.conftest import configured_capacity
@@ -28,57 +27,19 @@ class _SlowSearch:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.cancelled = asyncio.Event()
+        self.calls = 0
+        self.finished = asyncio.Event()
 
-    async def keyword_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
+    async def search(self, request: SearchRequest, *, request_id: str) -> str:
+        self.calls += 1
         self.entered.set()
         try:
             await self.release.wait()
         except asyncio.CancelledError:
             self.cancelled.set()
             raise
-        return f"keyword:{query}"
-
-    async def llm_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: str = "web",
-        provider: str | None = None,
-        model: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        return f"llm:{prompt}"
-
-    async def agent_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: str = "web",
-        provider: str | None = None,
-        model: str | None = None,
-    ) -> str:
-        return f"agent:{prompt}"
-
-
-class _Paper:
-    async def paper_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str:
-        return f"paper:{query}"
+        self.finished.set()
+        return "done"
 
 
 class _Fetch:
@@ -93,7 +54,6 @@ class _Runtime:
 
     def __init__(self) -> None:
         self.search_orchestrator = _SlowSearch()
-        self.paper_search_orchestrator = _Paper()
         self.fetch_orchestrator = _Fetch()
         self.close_calls = 0
 
@@ -107,7 +67,7 @@ async def _wait_until_shutting_down(daemon: ForegroundDaemon) -> None:
 
 
 async def test_shutdown_rejects_new_work_waits_or_cancels_active_requests_and_cleans_up(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths(
         config_file=tmp_path / "g.toml",
@@ -119,28 +79,93 @@ async def test_shutdown_rejects_new_work_waits_or_cancels_active_requests_and_cl
     daemon_task = asyncio.create_task(daemon.start())
     await daemon.ready.wait()
 
-    slow = asyncio.create_task(send_request(paths.socket_file, KeywordSearchRequest("slow")))
+    slow = asyncio.create_task(send_request(paths.socket_file, SearchRequest(("slow",))))
     await runtime.search_orchestrator.entered.wait()
     shutdown_one = asyncio.create_task(send_request(paths.socket_file, ShutdownRequest()))
     await _wait_until_shutting_down(daemon)
 
     rejected = await send_request(
-        paths.socket_file, LLMSearchRequest("new", options={"unknown": {}})
+        paths.socket_file,
+        SearchRequest(question="new", providers={"llm:unknown": (SearchEntry(),)}),
     )
     assert rejected == ErrorResponse(
         ErrorCode.DAEMON_SHUTTING_DOWN,
         "Daemon is shutting down",
     )
+    # Ensure both requests reach the listener before the drain can close it.
+    second_started = asyncio.Event()
+    begin_shutdown = daemon._begin_shutdown
+
+    async def observe_second_shutdown() -> asyncio.Task[None]:
+        task = await begin_shutdown()
+        second_started.set()
+        return task
+
+    monkeypatch.setattr(daemon, "_begin_shutdown", observe_second_shutdown)
     shutdown_two = asyncio.create_task(send_request(paths.socket_file, ShutdownRequest()))
+    await asyncio.wait_for(second_started.wait(), timeout=2)
     runtime.search_orchestrator.release.set()
 
-    assert await slow == SuccessResponse("keyword:slow")
+    assert await slow == SuccessResponse("done")
     assert await shutdown_one == SuccessResponse("Daemon stopped.")
     assert await shutdown_two == SuccessResponse("Daemon stopped.")
     await daemon_task
     assert not runtime.search_orchestrator.cancelled.is_set()
     assert runtime.close_calls == 1
     assert not paths.socket_file.exists()
+
+
+async def test_shutdown_drains_request_without_waiting_for_persistent_socket(
+    tmp_path: Path,
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _Runtime()
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    task = asyncio.create_task(daemon.start())
+    async with asyncio.timeout(3):
+        await daemon.ready.wait()
+        reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+        try:
+            writer.write(encode_request(SearchRequest(question="one")))
+            await writer.drain()
+            await runtime.search_orchestrator.entered.wait()
+            stop = asyncio.create_task(send_request(paths.socket_file, ShutdownRequest()))
+            await _wait_until_shutting_down(daemon)
+            runtime.search_orchestrator.release.set()
+            assert parse_response_frame(await reader.readline()) == SuccessResponse("done")
+            assert await stop == SuccessResponse("Daemon stopped.")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await daemon.stop_for_test()
+            await task
+    assert runtime.close_calls == 1
+
+
+async def test_disconnect_does_not_cancel_or_replay_search(tmp_path: Path) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _Runtime()
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    task = asyncio.create_task(daemon.start())
+    search = runtime.search_orchestrator
+    try:
+        async with asyncio.timeout(3):
+            await daemon.ready.wait()
+            _, writer = await asyncio.open_unix_connection(paths.socket_file)
+            writer.write(encode_request(SearchRequest(question="once")))
+            await writer.drain()
+            await search.entered.wait()
+            writer.close()
+            await writer.wait_closed()
+            search.release.set()
+            await search.finished.wait()
+    finally:
+        search.release.set()
+        await daemon.stop_for_test()
+        await task
+    assert search.calls == 1 and not search.cancelled.is_set()
+    assert not daemon._active_workflows and not daemon._request_ids._active
+    assert runtime.close_calls == 1
 
 
 async def test_shutdown_timeout_cancels_active_requests_and_cleans_up(
@@ -170,7 +195,10 @@ async def test_shutdown_timeout_cancels_active_requests_and_cleans_up(
     timeout_task = asyncio.create_task(timeout_daemon.start())
     await timeout_daemon.ready.wait()
     cancelled_client = asyncio.create_task(
-        send_request(timeout_paths.socket_file, KeywordSearchRequest("slow", options={"p": {}}))
+        send_request(
+            timeout_paths.socket_file,
+            SearchRequest(("slow",), providers={"web:p": (SearchEntry(extra_body={}),)}),
+        )
     )
     await timeout_runtime.search_orchestrator.entered.wait()
     timeout_shutdown = asyncio.create_task(
@@ -222,7 +250,14 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
     close = runtime.aclose
     snapshots: list[tuple[int, int, int, bool]] = []
 
+    released: list[bool] = []
+
     async def observe_close() -> None:
+        released.append(
+            not daemon._active_workflows
+            and not daemon._request_ids._active
+            and not runtime.store._locks._entries
+        )
         # The daemon catches close errors. Check this snapshot after shutdown.
         snapshots.append(
             (
@@ -242,7 +277,12 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
     async with asyncio.timeout(5):
         daemon_task = asyncio.create_task(daemon.start())
         await daemon.ready.wait()
-        search = asyncio.create_task(send_request(paths.socket_file, PaperSearchRequest("papers")))
+        search = asyncio.create_task(
+            send_request(
+                paths.socket_file,
+                SearchRequest(("papers",), providers={"academic:openalex": (SearchEntry(),)}),
+            )
+        )
         try:
             await entered.wait()
             assert capacity.in_use == len(inflight) == 2
@@ -252,6 +292,7 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
             await daemon_task
     assert response == SuccessResponse("Daemon stopped.")
     assert isinstance(results[0], ProtocolFailure)
+    assert released == [True]
     assert snapshots == [(2, 0, 0, False)]
     assert clients and all(client.is_closed for client in clients)
     assert not paths.socket_file.exists()

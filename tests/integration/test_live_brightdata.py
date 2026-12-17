@@ -48,6 +48,7 @@ from tests.integration.test_live_deepseek import (
     _Rejected,
     _unique_object,
 )
+from tests.integration.test_live_langsearch import _search_argv
 from tests.integration.test_live_zenrows_decodo import _private_daemon, _timed_out
 from tests.runtime.conftest import only_member
 from tests.runtime.test_new_web_runtime_assembly import _config
@@ -266,7 +267,7 @@ class _Probe:
             not path.is_absolute()
             or stdout != f"{path}\n"
             or path.parent != directory
-            or not re.fullmatch(r"keyword-[0-9a-f]{8}\.jsonl", path.name)
+            or not re.fullmatch(r"search-[0-9a-f]{8}\.jsonl", path.name)
             or path.is_symlink()
         ):
             raise _Rejected("result_path_mismatch")
@@ -275,7 +276,11 @@ class _Probe:
             with path.open(encoding="utf-8", newline="\n") as results:
                 for line in results:
                     row = json.loads(line, object_pairs_hook=_unique_object)
-                    if not isinstance(row, dict) or set(row) != {"url", "abstract"}:
+                    if (
+                        not isinstance(row, dict)
+                        or set(row) != {"type", "url", "abstract"}
+                        or row["type"] != "web"
+                    ):
                         raise ValueError
                     url = normalize_url(row["url"])
                     record = store.get(url)
@@ -327,7 +332,6 @@ def _resolved(stage: str, source: Mapping[str, object], env: Mapping[str, str]) 
         "enable_fetch": stage == "fetch",
     }
     raw = _config({"brightdata": selected, "fetch_order": ["brightdata"]})
-    raw.pop("search_llm")
     llms = raw["llm_providers"]
     if isinstance(llms, dict):
         llms.pop("secondary")
@@ -400,9 +404,9 @@ async def _run_case(
             async with asyncio.timeout_at(deadline - 5):
                 with ExitStack() as observers:
                     probe.observe_adapter(runtime, observers)
-                    argv = ["keyword-search", _QUERY, "--provider", "brightdata"]
+                    argv = _search_argv("web:brightdata", _QUERY)
                     if stage == "fetch":
-                        argv = ["url-fetch", _TARGET]
+                        argv = ["fetch", _TARGET]
                         for name in ("judge", "safety"):
                             observers.enter_context(
                                 patch.object(

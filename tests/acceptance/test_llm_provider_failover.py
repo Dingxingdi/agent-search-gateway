@@ -39,7 +39,20 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _metadata,
 )
 from tests.doctor._support import environment_name, write_valid_config
-from tests.support.agent_search import paper_markdown, web_markdown
+from tests.support.agent_search import web_markdown
+from tests.support.unified_search import (
+    LATE_LAST,
+    PAPER,
+    PAPER_ROW,
+    UNION,
+    A,
+    B,
+    C,
+    D,
+    cli,
+    frame,
+    unified_gateway,
+)
 
 _STAGES = ("judge", "content_clean", "safety", "focus_summary")
 _RAW = "<article>Offline raw body sentinel</article>"
@@ -171,7 +184,7 @@ async def test_mixed_protocol_fetch_runs_four_stages(paths: RuntimePaths) -> Non
     ) as runtime:
         await _keyword(paths, "firecrawl")
         _assert_no_cached_body(runtime)
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET, "topic"]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET, "topic"]) == (
             0,
             "Focused summary\n",
             "",
@@ -208,7 +221,7 @@ async def test_mixed_protocol_fetch_runs_four_stages(paths: RuntimePaths) -> Non
             "model": "focus_summary",
             "messages": list(focus_summary_messages(_CLEAN, "topic")),
         }
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _CLEAN + "\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
         assert len(calls) == 6
 
 
@@ -267,7 +280,7 @@ async def test_native_nested_llm_provider_failover_refits_original_page(
         paths, httpx.MockTransport(respond), web=("firecrawl",), overrides=overrides, environ=_ENV
     ) as runtime:
         await _keyword(paths, "firecrawl")
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _CLEAN + "\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
         row = runtime.store.get(normalize_url(_TARGET))
         assert row is not None and (row.status, row.raw_content, row.content) == (
             URLStatus.READY,
@@ -328,7 +341,7 @@ async def test_fresh_fetch_completes_after_nested_llm_provider_failover(
         await _keyword(paths, "firecrawl")
         _assert_no_cached_body(runtime)
         assert [str(r.url) for r in calls] == [_SEARCH]
-        argv = ["url-fetch", _TARGET]
+        argv = ["fetch", _TARGET]
         assert await _filtering_cli(paths, argv) == (0, _CLEAN + "\n", "")
         row = runtime.store.get(normalize_url(_TARGET))
         assert row is not None and (row.status, row.raw_content, row.content) == (
@@ -372,23 +385,23 @@ _NATIVE_SEARCH_TOOLS = {
 
 
 @pytest.mark.parametrize("endpoint", ["responses", "messages", "interactions"])
-@pytest.mark.parametrize("scope", ["web", "paper"])
-async def test_mixed_protocol_search_respects_scope_and_filters(
-    paths: RuntimePaths, endpoint: str, scope: str
+@pytest.mark.parametrize("with_academic", [False, True])
+async def test_mixed_protocol_search_selects_models_and_native_tools(
+    paths: RuntimePaths, endpoint: str, with_academic: bool
 ) -> None:
     tools = _NATIVE_SEARCH_TOOLS[endpoint]
     pools = _stage_pools(endpoint)
     pools["judge"] = {
         "providers": [_invocation("primary", "judge", endpoint=endpoint, tools=tools)]
     }
+    default_options = {"max_tokens": 64} if endpoint == "messages" else {}
     overrides = {
-        "llm_providers": {"primary": _alias("primary", endpoint=endpoint), "chat": _alias("chat")},
-        "search_llm": {
-            "providers": [
-                _invocation("primary", "lookup", endpoint=endpoint, tools=tools),
-                _invocation("chat", "lookup"),
-                _invocation("primary", "plain", endpoint=endpoint),
-            ]
+        "llm_providers": {
+            "primary": {
+                **_alias("primary", endpoint=endpoint),
+                "search": {"model": "plain", "extra_body": default_options},
+            },
+            "chat": {**_alias("chat"), "search": {"model": "lookup"}},
         },
         "fetch_llm": pools,
         "oa_resolvers": {
@@ -400,8 +413,19 @@ async def test_mixed_protocol_search_respects_scope_and_filters(
     }
     calls: list[tuple[str, str]] = []
     resolved: list[str] = []
+    queries: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "crossref.test":
+            assert request.method == "GET" and request.url.path == "/works"
+            query = request.url.params["query"]
+            queries.append(query)
+            titles = {"find studies": ["beta", "alpha"], "find followup": ["gamma"]}[query]
+            items = [
+                {"DOI": f"10.1000/{title}", "title": [title], "URL": f"https://papers.test/{title}"}
+                for title in titles
+            ]
+            return httpx.Response(200, json={"message": {"items": items}})
         if request.url.host == "oa.test":
             assert request.method == "GET"
             doi = request.url.path.removeprefix("/")
@@ -421,7 +445,11 @@ async def test_mixed_protocol_search_respects_scope_and_filters(
         payload = json.loads(request.content)
         model = payload["model"]
         _assert_wire(request, endpoint if alias == "primary" else "chat_completions", alias, model)
-        assert ("## Paper" if scope == "paper" else "## Result") in request.content.decode()
+        assert "## Result" in request.content.decode()
+        assert "## Paper" not in request.content.decode()
+        assert question in request.content.decode()
+        if endpoint == "messages" and alias == "primary":
+            assert payload["max_tokens"] == 64
         if alias == "primary" and model == "lookup":
             assert payload["tools"] == tools
         else:
@@ -429,49 +457,61 @@ async def test_mixed_protocol_search_respects_scope_and_filters(
         calls.append((alias, model))
         label = f"{alias}-{model}"
         url = f"https://result.test/{label}"
-        markdown = (
-            web_markdown(url, label)
-            if scope == "web"
-            else paper_markdown(url, doi=f"10.1000/{label}", title=label)
-        )
-        return _wire_reply(request, markdown)
+        return _wire_reply(request, web_markdown(url, label))
 
     async with _gateway(
         paths,
         httpx.MockTransport(respond),
+        academic={
+            "crossref": {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]}
+        },
         overrides=overrides,
         environ={**_ENV, "OA_EMAIL": "test@example.org"},
     ):
-        base = ["llm-search", "find studies", "--scope", scope]
-        for flags, expected in [
-            (["--model", "lookup"], [("primary", "lookup"), ("chat", "lookup")]),
-            (["--provider", "primary", "--model", "plain"], [("primary", "plain")]),
+        lookup: dict[str, object] = {
+            "llm:primary": [{"model": "lookup", "extra_body": {"tools": tools}}],
+            "llm:chat": [{"model": "lookup"}],
+        }
+        plain: dict[str, object] = {"llm:primary": [{"model": "plain"}]}
+        for selection, expected, query, titles in [
+            (lookup, [("primary", "lookup"), ("chat", "lookup")], "studies", ["beta", "alpha"]),
+            (plain, [("primary", "plain")], "followup", ["gamma"]),
         ]:
             calls.clear()
             resolved.clear()
-            path = _successful_path(await _filtering_cli(paths, [*base, *flags]))
+            queries.clear()
+            providers: dict[str, object] = dict(selection)
+            if with_academic:
+                providers["academic:crossref"] = [{}]
+            question = f"find {query}"
+            argv = ["search", "--question", question]
+            path = _successful_path(
+                await _filtering_cli(paths, [*argv, "--providers", json.dumps(providers)])
+            )
             assert sorted(calls) == sorted(expected)
             rows = [json.loads(line) for line in path.read_text().splitlines()]
             labels = [f"{alias}-{model}" for alias, model in expected]
-            if scope == "web":
-                assert rows == [
-                    {"url": f"https://result.test/{label}", "abstract": label} for label in labels
-                ]
-                assert not resolved
-            else:
-                assert sorted(resolved) == sorted(f"10.1000/{label}" for label in labels)
-                assert [row["title"] for row in rows] == sorted(labels)
-                for row in rows:
-                    label = row["title"]
-                    alias = label.split("-")[0]
-                    doi = f"10.1000/{label}"
-                    assert "type" not in row
-                    assert row["sources"] == [f"llm:{alias}"]
-                    assert row["url"] == f"https://result.test/{label}"
-                    assert row["identifiers"]["doi"] == doi
-                    assert row["pdf_url"] == f"https://oa.test/{doi}.pdf"
-                    assert row["is_open_access"] is True
-                    assert (row["oa_status"], row["license"]) == ("green", "cc-by")
+            assert rows[: len(labels)] == [
+                {"type": "web", "url": f"https://result.test/{label}", "abstract": label}
+                for label in labels
+            ]
+            papers = rows[len(labels) :]
+            assert queries == ([question] if with_academic else [])
+            if not with_academic:
+                assert not resolved and not papers
+                continue
+            assert sorted(resolved) == sorted(f"10.1000/{title}" for title in titles)
+            assert [row["title"] for row in papers] == titles
+            for row in papers:
+                title = row["title"]
+                doi = f"10.1000/{title}"
+                assert row["type"] == "paper"
+                assert row["sources"] == ["crossref"]
+                assert row["url"] == f"https://papers.test/{title}"
+                assert row["identifiers"]["doi"] == doi
+                assert row["pdf_url"] == f"https://oa.test/{doi}.pdf"
+                assert row["is_open_access"] is True
+                assert (row["oa_status"], row["license"]) == ("green", "cc-by")
 
 
 @pytest.mark.parametrize(
@@ -488,30 +528,22 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
 ) -> None:
     # A fixed native option cannot fit even after truncating the user prompt.
     oversized = "private-preflight-value" * 400
-    search_invocation = (
-        _invocation("primary", native_model, generation_config={"padding": oversized})
-        if native_model == "oversized"
-        else _invocation("primary", native_model)
-    )
+    search_default: dict[str, object] = {"model": native_model}
+    if native_model == "oversized":
+        search_default["extra_body"] = {"generation_config": {"padding": oversized}}
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     overrides = {
         "llm_providers": {
-            "primary": _alias("primary", endpoint="interactions"),
-            "chat": _alias("chat"),
+            "primary": {**_alias("primary", endpoint="interactions"), "search": search_default},
+            "chat": {**_alias("chat"), "search": {"model": "valid"}},
         },
         "fetch_llm": _stage_pools(),
-        "search_llm": {
-            "providers": [
-                search_invocation,
-                _invocation("chat", "valid"),
-            ]
-        },
         "retry": _RETRY,
         "input_limits": {"llm_request_body_bytes": 4096},
     }
     calls: list[str] = []
     private_text = "private malformed result"
-    expected = {"url": "https://example.test/web", "abstract": "Agent result"}
+    expected = {"type": "web", "url": "https://example.test/web", "abstract": "Agent result"}
 
     fail_chat = False
     partial_calls = ["malformed", "valid"] if native_model == "malformed" else ["valid"]
@@ -527,7 +559,7 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
 
     async with _gateway(paths, httpx.MockTransport(respond), overrides=overrides, environ=_ENV):
         if frontend == "cli":
-            base = ["llm-search", "find", "--scope", "web"]
+            base = ["search", "--question", "find"]
             path = _successful_path(await _filtering_cli(paths, base))
             assert json.loads(path.read_text()) == expected
             assert sorted(calls) == partial_calls
@@ -537,7 +569,7 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
             assert (code, stdout, error) == (
                 1,
                 "",
-                "All LLM web search provider pipelines failed\n",
+                "All search providers failed\n",
             )
         else:
             pytest.importorskip("mcp")
@@ -548,13 +580,13 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
             from tests.mcp.test_stdio import _text
 
             async with Client(create_server(GatewayAdapter(paths)), cache=None) as client:
-                arguments = {"prompt": "find", "scope": "web"}
-                success = await client.call_tool("llm_search", arguments)
+                arguments = {"question": "find"}
+                success = await client.call_tool("search", arguments)
                 assert json.loads(_text(success)) == expected
                 assert sorted(calls) == partial_calls
                 fail_chat = True
                 before = set(paths.results_dir.iterdir())
-                failure = await client.call_tool("llm_search", arguments)
+                failure = await client.call_tool("search", arguments)
                 error = _text(failure, error=True)
                 assert error == (
                     f"{ErrorCode.ALL_PROVIDERS_FAILED.value}: "
@@ -612,10 +644,12 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
 
     overrides = {
         "llm_providers": {
-            "primary": _alias("primary", endpoint=endpoint, max_concurrency=1),
+            "primary": {
+                **_alias("primary", endpoint=endpoint, max_concurrency=1),
+                "search": {"model": "lookup"},
+            },
             "backup": _alias("backup"),
         },
-        "search_llm": {"providers": [_invocation("primary", "lookup")]},
         "fetch_llm": {
             "judge": {"providers": [_invocation("primary", "strict")]},
             "safety": {"providers": [_invocation("backup", "safety")]},
@@ -625,23 +659,25 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
     async with _gateway(
         paths, httpx.MockTransport(respond), web=("firecrawl",), overrides=overrides, environ=_ENV
     ) as runtime:
-        _successful_path(await _filtering_cli(paths, ["keyword-search", "articles"]))
+        _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
         search = asyncio.create_task(
-            _filtering_cli(paths, ["llm-search", "find", "--scope", "web"])
+            _filtering_cli(
+                paths, ["search", "--question", "find", "--providers", '{"llm:primary":[{}]}']
+            )
         )
         try:
             await asyncio.wait_for(entered.wait(), 2)
             primary = runtime.llm_clients["primary"]
             assert isinstance(primary, PooledLLMClient)
             assert await primary.try_reserve() is None
-            assert await _filtering_cli(paths, ["url-fetch", first]) == (0, "Article\n", "")
+            assert await _filtering_cli(paths, ["fetch", first]) == (0, "Article\n", "")
             assert models == ["lookup", "general", "safety"]
         finally:
             release.set()
             outcome = await search
         path = _successful_path(outcome)
         assert json.loads(path.read_text())["abstract"] == "Agent result"
-        assert await _filtering_cli(paths, ["url-fetch", second]) == (0, "Article\n", "")
+        assert await _filtering_cli(paths, ["fetch", second]) == (0, "Article\n", "")
         assert models == ["lookup", "general", "safety", "strict", "safety"]
 
 
@@ -721,7 +757,7 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         environ=_ENV,
     ) as runtime:
         await _keyword(paths, "firecrawl")
-        argv = ["url-fetch", _TARGET]
+        argv = ["fetch", _TARGET]
         if stage == "judge":
             outcome = (0, "Replacement page\n", "")
             expected = ["firecrawl", "strict", "refuser", "jina", "strict", "safety"]
@@ -737,6 +773,84 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         if malformed_first:
             expected.insert(expected.index("strict"), "strict")
         assert calls == expected
+
+
+@pytest.mark.parametrize("search_first", [False, True], ids=["direct", "after-search"])
+async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
+    paths: RuntimePaths, search_first: bool
+) -> None:
+    pools = _stage_pools()
+    pools["providers"] = [_invocation("backup", "alternate")]
+    overrides = {
+        "llm_providers": {"primary": _alias("primary"), "backup": _alias("backup")},
+        "fetch_llm": pools,
+    }
+    calls: list[str] = []
+    web_available_during: list[str] = []
+    recovering = False
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == _SEARCH:
+            calls.append("search")
+            return _metadata()
+        if str(request.url) == _SCRAPE:
+            calls.append("firecrawl")
+            return _scraped()
+        if request.url.host == "tavily.test":
+            calls.append("tavily")
+            return httpx.Response(503)
+        payload = json.loads(request.content)
+        model = payload["model"]
+        calls.append(model)
+        if not recovering:
+            _assert_wire(
+                request, "chat_completions", "primary" if model == "judge" else "backup", model
+            )
+            assert payload["messages"][-1]["content"].endswith(_RAW)
+            # The sole Web lease must already be free during both Judge attempts.
+            reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+            assert reservation is not None
+            await reservation.release()
+            web_available_during.append(model)
+            return _completion(request, '{"ok":"invalid"}')
+        return _completion(request)
+
+    credential = {
+        "api_url": "https://firecrawl.test",
+        "api_key_env": "TEST_KEY",
+        "max_concurrency": 1,
+    }
+    async with _gateway(
+        paths,
+        httpx.MockTransport(respond),
+        web=("firecrawl", "tavily"),
+        web_options={"firecrawl": {"credentials": [credential]}},
+        fetch_order=["firecrawl", "tavily"],
+        overrides=overrides,
+        environ=_ENV,
+    ) as runtime:
+        assert [p.name for p in runtime.web_fetch_providers] == ["firecrawl", "tavily"]
+        if search_first:
+            await _keyword(paths, "firecrawl")
+        expected = ["search"] if search_first else []
+        assert calls == expected
+        response = await send_request(paths.socket_file, URLFetchRequest(_TARGET, None))
+        assert response == ErrorResponse(
+            ErrorCode.LLM_STAGE_FAILED, "LLM decision response requires boolean ok"
+        )
+        assert web_available_during == ["judge", "alternate"]
+        expected.extend(["firecrawl", "judge", "alternate"])
+        assert calls == expected
+        pending = runtime.store.get(normalize_url(_TARGET))
+        assert pending is not None and pending.status is URLStatus.NEED_FETCH
+        assert pending.raw_content == pending.content == ""
+
+        recovering = True
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
+        assert calls == [*expected, "firecrawl", "judge", "content_clean", "safety"]
+        ready = runtime.store.get(normalize_url(_TARGET))
+        assert ready is not None and ready.status is URLStatus.READY
+        assert (ready.raw_content, ready.content) == (_RAW, _CLEAN)
 
 
 @pytest.mark.parametrize(
@@ -884,10 +998,10 @@ async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
             await lease.release()
 
         healthy = True
-        argv = ["url-fetch", _TARGET, *([focus] if focus else [])]
+        argv = ["fetch", _TARGET, *([focus] if focus else [])]
         expected = "Focused summary" if focus else _CLEAN
         assert await _filtering_cli(paths, argv) == (0, expected + "\n", "")
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _CLEAN + "\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
         assert calls == [*before, stage, "alternate", *resume]
         ready = runtime.store.get(normalize_url(_TARGET))
         assert ready is not None and (ready.status, ready.raw_content, ready.content) == (
@@ -909,19 +1023,24 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
     finished = {label: asyncio.Event() for label in labels}
     calls: list[tuple[str, str, str]] = []
     fetch_calls: list[str] = []
-    search_rows = [
-        _invocation("primary", "lookup", metadata={"variant": "one"}),
-        _invocation("primary", "lookup", metadata={"variant": "two"}),
-        _invocation("primary", "other", metadata={"variant": "other"}),
-        _invocation("backup", "lookup", metadata={"variant": "failed"}),
+    primary_entries = [
+        {"model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
+        {"model": "lookup", "extra_body": {"metadata": {"variant": "two"}}},
+        {"model": "other", "extra_body": {"metadata": {"variant": "other"}}},
     ]
+    providers = {
+        "llm:primary": primary_entries,
+        "llm:backup": [{"model": "lookup", "extra_body": {"metadata": {"variant": "failed"}}}],
+    }
     overrides = {
         "llm_providers": {
-            "primary": _alias("primary", endpoint=endpoint),
-            "backup": _alias("backup"),
+            "primary": {
+                **_alias("primary", endpoint=endpoint),
+                "search": {"model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
+            },
+            "backup": {**_alias("backup"), "search": {"model": "lookup"}},
             "fetchonly": _alias("fetchonly"),
         },
-        "search_llm": {"providers": search_rows},
         "fetch_llm": {
             "providers": [
                 _invocation("primary", "lookup"),
@@ -957,8 +1076,8 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
     async with _gateway(
         paths, httpx.MockTransport(respond), web=("firecrawl",), overrides=overrides, environ=_ENV
     ):
-        base = ["llm-search", "find", "--scope", "web"]
-        search = asyncio.create_task(_filtering_cli(paths, base))
+        base = ["search", "--question", "find", "--providers"]
+        search = asyncio.create_task(_filtering_cli(paths, [*base, json.dumps(providers)]))
         try:
             await asyncio.wait_for(entered.wait(), 2)
             for label in reversed(labels):
@@ -979,20 +1098,21 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
         )
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         assert rows == [
-            {"url": f"https://result.test/{label}", "abstract": label} for label in labels[:3]
+            {"type": "web", "url": f"https://result.test/{label}", "abstract": label}
+            for label in labels[:3]
         ]
         assert not fetch_calls
 
-        _successful_path(await _filtering_cli(paths, ["keyword-search", "articles"]))
-        assert await _filtering_cli(paths, ["url-fetch", urls[0]]) == (0, "Page\n", "")
+        _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
+        assert await _filtering_cli(paths, ["fetch", urls[0]]) == (0, "Page\n", "")
         assert calls[4:] == [("primary", "lookup", "fetch"), ("fetchonly", "safety", "fetch")]
         filtered = _successful_path(
-            await _filtering_cli(paths, [*base, "--provider", "primary", "--model", "lookup"])
+            await _filtering_cli(paths, [*base, json.dumps({"llm:primary": primary_entries[:2]})])
         )
         assert sorted(calls[6:]) == [("primary", "lookup", "one"), ("primary", "lookup", "two")]
         assert [json.loads(line) for line in filtered.read_text().splitlines()] == rows[:2]
         assert fetch_calls == urls[:1]
-        assert await _filtering_cli(paths, ["url-fetch", urls[1]]) == (0, "Page\n", "")
+        assert await _filtering_cli(paths, ["fetch", urls[1]]) == (0, "Page\n", "")
         assert calls[8:] == [("backup", "lookup", "fetch"), ("fetchonly", "safety", "fetch")]
         assert fetch_calls == urls
 
@@ -1041,7 +1161,7 @@ async def test_cancelled_fetch_joins_both_observers_and_releases_active_lease(
     async with _gateway(
         paths, httpx.MockTransport(respond), web=("tavily",), overrides=overrides, environ=_ENV
     ) as runtime:
-        _successful_path(await _filtering_cli(paths, ["keyword-search", "articles"]))
+        _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
         backup = runtime.llm_clients["backup"]
         assert isinstance(backup, PooledLLMClient)
         held = await backup.try_reserve()
@@ -1082,7 +1202,7 @@ async def test_cancelled_fetch_joins_both_observers_and_releases_active_lease(
         for url in urls:
             row = runtime.store.get(normalize_url(url))
             assert row is not None and (row.status, row.raw_content) == (URLStatus.NEED_JUDGE, _RAW)
-            assert await _filtering_cli(paths, ["url-fetch", url]) == (0, _CLEAN + "\n", "")
+            assert await _filtering_cli(paths, ["fetch", url]) == (0, _CLEAN + "\n", "")
         assert calls == [
             "judge",
             "judge",
@@ -1098,11 +1218,13 @@ async def test_interleaved_judge_logs_identify_each_request_and_hide_payloads(
     paths: RuntimePaths,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    query_sentinel = "private-query"
+    userinfo_sentinel = "private-userinfo"
     urls = [
         str(
-            httpx.URL(f"https://article.test/{i}", params={"token": "private-query"}).copy_with(
+            httpx.URL(f"https://article.test/{i}", params={"token": query_sentinel}).copy_with(
                 username="reader",
-                password="private-userinfo",
+                password=userinfo_sentinel,
             )
         )
         for i in (1, 2)
@@ -1161,11 +1283,11 @@ async def test_interleaved_judge_logs_identify_each_request_and_hide_payloads(
             overrides=overrides,
             environ=_ENV,
         ):
-            _successful_path(await _filtering_cli(paths, ["keyword-search", "articles"]))
-            first = asyncio.create_task(_filtering_cli(paths, ["url-fetch", urls[0]]))
+            _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
+            first = asyncio.create_task(_filtering_cli(paths, ["fetch", urls[0]]))
             try:
                 await asyncio.wait_for(entered.wait(), 2)
-                failed = await _filtering_cli(paths, ["url-fetch", urls[1]])
+                failed = await _filtering_cli(paths, ["fetch", urls[1]])
                 assert failed == (1, "", "backup/llm: HTTP status 401\n")
             finally:
                 release.set()
@@ -1179,8 +1301,8 @@ async def test_interleaved_judge_logs_identify_each_request_and_hide_payloads(
     formatted = stream.getvalue()
     for private in (
         *_ENV.values(),
-        "private-userinfo",
-        "private-query",
+        userinfo_sentinel,
+        query_sentinel,
         _RAW,
         "Decide whether the supplied text",
         "private-extra-body",
@@ -1300,8 +1422,7 @@ api_endpoint = "chat_completions"
 api_url = "https://searchonly.test"
 api_key_env = "MEMBER_1"
 
-[[search_llm.providers]]
-provider = "searchonly"
+[llm_providers.searchonly.search]
 model = "lookup"
 
 [web_providers.firecrawl]
@@ -1346,17 +1467,52 @@ api_key_env = "MEMBER_1"
     ) as runtime:
         assert set(runtime.llm_clients) == {"primary", "searchonly"}
         await _keyword(paths, "firecrawl")
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET, "topic"]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET, "topic"]) == (
             0,
             "Focused summary\n",
             "",
         )
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _CLEAN + "\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
         lookup = _successful_path(
-            await _filtering_cli(paths, ["llm-search", "find", "--scope", "web"])
+            await _filtering_cli(
+                paths, ["search", "--question", "find", "--providers", '{"llm:searchonly":[{}]}']
+            )
         )
-        assert json.loads(lookup.read_text())["abstract"] == "Agent result"
+        assert json.loads(lookup.read_text()) == {
+            "type": "web",
+            "url": "https://example.test/web",
+            "abstract": "Agent result",
+        }
     hosts = ["llm.example.test", "llm-two.test"] * 2
     models = ["test-model"] * 4 if public else list(_STAGES)
     assert calls == [*zip(hosts, models, strict=True), ("searchonly.test", "lookup")]
     assert paths.config_file.read_text() == document
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+async def test_two_invocations_share_one_member_and_wait_for_rejection(slots: int) -> None:
+    async with unified_gateway(slots=slots) as scenario:
+        search = frame(scenario.paths, "search", scenario.request)
+        order = ("core", "first", "helper", "small", "late", "openalex", "large")
+        result = await scenario.collect(search, order)
+        scenario.check_result(result, UNION)
+        await scenario.check_fetch(lambda: cli(scenario.home, "asg", "fetch", PAPER))
+
+
+async def test_repeated_model_results_follow_entry_order_across_families() -> None:
+    async with unified_gateway() as scenario:
+        scenario.accept_large = True
+        search = frame(scenario.paths, "search", scenario.request)
+        result = await scenario.collect(search, tuple(reversed(LATE_LAST)))
+        extra = b'{"type":"web","url":"https://example.org/e","abstract":"E"}\n'
+        scenario.check_result(result, A + B + C + extra + D + PAPER_ROW)
+        await scenario.check_fetch(lambda: cli(scenario.home, "asg", "fetch", PAPER))
+
+
+async def test_explicit_models_without_other_families_call_only_the_two_entries() -> None:
+    async with unified_gateway() as scenario:
+        scenario.request["include_others"] = False
+        search = frame(scenario.paths, "search", scenario.request)
+        result = await scenario.collect(search, ("large", "small"))
+        later_a = b'{"type":"web","url":"https://example.org/a","abstract":"Later A"}\n'
+        scenario.check_result(result, C + later_a)

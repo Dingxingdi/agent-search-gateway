@@ -10,6 +10,7 @@ import pytest
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.credential_pool import CredentialPool
 from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -25,7 +26,7 @@ from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
 from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient, _environment
 from tests.support.agent_cli import write_fake_cli
-from tests.support.agent_search import paper_markdown, web_markdown
+from tests.support.agent_search import web_markdown
 from tests.support.controlled import ManualClock
 
 
@@ -84,12 +85,12 @@ async def test_runtime_instantiates_only_enabled_academic_providers_in_configure
     assert runtime.oa_resolver is None
     assert [configured_capacity(p).limit for p in runtime.academic_search_providers] == [4, 2]
     assert (
-        runtime.search_orchestrator._paper_aggregator
-        is runtime.paper_search_orchestrator.aggregator
+        tuple(runtime.search_orchestrator._catalog.academic.values())
+        == runtime.academic_search_providers
     )
+    assert runtime.search_orchestrator._paper_aggregator._priority == {"core": 0, "openalex": 1}
     assert runtime.search_orchestrator._paper_resolver is None
-    assert runtime.paper_search_orchestrator.resolver is None
-    assert runtime.search_orchestrator._store is runtime.paper_search_orchestrator.store
+    assert runtime.search_orchestrator._store is runtime.store
 
     await runtime.aclose()
     assert all(client.close_calls == 1 for client in clients)
@@ -324,7 +325,9 @@ async def test_unpaywall_defaults_apply_only_to_cache_misses(tmp_path: Path) -> 
         assert await resolver.resolve("10.1234/missing") is None
         assert await resolver.resolve("10.1234/MISSING") is None
 
-        path = await runtime.paper_search_orchestrator.paper_search("q", request_id="11111111")
+        path = await runtime.search_orchestrator.search(
+            SearchRequest(keywords=("q",)), request_id="11111111"
+        )
         [paper] = [json.loads(line) for line in Path(path).read_text().splitlines()]
         assert paper["identifiers"]["doi"] == "10.1234/retry"
         assert paper["is_open_access"] is None
@@ -373,8 +376,9 @@ async def build_oa_runtime(
     }
     raw["retry"] = {"max_attempts": 2, "request_timeout_seconds": 3}
     if command is not None:
-        raw["agent_providers"] = {"local": {"harness": "antigravity", "command": str(command)}}
-        raw["search_agent"] = {"providers": [{"provider": "local"}]}
+        raw["agent_providers"] = {
+            "local": {"harness": "antigravity", "command": str(command), "search": {}}
+        }
     config = resolve_config(
         raw,
         build_default_registry(),
@@ -411,36 +415,28 @@ def openalex_response(*names: str) -> httpx.Response:
 async def test_runtime_shares_oa_results_across_paper_llm_and_agent_search(tmp_path: Path) -> None:
     names = ("positive", "negative", "complete")
 
-    def generated_papers(host: str) -> str:
-        blocks = []
-        for name in names:
-            block = paper_markdown(
-                f"https://{host}.test/{name}",
-                doi=f"10.1234/{name}",
-                title=name,
-                pdf="https://publisher.test/complete.pdf" if name == "complete" else "",
-            )
-            if name == "complete":
-                block = block.replace(
-                    "Open Access: unknown\nOA Status:\nLicense:",
-                    "Open Access: false\nOA Status: closed\nLicense: original",
-                )
-            blocks.append(block)
-        return "\n".join(blocks)
-
-    papers = generated_papers("agent")
+    answer = web_markdown("https://agent.test/web", "Agent result")
     command = write_fake_cli(
         tmp_path,
-        f'print(json.dumps({{"status": "SUCCESS", "response": {papers!r}}}))',
+        f'print(json.dumps({{"status": "SUCCESS", "response": {answer!r}}}))',
     )
     lookups: list[str] = []
 
+    searches = 0
+
     def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal searches
         if request.url.path == "/works":
-            return openalex_response(*names)
+            searches += 1
+            response = openalex_response(*names)
+            if searches == 1:
+                return response
+            payload = response.json()
+            for item in payload["results"]:
+                item["cited_by_count"] = 7
+            return httpx.Response(200, json=payload)
         if request.url.path == "/v1/chat/completions":
-            system = json.loads(request.content)["messages"][0]["content"]
-            content = generated_papers("llm") if "## Paper" in system else web_markdown()
+            content = web_markdown("https://llm.test/web", "LLM result")
             return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
         lookups.append(request.url.path)
         if request.url.path.endswith("/negative"):
@@ -465,35 +461,31 @@ async def test_runtime_shares_oa_results_across_paper_llm_and_agent_search(tmp_p
         command=command,
     )
     try:
-        direct = await runtime.paper_search_orchestrator.paper_search("q", request_id="11111111")
-        mixed = await runtime.search_orchestrator.llm_search(
-            "q", scope="all", request_id="22222222"
-        )
-        agent = await runtime.search_orchestrator.agent_search(
-            "q", scope="paper", request_id="33333333"
-        )
-        for path, source, host in (
-            (direct, "openalex", "publisher"),
-            (mixed, "llm:secondary", "llm"),
-            (agent, "agent:local", "agent"),
-        ):
+        for index, kind in enumerate((None, "llm:secondary", "agent:local"), 1):
+            providers = {"academic:openalex": (SearchEntry(),)}
+            if kind:
+                providers[kind] = (SearchEntry(),)
+            path = await runtime.search_orchestrator.search(
+                SearchRequest(keywords=("q",), question="q", providers=providers),
+                request_id=str(index) * 8,
+            )
             rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
-            if path == mixed:
+            if kind:
+                host = kind.split(":")[0]
+                url = f"https://{host}.test/web"
                 assert rows.pop(0) == {
                     "type": "web",
-                    "url": "https://example.test/web",
-                    "abstract": "Agent result",
+                    "url": url,
+                    "abstract": "LLM result" if host == "llm" else "Agent result",
                 }
+                assert runtime.store.get(normalize_url(url)) is not None
             assert [row["title"] for row in rows] == list(names)
             for row, name in zip(rows, names, strict=True):
-                landing = f"https://{host}.test/{name}"
-                if path == mixed:
-                    assert row["type"] == "paper"
-                else:
-                    assert "type" not in row
-                assert row["sources"] == [source]
+                landing = f"https://publisher.test/{name}"
+                assert row["type"] == "paper"
+                assert row["sources"] == ["openalex"]
                 assert row["identifiers"]["doi"] == f"10.1234/{name}"
-                assert row["citation_counts"] == ({} if path == direct else {source: 7})
+                assert row["citation_counts"] == ({"openalex": 7} if kind else {})
                 assert row["url"] == landing
                 assert runtime.store.get(normalize_url(landing)) is not None
             assert [
@@ -503,6 +495,7 @@ async def test_runtime_shares_oa_results_across_paper_llm_and_agent_search(tmp_p
                 (None, None, "", ""),
                 ("https://publisher.test/complete.pdf", False, "closed", "original"),
             ]
+        assert searches == 3
         assert runtime.store.get(normalize_url("https://oa.test/alternate")) is None
         assert runtime.store.get(normalize_url("https://oa.test/paper.pdf")) is None
         assert runtime.store.get(normalize_url("https://publisher.test/complete.pdf")) is None
@@ -590,7 +583,9 @@ async def test_oa_enrichment_obeys_configured_capacity(
         gate = only_member(runtime.oa_resolver).capacity
         async with asyncio.timeout(3), asyncio.TaskGroup() as group:
             group.create_task(
-                runtime.paper_search_orchestrator.paper_search("q", request_id="11111111")
+                runtime.search_orchestrator.search(
+                    SearchRequest(keywords=("q",)), request_id="11111111"
+                )
             )
             await entered.wait()
             if capacity is None:

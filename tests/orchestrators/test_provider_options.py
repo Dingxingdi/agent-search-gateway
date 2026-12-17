@@ -10,8 +10,9 @@ import pytest
 
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.models import SearchEntry, SearchRequest
+from agent_search_gateway.orchestrators.search_plan import AcademicCall, WebCall, prepare_calls
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import OptionsMap
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -19,6 +20,7 @@ from agent_search_gateway.providers.academic.defaults import (
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url
 
 
@@ -113,33 +115,50 @@ async def test_invalid_last_target_prevents_first_provider_from_starting(tmp_pat
         return httpx.Response(200, json={"results": []})
 
     async with _runtime(tmp_path / "control", respond, web=_web()) as control:
-        await control.search_orchestrator.keyword_search("query", request_id="11111111")
+        await control.search_orchestrator.search(
+            SearchRequest(keywords=("query",)), request_id="11111111"
+        )
     assert calls == ["tavily-0.test", "parallel-0.test"]
     expected = calls.copy()
     calls.clear()
     async with _runtime(tmp_path, respond, web=_web()) as runtime:
-        search = runtime.search_orchestrator.keyword_search
-        cases: list[tuple[str | None, OptionsMap]] = [
-            (None, {"parallel": {"query": "PRIVATE"}}),
-            (None, {"parallel": {"mode": "PRIVATE"}}),
-            (None, {"firecrawl": {}}),
-            (None, {"PRIVATE": {}}),
-            (None, {"Parallel": {}}),
-            ("tavily", {"parallel": {}}),
+        search = runtime.search_orchestrator.search
+        cases = [
+            ("web:parallel", SearchEntry(extra_body={"query": "PRIVATE"})),
+            ("web:parallel", SearchEntry(extra_body={"mode": "PRIVATE"})),
+            ("web:firecrawl", SearchEntry(extra_body={})),
+            ("web:PRIVATE", SearchEntry(extra_body={})),
+            ("web:Parallel", SearchEntry(extra_body={})),
+            ("tavily", SearchEntry(extra_body={})),  # Overlaps the qualified selector.
         ]
-        for selector, invalid in cases:
+        for selector, entry in cases:
+            request = SearchRequest(
+                keywords=("query",),
+                providers={
+                    "web:tavily": (SearchEntry(extra_body={"max_results": 3}),),
+                    selector: (entry,),
+                },
+                include_others=True,
+            )
             with pytest.raises(InputFailure) as caught:
-                await search(
-                    "query",
-                    request_id="22222222",
-                    provider=selector,
-                    options={"tavily": {"max_results": 3}, **invalid},
-                )
+                await search(request, request_id="22222222")
             assert caught.value.code is ErrorCode.BAD_REQUEST
             assert "PRIVATE" not in str(caught.value)
             assert calls == []
             _assert_idle(runtime, tmp_path)
-        await search("query", request_id="33333333")
+        # A separate options map cannot add another provider to an explicit selection.
+        with pytest.raises(InputFailure) as legacy:
+            parse_search_request(
+                {
+                    "keywords": ["query"],
+                    "providers": {"web:tavily": [{"extra_body": {"max_results": 3}}]},
+                    "options": {"parallel": {}},
+                }
+            )
+        assert legacy.value.code is ErrorCode.BAD_REQUEST
+        assert calls == []
+        _assert_idle(runtime, tmp_path)
+        await search(SearchRequest(keywords=("query",)), request_id="33333333")
         assert calls == expected
 
 
@@ -157,16 +176,42 @@ async def test_web_query_size_includes_every_member_endpoint_before_fanout(tmp_p
     full = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&q=%C3%A9&count=10&foo="
     fits = "x" * (65_536 - len(full))
     async with _runtime(tmp_path, respond, web=web) as runtime:
-        search = runtime.search_orchestrator.keyword_search
+        search = runtime.search_orchestrator.search
         with pytest.raises(InputFailure) as caught:
-            await search("é", request_id="11111111", options={"brave": {"foo": fits + "x"}})
+            await search(
+                SearchRequest(
+                    keywords=("é",),
+                    providers={
+                        "web:brave": (SearchEntry(extra_body={"foo": fits + "x"}),),
+                    },
+                    include_others=True,
+                ),
+                request_id="11111111",
+            )
         assert caught.value.code is ErrorCode.BAD_REQUEST
         assert calls == []
         _assert_idle(runtime, tmp_path)
-        await search(" é ", request_id="22222222", options={"brave": {"foo": fits}})
-        assert "brave-0.test" in calls
-        await search("é", provider="brave", request_id="33333333", options={"brave": {"foo": fits}})
-        assert calls[-1] == "brave-1.test"
+        await search(
+            parse_search_request(
+                {
+                    "keywords": [" é "],
+                    "providers": {"web:brave": [{"extra_body": {"foo": fits}}]},
+                    "include_others": True,
+                }
+            ),
+            request_id="22222222",
+        )
+        assert calls == ["tavily-0.test", "parallel-0.test", "brave-0.test"]
+        await search(
+            SearchRequest(
+                keywords=("é",),
+                providers={
+                    "web:brave": (SearchEntry(extra_body={"foo": fits}),),
+                },
+            ),
+            request_id="33333333",
+        )
+        assert calls[3:] == ["brave-1.test"]
 
 
 async def test_fetch_query_size_checked_before_ready_cache_reuse(tmp_path: Path) -> None:
@@ -217,14 +262,29 @@ async def test_paper_query_size_tracks_httpx_params_and_static_endpoints(
     papers = _papers()
     papers["crossref"] = {"enabled": True, "credentials": members}
     async with _runtime(tmp_path, respond, papers=papers) as runtime:
-        search = runtime.paper_search_orchestrator.paper_search
+        search = runtime.search_orchestrator.search
         with pytest.raises(InputFailure) as caught:
-            await search("test", request_id="11111111", options={"crossref": {"foo": fits + "x"}})
+            await search(
+                SearchRequest(
+                    keywords=("test",),
+                    providers={
+                        "academic:crossref": (SearchEntry(extra_body={"foo": fits + "x"}),),
+                    },
+                    include_others=True,
+                ),
+                request_id="11111111",
+            )
         assert caught.value.code is ErrorCode.BAD_REQUEST
         assert calls == []
         _assert_idle(runtime, tmp_path)
         await search(
-            "test", provider="crossref", request_id="22222222", options={"crossref": {"foo": fits}}
+            SearchRequest(
+                keywords=("test",),
+                providers={
+                    "academic:crossref": (SearchEntry(extra_body={"foo": fits}),),
+                },
+            ),
+            request_id="22222222",
         )
         [request] = calls
         assert len(str(request.url) if static_query else request.url.query) == 65_536
@@ -243,17 +303,30 @@ async def test_arxiv_checks_compiled_size_and_preserves_compiler_failures(tmp_pa
         "search_query=%28ti%3Atest+OR+abs%3Atest%29"
         "&max_results=10&sortBy=relevance&sortOrder=descending&foo="
     )
-    fields: OptionsMap = {"arxiv": {"foo": "x" * (65_537 - len(params))}}
+    fields: dict[str, object] = {"foo": "x" * (65_537 - len(params))}
     async with _runtime(tmp_path, respond, papers=papers) as runtime:
-        search = runtime.paper_search_orchestrator.paper_search
+        search = runtime.search_orchestrator.search
         with pytest.raises(InputFailure) as caught:
-            await search("test", request_id="11111111", options=fields)
+            await search(
+                SearchRequest(
+                    keywords=("test",),
+                    providers={"academic:arxiv": (SearchEntry(extra_body=fields),)},
+                    include_others=True,
+                ),
+                request_id="11111111",
+            )
         assert caught.value.code is ErrorCode.BAD_REQUEST
         assert calls == []
         _assert_idle(runtime, tmp_path)
         with pytest.raises(ExecutionFailure) as failed:
             await search(
-                '""', request_id="22222222", provider="arxiv", options={"arxiv": {"foo": 1}}
+                SearchRequest(
+                    keywords=('""',),
+                    providers={
+                        "academic:arxiv": (SearchEntry(extra_body={"foo": 1}),),
+                    },
+                ),
+                request_id="22222222",
             )
         assert failed.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         assert calls == []
@@ -278,21 +351,31 @@ async def test_web_options_preserve_selection_dedup_and_body(tmp_path: Path) -> 
         )
 
     async with _runtime(tmp_path, respond, web=_web()) as runtime:
-        search = runtime.search_orchestrator.keyword_search
+        search = runtime.search_orchestrator.search
         path = await search(
-            " query ", request_id="11111111", options={"parallel": {"objective": "find paper"}}
+            parse_search_request(
+                {
+                    "keywords": [" query "],
+                    "providers": {"web:parallel": [{"extra_body": {"objective": "find paper"}}]},
+                    "include_others": True,
+                }
+            ),
+            request_id="11111111",
         )
         assert calls == [
             ("tavily-0.test", {"query": "query"}),
             ("parallel-0.test", {"search_queries": ["query"], "objective": "find paper"}),
         ]
         assert Path(path).read_text() == (
-            '{"url":"https://hit.test/","abstract":"first"}\n'
-            '{"url":"https://second.test/","abstract":"second"}\n'
+            '{"type":"web","url":"https://hit.test/","abstract":"first"}\n'
+            '{"type":"web","url":"https://second.test/","abstract":"second"}\n'
         )
         record = runtime.store.get(normalize_url("https://hit.test/"))
         assert record is not None and record.raw_content == "body"
-        await search("query", request_id="22222222", provider="parallel")
+        await search(
+            SearchRequest(keywords=("query",), providers={"web:parallel": (SearchEntry(),)}),
+            request_id="22222222",
+        )
         assert calls[2:] == [("parallel-1.test", {"search_queries": ["query"]})]
 
 
@@ -331,31 +414,37 @@ async def test_paper_rejection_precedes_all_pool_and_oa_work(tmp_path: Path) -> 
         return _paper_response(request)
 
     async with _runtime(tmp_path / "control", respond, papers=_papers()) as control:
-        await control.paper_search_orchestrator.paper_search("query", request_id="11111111")
+        await control.search_orchestrator.search(
+            SearchRequest(keywords=("query",)), request_id="11111111"
+        )
     assert calls == ["scholar-0.test", "crossref-0.test", "oa-0.test"]
     expected = calls.copy()
     calls.clear()
     async with _runtime(tmp_path, respond, papers=_papers()) as runtime:
-        search = runtime.paper_search_orchestrator.paper_search
-        cases: list[OptionsMap] = [
-            {"crossref": {"query": "PRIVATE"}},
-            {"crossref": {"filter": {"PRIVATE": True}}},
-            {"unpaywall": {}},
-            {"arxiv": {}},
-            {"tavily": {}},
+        search = runtime.search_orchestrator.search
+        cases = [
+            ("academic:crossref", SearchEntry(extra_body={"query": "PRIVATE"})),
+            ("academic:crossref", SearchEntry(extra_body={"filter": {"PRIVATE": True}})),
+            ("academic:unpaywall", SearchEntry(extra_body={})),
+            ("academic:arxiv", SearchEntry(extra_body={})),
+            ("academic:tavily", SearchEntry(extra_body={})),
         ]
-        for invalid in cases:
+        for selector, entry in cases:
+            request = SearchRequest(
+                keywords=("query",),
+                providers={
+                    "academic:semantic_scholar": (SearchEntry(extra_body={"limit": 5}),),
+                    selector: (entry,),
+                },
+                include_others=True,
+            )
             with pytest.raises(InputFailure) as caught:
-                await search(
-                    "query",
-                    request_id="22222222",
-                    options={"semantic_scholar": {"limit": 5}, **invalid},
-                )
+                await search(request, request_id="22222222")
             assert caught.value.code is ErrorCode.BAD_REQUEST
             assert "PRIVATE" not in str(caught.value)
             assert calls == []
             _assert_idle(runtime, tmp_path)
-        await search("query", request_id="33333333")
+        await search(SearchRequest(keywords=("query",)), request_id="33333333")
         assert calls == expected
 
 
@@ -367,11 +456,20 @@ async def test_paper_options_apply_only_to_the_selected_source(tmp_path: Path) -
         return _paper_response(request)
 
     async with _runtime(tmp_path, respond, papers=_papers()) as runtime:
-        search = runtime.paper_search_orchestrator.paper_search
-        options: OptionsMap = {"semantic_scholar": {"limit": 5, "year": "2020-2024"}}
-        path = await search(" topic ", request_id="11111111", options=options)
-        plain = await search("topic", request_id="22222222")
-        await search("topic", request_id="33333333", provider="semantic_scholar", options=options)
+        search = runtime.search_orchestrator.search
+        options = {"limit": 5, "year": "2020-2024"}
+        request = parse_search_request(
+            {
+                "keywords": [" topic "],
+                "providers": {"academic:semantic_scholar": [{"extra_body": options}]},
+                "include_others": True,
+            }
+        )
+        path = await search(request, request_id="11111111")
+        plain = await search(SearchRequest(keywords=("topic",)), request_id="22222222")
+        await search(
+            SearchRequest(keywords=("topic",), providers=request.providers), request_id="33333333"
+        )
         assert [req.url.host for req in calls] == [
             "scholar-0.test",
             "crossref-0.test",
@@ -401,6 +499,7 @@ async def test_paper_options_apply_only_to_the_selected_source(tmp_path: Path) -
         assert first["title"] == "First" and second["title"] == "Second"
         assert second["oa_status"] == "closed"
         for record in (first, second):
+            assert record["type"] == "paper"
             assert "options" not in record
             assert runtime.store.get(normalize_url(record["url"])) is not None
 
@@ -423,11 +522,27 @@ async def test_provider_failures_filter_reflected_diagnostics_per_call(
         for provider in (*runtime.web_search_providers, *runtime.academic_search_providers):
             monkeypatch.setattr(provider, "search", fail)
         with pytest.raises(ExecutionFailure) as web_error:
-            await runtime.search_orchestrator.keyword_search(
-                "query", request_id="11111111", options={"tavily": {"field": "PRIVATE"}}
+            await runtime.search_orchestrator.search(
+                SearchRequest(
+                    keywords=("query",),
+                    providers={
+                        "web:tavily": (SearchEntry(extra_body={"field": "PRIVATE"}),),
+                        "web:parallel": (SearchEntry(),),
+                    },
+                ),
+                request_id="11111111",
             )
         with pytest.raises(ExecutionFailure) as paper_error:
-            await runtime.paper_search_orchestrator.paper_search("query", request_id="22222222")
+            await runtime.search_orchestrator.search(
+                SearchRequest(
+                    keywords=("query",),
+                    providers={
+                        "academic:semantic_scholar": (SearchEntry(),),
+                        "academic:crossref": (SearchEntry(),),
+                    },
+                ),
+                request_id="22222222",
+            )
         assert web_error.value.code is paper_error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         failures = [
             vars(record)["gateway_fields"]
@@ -457,15 +572,24 @@ async def test_bad_status_keeps_options_and_only_falls_back_to_other_members(
         return httpx.Response(200, json={"results": []})
 
     async with _runtime(tmp_path, respond, web=_web(count)) as runtime:
-        path = await runtime.search_orchestrator.keyword_search(
-            "query", request_id="11111111", options={"tavily": {"custom": "PRIVATE"}}
+        path = await runtime.search_orchestrator.search(
+            SearchRequest(
+                keywords=("query",),
+                providers={
+                    "web:tavily": (SearchEntry(extra_body={"custom": "PRIVATE"}),),
+                },
+                include_others=True,
+            ),
+            request_id="11111111",
         )
         body = {"query": "query", "custom": "PRIVATE"}
         assert sorted(attempts, key=lambda item: item[0]) == [
             ("parallel-0.test", {"search_queries": ["query"]}),
             *((f"tavily-{index}.test", body) for index in range(count)),
         ]
-        expected = '{"url":"https://hit.test/","abstract":"success"}\n' if count == 2 else ""
+        expected = (
+            '{"type":"web","url":"https://hit.test/","abstract":"success"}\n' if count == 2 else ""
+        )
         assert Path(path).read_text() == expected
 
 
@@ -482,9 +606,12 @@ async def test_paper_search_retains_successful_sibling_on_rejection(
         return httpx.Response(200, json={"data": []}) if empty else _paper_response(request)
 
     async with _runtime(tmp_path, respond, papers=_papers()) as runtime:
-        search = runtime.paper_search_orchestrator.paper_search
-        options: OptionsMap = {"crossref": {"custom": "PRIVATE"}}
-        path = await search("query", request_id="11111111", options=options)
+        search = runtime.search_orchestrator.search
+        providers = {"academic:crossref": (SearchEntry(extra_body={"custom": "PRIVATE"}),)}
+        path = await search(
+            SearchRequest(keywords=("query",), providers=providers, include_others=True),
+            request_id="11111111",
+        )
         assert attempts == [
             ("scholar-0.test", None),
             ("crossref-0.test", "PRIVATE"),
@@ -495,7 +622,9 @@ async def test_paper_search_retains_successful_sibling_on_rejection(
         else:
             assert json.loads(Path(path).read_text())["title"] == "First"
         with pytest.raises(ExecutionFailure) as caught:
-            await search("query", request_id="22222222", provider="crossref", options=options)
+            await search(
+                SearchRequest(keywords=("query",), providers=providers), request_id="22222222"
+            )
         assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         assert attempts[3:] == attempts[1:3]
 
@@ -510,11 +639,23 @@ async def test_valyu_overrides_do_not_cross_categories(tmp_path: Path) -> None:
     web = {"enable_search": True, "credentials": _members("web", 1, api_key_env="KEY")}
     papers = {"enabled": True, "credentials": _members("papers", 1, api_key_env="KEY")}
     async with _runtime(tmp_path, respond, web={"valyu": web}, papers={"valyu": papers}) as runtime:
-        await runtime.search_orchestrator.keyword_search(
-            "query", request_id="11111111", options={"valyu": {"max_num_results": 5}}
+        await runtime.search_orchestrator.search(
+            SearchRequest(
+                keywords=("query",),
+                providers={
+                    "web:valyu": (SearchEntry(extra_body={"max_num_results": 5}),),
+                },
+            ),
+            request_id="11111111",
         )
-        await runtime.paper_search_orchestrator.paper_search(
-            "query", request_id="22222222", options={"valyu": {"response_length": 200}}
+        await runtime.search_orchestrator.search(
+            SearchRequest(
+                keywords=("query",),
+                providers={
+                    "academic:valyu": (SearchEntry(extra_body={"response_length": 200}),),
+                },
+            ),
+            request_id="22222222",
         )
         assert calls == [
             (
@@ -562,23 +703,111 @@ async def test_concurrent_overrides_are_isolated_across_credential_fallback(tmp_
         }
     }
     async with _runtime(tmp_path, respond, web=web) as runtime:
-        search = runtime.search_orchestrator.keyword_search
+        search = runtime.search_orchestrator.search
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             tasks = {}
             for index, query in enumerate(entered, 1):
                 tasks[query] = group.create_task(
                     search(
-                        query,
+                        SearchRequest(
+                            keywords=(query,),
+                            providers={
+                                "web:tavily": (
+                                    SearchEntry(extra_body={"nested": {"items": [index]}}),
+                                )
+                            },
+                        ),
                         request_id=f"{index:08d}",
-                        options={"tavily": {"nested": {"items": [index]}}},
                     )
                 )
                 await entered[query].wait()
             for query in reversed(entered):
                 release[query].set()
                 await tasks[query]
-        await search("plain", request_id="33333333")
+        await search(SearchRequest(keywords=("plain",)), request_id="33333333")
         first = {"query": "first", "nested": {"base": True, "items": [1]}}
         second = {"query": "second", "nested": {"base": True, "items": [2]}}
         plain = {"query": "plain", "nested": {"base": True, "items": [0]}}
         assert calls == [first, second, second, first, plain]
+
+
+async def test_plain_query_failure_keeps_valid_sibling(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"results": []})
+
+    web = {
+        "tavily": _web()["tavily"],
+        "deepseek": {
+            "enable_search": True,
+            "credentials": _members("deepseek", 1, api_key_env="KEY"),
+        },
+    }
+    papers: dict[str, object] = {"arxiv": {"enabled": True, "credentials": _members("arxiv", 1)}}
+    async with _runtime(tmp_path, respond, web=web, papers=papers) as runtime:
+        term = '"' + "x" * 128  # Unclosed phrase and longer than DeepSeek's maximum.
+        sibling, deepseek, arxiv = prepare_calls(
+            SearchRequest(keywords=(term,), question="valid sibling"),
+            web_providers=runtime.web_search_providers,
+            academic_providers=runtime.academic_search_providers,
+        )
+        assert isinstance(sibling, WebCall) and isinstance(deepseek, WebCall)
+        assert isinstance(arxiv, AcademicCall)
+        assert arxiv.binding.query == deepseek.binding.query == term
+        assert sibling.binding.query == "valid sibling"
+        _assert_idle(runtime, tmp_path)
+        for failed in (deepseek, arxiv):
+            with pytest.raises(ExecutionFailure):
+                await failed.provider.search(
+                    failed.binding.query, effective_options=failed.binding.options
+                )
+        hits = await sibling.provider.search(
+            sibling.binding.query, effective_options=sibling.binding.options
+        )
+        assert hits == []
+        assert calls == ["tavily-0.test"]
+
+
+async def test_compiled_url_overflow_rejects_even_plain_entries(tmp_path: Path) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        pytest.fail("unexpected dispatch")
+
+    papers: dict[str, object] = {"arxiv": {"enabled": True, "credentials": _members("arxiv", 1)}}
+    async with _runtime(tmp_path, respond, web=_web(), papers=papers) as runtime:
+        with pytest.raises(InputFailure) as caught:
+            prepare_calls(
+                SearchRequest(keywords=("é" * 6_000,), question="valid sibling"),
+                web_providers=runtime.web_search_providers,
+                academic_providers=runtime.academic_search_providers,
+            )
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert caught.value.__context__ is None
+        _assert_idle(runtime, tmp_path)
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["explicit", "implicit-default"])
+async def test_fallback_size_rejects_the_whole_plan(tmp_path: Path, configured: bool) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        pytest.fail("unexpected dispatch")
+
+    members = _members("brave", api_key_env="KEY")
+    members[1]["api_url"] = "https://brave-1.test/extra?tenant=xy"
+    prefix = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&q=%C3%A9&count=10&foo="
+    fields: dict[str, object] = {"foo": "x" * (65_537 - len(prefix))}
+    brave: dict[str, object] = {"enable_search": True, "credentials": members}
+    if configured:
+        brave["extra_body"] = {"search": fields}
+    request = SearchRequest(
+        keywords=("é",),
+        providers=None if configured else {"brave": (SearchEntry(extra_body=fields),)},
+        include_others=True,
+    )
+
+    async with _runtime(tmp_path, respond, web={**_web(), "brave": brave}) as runtime:
+        with pytest.raises(InputFailure) as caught:
+            prepare_calls(request, web_providers=runtime.web_search_providers)
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert caught.value.__context__ is None
+        _assert_idle(runtime, tmp_path)

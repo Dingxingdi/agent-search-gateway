@@ -11,6 +11,7 @@ from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
+from agent_search_gateway.provider_options import prepare_options
 from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
     KeywordSearchProvider,
@@ -19,6 +20,7 @@ from agent_search_gateway.providers.contracts import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.rate_limit import RateGate
@@ -137,6 +139,37 @@ async def test_deepseek_fetch_uses_native_markdown(api_url: str) -> None:
     assert request.params is None
     assert request.json_body == {"url": str(target)}
     assert request.response_mode == "json"
+
+
+@pytest.mark.parametrize(
+    ("terms", "question", "query", "goal"),
+    [
+        ("site:a", "雪" * 128, "site:a", "雪" * 128),
+        ("site:a", "雪" * 129, "site:a", None),
+        ("site:a", "site:a", "site:a", None),
+        ("site:a", None, "site:a", None),
+        (None, "goal?", "goal?", None),
+    ],
+    ids=["limit", "over", "equal", "terms", "question"],
+)
+async def test_deepseek_binds_original_question_only_when_eligible(
+    terms: str | None, question: str | None, query: str, goal: str | None
+) -> None:
+    registration = build_default_registry().require("deepseek")
+    policy = registration.operation_policies["search"]
+    options = prepare_options(policy, {}, {})
+    bound = registration.bind_search(SearchInputs(terms, question), options, policy)
+    assert bound is not None and bound.options is not None
+    assert bound.options.values == {}
+    executor = RecordingJsonExecutor([{"results": []}])
+    assert await _adapter(executor).search(bound.query, effective_options=bound.options) == []
+    [request] = executor.requests
+    expected = {"query": query}
+    if goal is not None:
+        expected["ori_question"] = goal
+    assert request.json_body == expected
+    assert request.private_options == (goal is not None)
+    assert request.preview_bodies is False
 
 
 def _adapter(executor: JsonRequester) -> DeepSeekAdapter:

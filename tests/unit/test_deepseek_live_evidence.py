@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+from agent_search_gateway import cli
 from agent_search_gateway.models import SearchRecord, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.result_writer import ResultWriter
@@ -90,9 +91,10 @@ async def _synthetic(
         )
         await store.admit_candidate(target, _ABSTRACT, raw_content=search_body)
         paths.results_dir.mkdir()
-        path = paths.results_dir / "keyword-a1b2c3d4.jsonl"
+        path = paths.results_dir / "search-a1b2c3d4.jsonl"
         path.write_text(
-            json.dumps({"url": _TARGET, "abstract": _ABSTRACT}) + "\n", encoding="utf-8"
+            json.dumps({"type": "web", "url": _TARGET, "abstract": _ABSTRACT}) + "\n",
+            encoding="utf-8",
         )
         stdout = f"{path}\n"
     else:
@@ -445,8 +447,8 @@ async def test_result_writer_preserves_unicode_line_separators(
     abstract = f"First paragraph{separator}Second paragraph"
     probe = await _observed("search", {"results": [{"url": _TARGET, "summary": abstract}]})
     store.admit(target, abstract)
-    path = ResultWriter(paths.results_dir).write_results(
-        "keyword", [SearchRecord(target, abstract)], request_id="a1b2c3d4"
+    path = ResultWriter(paths.results_dir).write_mixed_results(
+        [SearchRecord(target, abstract)], [], request_id="a1b2c3d4"
     )
     assert separator in path.read_text(encoding="utf-8")
     assert _verify_final(probe, paths, store, 0, f"{path}\n", "", 1, _CLEANUP) == 1
@@ -469,6 +471,7 @@ async def test_synthetic_natural_search_body_may_remain_need_judge(tmp_path: Pat
         "missing",
         "symlink",
         "bad_json",
+        "wrong_type",
         "extra_field",
         "duplicate_field",
         "blank",
@@ -491,7 +494,7 @@ async def test_search_validates_actual_result_file_and_store(mutation: str, tmp_
             if mutation == "outside"
             else paths.results_dir
             / (
-                "keyword-fabricated.jsonl"
+                "search-fabricated.jsonl"
                 if mutation == "invalid_request_id"
                 else "fetch-fabricated.jsonl"
             )
@@ -508,9 +511,12 @@ async def test_search_validates_actual_result_file_and_store(mutation: str, tmp_
         path.symlink_to(outside)
     elif mutation == "bad_json":
         path.write_text("not JSON\n", encoding="utf-8")
+    elif mutation == "wrong_type":
+        path.write_text(json.dumps({**json.loads(line), "type": "paper"}) + "\n")
     elif mutation == "extra_field":
         path.write_text(
-            json.dumps({"url": _TARGET, "abstract": _ABSTRACT, "content": "extra"}) + "\n",
+            json.dumps({"type": "web", "url": _TARGET, "abstract": _ABSTRACT, "content": "extra"})
+            + "\n",
             encoding="utf-8",
         )
     elif mutation == "duplicate_field":
@@ -521,7 +527,9 @@ async def test_search_validates_actual_result_file_and_store(mutation: str, tmp_
     elif mutation in {"blank", "fabricated_pair", "fabricated_url"}:
         url = "https://fabricated.example.test/" if mutation == "fabricated_url" else _TARGET
         abstract = " " if mutation == "blank" else "Fabricated pair"
-        path.write_text(json.dumps({"url": url, "abstract": abstract}) + "\n", encoding="utf-8")
+        path.write_text(
+            json.dumps({"type": "web", "url": url, "abstract": abstract}) + "\n", encoding="utf-8"
+        )
         if abstract.strip():
             store = URLStore()
             store.admit(normalize_url(url), abstract)
@@ -645,6 +653,7 @@ async def test_socket_presence_is_checked_independently(tmp_path: Path) -> None:
 @pytest.mark.parametrize("stage", ["search", "fetch"])
 def test_isolated_config_has_one_member_and_single_attempt(stage: str) -> None:
     resolved = _resolved(stage, _SECRET)
+    assert not resolved.llm.search_invocations and not resolved.agent.search_invocations
     assert len(resolved.web.providers) == 1
     provider = resolved.web.providers[0]
     assert provider.name == "deepseek" and len(provider.credentials) == 1
@@ -670,9 +679,17 @@ async def test_real_pipeline_with_simulated_transport_is_disclosed(
         )
         return _response(_payload(stage))
 
-    report = await _run_case(
-        stage, {_KEY_ENV: _SECRET}, _paths(tmp_path), transport=httpx.MockTransport(respond)
-    )
+    with patch.object(cli, "run_command", wraps=cli.run_command) as command:
+        report = await _run_case(
+            stage, {_KEY_ENV: _SECRET}, _paths(tmp_path), transport=httpx.MockTransport(respond)
+        )
+    command.assert_awaited_once()
+    assert command.await_args is not None
+    args = command.await_args.args[0]
+    assert args.command == stage
+    if stage == "search":
+        assert json.loads(args.providers) == {"web:deepseek": [{}]}
+        assert args.keywords == [_QUERY] and args.question is args.include_others is None
     assert report["category"] == "verified" and report["accepted"] == calls == 1
     assert report["simulated"] is True and report["cleanup"] is True
     assert report["llm_stages_mocked"] == (["judge", "safety"] if stage == "fetch" else [])

@@ -1,4 +1,5 @@
 import argparse
+import html
 import json
 import re
 import shlex
@@ -9,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agent_search_gateway.cli import build_parser
+from agent_search_gateway.cli import _request_from_args, build_parser
 from agent_search_gateway.config import (
     ResolvedAcademicProviderConfig,
     ResolvedWebProviderConfig,
@@ -18,7 +19,7 @@ from agent_search_gateway.config import (
     resolve_retry_policy,
 )
 from agent_search_gateway.errors import ConfigFailure
-from agent_search_gateway.models import LLMInvocation
+from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -226,8 +227,8 @@ def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -
         assert llm.search_invocations == (
             LLMInvocation(provider="openai_main", model="gpt-4o-mini", extra_body={}),
         )
-        search = raw["search_llm"]["providers"][0]
-        assert "provider" in search and "model" in search and "extra_body" not in search
+        search = raw["llm_providers"]["openai_main"]["search"]
+        assert search == {"model": "gpt-4o-mini"}
 
         if heading == headings[0]:
             assert llm.public_pool.invocations == (old_public,)
@@ -470,34 +471,25 @@ def test_agent_example_config_matches_documented_command() -> None:
         "agy",
     )
     assert (provider.max_concurrency, provider.timeout_seconds, provider.pass_env) == (1, 300.0, ())
-    search = raw["search_agent"]
-    assert isinstance(search, dict)
-    entries = search["providers"]
-    assert isinstance(entries, list) and len(entries) == 1
-    entries[0]["model"] = "MODEL"
+    agents = raw["agent_providers"]
+    assert isinstance(agents, dict)
+    search = agents["antigravity_main"]["search"]
+    assert search == {}
+    search["model"] = "MODEL"
     pinned = resolve_config(raw, build_default_registry(), _stub_environment(raw))
     assert pinned.agent.search_invocations == (AgentInvocation("antigravity_main", "MODEL"),)
 
     readme = (_ROOT / "README.md").read_text()
     section = readme.split("## Agent search", 1)[1].split("\n## ", 1)[0]
-    commands = re.findall(r"^agent-search-gateway agent-search .+$", section, re.MULTILINE)
-    parsed = [build_parser().parse_args(shlex.split(command)[1:]) for command in commands]
-    assert parsed[0].scope == "web" and parsed[0].model is None
-    assert {args.scope for args in parsed} == {"web", "paper", "all"}
-    assert any(args.provider == "antigravity_main" and args.model == "MODEL" for args in parsed)
-    for document in ("docs/public-interface.md", "CHANGELOG.md"):
-        text = (_ROOT / document).read_text()
-        for token in (
-            "agent-search",
-            "--scope",
-            "--provider",
-            "--model",
-            "agent-",
-            "agent:",
-            "fetch_llm",
-            "search_agent",
-        ):
-            assert token in text
+    commands = re.findall(r"^agent-search-gateway (search .+)$", section, re.MULTILINE)
+    parsed = [_request_from_args(build_parser().parse_args(shlex.split(cmd))) for cmd in commands]
+    assert parsed == [
+        SearchRequest(
+            question="Find sources about agent evaluation",
+            providers={"agent:antigravity_main": (entry,)},
+        )
+        for entry in (SearchEntry(), SearchEntry(model="MODEL"))
+    ]
 
 
 def test_documented_agent_timeout_policy_matches_config() -> None:
@@ -532,52 +524,184 @@ def test_documented_agent_timeout_policy_matches_config() -> None:
     )
 
 
-def test_readme_documents_request_scoped_provider_and_model_filters() -> None:
-    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
-    heading = "### Request-scoped provider and model filters"
-    assert heading in readme
-    section = readme.split(heading, 1)[1].split("\n## ", 1)[0]
-    examples = re.findall(r"^agent-search-gateway .+$", section, flags=re.MULTILINE)
+async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_path: Path) -> None:
+    from agent_search_gateway.orchestrators.search_plan import LLMCall, prepare_calls
+    from agent_search_gateway.search_request import parse_search_request
+
+    readme = (_ROOT / "README.md").read_text()
+    policy = (_ROOT / "docs/public-interface.md").read_text()
+    site = html.unescape((_ROOT / "docs/site/index.html").read_text())
+    section = readme.partition("### Unified search examples")[2].split("\n### ", 1)[0]
+    examples = re.findall(r"^asg (.+)$", section, re.M)
+    assert len(examples) == 6
     parser = build_parser()
-    parsed = [parser.parse_args(shlex.split(example)[1:]) for example in examples]
-    selections = {
-        (args.command, args.provider, getattr(args, "model", None), getattr(args, "scope", None))
-        for args in parsed
+    requests = [_request_from_args(parser.parse_args(shlex.split(line))) for line in examples]
+    assert requests[-1] == URLFetchRequest(
+        "https://example.org/paper", "evaluation method", {"tavily": {"extract_depth": "basic"}}
+    )
+    assert requests[0] == SearchRequest(
+        ("GRPO", "DAPO"), question="Compare the published evidence on GRPO and DAPO"
+    )
+    assert requests[1] == SearchRequest(
+        ('"retrieval evaluation"',), providers={"academic:arxiv": (SearchEntry(),)}
+    )
+    assert requests[2] == SearchRequest(("-literal",), providers={"web:brave": (SearchEntry(),)})
+    assert requests[3] == SearchRequest(
+        ("graph", "sampling"),
+        providers={
+            "web:parallel": (SearchEntry(extra_body={"objective": "Find benchmark reports"}),)
+        },
+        include_others=True,
+    )
+    (site_command,) = re.findall(r"<pre><code>asg (search [^<]+)</code>", site)
+    requests.append(_request_from_args(parser.parse_args(shlex.split(site_command))))
+    contract = policy.partition("### MCP server")[2].split("\n### ", 1)[0]
+    (mcp,) = re.findall(r"```json\n(.*?)```", contract, re.S)
+    mixed = parse_search_request(json.loads(mcp))
+    assert mixed.include_others is False
+    assert mixed.providers and mixed.providers["web:tavily"] == (
+        SearchEntry(extra_body={"max_results": 8}),
+    )
+    requests.append(mixed)
+
+    (defaults,) = re.findall(
+        r"```toml\n(.*?)```",
+        readme.partition("### Unified search migration")[2].split("\n### ")[0],
+        re.S,
+    )
+    fragment = tomllib.loads(defaults)
+    sample = tomllib.loads((_ROOT / "config.example.toml").read_text())
+    sample["web_providers"] = {
+        name: sample["web_providers"][name] for name in ("brave", "parallel", "tavily", "linkup")
     }
-    assert selections == {
-        ("keyword-search", "tavily", None, None),
-        ("paper-search", "arxiv", None, None),
-        ("keyword-search", "nimble", None, None),
-        ("keyword-search", "context_dev", None, None),
-        ("keyword-search", "valyu", None, None),
-        ("paper-search", "valyu", None, None),
-        ("llm-search", "openai_main", None, "web"),
-        ("llm-search", None, "gpt-5", "web"),
-        ("llm-search", "openai_main", "gpt-5", "web"),
-        ("llm-search", "openai_main", "gpt-5", "paper"),
-        ("llm-search", "openai_main", "gpt-5", "all"),
+    for provider in sample["web_providers"].values():
+        provider["enable_search"] = True
+    sample["web_providers"]["linkup"].update(fragment["web_providers"]["linkup"])
+    arxiv = sample["academic_providers"]["arxiv"]
+    arxiv["enabled"] = True
+    sample["academic_providers"] = {"arxiv": arxiv}
+    sample["llm_providers"] = {
+        "main": sample["llm_providers"]["openai_main"] | fragment["llm_providers"]["main"]
     }
+    sample["agent_providers"] = {
+        "helper": sample["agent_providers"]["antigravity_main"]
+        | fragment["agent_providers"]["helper"]
+    }
+    sample["fetch_llm"]["providers"][0]["provider"] = "main"
+    config = resolve_config(
+        sample,
+        build_default_registry(),
+        _stub_environment(sample),
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+    fetch_defaults = (LLMInvocation("main", "gpt-4o-mini", {}),)
+    assert config.llm.public_pool.invocations == fetch_defaults
+    assert config.llm.search_invocations == (LLMInvocation("main", "small", {"temperature": 0.2}),)
+    runtime = await Runtime.build(config, RuntimePaths.from_home(tmp_path))
+    try:
+        targets = []
+        for request in requests:
+            if isinstance(request, URLFetchRequest):
+                continue
+            assert isinstance(request, SearchRequest)
+            calls = prepare_calls(
+                request,
+                web_providers=runtime.web_search_providers,
+                academic_providers=runtime.academic_search_providers,
+                llm_invocations=config.llm.search_invocations,
+                agent_invocations=config.agent.search_invocations,
+                llm_protocols={"main": ("openai", "chat_completions")},
+            )
+            targets.append(
+                [
+                    (
+                        f"{c.key.family}:{c.key.alias}",
+                        c.invocation.model if isinstance(c, LLMCall) else None,
+                    )
+                    for c in calls
+                ]
+            )
+    finally:
+        await runtime.aclose()
+    assert config.llm.public_pool.invocations == fetch_defaults
+    native = [(f"web:{name}", None) for name in ("brave", "parallel", "tavily", "linkup")]
+    academic = [("academic:arxiv", None)]
+    models = [("llm:main", "small"), ("llm:main", "large")]
+    assert targets == [
+        native + academic + [("llm:main", "small"), ("agent:helper", None)],
+        academic,
+        [("web:brave", None)],
+        native + academic,
+        models,
+        [("web:parallel", None)],
+        [("web:tavily", None)] + academic + models,
+    ]
+
+
+def test_documented_jsonl_matches_the_result_writer(tmp_path: Path) -> None:
+    from agent_search_gateway.models import PaperIdentifiers, PaperRecord, SearchRecord
+    from agent_search_gateway.result_writer import ResultWriter
+
+    readme = (_ROOT / "README.md").read_text()
+    (example,) = re.findall(r"^```jsonl\n(.*?)^```", readme, re.M | re.S)
+    web = SearchRecord(
+        normalize_url("https://example.org/article"), "A comparison of graph sampling methods."
+    )
+    paper = PaperRecord(
+        title="Graph sampling",
+        authors=("A. Lee",),
+        abstract="We compare three methods.",
+        identifiers=PaperIdentifiers(),
+        published_date=None,
+        updated_date=None,
+        url=normalize_url("https://example.org/paper"),
+        pdf_url=None,
+        venue="",
+        topics=(),
+        citation_counts={},
+        is_open_access=None,
+        oa_status="",
+        license="",
+        sources=("dblp",),
+    )
+    path = ResultWriter(tmp_path).write_mixed_results([web], [paper], request_id="abc12345")
+    assert path.name == "search-abc12345.jsonl"
+    assert path.read_text() == example
+
+
+def test_readme_documents_request_scoped_provider_and_model_selection() -> None:
+    readme = (_ROOT / "README.md").read_text()
+    section = readme.split("### Selecting sources", 1)[1].split("\n### ", 1)[0]
+    examples = re.findall(r"^agent-search-gateway (search .+)$", section, re.M)
+    parser = build_parser()
+    requests = [_request_from_args(parser.parse_args(shlex.split(line))) for line in examples]
+    assert requests == [
+        SearchRequest(("query",), providers={key: (SearchEntry(),)})
+        for key in (
+            "web:tavily",
+            "web:nimble",
+            "web:context_dev",
+            "web:valyu",
+            "academic:arxiv",
+            "academic:valyu",
+        )
+    ] + [
+        SearchRequest(question="prompt", providers={"llm:openai_main": (SearchEntry(model),)})
+        for model in (None, "gpt-5")
+    ]
 
 
 def test_request_selectors_are_documented_in_public_policy_and_changelog() -> None:
     public = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "### Added" in changelog
-    for flag in ("--provider", "--model"):
-        assert flag in public and flag in changelog
-    for command in ("keyword-search", "paper-search", "llm-search"):
-        assert command in public and command in changelog
+    release = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
+    assert "breaking" in release.lower()
+    for term in ("--providers", "include_others", "search_llm", "search_agent", "fetch_llm"):
+        assert term in public and term in release
 
 
 def test_provider_option_migration_and_examples_match_runtime() -> None:
-    from agent_search_gateway.cli import _request_from_args
-    from agent_search_gateway.models import (
-        KeywordSearchRequest,
-        LLMSearchRequest,
-        PaperSearchRequest,
-        URLFetchRequest,
-    )
-
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     _check_provider_option_migration(readme)
     section = readme.split("## Provider options\n", 1)[1].split("\n## ", 1)[0]
@@ -586,29 +710,38 @@ def test_provider_option_migration_and_examples_match_runtime() -> None:
     parser = build_parser()
     commands = re.findall(r"^asg (.+)$", section, re.M)
     assert [_request_from_args(parser.parse_args(shlex.split(line))) for line in commands] == [
-        KeywordSearchRequest(
-            "retrieval",
-            provider="parallel",
-            options={
-                "parallel": {
-                    "objective": "Find benchmark reports",
-                    "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
-                }
+        SearchRequest(
+            ("retrieval",),
+            providers={
+                "web:parallel": (
+                    SearchEntry(
+                        extra_body={
+                            "objective": "Find benchmark reports",
+                            "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
+                        }
+                    ),
+                )
             },
         ),
-        KeywordSearchRequest(
-            "retrieval", options={"parallel": {"mode": "fast"}, "tavily": {"max_results": 5}}
+        SearchRequest(
+            ("retrieval",),
+            providers={
+                "web:parallel": (SearchEntry(extra_body={"mode": "fast"}),),
+                "web:tavily": (SearchEntry(extra_body={"max_results": 5}),),
+            },
+            include_others=True,
         ),
-        PaperSearchRequest(
-            "retrieval",
-            provider="semantic_scholar",
-            options={"semantic_scholar": {"year": "2024-2025", "limit": 5}},
+        SearchRequest(
+            ("retrieval",),
+            providers={
+                "academic:semantic_scholar": (
+                    SearchEntry(extra_body={"year": "2024-2025", "limit": 5}),
+                )
+            },
         ),
-        LLMSearchRequest(
-            "retrieval",
-            "web",
-            model="gpt-4o-mini",
-            options={"openai_main": {"temperature": 0.2}},
+        SearchRequest(
+            question="retrieval",
+            providers={"llm:openai_main": (SearchEntry("gpt-4o-mini", {"temperature": 0.2}),)},
         ),
         URLFetchRequest("https://example.org/", options={"firecrawl": {"parsers": ["pdf"]}}),
     ]
@@ -650,7 +783,9 @@ def _check_provider_option_defaults(section: str) -> None:
     assert len(blocks) == 1
     data = tomllib.loads(blocks[0])
     sample = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
-    data["llm_providers"] = sample["llm_providers"]
+    data["llm_providers"]["openai_main"] = (
+        sample["llm_providers"]["openai_main"] | data["llm_providers"]["openai_main"]
+    )
     for group, name in (
         ("web_providers", "parallel"),
         ("academic_providers", "semantic_scholar"),
@@ -947,26 +1082,14 @@ def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_he
     assert set(parallel.extra_body) == {"search", "fetch"}
 
     readme = readme_path.read_text(encoding="utf-8")
-    documented = set(
-        re.findall(
-            (
-                r"^agent-search-gateway "
-                r"(start|stop|doctor|status|keyword-search|paper-search|llm-search|agent-search|url-fetch)\b"
-            ),
-            readme,
-            flags=re.MULTILINE,
-        )
-    )
+    documented = set(re.findall(r"^agent-search-gateway ([a-z][a-z-]*)\b", readme, re.M))
     assert documented == {
         "start",
         "stop",
         "doctor",
         "status",
-        "keyword-search",
-        "paper-search",
-        "llm-search",
-        "agent-search",
-        "url-fetch",
+        "search",
+        "fetch",
     }
 
     parser = build_parser()
@@ -1202,11 +1325,12 @@ def test_deepseek_usage_documents_configuration_and_native_contract(
 
     commands = re.findall(r"^agent-search-gateway (.+)$", section, flags=re.MULTILINE)
     parser = build_parser()
-    parsed = [parser.parse_args(shlex.split(command)) for command in commands]
+    parsed = [_request_from_args(parser.parse_args(shlex.split(command))) for command in commands]
     assert any(
-        command.command == "keyword-search" and command.provider == "deepseek" for command in parsed
+        isinstance(req, SearchRequest) and req.providers == {"web:deepseek": (SearchEntry(),)}
+        for req in parsed
     )
-    assert any(command.command == "url-fetch" for command in parsed)
+    assert URLFetchRequest("https://example.org/") in parsed
 
 
 def test_deepseek_rate_reference_has_dated_native_sources() -> None:
@@ -1433,7 +1557,7 @@ def test_zenrows_decodo_usage_documents_opt_in_and_manual_migration(
         "use_proxy",
         "enable_search",
         "enable_fetch",
-        "--provider",
+        "--providers",
         "restart",
         "Basic",
         "Web Data API",
@@ -1733,7 +1857,7 @@ def test_serp_wrapper_limitation_is_visible_in_readme_and_provider_configuration
         "Scrape.do",
         "google.com/goto",
         "deduplication",
-        "url-fetch",
+        "`fetch`",
         "enable_search = false",
         "enable_fetch",
         "https://github.com/Dingxingdi/agent-search-gateway/issues/74",

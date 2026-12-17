@@ -13,7 +13,8 @@ from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
 from agent_search_gateway.models import (
     ErrorResponse,
-    KeywordSearchRequest,
+    SearchEntry,
+    SearchRequest,
     URLFetchRequest,
     URLStatus,
 )
@@ -199,10 +200,10 @@ def _transport(
 
 
 async def _search_rows(paths: RuntimePaths, *options: str) -> list[dict[str, str]]:
-    path = _successful_path(await _filtering_cli(paths, ["keyword-search", _QUERY, *options]))
+    path = _successful_path(await _filtering_cli(paths, ["search", "--keywords", _QUERY, *options]))
     assert path.parent == paths.results_dir and path.suffix == ".jsonl"
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert all(set(row) == {"url", "abstract"} for row in rows)
+    assert all(set(row) == {"type", "url", "abstract"} for row in rows)
     return rows
 
 
@@ -318,7 +319,7 @@ async def test_decodo_native_envelope_reaches_ready_without_metadata(paths: Runt
     responses = {("decodo", "fetch"): _decodo_native_response(body)}
     async with _gateway(paths, _transport(calls, responses), web=("decodo",)) as runtime:
         assert runtime.store.get(normalize_url(_TARGET)) is None
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{body}\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{body}\n", "")
         assert [request.url.host for request in calls] == [
             "decodo.test",
             "llm.test",
@@ -340,7 +341,7 @@ async def test_decodo_native_envelope_reaches_ready_without_metadata(paths: Runt
         _assert_record(runtime, URLStatus.READY, body)
 
         completed_calls = list(calls)
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{body}\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{body}\n", "")
         assert calls == completed_calls
         _assert_record(runtime, URLStatus.READY, body)
 
@@ -384,7 +385,7 @@ async def test_decodo_native_envelope_failure_uses_existing_fallback(
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
         assert runtime.store.get(normalize_url(_TARGET)) is None
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{_BODY}\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{_BODY}\n", "")
         assert [request.url.host for request in calls] == [
             "decodo.test",
             backup_host,
@@ -428,10 +429,10 @@ async def test_explicit_search_admits_only_metadata(paths: RuntimePaths, provide
     async with _gateway(paths, _transport(calls, responses), web=_PROVIDERS) as runtime:
         assert {p.name for p in runtime.web_search_providers} == set(_PROVIDERS)
         assert {p.name for p in runtime.web_fetch_providers} == set(_PROVIDERS)
-        results = await _search_rows(paths, "--provider", provider)
+        results = await _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
         assert results == [
-            {"url": _TARGET, "abstract": "Article abstract"},
-            {"url": "https://article.test/other", "abstract": "Fallback title"},
+            {"type": "web", "url": _TARGET, "abstract": "Article abstract"},
+            {"type": "web", "url": "https://article.test/other", "abstract": "Fallback title"},
         ]
         _assert_metadata(runtime, results)
         assert runtime.store.get(normalize_url("https://article.test/url-only")) is None
@@ -512,7 +513,7 @@ async def test_default_search_preserves_successful_sibling(
     }
     async with _gateway(paths, _transport(calls, responses), web=_PROVIDERS) as runtime:
         results = await _search_rows(paths)
-        assert results == [{"url": _TARGET, "abstract": "Surviving abstract"}]
+        assert results == [{"type": "web", "url": _TARGET, "abstract": "Surviving abstract"}]
         _assert_metadata(runtime, results)
         assert sorted(request.url.host for request in calls) == ["decodo.test", "zenrows.test"]
         for request in calls:
@@ -523,16 +524,14 @@ async def test_default_search_preserves_successful_sibling(
 async def test_default_search_all_failures_keep_aggregate_error(paths: RuntimePaths) -> None:
     calls: list[httpx.Request] = []
     responses = {(provider, "search"): httpx.Response(401) for provider in _PROVIDERS}
-    error = ErrorResponse(
-        ErrorCode.ALL_PROVIDERS_FAILED, "All keyword search provider pipelines failed"
-    )
+    error = ErrorResponse(ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed")
     async with _gateway(paths, _transport(calls, responses), web=_PROVIDERS) as runtime:
-        assert await _filtering_cli(paths, ["keyword-search", _QUERY]) == (
+        assert await _filtering_cli(paths, ["search", "--keywords", _QUERY]) == (
             1,
             "",
             f"{error.message}\n",
         )
-        assert await send_request(paths.socket_file, KeywordSearchRequest(_QUERY)) == error
+        assert await send_request(paths.socket_file, SearchRequest(keywords=(_QUERY,))) == error
         assert runtime.store.get(normalize_url(_TARGET)) is None
         assert list(paths.results_dir.glob("*.jsonl")) == []
         assert sorted(request.url.host for request in calls) == [
@@ -572,19 +571,31 @@ async def test_stage_enablement(
         assert [p.name for p in runtime.web_fetch_providers] == ([provider] if enable_fetch else [])
 
         if enable_search:
-            results = await _search_rows(paths, "--provider", provider)
-            assert results == [{"url": _TARGET, "abstract": "Article abstract"}]
+            results = await _search_rows(
+                paths, "--providers", json.dumps({f"web:{provider}": [{}]})
+            )
+            assert results == [{"type": "web", "url": _TARGET, "abstract": "Article abstract"}]
             _assert_metadata(runtime, results)
         else:
             search_error = ErrorResponse(
-                ErrorCode.NO_KEYWORD_SEARCH_PROVIDERS, "No keyword search providers are enabled"
+                ErrorCode.BAD_REQUEST, "Search selector has no enabled match"
             )
             assert await _filtering_cli(
-                paths, ["keyword-search", _QUERY, "--provider", provider]
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    _QUERY,
+                    "--providers",
+                    json.dumps({f"web:{provider}": [{}]}),
+                ],
             ) == (1, "", f"{search_error.message}\n")
             assert (
                 await send_request(
-                    paths.socket_file, KeywordSearchRequest(_QUERY, provider=provider)
+                    paths.socket_file,
+                    SearchRequest(
+                        keywords=(_QUERY,), providers={f"web:{provider}": (SearchEntry(),)}
+                    ),
                 )
                 == search_error
             )
@@ -593,7 +604,7 @@ async def test_stage_enablement(
         assert _chat_models(calls) == []
         before_fetch = list(calls)
         if enable_fetch:
-            assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{_BODY}\n", "")
+            assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{_BODY}\n", "")
             record = runtime.store.get(normalize_url(_TARGET))
             assert record is not None
             assert (record.status, record.raw_content, record.content) == (
@@ -606,7 +617,7 @@ async def test_stage_enablement(
             fetch_error = ErrorResponse(
                 ErrorCode.NO_URL_FETCH_PROVIDERS, "No URL fetch providers are enabled"
             )
-            assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (
+            assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
                 1,
                 "",
                 f"{fetch_error.message}\n",
@@ -631,21 +642,25 @@ async def test_disabled_search_selection_does_not_dispatch_active_peer(
         provider: {"enable_search": False, "enable_fetch": True},
         peer: {"enable_search": True, "enable_fetch": False},
     }
-    error = ErrorResponse(
-        ErrorCode.BAD_REQUEST, f"No enabled keyword-search provider matches '{provider}'"
-    )
+    error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
     async with _gateway(
         paths, _transport(calls, responses), web=_PROVIDERS, web_options=options
     ) as runtime:
         assert [p.name for p in runtime.web_search_providers] == [peer]
         assert [p.name for p in runtime.web_fetch_providers] == [provider]
-        assert await _filtering_cli(paths, ["keyword-search", _QUERY, "--provider", provider]) == (
+        assert await _filtering_cli(
+            paths,
+            ["search", "--keywords", _QUERY, "--providers", json.dumps({f"web:{provider}": [{}]})],
+        ) == (
             1,
             "",
             f"{error.message}\n",
         )
         assert (
-            await send_request(paths.socket_file, KeywordSearchRequest(_QUERY, provider=provider))
+            await send_request(
+                paths.socket_file,
+                SearchRequest(keywords=(_QUERY,), providers={f"web:{provider}": (SearchEntry(),)}),
+            )
             == error
         )
         assert calls == []
@@ -653,7 +668,7 @@ async def test_disabled_search_selection_does_not_dispatch_active_peer(
         assert list(paths.results_dir.glob("*.jsonl")) == []
 
         results = await _search_rows(paths)
-        assert results == [{"url": _TARGET, "abstract": "Article abstract"}]
+        assert results == [{"type": "web", "url": _TARGET, "abstract": "Article abstract"}]
         _assert_metadata(runtime, results)
         assert len(calls) == 1 and calls[0].url.host == f"{peer}.test"
         assert _chat_models(calls) == []
@@ -689,9 +704,11 @@ async def test_successful_search_does_not_switch_members(
         web_options=_member_options(provider),
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
-        results = await _search_rows(paths, "--provider", provider)
+        results = await _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
         expected = (
-            [{"url": _TARGET, "abstract": "Partial survivor"}] if outcome == "partial" else []
+            [{"type": "web", "url": _TARGET, "abstract": "Partial survivor"}]
+            if outcome == "partial"
+            else []
         )
         assert results == expected
         _assert_metadata(runtime, results)
@@ -722,14 +739,14 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths, provider: str) ->
     ) as runtime:
         assert {p.name for p in runtime.web_search_providers} == set(_PROVIDERS)
         assert [p.name for p in runtime.web_fetch_providers] == [provider]
-        results = await _search_rows(paths, "--provider", provider)
-        assert results == [{"url": _TARGET, "abstract": "Article abstract"}]
+        results = await _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
+        assert results == [{"type": "web", "url": _TARGET, "abstract": "Article abstract"}]
         _assert_metadata(runtime, results)
         assert len(calls) == 1 and _assert_web_request(calls[0], provider) == "search"
         assert _chat_models(calls) == []
 
         admitted_url = results[0]["url"]
-        assert await _filtering_cli(paths, ["url-fetch", admitted_url]) == (0, f"{_BODY}\n", "")
+        assert await _filtering_cli(paths, ["fetch", admitted_url]) == (0, f"{_BODY}\n", "")
         assert [request.url.host for request in calls] == [
             f"{provider}.test",
             f"{provider}.test",
@@ -756,7 +773,7 @@ async def test_direct_fetch_cache_and_focus(
         paths, _transport(calls, responses), web=(provider,), web_options=options
     ) as runtime:
         assert runtime.store.get(normalize_url(_TARGET)) is None
-        args = ["url-fetch", _TARGET, *([focus] if focus is not None else [])]
+        args = ["fetch", _TARGET, *([focus] if focus is not None else [])]
         output = "Focused summary" if focus is not None else _BODY
         assert await _filtering_cli(paths, args) == (0, f"{output}\n", "")
         assert _assert_web_request(calls[0], provider) == "fetch"
@@ -769,7 +786,7 @@ async def test_direct_fetch_cache_and_focus(
         _assert_record(runtime, URLStatus.READY, _BODY)
 
         completed_calls = list(calls)
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{_BODY}\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{_BODY}\n", "")
         assert calls == completed_calls
         _assert_record(runtime, URLStatus.READY, _BODY)
 
@@ -811,8 +828,8 @@ async def test_search_member_fallback(paths: RuntimePaths, provider: str, failur
         web_options=_member_options(provider),
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
-        results = await _search_rows(paths, "--provider", provider)
-        assert results == [{"url": _TARGET, "abstract": "Backup abstract"}]
+        results = await _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
+        assert results == [{"type": "web", "url": _TARGET, "abstract": "Backup abstract"}]
         _assert_metadata(runtime, results)
         assert runtime.store.get(normalize_url(failed_url)) is None
         assert failed_body not in json.dumps(results)
@@ -838,7 +855,7 @@ async def test_fetch_member_fallback(paths: RuntimePaths, provider: str, failure
         web_options=_member_options(provider),
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{_BODY}\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{_BODY}\n", "")
         assert len(calls) == 4
         _assert_member_attempts(calls[:2], provider, "fetch")
         assert _chat_models(calls) == ["judge", "safety"]
@@ -866,7 +883,7 @@ async def test_fetch_provider_fallback(paths: RuntimePaths, first: str, failure:
         web=_PROVIDERS,
         fetch_order=[first, peer],
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
             0,
             f"{accepted_body}\n",
             "",
@@ -912,7 +929,7 @@ async def test_fetch_provider_execution_exhaustion(
     async with _gateway(
         paths, _transport(calls, responses), web=_PROVIDERS, fetch_order=[first, peer]
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (1, "", f"{error.message}\n")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (1, "", f"{error.message}\n")
         _assert_record(runtime, URLStatus.NEED_FETCH)
         assert await send_request(paths.socket_file, URLFetchRequest(_TARGET)) == error
         _assert_record(runtime, URLStatus.NEED_FETCH)
@@ -936,7 +953,7 @@ async def test_fetch_provider_semantic_exhaustion(paths: RuntimePaths, first: st
         web=_PROVIDERS,
         fetch_order=[first, peer],
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
             0,
             f"{UNAVAILABLE_MESSAGE}\n",
             "",
@@ -954,7 +971,7 @@ async def test_fetch_provider_semantic_exhaustion(paths: RuntimePaths, first: st
         _assert_record(runtime, URLStatus.UNAVAILABLE)
 
         completed_calls = list(calls)
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET, "关注点"]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET, "关注点"]) == (
             0,
             f"{UNAVAILABLE_MESSAGE}\n",
             "",
@@ -975,7 +992,7 @@ async def test_invalid_judge_protocol_stops_fetch_fallback(paths: RuntimePaths, 
         web=_PROVIDERS,
         fetch_order=[first, peer],
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (1, "", f"{error.message}\n")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (1, "", f"{error.message}\n")
         _assert_record(runtime, URLStatus.NEED_FETCH)
         assert await send_request(paths.socket_file, URLFetchRequest(_TARGET)) == error
         _assert_record(runtime, URLStatus.NEED_FETCH)
@@ -1029,12 +1046,14 @@ async def test_shared_member_gate(paths: RuntimePaths, provider: str) -> None:
         assert first_gate.limit == second_gate.limit == 1
         gates = (first_gate, second_gate)
 
-        search = asyncio.create_task(_search_rows(paths, "--provider", provider))
+        search = asyncio.create_task(
+            _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
+        )
         try:
             await asyncio.wait_for(search_entered.wait(), timeout=1)
             assert not search.done()
             assert tuple(gate.in_use for gate in gates) == (1, 0)
-            assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{_BODY}\n", "")
+            assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{_BODY}\n", "")
             assert fetch_gate_states == [(1, 1)]
             assert tuple(gate.in_use for gate in gates) == (1, 0)
             assert not search.done()

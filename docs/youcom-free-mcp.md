@@ -39,7 +39,7 @@ service deployment is needed.
 
 After updating an existing configuration, restart the gateway. Restarting clears
 in-memory URL admission and prepared content, so search again before using
-`url-fetch`.
+`fetch`.
 
 ## Existing REST behavior and quota
 

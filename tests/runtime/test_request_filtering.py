@@ -6,6 +6,8 @@ import pytest
 
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.errors import ErrorCode, InputFailure
+from agent_search_gateway.models import SearchEntry, SearchRequest
+from agent_search_gateway.orchestrators.search_plan import SearchKey
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
@@ -14,7 +16,7 @@ from tests.runtime.test_runtime_assembly import _config, _environment
 
 
 @pytest.mark.parametrize("provider", ["tinyfish", "firecrawl"])
-async def test_keyword_selector_excludes_fetch_only_and_disabled_providers(
+async def test_web_selector_excludes_fetch_only_and_disabled_providers(
     tmp_path: Path, provider: str
 ) -> None:
     calls: list[httpx.Request] = []
@@ -34,11 +36,12 @@ async def test_keyword_selector_excludes_fetch_only_and_disabled_providers(
     original = runtime.web_search_providers
     try:
         with pytest.raises(InputFailure) as error:
-            await runtime.search_orchestrator.keyword_search(
-                "query", request_id="11111111", provider=provider
+            await runtime.search_orchestrator.search(
+                SearchRequest(keywords=("query",), providers={f"web:{provider}": (SearchEntry(),)}),
+                request_id="11111111",
             )
         assert error.value.code is ErrorCode.BAD_REQUEST
-        assert error.value.message == f"No enabled keyword-search provider matches '{provider}'"
+        assert error.value.message == "Search selector has no enabled match"
         assert calls == []
         assert not list(paths.results_dir.glob("*"))
         assert runtime.web_search_providers is original
@@ -51,13 +54,13 @@ async def test_keyword_selector_excludes_fetch_only_and_disabled_providers(
     ("provider", "model"),
     [
         ("primary", None),
-        (None, "global"),
+        ("primary", "global"),
         ("openai", None),
         ("primary", "search"),
     ],
 )
 async def test_llm_selectors_do_not_match_client_protocol_or_fetch_namespace(
-    tmp_path: Path, provider: str | None, model: str | None
+    tmp_path: Path, provider: str, model: str | None
 ) -> None:
     calls: list[httpx.Request] = []
 
@@ -75,8 +78,11 @@ async def test_llm_selectors_do_not_match_client_protocol_or_fetch_namespace(
     try:
         assert set(runtime.llm_clients) == {"primary", "secondary"}
         with pytest.raises(InputFailure) as error:
-            await runtime.search_orchestrator.llm_search(
-                "prompt", request_id="11111111", provider=provider, model=model
+            await runtime.search_orchestrator.search(
+                SearchRequest(
+                    question="prompt", providers={f"llm:{provider}": (SearchEntry(model=model),)}
+                ),
+                request_id="11111111",
             )
         assert error.value.code is ErrorCode.BAD_REQUEST
         assert calls == []
@@ -106,11 +112,9 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
 
     registry = build_default_registry()
     raw = _config()
-    raw["search_llm"] = {
-        "providers": [
-            {"provider": "secondary", "model": "search", "extra_body": {"temperature": 0.3}}
-        ]
-    }
+    aliases = raw["llm_providers"]
+    assert isinstance(aliases, dict)
+    aliases["secondary"]["search"]["extra_body"] = {"temperature": 0.3}
     resolved = resolve_config(raw, registry, _environment())
     runtime = await Runtime.build(
         resolved,
@@ -121,17 +125,22 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
     web_search, web_fetch = runtime.web_search_providers, runtime.web_fetch_providers
     clients, quotas = runtime.llm_clients, runtime.quotas
     search = runtime.search_orchestrator
-    invocations = search._llm_invocations
+    invocations = search._catalog.llms
     stages = search._stages
     scheduler = stages._fetch_scheduler
     public_pool = scheduler._public_pool
     try:
         path = Path(
-            await search.llm_search(
-                "prompt", request_id="11111111", provider="secondary", model="search"
+            await search.search(
+                SearchRequest(
+                    question="prompt", providers={"llm:secondary": (SearchEntry(model="search"),)}
+                ),
+                request_id="11111111",
             )
         )
-        assert path.read_text() == '{"url":"https://example.com/result","abstract":"Found"}\n'
+        assert path.read_text() == (
+            '{"type":"web","url":"https://example.com/result","abstract":"Found"}\n'
+        )
         assert len(calls) == 1 and calls[0].url.host == "llm-secondary.example.test"
         body = json.loads(calls[0].content)
         assert body["model"] == "search" and body["temperature"] == 0.3
@@ -144,11 +153,18 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
             runtime.web_search_providers is web_search and runtime.web_fetch_providers is web_fetch
         )
         assert runtime.llm_clients is clients and runtime.quotas is quotas
-        assert search._llm_invocations is invocations and search._stages is stages
+        assert search._catalog.llms is invocations and search._stages is stages
         assert stages._fetch_scheduler is scheduler and scheduler._public_pool is public_pool
         assert public_pool.config.invocations == resolved.llm.public_pool.invocations
         assert [item.provider for item in public_pool.config.invocations] == ["primary"]
-        await search.llm_search("again", request_id="22222222")
+        await search.search(
+            SearchRequest(
+                question="again", providers={"llm:secondary": (SearchEntry(model="new"),)}
+            ),
+            request_id="22222222",
+        )
         assert len(calls) == 2
+        assert json.loads(calls[1].content)["model"] == "new"
+        assert invocations[SearchKey("llm", "secondary")].model == "search"
     finally:
         await runtime.aclose()

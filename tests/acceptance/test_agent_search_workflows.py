@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from io import StringIO
 from pathlib import Path
 from time import monotonic
@@ -13,8 +14,9 @@ import pytest
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.config import load_toml, resolve_config
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.models import AgentInvocation
+from agent_search_gateway.models import AgentInvocation, SearchEntry, SearchRequest
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
@@ -22,12 +24,59 @@ from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.acceptance import build_acceptance_runtime
 from tests.support.agent_cli import write_fake_cli
-from tests.support.agent_search import agent_orchestrator, paper_markdown, web_markdown
+from tests.support.agent_search import agent_orchestrator, web_markdown
+from tests.support.unified_search import CALLS, PAPER, UNION, cli, frame, unified_gateway
+
+_OPENALEX_ROW = {
+    "type": "paper",
+    "title": "Shared Paper",
+    "authors": [],
+    "abstract": "Paper abstract",
+    "identifiers": {
+        "doi": "",
+        "arxiv_id": "",
+        "semantic_scholar_id": "",
+        "openalex_id": "W123456",
+        "dblp_key": "",
+        "core_id": "",
+    },
+    "published_date": None,
+    "updated_date": None,
+    "url": "https://example.test/paper",
+    "pdf_url": "https://example.test/metadata.pdf",
+    "venue": "",
+    "topics": [],
+    "citation_counts": {},
+    "is_open_access": None,
+    "oa_status": "",
+    "license": "",
+    "sources": ["openalex"],
+}
+
+
+def assert_results(path: Path, *rows: Mapping[str, object]) -> None:
+    assert path.name.startswith("search-") and path.suffix == ".jsonl"
+    assert len(path.stem.removeprefix("search-")) == 8
+    expected = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
+    assert path.read_bytes() == expected.encode()
+
+
+def assert_fetch_calls(calls: list[httpx.Request], url: str, content: str) -> None:
+    extract, judge, safety = calls
+    assert extract.url.host == "fetch.example.test"
+    assert json.loads(extract.content) == {"url": url}
+    for call in (judge, safety):
+        assert call.url.host == "llm.example.test"
+        assert json.loads(call.content)["model"] == "fetch-model"
+    assert [json.loads(call.content)["messages"][-1]["content"] for call in (judge, safety)] == [
+        f"Candidate content:\n{content}",
+        f"Final content:\n{content}",
+    ]
 
 
 async def build_agent_acceptance(
     directory: Path,
-    entries: list[tuple[str, str | None]],
+    defaults: dict[str, str | None],
     *,
     allow_pin: bool = True,
 ) -> tuple[RuntimePaths, Runtime, Path, list[httpx.Request]]:
@@ -36,7 +85,7 @@ async def build_agent_acceptance(
     )
     evidence = directory / "calls.jsonl"
     provider_blocks: list[str] = []
-    for alias in dict.fromkeys(alias for alias, _ in entries):
+    for alias, model in defaults.items():
         command = write_fake_cli(
             directory,
             f"""
@@ -56,11 +105,6 @@ async def build_agent_acceptance(
                 sys.exit(3)
             if query.startswith("EMPTY"):
                 response = {web_markdown(abstract="")!r}
-            elif query == "partial" and paper:
-                response = "invalid paper"
-            elif paper:
-                response = {paper_markdown(pdf="https://example.test/metadata.pdf")!r}
-                response = response.replace("Paper abstract", model)
             else:
                 response = {web_markdown()!r}.replace("Agent result", model)
             print(json.dumps({{"status": "SUCCESS", "response": response}}))
@@ -71,20 +115,21 @@ async def build_agent_acceptance(
             f'[agent_providers.{alias}]\nharness = "antigravity"\n'
             f"command = {json.dumps(str(command))}\n"
             "max_concurrency = 2\ntimeout_seconds = 5\n"
+            f"[agent_providers.{alias}.search]\n"
+            + ("" if model is None else "model = " + json.dumps(model) + "\n")
         )
-    invocation_blocks = [
-        "[[search_agent.providers]]\nprovider = "
-        + json.dumps(alias)
-        + "\n"
-        + ("" if model is None else "model = " + json.dumps(model) + "\n")
-        for alias, model in entries
-    ]
     config = """
 [web_providers.jina]
 enable_search = false
 enable_fetch = true
 [[web_providers.jina.credentials]]
 api_url = "https://fetch.example.test"
+
+[academic_providers.openalex]
+enabled = true
+[[academic_providers.openalex.credentials]]
+api_url = "https://academic.example.test"
+api_key_env = "ENV_A"
 
 [llm_providers.fetch]
 protocol = "openai"
@@ -93,41 +138,45 @@ api_endpoint = "chat_completions"
 api_url = "https://llm.example.test"
 api_key_env = "ENV_D"
 
+[llm_providers.fetch.search]
+model = "lookup"
+
 [[fetch_llm.providers]]
 provider = "fetch"
 model = "fetch-model"
 
-[[search_llm.providers]]
-provider = "fetch"
-model = "lookup"
-[[search_llm.providers]]
-provider = "fetch"
-model = "unused"
-
 [retry]
 max_attempts = 1
-""" + "\n".join(provider_blocks + invocation_blocks)
+""" + "\n".join(provider_blocks)
     paths.config_file.write_text(config)
     calls: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
+        if request.url.host == "academic.example.test":
+            if request.url.params["search"] in {"partial", "failure"}:
+                return httpx.Response(200, json={"results": "invalid"})
+            paper = {
+                "id": "https://openalex.org/W123456",
+                "title": "Shared Paper",
+                "abstract_inverted_index": {"abstract": [1], "Paper": [0]},
+                "primary_location": {
+                    "landing_page_url": "https://example.test/paper",
+                    "pdf_url": "https://example.test/metadata.pdf",
+                },
+            }
+            return httpx.Response(200, json={"results": [paper]})
         if request.url.host == "fetch.example.test":
             target = json.loads(request.content)["url"]
             if target == "https://example.test/metadata.pdf":
                 return httpx.Response(200, text="Readable body extracted from the PDF")
             return httpx.Response(200, text="Full fetched article")
+        assert request.url.host == "llm.example.test"
         payload = json.loads(request.content)
         if payload["model"] == "lookup":
             query = payload["messages"][1]["content"]
-            if query.startswith("EMPTY"):
-                output = web_markdown(abstract="")
-            else:
-                output = (
-                    paper_markdown()
-                    if "## Paper" in payload["messages"][0]["content"]
-                    else web_markdown()
-                )
+            assert "## Paper" not in payload["messages"][0]["content"]
+            output = web_markdown(abstract="") if query.startswith("EMPTY") else web_markdown()
             return httpx.Response(200, json={"choices": [{"message": {"content": output}}]})
         assert payload["model"] == "fetch-model"
         content = (
@@ -137,11 +186,16 @@ max_attempts = 1
         )
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
+    academic_registry = build_default_academic_registry()
     runtime = await Runtime.build(
         resolve_config(
-            load_toml(paths.config_file), build_default_registry(), {"ENV_D": "example"}
+            load_toml(paths.config_file),
+            build_default_registry(),
+            {"ENV_D": "example", "ENV_A": "example"},
+            academic_registry=academic_registry,
         ),
         paths,
+        academic_registry=academic_registry,
         http_client_factory=lambda **kwargs: httpx.AsyncClient(
             transport=httpx.MockTransport(handler), **kwargs
         ),
@@ -180,7 +234,9 @@ async def test_agent_cli_receives_response_after_old_socket_deadline(
     )
 
     async def exercise() -> tuple[int, str, str]:
-        outcome = await invoke(paths, ["agent-search", "q", "--scope", "web"])
+        outcome = await invoke(
+            paths, ["search", "--question", "q", "--providers", '{"agent:a":[{}]}']
+        )
         await runner_done.wait()
         return outcome
 
@@ -210,73 +266,85 @@ async def test_agent_cli_receives_response_after_old_socket_deadline(
     assert err == ""
     path = Path(out.strip())
     assert path.is_absolute() and out == f"{path}\n"
-    assert path.parent == paths.results_dir and path.name.startswith("agent-")
-    assert [json.loads(line) for line in path.read_text().splitlines()] == [
-        {"url": "https://example.test/web", "abstract": "Agent result"}
-    ]
+    assert path.parent == paths.results_dir
+    assert_results(
+        path, {"type": "web", "url": "https://example.test/web", "abstract": "Agent result"}
+    )
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(tmp_path: Path, scope: str) -> None:
+@pytest.mark.parametrize(
+    "providers",
+    [
+        pytest.param({"agent:a": [{}]}, id="agent"),
+        pytest.param({"academic:openalex": [{}]}, id="academic"),
+        pytest.param({"agent:a": [{}], "academic:openalex": [{}]}, id="mixed"),
+    ],
+)
+async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(
+    tmp_path: Path, providers: dict[str, list[dict[str, str]]]
+) -> None:
     paths, runtime, evidence, http_calls = await build_agent_acceptance(
-        tmp_path, [("a", None)], allow_pin=False
+        tmp_path, {"a": None}, allow_pin=False
     )
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with _running_daemon(daemon):
-        code, out, err = await invoke(paths, ["agent-search", "q", "--scope", scope])
-        assert code == 0 and err == ""
+        code, out, err = await invoke(
+            paths, ["search", "--question", "q", "--providers", json.dumps(providers)]
+        )
+        assert code == 0 and err == "", err
         path = Path(out.strip())
         assert path.is_absolute() and out == str(path) + "\n"
-        assert path.parent == paths.results_dir and path.name.startswith("agent-")
-        assert len(path.stem.removeprefix("agent-")) == 8
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
-        assert all(row["abstract"] == "harness-default" for row in rows)
-        if scope == "web":
-            assert rows == [{"url": "https://example.test/web", "abstract": "harness-default"}]
-        elif scope == "paper":
-            assert len(rows) == 1 and "type" not in rows[0] and rows[0]["sources"] == ["agent:a"]
+        assert path.parent == paths.results_dir
+        expected: list[Mapping[str, object]] = []
+        if "agent:a" in providers:
+            expected.append(
+                {"type": "web", "url": "https://example.test/web", "abstract": "harness-default"}
+            )
+            observation = json.loads(evidence.read_text())
+            assert observation["alias"] == "a" and observation["model"] == "harness-default"
+            assert observation["branch"] == "web"
         else:
-            assert [row["type"] for row in rows] == ["web", "paper"]
-            assert rows[1]["sources"] == ["agent:a"]
-        assert not http_calls
-        observations = [json.loads(line) for line in evidence.read_text().splitlines()]
-        assert len(observations) == (2 if scope == "all" else 1)
-        assert all(row["model"] == "harness-default" for row in observations)
+            assert not evidence.exists()
+        if "academic:openalex" in providers:
+            expected.append(_OPENALEX_ROW)
+            (academic,) = http_calls
+            assert academic.url.host == "academic.example.test"
+            assert academic.url.path == "/works" and academic.url.params["search"] == "q"
+        else:
+            assert not http_calls
+        assert_results(path, *expected)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
         for row in rows:
             landing = runtime.store.get(normalize_url(row["url"]))
             assert landing is not None and landing.abstract == row["abstract"]
             if "pdf_url" in row:
                 assert row["pdf_url"] == "https://example.test/metadata.pdf"
                 assert runtime.store.get(normalize_url(row["pdf_url"])) is None
-            assert await invoke(paths, ["url-fetch", row["url"]]) == (
+            before = len(http_calls)
+            assert await invoke(paths, ["fetch", row["url"]]) == (
                 0,
                 "Full fetched article\n",
                 "",
             )
-        assert await invoke(paths, ["url-fetch", rows[0]["url"], "focus"]) == (
+            assert_fetch_calls(http_calls[before:], row["url"], "Full fetched article")
+        before = len(http_calls)
+        assert await invoke(paths, ["fetch", rows[0]["url"], "focus"]) == (
             0,
             "Focused fetched article\n",
             "",
         )
-        assert any(request.url.host == "llm.example.test" for request in http_calls)
-        assert any(request.url.host == "fetch.example.test" for request in http_calls)
-        if scope != "web":
+        (summary,) = http_calls[before:]
+        assert summary.url.host == "llm.example.test"
+        assert json.loads(summary.content)["model"] == "fetch-model"
+        if "academic:openalex" in providers:
             pdf_url = rows[-1]["pdf_url"]
             before = len(http_calls)
-            assert await invoke(paths, ["url-fetch", pdf_url]) == (
+            assert await invoke(paths, ["fetch", pdf_url]) == (
                 0,
                 "Readable body extracted from the PDF\n",
                 "",
             )
-            extract, judge, safety = http_calls[before:]
-            assert extract.url.host == "fetch.example.test"
-            assert json.loads(extract.content) == {"url": pdf_url}
-            assert [
-                json.loads(call.content)["messages"][-1]["content"] for call in (judge, safety)
-            ] == [
-                "Candidate content:\nReadable body extracted from the PDF",
-                "Final content:\nReadable body extracted from the PDF",
-            ]
+            assert_fetch_calls(http_calls[before:], pdf_url, "Readable body extracted from the PDF")
         gate = runtime.quotas.get_agent("a")
         assert gate is not None and gate.in_use == 0
     assert not paths.socket_file.exists()
@@ -284,13 +352,15 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(tmp_path: Path, s
 
 @pytest.mark.parametrize("kind", ["llm", "agent"])
 @pytest.mark.parametrize(
-    "scope, empty", [("web", False), ("paper", False), ("all", False), ("web", True)]
+    "mixed, empty",
+    [(False, False), (True, False), (False, True)],
+    ids=["web", "mixed", "empty"],
 )
 async def test_large_search_preserves_selected_schema_and_empty_success(
-    tmp_path: Path, kind: str, scope: str, empty: bool
+    tmp_path: Path, kind: str, mixed: bool, empty: bool
 ) -> None:
     paths, runtime, evidence, calls = await build_agent_acceptance(
-        tmp_path, [("a", "selected"), ("b", "unused")]
+        tmp_path, {"a": "selected", "b": "unused"}
     )
     cap, provider, model = (
         (131072, "fetch", "lookup") if kind == "llm" else (98304, "a", "selected")
@@ -298,47 +368,47 @@ async def test_large_search_preserves_selected_schema_and_empty_success(
     query = (
         ("EMPTY" if empty else "LOOKUP") + "x" * cap + "DroppedMiddle" + "y" * (cap // 3) + "END"
     )
+    providers = {f"{kind}:{provider}": [{"model": model}]}
+    if mixed:
+        providers["academic:openalex"] = [{}]
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
         code, out, err = await invoke(
             paths,
-            [f"{kind}-search", query, "--scope", scope, "--provider", provider, "--model", model],
+            [
+                "search",
+                "--question",
+                query,
+                "--keywords",
+                "topic",
+                "--providers",
+                json.dumps(providers),
+            ],
         )
-        assert code == 0 and err == ""
-        rows = [json.loads(line) for line in Path(out.strip()).read_text().splitlines()]
-    if empty:
-        assert rows == []
-    elif scope == "all":
-        assert [row["type"] for row in rows] == ["web", "paper"]
-        assert rows[1]["sources"] == [f"{kind}:{provider}"]
-    elif scope == "paper":
-        assert (
-            len(rows) == 1
-            and "type" not in rows[0]
-            and rows[0]["sources"] == [f"{kind}:{provider}"]
-        )
-    else:
-        assert len(rows) == 1 and set(rows[0]) == {"url", "abstract"}
-    count = 2 if scope == "all" else 1
+        assert code == 0 and err == "", err
+        path = Path(out.strip())
+        if empty:
+            assert_results(path)
+        else:
+            abstract = "Agent result" if kind == "llm" else "selected"
+            web = {"type": "web", "url": "https://example.test/web", "abstract": abstract}
+            assert_results(path, web, *([_OPENALEX_ROW] if mixed else []))
+    academic = [call for call in calls if call.url.host == "academic.example.test"]
+    assert [call.url.params["search"] for call in academic] == (["topic"] if mixed else [])
     if kind == "agent":
-        observed = [json.loads(line) for line in evidence.read_text().splitlines()]
-        assert len(observed) == count and not calls
-        assert all(
-            row["alias"] == provider
-            and row["model"] == model
-            and row["clipped"]
-            and row["has_tail"]
-            and row["dropped_middle"]
-            and row["prompt_bytes"] <= cap
-            for row in observed
-        )
+        assert calls == academic
+        observed = json.loads(evidence.read_text())
+        assert observed["alias"] == provider and observed["model"] == model
+        assert observed["branch"] == "web" and observed["prompt_bytes"] <= cap
+        assert observed["clipped"] and observed["has_tail"] and observed["dropped_middle"]
     else:
-        assert len(calls) == count and not evidence.exists()
-        for request in calls:
-            assert len(request.content) <= cap and b"DroppedMiddle" not in request.content
-            payload = json.loads(request.content)
-            assert payload["model"] == model
-            retained = payload["messages"][1]["content"]
-            assert "[... truncated ...]" in retained and retained.endswith("END")
+        assert not evidence.exists()
+        (request,) = [call for call in calls if call.url.host != "academic.example.test"]
+        assert request.url.host == "llm.example.test"
+        assert len(request.content) <= cap and b"DroppedMiddle" not in request.content
+        payload = json.loads(request.content)
+        assert payload["model"] == model
+        retained = payload["messages"][1]["content"]
+        assert "[... truncated ...]" in retained and retained.endswith("END")
 
 
 async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quota(
@@ -354,9 +424,13 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     write_valid_config(paths.config_file)
     raw = load_toml(paths.config_file)
     raw["agent_providers"] = {
-        "primary": {"harness": "antigravity", "command": str(command), "max_concurrency": 1}
+        "primary": {
+            "harness": "antigravity",
+            "command": str(command),
+            "max_concurrency": 1,
+            "search": {},
+        }
     }
-    raw["search_agent"] = {"providers": [{"provider": "primary"}]}
 
     def unexpected_http(request: httpx.Request) -> httpx.Response:
         raise AssertionError("Agent search must use its CLI")
@@ -371,7 +445,10 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     monkeypatch.setattr(antigravity_cli, "_TERMINATE_GRACE_SECONDS", 0.05)
     state: dict[str, object] = {}
     task = asyncio.create_task(
-        runtime.search_orchestrator.agent_search("x" * 100000, request_id="abcd1234")
+        runtime.search_orchestrator.search(
+            SearchRequest(question="x" * 100000, providers={"agent:primary": (SearchEntry(),)}),
+            request_id="abcd1234",
+        )
     )
     try:
         state = await wait_for_json(ready)
@@ -390,60 +467,105 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
         await runtime.aclose()
 
 
-async def test_agent_default_only_model_selector_starts_no_process(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["agent-search", "q"],
+        ["search", "--question", "q", "--model", "harness-default"],
+        ["search", "--question", "q", "--scope", "paper"],
+    ],
+)
+async def test_retired_agent_arguments_start_no_process(
+    tmp_path: Path, argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
     paths, runtime, evidence, calls = await build_agent_acceptance(
-        tmp_path, [("a", None)], allow_pin=False
+        tmp_path, {"a": None}, allow_pin=False
     )
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
-        assert await invoke(paths, ["agent-search", "q", "--model", "harness-default"]) == (
-            1,
-            "",
-            "No Agent search invocation matches model 'harness-default'\n",
-        )
+        with pytest.raises(SystemExit) as caught:
+            await invoke(paths, argv)
+        assert caught.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.endswith("error: Invalid arguments. See --help for usage.\n")
+        assert "harness-default" not in captured.err
         assert not evidence.exists() and not calls and not list(paths.results_dir.iterdir())
 
 
 async def test_agent_pinned_selection_duplicate_entries_and_followup_are_independent(
     tmp_path: Path,
 ) -> None:
-    paths, runtime, evidence, calls = await build_agent_acceptance(
-        tmp_path,
-        [("a", None), ("a", None), ("a", "m1"), ("b", "m2")],
-    )
+    paths, runtime, evidence, calls = await build_agent_acceptance(tmp_path, {"a": None, "b": "m2"})
+    base = ["search", "--question", "q", "--providers"]
+    repeated = [{}, {}, {"model": "m1"}]
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
-        first = await invoke(paths, ["agent-search", "q", "--provider", "b", "--model", "m2"])
-        assert first[0] == 0
+        first = await invoke(paths, [*base, '{"agent:b":[{"model":"m2"}]}'])
+        assert first[0] == 0 and first[2] == ""
         observations = [json.loads(line) for line in evidence.read_text().splitlines()]
         assert [(r["alias"], r["model"]) for r in observations] == [("b", "m2")]
-        assert json.loads(Path(first[1].strip()).read_text())["abstract"] == "m2"
-        outcomes = await asyncio.gather(
-            invoke(paths, ["agent-search", "q", "--provider", "a"]),
-            invoke(paths, ["agent-search", "q", "--model", "m2"]),
+        assert_results(
+            Path(first[1].strip()),
+            {"type": "web", "url": "https://example.test/web", "abstract": "m2"},
         )
-        assert all(outcome[0] == 0 for outcome in outcomes)
-        assert (await invoke(paths, ["agent-search", "q"]))[0] == 0
+        outcomes = await asyncio.gather(
+            invoke(paths, [*base, json.dumps({"agent:a": repeated})]),
+            invoke(paths, [*base, '{"agent:b":[{}]}']),
+        )
+        assert all(code == 0 and err == "" for code, _, err in outcomes)
+        both = json.dumps({"agent:a": repeated, "agent:b": [{}]})
+        assert (await invoke(paths, [*base, both]))[0] == 0
         observations = [json.loads(line) for line in evidence.read_text().splitlines()]
         assert len(observations) == len({r["pid"] for r in observations}) == 9
-        assert sum(r["model"] == "harness-default" for r in observations) == 4
-        assert sum(r["model"] == "m1" for r in observations) == 2
-        assert sum(r["model"] == "m2" for r in observations) == 3
+        assert Counter((r["alias"], r["model"]) for r in observations) == {
+            ("a", "harness-default"): 4,
+            ("a", "m1"): 2,
+            ("b", "m2"): 3,
+        }
+        assert all(r["branch"] == "web" for r in observations)
         assert not calls
+
+        code, _, err = await invoke(paths, ["search", "--question", "q"])
+        assert code == 0 and err == "", err
+        later = [json.loads(line) for line in evidence.read_text().splitlines()[9:]]
+        assert sorted((r["alias"], r["model"]) for r in later) == [
+            ("a", "harness-default"),
+            ("b", "m2"),
+        ]
+        assert sorted(call.url.host for call in calls) == [
+            "academic.example.test",
+            "llm.example.test",
+        ]
+        (llm,) = [call for call in calls if call.url.host == "llm.example.test"]
+        assert json.loads(llm.content)["model"] == "lookup"
 
 
 async def test_agent_partial_success_and_all_failure_write_only_valid_results(
     tmp_path: Path,
 ) -> None:
-    paths, runtime, _, _ = await build_agent_acceptance(tmp_path, [("a", None)])
+    paths, runtime, evidence, calls = await build_agent_acceptance(tmp_path, {"a": None})
+    targets = ["--providers", '{"agent:a":[{}],"academic:openalex":[{}]}']
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
-        code, out, err = await invoke(paths, ["agent-search", "partial", "--scope", "all"])
-        assert code == 0 and err == ""
-        assert [
-            json.loads(line)["type"] for line in Path(out.strip()).read_text().splitlines()
-        ] == ["web"]
+        code, out, err = await invoke(paths, ["search", "--question", "partial", *targets])
+        assert code == 0 and err == "", err
+        assert_results(
+            Path(out.strip()),
+            {"type": "web", "url": "https://example.test/web", "abstract": "harness-default"},
+        )
         files = set(paths.results_dir.iterdir())
-        assert await invoke(paths, ["agent-search", "failure", "--scope", "all"]) == (
+        assert await invoke(paths, ["search", "--question", "failure", *targets]) == (
             1,
             "",
-            "All Agent search branches failed\n",
+            "All search providers failed\n",
         )
         assert set(paths.results_dir.iterdir()) == files
+        assert [call.url.params["search"] for call in calls] == ["partial", "failure"]
+        observations = [json.loads(line) for line in evidence.read_text().splitlines()]
+        assert [row["branch"] for row in observations] == ["web", "web"]
+
+
+async def test_agent_child_finishes_after_all_six_other_invocations() -> None:
+    async with unified_gateway() as scenario:
+        search = frame(scenario.paths, "search", scenario.request)
+        result = await scenario.collect(search, CALLS)
+        scenario.check_result(result, UNION)
+        await scenario.check_fetch(lambda: cli(scenario.home, "asg", "fetch", PAPER))

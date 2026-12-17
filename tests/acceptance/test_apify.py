@@ -86,7 +86,7 @@ async def _assert_retryable_fetch_error(
     endpoints: list[str],
     error: ErrorResponse,
 ) -> None:
-    assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (1, "", f"{error.message}\n")
+    assert await _filtering_cli(paths, ["fetch", _TARGET]) == (1, "", f"{error.message}\n")
     assert _endpoints(calls) == endpoints
     _assert_record(runtime, URLStatus.NEED_FETCH)
 
@@ -96,7 +96,7 @@ async def _assert_retryable_fetch_error(
 
 
 async def _search_rows(paths: RuntimePaths, *options: str) -> list[dict[str, str]]:
-    path = _successful_path(await _filtering_cli(paths, ["keyword-search", _QUERY, *options]))
+    path = _successful_path(await _filtering_cli(paths, ["search", "--keywords", _QUERY, *options]))
     assert path.parent == paths.results_dir
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
@@ -105,7 +105,7 @@ async def _fetch_and_check_cache(
     paths: RuntimePaths, runtime: Runtime, calls: list[httpx.Request]
 ) -> None:
     before = len(calls)
-    args = ["url-fetch", _TARGET]
+    args = ["fetch", _TARGET]
     assert await _filtering_cli(paths, args) == (0, f"{_BODY}\n", "")
     stages = calls[before:]
     assert [(r.method, str(r.url)) for r in stages] == [
@@ -134,10 +134,10 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths) -> None:
     async with _gateway(
         paths, upstream, web=("firecrawl", "apify"), web_options=_OPTIONS, fetch_order=["apify"]
     ) as runtime:
-        results = await _search_rows(paths, "--provider", "apify")
+        results = await _search_rows(paths, "--providers", '{"web:apify":[{}]}')
         assert results == [
-            {"url": _TARGET, "abstract": "Article abstract"},
-            {"url": "https://article.test/other", "abstract": "Fallback title"},
+            {"type": "web", "url": _TARGET, "abstract": "Article abstract"},
+            {"type": "web", "url": "https://article.test/other", "abstract": "Fallback title"},
         ]
         for result in results:
             row = runtime.store.get(normalize_url(result["url"]))
@@ -240,7 +240,7 @@ async def test_failed_fetch_does_not_commit_body(
         web_options=_OPTIONS,
         fetch_order=["apify", "firecrawl"],
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{body}\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{body}\n", "")
         assert _endpoints(calls) == [_FETCH, _SCRAPE, _CHAT, _CHAT]
         assert _chat_models(calls) == ["judge", "safety"]
         for request in calls[2:]:
@@ -279,7 +279,7 @@ async def test_judge_rejection_makes_url_unavailable(paths: RuntimePaths) -> Non
     calls: list[httpx.Request] = []
     upstream = _judge_transport(calls, '{"ok":false}')
     async with _gateway(paths, upstream, web=("apify",), web_options=_OPTIONS) as runtime:
-        fetch = ["url-fetch", _TARGET]
+        fetch = ["fetch", _TARGET]
         for args in (fetch, [*fetch, "topic"]):
             assert await _filtering_cli(paths, args) == (0, f"{UNAVAILABLE_MESSAGE}\n", "")
             _assert_record(runtime, URLStatus.UNAVAILABLE)
@@ -312,7 +312,7 @@ async def test_focus_after_safety_preserves_full_text(paths: RuntimePaths) -> No
     upstream = _transport(calls, {_FETCH: _fetch_response()})
     async with _gateway(paths, upstream, web=("apify",), web_options=_OPTIONS) as runtime:
         focus = "关注点"
-        fetch = ["url-fetch", _TARGET]
+        fetch = ["fetch", _TARGET]
         assert await _filtering_cli(paths, [*fetch, focus]) == (0, "Focused summary\n", "")
         assert _endpoints(calls) == [_FETCH, _CHAT, _CHAT, _CHAT]
         assert _chat_models(calls) == ["judge", "safety", "focus_summary"]
@@ -335,9 +335,9 @@ async def test_only_selected_search_runs(paths: RuntimePaths, enabled: bool) -> 
     async with _gateway(
         paths, upstream, web=("apify", "firecrawl"), web_options=options
     ) as runtime:
-        selector = ["--provider", "firecrawl"] if enabled else []
+        selector = ["--providers", '{"web:firecrawl":[{}]}'] if enabled else []
         assert await _search_rows(paths, *selector) == [
-            {"url": _TARGET, "abstract": "Firecrawl abstract"}
+            {"type": "web", "url": _TARGET, "abstract": "Firecrawl abstract"}
         ]
         assert _endpoints(calls) == [_FIRECRAWL]
         _assert_record(runtime, URLStatus.NEED_FETCH)
@@ -349,7 +349,7 @@ async def test_disabled_fetch_makes_no_requests(paths: RuntimePaths) -> None:
     async with _gateway(
         paths, _transport(calls, {}), web=("apify",), web_options=options
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
             1,
             "",
             "No URL fetch providers are enabled\n",
@@ -361,8 +361,8 @@ async def test_disabled_fetch_makes_no_requests(paths: RuntimePaths) -> None:
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        (["keyword-search", "   "], "Query must not be empty"),
-        (["url-fetch", "relative/path"], "URL must be a valid HTTP or HTTPS URL"),
+        (["search", "--keywords", "   "], "Search text must be a nonblank UTF-8 string"),
+        (["fetch", "relative/path"], "URL must be a valid HTTP or HTTPS URL"),
     ],
     ids=["empty-query", "invalid-url"],
 )

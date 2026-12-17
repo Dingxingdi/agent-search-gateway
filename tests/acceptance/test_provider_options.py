@@ -18,7 +18,8 @@ from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
     ErrorResponse,
-    KeywordSearchRequest,
+    SearchEntry,
+    SearchRequest,
     ShutdownRequest,
     SuccessResponse,
     URLFetchRequest,
@@ -27,7 +28,6 @@ from agent_search_gateway.models import (
 from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter, SecretRedactor
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
-from agent_search_gateway.provider_options import OptionsMap
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
@@ -126,8 +126,9 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
     gates = {"initial": ControlledProvider(), "sibling": ControlledProvider()}
     attempts: list[tuple[float, str, object]] = []
     native: dict[str, object] = {"nested": {_KEY: _VALUE, "items": [_ITEM, _QUERY]}}
-    options: OptionsMap = {"tavily": deepcopy(native)}
-    private = KeywordSearchRequest("initial", options=options)
+    private = SearchRequest(
+        keywords=("initial",), providers={"web:tavily": (SearchEntry(extra_body=deepcopy(native)),)}
+    )
     _assert_clean(repr(private))
 
     async def backoff(delay: float) -> None:
@@ -177,7 +178,7 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
                 first = tasks.create_task(send_request(paths.socket_file, private))
                 await gates["initial"].entered.wait()
                 sibling = tasks.create_task(
-                    send_request(paths.socket_file, KeywordSearchRequest("sibling"))
+                    send_request(paths.socket_file, SearchRequest(keywords=("sibling",)))
                 )
                 await gates["sibling"].entered.wait()
                 gates["sibling"].release.set()
@@ -188,8 +189,8 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
             finally:
                 for gate in gates.values():
                     gate.release.set()
-        last = await send_request(paths.socket_file, KeywordSearchRequest("after"))
-        assert private.options == {"tavily": native}
+        last = await send_request(paths.socket_file, SearchRequest(keywords=("after",)))
+        assert private.providers == {"web:tavily": (SearchEntry(extra_body=native),)}
         expected = {"query": "initial", **native}
         assert attempts == [
             (0, "Bearer synthetic-first", expected),
@@ -209,7 +210,11 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
             _assert_clean(str(path))
             assert path.parent == paths.results_dir
             url = f"https://hit.test/{query}"
-            assert json.loads(path.read_text()) == {"url": url, "abstract": f"article-{query}"}
+            assert json.loads(path.read_text()) == {
+                "type": "web",
+                "url": url,
+                "abstract": f"article-{query}",
+            }
             record = runtime.store.get(normalize_url(url))
             assert record is not None
             _assert_clean(repr(record))
@@ -260,11 +265,11 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
         web_options={"brave": {"enable_fetch": False, "extra_body": defaults}},
         environ={"TEST_KEY": _AUTH["FIRST"]},
     ) as runtime:
-        request = KeywordSearchRequest("topic")
+        request = SearchRequest(keywords=("topic",))
         for count in (1, 2):
             response = await send_request(paths.socket_file, request)
             assert response == ErrorResponse(
-                ErrorCode.ALL_PROVIDERS_FAILED, "All keyword search provider pipelines failed"
+                ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed"
             )
             assert len(queries) == count
             assert not runtime.store._records and not list(paths.results_dir.iterdir())
@@ -272,6 +277,7 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
         assert isinstance(result, SuccessResponse)
         _assert_clean(result.text)
         assert json.loads(Path(result.text).read_text()) == {
+            "type": "web",
             "url": "https://article.test/",
             "abstract": "Useful result",
         }

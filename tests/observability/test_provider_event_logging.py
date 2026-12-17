@@ -18,9 +18,10 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import (
     AgentInvocation,
-    KeywordSearchRequest,
     LLMInvocation,
     RetryPolicy,
+    SearchEntry,
+    SearchRequest,
     SuccessResponse,
     URLStatus,
 )
@@ -32,7 +33,6 @@ from agent_search_gateway.observability import (
     log_event,
 )
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
@@ -50,7 +50,7 @@ from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.acceptance import AcceptanceRuntime
-from tests.support.agent_search import web_markdown
+from tests.support.agent_search import agent_orchestrator, web_markdown
 from tests.support.fakes import (
     FakeAcademicSearchProvider,
     FakeKeywordSearchProvider,
@@ -94,14 +94,10 @@ async def test_paper_workflow_logs_lifecycle_rejection_and_enrichment_without_pa
     log_file = tmp_path / "debug.log"
     session = configure_debug_logging(log_file, stderr=io.StringIO())
     try:
-        orchestrator = PaperSearchOrchestrator(
-            providers=(good, failed),
-            aggregator=PaperAggregator(("openalex", "core")),
-            resolver=resolver,
-            store=URLStore(),
-            result_writer=ResultWriter(tmp_path / "results"),
+        orchestrator = agent_orchestrator(
+            tmp_path / "results", (), {}, academic_providers=(good, failed), resolver=resolver
         )
-        await orchestrator.paper_search(query, request_id="11111111")
+        await orchestrator.search(SearchRequest(keywords=(query,)), request_id="11111111")
     finally:
         session.close()
 
@@ -246,7 +242,9 @@ async def test_provider_terminal_event_preserves_upstream_code_after_retries(
         task = asyncio.create_task(daemon.start())
         try:
             await asyncio.wait_for(daemon.ready.wait(), 1)
-            response = await send_request(paths.socket_file, KeywordSearchRequest("QUERY_SENTINEL"))
+            response = await send_request(
+                paths.socket_file, SearchRequest(keywords=("QUERY_SENTINEL",))
+            )
         finally:
             await daemon.stop_for_test()
             await task
@@ -332,15 +330,13 @@ async def test_paper_terminal_preserves_safe_diagnostics_and_restricts_reason(
     stderr = io.StringIO()
     session = configure_debug_logging(tmp_path / "paper.log", stderr=stderr)
     try:
-        orchestrator = PaperSearchOrchestrator(
-            providers=[provider],
-            aggregator=PaperAggregator(("academic",)),
-            resolver=None,
-            store=URLStore(),
-            result_writer=ResultWriter(tmp_path / "results"),
+        orchestrator = agent_orchestrator(
+            tmp_path / "results", (), {}, academic_providers=(provider,)
         )
         with pytest.raises(ExecutionFailure):
-            await orchestrator.paper_search("QUERY_SENTINEL", request_id="12345678")
+            await orchestrator.search(
+                SearchRequest(keywords=("QUERY_SENTINEL",)), request_id="12345678"
+            )
     finally:
         session.close()
     for logged in (stderr.getvalue(), (tmp_path / "paper.log").read_text()):
@@ -357,17 +353,17 @@ async def test_paper_terminal_preserves_safe_diagnostics_and_restricts_reason(
 
 
 @pytest.mark.parametrize("kind", ["llm", "agent"])
-async def test_repeated_text_invocations_own_each_scope_terminal(
+async def test_repeated_text_invocations_own_each_terminal(
     tmp_path: Path,
     kind: str,
 ) -> None:
-    class ScopedClient(FakeLLMClient):
+    class MixedOutcomeClient(FakeLLMClient):
         async def complete_text(
             self,
             invocation: LLMInvocation,
             messages: Sequence[ChatMessage],
         ) -> str:
-            if "## Paper" in messages[0]["content"]:
+            if invocation.model == "model":
                 raise ExecutionFailure(
                     ErrorCode.ALL_PROVIDERS_FAILED,
                     "MESSAGE_SENTINEL",
@@ -382,11 +378,12 @@ async def test_repeated_text_invocations_own_each_scope_terminal(
                 )
             return web_markdown()
 
-    client = ScopedClient("same")
+    client = MixedOutcomeClient("same")
     invocation = LLMInvocation("same", "model")
 
     async def runner(model: str | None, messages: Sequence[ChatMessage]) -> str:
-        return await client.complete_text(invocation, messages)
+        assert model is not None
+        return await client.complete_text(LLMInvocation("same", model), messages)
 
     stages = make_llm_stages(
         {"same": client},
@@ -398,8 +395,9 @@ async def test_repeated_text_invocations_own_each_scope_terminal(
     )
     search = SearchOrchestrator(
         keyword_providers=(),
-        llm_invocations=(invocation, invocation),
-        agent_invocations=(AgentInvocation("same", "model"), AgentInvocation("same", "model")),
+        llm_invocations=(invocation,),
+        llm_protocols={"same": ("openai", "chat_completions")},
+        agent_invocations=(AgentInvocation("same", "model"),),
         stages=stages,
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
@@ -407,9 +405,10 @@ async def test_repeated_text_invocations_own_each_scope_terminal(
     stderr = io.StringIO()
     session = configure_debug_logging(tmp_path / "text.log", stderr=stderr)
     try:
+        entries = (SearchEntry(), SearchEntry(model="OVERRIDE_SENTINEL")) * 2
+        request = SearchRequest(question="PROMPT_SENTINEL", providers={f"{kind}:same": entries})
         for request_id in ("12345678", "87654321"):
-            operation = search.llm_search if kind == "llm" else search.agent_search
-            result = Path(await operation("PROMPT_SENTINEL", request_id=request_id, scope="all"))
+            result = Path(await search.search(request, request_id=request_id))
             records = [json.loads(line) for line in result.read_text().splitlines()]
             assert len(records) == 1 and records[0]["url"] == "https://example.test/web"
     finally:
@@ -420,8 +419,8 @@ async def test_repeated_text_invocations_own_each_scope_terminal(
         completed = [line for line in lines if "event=provider_completed " in line]
         failed = [line for line in lines if "event=provider_failed " in line]
         assert len(completed) == len(failed) == 4
-        assert all(f"stage={kind}_search " in line for line in completed)
-        assert all(f"stage={kind}_paper_search " in line for line in failed)
+        assert all(f"stage={kind}_search " in line and "model=-" in line for line in completed)
+        assert all(f"stage={kind}_search " in line for line in failed)
         for terminal in failed:
             assert "model=model" in terminal
             assert "upstream_code=quota_exhausted" in terminal
@@ -431,10 +430,7 @@ async def test_repeated_text_invocations_own_each_scope_terminal(
         assert "SENTINEL" not in logged
 
 
-@pytest.mark.parametrize(
-    "phase",
-    ["keyword", "fetch_judge", "paper", "llm_web", "llm_paper", "agent_web", "agent_paper"],
-)
+@pytest.mark.parametrize("phase", ["web", "fetch_judge", "academic", "llm", "agent"])
 async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, phase: str) -> None:
     entered = asyncio.Event()
 
@@ -446,7 +442,7 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
         async def search(
             self, query: str, *, effective_options: PreparedOptions | None = None
         ) -> list[KeywordSearchHit]:
-            if phase == "keyword":
+            if phase == "web":
                 await block()
             return [
                 KeywordSearchHit("https://example.test", snippet="abstract", raw_content="body")
@@ -497,30 +493,31 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
                 CredentialPool("web", "owner", [CredentialMember(Keyword("owner"), web_gate)])
             )
         ],
-        llm_invocations=[invocation],
-        agent_invocations=[AgentInvocation("owner", "model")],
-        stages=stages,
-        store=store,
-        result_writer=ResultWriter(tmp_path),
-    )
-    paper = PaperSearchOrchestrator(
-        providers=[
+        academic_providers=[
             PooledAcademicProvider(
                 CredentialPool(
                     "academic", "owner", [CredentialMember(Academic("owner"), academic_gate)]
                 )
             )
         ],
-        aggregator=PaperAggregator(("owner",)),
-        resolver=None,
-        store=URLStore(),
+        llm_invocations=[invocation],
+        llm_protocols={"owner": ("openai", "chat_completions")},
+        agent_invocations=[AgentInvocation("owner", "model")],
+        stages=stages,
+        store=store,
         result_writer=ResultWriter(tmp_path),
     )
     stderr = io.StringIO()
     url = normalize_url("https://example.test")
+    family = "web" if phase == "fetch_judge" else phase
+    request = SearchRequest(
+        keywords=("prompt",),
+        question="prompt",
+        providers={f"{family}:owner": (SearchEntry(),)},
+    )
     if phase == "fetch_judge":
         async with asyncio.timeout(1):
-            await search.keyword_search("prompt", request_id="12345678")
+            await search.search(request, request_id="12345678")
         cached = store.get(url)
         assert cached is not None and cached.status is URLStatus.NEED_JUDGE
         assert not entered.is_set()
@@ -531,22 +528,8 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
                 store=store, scheduler=FetchScheduler((), stages), stages=stages
             )
             operation = fetch.url_fetch(url)
-        elif phase == "keyword":
-            operation = search.keyword_search("prompt", request_id="12345678")
-        elif phase == "paper":
-            operation = paper.paper_search("prompt", request_id="12345678")
-        elif phase.startswith("llm"):
-            operation = search.llm_search(
-                "prompt",
-                request_id="12345678",
-                scope="paper" if phase.endswith("paper") else "web",
-            )
         else:
-            operation = search.agent_search(
-                "prompt",
-                request_id="12345678",
-                scope="paper" if phase.endswith("paper") else "web",
-            )
+            operation = search.search(request, request_id="12345678")
         task = asyncio.create_task(operation)
         async with asyncio.timeout(1):
             await entered.wait()

@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import logging
 import re
 from collections import Counter
 from collections.abc import AsyncIterator, Sequence
@@ -24,18 +25,24 @@ from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.mcp.server import create_http_app, create_server
 from agent_search_gateway.models import (
     AgentInvocation,
-    KeywordSearchRequest,
+    ErrorResponse,
     LLMInvocation,
     Request,
     Response,
+    SearchEntry,
+    SearchRequest,
     SuccessResponse,
+    URLStatus,
 )
+from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import parse_response_frame
+from agent_search_gateway.protocol import parse_response_frame, send_request
 from agent_search_gateway.providers.contracts import AgentTextRunner, ChatMessage
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.rate_limit import make_rate_gate
+from agent_search_gateway.request_ids import current_request_id
+from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import (
@@ -46,14 +53,14 @@ from tests.acceptance.test_gateway_workflows import (
 from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _CHAT,
     _CROSSREF,
+    _SEARCH,
+    _TARGET,
     _completion,
     _gateway,
     _metadata,
 )
 from tests.mcp._support import Frontend, captured_stdio, http_frontend, http_session, running_http
 from tests.mcp.test_stdio import _text
-from tests.orchestrators.test_llm_provider_model_filtering import RecordingClient
-from tests.orchestrators.test_llm_provider_model_filtering import _build as build_scoped_llm_search
 from tests.support.acceptance import (
     FilteringAcceptanceRuntime,
     build_acceptance_runtime,
@@ -61,6 +68,17 @@ from tests.support.acceptance import (
 )
 from tests.support.agent_search import agent_orchestrator, web_markdown
 from tests.support.controlled import ManualClock
+from tests.support.fakes import FakeLLMClient
+from tests.support.llm_stages import make_llm_stages
+from tests.support.unified_search import (
+    LATE_LAST,
+    PAPER,
+    UNION,
+    cli,
+    extension_gateway,
+    gateway_events,
+    unified_gateway,
+)
 
 _ARTICLE = "Clean article for public output."
 _PRIVATE_BODY = "Private synthetic article body with enough text for evaluation."
@@ -140,12 +158,10 @@ async def web_daemon(mcp_home: Path) -> AsyncIterator[tuple[RuntimePaths, list[s
         yield paths, events
 
 
-async def _search_file_text(
-    client: Client, paths: RuntimePaths, kind: str, **arguments: object
-) -> str:
-    pattern = f"{kind}-*.jsonl"
+async def _search_file_text(client: Client, paths: RuntimePaths, **arguments: object) -> str:
+    pattern = "search-*.jsonl"
     before = set(paths.results_dir.glob(pattern))
-    response = await client.call_tool(f"{kind}_search", arguments)
+    response = await client.call_tool("search", arguments)
     files = set(paths.results_dir.glob(pattern)) - before
     assert len(files) == 1
     text = files.pop().read_bytes().decode("utf-8")
@@ -193,17 +209,19 @@ async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Reque
         "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
     }
     academic = {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]}
-    models = [
-        {"provider": "chat", "model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}},
-        {"provider": "chat", "model": "other"},
-    ]
+    chat = {
+        "protocol": "openai",
+        "api_endpoint": "chat_completions",
+        "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
+        "search": {"model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}},
+    }
     async with _gateway(
         paths,
         httpx.MockTransport(upstream),
         web=("parallel",),
         web_options={"parallel": {"extra_body": defaults}},
         academic={"crossref": academic},
-        overrides={"search_llm": {"providers": models}},
+        overrides={"llm_providers": {"chat": chat}},
     ):
         yield calls
 
@@ -230,26 +248,30 @@ async def _check_search_results(
     provider: str,
     native: dict[str, object],
 ) -> dict[str, object]:
-    tool = f"{kind}_search"
-    argv = [f"{kind}-search", "retrieval", "--provider", provider, "--options", json.dumps(native)]
-    arguments: dict[str, object] = {"provider": provider, "options": {provider: native}}
+    before = set(paths.results_dir.resolve().glob("search-*.jsonl"))
+    entry: dict[str, object] = {"extra_body": native}
+    selector = f"{kind}:{provider}"
+    providers = {selector: [entry]}
+    arguments: dict[str, object] = {"providers": providers}
     if kind == "llm":
-        argv.extend(["--model", "lookup"])
-        arguments.update(prompt="retrieval", scope="web", model="lookup")
+        entry["model"] = "lookup"
+        arguments["question"] = "retrieval"
+        field = "--question"
     else:
-        arguments.update(query="retrieval")
-
+        arguments["keywords"] = ["retrieval"]
+        field = "--keywords"
+    argv = ["search", field, "retrieval", "--providers", json.dumps(providers)]
     cli = _successful_path(await _filtering_cli(paths, argv))
     data = cli.read_bytes()
-    direct = Path(await _socket_text(paths, tool, arguments))
+    direct = Path(await _socket_text(paths, "search", arguments))
     assert direct.read_bytes() == data
     for client in clients:
-        text = await _search_file_text(client, paths, kind, **arguments)
+        text = await _search_file_text(client, paths, **arguments)
         assert text.encode() == data
     # The daemon returns resolved paths, including when /tmp is a symlink on macOS.
-    files = set(paths.results_dir.resolve(strict=True).glob(f"{kind}-*.jsonl"))
+    files = set(paths.results_dir.resolve(strict=True).glob("search-*.jsonl")) - before
     assert len(files) == 4 and {cli, direct} <= files
-    assert all(re.fullmatch(rf"{kind}-[0-9a-f]{{8}}\.jsonl", file.name) for file in files)
+    assert all(re.fullmatch(r"search-[0-9a-f]{8}\.jsonl", file.name) for file in files)
     assert all(key not in data.decode() for key in ("options", "extra_body", *native))
     row = json.loads(data)
     assert isinstance(row, dict)
@@ -265,13 +287,13 @@ async def _check_fetch_results(
         url = f"https://example.test/{source}"
         arguments: dict[str, object] = {"url": url, "focus": None, "options": options}
         if source == "cli":
-            argv = ["url-fetch", url, "--options", json.dumps(options)]
+            argv = ["fetch", url, "--options", json.dumps(options)]
             assert await _filtering_cli(paths, argv) == (0, text + "\n", "")
         elif source == "socket":
-            assert await _socket_text(paths, "url_fetch", arguments) == text
+            assert await _socket_text(paths, "fetch", arguments) == text
         else:
             client = clients[0] if source == "stdio" else clients[1]
-            assert _text(await client.call_tool("url_fetch", arguments)) == text
+            assert _text(await client.call_tool("fetch", arguments)) == text
         fetch, judge, safety = calls
         assert [(request.method, str(request.url)) for request in calls] == [
             ("POST", _PARALLEL_FETCH),
@@ -290,7 +312,7 @@ async def _check_fetch_results(
 
     warm = {"url": "https://example.test/cli", "options": {"parallel": {"objective": "other"}}}
     for client in clients:
-        assert _text(await client.call_tool("url_fetch", warm)) == text
+        assert _text(await client.call_tool("fetch", warm)) == text
         assert not calls
 
 
@@ -310,8 +332,12 @@ async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> No
                     "fetch_policy": {"timeout_seconds": 8, "disable_cache_fallback": False}
                 },
             }
-            hit = await _check_search_results(paths, clients, "keyword", "parallel", options)
-            assert hit == {"url": "https://example.test/search", "abstract": "Abstract"}
+            hit = await _check_search_results(paths, clients, "web", "parallel", options)
+            assert hit == {
+                "type": "web",
+                "url": "https://example.test/search",
+                "abstract": "Abstract",
+            }
             assert [(r.method, str(r.url)) for r in calls] == [("POST", _PARALLEL_SEARCH)] * 4
             assert [json.loads(r.content) for r in calls] == [
                 {
@@ -330,8 +356,13 @@ async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> No
             calls.clear()
 
             paper = await _check_search_results(
-                paths, clients, "paper", "crossref", {"rows": 3, "filter": "type:journal-article"}
+                paths,
+                clients,
+                "academic",
+                "crossref",
+                {"rows": 3, "filter": "type:journal-article"},
             )
+            assert paper["type"] == "paper"
             assert paper["title"] == "Crossref paper" and paper["sources"] == ["crossref"]
             assert len(calls) == 4
             for request in calls:
@@ -347,7 +378,11 @@ async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> No
             calls.clear()
 
             llm = await _check_search_results(paths, clients, "llm", "chat", {"temperature": 0})
-            assert llm == {"url": "https://example.test/llm", "abstract": "LLM result"}
+            assert llm == {
+                "type": "web",
+                "url": "https://example.test/llm",
+                "abstract": "LLM result",
+            }
             assert [(r.method, str(r.url)) for r in calls] == [("POST", _CHAT)] * 4
             assert [json.loads(r.content) for r in calls] == [
                 {
@@ -372,13 +407,19 @@ async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> No
             await _check_fetch_results(paths, clients, calls)
 
             for client in clients:
-                invalid = {"query": "q", "options": {"private-marker": {}}}
-                rejected = _text(await client.call_tool("keyword_search", invalid), error=True)
-                assert rejected == (
-                    "bad_request: Invalid request. Check the supplied selectors, scope and options."
+                invalid_entry = {"extra_body": {"search_queries": ["private-marker"]}}
+                for invalid in (
+                    {"keywords": ["q"], "providers": {"private-marker": [{}]}},
+                    {"keywords": ["q"], "providers": {"web:parallel": [invalid_entry]}},
+                ):
+                    rejected = _text(await client.call_tool("search", invalid), error=True)
+                    assert rejected == (
+                        "bad_request: Invalid request. Check the supplied selectors and options."
+                    )
+                    assert not calls
+                await _search_file_text(
+                    client, paths, keywords=["retrieval"], providers={"web:parallel": [{}]}
                 )
-                assert not calls
-                await _search_file_text(client, paths, "keyword", query="retrieval")
                 (request,) = calls
                 assert json.loads(request.content) == {
                     "search_queries": ["retrieval"],
@@ -406,22 +447,27 @@ async def test_keyword_admission_and_fetch_cache_across_cli_stdio_http(
     with captured_stdio(mcp_home) as capture:
         async with asyncio.timeout(15), capture.client as stdio, http_frontend(mcp_home) as http:
             cli_url = "https://example.test/cli"
-            output = _successful_path(await _filtering_cli(paths, ["keyword-search", "cli"]))
+            output = _successful_path(await _filtering_cli(paths, ["search", "--keywords", "cli"]))
             assert json.loads(output.read_text(encoding="utf-8")) == {
+                "type": "web",
                 "url": cli_url,
                 "abstract": "Keyword abstract",
             }
-            assert _text(await stdio.call_tool("url_fetch", {"url": cli_url})) == _ARTICLE
+            assert _text(await stdio.call_tool("fetch", {"url": cli_url})) == _ARTICLE
             work = ["search", "fetch", "judge", "content_clean", "safety"]
             assert events == work
 
             http_url = "https://example.test/http"
-            text = await _search_file_text(http, paths, "keyword", query="http")
-            assert json.loads(text) == {"url": http_url, "abstract": "Keyword abstract"}
-            assert await _filtering_cli(paths, ["url-fetch", http_url]) == (0, _ARTICLE + "\n", "")
+            text = await _search_file_text(http, paths, keywords=["http"])
+            assert json.loads(text) == {
+                "type": "web",
+                "url": http_url,
+                "abstract": "Keyword abstract",
+            }
+            assert await _filtering_cli(paths, ["fetch", http_url]) == (0, _ARTICLE + "\n", "")
             assert events == work * 2
             for client in (stdio, http):
-                assert _text(await client.call_tool("url_fetch", {"url": http_url})) == _ARTICLE
+                assert _text(await client.call_tool("fetch", {"url": http_url})) == _ARTICLE
             assert events == work * 2
 
 
@@ -435,9 +481,9 @@ async def test_direct_fetch_and_later_search_share_state_across_frontends(
 
     async def check_fetch(client: Client | None, url: str) -> None:
         if client is None:
-            assert await _filtering_cli(paths, ["url-fetch", url]) == (0, expected + "\n", "")
+            assert await _filtering_cli(paths, ["fetch", url]) == (0, expected + "\n", "")
         else:
-            assert _text(await client.call_tool("url_fetch", {"url": url})) == expected
+            assert _text(await client.call_tool("fetch", {"url": url})) == expected
 
     with captured_stdio(mcp_home) as capture:
         async with asyncio.timeout(25), capture.client as stdio, http_frontend(mcp_home) as http:
@@ -453,9 +499,20 @@ async def test_direct_fetch_and_later_search_share_state_across_frontends(
                         await check_fetch(other, url)
                 assert events[before:] == prepared
 
-                text = await _search_file_text(http, paths, "keyword", query=query)
-                assert json.loads(text) == {"url": url, "abstract": "Keyword abstract"}
+                text = await _search_file_text(http, paths, keywords=[query])
+                assert json.loads(text) == {
+                    "type": "web",
+                    "url": url,
+                    "abstract": "Keyword abstract",
+                }
                 await check_fetch(first, url)
+                invalid = {"tavily": {"urls": ["https://other.test/"]}}
+                for candidate, code in (("ftp://bad.test", "invalid_url"), (url, "bad_request")):
+                    args = {"url": candidate, "options": invalid}
+                    error = _text(await http.call_tool("fetch", args), error=True)
+                    assert error.startswith(f"{code}: ")
+                fresh = {"url": url, "options": {"tavily": {"extract_depth": "advanced"}}}
+                assert _text(await http.call_tool("fetch", fresh)) == expected
                 assert events[before:] == [*prepared, "search"]
 
 
@@ -465,11 +522,11 @@ async def test_natural_body_deferred_stages_run_only_on_fetch(
 ) -> None:
     paths, events = web_daemon
     async with asyncio.timeout(15), http_frontend(mcp_home) as client:
-        text = await _search_file_text(client, paths, "keyword", query="natural")
+        text = await _search_file_text(client, paths, keywords=["natural"])
         url = "https://example.test/natural"
-        assert json.loads(text) == {"url": url, "abstract": "Keyword abstract"}
+        assert json.loads(text) == {"type": "web", "url": url, "abstract": "Keyword abstract"}
         assert events == ["search"]
-        assert await _filtering_cli(paths, ["url-fetch", url, "subject"]) == (
+        assert await _filtering_cli(paths, ["fetch", url, "subject"]) == (
             0,
             "Focused article.\n",
             "",
@@ -484,25 +541,77 @@ async def test_direct_unavailable_fetch_cache_is_distinct_from_invalid_url(
     paths, events = web_daemon
     async with asyncio.timeout(15), http_frontend(mcp_home) as client:
         url = "https://example.test/unsafe"
-        invalid = _text(
-            await client.call_tool("url_fetch", {"url": "ftp://private.test"}), error=True
-        )
+        invalid = _text(await client.call_tool("fetch", {"url": "ftp://private.test"}), error=True)
         assert ErrorCode.INVALID_URL.value in invalid
         assert all(secret not in invalid for secret in (_UNSAFE_BODY, _UNSAFE_CLEAN))
         assert events == []
-        assert _text(await client.call_tool("url_fetch", {"url": url})) == UNAVAILABLE_MESSAGE
+        assert _text(await client.call_tool("fetch", {"url": url})) == UNAVAILABLE_MESSAGE
         assert events == ["fetch", "judge", "content_clean", "safety"]
-        text = await _search_file_text(client, paths, "keyword", query="unsafe")
-        assert json.loads(text) == {"url": url, "abstract": "Keyword abstract"}
+        text = await _search_file_text(client, paths, keywords=["unsafe"])
+        assert json.loads(text) == {"type": "web", "url": url, "abstract": "Keyword abstract"}
         work = ["fetch", "judge", "content_clean", "safety", "search"]
         assert events == work
-        assert await _filtering_cli(paths, ["url-fetch", url]) == (
+        assert await _filtering_cli(paths, ["fetch", url]) == (
             0,
             UNAVAILABLE_MESSAGE + "\n",
             "",
         )
-        assert _text(await client.call_tool("url_fetch", {"url": url})) == UNAVAILABLE_MESSAGE
+        assert _text(await client.call_tool("fetch", {"url": url})) == UNAVAILABLE_MESSAGE
         assert events == work
+
+
+async def test_fetch_reuses_suppressed_candidate_across_frontends(mcp_home: Path) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    searches: list[str] = []
+    stages: list[str] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        endpoint = str(request.url.copy_with(query=None))
+        if endpoint == _CHAT:
+            payload = json.loads(request.content)
+            stages.append(payload["model"])
+            assert _ARTICLE in payload["messages"][-1]["content"]
+            return _completion(request)
+        searches.append(endpoint)
+        if endpoint == _SEARCH:
+            return _metadata()
+        if endpoint == "https://exa.test/search":
+            row = {"url": _TARGET, "highlights": ["Later abstract"], "text": _ARTICLE}
+            return httpx.Response(200, json={"results": [row]})
+        assert endpoint == _CROSSREF
+        paper = {"DOI": "10.1000/example", "title": ["Shared landing page"], "URL": _TARGET}
+        return httpx.Response(200, json={"message": {"items": [paper]}})
+
+    crossref = {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]}
+    async with (
+        asyncio.timeout(15),
+        _gateway(
+            paths,
+            httpx.MockTransport(upstream),
+            web=("firecrawl", "exa"),
+            academic={"crossref": crossref},
+        ) as runtime,
+        http_frontend(mcp_home) as client,
+    ):
+        path = _successful_path(await _filtering_cli(paths, ["search", "--keywords", "article"]))
+        row = json.loads(path.read_text(encoding="utf-8"))
+        assert (row["type"], row["url"], row["sources"]) == ("paper", _TARGET, ["crossref"])
+        assert Counter(searches) == Counter([_SEARCH, "https://exa.test/search", _CROSSREF])
+        assert not stages
+        url = normalize_url(_TARGET)
+        cached = runtime.store.get(url)
+        assert cached is not None and cached.status is URLStatus.NEED_JUDGE
+        assert cached.abstract == "Abstract"
+        assert (cached.raw_content, cached.content) == (_ARTICLE, _ARTICLE)
+
+        assert _text(await client.call_tool("fetch", {"url": _TARGET})) == _ARTICLE
+        assert stages == ["judge", "safety"]
+        ready = runtime.store.get(url)
+        assert ready is not None and ready.status is URLStatus.READY
+        assert (ready.raw_content, ready.content) == (_ARTICLE, _ARTICLE)
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _ARTICLE + "\n", "")
+        assert stages == ["judge", "safety"]
+        assert len(searches) == 3
 
 
 async def test_paper_admission_includes_landing_url_and_excludes_pdf(mcp_home: Path) -> None:
@@ -510,8 +619,14 @@ async def test_paper_admission_includes_landing_url_and_excludes_pdf(mcp_home: P
     runtime = build_acceptance_runtime(paths)
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with asyncio.timeout(15), _running_daemon(daemon), http_frontend(mcp_home) as client:
-        text = await _search_file_text(client, paths, "paper", query="academic topic")
+        text = await _search_file_text(
+            client,
+            paths,
+            keywords=["academic topic"],
+            providers={"academic:openalex": [{}], "academic:core": [{}], "academic:crossref": [{}]},
+        )
         first = json.loads(text.splitlines()[0])
+        assert first["type"] == "paper"
         assert first["url"] == "https://example.com/paper"
         assert first["pdf_url"] == "https://repository.example/paper.pdf"
         landing = normalize_url(first["url"])
@@ -519,14 +634,19 @@ async def test_paper_admission_includes_landing_url_and_excludes_pdf(mcp_home: P
         assert runtime.store.get(landing) is not None and runtime.store.get(pdf) is None
         assert not runtime.fetch_provider.calls
         for target in (pdf, landing):
-            assert (
-                _text(await client.call_tool("url_fetch", {"url": target}))
-                == "Full article content"
-            )
+            assert _text(await client.call_tool("fetch", {"url": target})) == "Full article content"
         assert runtime.fetch_provider.calls == [pdf, landing]
 
 
-def _recording_agent(recorder: RecordingClient) -> AgentTextRunner:
+class _ModelClient(FakeLLMClient):
+    async def complete_text(
+        self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
+    ) -> str:
+        self.text_calls.append((invocation, tuple(messages)))
+        return web_markdown(f"https://example.com/web/{self.name}/{invocation.model}")
+
+
+def _recording_agent(recorder: _ModelClient) -> AgentTextRunner:
     async def run(model: str | None, messages: Sequence[ChatMessage]) -> str:
         assert model is not None
         return await recorder.complete_text(LLMInvocation(recorder.name, model), messages)
@@ -535,17 +655,32 @@ def _recording_agent(recorder: RecordingClient) -> AgentTextRunner:
 
 
 @pytest.mark.parametrize("kind", ["llm", "agent"])
-async def test_scope_and_model_selectors_reach_configured_invocations(
+async def test_explicit_entries_reach_selected_model_invocations(
     mcp_home: Path, frontend: Frontend, kind: str
 ) -> None:
     paths = RuntimePaths.from_home(mcp_home)
     runtime = build_filtering_acceptance_runtime(paths)
+    recorders = {name: _ModelClient(name) for name in runtime.llm_clients}
     if kind == "llm":
-        runtime.search_orchestrator, recorders, _ = build_scoped_llm_search(
-            paths.results_dir.parent, runtime.llm_invocations
+        fallback = LLMInvocation("fetch_only", "global-model")
+        stages = make_llm_stages(
+            recorders,
+            judge=fallback,
+            safety=fallback,
+            content_clean=fallback,
+            focus_summary=fallback,
+        )
+        runtime.search_orchestrator = SearchOrchestrator(
+            keyword_providers=(),
+            llm_invocations=runtime.llm_invocations,
+            llm_protocols={
+                item.provider: ("openai", "chat_completions") for item in runtime.llm_invocations
+            },
+            stages=stages,
+            store=runtime.store,
+            result_writer=ResultWriter(paths.results_dir),
         )
     else:
-        recorders = {name: RecordingClient(name) for name in runtime.llm_clients}
         runtime.search_orchestrator = agent_orchestrator(
             paths.results_dir,
             [AgentInvocation(item.provider, item.model) for item in runtime.llm_invocations],
@@ -555,47 +690,49 @@ async def test_scope_and_model_selectors_reach_configured_invocations(
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with asyncio.timeout(25), _running_daemon(daemon), frontend("auto") as client:
         unmatched = await client.call_tool(
-            f"{kind}_search", {"prompt": "unmatched", "provider": "OpenAI_main"}
+            "search", {"question": "unmatched", "providers": {f"{kind}:OpenAI_main": [{}]}}
         )
         assert ErrorCode.BAD_REQUEST.value in _text(unmatched, error=True)
-        assert all(not recorder.scoped_calls for recorder in recorders.values())
+        assert all(not recorder.text_calls for recorder in recorders.values())
         assert not list(paths.results_dir.glob("*.jsonl"))
 
         primary = ("openai_main", "gpt-5")
-        cases: list[tuple[str, dict[str, str], list[tuple[str, str]]]] = [
-            ("web", {"provider": " openai_main "}, [primary, ("openai_main", "gpt-5-mini")]),
-            ("paper", {"model": "gpt-5"}, [primary, ("azure_main", "gpt-5")]),
-            ("all", {"provider": "openai_main", "model": "gpt-5"}, [primary]),
+        key = f"{kind}:openai_main"
+        cases: list[tuple[str, dict[str, object], list[tuple[str, str]]]] = [
+            (
+                "two models",
+                {key: [{}, {"model": "gpt-5-mini"}]},
+                [primary, ("openai_main", "gpt-5-mini")],
+            ),
+            (
+                "two aliases",
+                {key: [{"model": "gpt-5"}], f"{kind}:azure_main": [{"model": "gpt-5"}]},
+                [primary, ("azure_main", "gpt-5")],
+            ),
+            ("one model", {key: [{"model": "gpt-5"}]}, [primary]),
+            ("new model", {key: [{"model": "unknown"}]}, [("openai_main", "unknown")]),
         ]
-        expected_calls: Counter[tuple[str, str, str, str]] = Counter()
-        for scope, selectors, selected in cases:
-            prompt = f"find {scope} results"
-            text = await _search_file_text(
-                client, paths, kind, prompt=prompt, scope=scope, **selectors
-            )
+        expected_calls: Counter[tuple[str, str, str]] = Counter()
+        for prompt, providers, selected in cases:
+            text = await _search_file_text(client, paths, question=prompt, providers=providers)
             rows = [json.loads(line) for line in text.splitlines()]
-            branches = ["web", "paper"] if scope == "all" else [scope]
-            assert Counter(row["url"] for row in rows) == Counter(
-                f"https://example.com/{branch}/{provider}/{model}"
-                for branch in branches
-                for provider, model in selected
-            )
-            if scope == "all":
-                assert [row["type"] for row in rows] == ["web", "paper"]
-            else:
-                assert all("type" not in row for row in rows)
-            expected_calls.update(
-                (provider, model, branch, prompt)
-                for branch in branches
-                for provider, model in selected
-            )
+            assert [row["url"] for row in rows] == [
+                f"https://example.com/web/{provider}/{model}" for provider, model in selected
+            ]
+            assert all(row["type"] == "web" for row in rows)
+            expected_calls.update((provider, model, prompt) for provider, model in selected)
             assert (
                 Counter(
-                    (name, invocation.model, branch, messages[-1]["content"])
+                    (name, invocation.model, messages[-1]["content"])
                     for name, recorder in recorders.items()
-                    for branch, invocation, messages in recorder.scoped_calls
+                    for invocation, messages in recorder.text_calls
                 )
                 == expected_calls
+            )
+            assert all(
+                "## Result" in messages[0]["content"] and "## Paper" not in messages[0]["content"]
+                for recorder in recorders.values()
+                for _, messages in recorder.text_calls
             )
 
 
@@ -618,7 +755,10 @@ async def test_provider_selector_reaches_only_the_requested_search_provider(
 ) -> None:
     paths, runtime = filtering_daemon
     async with asyncio.timeout(25), frontend("auto") as client:
-        text = await _search_file_text(client, paths, kind, query="selected", provider=alias)
+        family = "web" if kind == "keyword" else "academic"
+        text = await _search_file_text(
+            client, paths, keywords=["selected"], providers={f"{family}:{alias}": [{}]}
+        )
         assert json.loads(text)["url"] == f"https://example.com/{kind}/{alias}"
         for keyword in runtime.keyword_providers:
             assert keyword.calls == (["selected"] if keyword.name == alias else [])
@@ -633,11 +773,19 @@ async def test_keyword_partial_success_and_all_failed_selection(
     alpha, beta = runtime.keyword_providers
     alpha.failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "offline provider failed")
     async with asyncio.timeout(25), frontend("auto") as client:
-        text = await _search_file_text(client, paths, "keyword", query="partial")
-        assert json.loads(text) == {"url": "https://example.com/keyword/beta", "abstract": "beta"}
+        text = await _search_file_text(
+            client, paths, keywords=["partial"], providers={"web:alpha": [{}], "web:beta": [{}]}
+        )
+        assert json.loads(text) == {
+            "type": "web",
+            "url": "https://example.com/keyword/beta",
+            "abstract": "beta",
+        }
         assert alpha.calls == beta.calls == ["partial"]
         files = set(paths.results_dir.glob("*.jsonl"))
-        failed = await client.call_tool("keyword_search", {"query": "failed", "provider": "alpha"})
+        failed = await client.call_tool(
+            "search", {"keywords": ["failed"], "providers": {"web:alpha": [{}]}}
+        )
         assert ErrorCode.ALL_PROVIDERS_FAILED.value in _text(failed, error=True)
         assert alpha.calls == ["partial", "failed"]
         assert beta.calls == ["partial"]
@@ -693,12 +841,12 @@ async def _scheduled_gateway(
 async def _keyword_call(home: Path, client: Client | None, query: str) -> None:
     if client is None:
         stdout, stderr = io.StringIO(), io.StringIO()
-        args = build_parser().parse_args(["keyword-search", query])
+        args = build_parser().parse_args(["search", "--keywords", query])
         code = await run_command(args, RuntimePaths.from_home(home), stdout=stdout, stderr=stderr)
         path = _successful_path((code, stdout.getvalue(), stderr.getvalue()))
         text = path.read_text(encoding="utf-8")
     else:
-        text = _text(await client.call_tool("keyword_search", {"query": query}))
+        text = _text(await client.call_tool("search", {"keywords": [query]}))
     assert json.loads(text)["url"] == f"https://article.test/{query}"
 
 
@@ -830,25 +978,29 @@ async def test_daemon_restart_preserves_clients_and_fetches_again(
     with captured_stdio(mcp_home) as capture:
         async with asyncio.timeout(25), capture.client as stdio, http_frontend(mcp_home) as http:
             async with _web_daemon(paths) as first:
-                text = await _search_file_text(stdio, paths, "keyword", query="article")
+                text = await _search_file_text(stdio, paths, keywords=["article"])
                 assert json.loads(text)["url"] == fetch["url"]
-                assert _text(await http.call_tool("url_fetch", fetch)) == _ARTICLE
+                assert _text(await http.call_tool("fetch", fetch)) == _ARTICLE
                 assert first == ["search", *prepared]
             assert not paths.socket_file.exists()
 
             for client in (stdio, http):
-                missing = _text(await client.call_tool("url_fetch", fetch), error=True)
+                missing = _text(await client.call_tool("fetch", fetch), error=True)
                 assert "agent-search-gateway start" in missing and str(mcp_home) not in missing
             assert not paths.socket_file.exists()
 
             async with _web_daemon(paths) as second:
                 assert second == []
                 for client in (stdio, http):
-                    assert _text(await client.call_tool("url_fetch", fetch)) == _ARTICLE
+                    assert _text(await client.call_tool("fetch", fetch)) == _ARTICLE
                     assert second == prepared
-                text = await _search_file_text(http, paths, "keyword", query="article")
-                assert json.loads(text) == {"url": fetch["url"], "abstract": "Keyword abstract"}
-                assert _text(await stdio.call_tool("url_fetch", fetch)) == _ARTICLE
+                text = await _search_file_text(http, paths, keywords=["article"])
+                assert json.loads(text) == {
+                    "type": "web",
+                    "url": fetch["url"],
+                    "abstract": "Keyword abstract",
+                }
+                assert _text(await stdio.call_tool("fetch", fetch)) == _ARTICLE
                 assert second == [*prepared, "search"]
 
 
@@ -867,20 +1019,29 @@ async def test_independent_lifecycle_keeps_other_frontend_and_cli_live(
             )
             async with survivor as live:
                 async with closing as client:
-                    text = await _search_file_text(client, paths, "keyword", query=close_first)
+                    text = await _search_file_text(
+                        client, paths, keywords=[close_first], providers={"web:keyword": [{}]}
+                    )
                     url = json.loads(text)["url"]
                 if close_first == "stdio":
                     assert capture.process is not None and capture.process.get_returncode() == 0
-                assert (
-                    _text(await live.call_tool("url_fetch", {"url": url})) == "Full article content"
-                )
-                assert await _filtering_cli(paths, ["url-fetch", url]) == (
+                assert _text(await live.call_tool("fetch", {"url": url})) == "Full article content"
+                assert await _filtering_cli(paths, ["fetch", url]) == (
                     0,
                     "Full article content\n",
                     "",
                 )
         output = _successful_path(
-            await _filtering_cli(paths, ["keyword-search", "after both closed"])
+            await _filtering_cli(
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    "after both closed",
+                    "--providers",
+                    '{"web:keyword":[{}]}',
+                ],
+            )
         )
         assert json.loads(output.read_bytes())["url"] == url
         assert not running.done() and not daemon.shutting_down and runtime.close_calls == 0
@@ -892,7 +1053,7 @@ async def test_cancel_after_upstream_send_closes_socket_without_replay(
 ) -> None:
     paths = RuntimePaths.from_home(mcp_home)
     upstream = _SearchBarrier(["abandoned"])
-    received: list[tuple[Request, asyncio.Task[object]]] = []
+    received: list[Request] = []
     readers: dict[asyncio.Task[object], asyncio.StreamReader] = {}
     dispatch = ForegroundDaemon._dispatch
     handle_connection = ForegroundDaemon._handle_connection
@@ -906,10 +1067,8 @@ async def test_cancel_after_upstream_send_closes_socket_without_replay(
         await handle_connection(daemon, reader, writer)
 
     async def observe(daemon: ForegroundDaemon, request: Request) -> Response:
-        # Dispatch runs in the accepted Unix connection's task, which owns writer cleanup.
-        connection = asyncio.current_task()
-        assert connection is not None
-        received.append((request, connection))
+        # Each request now runs in a child task of the socket handler.
+        received.append(request)
         return await dispatch(daemon, request)
 
     monkeypatch.setattr(ForegroundDaemon, "_dispatch", observe)
@@ -921,14 +1080,14 @@ async def test_cancel_after_upstream_send_closes_socket_without_replay(
         try:
             async with frontend("legacy") as client, asyncio.TaskGroup() as tasks:
                 abandoned = tasks.create_task(
-                    client.call_tool("keyword_search", {"query": "abandoned"})
+                    client.call_tool("search", {"keywords": ["abandoned"]})
                 )
                 assert await upstream.arrivals.get() == "abandoned"
                 abandoned.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await abandoned
-                ((request, connection),) = received
-                assert request == KeywordSearchRequest("abandoned")
+                (connection,) = readers
+                assert received == [SearchRequest(keywords=("abandoned",))]
                 # Observe peer EOF before frontend teardown or releasing the held dispatch.
                 assert await asyncio.wait_for(readers[connection].read(1), timeout=5) == b""
                 assert not connection.done()
@@ -937,16 +1096,16 @@ async def test_cancel_after_upstream_send_closes_socket_without_replay(
             upstream.release.set()
 
         await asyncio.wait_for(asyncio.shield(connection), timeout=5)
-        (original,) = paths.results_dir.glob("keyword-*.jsonl")
+        (original,) = paths.results_dir.glob("search-*.jsonl")
         written = original.read_bytes()
         assert json.loads(written)["url"] == "https://article.test/abandoned"
 
         await _keyword_call(mcp_home, None, "independent")
         assert original.read_bytes() == written
-        assert len(list(paths.results_dir.glob("keyword-*.jsonl"))) == 2
-        assert [request for request, _ in received] == [
-            KeywordSearchRequest("abandoned"),
-            KeywordSearchRequest("independent"),
+        assert len(list(paths.results_dir.glob("search-*.jsonl"))) == 2
+        assert received == [
+            SearchRequest(keywords=("abandoned",)),
+            SearchRequest(keywords=("independent",)),
         ]
         assert upstream.sends == [
             ("abandoned", "firecrawl.test"),
@@ -972,7 +1131,7 @@ async def test_http_concurrent_sessions_survive_call_error_and_session_close(
         try:
             assert await upstream.arrivals.get() == "held"
             async with http_session(url, "legacy") as closing:
-                result = await closing.call_tool("url_fetch", {"url": "https:///missing-host"})
+                result = await closing.call_tool("fetch", {"url": "https:///missing-host"})
                 assert ErrorCode.INVALID_URL.value in _text(result, error=True)
             await _keyword_call(mcp_home, second, "after-close")
             assert not held.done() and upstream.in_flight == 1
@@ -985,3 +1144,195 @@ async def test_http_concurrent_sessions_survive_call_error_and_session_close(
             ("after-close", "firecrawl.test"),
             ("after-release", "firecrawl.test"),
         ]
+
+
+@pytest.mark.parametrize("transport", ["stdio", "streamable-http"])
+async def test_four_families_mcp_to_cli_fetch(mcp_home: Path, transport: str) -> None:
+    import sys
+
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    # The pipe-capture helper observes every subprocess, including the Agent child.
+    # Use the SDK directly here so both children can run at the same time.
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[Client]:
+        if transport == "stdio":
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-I", "-B", "-m", "agent_search_gateway.mcp"],
+                cwd=mcp_home,
+                env={"HOME": str(mcp_home)},
+            )
+            async with Client(stdio_client(params), cache=None) as client:
+                yield client
+        else:
+            async with http_frontend(mcp_home) as client:
+                yield client
+
+    async with unified_gateway(mcp_home) as scenario, connect() as client:
+
+        async def search() -> str:
+            return _text(await client.call_tool("search", scenario.request))
+
+        result = await scenario.collect(search(), LATE_LAST)
+        scenario.check_result(result, UNION, mcp=True)
+        await scenario.check_fetch(lambda: cli(mcp_home, "asg", "fetch", PAPER))
+
+
+async def test_overlapping_cli_and_mcp_preserve_native_entries_across_retries(
+    mcp_home: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    attempts: list[tuple[str, str | None, dict[str, object]]] = []
+    stages: list[dict[str, object]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.host == "main.test":
+            stages.append(body)
+            return _completion(request)
+        attempts.append((request.url.host, current_request_id(), body))
+        if body["filters"]["region"] != "private-cli":
+            return httpx.Response(200, json=[])
+        if request.url.host == "east.test":
+            entered.set()
+            await release.wait()
+            return httpx.Response(503, json={"error": body})
+        return httpx.Response(
+            200,
+            json=[
+                {"url": "https://example.org/rejected?q=private-query"},
+                {"url": PAPER, "snippet": "Study", "raw_content": "Raw", "content": "Body"},
+            ],
+        )
+
+    first = {"mode": "index", "filters": {"region": "private-cli"}}
+    sibling = {"filters": {"region": "private-sibling"}}
+    providers = {"web:ochre": [{"extra_body": first}, {"extra_body": sibling}]}
+    concurrent = {"filters": {"region": "private-mcp"}}
+    request = {
+        "question": "concurrent",
+        "providers": {"web:ochre": [{"extra_body": concurrent}]},
+    }
+    with gateway_events() as trace:
+        async with (
+            asyncio.timeout(20),
+            extension_gateway(mcp_home, respond),
+            http_frontend(mcp_home) as client,
+        ):
+            async with asyncio.TaskGroup() as tasks:
+                search = tasks.create_task(
+                    cli(
+                        mcp_home,
+                        "asg",
+                        "search",
+                        "--keywords",
+                        "a",
+                        "b",
+                        "--question",
+                        "sibling",
+                        "--providers",
+                        json.dumps(providers),
+                    )
+                )
+                try:
+                    await entered.wait()
+                    assert _text(await client.call_tool("search", request)) == ""
+                    assert not search.done()
+                finally:
+                    release.set()
+
+            path = Path(search.result())
+            assert json.loads(path.read_bytes()) == {
+                "type": "web",
+                "url": PAPER,
+                "abstract": "Study",
+            }
+            assert _text(await client.call_tool("fetch", {"url": PAPER})) == "Body"
+            assert [body["model"] for body in stages] == ["judge", "safety"]
+            assert "private-" not in repr(stages) and all("filters" not in body for body in stages)
+            plain = {"question": "later", "providers": {"web:ochre": [{}]}}
+            assert _text(await client.call_tool("search", plain)) == ""
+
+    cli_id = path.stem.removeprefix("search-")
+    mcp_id, later_id = (rid for _, rid, _ in attempts if rid != cli_id)
+    assert None not in (mcp_id, later_id) and mcp_id != later_id
+    assert [item for item in attempts if item[1] == cli_id] == [
+        ("east.test", cli_id, {"query": "a b", **first}),
+        ("west.test", cli_id, {"query": "sibling", "mode": "flexible", **sibling}),
+        ("east.test", cli_id, {"query": "a b", **first}),
+        ("west.test", cli_id, {"query": "a b", **first}),
+    ]
+    assert [body for _, rid, body in attempts if rid != cli_id] == [
+        {"query": "concurrent", "mode": "flexible", **concurrent},
+        {"query": "later", "mode": "flexible", "filters": {"region": "all"}},
+    ]
+
+    assert "private-" not in repr(trace)
+    assert Counter(
+        (rid, fields["family"], fields["alias"], fields["ordinal"], fields["outcome"])
+        for rid, name, fields in trace
+        if name == "search_call_finished"
+    ) == Counter(
+        [
+            (cli_id, "web", "ochre", 0, "success"),
+            (cli_id, "web", "ochre", 1, "empty"),
+            (mcp_id, "web", "ochre", 0, "empty"),
+            (later_id, "web", "ochre", 0, "empty"),
+        ]
+    )
+    events = [(name, fields) for _, name, fields in trace if fields.get("alias") == "ochre"]
+    counts = Counter(name for name, _ in events)
+    assert counts["provider_started"] == counts["search_call_finished"] == 4
+    assert counts["http_attempt_started"] == counts["rate_gate_acquired"] == 6
+    assert counts["http_retrying"] == counts["credential_fallback"] == 1
+    assert all(
+        fields["elapsed_ms"] >= 0
+        for name, fields in events
+        if name in {"provider_completed", "http_attempt_completed", "http_retrying"}
+    )
+    [summary] = [f for name, f in events if name == "provider_candidates_summary" and f["received"]]
+    assert summary["accepted"] == summary["rejected"] == 1
+    assert summary["rejection_counts"] == {"empty_abstract": 1}
+
+
+async def test_private_reflection_stays_out_of_socket_and_mcp_errors(mcp_home: Path) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    attempts: list[dict[str, object]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        attempts.append(body)
+        if body["query"] == "recover":
+            return httpx.Response(200, json=[{"url": PAPER, "snippet": body["private-feature"]}])
+        return httpx.Response(400, json={"message": request.content.decode()})
+
+    options: dict[str, object] = {"private-feature": "private-value"}
+    providers = {"web:ochre": [{"extra_body": options}]}
+    async with extension_gateway(mcp_home, respond), http_frontend(mcp_home) as client:
+        response = await send_request(
+            paths.socket_file,
+            SearchRequest(
+                question="private-input",
+                providers={"web:ochre": (SearchEntry(extra_body=options),)},
+            ),
+        )
+        assert response == ErrorResponse(
+            ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed"
+        )
+        args = {"question": "private-input", "providers": providers}
+        rejected = await client.call_tool("search", args)
+        assert _text(rejected, error=True) == (
+            "all_providers_failed: All relevant providers failed. Consult the daemon logs."
+        )
+        assert not list(paths.results_dir.glob("*"))
+        assert len(attempts) == 4
+        assert all(item["private-feature"] == "private-value" for item in attempts)
+        recovered = await client.call_tool("search", {**args, "question": "recover"})
+        assert json.loads(_text(recovered)) == {
+            "type": "web",
+            "url": PAPER,
+            "abstract": "private-value",
+        }

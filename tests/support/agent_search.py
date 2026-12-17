@@ -1,15 +1,24 @@
 """Small Agent fixtures with real prompt, parser, store and writer boundaries."""
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import date
 from pathlib import Path
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.models import AgentInvocation, LLMInvocation
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import AgentTextRunner, ChatMessage, OAResolver
+from agent_search_gateway.provider_options import PreparedOptions
+from agent_search_gateway.providers.contracts import (
+    AcademicSearchProvider,
+    AgentTextRunner,
+    ChatMessage,
+    OAResolver,
+    PaperSearchHit,
+)
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
+from tests.support.fakes import FakeAcademicSearchProvider
 from tests.support.llm_stages import make_llm_stages
 
 
@@ -17,19 +26,67 @@ def web_markdown(url: str = "https://example.test/web", abstract: str = "Agent r
     return f"## Result\nURL: {url}\nAbstract: {abstract}\n"
 
 
-def paper_markdown(
-    url: str = "https://example.test/paper",
-    *,
-    doi: str = "10.1000/shared",
-    title: str = "Shared Paper",
-    pdf: str = "",
-) -> str:
-    return (
-        f"## Paper\nTitle: {title}\nAuthors: Alice Example\nAbstract: Paper abstract\n"
-        f"DOI: {doi}\narXiv:\nPublished: 2024-01-02\nUpdated:\n"
-        f"URL: {url}\nPDF: {pdf}\nVenue: ExampleConf\nTopics: AI\nCitations: 7\n"
-        "Open Access: unknown\nOA Status:\nLicense:"
+def shared_paper() -> PaperSearchHit:
+    return PaperSearchHit(
+        source="crossref",
+        source_id="10.1000/shared",
+        title="Shared Paper",
+        authors=("Alice Example",),
+        abstract="Paper abstract",
+        doi="10.1000/shared",
+        published_date=date(2024, 1, 2),
+        url="https://example.test/paper",
+        venue="ExampleConf",
+        topics=("AI",),
+        citation_count=7,
     )
+
+
+_SHARED_IDENTIFIERS = {
+    "doi": "10.1000/shared",
+    "arxiv_id": "",
+    "semantic_scholar_id": "",
+    "openalex_id": "",
+    "dblp_key": "",
+    "core_id": "",
+}
+SHARED_PAPER_ROW: dict[str, object] = {
+    "type": "paper",
+    "title": "Shared Paper",
+    "authors": ["Alice Example"],
+    "abstract": "Paper abstract",
+    "identifiers": _SHARED_IDENTIFIERS,
+    "published_date": "2024-01-02",
+    "updated_date": None,
+    "url": "https://example.test/paper",
+    "pdf_url": None,
+    "venue": "ExampleConf",
+    "topics": ["AI"],
+    "citation_counts": {"crossref": 7},
+    "is_open_access": None,
+    "oa_status": "",
+    "license": "",
+    "sources": ["crossref"],
+}
+MERGED_PAPER_ROW: dict[str, object] = {
+    **SHARED_PAPER_ROW,
+    "sources": ["crossref", "openalex"],
+    "identifiers": {**_SHARED_IDENTIFIERS, "openalex_id": "W1"},
+    "citation_counts": {"crossref": 7, "openalex": 7},
+}
+
+
+class WaitingAcademicProvider(FakeAcademicSearchProvider):
+    def __init__(self, wait: Callable[[], Awaitable[object]]) -> None:
+        super().__init__("crossref", [shared_paper()])
+        self.wait = wait
+
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[PaperSearchHit]:
+        result = await super().search(query, effective_options=effective_options)
+        await self.wait()
+        return result
 
 
 class RecordingRunner:
@@ -51,6 +108,7 @@ def agent_orchestrator(
     runners: Mapping[str, AgentTextRunner],
     *,
     store: URLStore | None = None,
+    academic_providers: Sequence[AcademicSearchProvider] = (),
     aggregator: PaperAggregator | None = None,
     resolver: OAResolver | None = None,
     logger: logging.Logger | None = None,
@@ -72,6 +130,7 @@ def agent_orchestrator(
         stages=stages,
         store=store if store is not None else URLStore(),
         result_writer=ResultWriter(directory),
+        academic_providers=academic_providers,
         paper_aggregator=aggregator,
         paper_resolver=resolver,
         logger=logger,

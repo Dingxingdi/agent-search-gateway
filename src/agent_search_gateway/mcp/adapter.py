@@ -4,39 +4,29 @@ import asyncio
 import logging
 import os
 import stat
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TypeAlias
 
 from ..errors import DaemonUnavailable, ErrorCode, GatewayError, InputFailure
 from ..models import (
-    AgentSearchRequest,
     ErrorResponse,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    PaperSearchRequest,
     Request,
     Response,
-    SearchScope,
+    SearchRequest,
     SuccessResponse,
     URLFetchRequest,
 )
 from ..paths import RuntimePaths
 from ..protocol import send_request
-from ..provider_options import OptionsMap, normalize_options
-from ..request_ids import ResultKind, result_filename
+from ..provider_options import validate_options_map
+from ..request_ids import result_filename
+from ..search_request import parse_search_request
 from ..url_normalization import normalize_url
 
 _LOGGER = logging.getLogger(__name__)
 
-BusinessRequest: TypeAlias = (
-    KeywordSearchRequest
-    | PaperSearchRequest
-    | LLMSearchRequest
-    | AgentSearchRequest
-    | URLFetchRequest
-)
 SocketClient: TypeAlias = Callable[[Path, Request], Awaitable[Response]]
 
 
@@ -48,15 +38,12 @@ class AdapterFailure(Exception):
 
 
 _SAFE_MESSAGES = {
-    ErrorCode.BAD_REQUEST: "Invalid request. Check the supplied selectors, scope and options.",
-    ErrorCode.EMPTY_QUERY: "Query or prompt must not be empty",
+    ErrorCode.BAD_REQUEST: "Invalid request. Check the supplied selectors and options.",
+    ErrorCode.EMPTY_QUERY: "Provide keywords or a question",
     ErrorCode.INVALID_URL: "URL must be a valid HTTP or HTTPS URL",
     ErrorCode.URL_NOT_ADMITTED: "Search must admit the URL before fetching it.",
-    ErrorCode.NO_KEYWORD_SEARCH_PROVIDERS: "No keyword search providers for this request.",
-    ErrorCode.NO_LLM_SEARCH_PROVIDERS: "No LLM search providers for this request.",
-    ErrorCode.NO_AGENT_SEARCH_PROVIDERS: "No agent search providers for this request.",
+    ErrorCode.NO_SEARCH_PROVIDERS: "No search providers for this request.",
     ErrorCode.NO_URL_FETCH_PROVIDERS: "No Fetch providers for this request.",
-    ErrorCode.NO_ACADEMIC_SEARCH_PROVIDERS: "No academic search providers for this request.",
     ErrorCode.ALL_PROVIDERS_FAILED: "All relevant providers failed. Consult the daemon logs.",
     ErrorCode.LLM_STAGE_FAILED: "The LLM stage failed. Consult the daemon logs.",
     ErrorCode.PROTOCOL_ERROR: "Invalid daemon response. Consult the daemon logs.",
@@ -69,48 +56,14 @@ def _gateway_failure(code: ErrorCode) -> AdapterFailure:
     return AdapterFailure(code, _SAFE_MESSAGES[code])
 
 
-def _required_text(value: str) -> str:
-    text = value.strip()
-    if not text:
-        raise _gateway_failure(ErrorCode.EMPTY_QUERY)
-    return text
-
-
-def _selector(value: str | None) -> str | None:
-    if value is None:
-        return None
-    selector = value.strip()
-    if not selector:
-        raise AdapterFailure(ErrorCode.BAD_REQUEST, "Provider or model must not be empty")
-    return selector
-
-
-def _scope(value: SearchScope) -> SearchScope:
-    if value not in ("web", "paper", "all"):
-        raise AdapterFailure(ErrorCode.BAD_REQUEST, "Scope must be web, paper or all")
-    return value
-
-
 _OMITTED = object()
-
-
-def _options(provider: str | None, value: object) -> OptionsMap:
-    return {} if value is _OMITTED else normalize_options(provider, value)
 
 
 def _focus(value: str | None) -> str | None:
     return (value or "").strip() or None
 
 
-_RESULT_KINDS: dict[type[BusinessRequest], ResultKind] = {
-    KeywordSearchRequest: "keyword",
-    PaperSearchRequest: "paper",
-    LLMSearchRequest: "llm",
-    AgentSearchRequest: "agent",
-}
-
-
-def _read_result(results_dir: Path, path_text: str, kind: ResultKind) -> str:
+def _read_result(results_dir: Path, path_text: str) -> str:
     try:
         candidate = Path(path_text)
         if not candidate.is_absolute() or ".." in candidate.parts or "\x00" in path_text:
@@ -119,7 +72,7 @@ def _read_result(results_dir: Path, path_text: str, kind: ResultKind) -> str:
         request_id = candidate.stem.partition("-")[2]
         # pathlib normalizes a trailing slash or "/."; the wire name must identify a file.
         name = os.path.basename(path_text)
-        if name != result_filename(kind, request_id):
+        if name != result_filename(request_id):
             raise ValueError
         if candidate.parent.resolve(strict=True) != root:
             raise ValueError
@@ -140,7 +93,9 @@ def _read_result(results_dir: Path, path_text: str, kind: ResultKind) -> str:
                 data.extend(chunk)
         return data.decode("utf-8")
     except (OSError, ValueError, RuntimeError):
-        raise AdapterFailure(None, "Search result unavailable or invalid") from None
+        pass
+    # Raising inside the handler would retain paths or partial result data in __context__.
+    raise AdapterFailure(None, "Search result unavailable or invalid")
 
 
 class GatewayAdapter:
@@ -148,7 +103,7 @@ class GatewayAdapter:
         self._paths = paths
         self._client = client
 
-    async def _execute(self, request: BusinessRequest) -> str:
+    async def _execute(self, request: SearchRequest | URLFetchRequest) -> str:
         try:
             response = await self._client(self._paths.socket_file, request)
             if isinstance(response, ErrorResponse):
@@ -157,88 +112,38 @@ class GatewayAdapter:
                 raise _gateway_failure(ErrorCode.PROTOCOL_ERROR)
             if isinstance(request, URLFetchRequest):
                 return response.text
-            return await asyncio.to_thread(
-                _read_result, self._paths.results_dir, response.text, _RESULT_KINDS[type(request)]
-            )
+            return await asyncio.to_thread(_read_result, self._paths.results_dir, response.text)
         except AdapterFailure:
             raise
         except GatewayError as exc:
-            raise _gateway_failure(exc.code) from None
+            failure = _gateway_failure(exc.code)
         except DaemonUnavailable:
-            raise AdapterFailure(
-                None, "Daemon unavailable. Run agent-search-gateway start."
-            ) from None
+            failure = AdapterFailure(None, "Daemon unavailable. Run agent-search-gateway start.")
         except OSError:
-            raise AdapterFailure(None, "Communication with the daemon failed.") from None
+            failure = AdapterFailure(None, "Communication with the daemon failed.")
         except Exception:
             _LOGGER.error("Unexpected gateway adapter failure")
-            raise AdapterFailure(
+            failure = AdapterFailure(
                 None, "Unexpected gateway failure. Check the MCP server diagnostics."
-            ) from None
-
-    async def keyword_search(
-        self, query: str, provider: str | None = None, *, options: object = _OMITTED
-    ) -> str:
-        text = _required_text(query)
-        alias = _selector(provider)
-        return await self._execute(
-            KeywordSearchRequest(text, provider=alias, options=_options(alias, options))
-        )
-
-    async def paper_search(
-        self, query: str, provider: str | None = None, *, options: object = _OMITTED
-    ) -> str:
-        text = _required_text(query)
-        alias = _selector(provider)
-        return await self._execute(
-            PaperSearchRequest(text, provider=alias, options=_options(alias, options))
-        )
-
-    async def llm_search(
-        self,
-        prompt: str,
-        scope: SearchScope = "web",
-        provider: str | None = None,
-        model: str | None = None,
-        *,
-        options: object = _OMITTED,
-    ) -> str:
-        text = _required_text(prompt)
-        scope = _scope(scope)
-        alias = _selector(provider)
-        return await self._execute(
-            LLMSearchRequest(
-                text,
-                scope,
-                provider=alias,
-                model=_selector(model),
-                options=_options(alias, options),
             )
-        )
+        raise failure
 
-    async def agent_search(
-        self,
-        prompt: str,
-        scope: SearchScope = "web",
-        provider: str | None = None,
-        model: str | None = None,
-    ) -> str:
-        return await self._execute(
-            AgentSearchRequest(
-                _required_text(prompt),
-                _scope(scope),
-                provider=_selector(provider),
-                model=_selector(model),
-            )
-        )
+    async def search(self, fields: Mapping[str, object]) -> str:
+        try:
+            request = parse_search_request(fields)
+        except InputFailure as exc:
+            if exc.code is not ErrorCode.EMPTY_QUERY:
+                raise
+        else:
+            return await self._execute(request)
+        raise _gateway_failure(ErrorCode.EMPTY_QUERY)
 
-    async def url_fetch(
-        self, url: str, focus: str | None = None, *, options: object = _OMITTED
-    ) -> str:
+    async def fetch(self, url: str, focus: str | None = None, *, options: object = _OMITTED) -> str:
         try:
             normalized = normalize_url(url)
         except InputFailure as exc:
-            raise _gateway_failure(exc.code) from None
-        return await self._execute(
-            URLFetchRequest(normalized, _focus(focus), options=_options(None, options))
-        )
+            failure = _gateway_failure(exc.code)
+        else:
+            native = {} if options is _OMITTED else validate_options_map(options)
+            return await self._execute(URLFetchRequest(normalized, _focus(focus), options=native))
+        raise failure

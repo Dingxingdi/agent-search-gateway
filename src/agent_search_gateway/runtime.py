@@ -30,8 +30,8 @@ from .llm.stages import LLMStages
 from .models import RetryPolicy
 from .observability import CredentialIdentity, log_event
 from .orchestrators.fetch import FetchOrchestrator
-from .orchestrators.paper import PaperSearchOrchestrator
 from .orchestrators.search import SearchOrchestrator
+from .orchestrators.search_plan import SearchKey
 from .paths import RuntimePaths
 from .provider_options import prepare_options
 from .providers.academic.defaults import (
@@ -322,10 +322,30 @@ def _academic_adapter(
 class OptionPrivacy:
     """Which enabled operations can use private configuration, without their values."""
 
-    keyword: frozenset[str] = frozenset()
-    paper: frozenset[str] = frozenset()
+    search: frozenset[SearchKey] = frozenset()
     fetch: bool = False
-    resolve: bool = False
+
+    @classmethod
+    def from_config(cls, config: ResolvedConfig) -> "OptionPrivacy":
+        private = {
+            SearchKey("web", item.name)
+            for item in config.web.providers
+            if item.enable_search and item.extra_body.get("search")
+        }
+        resolve = config.oa_resolver and config.oa_resolver.extra_body.get("resolve")
+        private.update(
+            SearchKey("academic", item.name)
+            for item in config.academic.providers
+            if item.enabled and (resolve or item.extra_body.get("search"))
+        )
+        private.update(SearchKey("llm", item.provider) for item in config.llm.search_invocations)
+        private.update(
+            SearchKey("agent", item.provider) for item in config.agent.search_invocations
+        )
+        return cls(
+            search=frozenset(private),
+            fetch=any(p.enable_fetch and p.extra_body.get("fetch") for p in config.web.providers),
+        )
 
 
 class Runtime:
@@ -342,7 +362,6 @@ class Runtime:
         llm_clients: Mapping[str, LLMClient],
         store: URLStore,
         search_orchestrator: SearchOrchestrator,
-        paper_search_orchestrator: PaperSearchOrchestrator,
         fetch_orchestrator: FetchOrchestrator,
         resources: _RuntimeResources,
         option_privacy: OptionPrivacy,
@@ -356,7 +375,6 @@ class Runtime:
         self.llm_clients = dict(llm_clients)
         self.store = store
         self.search_orchestrator = search_orchestrator
-        self.paper_search_orchestrator = paper_search_orchestrator
         self.fetch_orchestrator = fetch_orchestrator
         self._resources = resources
 
@@ -419,15 +437,10 @@ class Runtime:
             )
             store = URLStore()
             result_writer = ResultWriter(paths.results_dir)
-            paper_aggregator = PaperAggregator(
-                (
-                    *(provider.name for provider in academic_search),
-                    *(f"llm:{item.provider}" for item in config.llm.search_invocations),
-                    *(f"agent:{item.provider}" for item in config.agent.search_invocations),
-                )
-            )
+            paper_aggregator = PaperAggregator(provider.name for provider in academic_search)
             search_orchestrator = SearchOrchestrator(
                 keyword_providers=web_search,
+                academic_providers=academic_search,
                 llm_invocations=config.llm.search_invocations,
                 llm_protocols={
                     item.name: (item.protocol, item.api_endpoint) for item in config.llm.providers
@@ -438,13 +451,6 @@ class Runtime:
                 result_writer=result_writer,
                 paper_aggregator=paper_aggregator,
                 paper_resolver=oa_resolver,
-            )
-            paper_search_orchestrator = PaperSearchOrchestrator(
-                providers=academic_search,
-                aggregator=paper_aggregator,
-                resolver=oa_resolver,
-                store=store,
-                result_writer=result_writer,
             )
             fetch_orchestrator = FetchOrchestrator(
                 store=store,
@@ -464,21 +470,9 @@ class Runtime:
                 llm_clients=llm_clients,
                 store=store,
                 search_orchestrator=search_orchestrator,
-                paper_search_orchestrator=paper_search_orchestrator,
                 fetch_orchestrator=fetch_orchestrator,
                 resources=resources,
-                option_privacy=OptionPrivacy(
-                    keyword=frozenset(
-                        p.name
-                        for p in enabled_web
-                        if p.enable_search and p.extra_body.get("search")
-                    ),
-                    paper=frozenset(p.name for p in enabled_academic if p.extra_body.get("search")),
-                    fetch=any(p.enable_fetch and p.extra_body.get("fetch") for p in enabled_web),
-                    resolve=bool(
-                        config.oa_resolver and config.oa_resolver.extra_body.get("resolve")
-                    ),
-                ),
+                option_privacy=OptionPrivacy.from_config(config),
             )
             log_event(
                 logging.getLogger(__name__),
@@ -537,6 +531,7 @@ class Runtime:
             facade = PooledWebProvider(
                 pool,
                 policies=bind_endpoint_queries(registration, provider.credentials),
+                bind_search=registration.bind_search,
                 extra_body=provider.extra_body,
                 transport_kinds=provider.transport_kinds,
             )
@@ -572,6 +567,7 @@ class Runtime:
                 PooledAcademicProvider(
                     pool,
                     policies=bind_endpoint_queries(registration, provider.credentials),
+                    bind_search=registration.bind_search,
                     extra_body=provider.extra_body,
                 )
             )

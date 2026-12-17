@@ -167,13 +167,14 @@ uv tool install .
 
     <section id="provider-options">
       <h2>Provider options</h2>
-      <p>Starting with v8.0.0, set defaults in <code>extra_body</code> and override them for one
-        request with CLI <code>--options</code> or MCP <code>options</code>. Upgrade the CLI,
-        daemon and MCP server together. Before restarting, migrate the
-        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-options-migration">11 settings that moved</a>
-        and run <code>asg doctor</code>.</p>
-      <p>With Parallel search enabled, set an <code>objective</code> for a single search.</p>
-      <pre><code>asg keyword-search &quot;retrieval&quot; --provider parallel --options &#39;{&quot;objective&quot;:&quot;Find benchmark reports&quot;}&#39;</code></pre>
+      <p>For v8.0.0, see the
+        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/README.md#provider-options">tagged guide</a>
+        and the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-options-migration">11 settings that moved</a>.</p>
+      <p><strong>Unreleased checkout.</strong> Upgrade the CLI, daemon and MCP server together.
+        Follow the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#unified-search-migration">unified search migration</a>
+        and run <code>asg doctor</code> before restarting. Search can reach every eligible source.
+        This example sets an <code>objective</code> for a single call to Parallel.</p>
+      <pre><code>asg search --keywords retrieval --providers &#39;{&quot;web:parallel&quot;:[{&quot;extra_body&quot;:{&quot;objective&quot;:&quot;Find benchmark reports&quot;}}]}&#39;</code></pre>
     </section>
 
     <div class="grid">

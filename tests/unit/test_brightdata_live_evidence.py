@@ -3,10 +3,12 @@
 import json
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
 
+from agent_search_gateway import cli
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
@@ -173,7 +175,17 @@ async def test_isolated_simulation_is_safe_and_disclosed(
         return httpx.Response(200, text=_TEXT, headers={"x-brd-error-code": "captcha"})
 
     paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
-    report = await live._run_case(stage, config, paths, transport=httpx.MockTransport(respond))
+    assert not config.llm.search_invocations and not config.agent.search_invocations
+    with patch.object(cli, "run_command", wraps=cli.run_command) as command:
+        report = await live._run_case(stage, config, paths, transport=httpx.MockTransport(respond))
+    command.assert_awaited_once()
+    assert command.await_args is not None
+    args = command.await_args.args[0]
+    assert args.command == stage
+    if stage == "search":
+        assert json.loads(args.providers) == {"web:brightdata": [{}]}
+        assert args.keywords == ["Python asyncio documentation"]
+        assert args.question is args.include_others is None
     assert report["simulated"] is True and report["cleanup"] is True
     assert report["native"] == "success" and report["adapter_count"] == 1
     assert report["gateway"] == "verified" and report["accepted"] == 1

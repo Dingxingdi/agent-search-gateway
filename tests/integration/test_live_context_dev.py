@@ -21,8 +21,8 @@ def extract(root: dict[str, Any]) -> tuple[str, str]:
     return markdown(result.get("data"))
 
 
-SEARCH = Case("L3", "context_dev", "keyword-search")
-FETCH = Case("L4", "context_dev", "url-fetch", extract=extract)
+SEARCH = Case("L3", "context_dev", "search", "web")
+FETCH = Case("L4", "context_dev", "fetch", "web", extract=extract)
 
 
 async def test_live_context_dev_search(tmp_path: Path) -> None:

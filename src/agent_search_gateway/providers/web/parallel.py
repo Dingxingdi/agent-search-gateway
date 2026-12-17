@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
@@ -17,6 +18,7 @@ from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..response import ResponseContext
+from ..search_inputs import BoundSearch, SearchInputs, distinct_goal, require_terms
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
@@ -49,6 +51,7 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 _VALID_MODES = frozenset({"turbo", "fast", "basic", "advanced"})
 _FETCH_POLICY_KEYS = frozenset({"max_age_seconds", "timeout_seconds", "disable_cache_fallback"})
 _MIN_MAX_AGE_SECONDS = 600
+_MAX_OBJECTIVE_CHARS = 5000
 
 
 def _validate_search(fields: NativeOptions) -> None:
@@ -115,6 +118,21 @@ class ParallelAdapter:
         removed_config_keys={"extract_fetch_policy": "advanced_settings.fetch_policy"},
     )
 
+    @staticmethod
+    def bind_search(
+        inputs: SearchInputs, options: PreparedOptions | None, policy: OperationPolicy | None
+    ) -> BoundSearch | None:
+        if options is None:
+            raise OptionError("Missing Parallel search options")
+        goal = distinct_goal(inputs)
+        if (
+            goal is not None
+            and "objective" not in options.values
+            and len(goal) <= _MAX_OBJECTIVE_CHARS
+        ):
+            options = replace(options, goal=goal, private=True)
+        return require_terms(inputs, options, policy)
+
     def __init__(
         self,
         *,
@@ -136,13 +154,16 @@ class ParallelAdapter:
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
+        core: NativeOptions = {"search_queries": [query]}
+        if options.goal is not None:
+            core["objective"] = options.goal
         payload = await self._http.request_json(
             "POST",
             endpoint(self._api_url, "/v1/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
-            json_body=compose_parameters({"search_queries": [query]}, options.values),
+            json_body=compose_parameters(core, options.values),
             private_options=options.private,
         )
         root = require_object(payload, self.name, "search", "response")

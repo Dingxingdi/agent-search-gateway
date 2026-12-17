@@ -3,13 +3,15 @@
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from typing import Generic, Protocol, TypeVar, runtime_checkable
 
 from ..credential_pool import CredentialPool, CredentialReservation
 from ..input_limits import PreparedInput
-from ..models import LLMInvocation, OAResolution
+from ..models import LLMInvocation, OAResolution, SearchEntry
 from ..observability import log_event
 from ..provider_options import (
+    EncodedQueryTooLarge,
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -31,6 +33,7 @@ from .contracts import (
     WebAdapter,
 )
 from .http import seconds_to_ms
+from .search_inputs import BoundSearch, SearchBinder, SearchInputs, prefer_question
 
 _Adapter = TypeVar("_Adapter")
 
@@ -48,12 +51,57 @@ class _PooledProvider(Generic[_Adapter]):
         policies: Mapping[str, OperationPolicy] | None = None,
         extra_body: Mapping[str, NativeOptions] | None = None,
         transport_kinds: tuple[str, ...] = (),
+        bind_search: SearchBinder = prefer_question,
     ) -> None:
         self.name = pool.name
         self._pool = pool
         self._policies = dict(policies or {})
         self._configured = deepcopy(dict(extra_body or {}))
         self._transport_kinds = transport_kinds
+        self._bind_search = bind_search
+
+    def prepare_search(self, inputs: SearchInputs, entry: SearchEntry) -> BoundSearch | None:
+        """Validate static settings even when the selected input will be ineligible."""
+        if entry.model is not None:
+            raise OptionError("Unsupported search entry field")
+        policy = self._policies.get("search")
+        if policy is None:
+            if entry.extra_body is not None:
+                raise OptionError("Unsupported provider operation")
+            return self._bind_search(inputs, None, None)
+
+        options = self.prepare_options("search", entry.extra_body or {})
+        binding = self._bind_search(inputs, options, policy)
+        if binding is None or binding.options is None or not policy.query_paths:
+            return binding
+        if binding.options.goal is None:
+            self._validate_target("search", binding.query, binding.options)
+            return binding
+
+        primary = replace(binding.options, goal=None, private=options.private)
+        self._validate_target("search", binding.query, primary)
+        if self._validate_target("search", binding.query, binding.options, optional_goal=True):
+            return binding
+        return BoundSearch(binding.query, primary)
+
+    def _validate_target(
+        self, operation: str, target: str, options: PreparedOptions, *, optional_goal: bool = False
+    ) -> bool:
+        """Only tolerate overflow after every member accepted the primary request."""
+        fits = True
+
+        def validate(adapter: _Adapter) -> None:
+            nonlocal fits
+            if isinstance(adapter, _QueryValidator):
+                try:
+                    adapter.validate_query(operation, target, deepcopy(options))
+                except EncodedQueryTooLarge:
+                    if not optional_goal:
+                        raise
+                    fits = False
+
+        self._pool.validate_members(validate)
+        return fits
 
     def supports_options(self, operation: str) -> bool:
         return operation in self._policies
@@ -71,12 +119,7 @@ class _PooledProvider(Generic[_Adapter]):
             transport_kinds=self._transport_kinds,
         )
         if options.private and policy.query_paths and target is not None:
-
-            def validate(adapter: _Adapter) -> None:
-                if isinstance(adapter, _QueryValidator):
-                    adapter.validate_query(operation, target, options)
-
-            self._pool.validate_members(validate)
+            self._validate_target(operation, target, options)
         return options
 
     def _snapshot(self, operation: str, supplied: PreparedOptions | None) -> PreparedOptions | None:
@@ -241,9 +284,15 @@ class PooledLLMClient:
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
     ) -> str:
         prepared = self._prepare_request(invocation, messages)
-        return await self._pool.invoke(
-            lambda client: client.complete_text_prepared(invocation, messages, prepared)
-        )
+
+        async def complete(client: PreparedLLMClient) -> str:
+            if invocation.search_prepared:
+                return await client.complete_text_prepared(
+                    deepcopy(invocation), deepcopy(messages), prepared
+                )
+            return await client.complete_text_prepared(invocation, messages, prepared)
+
+        return await self._pool.invoke(complete)
 
     async def complete_json(
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage]

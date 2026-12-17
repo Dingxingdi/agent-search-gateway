@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import cast
 
 import pytest
 
@@ -11,23 +11,20 @@ from agent_search_gateway.errors import (
     DaemonUnavailable,
     ErrorCode,
     GatewayError,
+    InputFailure,
 )
 from agent_search_gateway.mcp.adapter import AdapterFailure, GatewayAdapter
 from agent_search_gateway.models import (
-    AgentSearchRequest,
     ErrorResponse,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    PaperSearchRequest,
     Request,
     Response,
-    SearchScope,
+    SearchEntry,
+    SearchRequest,
     SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import decode_request_frame, encode_response
-from agent_search_gateway.provider_options import OptionError
 from tests.mcp._support import RecordingClient, unix_peer
 
 
@@ -57,81 +54,60 @@ async def assert_request(
     assert client.calls == [(paths.socket_file, expected)]
 
 
-@pytest.mark.parametrize("request_type", [KeywordSearchRequest, PaperSearchRequest])
 @pytest.mark.parametrize(
-    ("selectors", "provider"),
-    [({}, None), ({"provider": None}, None), ({"provider": "  AliasMixed  "}, "AliasMixed")],
+    ("fields", "expected"),
+    [
+        ({"keywords": ["  two words\t"]}, SearchRequest(keywords=("two words",))),
+        ({"question": "  Keep  spacing\n"}, SearchRequest(question="Keep  spacing")),
+        (
+            {
+                "keywords": [" a ", " b "],
+                "question": " p ",
+                "providers": {
+                    "web:AliasMixed": [{}],
+                    "academic:P": [{"extra_body": {}}],
+                    "llm:X": [{}, {"model": " Model/Y "}],
+                    "agent:X": [{"model": "Model/Z"}],
+                },
+                "include_others": False,
+            },
+            SearchRequest(
+                ("a", "b"),
+                "p",
+                {
+                    "web:AliasMixed": (SearchEntry(),),
+                    "academic:P": (SearchEntry(extra_body={}),),
+                    "llm:X": (SearchEntry(), SearchEntry(" Model/Y ")),
+                    "agent:X": (SearchEntry("Model/Z"),),
+                },
+                False,
+            ),
+        ),
+    ],
 )
-async def test_query_request_mapping(
+async def test_search_request_mapping(
     adapter: GatewayAdapter,
     paths: RuntimePaths,
     client: RecordingClient,
-    request_type: type[KeywordSearchRequest] | type[PaperSearchRequest],
-    selectors: dict[str, str | None],
-    provider: str | None,
+    fields: dict[str, object],
+    expected: SearchRequest,
 ) -> None:
-    search = (
-        adapter.keyword_search if request_type is KeywordSearchRequest else adapter.paper_search
-    )
-    await assert_request(
-        search("  two words\t", **selectors), paths, client, request_type("two words", provider)
-    )
+    await assert_request(adapter.search(fields), paths, client, expected)
 
 
 @pytest.mark.parametrize(
     "invalid",
-    [None, {"P": None}, {"P": {"n": float("inf")}}, {"P": {3: "private-marker"}}],
+    [None, {"P": [float("inf")]}, {"P": [float("nan")]}, {"P": {3: "private-marker"}}],
 )
 async def test_invalid_materialized_options_never_reach_socket(
     adapter: GatewayAdapter, client: RecordingClient, invalid: object
 ) -> None:
-    with pytest.raises(OptionError) as caught:
-        await adapter.keyword_search("q", provider=" P ", options=invalid)
+    with pytest.raises(InputFailure) as caught:
+        await adapter.search({"question": "q", "providers": {"P": [{"extra_body": invalid}]}})
     assert client.calls == []
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    assert caught.value.code is ErrorCode.BAD_REQUEST
     assert "private-marker" not in str(caught.value)
-
-
-class PromptOptions(TypedDict, total=False):
-    scope: SearchScope
-    provider: str | None
-    model: str | None
-
-
-@pytest.mark.parametrize("request_type", [LLMSearchRequest, AgentSearchRequest])
-@pytest.mark.parametrize(
-    "scope", [None, "web", "paper", "all"], ids=["default", "web", "paper", "all"]
-)
-@pytest.mark.parametrize(
-    ("options", "provider", "model"),
-    [
-        ({}, None, None),
-        ({"provider": None, "model": None}, None, None),
-        ({"provider": "  AliasX "}, "AliasX", None),
-        ({"model": " Model/Y "}, None, "Model/Y"),
-        ({"provider": " AliasX ", "model": " Model/Y "}, "AliasX", "Model/Y"),
-    ],
-    ids=["omitted", "null", "provider-only", "model-only", "both"],
-)
-async def test_prompt_request_mapping(
-    adapter: GatewayAdapter,
-    paths: RuntimePaths,
-    client: RecordingClient,
-    request_type: type[LLMSearchRequest] | type[AgentSearchRequest],
-    scope: SearchScope | None,
-    options: PromptOptions,
-    provider: str | None,
-    model: str | None,
-) -> None:
-    search = adapter.llm_search if request_type is LLMSearchRequest else adapter.agent_search
-    arguments = options.copy()
-    if scope is not None:
-        arguments["scope"] = scope
-    await assert_request(
-        search("  Keep  spacing\n", **arguments),
-        paths,
-        client,
-        request_type("Keep  spacing", scope or "web", provider, model),
-    )
 
 
 @pytest.mark.parametrize(
@@ -147,7 +123,7 @@ async def test_url_fetch_request_mapping(
     focus: str | None,
 ) -> None:
     await assert_request(
-        adapter.url_fetch("  HTTPS://EXAMPLE.Test/Path?A=B#C ", **options),
+        adapter.fetch("  HTTPS://EXAMPLE.Test/Path?A=B#C ", **options),
         paths,
         client,
         URLFetchRequest("https://example.test/Path?A=B#C", focus),
@@ -157,44 +133,9 @@ async def test_url_fetch_request_mapping(
 @pytest.mark.parametrize(
     ("invoke", "code"),
     [
-        pytest.param(lambda a: a.keyword_search(""), ErrorCode.EMPTY_QUERY, id="empty-query"),
-        pytest.param(lambda a: a.paper_search(" \t"), ErrorCode.EMPTY_QUERY, id="blank-query"),
-        pytest.param(lambda a: a.llm_search(" "), ErrorCode.EMPTY_QUERY, id="blank-prompt"),
-        pytest.param(lambda a: a.agent_search(""), ErrorCode.EMPTY_QUERY, id="empty-prompt"),
+        pytest.param(lambda a: a.search({}), ErrorCode.EMPTY_QUERY, id="empty-query"),
         pytest.param(
-            lambda a: a.keyword_search("q", ""),
-            ErrorCode.BAD_REQUEST,
-            id="keyword-alias",
-        ),
-        pytest.param(lambda a: a.paper_search("q", " \t"), ErrorCode.BAD_REQUEST, id="paper-alias"),
-        pytest.param(
-            lambda a: a.llm_search("p", provider=" "),
-            ErrorCode.BAD_REQUEST,
-            id="llm-alias",
-        ),
-        pytest.param(lambda a: a.llm_search("p", model=""), ErrorCode.BAD_REQUEST, id="llm-model"),
-        pytest.param(
-            lambda a: a.agent_search("p", provider=""),
-            ErrorCode.BAD_REQUEST,
-            id="agent-alias",
-        ),
-        pytest.param(
-            lambda a: a.agent_search("p", model=" "),
-            ErrorCode.BAD_REQUEST,
-            id="agent-model",
-        ),
-        pytest.param(
-            lambda a: a.llm_search("p", scope=cast(SearchScope, " web ")),
-            ErrorCode.BAD_REQUEST,
-            id="padded-scope",
-        ),
-        pytest.param(
-            lambda a: a.agent_search("p", scope=cast(SearchScope, "ALL")),
-            ErrorCode.BAD_REQUEST,
-            id="uppercase-scope",
-        ),
-        pytest.param(
-            lambda a: a.url_fetch("https://example.test:private-input/"),
+            lambda a: a.fetch("https://example.test:private-input/"),
             ErrorCode.INVALID_URL,
             id="invalid-url-port",
         ),
@@ -211,6 +152,7 @@ async def test_input_validation(
             await invoke(adapter)
     finally:
         assert client.calls == []
+    assert caught.value.__cause__ is caught.value.__context__ is None
     assert caught.value.code is code
     assert caught.value.safe_message
     assert "private-input" not in caught.value.safe_message
@@ -218,7 +160,7 @@ async def test_input_validation(
 
 @pytest.mark.parametrize(
     "body",
-    ["  正文\r\nnext line\n", "", UNAVAILABLE_MESSAGE, "/reports/keyword-01234567.jsonl"],
+    ["  正文\r\nnext line\n", "", UNAVAILABLE_MESSAGE, "/reports/search-01234567.jsonl"],
     ids=["text", "empty", "unavailable-message", "absolute-path-text"],
 )
 async def test_fetch_text(paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
@@ -231,22 +173,19 @@ async def test_fetch_text(paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, 
     with monkeypatch.context() as guard:
         for boundary in ("builtins.open", "io.open", "os.open"):
             guard.setattr(boundary, fail_open)
-        assert await adapter.url_fetch("https://example.test/") == body
+        assert await adapter.fetch("https://example.test/") == body
 
     assert client.calls == [(paths.socket_file, URLFetchRequest("https://example.test/"))]
 
 
 _PRIVATE_DETAIL = "/fixture/private token=fixture-secret"
 _GUIDANCE = {
-    ErrorCode.BAD_REQUEST: "selectors, scope and options",
-    ErrorCode.EMPTY_QUERY: "query",
+    ErrorCode.BAD_REQUEST: "selectors and options",
+    ErrorCode.EMPTY_QUERY: "keywords",
     ErrorCode.INVALID_URL: "url",
     ErrorCode.URL_NOT_ADMITTED: "search",
-    ErrorCode.NO_KEYWORD_SEARCH_PROVIDERS: "keyword",
-    ErrorCode.NO_LLM_SEARCH_PROVIDERS: "llm",
-    ErrorCode.NO_AGENT_SEARCH_PROVIDERS: "agent",
+    ErrorCode.NO_SEARCH_PROVIDERS: "no search providers",
     ErrorCode.NO_URL_FETCH_PROVIDERS: "fetch",
-    ErrorCode.NO_ACADEMIC_SEARCH_PROVIDERS: "academic",
     ErrorCode.ALL_PROVIDERS_FAILED: "provider",
     ErrorCode.LLM_STAGE_FAILED: "llm",
     ErrorCode.PROTOCOL_ERROR: "daemon",
@@ -263,9 +202,10 @@ async def test_gateway_error_preserves_code_and_guidance(
     outcome = GatewayError(code, _PRIVATE_DETAIL) if local else ErrorResponse(code, _PRIVATE_DETAIL)
     client = RecordingClient(outcome)
     with pytest.raises(AdapterFailure) as caught:
-        await GatewayAdapter(paths, client).keyword_search("private-query")
+        await GatewayAdapter(paths, client).search({"keywords": ["private-query"]})
 
-    assert client.calls == [(paths.socket_file, KeywordSearchRequest("private-query"))]
+    assert client.calls == [(paths.socket_file, SearchRequest(keywords=("private-query",)))]
+    assert caught.value.__cause__ is caught.value.__context__ is None
     assert caught.value.code is code
     assert _GUIDANCE[code] in caught.value.safe_message.lower()
     for private in ("/fixture/private", "fixture-secret", "private-query"):
@@ -294,9 +234,10 @@ async def test_client_error_safe_failure(
 ) -> None:
     client = RecordingClient(outcome)
     with pytest.raises(AdapterFailure) as caught:
-        await GatewayAdapter(paths, client).llm_search("private-prompt")
+        await GatewayAdapter(paths, client).search({"question": "private-prompt"})
 
-    assert client.calls == [(paths.socket_file, LLMSearchRequest("private-prompt"))]
+    assert client.calls == [(paths.socket_file, SearchRequest(question="private-prompt"))]
+    assert caught.value.__cause__ is caught.value.__context__ is None
     assert caught.value.code is code
     assert guidance in caught.value.safe_message.lower()
     out, err = capsys.readouterr()
@@ -334,7 +275,8 @@ async def test_protocol_error_from_unix_peer(paths: RuntimePaths, case: str) -> 
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(reply())
             with pytest.raises(AdapterFailure) as caught:
-                await GatewayAdapter(isolated).url_fetch(expected.url)
+                await GatewayAdapter(isolated).fetch(expected.url)
+        assert caught.value.__cause__ is caught.value.__context__ is None
         assert caught.value.code is ErrorCode.PROTOCOL_ERROR
         assert "fixture-secret" not in caught.value.safe_message
         assert connections.empty()
@@ -348,8 +290,8 @@ async def test_concurrent_calls_enter_without_serializing(paths: RuntimePaths) -
         asyncio.TaskGroup() as tasks,
     ):
         adapter = GatewayAdapter(isolated)
-        first = tasks.create_task(adapter.url_fetch("https://example.test/one"))
-        second = tasks.create_task(adapter.url_fetch("https://example.test/two"))
+        first = tasks.create_task(adapter.fetch("https://example.test/one"))
+        second = tasks.create_task(adapter.fetch("https://example.test/two"))
         requests = []
         for _ in range(2):
             reader, writer = await connections.get()
@@ -371,15 +313,15 @@ async def test_cancel_waiting_closes_socket_and_next_call_succeeds(paths: Runtim
         asyncio.TaskGroup() as tasks,
     ):
         adapter = GatewayAdapter(isolated)
-        pending = tasks.create_task(adapter.llm_search("first"))
+        pending = tasks.create_task(adapter.search({"question": "first"}))
         reader, _ = await connections.get()
-        assert decode_request_frame(await reader.readline()) == LLMSearchRequest("first")
+        assert decode_request_frame(await reader.readline()) == SearchRequest(question="first")
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending
         assert await reader.read() == b""
 
-        subsequent = tasks.create_task(adapter.url_fetch("https://example.test/next"))
+        subsequent = tasks.create_task(adapter.fetch("https://example.test/next"))
         reader, writer = await connections.get()
         expected = URLFetchRequest("https://example.test/next")
         assert decode_request_frame(await reader.readline()) == expected
@@ -394,7 +336,7 @@ async def test_unexpected_error_reading_search_result(
     paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     paths.results_dir.mkdir(parents=True)
-    result = paths.results_dir / "keyword-01234567.jsonl"
+    result = paths.results_dir / "search-01234567.jsonl"
     result.write_text("row", encoding="utf-8")
     client = RecordingClient(SuccessResponse(str(result)))
 
@@ -404,9 +346,10 @@ async def test_unexpected_error_reading_search_result(
     with monkeypatch.context() as guard:
         guard.setattr("os.read", fail_read)
         with pytest.raises(AdapterFailure) as caught:
-            await GatewayAdapter(paths, client).keyword_search("private-query")
+            await GatewayAdapter(paths, client).search({"keywords": ["private-query"]})
 
-    assert client.calls == [(paths.socket_file, KeywordSearchRequest("private-query"))]
+    assert client.calls == [(paths.socket_file, SearchRequest(keywords=("private-query",)))]
+    assert caught.value.__cause__ is caught.value.__context__ is None
     assert caught.value.code is None
     assert caplog.text
     private_details = ("/fixture/private", "fixture-secret", "private-query", str(result))

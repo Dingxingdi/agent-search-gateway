@@ -9,7 +9,7 @@ from ..credential_pool import CredentialReservation
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput
 from ..models import AgentInvocation, LLMInvocation, StageDecision
-from ..observability import elapsed_ms, log_event
+from ..observability import agent_model_context, elapsed_ms, log_event
 from ..providers.contracts import (
     AgentTextRunner,
     ChatMessage,
@@ -24,7 +24,6 @@ from .prompts import (
     content_clean_messages,
     focus_summary_messages,
     judge_messages,
-    llm_paper_search_messages,
     llm_search_messages,
     safety_messages,
 )
@@ -127,26 +126,8 @@ class LLMStages:
             ),
         )
 
-    async def llm_paper_search_markdown(
-        self,
-        invocation: LLMInvocation,
-        prompt: str,
-    ) -> str:
-        return await self._run_text_stage(
-            invocation,
-            "llm_paper_search",
-            input_chars=len(prompt),
-            operation=lambda: self._client(invocation.provider).complete_text(
-                invocation,
-                llm_paper_search_messages(prompt),
-            ),
-        )
-
     async def agent_search_markdown(self, invocation: AgentInvocation, prompt: str) -> str:
         return await self._agent_markdown(invocation, llm_search_messages(prompt))
-
-    async def agent_paper_search_markdown(self, invocation: AgentInvocation, prompt: str) -> str:
-        return await self._agent_markdown(invocation, llm_paper_search_messages(prompt))
 
     async def _agent_markdown(
         self, invocation: AgentInvocation, messages: Sequence[ChatMessage]
@@ -158,7 +139,8 @@ class LLMStages:
                 "Agent provider is not initialized",
                 reason="execution_failure",
             )
-        text = await runner(invocation.model, messages)
+        with agent_model_context(supplied=invocation.model_supplied):
+            text = await runner(invocation.model, messages)
         if not isinstance(text, str) or not text.strip():
             raise ExecutionFailure(
                 ErrorCode.ALL_PROVIDERS_FAILED, "Agent returned empty text", reason="empty_response"
@@ -194,7 +176,7 @@ class LLMStages:
             "llm_stage_completed",
             provider=invocation.provider,
             stage=stage,
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             output_chars=len(text),
             elapsed_ms=elapsed_ms(self._monotonic, started),
         )
@@ -215,7 +197,7 @@ class LLMStages:
             "llm_stage_started",
             provider=invocation.provider,
             stage=stage,
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             input_chars=input_chars,
             focus_present=focus_chars > 0,
             focus_chars=focus_chars,
@@ -235,12 +217,12 @@ class LLMStages:
             "llm_stage_failed",
             provider=invocation.provider,
             stage=stage,
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             error_type=type(exc).__name__,
             category="protocol" if isinstance(exc, ProtocolFailure) else "execution_failure",
             elapsed_ms=elapsed_ms(self._monotonic, started),
             exc_info=False,
-            **diagnostic_fields_from_failure(exc, private_options=invocation.options_supplied),
+            **diagnostic_fields_from_failure(exc, private_options=invocation.private),
         )
 
     def _stage_cancelled(self, invocation: LLMInvocation, stage: str, started: float) -> None:
@@ -250,7 +232,7 @@ class LLMStages:
             "llm_stage_cancelled",
             provider=invocation.provider,
             stage=stage,
-            model=invocation.model,
+            model=invocation.diagnostic_model,
             elapsed_ms=elapsed_ms(self._monotonic, started),
         )
 
