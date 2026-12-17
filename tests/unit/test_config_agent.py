@@ -4,30 +4,69 @@ import copy
 
 import pytest
 
-from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config import _agent_search_invocations, resolve_config
+from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.models import AgentInvocation
 from agent_search_gateway.providers.registry import ProviderRegistry
 from tests.unit.test_config_llm import _INVALID_EXPLICIT_LIMITS, _config, _environment
+
+
+@pytest.mark.parametrize(
+    ("search", "suffix"),
+    [
+        pytest.param([{}], "", id="array"),
+        pytest.param(None, "", id="null"),
+        pytest.param(False, "", id="scalar"),
+        pytest.param({"provider": "private-value"}, "", id="selector"),
+        pytest.param({"command": "private-value"}, "", id="command"),
+        pytest.param({"extra_body": {}}, "", id="body"),
+        pytest.param({"model": None}, ".model", id="null-model"),
+        pytest.param({"model": False}, ".model", id="invalid-model"),
+        pytest.param({"model": " "}, ".model", id="blank-model"),
+        pytest.param({"model": "  --private-value"}, ".model", id="flag"),
+        pytest.param({"model": "m\x00private-value"}, ".model", id="nul"),
+        pytest.param({"model": "m\nprivate-value"}, ".model", id="newline"),
+    ],
+)
+def test_agent_alias_accepts_only_one_optional_safe_model(search: object, suffix: str) -> None:
+    alias = {"harness": "antigravity", "search": search}
+    with pytest.raises(ConfigFailure) as caught:
+        _agent_search_invocations({"agent_providers": {"main": alias}})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"agent_providers.main.search{suffix}" in str(caught.value)
+    assert "private-value" not in str(caught.value)
+
+
+def test_agent_search_checks_only_participating_harnesses() -> None:
+    unused: dict[str, object] = {"harness": "unknown"}
+    data = {
+        "agent_providers": {
+            "zeta": {"harness": "antigravity", "command": "custom", "search": {"model": " m "}},
+            "unused": unused,
+            "alpha": {"harness": "antigravity", "search": {}},
+        },
+    }
+    assert _agent_search_invocations(data) == (
+        AgentInvocation("zeta", " m "),
+        AgentInvocation("alpha"),
+    )
+    unused["search"] = {}
+    with pytest.raises(ConfigFailure, match=r"agent_providers\.unused\.harness"):
+        _agent_search_invocations(data)
 
 
 def test_resolve_config_builds_independent_agent_invocations() -> None:
     data = _config()
     data["agent_providers"] = {
-        "primary": {"harness": "antigravity"},
+        "primary": {"harness": "antigravity", "search": {}},
         "second": {
             "harness": "antigravity",
+            "search": {"model": " pinned "},
             "command": "/opt/Agent Tools/agy",
             "max_concurrency": 2,
             "timeout_seconds": 540,
             "pass_env": ["HARNESS_SETTING"],
         },
-    }
-    data["search_agent"] = {
-        "providers": [
-            {"provider": "primary"},
-            {"provider": "second", "model": " pinned "},
-            {"provider": "primary"},
-            {"provider": "primary", "model": "explicit"},
-        ]
     }
     original = copy.deepcopy(data)
     resolved = resolve_config(data, ProviderRegistry(), _environment())
@@ -35,8 +74,6 @@ def test_resolve_config_builds_independent_agent_invocations() -> None:
     assert [(inv.provider, inv.model) for inv in resolved.agent.search_invocations] == [
         ("primary", None),
         ("second", " pinned "),
-        ("primary", None),
-        ("primary", "explicit"),
     ]
     first, second = resolved.agent.providers
     assert (first.command, first.max_concurrency, first.timeout_seconds, first.pass_env) == (
@@ -62,12 +99,9 @@ def test_search_namespaces_are_independently_optional(
     agent_enabled: bool,
     llm_enabled: bool,
 ) -> None:
-    data = _config()
-    if not llm_enabled:
-        data.pop("search_llm")
+    data = _config(search=llm_enabled)
     if agent_enabled:
-        data["agent_providers"] = {"primary": {"harness": "antigravity"}}
-        data["search_agent"] = {"providers": [{"provider": "primary"}]}
+        data["agent_providers"] = {"primary": {"harness": "antigravity", "search": {}}}
     resolved = resolve_config(data, ProviderRegistry(), _environment())
     assert bool(resolved.agent.search_invocations) is agent_enabled
     assert bool(resolved.llm.search_invocations) is llm_enabled
@@ -79,10 +113,9 @@ def test_search_namespaces_are_independently_optional(
         assert resolved.agent.search_invocations[0].model is None
 
 
-def test_agent_config_empty_list_ignores_unreferenced_provider() -> None:
+def test_agent_config_without_search_ignores_unreferenced_provider() -> None:
     data = _config()
     data["agent_providers"] = {"unreferenced": {"harness": "unsupported"}}
-    data["search_agent"] = {"providers": []}
     resolved = resolve_config(data, ProviderRegistry(), _environment())
     assert resolved.agent.search_invocations == ()
     assert resolved.agent.providers == ()
@@ -90,8 +123,7 @@ def test_agent_config_empty_list_ignores_unreferenced_provider() -> None:
 
 def _agent_data(**provider_values: object) -> dict[str, object]:
     data = _config()
-    data["agent_providers"] = {"agent": {"harness": "antigravity", **provider_values}}
-    data["search_agent"] = {"providers": [{"provider": "agent"}]}
+    data["agent_providers"] = {"agent": {"harness": "antigravity", "search": {}, **provider_values}}
     return data
 
 
@@ -166,6 +198,7 @@ def test_agent_legacy_default_max_concurrency_is_rejected(level: str) -> None:
         group["agent" if level == "alias" else "unused"] = {
             "harness": "antigravity",
             "default_max_concurrency": 1,
+            **({"search": {}} if level == "alias" else {}),
         }
         alias = "agent" if level == "alias" else "unused"
         path = f"agent_providers.{alias}.default_max_concurrency"
@@ -197,6 +230,8 @@ def test_agent_rejects_http_credentials_and_credential_strategy(key: str, refere
     assert isinstance(group, dict)
     alias = "agent" if referenced else "unused"
     group[alias] = {"harness": "antigravity", key: "[REDACTED_SECRET]"}
+    if referenced:
+        group[alias]["search"] = {}
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(data, ProviderRegistry(), _environment())
     assert f"agent_providers.{alias}.{key}" in str(caught.value)
@@ -215,17 +250,9 @@ def test_agent_invalid_explicit_limits_report_alias_field_path(
     assert f"agent_providers.agent.{field}" in str(caught.value)
 
 
-@pytest.mark.parametrize("level", ["search", "invocation"])
-def test_agent_legacy_default_is_rejected_in_search_tables(level: str) -> None:
-    from agent_search_gateway.errors import ConfigFailure
-
-    data = _agent_data()
-    if level == "search":
-        data["search_agent"] = {"providers": [{"provider": "agent"}], "default_max_concurrency": 1}
-        path = "search_agent.default_max_concurrency"
-    else:
-        data["search_agent"] = {"providers": [{"provider": "agent", "default_max_concurrency": 1}]}
-        path = "search_agent.providers[0].default_max_concurrency"
+def test_agent_legacy_default_is_rejected_in_search_tables() -> None:
+    data = _agent_data(search={"default_max_concurrency": 1})
+    path = "agent_providers.agent.search.default_max_concurrency"
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(data, ProviderRegistry(), _environment())
     assert path in str(caught.value)
@@ -293,19 +320,18 @@ def test_agent_config_rejects_invalid_provider_fields(key: str, value: object) -
     [
         None,
         "agent",
-        {},
+        [],
         {"provider": ""},
         {"provider": 1},
         {"provider": "unknown"},
-        *({"provider": "agent", "model": value} for value in ("", " ", None, True, 1, ["bad"])),
-        {"provider": "agent", "extra_body": {}},
+        *({"model": value} for value in ("", " ", None, True, 1, ["bad"])),
+        {"extra_body": {}},
     ],
 )
 def test_agent_config_rejects_invalid_invocation(entry: object) -> None:
     from agent_search_gateway.errors import ConfigFailure
 
-    data = _agent_data()
-    data["search_agent"] = {"providers": [entry]}
+    data = _agent_data(search=entry)
     with pytest.raises(ConfigFailure):
         resolve_config(data, ProviderRegistry(), _environment())
 
@@ -319,8 +345,7 @@ def test_agent_config_rejects_invalid_invocation(entry: object) -> None:
         ("search_agent", {"providers": None}),
         ("search_agent", {"unknown": True}),
         ("agent_providers", []),
-        ("agent_providers", {"agent": None}),
-        ("agent_providers", {"agent": {}}),
+        ("agent_providers", {"agent": {"search": {}}}),
     ],
 )
 def test_agent_config_rejects_invalid_namespace(key: str, value: object) -> None:

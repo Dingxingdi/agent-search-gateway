@@ -98,7 +98,7 @@ def test_search_reservation_rejects_existing_result_files(tmp_path: Path) -> Non
 
 
 def test_fetch_reservation_ignores_existing_result_files(tmp_path: Path) -> None:
-    (tmp_path / "keyword-33333333.jsonl").write_text("", encoding="utf-8")
+    (tmp_path / "search-33333333.jsonl").write_text("", encoding="utf-8")
     registry = RequestIdRegistry(tmp_path, factory=lambda: "33333333")
 
     with registry.reserve(may_write_search_result=False) as request_id:
@@ -135,21 +135,25 @@ def test_registry_wraps_exhausted_factory(tmp_path: Path) -> None:
 
 
 def test_result_filename_is_exact_and_validated() -> None:
-    assert result_filename("keyword", "a1b2c3d4") == "keyword-a1b2c3d4.jsonl"
-    assert result_filename("llm", "11111111") == "llm-11111111.jsonl"
-    assert result_filename("paper", "22222222") == "paper-22222222.jsonl"
+    assert result_filename("a1b2c3d4") == "search-a1b2c3d4.jsonl"
 
-    with pytest.raises(ValueError, match="result kind"):
-        result_filename("other", "11111111")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="request ID"):
-        result_filename("keyword", "bad")
+        result_filename("bad")
 
 
-def test_agent_result_filename_uses_request_id() -> None:
-    assert result_filename("agent", "a1b2c3d4") == "agent-a1b2c3d4.jsonl"
+def test_search_reservation_skips_active_id_and_existing_search(tmp_path: Path) -> None:
+    existing = tmp_path / "search-1234abcd.jsonl"
+    existing.touch()
+    ids = iter(["aaaabbbb", "aaaabbbb", "1234abcd", "ccccdddd"])
+    registry = RequestIdRegistry(tmp_path, factory=ids.__next__)
+    with registry.reserve(may_write_search_result=True) as active:
+        assert active == "aaaabbbb"
+        with registry.reserve(may_write_search_result=True) as available:
+            assert available == "ccccdddd"
+    assert existing.exists()
 
 
-def test_agent_result_collision_reserves_a_new_id(tmp_path: Path) -> None:
+def test_historical_agent_result_collision_reserves_a_new_id(tmp_path: Path) -> None:
     (tmp_path / "agent-33333333.jsonl").write_text("existing\n", encoding="utf-8")
     values = iter(["33333333", "44444444"])
     registry = RequestIdRegistry(tmp_path, factory=values.__next__)

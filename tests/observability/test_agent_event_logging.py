@@ -13,7 +13,7 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import AgentInvocation, SearchScope
+from agent_search_gateway.models import AgentInvocation, SearchRequest
 from agent_search_gateway.observability import SecretValue, configure_debug_logging
 from agent_search_gateway.providers.agent import antigravity_cli as adapter
 from agent_search_gateway.providers.contracts import ChatMessage
@@ -21,7 +21,6 @@ from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import (
     RecordingRunner,
     agent_orchestrator,
-    paper_markdown,
     web_markdown,
 )
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -54,7 +53,7 @@ async def test_agent_failure_logs_allowlisted_reason_without_payload(
     try:
         search = agent_orchestrator(tmp_path / "results", [AgentInvocation("agy")], {"agy": runner})
         with pytest.raises(ExecutionFailure) as caught:
-            await search.agent_search("PROMPT_SENTINEL", request_id="11111111")
+            await search.search(SearchRequest(question="PROMPT_SENTINEL"), request_id="11111111")
     finally:
         session.close()
     combined = log_file.read_text() + stderr.getvalue() + caught.value.message
@@ -77,28 +76,22 @@ async def test_agent_failure_logs_allowlisted_reason_without_payload(
     assert "credential_index=" not in combined
 
 
-@pytest.mark.parametrize("scope", ["web", "paper"])
 @pytest.mark.parametrize("model", [None, "pinned"])
 async def test_agent_success_logs_actual_configuration_without_payloads(
     tmp_path: Path,
-    scope: SearchScope,
     model: str | None,
 ) -> None:
     logger, stream = structured_test_logger("test.agent.success")
-    text = (
-        paper_markdown(title="TITLE_SENTINEL")
-        if scope == "paper"
-        else web_markdown(abstract="BODY_SENTINEL")
-    )
+    text = web_markdown("https://example.test/TITLE_SENTINEL", "BODY_SENTINEL")
     search = agent_orchestrator(
         tmp_path, [AgentInvocation("agy", model)], {"agy": RecordingRunner(text)}, logger=logger
     )
-    await search.agent_search("PROMPT_SENTINEL", request_id="11111111", scope=scope)
+    await search.search(SearchRequest(question="PROMPT_SENTINEL"), request_id="11111111")
     logged = stream.getvalue()
     for event in ("provider_started", "provider_completed"):
         line = next(line for line in logged.splitlines() if f"event={event}" in line)
         assert f"model={model or 'null'}" in line
-        assert f"stage={'agent_paper_search' if scope == 'paper' else 'agent_search'}" in line
+        assert "stage=agent_search" in line
     assert "llm_stage_" not in logged
     assert all(s not in logged for s in ("TITLE_SENTINEL", "BODY_SENTINEL", "PROMPT_SENTINEL"))
 
@@ -150,12 +143,12 @@ async def test_agent_real_process_failure_classification(
         tmp_path / "results", [AgentInvocation("agy", "pin")], {"agy": runner}, logger=logger
     )
     with pytest.raises(ExecutionFailure):
-        await search.agent_search("PROMPT_SENTINEL", request_id="11111111", scope="paper")
+        await search.search(SearchRequest(question="PROMPT_SENTINEL"), request_id="11111111")
     failed = next(
         line for line in stream.getvalue().splitlines() if "event=provider_failed" in line
     )
     assert f"reason={reason}" in failed
-    assert "model=pin" in failed and "stage=agent_paper_search" in failed
+    assert "model=pin" in failed and "stage=agent_search" in failed
     assert "SENTINEL" not in stream.getvalue()
 
 
@@ -199,7 +192,7 @@ async def test_agent_spawn_os_error_is_safe_and_releases_resources(
         tmp_path / "results", [AgentInvocation("agy")], {"agy": runner}, logger=logger
     )
     with pytest.raises(ExecutionFailure) as caught:
-        await search.agent_search("PROMPT_SENTINEL", request_id="11111111")
+        await search.search(SearchRequest(question="PROMPT_SENTINEL"), request_id="11111111")
 
     assert f"reason={reason}" in stream.getvalue()
     assert "SENTINEL" not in stream.getvalue() + str(caught.value)
@@ -233,7 +226,7 @@ async def test_agent_untrusted_failure_reason_is_not_logged(
         tmp_path, [AgentInvocation("agy")], {"agy": RecordingRunner(failure=failure)}, logger=logger
     )
     with pytest.raises(ExecutionFailure) as caught:
-        await search.agent_search("PROMPT_SENTINEL", request_id="11111111")
+        await search.search(SearchRequest(question="PROMPT_SENTINEL"), request_id="11111111")
     assert "reason=execution_failure" in stream.getvalue()
     assert "SENTINEL" not in stream.getvalue() + caught.value.message
 
@@ -248,7 +241,9 @@ async def test_agent_cancelled_event_preserves_cancellation(tmp_path: Path) -> N
 
     logger, stream = structured_test_logger("test.agent.cancel")
     search = agent_orchestrator(tmp_path, [AgentInvocation("agy")], {"agy": runner}, logger=logger)
-    task = asyncio.create_task(search.agent_search("PROMPT_SENTINEL", request_id="11111111"))
+    task = asyncio.create_task(
+        search.search(SearchRequest(question="PROMPT_SENTINEL"), request_id="11111111")
+    )
     async with asyncio.timeout(1):
         await started.wait()
         task.cancel()

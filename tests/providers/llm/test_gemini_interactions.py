@@ -37,10 +37,10 @@ async def test_interactions_returns_last_contiguous_model_output(tmp_path: Path)
                 "proxy": {
                     "protocol": "gemini",
                     "api_endpoint": "interactions",
+                    "search": {"model": "m", "extra_body": options},
                     "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
                 }
             },
-            "search_llm": {"providers": [provider]},
             "fetch_llm": {"providers": [provider]},
             "retry": {"max_attempts": 1},
         },

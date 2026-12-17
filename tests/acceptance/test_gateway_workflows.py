@@ -18,12 +18,10 @@ from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.models import (
     AgentInvocation,
     ErrorResponse,
-    KeywordSearchRequest,
     LLMInvocation,
-    LLMSearchRequest,
-    PaperSearchRequest,
     RetryPolicy,
-    SearchScope,
+    SearchEntry,
+    SearchRequest,
     ShutdownRequest,
     SuccessResponse,
     URLFetchRequest,
@@ -31,7 +29,6 @@ from agent_search_gateway.models import (
 )
 from agent_search_gateway.observability import SecretValue, configure_debug_logging
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import parse_response_frame, send_request
@@ -59,7 +56,7 @@ from tests.support.acceptance import (
     build_acceptance_runtime,
     build_filtering_acceptance_runtime,
 )
-from tests.support.agent_search import RecordingRunner, paper_markdown, web_markdown
+from tests.support.agent_search import RecordingRunner, web_markdown
 from tests.support.fakes import (
     FakeAcademicSearchProvider,
     FakeKeywordSearchProvider,
@@ -120,15 +117,18 @@ async def test_real_socket_workflows_match_public_contract_without_network(
     runtime = build_acceptance_runtime(paths)
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with _running_daemon(daemon) as daemon_task:
-        keyword = await send_request(paths.socket_file, KeywordSearchRequest("find article"))
+        keyword = await send_request(
+            paths.socket_file,
+            SearchRequest(keywords=("find article",), providers={"web:keyword": (SearchEntry(),)}),
+        )
         assert isinstance(keyword, SuccessResponse)
         keyword_path = Path(keyword.text)
         assert keyword_path.exists()
         keyword_lines = keyword_path.read_text(encoding="utf-8").splitlines()
         assert [json.loads(line) for line in keyword_lines] == [
-            {"url": "https://example.com/article", "abstract": "Keyword abstract"}
+            {"type": "web", "url": "https://example.com/article", "abstract": "Keyword abstract"}
         ]
-        assert all(set(json.loads(line)) == {"url", "abstract"} for line in keyword_lines)
+        assert all(set(json.loads(line)) == {"type", "url", "abstract"} for line in keyword_lines)
 
         full = await send_request(
             paths.socket_file,
@@ -144,16 +144,27 @@ async def test_real_socket_workflows_match_public_contract_without_network(
         assert focused == SuccessResponse("Focused summary: pricing")
         assert len(runtime.fetch_provider.calls) == 1
 
-        llm = await send_request(paths.socket_file, LLMSearchRequest("find llm result"))
+        llm = await send_request(
+            paths.socket_file,
+            SearchRequest(question="find llm result", providers={"llm:llm": (SearchEntry(),)}),
+        )
         assert isinstance(llm, SuccessResponse)
         llm_lines = Path(llm.text).read_text(encoding="utf-8").splitlines()
         assert [json.loads(line) for line in llm_lines] == [
-            {"url": "https://example.com/llm", "abstract": "LLM abstract"}
+            {"type": "web", "url": "https://example.com/llm", "abstract": "LLM abstract"}
         ]
 
         paper_stdout = io.StringIO()
         paper_stderr = io.StringIO()
-        paper_args = build_parser().parse_args(["paper-search", "academic topic"])
+        paper_args = build_parser().parse_args(
+            [
+                "search",
+                "--keywords",
+                "academic topic",
+                "--providers",
+                '{"academic:openalex":[{}],"academic:crossref":[{}],"academic:core":[{}]}',
+            ]
+        )
         assert (
             await run_command(
                 paper_args,
@@ -165,9 +176,9 @@ async def test_real_socket_workflows_match_public_contract_without_network(
         )
         assert paper_stderr.getvalue() == ""
         paper_path = Path(paper_stdout.getvalue().strip())
-        assert paper_path.name.startswith("paper-")
+        assert paper_path.name.startswith("search-")
         assert paper_path.name.endswith(".jsonl")
-        assert len(paper_path.stem.removeprefix("paper-")) == 8
+        assert len(paper_path.stem.removeprefix("search-")) == 8
         paper_lines = [
             json.loads(line) for line in paper_path.read_text(encoding="utf-8").splitlines()
         ]
@@ -175,7 +186,7 @@ async def test_real_socket_workflows_match_public_contract_without_network(
             "Direct Academic Paper",
             "Unique CORE Paper",
         ]
-        assert all("type" not in line for line in paper_lines)
+        assert all(line["type"] == "paper" for line in paper_lines)
         assert paper_lines[0]["sources"] == ["openalex", "core"]
         assert paper_lines[0]["pdf_url"] == "https://repository.example/paper.pdf"
         assert paper_lines[0]["is_open_access"] is True
@@ -205,7 +216,13 @@ async def test_real_socket_workflows_match_public_contract_without_network(
         mixed_stdout = io.StringIO()
         mixed_stderr = io.StringIO()
         mixed_args = build_parser().parse_args(
-            ["llm-search", "find web and papers", "--scope", "all"]
+            [
+                "search",
+                "--question",
+                "find web and papers",
+                "--providers",
+                '{"academic:openalex":[{}],"llm:llm":[{}]}',
+            ]
         )
         assert (
             await run_command(
@@ -218,13 +235,13 @@ async def test_real_socket_workflows_match_public_contract_without_network(
         )
         assert mixed_stderr.getvalue() == ""
         mixed_path = Path(mixed_stdout.getvalue().strip())
-        assert mixed_path.name.startswith("llm-")
+        assert mixed_path.name.startswith("search-")
         mixed_lines = [
             json.loads(line) for line in mixed_path.read_text(encoding="utf-8").splitlines()
         ]
         assert [line["type"] for line in mixed_lines] == ["web", "paper"]
         assert mixed_lines[0]["url"] == "https://example.com/llm"
-        assert mixed_lines[1]["title"] == "LLM Academic Paper"
+        assert mixed_lines[1]["title"] == "Direct Academic Paper"
 
         assert await send_request(paths.socket_file, ShutdownRequest()) == SuccessResponse(
             "Daemon stopped."
@@ -345,9 +362,15 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
             request_id_factory=lambda: next(request_ids),
         )
         async with _running_daemon(daemon):
-            output = _successful_path(await _filtering_cli(paths, ["keyword-search", "article"]))
-            assert json.loads(output.read_text()) == {"url": url, "abstract": "Abstract"}
-            assert await _filtering_cli(paths, ["url-fetch", url, "subject"]) == (
+            output = _successful_path(
+                await _filtering_cli(paths, ["search", "--keywords", "article"])
+            )
+            assert json.loads(output.read_text()) == {
+                "type": "web",
+                "url": url,
+                "abstract": "Abstract",
+            }
+            assert await _filtering_cli(paths, ["fetch", url, "subject"]) == (
                 0,
                 "Focused article\n",
                 "",
@@ -466,7 +489,10 @@ async def test_fetch_singleflight_cancellation_stops_pending_attempt(
         runtime.fetch_orchestrator = FetchOrchestrator(
             store=store,
             stages=stages,
-            scheduler=FetchScheduler([pooled_web(adapter, capacity, gate)], stages),
+            scheduler=FetchScheduler(
+                [pooled_web(adapter, capacity, gate, policies={"fetch": adapter.fetch_policy})],
+                stages,
+            ),
         )
         daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime, shutdown_waiter=expire)
         async with _running_daemon(daemon):
@@ -481,6 +507,13 @@ async def test_fetch_singleflight_cancellation_stops_pending_attempt(
                         for r in caplog.records
                     ):
                         await asyncio.sleep(0)
+                    invalid = URLFetchRequest(
+                        str(url), "  ", options={"tavily": {"urls": ["https://other.test/"]}}
+                    )
+                    assert await send_request(paths.socket_file, invalid) == ErrorResponse(
+                        ErrorCode.BAD_REQUEST, "Invalid provider options"
+                    )
+                    assert not leader.done() and not follower.done() and not cancelled.is_set()
                     if shutdown:
                         assert await send_request(
                             paths.socket_file, ShutdownRequest()
@@ -508,7 +541,6 @@ async def test_cli_waits_for_example_http_retry_budget(
     import httpx
 
     from agent_search_gateway.config import load_toml, resolve_retry_policy
-    from agent_search_gateway.provider_options import OptionsMap
     from agent_search_gateway.providers.http import HttpExecutor
 
     paths = RuntimePaths(
@@ -518,7 +550,7 @@ async def test_cli_waits_for_example_http_retry_budget(
     )
     policy = resolve_retry_policy(load_toml(Path(__file__).parents[2] / "config.example.toml"))
     runtime = build_acceptance_runtime(paths)
-    keyword_search = runtime.search_orchestrator.keyword_search
+    search = runtime.search_orchestrator.search
     workflow_done = asyncio.Event()
     attempts = 0
     clock_offset = 0.0
@@ -544,30 +576,30 @@ async def test_cli_waits_for_example_http_retry_budget(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, policy, provider_name="slow", sleep=advance_time)
 
-        async def slow_keyword_search(
-            query: str,
-            *,
-            request_id: str,
-            provider: str | None = None,
-            options: OptionsMap | None = None,
-        ) -> str:
+        async def slow_search(request: SearchRequest, *, request_id: str) -> str:
             """Exercise real HTTP retries before the normal acceptance pipeline."""
             try:
                 await executor.request_json("GET", "https://provider.example.test", stage="search")
-                return await keyword_search(
-                    query, request_id=request_id, provider=provider, options=options
-                )
+                return await search(request, request_id=request_id)
             finally:
                 workflow_done.set()
 
-        monkeypatch.setattr(runtime.search_orchestrator, "keyword_search", slow_keyword_search)
+        monkeypatch.setattr(runtime.search_orchestrator, "search", slow_search)
         daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
         stdout, stderr = io.StringIO(), io.StringIO()
         with monkeypatch.context() as clock_patch:
             clock_patch.setattr(loop, "time", lambda: real_time() + clock_offset)
             async with _running_daemon(daemon):
                 code = await run_command(
-                    build_parser().parse_args(["keyword-search", "find article"]),
+                    build_parser().parse_args(
+                        [
+                            "search",
+                            "--keywords",
+                            "find article",
+                            "--providers",
+                            '{"web:keyword":[{}]}',
+                        ]
+                    ),
                     paths,
                     stdout=stdout,
                     stderr=stderr,
@@ -630,36 +662,62 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with _running_daemon(daemon):
         first = _successful_path(
-            await _filtering_cli(paths, ["keyword-search", "selected", "--provider", " beta "])
+            await _filtering_cli(
+                paths, ["search", "--keywords", "selected", "--providers", '{"web:beta":[{}]}']
+            )
         )
         assert [p.calls for p in runtime.keyword_providers] == [[], ["selected"]]
-        assert first.read_text() == '{"url":"https://example.com/keyword/beta","abstract":"beta"}\n'
-        second = _successful_path(await _filtering_cli(paths, ["keyword-search", "all"]))
+        assert (
+            first.read_text()
+            == '{"type":"web","url":"https://example.com/keyword/beta","abstract":"beta"}\n'
+        )
+        second = _successful_path(
+            await _filtering_cli(
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    "all",
+                    "--providers",
+                    '{"web:alpha":[{}],"web:beta":[{}]}',
+                ],
+            )
+        )
         assert [p.calls for p in runtime.keyword_providers] == [["all"], ["selected", "all"]]
         assert [json.loads(line)["abstract"] for line in second.read_text().splitlines()] == [
             "alpha",
             "beta",
         ]
         paper = _successful_path(
-            await _filtering_cli(paths, ["paper-search", "papers", "--provider", "arxiv"])
+            await _filtering_cli(
+                paths, ["search", "--keywords", "papers", "--providers", '{"academic:arxiv":[{}]}']
+            )
         )
         assert [p.calls for p in runtime.academic_providers] == [["papers"], []]
         [record] = [json.loads(line) for line in paper.read_text().splitlines()]
-        assert record["sources"] == ["arxiv"] and "type" not in record
+        assert record["sources"] == ["arxiv"] and record["type"] == "paper"
         assert runtime.oa_resolver.calls == ["10.1000/arxiv"]
     assert runtime.close_calls == 1
 
 
 @pytest.mark.parametrize(
-    ("flags", "indexes"),
+    ("providers", "expected"),
     [
-        (["--provider", "openai_main"], [0, 1]),
-        (["--model", "gpt-5"], [0, 3]),
-        (["--provider", "openai_main", "--model", "gpt-5"], [0]),
+        (
+            '{"llm:openai_main":[{},{"model":"gpt-5-mini"}]}',
+            {"openai_main": ["gpt-5", "gpt-5-mini"]},
+        ),
+        (
+            '{"llm:openai_main":[{"model":"gpt-5"}],"llm:azure_main":[{"model":"gpt-5"}]}',
+            {"openai_main": ["gpt-5"], "azure_main": ["gpt-5"]},
+        ),
+        ('{"llm:openai_main":[{"model":"gpt-5"}]}', {"openai_main": ["gpt-5"]}),
+        ('{"llm:openai_main":[{"model":"deepseek-v3"}]}', {"openai_main": ["deepseek-v3"]}),
+        ('{"llm:openai_main":[{"model":"new-model"}]}', {"openai_main": ["new-model"]}),
     ],
 )
 async def test_cli_llm_selectors_reach_real_search_pipeline(
-    tmp_path: Path, flags: list[str], indexes: list[int]
+    tmp_path: Path, providers: str, expected: dict[str, list[str]]
 ) -> None:
     paths = RuntimePaths(
         config_file=tmp_path / "config.toml",
@@ -669,54 +727,65 @@ async def test_cli_llm_selectors_reach_real_search_pipeline(
     runtime = build_filtering_acceptance_runtime(paths)
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with _running_daemon(daemon):
-        path = _successful_path(await _filtering_cli(paths, ["llm-search", "prompt", *flags]))
-        selected = [runtime.llm_invocations[index] for index in indexes]
+        path = _successful_path(
+            await _filtering_cli(
+                paths, ["search", "--question", "prompt", "--providers", providers]
+            )
+        )
         for name, client in runtime.llm_clients.items():
-            assert [item for item, _ in client.text_calls] == [
-                item for item in selected if item.provider == name
-            ]
+            assert [
+                (item.provider, item.model, dict(item.extra_body)) for item, _ in client.text_calls
+            ] == [(name, model, {}) for model in expected.get(name, [])]
             assert all(messages[-1]["content"] == "prompt" for _, messages in client.text_calls)
         records = [json.loads(line) for line in path.read_text().splitlines()]
-        assert all(set(record) == {"url", "abstract"} for record in records)
-        assert {record["abstract"] for record in records} == {item.provider for item in selected}
-        await _filtering_cli(paths, ["llm-search", "unfiltered"])
+        assert records == [
+            {"type": "web", "url": f"https://example.com/llm/{name}", "abstract": name}
+            for name in expected
+        ]
+        # Repeat the second model while allowing every eligible default to run.
+        _successful_path(
+            await _filtering_cli(
+                paths,
+                [
+                    "search",
+                    "--question",
+                    "unfiltered",
+                    "--providers",
+                    '{"llm:openai_main":[{},{"model":"gpt-5-mini"}]}',
+                    "--include-others",
+                ],
+            )
+        )
         assert (
             sum(len(client.text_calls) for client in runtime.llm_clients.values())
-            == len(selected) + 4
+            == sum(map(len, expected.values())) + 4
+        )
+        # A plain follow-up restores the three configured defaults and both native families.
+        follow_up = _successful_path(await _filtering_cli(paths, ["search", "--question", "plain"]))
+        assert [json.loads(line)["type"] for line in follow_up.read_text().splitlines()] == [
+            "web"
+        ] * 5 + ["paper"] * 2
+        for item in runtime.llm_invocations:
+            assert runtime.llm_clients[item.provider].text_calls[-1][0].model == item.model
+        assert (
+            sum(len(client.text_calls) for client in runtime.llm_clients.values())
+            == sum(map(len, expected.values())) + 7
         )
 
 
 @pytest.mark.parametrize(
-    ("argv", "message"),
+    "providers",
     [
-        (
-            ["keyword-search", "query", "--provider", "unknown"],
-            "No enabled keyword-search provider matches 'unknown'",
-        ),
-        (
-            ["paper-search", "query", "--provider", "unknown"],
-            "No enabled paper-search provider matches 'unknown'",
-        ),
-        (
-            ["llm-search", "prompt", "--provider", "openai_main", "--model", "deepseek-v3"],
-            "No LLM search invocation matches provider 'openai_main' with model 'deepseek-v3'",
-        ),
-        (
-            ["llm-search", "prompt", "--provider", "missing", "--model", "missing-model"],
-            "No LLM search invocation matches provider 'missing' or model 'missing-model'",
-        ),
-        (
-            ["llm-search", "prompt", "--provider", "missing", "--model", "gpt-5"],
-            "No LLM search invocation matches provider 'missing'",
-        ),
-        (
-            ["llm-search", "prompt", "--provider", "openai_main", "--model", "missing-model"],
-            "No LLM search invocation matches model 'missing-model'",
-        ),
+        '{"web:unknown":[{}]}',
+        '{"academic:unknown":[{}]}',
+        '{"llm:missing":[{"model":"missing-model"}]}',
+        '{"llm:missing":[{"model":"gpt-5"}]}',
+        '{"web:beta":[{}],"llm:missing":[{}]}',
+        '{"llm:fetch_only":[{}]}',
     ],
 )
 async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
-    tmp_path: Path, argv: list[str], message: str
+    tmp_path: Path, providers: str
 ) -> None:
     paths = RuntimePaths(
         config_file=tmp_path / "config.toml",
@@ -727,29 +796,50 @@ async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with _running_daemon(daemon):
         _successful_path(
-            await _filtering_cli(paths, ["keyword-search", "baseline", "--provider", "beta"])
+            await _filtering_cli(
+                paths, ["search", "--keywords", "baseline", "--providers", '{"web:beta":[{}]}']
+            )
         )
         before = _filtering_snapshot(runtime, paths)
-        assert await _filtering_cli(paths, argv) == (1, "", message + "\n")
+        argv = ["search", "--question", "prompt", "--providers", providers]
+        assert await _filtering_cli(paths, argv) == (
+            1,
+            "",
+            "Search selector has no enabled match\n",
+        )
         assert _filtering_snapshot(runtime, paths) == before
 
 
 @pytest.mark.parametrize(
     ("search_request", "message"),
     [
-        (KeywordSearchRequest("query", provider=" \t "), "Provider must not be empty"),
-        (PaperSearchRequest("query", provider=""), "Provider must not be empty"),
-        (LLMSearchRequest("prompt", provider=" "), "Provider must not be empty"),
-        (LLMSearchRequest("prompt", model=" "), "Model must not be empty"),
         (
-            KeywordSearchRequest("query", provider=" beta "),
-            "No enabled keyword-search provider matches ' beta '",
+            SearchRequest(keywords=("query",), providers={" \t ": (SearchEntry(),)}),
+            "Invalid search providers",
+        ),
+        (
+            SearchRequest(keywords=("query",), providers={"": (SearchEntry(),)}),
+            "Invalid search providers",
+        ),
+        (
+            SearchRequest(question="prompt", providers={" ": (SearchEntry(),)}),
+            "Invalid search providers",
+        ),
+        (
+            SearchRequest(
+                question="prompt", providers={"llm:openai_main": (SearchEntry(model=" "),)}
+            ),
+            "Invalid search providers",
+        ),
+        (
+            SearchRequest(keywords=("query",), providers={"web: beta ": (SearchEntry(),)}),
+            "Search selector has no enabled match",
         ),
     ],
 )
 async def test_direct_socket_blank_selectors_do_not_restore_full_search(
     tmp_path: Path,
-    search_request: KeywordSearchRequest | PaperSearchRequest | LLMSearchRequest,
+    search_request: SearchRequest,
     message: str,
 ) -> None:
     paths = RuntimePaths(
@@ -779,31 +869,127 @@ async def test_raw_invalid_selector_schema_never_dispatches(
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     dispatch = AsyncMock(wraps=daemon._dispatch)
     monkeypatch.setattr(daemon, "_dispatch", dispatch)
-    payloads = [
-        {"type": "keyword_search", "query": "query", "provider": None},
-        {"type": "paper_search", "query": "query", "provider": 1},
-        {"type": "llm_search", "prompt": "prompt", "model": False},
-        {"type": "keyword_search", "query": "query", "model": "gpt-5"},
-        {"type": "llm_search", "provider": "openai_main"},
-        {"type": "url_fetch", "url": "https://example.com", "focus": None, "provider": "beta"},
-        {"type": "shutdown", "model": "gpt-5"},
+    payloads: list[tuple[dict[str, object], ErrorResponse]] = [
+        (
+            {"type": "search", "keywords": ["query"], "provider": None},
+            ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown search request field"),
+        ),
+        (
+            {"type": "search", "keywords": ["query"], "providers": 1},
+            ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid search providers"),
+        ),
+        (
+            {
+                "type": "search",
+                "question": "prompt",
+                "providers": {"llm:openai_main": [{"model": False}]},
+            },
+            ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid search providers"),
+        ),
+        (
+            {"type": "search", "keywords": ["query"], "model": "gpt-5"},
+            ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown search request field"),
+        ),
+        (
+            {"type": "search", "providers": {"llm:openai_main": [{}]}},
+            ErrorResponse(ErrorCode.EMPTY_QUERY, "Provide keywords or a question"),
+        ),
+        (
+            {"type": "fetch", "url": "https://example.com", "focus": None, "provider": "beta"},
+            ErrorResponse(ErrorCode.BAD_REQUEST, "Request fields do not match schema"),
+        ),
+        (
+            {"type": "shutdown", "model": "gpt-5"},
+            ErrorResponse(ErrorCode.BAD_REQUEST, "Request fields do not match schema"),
+        ),
     ]
     async with _running_daemon(daemon):
         before = _filtering_snapshot(runtime, paths)
-        reader, writer = await asyncio.open_unix_connection(path=paths.socket_file)
-        try:
-            writer.write(b"".join(json.dumps(payload).encode() + b"\n" for payload in payloads))
-            await writer.drain()
-            for _ in payloads:
-                frame = await asyncio.wait_for(reader.readline(), timeout=_DAEMON_TIMEOUT_SECONDS)
-                assert parse_response_frame(frame) == ErrorResponse(
-                    ErrorCode.BAD_REQUEST, "Request fields do not match schema"
-                )
-        finally:
-            writer.close()
-            await writer.wait_closed()
+        await _assert_rejected_frames(paths, payloads)
         dispatch.assert_not_awaited()
         assert _filtering_snapshot(runtime, paths) == before
+
+
+async def _assert_rejected_frames(
+    paths: RuntimePaths, payloads: list[tuple[dict[str, object], ErrorResponse]]
+) -> None:
+    reader, writer = await asyncio.open_unix_connection(path=paths.socket_file)
+    try:
+        writer.write(b"".join(json.dumps(payload).encode() + b"\n" for payload, _ in payloads))
+        await writer.drain()
+        for _, expected in payloads:
+            frame = await asyncio.wait_for(reader.readline(), timeout=_DAEMON_TIMEOUT_SECONDS)
+            assert parse_response_frame(frame) == expected
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def test_retired_scope_cannot_start_model_paper_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths(
+        config_file=tmp_path / "config.toml",
+        socket_file=tmp_path / "gateway.sock",
+        results_dir=tmp_path / "results",
+    )
+    runtime = build_filtering_acceptance_runtime(paths)
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    dispatch = AsyncMock(wraps=daemon._dispatch)
+    monkeypatch.setattr(daemon, "_dispatch", dispatch)
+    unknown = ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown request type")
+    question = "Find evidence"
+    providers = {"academic:openalex": [{}], "llm:openai_main": [{"model": "gpt-5"}]}
+    payloads: list[tuple[dict[str, object], ErrorResponse]] = [
+        ({"type": "keyword_search", "query": question}, unknown),
+        ({"type": "paper_search", "query": question}, unknown),
+        ({"type": "llm_search", "prompt": question, "scope": "paper"}, unknown),
+        ({"type": "agent_search", "prompt": question, "scope": "all"}, unknown),
+    ]
+    for scope in ("web", "paper", "all"):
+        payloads.append(
+            (
+                {"type": "search", "question": question, "providers": providers, "scope": scope},
+                ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown search request field"),
+            )
+        )
+
+    async with _running_daemon(daemon):
+        before = _filtering_snapshot(runtime, paths)
+        await _assert_rejected_frames(paths, payloads)
+        dispatch.assert_not_awaited()
+        assert _filtering_snapshot(runtime, paths) == before
+
+        path = _successful_path(
+            await _filtering_cli(
+                paths, ["search", "--question", question, "--providers", json.dumps(providers)]
+            )
+        )
+        dispatch.assert_awaited_once()
+        assert [p.calls for p in runtime.keyword_providers] == [[], []]
+        assert [p.calls for p in runtime.academic_providers] == [[], [question]]
+        assert runtime.oa_resolver.calls == ["10.1000/openalex"]
+        assert all(not client.json_calls for client in runtime.llm_clients.values())
+        [(invocation, messages)] = [
+            call for client in runtime.llm_clients.values() for call in client.text_calls
+        ]
+        assert (invocation.provider, invocation.model) == ("openai_main", "gpt-5")
+        assert invocation.model_supplied and invocation.search_prepared
+        system, user = messages
+        assert system["role"] == "system" and "## Result" in system["content"]
+        assert "## Paper" not in system["content"]
+        assert user == {"role": "user", "content": question}
+        web, paper = [json.loads(line) for line in path.read_text().splitlines()]
+        assert web == {
+            "type": "web",
+            "url": "https://example.com/llm/openai_main",
+            "abstract": "openai_main",
+        }
+        assert paper["type"] == "paper" and paper["sources"] == ["openalex"]
+        assert paper["title"] == "Paper from openalex"
+        assert paper["identifiers"]["doi"] == "10.1000/openalex"
+        assert paper["identifiers"]["openalex_id"] == "W1"
+        assert paper["url"] == "https://example.com/paper/openalex"
 
 
 async def test_failing_direct_paper_search_writes_no_result_file(tmp_path: Path) -> None:
@@ -816,15 +1002,20 @@ async def test_failing_direct_paper_search_writes_no_result_file(tmp_path: Path)
     failing_provider = next(
         provider for provider in runtime.academic_providers if provider.name == "crossref"
     )
-    runtime.paper_search_orchestrator.providers = (failing_provider,)
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with _running_daemon(daemon) as daemon_task:
-        response = await send_request(paths.socket_file, PaperSearchRequest("failing topic"))
+        response = await send_request(
+            paths.socket_file,
+            SearchRequest(
+                keywords=("failing topic",), providers={"academic:crossref": (SearchEntry(),)}
+            ),
+        )
         assert response == ErrorResponse(
             ErrorCode.ALL_PROVIDERS_FAILED,
-            "All academic search provider pipelines failed",
+            "All search providers failed",
         )
-        assert not list(paths.results_dir.glob("paper-*.jsonl"))
+        assert failing_provider.calls == ["failing topic"]
+        assert not list(paths.results_dir.glob("*.jsonl"))
 
         assert await send_request(paths.socket_file, ShutdownRequest()) == SuccessResponse(
             "Daemon stopped."
@@ -920,10 +1111,12 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
                 store=store,
                 result_writer=ResultWriter(tmp_path / "results"),
             )
-            path = Path(await search.keyword_search("query", request_id="ab000001"))
+            path = Path(
+                await search.search(SearchRequest(keywords=("query",)), request_id="ab000001")
+            )
             abstract = "Existing abstract" if existing_body else "First abstract"
             assert [json.loads(line) for line in path.read_text().splitlines()] == [
-                {"url": target, "abstract": abstract}
+                {"type": "web", "url": target, "abstract": abstract}
             ]
             snapshot = store.get(url)
             assert snapshot is not None
@@ -1040,12 +1233,19 @@ async def test_zhihu_cli_selection_deduplicates_both_branch_urls(
             async with _running_daemon(daemon):
                 result = _successful_path(
                     await _filtering_cli(
-                        paths, ["keyword-search", "selected query", "--provider", "zhihu"]
+                        paths,
+                        [
+                            "search",
+                            "--keywords",
+                            "selected query",
+                            "--providers",
+                            '{"web:zhihu":[{}]}',
+                        ],
                     )
                 )
                 records = [json.loads(line) for line in result.read_text().splitlines()]
-                assert records == [{"url": target, "abstract": "Branch abstract"}]
-                assert set(records[0]) == {"url", "abstract"}
+                assert records == [{"type": "web", "url": target, "abstract": "Branch abstract"}]
+                assert set(records[0]) == {"type", "url", "abstract"}
                 snapshot = store.get(normalize_url(target))
                 assert snapshot is not None
                 assert (snapshot.url, snapshot.abstract) == (target, "Branch abstract")
@@ -1133,12 +1333,15 @@ async def test_zhihu_terminal_event_matches_branch_outcomes(
             daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
             async with _running_daemon(daemon):
                 response = await send_request(
-                    paths.socket_file, KeywordSearchRequest("branch outcomes", provider="zhihu")
+                    paths.socket_file,
+                    SearchRequest(
+                        keywords=("branch outcomes",), providers={"web:zhihu": (SearchEntry(),)}
+                    ),
                 )
                 if global_outcome == "failure":
                     assert response == ErrorResponse(
                         ErrorCode.ALL_PROVIDERS_FAILED,
-                        "All keyword search provider pipelines failed",
+                        "All search providers failed",
                     )
                     assert not list(paths.results_dir.glob("*.jsonl"))
                 else:
@@ -1147,7 +1350,7 @@ async def test_zhihu_terminal_event_matches_branch_outcomes(
                     assert result.is_file()
                     records = [json.loads(line) for line in result.read_text().splitlines()]
                     assert records == (
-                        [{"url": target, "abstract": "Surviving abstract"}]
+                        [{"type": "web", "url": target, "abstract": "Surviving abstract"}]
                         if global_outcome == "hits"
                         else []
                     )
@@ -1247,9 +1450,11 @@ async def test_yuanbao_summary_does_not_skip_url_fetch(tmp_path: Path) -> None:
             store=store,
             result_writer=ResultWriter(tmp_path / "results"),
         )
-        result = Path(await search.keyword_search("article query", request_id="ab000003"))
+        result = Path(
+            await search.search(SearchRequest(keywords=("article query",)), request_id="ab000003")
+        )
         assert [json.loads(line) for line in result.read_text().splitlines()] == [
-            {"url": target, "abstract": summary}
+            {"type": "web", "url": target, "abstract": summary}
         ]
         url = normalize_url(target)
         before = store.get(url)
@@ -1277,7 +1482,7 @@ async def test_yuanbao_summary_does_not_skip_url_fetch(tmp_path: Path) -> None:
     assert len(requests) == 1
 
 
-@pytest.mark.parametrize("kind", ["llm-web", "llm-paper", "agent-web", "agent-paper", "paper"])
+@pytest.mark.parametrize("kind", ["llm:llm", "agent:agent", "academic:openalex"])
 async def test_google_goto_is_unchanged_outside_keyword_ingestion(
     tmp_path: Path, kind: str
 ) -> None:
@@ -1285,7 +1490,7 @@ async def test_google_goto_is_unchanged_outside_keyword_ingestion(
     wrapper = "https://google.com/goto?url=" + quote(target, safe="")
     store = URLStore()
     invocation = LLMInvocation("llm", "model", {})
-    markdown = paper_markdown(wrapper) if "paper" in kind else web_markdown(wrapper)
+    markdown = web_markdown(wrapper)
     stages = make_llm_stages(
         {"llm": FakeLLMClient("llm", text_result=markdown)},
         judge=invocation,
@@ -1295,45 +1500,35 @@ async def test_google_goto_is_unchanged_outside_keyword_ingestion(
         agent_runners={"agent": RecordingRunner(markdown)},
     )
     writer = ResultWriter(tmp_path / "results")
-    if kind == "paper":
-        academic = PaperSearchOrchestrator(
-            providers=[
-                FakeAcademicSearchProvider(
-                    "openalex",
-                    [
-                        PaperSearchHit(
-                            source="openalex",
-                            source_id="W1",
-                            title="Paper",
-                            abstract="Abstract",
-                            url=wrapper,
-                        )
-                    ],
-                )
-            ],
-            aggregator=PaperAggregator(("openalex",)),
-            resolver=None,
-            store=store,
-            result_writer=writer,
-        )
-        path = Path(await academic.paper_search("query", request_id="ab000002"))
-    else:
-        search = SearchOrchestrator(
-            keyword_providers=(),
-            llm_invocations=[invocation],
-            agent_invocations=[AgentInvocation("agent")],
-            stages=stages,
-            store=store,
-            result_writer=writer,
-        )
-        scope: SearchScope = "paper" if "paper" in kind else "web"
-        if kind.startswith("agent"):
-            result = await search.agent_search("query", request_id="ab000002", scope=scope)
-        else:
-            result = await search.llm_search("query", request_id="ab000002", scope=scope)
-        path = Path(result)
+    search = SearchOrchestrator(
+        keyword_providers=(),
+        llm_invocations=[invocation],
+        llm_protocols={"llm": ("openai", "chat_completions")},
+        agent_invocations=[AgentInvocation("agent")],
+        stages=stages,
+        academic_providers=[
+            FakeAcademicSearchProvider(
+                "openalex",
+                [
+                    PaperSearchHit(
+                        source="openalex",
+                        source_id="W1",
+                        title="Paper",
+                        abstract="Abstract",
+                        url=wrapper,
+                    )
+                ],
+            )
+        ],
+        paper_aggregator=PaperAggregator(("openalex",)),
+        store=store,
+        result_writer=writer,
+    )
+    request = SearchRequest(question="query", providers={kind: (SearchEntry(),)})
+    path = Path(await search.search(request, request_id="ab000002"))
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(records) == 1 and records[0]["url"] == wrapper
+    assert records[0]["type"] == ("paper" if kind == "academic:openalex" else "web")
     assert store.get(normalize_url(wrapper)) is not None
     assert store.get(normalize_url(target)) is None
 
@@ -1419,8 +1614,14 @@ class _NewWebWorkflow:
 
     async def search(self, provider: str | None = None) -> list[dict[str, str]]:
         path = Path(
-            await self.search_orchestrator.keyword_search(
-                "article query", request_id="ab000012", provider=provider
+            await self.search_orchestrator.search(
+                SearchRequest(
+                    keywords=("article query",),
+                    providers={f"web:{provider}": (SearchEntry(),)}
+                    if provider is not None
+                    else None,
+                ),
+                request_id="ab000012",
             )
         )
         return [json.loads(line) for line in path.read_text().splitlines()]
@@ -1517,7 +1718,7 @@ async def test_new_provider_search_admits_url_for_fetch_fallback(tmp_path: Path,
     async with httpx.AsyncClient(transport=httpx.MockTransport(http)) as client:
         workflow = _NewWebWorkflow(tmp_path, client, name)
         records = await workflow.search(provider=name)
-        assert records == [{"url": _NEW_WEB_TARGET, "abstract": "New abstract"}]
+        assert records == [{"type": "web", "url": _NEW_WEB_TARGET, "abstract": "New abstract"}]
         snapshot = workflow.store.get(normalize_url(records[0]["url"]))
         assert snapshot is not None
         assert snapshot.url == _NEW_WEB_TARGET
@@ -1548,7 +1749,9 @@ async def test_new_provider_failure_does_not_discard_other_search_results(
     http = _NewWebHTTP(name, search_failure=True)
     async with httpx.AsyncClient(transport=httpx.MockTransport(http)) as client:
         workflow = _NewWebWorkflow(tmp_path, client, name)
-        assert await workflow.search() == [{"url": _NEW_WEB_TARGET, "abstract": "Old abstract"}]
+        assert await workflow.search() == [
+            {"type": "web", "url": _NEW_WEB_TARGET, "abstract": "Old abstract"}
+        ]
         snapshot = workflow.store.get(normalize_url(_NEW_WEB_TARGET))
         assert snapshot is not None and snapshot.abstract == "Old abstract"
         assert sorted(http.calls) == sorted([(name, "search"), ("tavily", "search")])
@@ -1581,7 +1784,7 @@ async def test_new_provider_reuses_prepared_content(tmp_path: Path, name: str) -
             normalized, "Existing abstract", raw_content="Existing raw", content="Existing content"
         )
         records = await workflow.search(provider=name)
-        assert records == [{"url": _NEW_WEB_TARGET, "abstract": "Existing abstract"}]
+        assert records == [{"type": "web", "url": _NEW_WEB_TARGET, "abstract": "Existing abstract"}]
         assert await workflow.fetch_orchestrator.url_fetch(records[0]["url"]) == "Existing content"
         snapshot = workflow.store.get(normalized)
         assert snapshot is not None and snapshot.status is URLStatus.READY
@@ -1681,8 +1884,8 @@ async def test_new_provider_open_websearch_multi_engine_results_use_existing_sta
         workflow = _NewWebWorkflow(tmp_path, client, "open_websearch")
         records = await workflow.search(provider="open_websearch")
         assert records == [
-            {"url": _NEW_WEB_TARGET, "abstract": "Bing abstract"},
-            {"url": second, "abstract": "DuckDuckGo abstract"},
+            {"type": "web", "url": _NEW_WEB_TARGET, "abstract": "Bing abstract"},
+            {"type": "web", "url": second, "abstract": "DuckDuckGo abstract"},
         ]
         for record in records:
             snapshot = workflow.store.get(normalize_url(record["url"]))
@@ -1755,7 +1958,7 @@ async def test_youcom_mcp_search_admission_and_fetch_priority(
         workflow = _NewWebWorkflow(tmp_path, client, "youcom", free_mcp=True)
         workflow.llm.text_result = "Cleaned fallback article."
         records = await workflow.search(provider="youcom")
-        assert records == [{"url": _NEW_WEB_TARGET, "abstract": "New abstract"}]
+        assert records == [{"type": "web", "url": _NEW_WEB_TARGET, "abstract": "New abstract"}]
         url = normalize_url(records[0]["url"])
         before = workflow.store.get(url)
         assert before is not None and (before.raw_content, before.content) == ("", "")
@@ -1782,7 +1985,9 @@ async def test_youcom_mcp_search_failure_preserves_other_provider_results(tmp_pa
     http = _YouComMCPWorkflowHTTP(search_failure=True)
     async with httpx.AsyncClient(transport=httpx.MockTransport(http)) as client:
         workflow = _NewWebWorkflow(tmp_path, client, "youcom", free_mcp=True)
-        assert await workflow.search() == [{"url": _NEW_WEB_TARGET, "abstract": "Old abstract"}]
+        assert await workflow.search() == [
+            {"type": "web", "url": _NEW_WEB_TARGET, "abstract": "Old abstract"}
+        ]
     admitted = workflow.store.get(normalize_url(_NEW_WEB_TARGET))
     assert admitted is not None and admitted.abstract == "Old abstract"
     assert sorted(http.calls) == [("tavily", "search"), ("youcom", "search")]

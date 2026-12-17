@@ -42,10 +42,10 @@ async def test_responses_sends_stateless_input_and_returns_final_text(tmp_path: 
             "proxy": {
                 "protocol": "openai",
                 "api_endpoint": "responses",
+                "search": {"model": "m"},
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
             },
         },
-        "search_llm": {"providers": [{"provider": "proxy", "model": "m"}]},
         "fetch_llm": {"providers": [{"provider": "proxy", "model": "m"}]},
         "retry": {"max_attempts": 1},
     }

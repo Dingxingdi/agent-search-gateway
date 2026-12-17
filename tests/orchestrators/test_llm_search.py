@@ -1,13 +1,14 @@
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
+from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import ChatMessage
@@ -15,6 +16,7 @@ from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.request_ids import bind_request_id
 from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.llm_stages import make_llm_stages
@@ -82,6 +84,7 @@ def _orchestrator(
     return SearchOrchestrator(
         keyword_providers=(),
         llm_invocations=invocations,
+        llm_protocols={item.provider: ("openai", "chat_completions") for item in invocations},
         stages=stages,
         store=store or URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
@@ -125,14 +128,13 @@ async def test_web_searches_share_first_abstract_after_direct_fetch(
 
     expected_abstract = f"{first} abstract"
     for source, request_id in [(first, "ac001810"), (second, "ac001811")]:
-        if source == "keyword":
-            result = await keyword.keyword_search("query", request_id=request_id)
-        elif source == "llm":
-            result = await llm.llm_search("query", request_id=request_id)
-        else:
-            assert source == "agent"
-            result = await agent.agent_search("query", request_id=request_id)
-        assert json.loads(Path(result).read_text()) == {"url": url, "abstract": expected_abstract}
+        search = {"keyword": keyword, "llm": llm, "agent": agent}[source]
+        result = await search.search(SearchRequest(question="query"), request_id=request_id)
+        assert json.loads(Path(result).read_text()) == {
+            "type": "web",
+            "url": url,
+            "abstract": expected_abstract,
+        }
         assert store.get(url) == URLRecord(
             url, "raw", "direct body", expected_abstract, URLStatus.READY
         )
@@ -160,7 +162,7 @@ async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -
             self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
         ) -> str:
             calls.append(invocation)
-            if invocation is search_failed:
+            if invocation.model == search_failed.model:
                 raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "Search branch failed")
             return "## Result\nURL: https://example.com/result\nAbstract: Result"
 
@@ -174,30 +176,56 @@ async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -
     stages = LLMStages(clients, fetch_scheduler=scheduler)
     orchestrator = SearchOrchestrator(
         keyword_providers=(),
-        llm_invocations=(search_first, search_duplicate, search_failed),
+        llm_invocations=(search_first, search_failed),
+        llm_protocols={
+            item.provider: ("openai", "chat_completions") for item in (search_first, search_failed)
+        },
         stages=stages,
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
     )
 
     assert await stages.content_clean("body")
-    path = Path(await orchestrator.llm_search("find", request_id="10101010"))
-    assert len(path.read_text().splitlines()) == 1
+    request = SearchRequest(
+        question="find",
+        providers={
+            "llm:a": (SearchEntry(), SearchEntry(extra_body={"temperature": 0.9})),
+            "llm:b": (SearchEntry(),),
+        },
+    )
+    path = Path(await orchestrator.search(request, request_id="10101010"))
+    assert path.read_bytes() == (
+        b'{"type":"web","url":"https://example.com/result","abstract":"Result"}\n'
+    )
     assert await stages.focus_summary("body", "focus")
-    assert calls == [fetch_a, search_first, search_duplicate, search_failed, fetch_b]
-    assert calls[1] is search_first and calls[2] is search_duplicate
+    assert calls == [
+        fetch_a,
+        replace(search_first, search_prepared=True),
+        replace(search_duplicate, options_supplied=True, search_prepared=True),
+        replace(search_failed, search_prepared=True),
+        fetch_b,
+    ]
+    assert calls[1] is not search_first and calls[1] is not calls[2]
+    assert search_first.extra_body == {"temperature": 0.1}
 
 
 async def test_llm_search_runs_independent_entries_and_isolates_pipeline_failures(
     tmp_path: Path,
 ) -> None:
     with pytest.raises(InputFailure) as empty:
-        await _orchestrator(tmp_path, (), {}).llm_search("  ", request_id="00000011")
-    assert empty.value.code is ErrorCode.EMPTY_QUERY
+        await _orchestrator(tmp_path, (), {}).search(
+            parse_search_request({"question": "  "}), request_id="00000011"
+        )
+    assert empty.value.code is ErrorCode.BAD_REQUEST
+    with pytest.raises(InputFailure) as missing:
+        parse_search_request({})
+    assert missing.value.code is ErrorCode.EMPTY_QUERY
 
     with pytest.raises(ExecutionFailure) as absent:
-        await _orchestrator(tmp_path, (), {}).llm_search("find", request_id="00000012")
-    assert absent.value.code is ErrorCode.NO_LLM_SEARCH_PROVIDERS
+        await _orchestrator(tmp_path, (), {}).search(
+            parse_search_request({"question": "find"}), request_id="00000012"
+        )
+    assert absent.value.code is ErrorCode.NO_SEARCH_PROVIDERS
 
     release_first = asyncio.Event()
     first_invocation = LLMInvocation("first", "model-1", {"entry": 1})
@@ -236,18 +264,28 @@ async def test_llm_search_runs_independent_entries_and_isolates_pipeline_failure
     store = URLStore()
     orchestrator = _orchestrator(tmp_path, invocations, clients, store)
 
-    first_path = Path(await orchestrator.llm_search(" find docs ", request_id="11111111"))
+    first_path = Path(
+        await orchestrator.search(
+            parse_search_request({"question": " find docs "}), request_id="11111111"
+        )
+    )
     output = [json.loads(line) for line in first_path.read_text(encoding="utf-8").splitlines()]
     assert output == [
-        {"url": "https://example.com/a", "abstract": "First"},
-        {"url": "https://example.com/b", "abstract": "B result"},
+        {"type": "web", "url": "https://example.com/a", "abstract": "First"},
+        {"type": "web", "url": "https://example.com/b", "abstract": "B result"},
     ]
-    assert [client.text_calls[0] for client in clients.values()] == list(invocations)
+    assert [client.text_calls[0] for client in clients.values()] == [
+        replace(item, search_prepared=True) for item in invocations
+    ]
     assert all(client.json_calls == 0 for client in clients.values())
     stored_a = store.get(normalize_url("https://example.com/a"))
     assert stored_a is not None and stored_a.abstract == "First" and stored_a.raw_content == ""
 
-    second_path = Path(await orchestrator.llm_search("find docs", request_id="22222222"))
+    second_path = Path(
+        await orchestrator.search(
+            parse_search_request({"question": "find docs"}), request_id="22222222"
+        )
+    )
     assert second_path != first_path
 
     all_failed_invocations = (
@@ -261,13 +299,13 @@ async def test_llm_search_runs_independent_entries_and_isolates_pipeline_failure
             failure=ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "failed"),
         ),
     }
-    before = set((tmp_path / "results").glob("llm-*.jsonl"))
+    before = set((tmp_path / "results").glob("search-*.jsonl"))
     with pytest.raises(ExecutionFailure) as all_failed:
-        await _orchestrator(tmp_path, all_failed_invocations, all_failed_clients).llm_search(
-            "x", request_id="00000013"
+        await _orchestrator(tmp_path, all_failed_invocations, all_failed_clients).search(
+            parse_search_request({"question": "x"}), request_id="00000013"
         )
     assert all_failed.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-    assert set((tmp_path / "results").glob("llm-*.jsonl")) == before
+    assert set((tmp_path / "results").glob("search-*.jsonl")) == before
 
 
 async def test_llm_search_debug_events_cover_invocations_parse_failures_and_persistence(
@@ -303,23 +341,26 @@ async def test_llm_search_debug_events_cover_invocations_parse_failures_and_pers
     orchestrator = SearchOrchestrator(
         keyword_providers=(),
         llm_invocations=(good, malformed, failed),
+        llm_protocols={
+            item.provider: ("openai", "chat_completions") for item in (good, malformed, failed)
+        },
         stages=stages,
         store=URLStore(),
-        result_writer=ResultWriter(tmp_path / "llm-debug-results"),
+        result_writer=ResultWriter(tmp_path / "search-debug-results"),
         logger=logger,
     )
 
     with bind_request_id("deadc0de"):
         path = Path(
-            await orchestrator.llm_search(
-                "USER_PROMPT_SENTINEL",
+            await orchestrator.search(
+                parse_search_request({"question": "USER_PROMPT_SENTINEL"}),
                 request_id="deadc0de",
             )
         )
 
-    assert path.name == "llm-deadc0de.jsonl"
+    assert path.name == "search-deadc0de.jsonl"
     assert [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] == [
-        {"url": "https://example.com/good?id=42", "abstract": "Good"}
+        {"type": "web", "url": "https://example.com/good?id=42", "abstract": "Good"}
     ]
     logged = stream.getvalue()
     lines = logged.splitlines()
@@ -347,7 +388,7 @@ async def test_llm_search_debug_events_cover_invocations_parse_failures_and_pers
     )
     assert any(
         "event=results_written" in line
-        and "kind=llm" in line
+        and "kind=search" in line
         and "results=1" in line
         and str(path) in line
         for line in lines
@@ -405,6 +446,7 @@ async def test_protocol_retry_has_one_provider_terminal_outcome(
         orchestrator = SearchOrchestrator(
             keyword_providers=(),
             llm_invocations=(invocation,),
+            llm_protocols={item.provider: ("openai", "chat_completions") for item in (invocation,)},
             stages=stages,
             store=URLStore(),
             result_writer=ResultWriter(tmp_path / "results"),
@@ -412,10 +454,16 @@ async def test_protocol_retry_has_one_provider_terminal_outcome(
         )
         if exhausted:
             with pytest.raises(ExecutionFailure) as caught:
-                await orchestrator.llm_search("PROMPT_SENTINEL", request_id="aa000001")
+                await orchestrator.search(
+                    parse_search_request({"question": "PROMPT_SENTINEL"}), request_id="aa000001"
+                )
             assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         else:
-            path = Path(await orchestrator.llm_search("PROMPT_SENTINEL", request_id="aa000001"))
+            path = Path(
+                await orchestrator.search(
+                    parse_search_request({"question": "PROMPT_SENTINEL"}), request_id="aa000001"
+                )
+            )
             assert path.is_file()
     assert attempts == 2
     logged = stream.getvalue()

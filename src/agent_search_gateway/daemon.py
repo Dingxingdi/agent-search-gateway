@@ -5,6 +5,7 @@ import logging
 import os
 import stat
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -14,15 +15,10 @@ from .concurrency import join_cleanup
 from .config import load_toml, resolve_config
 from .errors import ConfigFailure, ErrorCode, GatewayError
 from .models import (
-    AgentSearchRequest,
     ErrorResponse,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    LLMSearchScope,
-    PaperSearchRequest,
     Request,
     Response,
-    SearchScope,
+    SearchRequest,
     ShutdownRequest,
     SuccessResponse,
     URLFetchRequest,
@@ -45,46 +41,7 @@ _SOCKET_PROBE_TIMEOUT_SECONDS = 2.0
 
 
 class _SearchOrchestratorLike(Protocol):
-    async def keyword_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str: ...
-
-    async def llm_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: LLMSearchScope = "web",
-        provider: str | None = None,
-        model: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str: ...
-
-    async def agent_search(
-        self,
-        prompt: str,
-        *,
-        request_id: str,
-        scope: SearchScope = "web",
-        provider: str | None = None,
-        model: str | None = None,
-    ) -> str: ...
-
-
-class _PaperSearchOrchestratorLike(Protocol):
-    async def paper_search(
-        self,
-        query: str,
-        *,
-        request_id: str,
-        provider: str | None = None,
-        options: OptionsMap | None = None,
-    ) -> str: ...
+    async def search(self, request: SearchRequest, *, request_id: str) -> str: ...
 
 
 class _FetchOrchestratorLike(Protocol):
@@ -99,9 +56,6 @@ class RuntimeLike(Protocol):
 
     @property
     def search_orchestrator(self) -> _SearchOrchestratorLike: ...
-
-    @property
-    def paper_search_orchestrator(self) -> _PaperSearchOrchestratorLike: ...
 
     @property
     def fetch_orchestrator(self) -> _FetchOrchestratorLike: ...
@@ -125,37 +79,24 @@ async def _default_shutdown_waiter(
         raise TimeoutError
 
 
-def _command_name(
-    request: KeywordSearchRequest
-    | PaperSearchRequest
-    | LLMSearchRequest
-    | AgentSearchRequest
-    | URLFetchRequest,
-) -> str:
-    if isinstance(request, KeywordSearchRequest):
-        return "keyword-search"
-    if isinstance(request, PaperSearchRequest):
-        return "paper-search"
-    if isinstance(request, LLMSearchRequest):
-        return "llm-search"
-    if isinstance(request, AgentSearchRequest):
-        return "agent-search"
-    return "url-fetch"
-
-
-def _private_workflow(request: Request, defaults: OptionPrivacy) -> bool:
-    if isinstance(request, (AgentSearchRequest, ShutdownRequest)):
-        return False
-    if request.options:
-        return True
+def _private_workflow(request: SearchRequest | URLFetchRequest, defaults: OptionPrivacy) -> bool:
     if isinstance(request, URLFetchRequest):
-        return defaults.fetch
-    if isinstance(request, LLMSearchRequest):
-        return defaults.resolve and request.scope != "web"
-    if isinstance(request, PaperSearchRequest) and defaults.resolve:
-        return True
-    targets = defaults.paper if isinstance(request, PaperSearchRequest) else defaults.keyword
-    return bool(targets) if request.provider is None else request.provider in targets
+        return bool(request.options) or defaults.fetch
+    # Inspect the decoded request before binding. A failed plan cannot tell us
+    # which defaults or overrides the failing code may already have seen.
+    if defaults.search:
+        if request.providers is None or request.include_others:
+            return True
+        if any(
+            key.alias in request.providers or f"{key.family}:{key.alias}" in request.providers
+            for key in defaults.search
+        ):
+            return True
+    return any(
+        entry.extra_body is not None or entry.model is not None
+        for entries in (request.providers or {}).values()
+        for entry in entries
+    )
 
 
 class ForegroundDaemon:
@@ -359,7 +300,8 @@ class ForegroundDaemon:
                     if isinstance(decoded, ErrorResponse):
                         response: Response = decoded
                     else:
-                        response = await self._dispatch(decoded)
+                        # Drain one request at shutdown, even if its socket stays open.
+                        response = await asyncio.create_task(self._dispatch(decoded))
                     writer.write(encode_response(response))
                     await writer.drain()
         except (ConnectionError, BrokenPipeError):
@@ -374,22 +316,10 @@ class ForegroundDaemon:
             await self._begin_shutdown()
             await self._shutdown_response_ready.wait()
             return SuccessResponse("Daemon stopped.")
-        if not isinstance(
-            request,
-            (
-                KeywordSearchRequest,
-                PaperSearchRequest,
-                LLMSearchRequest,
-                AgentSearchRequest,
-                URLFetchRequest,
-            ),
-        ):
+        if not isinstance(request, (SearchRequest, URLFetchRequest)):
             return ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown request type")
 
-        is_search = isinstance(
-            request,
-            (KeywordSearchRequest, PaperSearchRequest, LLMSearchRequest, AgentSearchRequest),
-        )
+        is_search = isinstance(request, SearchRequest)
         with (
             self._request_ids.reserve(may_write_search_result=is_search) as request_id,
             bind_request_id(request_id),
@@ -398,15 +328,11 @@ class ForegroundDaemon:
 
     async def _dispatch_business(
         self,
-        request: KeywordSearchRequest
-        | PaperSearchRequest
-        | LLMSearchRequest
-        | AgentSearchRequest
-        | URLFetchRequest,
+        request: SearchRequest | URLFetchRequest,
         *,
         request_id: str,
     ) -> Response:
-        command = _command_name(request)
+        command = "search" if isinstance(request, SearchRequest) else "fetch"
         started = self._monotonic()
         log_event(self._logger, logging.DEBUG, "workflow_started", command=command)
         current = asyncio.current_task()
@@ -429,8 +355,16 @@ class ForegroundDaemon:
                 )
             self._active_workflows.add(current)
 
+        private = True
         try:
-            text = await self._invoke_workflow(request, request_id=request_id)
+            runtime = self._require_runtime()
+            private = _private_workflow(request, runtime.option_privacy)
+            if isinstance(request, SearchRequest):
+                text = await runtime.search_orchestrator.search(request, request_id=request_id)
+            else:
+                text = await runtime.fetch_orchestrator.url_fetch(
+                    request.url, request.focus, options=request.options
+                )
         except asyncio.CancelledError:
             log_event(
                 self._logger,
@@ -448,13 +382,10 @@ class ForegroundDaemon:
                 command=command,
                 elapsed_ms=elapsed_ms(self._monotonic, started),
                 error_code=exc.code.value,
-                error_type=type(exc).__name__,
+                error_type="GatewayError" if private else type(exc).__name__,
             )
             return ErrorResponse(exc.code, exc.message)
         except Exception as exc:
-            private = self._runtime is None or _private_workflow(
-                request, self._runtime.option_privacy
-            )
             return self._internal_workflow_failure(command, started, exc, private=private)
         else:
             log_event(
@@ -469,52 +400,6 @@ class ForegroundDaemon:
             async with self._state_lock:
                 self._active_workflows.discard(current)
 
-    async def _invoke_workflow(
-        self,
-        request: KeywordSearchRequest
-        | PaperSearchRequest
-        | LLMSearchRequest
-        | AgentSearchRequest
-        | URLFetchRequest,
-        *,
-        request_id: str,
-    ) -> str:
-        runtime = self._require_runtime()
-        if isinstance(request, KeywordSearchRequest):
-            return await runtime.search_orchestrator.keyword_search(
-                request.query,
-                request_id=request_id,
-                provider=request.provider,
-                options=request.options,
-            )
-        if isinstance(request, PaperSearchRequest):
-            return await runtime.paper_search_orchestrator.paper_search(
-                request.query,
-                request_id=request_id,
-                provider=request.provider,
-                options=request.options,
-            )
-        if isinstance(request, LLMSearchRequest):
-            return await runtime.search_orchestrator.llm_search(
-                request.prompt,
-                request_id=request_id,
-                scope=request.scope,
-                provider=request.provider,
-                model=request.model,
-                options=request.options,
-            )
-        if isinstance(request, AgentSearchRequest):
-            return await runtime.search_orchestrator.agent_search(
-                request.prompt,
-                request_id=request_id,
-                scope=request.scope,
-                provider=request.provider,
-                model=request.model,
-            )
-        return await runtime.fetch_orchestrator.url_fetch(
-            request.url, request.focus, options=request.options
-        )
-
     def _internal_workflow_failure(
         self,
         command: str,
@@ -523,8 +408,17 @@ class ForegroundDaemon:
         *,
         private: bool = False,
     ) -> ErrorResponse:
-        error_type = "Exception" if private else type(exc).__name__
+        error_type = "Exception"
+        if not private and type(exc).__module__ == "builtins":
+            error_type = type(exc).__name__
         if self._debug:
+            # Never format an arbitrary exception, source line or chained cause.
+            details = {}
+            if not private:
+                details["traceback"] = " -> ".join(
+                    f"{frame.f_code.co_name}:{line}"
+                    for frame, line in traceback.walk_tb(exc.__traceback__)
+                )
             log_event(
                 self._logger,
                 logging.ERROR,
@@ -532,7 +426,8 @@ class ForegroundDaemon:
                 command=command,
                 elapsed_ms=elapsed_ms(self._monotonic, started),
                 error_type=error_type,
-                exc_info=False if private else exc,
+                exc_info=False,
+                **details,
             )
         else:
             self._logger.error(

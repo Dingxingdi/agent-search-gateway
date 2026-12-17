@@ -35,6 +35,7 @@ from agent_search_gateway.search_result_urls import (
 )
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
+from tests.integration.test_live_langsearch import _search_argv
 from tests.integration.test_live_zenrows_decodo import _private_daemon, _timed_out
 from tests.runtime.test_new_web_runtime_assembly import _config
 
@@ -307,7 +308,7 @@ def _verify_output(
                 stdout != f"{path}\n"
                 or not path.is_absolute()
                 or path.parent != paths.results_dir
-                or re.fullmatch(r"keyword-[0-9a-f]{8}\.jsonl", path.name) is None
+                or re.fullmatch(r"search-[0-9a-f]{8}\.jsonl", path.name) is None
                 or path.is_symlink()
                 or path.resolve().parent != paths.results_dir.resolve()
             ):
@@ -318,7 +319,8 @@ def _verify_output(
                     row = json.loads(line, object_pairs_hook=_unique_object)
                     if (
                         not isinstance(row, dict)
-                        or set(row) != {"url", "abstract"}
+                        or set(row) != {"type", "url", "abstract"}
+                        or row["type"] != "web"
                         or not all(isinstance(value, str) for value in row.values())
                         or not row["abstract"].strip()
                     ):
@@ -408,7 +410,6 @@ def _resolved(stage: str, key: str) -> ResolvedConfig:
             }
         }
     )
-    raw.pop("search_llm")
     llms = raw["llm_providers"]
     if isinstance(llms, dict):
         llms.pop("secondary")
@@ -588,9 +589,9 @@ async def _run_case(
                                     )
                                 )
                         argv = (
-                            ["keyword-search", _QUERY, "--provider", "deepseek"]
+                            _search_argv("web:deepseek", _QUERY)
                             if stage == "search"
-                            else ["url-fetch", _TARGET]
+                            else ["fetch", _TARGET]
                         )
                         args = cli.build_parser().parse_args(argv)
                         if stage == "fetch":

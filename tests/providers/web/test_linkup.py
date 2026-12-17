@@ -13,6 +13,7 @@ from agent_search_gateway.providers.web.linkup import LinkupAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.provider_option_cases import linkup_search_options
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/linkup"
 
@@ -29,7 +30,7 @@ async def test_linkup_adapter_maps_search_results_and_fetch_markdown() -> None:
         secret=SecretValue("x"),
         http_executor=executor,
     )
-    assert await adapter.search("query") == [
+    assert await adapter.search("query", effective_options=linkup_search_options()) == [
         KeywordSearchHit(
             "https://example.com/linkup",
             "Linkup result",
@@ -97,7 +98,7 @@ async def test_linkup_counts_malformed_name_and_content_without_logging_them(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="linkup", logger=logger
             ),
         )
-        hits = await adapter.search("query")
+        hits = await adapter.search("query", effective_options=linkup_search_options())
     assert hits == [KeywordSearchHit("https://example.com/good", "Good", "PRIVATE_SNIPPET")]
     rendered = stream.getvalue()
     summaries = [

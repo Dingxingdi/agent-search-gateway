@@ -10,7 +10,9 @@ import pytest
 from agent_search_gateway.concurrency import ProviderQuotaManager
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
 from tests.runtime.conftest import configured_capacity
@@ -22,14 +24,17 @@ from tests.support.agent_search import web_markdown
 def agent_config(command: str, *, model: str | None = None) -> dict[str, object]:
     raw = _config()
     raw["web_providers"] = {}
-    raw["search_llm"] = {"providers": []}
+    llm = raw["llm_providers"]
+    assert isinstance(llm, dict)
+    llm["secondary"].pop("search")
     raw["agent_providers"] = {
-        "primary": {"harness": "antigravity", "command": command, "max_concurrency": 1},
+        "primary": {
+            "harness": "antigravity",
+            "command": command,
+            "max_concurrency": 1,
+            "search": {} if model is None else {"model": model},
+        }
     }
-    entry: dict[str, object] = {"provider": "primary"}
-    if model is not None:
-        entry["model"] = model
-    raw["search_agent"] = {"providers": [entry]}
     return raw
 
 
@@ -64,9 +69,14 @@ async def test_runtime_agent_search_uses_configured_cli_without_llm_transport(
     )
     try:
         assert not evidence.exists()
-        path = Path(await runtime.search_orchestrator.agent_search("q", request_id="11111111"))
+        path = Path(
+            await runtime.search_orchestrator.search(
+                SearchRequest(question="q"), request_id="11111111"
+            )
+        )
         assert (
-            path.read_bytes() == b'{"url":"https://example.test/web","abstract":"Agent result"}\n'
+            path.read_bytes()
+            == b'{"type":"web","url":"https://example.test/web","abstract":"Agent result"}\n'
         )
         argv = json.loads(evidence.read_text())
         assert argv[0] == "-p" and argv[2:6] == [
@@ -111,7 +121,9 @@ async def test_runtime_applies_configured_agent_prompt_limit(tmp_path: Path) -> 
         http_client_factory=_CountingAsyncClient,
     )
     try:
-        await runtime.search_orchestrator.agent_search("q界" * 2048, request_id="11111111")
+        await runtime.search_orchestrator.search(
+            SearchRequest(question="q界" * 2048), request_id="11111111"
+        )
         assert int(evidence.read_text()) <= 4096
     finally:
         await runtime.aclose()
@@ -171,17 +183,11 @@ async def test_runtime_binds_each_alias_and_does_not_retry_or_invoke_unselected_
             "harness": "antigravity",
             "command": str(command),
             "timeout_seconds": timeout,
+            "search": {} if alias == "primary" else {"model": "pin"},
             "pass_env": ["AGENT_OPTION_A" if alias == "primary" else "AGENT_OPTION_B"],
         }
     raw = agent_config("unused")
     raw["agent_providers"] = providers
-    raw["search_agent"] = {
-        "providers": [
-            {"provider": "primary"},
-            {"provider": "primary"},
-            {"provider": "second", "model": "pin"},
-        ]
-    }
     raw["retry"] = {"max_attempts": 3}
     runtime = await Runtime.build(
         resolve_config(raw, build_default_registry(), _environment()),
@@ -190,13 +196,17 @@ async def test_runtime_binds_each_alias_and_does_not_retry_or_invoke_unselected_
     )
     try:
         with pytest.raises(InputFailure):
-            await runtime.search_orchestrator.agent_search(
-                "q", request_id="11111111", model="absent"
+            await runtime.search_orchestrator.search(
+                SearchRequest(question="q", providers={"agent:absent": (SearchEntry(),)}),
+                request_id="11111111",
             )
         assert not evidence.exists()
         with pytest.raises(ExecutionFailure):
-            await runtime.search_orchestrator.agent_search(
-                "q", request_id="11111111", provider="primary"
+            await runtime.search_orchestrator.search(
+                SearchRequest(
+                    question="q", providers={"agent:primary": (SearchEntry(), SearchEntry())}
+                ),
+                request_id="11111111",
             )
         first = [json.loads(line) for line in evidence.read_text().splitlines()]
         assert len(first) == 2 and {row["alias"] for row in first} == {"primary"}
@@ -204,8 +214,9 @@ async def test_runtime_binds_each_alias_and_does_not_retry_or_invoke_unselected_
         assert all(row["a"] == "a-option" and row["b"] is None for row in first)
         assert all(row["argv"][5] == "7s" and "--model" not in row["argv"] for row in first)
         with pytest.raises(ExecutionFailure):
-            await runtime.search_orchestrator.agent_search(
-                "q", request_id="22222222", provider="second"
+            await runtime.search_orchestrator.search(
+                SearchRequest(question="q", providers={"agent:second": (SearchEntry(),)}),
+                request_id="22222222",
             )
         last = json.loads(evidence.read_text().splitlines()[-1])
         assert last["argv"][5:] == ["9s", "--model", "pin"]
@@ -229,9 +240,9 @@ async def test_agent_alias_rate_is_shared_by_models_with_configured_wait_budget(
         "command": str(command),
         "min_interval_seconds": 60,
         "timeout_seconds": 120,
+        "search": {},
     }
     raw["agent_providers"] = {"primary": provider, "second": dict(provider)}
-    raw["search_agent"] = {"providers": [{"provider": "primary"}, {"provider": "second"}]}
     raw["retry"] = {"request_timeout_seconds": 0.01}
     resolved = resolve_config(raw, build_default_registry(), _environment())
     quotas = ProviderQuotaManager(agent_limits={"primary": None, "second": None})
@@ -264,33 +275,61 @@ async def test_runtime_build_is_lazy_and_closes_only_http_resources_once(tmp_pat
     assert clients and all(client.close_calls == 1 for client in clients)
 
 
-async def test_runtime_shared_paper_priority_retains_academic_llm_then_agent(
+async def test_runtime_paper_priority_uses_only_configured_academic_sources(
     tmp_path: Path,
 ) -> None:
-    from agent_search_gateway.paper_search_parser import parse_paper_markdown
-    from tests.support.agent_search import paper_markdown
+    from tests.runtime.test_academic_runtime_assembly import openalex_response
 
     raw = agent_config("/not-installed/agy")
-    raw["academic_providers"] = {"crossref": {"enabled": True, "credentials": [{}]}}
-    raw["search_llm"] = {"providers": [{"provider": "secondary", "model": "search"}]}
+    raw["academic_providers"] = {
+        "openalex": {"enabled": True, "credentials": [{"api_key_env": "ENV_A"}]},
+        "crossref": {"enabled": True, "credentials": [{}]},
+    }
+    llm_aliases = raw["llm_providers"]
+    assert isinstance(llm_aliases, dict)
+    llm_aliases["secondary"]["search"] = {"model": "search"}
+    hosts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "api.openalex.org":
+            return openalex_response("shared")
+        assert request.url.host == "api.crossref.org"
+        item = {"DOI": "10.1234/shared", "title": ["Alternate title"]}
+        return httpx.Response(200, json={"message": {"items": [item]}})
+
     runtime = await Runtime.build(
-        resolve_config(raw, build_default_registry(), _environment()),
+        resolve_config(
+            raw,
+            build_default_registry(),
+            _environment(),
+            academic_registry=build_default_academic_registry(),
+        ),
         RuntimePaths.from_home(tmp_path),
-        http_client_factory=_CountingAsyncClient,
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        [generated] = parse_paper_markdown(
-            paper_markdown(), provider="primary", source_kind="agent"
+        search = runtime.search_orchestrator
+        assert search._paper_aggregator._priority == {"openalex": 0, "crossref": 1}
+        path = await search.search(
+            SearchRequest(
+                keywords=("shared",),
+                question="Find shared",
+                providers={
+                    "academic:crossref": (SearchEntry(),),
+                    "academic:openalex": (SearchEntry(),),
+                },
+            ),
+            request_id="11111111",
         )
-        llm = replace(generated, source="llm:secondary", title="LLM")
-        academic = replace(
-            generated, source="crossref", source_id="10.1000/shared", title="Academic"
-        )
-        aggregator = runtime.paper_search_orchestrator.aggregator
-        assert runtime.search_orchestrator._paper_aggregator is aggregator
-        [record] = aggregator.aggregate([generated, llm, academic])
-        assert record.title == "Academic"
-        assert record.sources == ("crossref", "llm:secondary", "agent:primary")
+        assert sorted(hosts) == ["api.crossref.org", "api.openalex.org"]
+        record = json.loads(Path(path).read_text())
+        assert record["type"] == "paper"
+        assert record["title"] == "shared"
+        assert record["identifiers"]["doi"] == "10.1234/shared"
+        assert record["sources"] == ["openalex", "crossref"]
+        gate = runtime.quotas.get_agent("primary")
+        assert gate is not None and gate.max_observed_in_use == 0
     finally:
         await runtime.aclose()
 

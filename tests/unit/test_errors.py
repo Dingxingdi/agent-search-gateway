@@ -10,7 +10,7 @@ from agent_search_gateway.errors import (
     ProtocolFailure,
 )
 from agent_search_gateway.models import ErrorResponse
-from agent_search_gateway.protocol import encode_response
+from agent_search_gateway.protocol import encode_response, parse_response_frame
 
 
 def test_error_contract_contains_exact_codes_and_unavailable_message() -> None:
@@ -19,11 +19,8 @@ def test_error_contract_contains_exact_codes_and_unavailable_message() -> None:
         "empty_query",
         "invalid_url",
         "url_not_admitted",
-        "no_keyword_search_providers",
-        "no_llm_search_providers",
-        "no_agent_search_providers",
+        "no_search_providers",
         "no_url_fetch_providers",
-        "no_academic_search_providers",
         "all_providers_failed",
         "llm_stage_failed",
         "protocol_error",
@@ -46,6 +43,11 @@ def test_error_contract_contains_exact_codes_and_unavailable_message() -> None:
         assert failure.code is ErrorCode.PROTOCOL_ERROR
 
     assert not hasattr(ErrorCode, "SEMANTIC_REJECTION")
+    response = ErrorResponse(ErrorCode.NO_SEARCH_PROVIDERS, "No search providers")
+    assert parse_response_frame(encode_response(response)) == response
+    assert encode_response(response) == (
+        b'{"ok":false,"error":"no_search_providers","message":"No search providers"}\n'
+    )
 
 
 def test_execution_failure_defaults_to_an_isolated_diagnostics_mapping() -> None:

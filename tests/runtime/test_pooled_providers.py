@@ -1,7 +1,8 @@
 import asyncio
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, create_autospec
 
@@ -25,8 +26,17 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailur
 from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput, TruncatableMessage
 from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, OAResolution, RetryPolicy, StageDecision
+from agent_search_gateway.models import (
+    LLMInvocation,
+    OAResolution,
+    RetryPolicy,
+    SearchEntry,
+    SearchRequest,
+    StageDecision,
+)
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.orchestrators.search_plan import prepare_calls
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import (
@@ -49,7 +59,10 @@ from agent_search_gateway.providers.llm.common import ProtocolLLMClient
 from agent_search_gateway.providers.llm.gemini_interactions import GeminiInteractionsClient
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
-from agent_search_gateway.providers.llm.options import prepare_llm_invocation
+from agent_search_gateway.providers.llm.options import (
+    prepare_llm_invocation,
+    prepare_search_llm_invocation,
+)
 from agent_search_gateway.providers.pooled import (
     PooledAcademicProvider,
     PooledLLMClient,
@@ -60,11 +73,13 @@ from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
+from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
+from agent_search_gateway.url_store import URLStore
 from tests.scheduler.test_llm import execute_text
-from tests.support.controlled import ControlledProvider
+from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
@@ -1513,19 +1528,15 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
             "main": {
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
+                "search": {"model": "search", "extra_body": {"vendor": {"default": "search"}}},
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "FIXTURE"}],
             },
             "last": {
                 "protocol": "anthropic",
                 "api_endpoint": "messages",
+                "search": {"model": "alt", "extra_body": {"max_tokens": 64}},
                 "credentials": [{"api_url": "https://last.test", "api_key_env": "FIXTURE"}],
             },
-        },
-        "search_llm": {
-            "providers": [
-                invocation("search"),
-                {"provider": "last", "model": "alt", "extra_body": {"max_tokens": 64}},
-            ]
         },
         "fetch_llm": {
             stage: {"providers": [invocation(stage)]}
@@ -1555,7 +1566,7 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
-    search = runtime.search_orchestrator.llm_search
+    search = runtime.search_orchestrator.search
     stages = runtime.search_orchestrator._stages
     try:
         with (
@@ -1563,10 +1574,14 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
             pytest.raises(InputFailure) as rejected,
         ):
             await search(
-                "prompt",
-                scope="all",
+                SearchRequest(
+                    question="prompt",
+                    providers={
+                        "llm:main": (SearchEntry(extra_body={"temperature": 0.5}),),
+                        "llm:last": (SearchEntry(extra_body={"system": "forbidden"}),),
+                    },
+                ),
                 request_id="00000000",
-                options={"main": {"temperature": 0.5}, "last": {"system": "forbidden"}},
             )
         assert rejected.value.code is ErrorCode.BAD_REQUEST
         assert not calls
@@ -1579,10 +1594,17 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
             for name, request_id in (("first", "11111111"), ("second", "22222222")):
                 tasks[name] = group.create_task(
                     search(
-                        "prompt",
+                        SearchRequest(
+                            question="prompt",
+                            providers={
+                                "llm:main": (
+                                    SearchEntry(
+                                        model="search", extra_body={"vendor": {"name": name}}
+                                    ),
+                                ),
+                            },
+                        ),
                         request_id=request_id,
-                        model="search",
-                        options={"main": {"vendor": {"name": name}}},
                     )
                 )
                 await entered[name].wait()
@@ -1597,7 +1619,10 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
             finally:
                 for event in release.values():
                     event.set()
-        await search("plain", request_id="33333333", provider="main")
+        await search(
+            SearchRequest(question="plain", providers={"llm:main": (SearchEntry(),)}),
+            request_id="33333333",
+        )
     finally:
         await runtime.aclose()
 
@@ -1664,3 +1689,162 @@ async def test_all_llm_stages_share_alias_pool_and_keep_model_selection() -> Non
         ("safety", "b.example.test"),
         ("focus", "b.example.test"),
     ]
+
+
+async def test_search_model_and_messages_isolated_across_member_fallback() -> None:
+    default = LLMInvocation("main", "configured", {"vendor": {"keep": [1], "replace": [2]}})
+    entry = SearchEntry("new", {"vendor": {"replace": [3], "nullable": None}})
+    call = prepare_search_llm_invocation(default, "openai", "responses", entry)
+    sibling = prepare_search_llm_invocation(default, "openai", "responses", SearchEntry())
+    messages = [{"role": "user", "content": "original"}]
+    prepared = PreparedInput(b"{}", 2, False)
+    prepare = Mock(return_value=prepared)
+    seen: list[tuple[LLMInvocation, Sequence[ChatMessage]]] = []
+
+    async def complete(
+        actual: LLMInvocation, turn: Sequence[ChatMessage], body: PreparedInput
+    ) -> str:
+        assert body is prepared
+        seen.append(deepcopy((actual, turn)))
+        if len(seen) == 1:
+            vendor = actual.extra_body["vendor"]
+            assert isinstance(vendor, dict) and isinstance(turn[0], dict)
+            vendor["keep"].append(9)
+            vendor["replace"].append(9)
+            turn[0]["content"] = "changed"
+            raise ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "unavailable")
+        return "success"
+
+    members = [create_autospec(PreparedLLMClient, instance=True) for _ in range(2)]
+    for member in members:
+        member.complete_text_prepared.side_effect = complete
+    pool = CredentialPool[PreparedLLMClient](
+        "llm", "main", [CredentialMember(member) for member in members]
+    )
+    assert await PooledLLMClient(pool, prepare).complete_text(call, messages) == "success"
+    prepare.assert_called_once_with(call, messages)
+    assert len(seen) == 2
+    for invocation, turn in [*seen, (call, messages)]:
+        assert (
+            invocation.model == "new" and invocation.model_supplied and invocation.options_supplied
+        )
+        assert invocation.extra_body == {"vendor": {"keep": [1], "replace": [3], "nullable": None}}
+        assert turn == [{"role": "user", "content": "original"}]
+    assert entry.extra_body == {"vendor": {"replace": [3], "nullable": None}}
+    assert default.model == sibling.model == "configured"
+    assert default.extra_body == sibling.extra_body == {"vendor": {"keep": [1], "replace": [2]}}
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+async def test_collector_shares_alias_capacity_without_blocking_other_aliases(
+    slots: int,
+) -> None:
+    gate = CapacityGate(slots)
+    first, second, other = ControlledProvider(), ControlledProvider(), ControlledProvider()
+    holds = {"first": first, "second": second, "other": other}
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        return await holds[model].run(
+            _completion(f"## Result\nURL: https://{model}.test/\nAbstract: {model}")
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        clients = {
+            "A": _alias_client(http, "A", capacity=gate, request_body_bytes=65536),
+            "B": _alias_client(http, "B", request_body_bytes=65536),
+        }
+        collector = SearchOrchestrator(
+            keyword_providers=(),
+            llm_invocations=(),
+            stages=LLMStages(clients, fetch_scheduler=Mock(spec=FetchLLMScheduler)),
+            store=URLStore(),
+            result_writer=Mock(spec=ResultWriter),
+        )
+        calls = prepare_calls(
+            SearchRequest(
+                question="q",
+                providers={
+                    "A": (SearchEntry("first"), SearchEntry("second")),
+                    "B": (SearchEntry("other"),),
+                },
+            ),
+            llm_invocations=(LLMInvocation("A", "default"), LLMInvocation("B", "default")),
+            llm_protocols=dict.fromkeys(clients, ("openai", "chat_completions")),
+        )
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            owner = group.create_task(collector._collect_calls(calls))
+            await first.entered.wait()
+            await other.entered.wait()
+            other.release.set()
+            if slots == 1:
+                assert not second.entered.is_set()
+                first.release.set()
+            await second.entered.wait()
+            assert gate.in_use == slots
+            second.release.set()
+            first.release.set()
+    assert gate.max_observed_in_use == slots and gate.in_use == 0
+    assert [hold.calls for hold in holds.values()] == [1, 1, 1]
+    assert [(batch.key.alias, batch.ordinal, batch.hits[0].url) for batch in owner.result()] == [
+        ("A", 0, "https://first.test/"),
+        ("A", 1, "https://second.test/"),
+        ("B", 0, "https://other.test/"),
+    ]
+
+
+async def test_collector_cancel_during_stream_drains_waiter_and_preserves_spend() -> None:
+    clock, gate = ManualClock(), CapacityGate(1)
+    rate = RateGate(
+        ResolvedRatePolicy((ResolvedRateWindow(1, 60),)),
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+    streaming, closed = ControlledProvider(), asyncio.Event()
+    sent: list[str] = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"{"
+            yield await streaming.run(b"}")
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["model"])
+        if len(sent) == 1:
+            return httpx.Response(200, stream=Stream())
+        return _completion("## Result\nURL: https://ok.test/\nAbstract: ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = _alias_client(http, "A", capacity=gate, rate=rate, request_body_bytes=65536)
+        collector = SearchOrchestrator(
+            keyword_providers=(),
+            llm_invocations=(),
+            stages=LLMStages({"A": client}, fetch_scheduler=Mock(spec=FetchLLMScheduler)),
+            store=URLStore(),
+            result_writer=Mock(spec=ResultWriter),
+        )
+        calls = prepare_calls(
+            SearchRequest(
+                question="q", providers={"A": (SearchEntry("first"), SearchEntry("second"))}
+            ),
+            llm_invocations=(LLMInvocation("A", "default"),),
+            llm_protocols={"A": ("openai", "chat_completions")},
+        )
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            owner = group.create_task(collector._collect_calls(calls))
+            await streaming.entered.wait()
+            assert gate.in_use == 1
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            assert closed.is_set() and streaming.active == 0
+            assert sent == ["first"] and gate.in_use == 0
+            assert rate.next_available_in_seconds() == 60
+            await clock.advance_to(60)
+            (batch,) = await collector._collect_calls(calls[1:])
+            assert batch.ordinal == 1 and batch.hits[0].url == "https://ok.test/"
+            assert sent == ["first", "second"] and gate.in_use == 0
+            assert rate.next_available_in_seconds() == 60

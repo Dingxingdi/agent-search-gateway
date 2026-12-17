@@ -1,6 +1,7 @@
 """Private provider options are excluded from transport events and failures."""
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
@@ -11,7 +12,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
+from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry, SearchRequest
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import ChatMessage
@@ -21,7 +22,10 @@ from agent_search_gateway.providers.http import (
     ProviderResponseFailure,
 )
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.llm.options import prepare_llm_invocation
+from agent_search_gateway.providers.llm.options import (
+    prepare_llm_invocation,
+    prepare_search_llm_invocation,
+)
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
@@ -173,13 +177,10 @@ async def test_private_llm_stage_and_provider_failure_diagnostics(tmp_path: Path
         result_writer=ResultWriter(tmp_path),
         logger=logger,
     )
+    entry = SearchEntry(extra_body={"private-feature": _MARK})
+    request = SearchRequest(question="prompt", providers={"llm:main": (entry, entry)})
     with pytest.raises(ExecutionFailure) as caught:
-        await orchestrator.llm_search(
-            "prompt",
-            request_id="11223344",
-            scope="all",
-            options={"main": {"private-feature": _MARK}},
-        )
+        await orchestrator.search(request, request_id="11223344")
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     _assert_private_failure(caught.value)
     assert len(events.fields("provider_failed")) == len(events.fields("llm_stage_failed")) == 2
@@ -598,3 +599,110 @@ async def test_recorders_snapshot_nested_values_and_private_flags() -> None:
         assert recorded.json_body == {"field": ["before"]}
         assert recorded.headers == {"key": "header"}
         assert recorded.params == {"query": ["q"]}
+
+
+@pytest.mark.parametrize("kind", ["model", "equal", "options", "both", "configured"])
+async def test_search_model_rejection_is_private_and_does_not_change_fetch(kind: str) -> None:
+    logger, stream = structured_test_logger(f"tests.options.rejected.{kind}")
+    events = _Events()
+    logger.addHandler(events)
+    settings: dict[str, object] = {"private-setting": _MARK}
+    default = LLMInvocation(
+        "main", _MARK if kind == "equal" else "trusted", settings if kind == "configured" else {}
+    )
+    entry = SearchEntry(
+        model=_MARK if kind in {"model", "equal", "both"} else None,
+        extra_body=settings if kind in {"options", "both"} else None,
+    )
+    call = prepare_search_llm_invocation(default, "openai", "chat_completions", entry)
+    assert call.model_supplied == (entry.model is not None)
+    assert call.options_supplied == (entry.extra_body is not None)
+    assert call.private
+    fetch = LLMInvocation("main", "fetch-model", {"temperature": 0.5})
+    attempts: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        attempts.append(body)
+        if body["model"] == "fetch-model":
+            return httpx.Response(200, json={"choices": [{"message": {"content": "visible"}}]})
+        return httpx.Response(200, json={"error": {"type": _MARK, "message": _MARK}})
+
+    policy = RetryPolicy(2, 0, 0, 1)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        adapter = OpenAIChatCompletionsClient(
+            name="main",
+            api_url="https://service.test",
+            secret=SecretValue("fixture"),
+            executor=HttpExecutor(http, policy, provider_name="main", logger=logger),
+            retry_policy=policy,
+            logger=logger,
+        )
+        stages = make_llm_stages(
+            {"main": adapter},
+            judge=fetch,
+            safety=fetch,
+            content_clean=fetch,
+            focus_summary=fetch,
+            logger=logger,
+        )
+        assert (
+            adapter.prepare_request(call, [{"role": "user", "content": "x"}]).preview_body is None
+        )
+        with pytest.raises(ProtocolFailure) as caught:
+            await stages.llm_search_markdown(call, "question")
+        _assert_private_failure(caught.value)
+        assert caught.value.diagnostics["category"] == "provider_response"
+        assert len(events.fields("llm_stage_failed")) == 1
+        assert await stages.content_clean("unrelated") == "visible"
+
+    assert [body["model"] for body in attempts] == [call.model, call.model, "fetch-model"]
+    assert attempts[0] == attempts[1]
+    assert attempts[-1]["temperature"] == 0.5 and "private-setting" not in attempts[-1]
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+    assert "extra_body_keys=temperature" in stream.getvalue()
+    assert "visible" in stream.getvalue()
+
+
+async def test_private_diagnostic_fault_keeps_payload_and_plain_previews() -> None:
+    logger, stream = structured_test_logger("tests.options.projection")
+    events = _Events()
+    logger.addHandler(events)
+    projections = 0
+
+    def broken(context: ResponseContext[object]) -> dict[str, object]:
+        nonlocal projections
+        projections += 1
+        raise ValueError(context.payload)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=request.content, headers={"Content-Type": _MEDIA})
+
+    payload = {"private-setting": _MARK}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        executor = HttpExecutor(
+            http, RetryPolicy(1, 0, 0, 5), provider_name="sample", logger=logger
+        )
+        result = await executor.request_json(
+            "POST",
+            _URL,
+            stage="search",
+            json_body=payload,
+            response_diagnostics=broken,
+            private_options=True,
+        )
+        assert result == payload and projections == 1
+        _assert_clean(events.events)
+        _assert_clean(stream.getvalue())
+        plain = {"query": "visible-follow-up"}
+        follow_up = await executor.request_json(
+            "POST", "https://service.test/plain", stage="search", json_body=plain
+        )
+        assert follow_up == plain
+
+    private, public = events.fields("upstream_body_preview")
+    for side in ("request_body_preview", "response_body_preview"):
+        assert private[side] is None
+        assert "visible-follow-up" in str(public[side])
+    assert stream.getvalue().count("visible-follow-up") == 2

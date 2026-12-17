@@ -1,6 +1,7 @@
 """Bounded opt-in valyu smoke tests."""
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -61,7 +62,12 @@ def _matches_paper(item: object, row: dict[str, Any]) -> bool:
 def accepted_papers(
     path: Path, paths: RuntimePaths, items: list[Any]
 ) -> tuple[int, dict[str, int]]:
-    if path.parent != paths.results_dir or not path.match("paper-*.jsonl"):
+    if (
+        not path.is_absolute()
+        or path.parent != paths.results_dir
+        or path.is_symlink()
+        or not re.fullmatch(r"search-[0-9a-f]{8}\.jsonl", path.name)
+    ):
         raise ValueError("unexpected result file")
     counts = dict.fromkeys(
         ("authors", "abstract", "published_date", "doi", "arxiv_id", "native_id"), 0
@@ -70,7 +76,8 @@ def accepted_papers(
     for line in lines:
         row = json.loads(line)
         if (
-            row["sources"] != ["valyu"]
+            row.get("type") != "paper"
+            or row["sources"] != ["valyu"]
             or not row["title"]
             or not row["url"]
             or not any(_matches_paper(item, row) for item in items)
@@ -85,9 +92,9 @@ def accepted_papers(
     return len(lines), counts
 
 
-SEARCH = Case("L5", "valyu", "keyword-search")
-FETCH = Case("L6", "valyu", "url-fetch", extract=extract)
-PAPER = Case("L7", "valyu", "paper-search", papers=accepted_papers)
+SEARCH = Case("L5", "valyu", "search", "web")
+FETCH = Case("L6", "valyu", "fetch", "web", extract=extract)
+PAPER = Case("L7", "valyu", "search", "academic", papers=accepted_papers)
 
 
 async def test_live_valyu_search(tmp_path: Path) -> None:

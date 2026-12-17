@@ -6,7 +6,9 @@ from collections.abc import Mapping
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...provider_options import (
+    NativeOptions,
     OperationPolicy,
+    OptionError,
     PreparedOptions,
     compose_parameters,
     prepare_options,
@@ -15,6 +17,7 @@ from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
+from ..search_inputs import BoundSearch, SearchInputs, prefer_question, require_terms
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
@@ -40,15 +43,34 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
     return {"semantic_result": "success", "response_kind": "object"}
 
 
+_TERMS_ONLY_DEPTHS = ("flash", "fast")
+
+
+def _validate_search(fields: NativeOptions) -> None:
+    if "depth" in fields and fields["depth"] not in (*_TERMS_ONLY_DEPTHS, "standard", "deep"):
+        raise OptionError("Invalid Linkup search depth")
+
+
 class LinkupAdapter:
     search_policy = OperationPolicy(
-        defaults={"depth": "standard"},
+        required_defaults=("depth",),
+        validate=_validate_search,
         protected=(("q",), ("query",), ("queries",), ("outputType",), *OUT_OF_BAND_ACTIONS),
     )
     fetch_policy = OperationPolicy(
         defaults={"extractImages": False},
         protected=(("url",), ("urls",), ("includeRawContent",), *OUT_OF_BAND_ACTIONS),
     )
+
+    @staticmethod
+    def bind_search(
+        inputs: SearchInputs, options: PreparedOptions | None, policy: OperationPolicy | None
+    ) -> BoundSearch | None:
+        if options is None:
+            raise OptionError("Missing Linkup search options")
+        if options.values["depth"] in _TERMS_ONLY_DEPTHS:
+            return require_terms(inputs, options, policy)
+        return prefer_question(inputs, options, policy)
 
     def __init__(
         self,

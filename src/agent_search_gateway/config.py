@@ -4,7 +4,7 @@ import copy
 import math
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -29,7 +29,8 @@ from .providers.academic.registry import (
     OAResolverRegistry,
     Requirement,
 )
-from .providers.llm.options import LLM_PROTOCOL_PAIRS
+from .providers.agent.options import is_safe_agent_model
+from .providers.llm.options import LLM_PROTOCOL_PAIRS, search_llm_option_error
 from .providers.llm.options import native_llm_option_error as native_llm_option_error
 from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry, WebProviderRegistration
 
@@ -273,6 +274,11 @@ def _resolve_web_credentials(
     return tuple(credentials), tuple(transport_kinds)
 
 
+def _config_policy(policy: OperationPolicy) -> OperationPolicy:
+    """Validate supplied fields even on disabled operations. Check required keys at activation."""
+    return replace(policy, required_defaults=()) if policy.required_defaults else policy
+
+
 def _resolve_extra_body(
     table: Mapping[str, object],
     label: str,
@@ -307,7 +313,7 @@ def _resolve_extra_body(
     for operation, fields in raw.items():
         try:
             configured[operation] = validate_native(fields)
-            resolve_options(policies[operation], configured[operation], {})
+            resolve_options(_config_policy(policies[operation]), configured[operation], {})
         except OptionError:
             raise _config_error(f"Invalid provider options at {path}.{operation}") from None
     return MappingProxyType(configured)
@@ -344,7 +350,9 @@ def _validate_transports(
         if not policy.endpoint_query_keys and not (kinds and policy.validate_transport):
             continue
         try:
-            prepare_options(policy, extra_body.get(operation, {}), {}, transport_kinds=kinds)
+            prepare_options(
+                _config_policy(policy), extra_body.get(operation, {}), {}, transport_kinds=kinds
+            )
         except OptionError:
             path = f"{label}.extra_body.{operation}"
             raise _config_error(f"Invalid provider options at {path}") from None
@@ -369,6 +377,11 @@ def _resolve_one_web_provider(
     extra_body: Mapping[str, NativeOptions] = {}
     if registration is not None:
         extra_body = _resolve_extra_body(table, label, registration)
+        search_policy = registration.operation_policies.get("search")
+        if enable_search and search_policy is not None:
+            missing = search_policy.missing_default(extra_body.get("search", {}))
+            if missing is not None:
+                raise _config_error(f"{label}.extra_body.search.{missing} is required")
         _validate_options(registration, options)
         if enable_search and not registration.capabilities.search:
             raise _config_error(f"web provider {name} does not support search")
@@ -764,6 +777,80 @@ def _required_string(table: Mapping[str, object], key: str, label: str) -> str:
     return value
 
 
+def _search_aliases(
+    data: Mapping[str, object], group: str
+) -> Iterator[tuple[str, Mapping[str, object]]]:
+    """Read only participating aliases, preserving their order and exact names."""
+    providers = _require_mapping(data.get(group, {}), group)
+    for name, table in providers.items():
+        if isinstance(table, Mapping) and "search" in table:
+            if not isinstance(name, str) or not name.strip():
+                raise _config_error(f"{group} requires a non-empty provider name")
+            yield name, table
+
+
+def _llm_protocol_pair(table: Mapping[str, object], label: str) -> tuple[str, str]:
+    protocol = _required_string(table, "protocol", label)
+    endpoint = _required_string(table, "api_endpoint", label)
+    if (protocol, endpoint) not in LLM_PROTOCOL_PAIRS:
+        raise _config_error(f"{label}: unsupported LLM provider protocol/endpoint")
+    return protocol, endpoint
+
+
+def _llm_invocation(provider: str, entry: Mapping[str, object], path: str) -> LLMInvocation:
+    model = _required_string(entry, "model", path)
+    extra_body = _require_mapping(entry.get("extra_body", {}), f"{path}.extra_body")
+    return LLMInvocation(provider, model, copy.deepcopy(dict(extra_body)))
+
+
+def _llm_search_invocations(data: Mapping[str, object]) -> tuple[LLMInvocation, ...]:
+    invocations: list[LLMInvocation] = []
+    for name, table in _search_aliases(data, "llm_providers"):
+        label = f"llm_providers.{name}"
+        path = f"{label}.search"
+        entry = _require_mapping(table["search"], path)
+        _reject_removed_default_limit(entry, path)
+        if set(entry) - {"model", "extra_body"}:
+            raise _config_error(f"{path} contains unsupported fields")
+        item = _llm_invocation(name, entry, path)
+        protocol, endpoint = _llm_protocol_pair(table, label)
+        error = search_llm_option_error(protocol, endpoint, item.extra_body)
+        if error is not None:
+            raise _config_error(f"{path}.extra_body.{error}")
+        invocations.append(item)
+    return tuple(invocations)
+
+
+def _agent_harness(table: Mapping[str, object], label: str) -> str:
+    harness = _required_string(table, "harness", label)
+    if harness != "antigravity":
+        raise _config_error(f"{label}.harness must be antigravity")
+    return harness
+
+
+def _agent_search_model(entry: Mapping[str, object], path: str) -> str | None:
+    if "model" not in entry:
+        return None
+    model = _required_string(entry, "model", path)
+    if not is_safe_agent_model(model):
+        raise _config_error(f"{path}.model must be a safe model argument")
+    return model
+
+
+def _agent_search_invocations(data: Mapping[str, object]) -> tuple[AgentInvocation, ...]:
+    invocations: list[AgentInvocation] = []
+    for name, table in _search_aliases(data, "agent_providers"):
+        label = f"agent_providers.{name}"
+        path = f"{label}.search"
+        entry = _require_mapping(table["search"], path)
+        _reject_removed_default_limit(entry, path)
+        if set(entry) - {"model"}:
+            raise _config_error(f"{path} contains unsupported fields")
+        _agent_harness(table, label)
+        invocations.append(AgentInvocation(name, _agent_search_model(entry, path)))
+    return tuple(invocations)
+
+
 def _llm_invocations(table: Mapping[str, object], label: str) -> tuple[LLMInvocation, ...]:
     _reject_removed_default_limit(table, label)
     entries = table.get("providers", [])
@@ -776,9 +863,7 @@ def _llm_invocations(table: Mapping[str, object], label: str) -> tuple[LLMInvoca
         entry = _require_mapping(raw, path)
         _reject_removed_default_limit(entry, path)
         provider = _required_string(entry, "provider", path)
-        model = _required_string(entry, "model", path)
-        extra_body = _require_mapping(entry.get("extra_body", {}), f"{path}.extra_body")
-        invocations.append(LLMInvocation(provider, model, copy.deepcopy(dict(extra_body))))
+        invocations.append(_llm_invocation(provider, entry, path))
     return tuple(invocations)
 
 
@@ -827,16 +912,14 @@ def _resolve_referenced_llm_providers(
         if set(table) - {
             "protocol",
             "api_endpoint",
+            "search",
             "use_proxy",
             "credentials",
             "credential_strategy",
         }:
             raise _config_error(f"{label} contains an unknown provider option")
         use_proxy = _resolve_use_proxy(table, f"llm_providers.{name}")
-        protocol = _required_string(table, "protocol", f"llm_providers.{name}")
-        endpoint = _required_string(table, "api_endpoint", f"llm_providers.{name}")
-        if (protocol, endpoint) not in LLM_PROTOCOL_PAIRS:
-            raise _config_error(f"{label}: unsupported LLM provider protocol/endpoint")
+        protocol, endpoint = _llm_protocol_pair(table, label)
         raw_members = table.get("credentials")
         if not isinstance(raw_members, list) or not raw_members:
             raise _config_error(
@@ -881,15 +964,25 @@ def _resolve_referenced_llm_providers(
     return tuple(providers)
 
 
+def _reject_legacy_search(data: Mapping[str, object], family: str) -> None:
+    key = f"search_{family}"
+    if key in data:
+        raise _config_error(
+            f"{key}.providers was removed. Choose one complete default per alias in "
+            f"{family}_providers.<alias>.search and request multiple invocations explicitly."
+        )
+
+
 def resolve_llm_config(
     data: Mapping[str, object],
     environ: Mapping[str, str],
 ) -> ResolvedLLMConfig:
     if "global_default_llm" in data:
         raise _config_error(
-            "global_default_llm was removed; use explicit search_llm.providers and "
+            "global_default_llm was removed; use llm_providers.<alias>.search and "
             "fetch_llm pools. See README.md#fetch-llm-configuration-migration"
         )
+    _reject_legacy_search(data, "llm")
     llm_table = _require_mapping(data.get("llm_providers", {}), "llm_providers")
     if "default_max_concurrency" in llm_table:
         raise _config_error(
@@ -900,8 +993,7 @@ def resolve_llm_config(
         name: _fetch_table(fetch_table.get(name, {}), f"fetch_llm.{name}")
         for name in ("judge", "safety", "content_clean", "focus_summary")
     }
-    search_table = _require_mapping(data.get("search_llm", {}), "search_llm")
-    search_invocations = _llm_invocations(search_table, "search_llm")
+    search_invocations = _llm_search_invocations(data)
     public_pool = _fetch_pool(fetch_table, "fetch_llm")
     stages = {}
     for name, stage in stage_tables.items():
@@ -913,7 +1005,6 @@ def resolve_llm_config(
             )
         stages[name] = pool
     invocations_by_path = {
-        "search_llm": search_invocations,
         "fetch_llm": public_pool.invocations,
         **{f"fetch_llm.{name}": pool.invocations for name, pool in stages.items()},
     }
@@ -922,6 +1013,8 @@ def resolve_llm_config(
         for path, entries in invocations_by_path.items()
         for index, item in enumerate(entries)
     }
+    for item in search_invocations:
+        referenced[item.provider] = f"llm_providers.{item.provider}.search"
     providers = _resolve_referenced_llm_providers(llm_table, referenced, environ)
     by_name = {provider.name: provider for provider in providers}
     for path, entries in invocations_by_path.items():
@@ -955,31 +1048,13 @@ def _positive_float(value: object, label: str) -> float:
 
 
 def resolve_agent_config(data: Mapping[str, object]) -> ResolvedAgentConfig:
-    search = _require_mapping(data.get("search_agent", {}), "search_agent")
-    _reject_removed_default_limit(search, "search_agent")
-    if set(search) - {"providers"}:
-        raise _config_error("search_agent contains unsupported fields")
+    _reject_legacy_search(data, "agent")
     group = _require_mapping(data.get("agent_providers", {}), "agent_providers")
     if "default_max_concurrency" in group:
         raise _config_error(
             "agent_providers.default_max_concurrency was removed; set max_concurrency on each alias"
         )
-    entries = search.get("providers", [])
-    if not isinstance(entries, list):
-        raise _config_error("search_agent.providers must be an array of tables")
-    invocations: list[AgentInvocation] = []
-    for index, raw_entry in enumerate(entries):
-        label = f"search_agent.providers[{index}]"
-        entry = _require_mapping(raw_entry, label)
-        _reject_removed_default_limit(entry, label)
-        if set(entry) - {"provider", "model"}:
-            raise _config_error(f"{label} contains unsupported fields")
-        invocations.append(
-            AgentInvocation(
-                _required_string(entry, "provider", label),
-                _required_string(entry, "model", label) if "model" in entry else None,
-            )
-        )
+    invocations = _agent_search_invocations(data)
     referenced = {invocation.provider for invocation in invocations}
     providers: list[AgentProviderConfig] = []
     for name, raw_table in group.items():
@@ -1006,6 +1081,7 @@ def resolve_agent_config(data: Mapping[str, object]) -> ResolvedAgentConfig:
         table = _require_mapping(raw_table, label)
         if set(table) - {
             "harness",
+            "search",
             "command",
             "max_concurrency",
             "rate_limits",
@@ -1014,9 +1090,7 @@ def resolve_agent_config(data: Mapping[str, object]) -> ResolvedAgentConfig:
             "pass_env",
         }:
             raise _config_error(f"{label} contains unsupported fields")
-        harness = _required_string(table, "harness", label)
-        if harness != "antigravity":
-            raise _config_error(f"{label}.harness must be antigravity")
+        harness = _agent_harness(table, label)
         command = _required_string(table, "command", label) if "command" in table else "agy"
         if (
             command != command.strip()
@@ -1048,9 +1122,7 @@ def resolve_agent_config(data: Mapping[str, object]) -> ResolvedAgentConfig:
                 pass_env=tuple(pass_env),
             )
         )
-    if referenced - {provider.name for provider in providers}:
-        raise _config_error("search_agent references an unconfigured Agent provider")
-    return ResolvedAgentConfig(tuple(providers), tuple(invocations))
+    return ResolvedAgentConfig(tuple(providers), invocations)
 
 
 def resolve_retry_policy(data: Mapping[str, object]) -> RetryPolicy:

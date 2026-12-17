@@ -6,12 +6,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal
 
 RequestIdFactory = Callable[[], str]
-ResultKind = Literal["keyword", "llm", "paper", "agent"]
 
-_RESULT_KINDS: tuple[ResultKind, ...] = ("keyword", "llm", "paper", "agent")
+# Also reserve IDs used by existing result files from previous releases.
+_HISTORICAL_PREFIXES = ("keyword", "llm", "paper", "agent")
 _REQUEST_ID_PATTERN = re.compile(r"[0-9a-f]{8}")
 _REQUEST_ID: ContextVar[str | None] = ContextVar("agent_search_gateway_request_id", default=None)
 
@@ -39,10 +38,8 @@ def bind_request_id(request_id: str) -> Iterator[None]:
         _REQUEST_ID.reset(token)
 
 
-def result_filename(kind: ResultKind, request_id: str) -> str:
-    if kind not in _RESULT_KINDS:
-        raise ValueError(f"invalid result kind: {kind}")
-    return f"{kind}-{validate_request_id(request_id)}.jsonl"
+def result_filename(request_id: str) -> str:
+    return f"search-{validate_request_id(request_id)}.jsonl"
 
 
 class RequestIdRegistry:
@@ -90,7 +87,7 @@ class RequestIdRegistry:
             raise RuntimeError("invalid request ID returned by factory") from exc
 
     def _has_result_collision(self, request_id: str) -> bool:
-        return any(
-            (self._results_dir / result_filename(kind, request_id)).exists()
-            for kind in _RESULT_KINDS
+        return (self._results_dir / result_filename(request_id)).exists() or any(
+            (self._results_dir / f"{prefix}-{request_id}.jsonl").exists()
+            for prefix in _HISTORICAL_PREFIXES
         )

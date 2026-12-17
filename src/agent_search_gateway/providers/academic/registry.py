@@ -6,6 +6,7 @@ from typing import Literal
 
 from ...observability import SecretValue
 from ...provider_options import NativeOptions, OperationPolicy
+from ..search_inputs import SearchBinder, prefer_question
 
 Requirement = Literal["none", "optional", "required"]
 AcademicProviderFactory = Callable[..., object]
@@ -20,6 +21,8 @@ class AcademicProviderRegistration:
     authentication: Requirement = "none"
     contact: Requirement = "none"
     operation_policies: Mapping[str, OperationPolicy] = field(default_factory=dict, hash=False)
+
+    bind_search: SearchBinder = prefer_question
 
     @property
     def credential_option_keys(self) -> frozenset[str]:

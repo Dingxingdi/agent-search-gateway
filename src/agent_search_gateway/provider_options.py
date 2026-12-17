@@ -27,6 +27,13 @@ class OperationPolicy:
     # Each path locates a query object. The empty path denotes the native root.
     query_paths: tuple[tuple[str, ...], ...] = ()
     endpoint_query_keys: frozenset[str] = field(default=frozenset(), repr=False)
+    required_defaults: tuple[str, ...] = ()
+
+    def missing_default(self, configured: NativeOptions) -> str | None:
+        for key in self.required_defaults:
+            if key not in configured:
+                return key
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,10 +42,16 @@ class PreparedOptions:
 
     values: NativeOptions = field(repr=False)
     private: bool
+    goal: str | None = field(default=None, repr=False)
+    branch_queries: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 class OptionError(ValueError):
     """A fixed input error that never contains caller-supplied fields or values."""
+
+
+class EncodedQueryTooLarge(OptionError):
+    """The URL or encoded query exceeds the transport limit."""
 
 
 class _NamedProvider(Protocol):
@@ -152,7 +165,7 @@ def validate_query_scalars(fields: NativeOptions) -> None:
 def validate_encoded_query(encoded: str) -> None:
     """HTTPX bounds a supplied URL string or a separately supplied query component."""
     if len(encoded) > _MAX_QUERY_BYTES:
-        raise OptionError("Encoded query options are too large")
+        raise EncodedQueryTooLarge("Encoded query options are too large")
 
 
 def validate_options_map(value: object) -> OptionsMap:
@@ -391,6 +404,8 @@ def resolve_options(policy: OperationPolicy, configured: object, override: objec
     effective = _checked_layer(policy, policy.defaults)
     config = _checked_layer(policy, configured)
     request = _checked_layer(policy, override)
+    if policy.missing_default(config) is not None:
+        raise OptionError("Missing required provider default")
     # Built-in defaults alone must not invalidate an existing credential.
     if policy.endpoint_query_keys:
         for layer in (config, request):

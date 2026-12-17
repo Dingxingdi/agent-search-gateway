@@ -74,11 +74,12 @@ def test_site_options_example_builds_a_canonical_request() -> None:
     import shlex
 
     from agent_search_gateway.cli import _request_from_args, build_parser
-    from agent_search_gateway.models import KeywordSearchRequest
+    from agent_search_gateway.models import SearchEntry, SearchRequest
 
     site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
     section = site.split('<section id="provider-options">', 1)[1].split("</section>", 1)[0]
-    assert "v8.0.0" in section and "unreleased" not in section.lower()
+    assert "v8.0.0" in section and "unreleased" in section.lower()
+    assert "README.md#unified-search-migration" in section
     assert "asg doctor" in section and "11 settings" in section
     heading = "Provider options migration"
     assert _section((_ROOT / "README.md").read_text(encoding="utf-8"), f"### {heading}")
@@ -87,14 +88,15 @@ def test_site_options_example_builds_a_canonical_request() -> None:
     assert f'href="{readme}#{anchor}"' in section
 
     example = re.search(r"<pre><code>([^<]+)</code></pre>", section)
-    assert example, "Missing keyword search example"
+    assert example, "Missing search example"
     executable, *argv = shlex.split(html.unescape(example.group(1)))
     assert executable == "asg"
     request = _request_from_args(build_parser().parse_args(argv))
-    assert request == KeywordSearchRequest(
-        "retrieval",
-        provider="parallel",
-        options={"parallel": {"objective": "Find benchmark reports"}},
+    assert request == SearchRequest(
+        ("retrieval",),
+        providers={
+            "web:parallel": (SearchEntry(extra_body={"objective": "Find benchmark reports"}),)
+        },
     )
 
 
@@ -133,6 +135,23 @@ def test_installed_cli_alias_is_documented_with_its_canonical_names() -> None:
         assert "`agent-search-gateway-mcp`" in document
 
 
+async def test_installed_command_examples_match_unified_parser() -> None:
+    import sysconfig
+    from tempfile import TemporaryDirectory
+
+    from tests.mcp.wheel_smoke import _check_cli_parity, _check_daemon_commands, _check_mcp
+
+    scripts = Path(sysconfig.get_path("scripts"))
+    cli = scripts / "agent-search-gateway"
+    alias = scripts / "asg"
+    # Keep the Unix socket path short even on macOS.
+    with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
+        home = Path(directory)
+        _check_cli_parity(cli, alias, home)
+        await _check_daemon_commands(cli, alias, home)
+        await _check_mcp(scripts / "agent-search-gateway-mcp", home)
+
+
 def test_optional_mcp_install_and_client_setup() -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     assert "uv tool install '.[mcp]'" in readme
@@ -159,16 +178,13 @@ def test_public_mcp_tool_signatures_and_result_contract() -> None:
     contract = policy.partition("### MCP server")[2].partition("\n### ")[0]
     signatures = {line.split("`")[1] for line in contract.splitlines() if line.startswith("| `")}
     assert signatures == {
-        "keyword_search(query, provider=null, options={})",
-        "paper_search(query, provider=null, options={})",
-        'llm_search(prompt, scope="web", provider=null, model=null, options={})',
-        'agent_search(prompt, scope="web", provider=null, model=null)',
-        "url_fetch(url, focus=null, options={})",
+        "search(keywords?, question?, providers?, include_others?)",
+        "fetch(url, focus?, options?)",
     }
     for term in (
         "`web`",
         "`paper`",
-        "`all`",
+        "include_others",
         "optional object",
         "complete JSONL text",
         "empty string",
@@ -184,7 +200,7 @@ def test_public_mcp_tool_signatures_and_result_contract() -> None:
 async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> None:
     import json
 
-    from agent_search_gateway.models import KeywordSearchRequest, URLFetchRequest
+    from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
     from agent_search_gateway.paths import RuntimePaths
     from tests.mcp._support import RecordingClient, gateway_client, successful_response
 
@@ -196,22 +212,28 @@ async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> N
     rpc = RecordingClient()
     async with gateway_client(paths, rpc) as client:
         tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
-        for name, example in zip(("keyword_search", "url_fetch"), examples, strict=True):
+        assert tools.keys() == {"search", "fetch"}
+        for name, example in zip(("search", "fetch"), examples, strict=True):
             arguments = json.loads(example)
             schema = tools[name]
-            assert set(schema["required"]) <= arguments.keys() <= schema["properties"].keys()
-            assert schema["properties"]["options"]["type"] == "object"
+            required = set(schema.get("required", []))
+            assert required <= arguments.keys() <= schema["properties"].keys()
+            field = "providers" if name == "search" else "options"
+            assert schema["properties"][field]["type"] == "object"
             rpc.response = successful_response(paths, name, "ok")
             assert not (await client.call_tool(name, arguments)).is_error
     assert [request for _, request in rpc.calls] == [
-        KeywordSearchRequest(
-            "retrieval",
-            provider="parallel",
-            options={
-                "parallel": {
-                    "objective": "Find benchmark reports",
-                    "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
-                }
+        SearchRequest(
+            ("retrieval",),
+            providers={
+                "web:parallel": (
+                    SearchEntry(
+                        extra_body={
+                            "objective": "Find benchmark reports",
+                            "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
+                        }
+                    ),
+                )
             },
         ),
         URLFetchRequest("https://example.org/", options={"firecrawl": {"parsers": ["pdf"]}}),

@@ -70,12 +70,23 @@ async def test_proves_retrieval_through_cli(
     command.assert_awaited_once()
     assert command.await_args is not None
     args, cli_paths = command.await_args.args
-    assert (args.command, args.provider, cli_paths) == ("keyword-search", "langsearch", paths)
+    assert (args.command, cli_paths) == ("search", paths)
+    assert args.keywords == ["Python documentation asyncio"]
+    assert args.question is args.include_others is None
+    assert json.loads(args.providers) == {"web:langsearch": [{}]}
     assert [(r.method, str(r.url), json.loads(r.content)) for r in calls] == [
-        ("POST", "https://api.langsearch.com/v1/web-search", {"query": args.query, "count": 10})
+        (
+            "POST",
+            "https://api.langsearch.com/v1/web-search",
+            {"query": args.keywords[0], "count": 10},
+        )
     ]
-    (result,) = paths.results_dir.glob("keyword-*.jsonl")
-    assert json.loads(result.read_text()) == {"url": _HIT["url"], "abstract": "Abstract"}
+    (result,) = paths.results_dir.glob("search-*.jsonl")
+    assert json.loads(result.read_text()) == {
+        "type": "web",
+        "url": _HIT["url"],
+        "abstract": "Abstract",
+    }
     report = json.loads(capsys.readouterr().out)
     assert report["category"] == "verified"
     assert report["queries"] == report["attempts"] == report["admitted"] == 1

@@ -1,20 +1,23 @@
 import asyncio
 import json
+import logging
 from collections.abc import Sequence
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, LLMSearchScope
+from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
-from tests.orchestrators.test_llm_invocation_selection import MISMATCHES, _invocations
-from tests.orchestrators.test_scoped_llm_search import PAPER_BLOCK
-from tests.support.fakes import FakeLLMClient, FakeOAResolver
+from tests.orchestrators.test_llm_invocation_selection import _invocations
+from tests.support.agent_search import SHARED_PAPER_ROW, shared_paper
+from tests.support.fakes import FakeAcademicSearchProvider, FakeLLMClient, FakeOAResolver
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
@@ -22,44 +25,38 @@ from tests.support.logging import structured_test_logger
 class RecordingClient(FakeLLMClient):
     def __init__(self, name: str) -> None:
         super().__init__(name)
-        self.scoped_calls: list[tuple[str, LLMInvocation, tuple[ChatMessage, ...]]] = []
         self.fail_models: set[str] = set()
-        self.fail_scopes: set[str] = set()
         self.empty = False
         self.started = asyncio.Event()
+        self.expected_starts = 1
         self.release: asyncio.Event | None = None
         self.cancelled = 0
 
     async def complete_text(
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
     ) -> str:
-        scope = "paper" if "## Paper" in messages[0]["content"] else "web"
-        self.text_calls.append((invocation, tuple(messages)))
-        self.scoped_calls.append((scope, invocation, tuple(messages)))
-        self.started.set()
+        self.text_calls.append(deepcopy((invocation, tuple(messages))))
+        if len(self.text_calls) == self.expected_starts:
+            self.started.set()
         if self.release is not None:
             try:
                 await self.release.wait()
             except asyncio.CancelledError:
                 self.cancelled += 1
                 raise
-        if invocation.model in self.fail_models or scope in self.fail_scopes:
+        if invocation.model in self.fail_models:
             raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "selected invocation failed")
         identity = f"{invocation.provider}/{invocation.model}"
-        if scope == "web":
-            abstract = "" if self.empty else identity
-            return f"## Result\nURL: https://example.com/web/{identity}\nAbstract: {abstract}"
-        paper = (
-            PAPER_BLOCK.replace("Shared Paper", identity)
-            .replace("10.1000/shared", f"10.1000/{identity}")
-            .replace("https://example.com/paper", f"https://example.com/paper/{identity}")
-        )
-        # Valid grammar can complete successfully while aggregation rejects every identifier.
-        return paper.replace(f"DOI: 10.1000/{identity}", "DOI: invalid") if self.empty else paper
+        abstract = "" if self.empty else identity
+        return f"## Result\nURL: https://example.com/web/{identity}\nAbstract: {abstract}"
 
 
 def _build(
-    tmp_path: Path, invocations: tuple[LLMInvocation, ...] | None = None
+    tmp_path: Path,
+    invocations: tuple[LLMInvocation, ...] | None = None,
+    *,
+    academic: FakeAcademicSearchProvider | None = None,
+    logger: logging.Logger | None = None,
 ) -> tuple[SearchOrchestrator, dict[str, RecordingClient], FakeOAResolver]:
     selected_invocations = _invocations() if invocations is None else invocations
     clients = {
@@ -74,6 +71,9 @@ def _build(
     orchestrator = SearchOrchestrator(
         keyword_providers=(),
         llm_invocations=selected_invocations,
+        academic_providers=() if academic is None else (academic,),
+        llm_protocols={name: ("openai", "chat_completions") for name in clients},
+        logger=logger,
         stages=stages,
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
@@ -82,84 +82,93 @@ def _build(
     return orchestrator, clients, resolver
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
+def _row(identity: str) -> dict[str, str]:
+    return {"type": "web", "url": f"https://example.com/web/{identity}", "abstract": identity}
+
+
+MAIN = (SearchEntry(), SearchEntry(model="gpt-5-mini"))
+DEFAULTS = ["openai_main/gpt-5", "deepseek_main/deepseek-v3", "azure_main/gpt-5"]
+
+
 @pytest.mark.parametrize(
-    ("provider", "model", "indexes"),
+    ("providers", "expected"),
     [
-        (None, None, [0, 1, 2, 3]),
-        ("openai_main", None, [0, 1]),
-        (None, "gpt-5", [0, 3]),
-        ("openai_main", "gpt-5", [0]),
+        (None, DEFAULTS),
+        (
+            {
+                "llm:openai_main": MAIN,
+                "llm:deepseek_main": (SearchEntry(),),
+                "llm:azure_main": (SearchEntry(),),
+            },
+            [
+                "openai_main/gpt-5",
+                "openai_main/gpt-5-mini",
+                "deepseek_main/deepseek-v3",
+                "azure_main/gpt-5",
+            ],
+        ),
+        ({"llm:openai_main": MAIN}, ["openai_main/gpt-5", "openai_main/gpt-5-mini"]),
+        (
+            {
+                "llm:azure_main": (SearchEntry(model="gpt-5"),),
+                "llm:openai_main": (SearchEntry(model="gpt-5"),),
+            },
+            ["openai_main/gpt-5", "azure_main/gpt-5"],
+        ),
+        ({"llm:openai_main": (SearchEntry(model="gpt-5"),)}, ["openai_main/gpt-5"]),
     ],
 )
-async def test_llm_all_scopes_use_only_selected_invocations(
-    tmp_path: Path,
-    scope: LLMSearchScope,
-    provider: str | None,
-    model: str | None,
-    indexes: list[int],
+async def test_llm_search_uses_only_selected_invocations(
+    tmp_path: Path, providers: dict[str, tuple[SearchEntry, ...]] | None, expected: list[str]
 ) -> None:
     invocations = _invocations()
     orchestrator, clients, resolver = _build(tmp_path, invocations)
     path = Path(
-        await orchestrator.llm_search(
-            "user content", request_id="11111111", scope=scope, provider=provider, model=model
+        await orchestrator.search(
+            SearchRequest(question="user content", providers=providers), request_id="11111111"
         )
     )
-    selected = [invocations[index] for index in indexes]
-    branches = ["web", "paper"] if scope == "all" else [scope]
     for name, client in clients.items():
-        expected = [
-            (branch, item) for branch in branches for item in selected if item.provider == name
+        assert [f"{item.provider}/{item.model}" for item, _ in client.text_calls] == [
+            identity for identity in expected if identity.startswith(name + "/")
         ]
-        assert [(branch, item) for branch, item, _ in client.scoped_calls] == expected
-        for _, item, messages in client.scoped_calls:
-            assert any(item is original for original in selected)
+        for item, messages in client.text_calls:
             assert messages[-1]["content"] == "user content"
+            assert "## Result" in messages[0]["content"]
             assert item.provider not in str(messages) and item.model not in str(messages)
-    payloads = [json.loads(line) for line in path.read_text().splitlines()]
-    assert len(payloads) == len(selected) * len(branches)
-    expected_urls = [
-        f"https://example.com/{branch}/{item.provider}/{item.model}"
-        for branch in branches
-        for item in selected
+    assert path.name == "search-11111111.jsonl"
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [
+        _row(identity) for identity in expected
     ]
-    assert [record["url"] for record in payloads] == expected_urls
-    if scope == "all":
-        assert [record["type"] for record in payloads] == [
-            branch for branch in branches for _ in selected
-        ]
-    else:
-        assert all("type" not in record for record in payloads)
-    assert len(resolver.calls) == (len(selected) if "paper" in branches else 0)
-    for branch in ("web", "paper"):
-        for item in invocations:
-            admitted = orchestrator._store.get(
-                normalize_url(f"https://example.com/{branch}/{item.provider}/{item.model}")
-            )
-            assert (admitted is not None) is (branch in branches and item in selected)
-    assert orchestrator._llm_invocations is invocations
+    assert resolver.calls == []
+    for identity in [*DEFAULTS, "openai_main/gpt-5-mini", "fetch_only/global-model"]:
+        admitted = orchestrator._store.get(normalize_url(_row(identity)["url"]))
+        assert (admitted is not None) is (identity in expected)
+    assert invocations == _invocations()
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
 @pytest.mark.parametrize(
-    ("provider", "model", "message"),
+    ("selector", "entry", "message"),
     [
-        *MISMATCHES,
-        ("fetch_only", None, "No LLM search invocation matches provider 'fetch_only'"),
-        (None, "global-model", "No LLM search invocation matches model 'global-model'"),
-        ("openai", None, "No LLM search invocation matches provider 'openai'"),
-        ("", None, "Provider must not be empty"),
-        (None, " \t ", "Model must not be empty"),
+        ("llm:missing", {}, "Search selector has no enabled match"),
+        ("llm:missing", {"model": "missing-model"}, "Search selector has no enabled match"),
+        ("llm:missing", {"model": "gpt-5"}, "Search selector has no enabled match"),
+        ("llm:fetch_only", {"extra_body": {}}, "Search selector has no enabled match"),
+        ("llm:openai", {}, "Search selector has no enabled match"),
+        ("", {}, "Invalid search providers"),
+        ("llm:openai_main", {"model": " \t "}, "Invalid search providers"),
     ],
 )
 async def test_llm_invalid_selection_never_starts_work(
-    tmp_path: Path, scope: LLMSearchScope, provider: str | None, model: str | None, message: str
+    tmp_path: Path, selector: str, entry: dict[str, object], message: str
 ) -> None:
     orchestrator, clients, resolver = _build(tmp_path)
     with pytest.raises(InputFailure) as error:
-        await orchestrator.llm_search(
-            "prompt", request_id="11111111", scope=scope, provider=provider, model=model
+        await orchestrator.search(
+            parse_search_request(
+                {"question": "prompt", "providers": {"llm:azure_main": [{}], selector: [entry]}}
+            ),
+            request_id="11111111",
         )
     assert error.value.code is ErrorCode.BAD_REQUEST
     assert error.value.message == message
@@ -167,105 +176,109 @@ async def test_llm_invalid_selection_never_starts_work(
     assert not resolver.calls
     assert not list((tmp_path / "results").glob("*"))
     assert all(
-        orchestrator._store.get(
-            normalize_url(f"https://example.com/{branch}/{item.provider}/{item.model}")
-        )
-        is None
-        for branch in ("web", "paper")
-        for item in _invocations()
+        orchestrator._store.get(normalize_url(_row(identity)["url"])) is None
+        for identity in [*DEFAULTS, "openai_main/gpt-5-mini"]
     )
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-async def test_llm_empty_runtime_and_empty_prompt_priority(
-    tmp_path: Path, scope: LLMSearchScope
+@pytest.mark.parametrize(
+    "model", ["missing-model", "deepseek-v3", "global-model", "GPT-5", " gpt-5 "]
+)
+async def test_llm_model_override_never_expands_to_other_aliases(
+    tmp_path: Path, model: str
 ) -> None:
+    search, clients, _ = _build(tmp_path)
+    request = parse_search_request(
+        {"question": "q", "providers": {"llm:openai_main": [{"model": model}]}}
+    )
+    await search.search(request, request_id="11111111")
+    assert [item.model for item, _ in clients["openai_main"].text_calls] == [model]
+    assert all(not client.text_calls for name, client in clients.items() if name != "openai_main")
+
+
+async def test_llm_empty_runtime_and_empty_prompt_priority(tmp_path: Path) -> None:
     orchestrator, _, _ = _build(tmp_path, ())
     with pytest.raises(ExecutionFailure) as error:
-        await orchestrator.llm_search(
-            "prompt", request_id="11111111", scope=scope, provider="", model=""
-        )
-    assert error.value.code is ErrorCode.NO_LLM_SEARCH_PROVIDERS
+        await orchestrator.search(SearchRequest(question="prompt"), request_id="11111111")
+    assert error.value.code is ErrorCode.NO_SEARCH_PROVIDERS
     with pytest.raises(InputFailure) as empty:
-        await orchestrator.llm_search(" ", request_id="11111111", scope=scope, provider="missing")
+        parse_search_request({"providers": {"llm:missing": [{}]}})
     assert empty.value.code is ErrorCode.EMPTY_QUERY
 
 
-@pytest.mark.parametrize(
-    ("scope", "message"),
-    [
-        ("web", "All LLM web search provider pipelines failed"),
-        ("paper", "All LLM paper search provider pipelines failed"),
-        ("all", "All LLM search branches failed"),
-    ],
-)
-async def test_llm_selected_failure_does_not_fall_back(
-    tmp_path: Path, scope: LLMSearchScope, message: str
-) -> None:
+def _request(
+    question: str = "prompt", entries: tuple[SearchEntry, ...] = (SearchEntry(),)
+) -> SearchRequest:
+    return SearchRequest(question=question, providers={"llm:openai_main": entries})
+
+
+async def test_llm_selected_failure_does_not_fall_back(tmp_path: Path) -> None:
     orchestrator, clients, resolver = _build(tmp_path)
     clients["openai_main"].fail_models.add("gpt-5")
     with pytest.raises(ExecutionFailure) as error:
-        await orchestrator.llm_search(
-            "prompt", request_id="11111111", scope=scope, provider="openai_main", model="gpt-5"
-        )
+        await orchestrator.search(_request(), request_id="11111111")
     assert error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-    assert error.value.message == message
-    assert len(clients["openai_main"].text_calls) == (2 if scope == "all" else 1)
+    assert error.value.message == "All search providers failed"
+    assert len(clients["openai_main"].text_calls) == 1
     assert all(not client.text_calls for name, client in clients.items() if name != "openai_main")
     assert not resolver.calls
     assert not list((tmp_path / "results").glob("*"))
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-async def test_llm_partial_selected_success_and_duplicate_execution(
-    tmp_path: Path, scope: LLMSearchScope
-) -> None:
-    first = _invocations()[0]
-    duplicate = LLMInvocation(first.provider, first.model, {"temperature": 0.9})
-    invocations = (*_invocations(), duplicate)
-    orchestrator, clients, _ = _build(tmp_path, invocations)
+async def test_llm_partial_selected_success_and_duplicate_execution(tmp_path: Path) -> None:
+    duplicate = SearchEntry(extra_body={"temperature": 0.9})
+    orchestrator, clients, _ = _build(tmp_path)
     clients["openai_main"].fail_models.add("gpt-5-mini")
     path = Path(
-        await orchestrator.llm_search(
-            "prompt", request_id="11111111", scope=scope, provider="openai_main"
-        )
+        await orchestrator.search(_request(entries=(*MAIN, duplicate)), request_id="11111111")
     )
-    assert len(path.read_text().splitlines()) == (2 if scope == "all" else 1)
-    calls = clients["openai_main"].text_calls
-    assert len(calls) == (6 if scope == "all" else 3)
-    assert sum(item is duplicate for item, _ in calls) == (2 if scope == "all" else 1)
+    assert json.loads(path.read_text()) == _row("openai_main/gpt-5")
+    assert [(item.model, item.extra_body) for item, _ in clients["openai_main"].text_calls] == [
+        ("gpt-5", {"temperature": 0.1}),
+        ("gpt-5-mini", {"temperature": 0.1}),
+        ("gpt-5", {"temperature": 0.9}),
+    ]
     assert duplicate.extra_body == {"temperature": 0.9}
     assert all(not client.text_calls for name, client in clients.items() if name != "openai_main")
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-async def test_llm_selected_empty_success_still_writes_file(
-    tmp_path: Path, scope: LLMSearchScope
-) -> None:
+async def test_llm_selected_empty_success_still_writes_file(tmp_path: Path) -> None:
     orchestrator, clients, _ = _build(tmp_path)
     clients["openai_main"].empty = True
-    path = Path(
-        await orchestrator.llm_search(
-            "prompt", request_id="11111111", scope=scope, provider="openai_main"
-        )
-    )
-    assert path.read_text() == ""
+    path = Path(await orchestrator.search(_request(entries=MAIN), request_id="11111111"))
+    assert path.read_bytes() == b""
+    assert len(clients["openai_main"].text_calls) == 2
     assert all(not client.text_calls for name, client in clients.items() if name != "openai_main")
 
 
-@pytest.mark.parametrize("failed_scope", ["web", "paper"])
-async def test_llm_all_keeps_selected_other_branch_success(
-    tmp_path: Path, failed_scope: str
-) -> None:
-    orchestrator, clients, _ = _build(tmp_path)
-    clients["openai_main"].fail_scopes.add(failed_scope)
+@pytest.mark.parametrize("failed_family", ["llm", "academic"])
+async def test_llm_keeps_selected_other_family_success(tmp_path: Path, failed_family: str) -> None:
+    paper = FakeAcademicSearchProvider(
+        "crossref",
+        [shared_paper()],
+        failure=ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "failed")
+        if failed_family == "academic"
+        else None,
+    )
+    orchestrator, clients, _ = _build(tmp_path, academic=paper)
+    if failed_family == "llm":
+        clients["openai_main"].fail_models.add("gpt-5")
     path = Path(
-        await orchestrator.llm_search(
-            "prompt", request_id="11111111", scope="all", provider="openai_main", model="gpt-5"
+        await orchestrator.search(
+            SearchRequest(
+                question="prompt",
+                providers={
+                    "llm:openai_main": (SearchEntry(),),
+                    "academic:crossref": (SearchEntry(),),
+                },
+            ),
+            request_id="11111111",
         )
     )
-    [record] = [json.loads(line) for line in path.read_text().splitlines()]
-    assert record["type"] == ("paper" if failed_scope == "web" else "web")
+    assert json.loads(path.read_text()) == (
+        SHARED_PAPER_ROW if failed_family == "llm" else _row("openai_main/gpt-5")
+    )
+    assert len(clients["openai_main"].text_calls) == 1 and paper.calls == ["prompt"]
     assert all(not client.text_calls for name, client in clients.items() if name != "openai_main")
 
 
@@ -273,17 +286,18 @@ async def test_llm_concurrent_selectors_and_next_default_request_are_isolated(
     tmp_path: Path,
 ) -> None:
     orchestrator, clients, _ = _build(tmp_path)
-    original = orchestrator._llm_invocations
     release = asyncio.Event()
     clients["openai_main"].release = release
     clients["azure_main"].release = release
-    first = asyncio.create_task(
-        orchestrator.llm_search(
-            "first", request_id="11111111", scope="all", provider="openai_main", model="gpt-5"
-        )
-    )
+    first = asyncio.create_task(orchestrator.search(_request("first", MAIN), request_id="11111111"))
     second = asyncio.create_task(
-        orchestrator.llm_search("second", request_id="22222222", scope="all", provider="azure_main")
+        orchestrator.search(
+            SearchRequest(
+                question="second",
+                providers={"llm:azure_main": (SearchEntry(), SearchEntry(model="another"))},
+            ),
+            request_id="22222222",
+        )
     )
     try:
         await asyncio.wait_for(
@@ -309,22 +323,23 @@ async def test_llm_concurrent_selectors_and_next_default_request_are_isolated(
             for _, messages in client.text_calls
         )
         client.text_calls.clear()
-    await orchestrator.llm_search("unfiltered", request_id="33333333")
-    assert [len(clients[name].text_calls) for name in clients] == [2, 1, 1, 0]
-    assert orchestrator._llm_invocations is original
+
+    await orchestrator.search(SearchRequest(question="unfiltered"), request_id="33333333")
+    assert [
+        f"{item.provider}/{item.model}"
+        for client in clients.values()
+        for item, _ in client.text_calls
+    ] == DEFAULTS
 
 
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-async def test_llm_filtered_request_cancellation_propagates(
-    tmp_path: Path, scope: LLMSearchScope
-) -> None:
+@pytest.mark.parametrize("count", [1, 2])
+async def test_llm_filtered_request_cancellation_propagates(tmp_path: Path, count: int) -> None:
     orchestrator, clients, _ = _build(tmp_path)
     selected = clients["openai_main"]
     selected.release = asyncio.Event()
+    selected.expected_starts = count
     task = asyncio.create_task(
-        orchestrator.llm_search(
-            "prompt", request_id="11111111", scope=scope, provider="openai_main", model="gpt-5"
-        )
+        orchestrator.search(_request(entries=MAIN[:count]), request_id="11111111")
     )
     try:
         await asyncio.wait_for(selected.started.wait(), timeout=1)
@@ -334,21 +349,22 @@ async def test_llm_filtered_request_cancellation_propagates(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    assert selected.cancelled == (2 if scope == "all" else 1)
+    assert selected.cancelled == count
     assert all(not client.text_calls for name, client in clients.items() if name != "openai_main")
     assert not list((tmp_path / "results").glob("*"))
 
 
 async def test_llm_debug_events_name_only_selected_search_invocation(tmp_path: Path) -> None:
     logger, stream = structured_test_logger("filtering-test")
-    orchestrator, _, _ = _build(tmp_path)
-    orchestrator._logger = logger
-    await orchestrator.llm_search(
-        "prompt", request_id="11111111", scope="all", provider="openai_main", model="gpt-5"
+    orchestrator, _, _ = _build(tmp_path, logger=logger)
+    await orchestrator.search(
+        _request(entries=(SearchEntry(), SearchEntry(model="PRIVATE_MODEL"))), request_id="11111111"
     )
     started = [line for line in stream.getvalue().splitlines() if "event=provider_started" in line]
     assert len(started) == 2
-    assert all("provider=openai_main" in line and "model=gpt-5" in line for line in started)
+    assert all("provider=openai_main" in line for line in started)
+    assert "model=gpt-5" in started[0] and "model=-" in started[1]
+    assert "PRIVATE_MODEL" not in stream.getvalue()
     assert not any(
         "azure_main" in line or "deepseek_main" in line or "gpt-5-mini" in line for line in started
     )

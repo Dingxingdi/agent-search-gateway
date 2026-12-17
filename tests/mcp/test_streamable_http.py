@@ -36,21 +36,18 @@ async def test_http_endpoint_discovers_tools_and_calls_without_daemon_probe(
         transport = streamable_http_client(f"{url}/mcp", http_client=http)
         async with Client(transport, cache=None) as client:
             assert {tool.name for tool in (await client.list_tools()).tools} == {
-                "keyword_search",
-                "paper_search",
-                "llm_search",
-                "agent_search",
-                "url_fetch",
+                "search",
+                "fetch",
             }
             assert not rpc.calls and not list(mcp_home.iterdir())
             with pytest.raises(MCPError) as rejected:
                 await client.call_tool(
-                    "url_fetch", {"url": "https://example.test/item", "options": ["private-marker"]}
+                    "fetch", {"url": "https://example.test/item", "options": ["private-marker"]}
                 )
             assert rejected.value.code == types.INVALID_PARAMS
             assert rejected.value.message == "Invalid tool arguments."
             assert rejected.value.data is None and not rpc.calls
-            result = await client.call_tool("url_fetch", {"url": "https://example.test/item"})
+            result = await client.call_tool("fetch", {"url": "https://example.test/item"})
             assert not result.is_error
             assert result.content == [types.TextContent(type="text", text="hello\n")]
             assert len(rpc.calls) == 1
@@ -81,13 +78,13 @@ async def test_host_origin_checks_precede_adapter_for_forwarded_calls(
     ):
         endpoint = f"{url}/mcp"
         async with Client(streamable_http_client(endpoint, http_client=http), cache=None) as client:
-            result = await client.call_tool("url_fetch", {"url": "https://example.test/item"})
+            result = await client.call_tool("fetch", {"url": "https://example.test/item"})
             assert not result.is_error and len(rpc.calls) == 1
             ((headers, body),) = captured
             payload = json.loads(body)
             payload["id"] = "replay-request"
             headers.pop("content-length", None)
-            with patch.object(GatewayAdapter, "url_fetch", wraps=adapter.url_fetch) as fetch:
+            with patch.object(GatewayAdapter, "fetch", wraps=adapter.fetch) as fetch:
                 for changed, status in (
                     ({"host": "external.test:8765"}, 421),
                     ({"origin": "null"}, 403),

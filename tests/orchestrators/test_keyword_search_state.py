@@ -12,7 +12,7 @@ import pytest
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from agent_search_gateway.llm import stages as stage_module
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import URLRecord, URLStatus
+from agent_search_gateway.models import SearchEntry, SearchRequest, URLRecord, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators import search as search_module
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
@@ -66,7 +66,9 @@ async def test_baiduqianfan_results_use_existing_url_normalization_and_dedup(
     )
     orchestrator, store, _, _ = _build_keyword(tmp_path, [adapter])
 
-    path = Path(await orchestrator.keyword_search("query", request_id="13131313"))
+    path = Path(
+        await orchestrator.search(SearchRequest(keywords=("query",)), request_id="13131313")
+    )
 
     expected = [
         ("https://example.com/same", "Web 0"),
@@ -77,7 +79,7 @@ async def test_baiduqianfan_results_use_existing_url_normalization_and_dedup(
         ("https://example.com/paper?x=2", "Agentic 4"),
     ]
     assert [json.loads(line) for line in path.read_text().splitlines()] == [
-        {"url": url, "abstract": abstract} for url, abstract in expected
+        {"type": "web", "url": url, "abstract": abstract} for url, abstract in expected
     ]
     for url, abstract in expected:
         snapshot = store.get(normalize_url(url))
@@ -114,9 +116,12 @@ async def test_baiduqianfan_admits_natural_body_and_abstract(
     orchestrator, store, client, _ = _build_keyword(tmp_path, [adapter])
     client.json_result = {"ok": False}
 
-    path = Path(await orchestrator.keyword_search("query", request_id="14141414"))
+    path = Path(
+        await orchestrator.search(SearchRequest(keywords=("query",)), request_id="14141414")
+    )
 
     assert json.loads(path.read_text()) == {
+        "type": "web",
         "url": "https://example.com/rejected",
         "abstract": "Retained abstract",
     }
@@ -160,7 +165,9 @@ async def test_baiduqianfan_media_preserves_abstract_without_body_processing(
     )
     orchestrator, store, client, _ = _build_keyword(tmp_path, [adapter])
 
-    path = Path(await orchestrator.keyword_search("query", request_id="15151515"))
+    path = Path(
+        await orchestrator.search(SearchRequest(keywords=("query",)), request_id="15151515")
+    )
 
     expected = [
         (f"{source}-{kind}", f"{source} {kind} title" if with_title else kind.title())
@@ -168,7 +175,8 @@ async def test_baiduqianfan_media_preserves_abstract_without_body_processing(
         for kind in ("image", "video")
     ]
     assert [json.loads(line) for line in path.read_text().splitlines()] == [
-        {"url": f"https://example.com/{suffix}", "abstract": label} for suffix, label in expected
+        {"type": "web", "url": f"https://example.com/{suffix}", "abstract": label}
+        for suffix, label in expected
     ]
     for suffix, label in expected:
         snapshot = store.get(normalize_url(f"https://example.com/{suffix}"))
@@ -213,10 +221,12 @@ async def test_baiduqianfan_emits_one_logical_provider_terminal_event(
 
     if web_fails and agentic_fails:
         with pytest.raises(ExecutionFailure) as error:
-            await orchestrator.keyword_search("query", request_id="16161616")
+            await orchestrator.search(SearchRequest(keywords=("query",)), request_id="16161616")
         assert error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     else:
-        path = Path(await orchestrator.keyword_search("query", request_id="16161616"))
+        path = Path(
+            await orchestrator.search(SearchRequest(keywords=("query",)), request_id="16161616")
+        )
         branch = "agentic" if web_fails else "web"
         assert json.loads(path.read_text())["url"] == f"https://example.com/{branch}"
 
@@ -259,9 +269,11 @@ async def test_keyword_search_caches_natural_body_without_body_stages(
     )
     orchestrator, store, _, _ = _build_keyword(tmp_path, [provider])
 
-    path = Path(await orchestrator.keyword_search("query", request_id="ac000001"))
+    path = Path(
+        await orchestrator.search(SearchRequest(keywords=("query",)), request_id="ac000001")
+    )
 
-    assert json.loads(path.read_text()) == {"url": url, "abstract": "Title"}
+    assert json.loads(path.read_text()) == {"type": "web", "url": url, "abstract": "Title"}
     record = store.get(url)
     assert record is not None and record.status is URLStatus.NEED_JUDGE
     assert (record.raw_content, record.content) == (raw if raw.strip() else "", content)
@@ -278,9 +290,11 @@ async def test_keyword_search_admits_metadata_without_a_candidate(
     orchestrator, store, _, _ = _build_keyword(tmp_path, [provider])
     # Metadata admission must complete even when Fetch owns this URL's body lock.
     async with store.serialization(url), asyncio.timeout(1):
-        path = Path(await orchestrator.keyword_search("query", request_id="ac000002"))
+        path = Path(
+            await orchestrator.search(SearchRequest(keywords=("query",)), request_id="ac000002")
+        )
 
-    assert json.loads(path.read_text()) == {"url": url, "abstract": "Summary"}
+    assert json.loads(path.read_text()) == {"type": "web", "url": url, "abstract": "Summary"}
     record = store.get(url)
     assert record is not None and record.status is URLStatus.NEED_FETCH
     assert (record.raw_content, record.content) == ("", "")
@@ -303,7 +317,7 @@ async def test_keyword_search_with_invalid_utf8_body_can_be_fetched(
         "web", [KeywordSearchHit(url, title="Title", raw_content=raw, content=content)]
     )
     search, store, search_client, _ = _build_keyword(tmp_path, [provider])
-    path = Path(await search.keyword_search("query", request_id="ac000003"))
+    path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac000003"))
     cached = store.get(url)
 
     fetch_provider = FakeURLFetchProvider(
@@ -313,7 +327,7 @@ async def test_keyword_search_with_invalid_utf8_body_can_be_fetched(
     fetch = _build_fetch(store, client, [fetch_provider])
     fetched = await fetch.url_fetch(str(url))
 
-    assert json.loads(path.read_text()) == {"url": url, "abstract": "Title"}
+    assert json.loads(path.read_text()) == {"type": "web", "url": url, "abstract": "Title"}
     assert search_client.json_calls == search_client.text_calls == []
     assert cached is not None
     assert (cached.raw_content, cached.content) == cached_pair
@@ -375,10 +389,12 @@ async def test_keyword_admission_uses_declared_provider_order(tmp_path: Path) ->
     orchestrator, store, _, _ = _build_keyword(tmp_path, [first, second])
 
     async with asyncio.timeout(1):
-        path = Path(await orchestrator.keyword_search("query", request_id="11111111"))
+        path = Path(
+            await orchestrator.search(SearchRequest(keywords=("query",)), request_id="11111111")
+        )
 
     assert [first.calls, second.calls] == [1, 1]
-    assert json.loads(path.read_text()) == {"url": url, "abstract": "First abstract"}
+    assert json.loads(path.read_text()) == {"type": "web", "url": url, "abstract": "First abstract"}
     record = store.get(url)
     assert record is not None and record.status is URLStatus.NEED_JUDGE
     assert (record.raw_content, record.content) == ("first raw", "")
@@ -448,7 +464,9 @@ async def test_search_body_waits_then_rereads_committed_fetch_state(
         assert before is not None and before.status is pending
         if replace_cached:
             assert (before.raw_content, before.content) == ("", "")
-        searching = tasks.create_task(search.keyword_search("query", request_id="ac001801"))
+        searching = tasks.create_task(
+            search.search(SearchRequest(keywords=("query",)), request_id="ac001801")
+        )
         await store.started["Later"].wait()
         assert "Later" not in store.finished
         assert store.get(url) is before
@@ -458,7 +476,11 @@ async def test_search_body_waits_then_rereads_committed_fetch_state(
         ("fetch raw", "fetch clean") if replace_cached else ("cached raw", "cleaned body")
     )
     assert fetching.result() == expected_body
-    assert json.loads(Path(searching.result()).read_text()) == {"url": url, "abstract": "Original"}
+    assert json.loads(Path(searching.result()).read_text()) == {
+        "type": "web",
+        "url": url,
+        "abstract": "Original",
+    }
     assert "Later" in store.finished
     final = store.get(url)
     assert final is not None
@@ -489,14 +511,23 @@ async def test_two_searches_wait_for_same_url_while_other_url_completes(tmp_path
     search = _orchestrator(tmp_path, providers, store)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks, store.serialization(url):
         first = tasks.create_task(
-            search.keyword_search("a", request_id="ac001802", provider="first")
+            search.search(
+                SearchRequest(keywords=("a",), providers={"web:first": (SearchEntry(),)}),
+                request_id="ac001802",
+            )
         )
         await store.started["A"].wait()
         second = tasks.create_task(
-            search.keyword_search("b", request_id="ac001803", provider="second")
+            search.search(
+                SearchRequest(keywords=("b",), providers={"web:second": (SearchEntry(),)}),
+                request_id="ac001803",
+            )
         )
         await store.started["B"].wait()
-        await search.keyword_search("c", request_id="ac001804", provider="other")
+        await search.search(
+            SearchRequest(keywords=("c",), providers={"web:other": (SearchEntry(),)}),
+            request_id="ac001804",
+        )
         independent = store.get(other)
         assert independent is not None
         assert (independent.status, independent.raw_content) == (URLStatus.NEED_JUDGE, "C raw")
@@ -504,7 +535,7 @@ async def test_two_searches_wait_for_same_url_while_other_url_completes(tmp_path
         assert store.get(url) is None
 
     for result in (first.result(), second.result()):
-        assert json.loads(Path(result).read_text()) == {"url": url, "abstract": "A"}
+        assert json.loads(Path(result).read_text()) == {"type": "web", "url": url, "abstract": "A"}
     record = store.get(url)
     assert record is not None
     assert (record.status, record.raw_content, record.content) == (
@@ -531,9 +562,15 @@ async def test_keyword_search_preserves_terminal_snapshot(
         else:
             original = store.mark_unavailable(url)
 
-    path = Path(await orchestrator.keyword_search("query", request_id="11111112"))
+    path = Path(
+        await orchestrator.search(SearchRequest(keywords=("query",)), request_id="11111112")
+    )
 
-    assert json.loads(path.read_text()) == {"url": url, "abstract": "Stored abstract"}
+    assert json.loads(path.read_text()) == {
+        "type": "web",
+        "url": url,
+        "abstract": "Stored abstract",
+    }
     assert store.get(url) == original
 
 
@@ -580,8 +617,8 @@ async def test_metadata_search_completes_during_direct_fetch(
         await entered.wait()
         before = store.get(url)
         assert before is not None and before.status is pending and before.abstract == ""
-        path = Path(await search.keyword_search("query", request_id="ac001806"))
-        assert json.loads(path.read_text()) == {"url": url, "abstract": "A"}
+        path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac001806"))
+        assert json.loads(path.read_text()) == {"type": "web", "url": url, "abstract": "A"}
         assert store.get(url) == replace(before, abstract="A")
         release.set()
 
@@ -619,8 +656,8 @@ async def test_search_backfills_direct_fetch_after_execution_failure(
     )
     before = store.get(url)
     assert before is not None and before.status is pending and before.abstract == ""
-    path = Path(await search.keyword_search("query", request_id="ac001807"))
-    assert json.loads(path.read_text()) == {"url": url, "abstract": "A"}
+    path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac001807"))
+    assert json.loads(path.read_text()) == {"type": "web", "url": url, "abstract": "A"}
     assert store.get(url) == replace(before, abstract="A")
 
 
@@ -641,7 +678,9 @@ async def test_natural_candidate_queued_first_is_judged_by_waiting_fetch(tmp_pat
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         async with store.serialization(url):
-            searching = tasks.create_task(search.keyword_search("query", request_id="ac001809"))
+            searching = tasks.create_task(
+                search.search(SearchRequest(keywords=("query",)), request_id="ac001809")
+            )
             await store.started["A"].wait()
             fetching = tasks.create_task(request_fetch())
             await fetch_started.wait()
@@ -652,7 +691,11 @@ async def test_natural_candidate_queued_first_is_judged_by_waiting_fetch(tmp_pat
         )
         release_judge.set()
 
-    assert json.loads(Path(searching.result()).read_text()) == {"url": url, "abstract": "A"}
+    assert json.loads(Path(searching.result()).read_text()) == {
+        "type": "web",
+        "url": url,
+        "abstract": "A",
+    }
     assert fetching.result() == "search body" and web.calls == []
     assert [model for model, _ in client.calls] == ["judge-model", "safety-model"]
     assert store.get(url) == URLRecord(url, "search raw", "search body", "A", URLStatus.READY)
@@ -686,12 +729,18 @@ async def test_natural_candidate_waits_for_direct_fetch_outcome(
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         fetching = tasks.create_task(direct_fetch())
         await web.entered.wait()
-        searching = tasks.create_task(search.keyword_search("query", request_id="ac001808"))
+        searching = tasks.create_task(
+            search.search(SearchRequest(keywords=("query",)), request_id="ac001808")
+        )
         await store.started["A"].wait()
         assert "A" not in store.finished and store.get(url) == URLRecord(url)
         web.release.set()
 
-    assert json.loads(Path(searching.result()).read_text()) == {"url": url, "abstract": "A"}
+    assert json.loads(Path(searching.result()).read_text()) == {
+        "type": "web",
+        "url": url,
+        "abstract": "A",
+    }
     assert "A" in store.finished and web.calls == [url]
     if failed:
         assert fetching.result() is None and client.calls == []
@@ -754,8 +803,12 @@ async def test_keyword_backfills_direct_terminal_record(
     assert snapshot.status is (URLStatus.READY if outcome == "ready" else URLStatus.UNAVAILABLE)
     calls = client.calls.copy()
 
-    path = Path(await search.keyword_search("query", request_id="ac001805"))
-    assert json.loads(path.read_text()) == {"url": url, "abstract": "Search abstract"}
+    path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac001805"))
+    assert json.loads(path.read_text()) == {
+        "type": "web",
+        "url": url,
+        "abstract": "Search abstract",
+    }
     assert store.get(url) == replace(snapshot, abstract="Search abstract")
     assert await fetch.url_fetch(url) == expected
     assert web.calls == [other, url] and client.calls == calls
@@ -814,15 +867,17 @@ async def test_keyword_search_debug_events_cover_provider_candidate_body_and_per
 
     with bind_request_id("abcddcba"):
         result_path = Path(
-            await orchestrator.keyword_search(
-                "QUERY_BODY_SENTINEL",
-                request_id="abcddcba",
+            await orchestrator.search(
+                SearchRequest(keywords=("QUERY_BODY_SENTINEL",)), request_id="abcddcba"
             )
         )
 
     records = [json.loads(line) for line in result_path.read_text(encoding="utf-8").splitlines()]
-    assert all(set(record) == {"url", "abstract"} for record in records)
-    assert result_path.name == "keyword-abcddcba.jsonl"
+    assert len(records) == 4
+    assert all(
+        set(record) == {"type", "url", "abstract"} and record["type"] == "web" for record in records
+    )
+    assert result_path.name == "search-abcddcba.jsonl"
 
     logged = stream.getvalue()
     lines = logged.splitlines()
@@ -853,7 +908,7 @@ async def test_keyword_search_debug_events_cover_provider_candidate_body_and_per
         for line in lines
     )
     assert any(
-        "event=results_written" in line and "kind=keyword" in line and str(result_path) in line
+        "event=results_written" in line and "kind=search" in line and str(result_path) in line
         for line in lines
     )
     for sentinel in (
@@ -881,7 +936,9 @@ async def test_keyword_search_unavailable_body_stage_does_not_drop_hits(
     orchestrator, store, client, _ = _build_keyword(tmp_path, [valid, invalid])
     client.failure = ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "stage unavailable")
 
-    path = Path(await orchestrator.keyword_search("query", request_id="aa000001"))
+    path = Path(
+        await orchestrator.search(SearchRequest(keywords=("query",)), request_id="aa000001")
+    )
 
     assert [json.loads(line)["abstract"] for line in path.read_text().splitlines()] == [
         "Metadata",
@@ -919,7 +976,9 @@ async def test_keyword_cancellation_during_provider_search_skips_admission(
         signal=entered,
     )
     orchestrator, store, _, _ = _build_keyword(tmp_path, [waiting])
-    task = asyncio.create_task(orchestrator.keyword_search("query", request_id="aa000002"))
+    task = asyncio.create_task(
+        orchestrator.search(SearchRequest(keywords=("query",)), request_id="aa000002")
+    )
     await asyncio.wait_for(entered.wait(), timeout=1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

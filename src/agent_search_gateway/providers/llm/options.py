@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 
-from ...models import LLMInvocation
+from ...models import LLMInvocation, SearchEntry
 from ...provider_options import OperationPolicy, OptionError, merge_request_options
 
 CHAT_RESERVED_FIELDS = frozenset({"model", "messages"})
@@ -52,6 +52,18 @@ def native_llm_option_error(
     return None
 
 
+def search_llm_option_error(
+    protocol: str, endpoint: str, extra_body: Mapping[str, object]
+) -> str | None:
+    """Validate trusted Search defaults, including Chat's adapter-owned fields."""
+    if (protocol, endpoint) == _CHAT_PAIR:
+        collisions = CHAT_RESERVED_FIELDS.intersection(extra_body)
+        if collisions:
+            return f"{min(collisions)} cannot be supplied"
+        return None
+    return native_llm_option_error(protocol, endpoint, extra_body)
+
+
 def prepare_llm_invocation(
     invocation: LLMInvocation, protocol: str, endpoint: str, override: object
 ) -> LLMInvocation:
@@ -59,24 +71,36 @@ def prepare_llm_invocation(
     if not isinstance(override, dict):
         raise OptionError("Expected an object")
     body = deepcopy(dict(invocation.extra_body))
-    if override:
-        pair = protocol, endpoint
+    pair = protocol, endpoint
+    if override or invocation.search_prepared:
         if pair not in LLM_PROTOCOL_PAIRS:
             raise OptionError("Unsupported LLM protocol/endpoint")
-        if pair == _CHAT_PAIR:
-            protected = CHAT_RESERVED_FIELDS
-            if protected.intersection(body):
-                raise OptionError("Protected Chat option")
-        else:
-            # A request cannot provide a missing mandatory configuration value.
-            error = native_llm_option_error(protocol, endpoint, body)
-            if error is not None:
-                raise OptionError(error)
-            protected = frozenset(_NATIVE_FORBIDDEN_FIELDS[pair])
-
+        # A request cannot repair invalid protocol defaults.
+        error = search_llm_option_error(protocol, endpoint, body)
+        if error is not None:
+            raise OptionError(error)
+    if override:
+        protected = CHAT_RESERVED_FIELDS if pair == _CHAT_PAIR else _NATIVE_FORBIDDEN_FIELDS[pair]
         policy = OperationPolicy(protected=tuple((name,) for name in protected))
         body = merge_request_options(policy, body, override)
         error = native_llm_option_error(protocol, endpoint, body)
         if error is not None:
             raise OptionError(error)
-    return replace(invocation, extra_body=body, options_supplied=bool(override))
+    return replace(
+        invocation, extra_body=body, options_supplied=invocation.options_supplied or bool(override)
+    )
+
+
+def prepare_search_llm_invocation(
+    invocation: LLMInvocation, protocol: str, endpoint: str, entry: SearchEntry
+) -> LLMInvocation:
+    """Bind a validated Search entry without changing this alias's Fetch or Search defaults."""
+    local = replace(
+        invocation,
+        model=invocation.model if entry.model is None else entry.model,
+        model_supplied=invocation.model_supplied or entry.model is not None,
+        search_prepared=True,
+    )
+    return prepare_llm_invocation(
+        local, protocol, endpoint, {} if entry.extra_body is None else entry.extra_body
+    )

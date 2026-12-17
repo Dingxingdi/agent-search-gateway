@@ -10,7 +10,9 @@ from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_i
 from tests.support.controlled import ManualClock
 
 
-@pytest.mark.parametrize("failure", [401, 402, 403, 408, 429, 503, "network"])
+@pytest.mark.parametrize(
+    "failure", [400, 401, 402, 403, 408, 429, 503, "network", "malformed", "inspected"]
+)
 async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -> None:
     from contextlib import AsyncExitStack
 
@@ -18,10 +20,11 @@ async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -
 
     from agent_search_gateway.config import ResolvedRateWindow
     from agent_search_gateway.models import RetryPolicy
-    from agent_search_gateway.providers.http import HttpExecutor
+    from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
+    from agent_search_gateway.providers.response import ResponseContext
 
     clock = ManualClock()
-    attempts = 1 if failure in (401, 402, 403) else 3
+    attempts = 1 if failure in (400, 401, 402, 403, "inspected") else 3
     sends: list[tuple[str, float]] = []
 
     async def sleep(delay: float) -> None:
@@ -34,8 +37,23 @@ async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -
             return httpx.Response(200, json={"ok": True})
         if failure == "network":
             raise httpx.ConnectError("offline", request=request)
+        if failure in ("malformed", "inspected"):
+            delay = "invalid" if failure == "malformed" else "5"
+            return httpx.Response(429, headers={"Retry-After": delay})
         assert isinstance(failure, int)
         return httpx.Response(failure, headers={"Retry-After": "5"})
+
+    def inspect(response: ResponseContext[object]) -> ProviderResponseFailure | None:
+        if failure == "inspected" and response.status_code == 429:
+            return ProviderResponseFailure(
+                "example",
+                "search",
+                status_code=429,
+                retryable=False,
+                safe_reason="quota_exceeded",
+                diagnostics={},
+            )
+        return None
 
     async with AsyncExitStack() as stack:
         members = []
@@ -65,11 +83,13 @@ async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -
         pool = CredentialPool("web", "example", members)
 
         async def request(executor: HttpExecutor) -> object:
-            return await executor.request_json("GET", "", stage="search")
+            return await executor.request_json(
+                "GET", "", stage="search", response_inspector=inspect
+            )
 
         async with asyncio.timeout(2):
             assert await pool.invoke(request) == {"ok": True}
-    delay = 1 if failure == "network" else 5
+    delay = 1 if failure in ("network", "malformed") else 5
     expected = [("/a/", i * delay) for i in range(attempts)]
     assert sends == [*expected, ("/b/", expected[-1][1])]
     assert [gate.next_available_in_seconds() for gate in gates] == [60 - clock.now, 60]

@@ -9,7 +9,7 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import FetchLLMStage, ResolvedLLMInvocationPool
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, URLStatus
+from agent_search_gateway.models import LLMInvocation, SearchRequest, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators import fetch as fetch_module
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
@@ -683,7 +683,7 @@ async def test_baiduqianfan_agentic_raw_content_uses_existing_clean_and_safety_p
         result_writer=ResultWriter(tmp_path / "results"),
     )
 
-    await search.keyword_search("query", request_id="17171717")
+    await search.search(SearchRequest(keywords=("query",)), request_id="17171717")
 
     url = normalize_url("https://example.com/agentic-body")
     snapshot = store.get(url)

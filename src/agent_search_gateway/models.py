@@ -9,7 +9,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from .errors import ErrorCode, ExecutionFailure
-from .provider_options import OptionsMap
+from .provider_options import NativeOptions, OptionsMap
 from .url_normalization import NormalizedURL
 
 if TYPE_CHECKING:
@@ -81,15 +81,34 @@ class OAResolution:
 @dataclass(frozen=True, slots=True)
 class LLMInvocation:
     provider: str
-    model: str
+    model: str = field(repr=False)
     extra_body: Mapping[str, object] = field(default_factory=dict, repr=False)
     options_supplied: bool = field(default=False, repr=False)
+    model_supplied: bool = field(default=False, repr=False)
+    search_prepared: bool = field(default=False, repr=False)
+
+    @property
+    def private(self) -> bool:
+        return (
+            self.model_supplied
+            or self.options_supplied
+            or (self.search_prepared and bool(self.extra_body))
+        )
+
+    @property
+    def diagnostic_model(self) -> str:
+        return "-" if self.model_supplied else self.model
 
 
 @dataclass(frozen=True, slots=True)
 class AgentInvocation:
     provider: str
-    model: str | None = None
+    model: str | None = field(default=None, repr=False)
+    model_supplied: bool = field(default=False, repr=False)
+
+    @property
+    def diagnostic_model(self) -> str | None:
+        return "-" if self.model_supplied else self.model
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,39 +126,17 @@ class StageDecision:
 
 
 @dataclass(frozen=True, slots=True)
-class KeywordSearchRequest:
-    query: str
-    provider: str | None = None
-    options: OptionsMap = field(default_factory=dict, repr=False)
+class SearchEntry:
+    model: str | None = field(default=None, repr=False)
+    extra_body: NativeOptions | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
-class PaperSearchRequest:
-    query: str
-    provider: str | None = None
-    options: OptionsMap = field(default_factory=dict, repr=False)
-
-
-SearchScope = Literal["web", "paper", "all"]
-LLMSearchScope = SearchScope
-TextSearchKind = Literal["llm", "agent"]
-
-
-@dataclass(frozen=True, slots=True)
-class LLMSearchRequest:
-    prompt: str
-    scope: LLMSearchScope = "web"
-    provider: str | None = None
-    model: str | None = None
-    options: OptionsMap = field(default_factory=dict, repr=False)
-
-
-@dataclass(frozen=True, slots=True)
-class AgentSearchRequest:
-    prompt: str
-    scope: SearchScope = "web"
-    provider: str | None = None
-    model: str | None = None
+class SearchRequest:
+    keywords: tuple[str, ...] | None = field(default=None, repr=False)
+    question: str | None = field(default=None, repr=False)
+    providers: Mapping[str, tuple[SearchEntry, ...]] | None = field(default=None, repr=False)
+    include_others: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,14 +151,7 @@ class ShutdownRequest:
     pass
 
 
-Request: TypeAlias = (
-    KeywordSearchRequest
-    | PaperSearchRequest
-    | LLMSearchRequest
-    | AgentSearchRequest
-    | URLFetchRequest
-    | ShutdownRequest
-)
+Request: TypeAlias = SearchRequest | URLFetchRequest | ShutdownRequest
 
 
 @dataclass(frozen=True, slots=True)

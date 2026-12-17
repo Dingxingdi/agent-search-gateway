@@ -3,7 +3,9 @@
 [![CI](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-`agent-search-gateway` is a local foreground daemon plus a thin CLI for aggregated keyword search, LLM and Agent search, academic discovery, and direct HTTP(S) URL fetching.
+`agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated Web results. Use `fetch` to read a discovered or known HTTP(S) URL.
+
+**Unreleased interface.** These examples require matching builds from this checkout. For v8.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/README.md). Before upgrading, follow the [unified search migration](#unified-search-migration).
 
 The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently.
 
@@ -29,6 +31,8 @@ The package also installs `asg`. It provides the same subcommands, including `as
 The base install includes `agent-search-gateway-mcp`. You can run `agent-search-gateway-mcp --help` without the MCP SDK. Starting the server requires the `[mcp]` extra and reports a missing dependency if it is absent. There is no `asg-mcp` command.
 
 ### Version-matched configuration
+
+For this unreleased checkout use the accompanying [config.example.toml](config.example.toml) and migrate existing files manually. The downloader below is for matching official releases with the unified Search schema. It rejects the old Search lists. For v8.0.0 follow its tagged installation instructions.
 
 If you already use Parallel, Firecrawl, open-webSearch or arXiv, check the [provider options migration](#provider-options-migration) before starting an upgraded daemon.
 
@@ -86,14 +90,20 @@ def template():
             isinstance(p, dict) and p for p in pool.values()
         ):
             raise ValueError(f"Missing provider tables in {key}")
-    for key in ("search_llm", "fetch_llm"):
-        section = config.get(key)
-        entries = section.get("providers") if isinstance(section, dict) else None
-        if not isinstance(entries, list) or not entries or not all(
-            isinstance(entry, dict) and isinstance(entry.get("provider"), str) and entry["provider"]
-            for entry in entries
-        ):
-            raise ValueError(f"Missing {key} providers")
+    if "search_llm" in config or "search_agent" in config:
+        raise ValueError("Obsolete Search settings")
+    alias = config["llm_providers"].get("openai_main")
+    search = alias.get("search") if isinstance(alias, dict) else None
+    model = search.get("model") if isinstance(search, dict) else None
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Missing llm_providers.openai_main.search.model")
+    fetch_pool = config.get("fetch_llm")
+    entries = fetch_pool.get("providers") if isinstance(fetch_pool, dict) else None
+    if not isinstance(entries, list) or not entries or not all(
+        isinstance(entry, dict) and isinstance(entry.get("provider"), str) and entry["provider"]
+        for entry in entries
+    ):
+        raise ValueError("Missing fetch_llm providers")
     retry = config.get("retry")
     keys = {"max_attempts", "base_delay_seconds", "max_delay_seconds", "request_timeout_seconds"}
     if not isinstance(retry, dict) or not all(type(retry.get(k)) in (int, float) for k in keys):
@@ -265,7 +275,7 @@ The commented examples show optional provider-hosted search tools. Keep the `too
 
 ### Credential pools, provider limits and input sizes
 
-Each enabled or referenced Web, academic, OA and LLM provider uses a `credentials` array, even when authentication is not required. Keep capability switches, `use_proxy`, and provider-specific shared request options at the logical provider level. LLM aliases also keep `protocol` and `api_endpoint`. Configure each invocation in `[[search_llm.providers]]`, `[[fetch_llm.providers]]`, or `[[fetch_llm.<stage>.providers]]`. TinyFish's two endpoint URLs belong to each credential. Bright Data's `search_zone` and `fetch_zone` may be shared provider defaults and overridden per credential. Put endpoint URLs, authentication environment references, and limits in each credential entry. For example, edit the existing Tavily configuration to use two members:
+Each enabled or referenced Web, academic, OA and LLM provider uses a `credentials` array, even when authentication is not required. Keep capability switches, `use_proxy`, and provider-specific shared request options at the logical provider level. LLM aliases also keep `protocol` and `api_endpoint`. Configure one Search default in `[llm_providers.<alias>.search]` and Fetch invocations in `[[fetch_llm.providers]]` or `[[fetch_llm.<stage>.providers]]`. TinyFish's two endpoint URLs belong to each credential. Bright Data's `search_zone` and `fetch_zone` may be shared provider defaults and overridden per credential. Put endpoint URLs, authentication environment references, and limits in each credential entry. For example, edit the existing Tavily configuration to use two members:
 
 ```toml
 [web_providers.tavily]
@@ -302,7 +312,7 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 
 ### Web provider capabilities
 
-| Provider | Keyword search | URL fetch |
+| Provider | Search | Fetch |
 |---|---:|---:|
 | Tavily | yes | yes |
 | Firecrawl | yes | yes |
@@ -353,7 +363,7 @@ Both providers support independent Search and Fetch. In `[web_providers.zenrows]
 
 Use the origin without an API suffix; the adapter appends its endpoint paths. These environment names are examples resolved through `api_key_env`. Append another member to the provider's `credentials` array for additional keys, each with its own origin and optional limits. The existing provider-level `credential_strategy` and `use_proxy` settings apply.
 
-Search returns URL/title/snippet metadata only. Use `keyword-search "example" --provider zenrows` or `--provider decodo` to select the Search provider. Fetch uses the enabled Fetch providers and `fetch_order`; enable Fetch only for the intended provider to isolate it. Both request native Markdown and use the existing Fetch pipeline. Google goto links may remain opaque under the shared URL handling policy.
+Search returns URL/title/snippet metadata only. Use `asg search --keywords example --providers '{"web:zenrows":[{}]}'` or `--providers '{"web:decodo":[{}]}'` to select the Search provider. Fetch uses the enabled Fetch providers and `fetch_order`; enable Fetch only for the intended provider to isolate it. Both request native Markdown and use the existing Fetch pipeline. Google goto links may remain opaque under the shared URL handling policy.
 
 Existing Decodo users must manually replace the old origin and Basic token with the current Web Data API origin and a Web Data API key. The old token is not interchangeable, and no automatic migration or legacy fallback is provided. See the [migration guide](https://help.decodo.com/docs/web-data-api-migration-guide).
 
@@ -365,22 +375,22 @@ The gateway has 39 registrations across 31 Web providers, 7 Academic providers a
 
 The example configuration disables all four entries. Edit `[web_providers.nimble]`, `[web_providers.context_dev]` or `[web_providers.valyu]` to enable `enable_search` and `enable_fetch` independently. Set `enabled = true` in `[academic_providers.valyu]` to include Valyu in paper discovery. Supply the environment variable named by each enabled entry to the daemon, then run `agent-search-gateway stop` and `agent-search-gateway start` to load the changes.
 
-Keyword Search returns metadata. To retrieve a page body, call `url-fetch` explicitly. The daemon tries enabled Fetch providers according to `fetch_order`, followed by unlisted enabled providers in declaration order. To use a single Fetch provider, enable Fetch only for that provider. The `--provider` selector applies to Search.
+Web Search returns metadata. To retrieve a page body, call `fetch` explicitly. The daemon tries enabled Fetch providers according to `fetch_order`, followed by unlisted enabled providers in declaration order. To use a single Fetch provider, enable Fetch only for that provider. The `--providers` selector applies to Search.
 
 Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. `response_length` and `max_num_results` bound individual requests. Web and Academic Valyu have separate local credential pools, even with the same key, so these settings cannot enforce a shared billing cap. Calls from both pools may spend the same upstream allowance. [Shared quota coordination (#119)](https://github.com/Dingxingdi/agent-search-gateway/issues/119)
 
-Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--provider context_dev`, shorten an overlong query or select another enabled Search provider.
+Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"web:context_dev":[{}]}'`, shorten an overlong query or select another enabled Search provider.
 
 #### Enabling Apify Web Search and Web Fetch
 
 In `[web_providers.apify]`, set `enable_search`, `enable_fetch`, or both to `true`. The example disables both. Set `APIFY_API_TOKEN` in the daemon's environment, then run `agent-search-gateway stop` and `agent-search-gateway start` to reload the configuration.
 
 ```bash
-agent-search-gateway keyword-search "example" --provider apify
-agent-search-gateway url-fetch https://example.org/
+agent-search-gateway search --keywords "example" --providers '{"web:apify":[{}]}'
+agent-search-gateway fetch https://example.org/
 ```
 
-Search discovers URLs, titles and snippets. To retrieve a body, call `url-fetch` on a discovered URL or directly on a known URL. The daemon chooses among enabled Fetch providers using `web_providers.fetch_order`. Enable Fetch only for Apify to require it. An accepted Markdown candidate follows the gateway's usual content judgment and safety checks.
+Search discovers URLs, titles and snippets. To retrieve a body, call `fetch` on a discovered URL or directly on a known URL. The daemon chooses among enabled Fetch providers using `web_providers.fetch_order`. Enable Fetch only for Apify to require it. An accepted Markdown candidate follows the gateway's usual content judgment and safety checks.
 
 Each Apify credential specifies two complete synchronous endpoints. Search posts `{"query":"example"}` to `search_api_url`. Fetch posts `{"url":"https://example.org/","formats":["markdown"]}` to `fetch_api_url`. Both receive the member's Bearer token, so use trusted HTTPS endpoints for remote services. Plain HTTP exposes the credential to anyone who can observe the connection. Use it only when you independently protect the entire route, including any proxy.
 
@@ -393,11 +403,11 @@ In `[web_providers.deepseek]`, set `enable_search`, `enable_fetch`, or both to `
 Use the base URL without an operation suffix: the adapter appends `/v1/tools/search` or `/v1/tools/fetch`, preserving any configured path prefix and handling the boundary slash. Both POST requests use the same member's Bearer credential. The usual `credential_strategy` and `use_proxy` settings apply.
 
 ```bash
-agent-search-gateway keyword-search "example" --provider deepseek
-agent-search-gateway url-fetch https://example.org/
+agent-search-gateway search --keywords "example" --providers '{"web:deepseek":[{}]}'
+agent-search-gateway fetch https://example.org/
 ```
 
-DeepSeek Search accepts 1–128 characters after outer whitespace trimming. By default it sends only the query. The returned `summary` (or fallback snippet) is metadata, not a page body. Search does not explicitly request content; any actual returned body follows the existing deferred cache pipeline. Fetch uses enabled Fetch providers and `fetch_order`, not `--provider`; enable Fetch only for DeepSeek to isolate it. DeepSeek Fetch accepts normalized URLs of at most 8192 characters without userinfo. Its Markdown candidate still goes through the normal Judge and Safety stages, and the response adds no URL identity guarantee. Both response-body previews are suppressed; failures use fixed safe messages and existing diagnostics.
+DeepSeek Search accepts 1–128 characters after outer whitespace trimming. By default it sends only the query. The returned `summary` (or fallback snippet) is metadata, not a page body. Search does not explicitly request content; any actual returned body follows the existing deferred cache pipeline. Fetch uses enabled Fetch providers and `fetch_order`, not `--providers`; enable Fetch only for DeepSeek to isolate it. DeepSeek Fetch accepts normalized URLs of at most 8192 characters without userinfo. Its Markdown candidate still goes through the normal Judge and Safety stages, and the response adds no URL identity guarantee. Both response-body previews are suppressed; failures use fixed safe messages and existing diagnostics.
 
 The example shares a 25-requests-per-second member window across Search, Fetch and retries. See [DeepSeek rate limits and billing](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and billing, and the [public interface](docs/public-interface.md#deepseek-search-and-fetch) for the request and response contracts.
 
@@ -409,7 +419,7 @@ If the contract matches, edit the corresponding credential member and set `api_k
 
 #### Firecrawl search and explicit fetch
 
-Firecrawl keyword search requests Web metadata (URLs, titles and descriptions/highlights), without `scrapeOptions`. Search does not fetch or cache page bodies, including unexpected bodies returned upstream. An explicit `url-fetch` calls Scrape with the configured formats and parsers when Firecrawl handles the request. Search and Fetch remain separately billable upstream operations.
+Firecrawl Web search requests Web metadata (URLs, titles and descriptions/highlights), without `scrapeOptions`. Search does not fetch or cache page bodies, including unexpected bodies returned upstream. An explicit `fetch` calls Scrape with the configured formats and parsers when Firecrawl handles the request. Search and Fetch remain separately billable upstream operations.
 
 Use these provider-relative paths under `web_providers.firecrawl`. The gateway keeps Search web-only and reserves `sources` and `scrapeOptions`. A Fetch override can change parser costs.
 
@@ -505,8 +515,8 @@ The response's `data.engines` is the parsed/filtered request list, not a success
 list. Matching that list with no partial failures still does not prove that every
 engine succeeded; `results[*].engine` confirms only the engines with observed hits.
 
-Use `keyword-search --provider NAME` to isolate an enabled Search provider.
-`url-fetch` has no `--provider` flag: isolate Fetch using a temporary configuration
+Use `asg search --keywords query --providers '{"web:NAME":[{}]}'` with the actual provider name.
+To isolate `fetch`, use a temporary configuration with only that Fetch provider enabled
 or the opt-in adapter checks below.
 
 #### Baidu Qianfan
@@ -580,13 +590,13 @@ api_key_env = "ZHIHU_ACCESS_SECRET"
 
 Zhihu is one logical provider that concurrently calls the site-search and global-search APIs at `/api/v1/content/zhihu_search` and `/api/v1/content/global_search`. One logical search may consume two API quotas; retries can add physical requests. An ordinary failure in either branch preserves the successful sibling's results, including a successful empty result. Both branches failing makes the logical provider fail.
 
-Yuanbao sends a direct `POST /SearchPro` request authenticated with a Tencent service API key; it does not use a Tencent SDK or request signing. Its `content` and `passage` fields supply search summaries, not fetched page bodies. URLs admitted from these results remain eligible for a later `url-fetch` through an enabled Fetch provider. Keep both `api_url` values as base URLs; the adapters append the API paths.
+Yuanbao sends a direct `POST /SearchPro` request authenticated with a Tencent service API key; it does not use a Tencent SDK or request signing. Its `content` and `passage` fields supply search summaries, not fetched page bodies. URLs admitted from these results remain eligible for a later `fetch` through an enabled Fetch provider. Keep both `api_url` values as base URLs; the adapters append the API paths.
 
 After enabling the providers, select either one for an individual request:
 
 ```bash
-agent-search-gateway keyword-search "query" --provider zhihu
-agent-search-gateway keyword-search "query" --provider yuanbao
+agent-search-gateway search --keywords "query" --providers '{"web:zhihu":[{}]}'
+agent-search-gateway search --keywords "query" --providers '{"web:yuanbao":[{}]}'
 ```
 
 #### TinyFish endpoint migration
@@ -607,15 +617,15 @@ Edit these two keys in each existing TinyFish credential entry; keep its authent
 
 Bright Data SERP Search has also occasionally returned HTTP 200 responses followed by JSON parsing failures. The cause remains unconfirmed. If this occurs, retry the search or choose another provider. This release documents the observation without fixing it or adding JSON-parse retries. This is a separate known limitation from the response-header checks described under DEBUG tracing.
 
-ScraperAPI (`scraperapi`) and Scrape.do (`scrape_do`) can return Google `google.com/goto` wrapper URLs in organic search results; [issue #74](https://github.com/Dingxingdi/agent-search-gateway/issues/74) documents the observed limitation. At the shared keyword-result entry point, the gateway unwraps absolute HTTP(S) URLs whose hostname is exactly `google.com` or `www.google.com`, path is exactly `/goto`, and query contains exactly one `url` parameter with a valid HTTP(S) destination. It decodes that query value once, before normal URL normalization, deduplication, and admission of any naturally supplied body candidate, so later `url-fetch` uses the destination identity.
+ScraperAPI (`scraperapi`) and Scrape.do (`scrape_do`) can return Google `google.com/goto` wrapper URLs in organic search results; [issue #74](https://github.com/Dingxingdi/agent-search-gateway/issues/74) documents the observed limitation. At the shared Web provider entry point, the gateway unwraps absolute HTTP(S) URLs whose hostname is exactly `google.com` or `www.google.com`, path is exactly `/goto`, and query contains exactly one `url` parameter with a valid HTTP(S) destination. It decodes that query value once, before normal URL normalization, deduplication, and admission of any naturally supplied body candidate, so later `fetch` uses the destination identity.
 
-A recognized wrapper with a missing, duplicate, empty, malformed, or unsafe destination is discarded individually. Unknown URL shapes, including unsupported opaque formats outside this rule, pass through unchanged to the existing URL rules. The gateway does not follow network redirects, recursively unwrap destinations, or decode opaque tokens. This shared rule covers matching links from every keyword provider; it does not rewrite LLM, Agent, or paper-search URLs, migrate previously admitted URLs, or establish that a particular provider has returned this shape in a live test.
+A recognized wrapper with a missing, duplicate, empty, malformed, or unsafe destination is discarded individually. Unknown URL shapes, including unsupported opaque formats outside this rule, pass through unchanged to the existing URL rules. The gateway does not follow network redirects, recursively unwrap destinations, or decode opaque tokens. This shared rule covers matching links from every Web provider; it does not rewrite LLM, Agent, or academic URLs, migrate previously admitted URLs, or establish that a particular provider has returned this shape in a live test.
 
 If unsupported wrapper formats affect your results, use another search provider or set `enable_search = false` in the `[web_providers.scraperapi]` and `[web_providers.scrape_do]` blocks. Their `enable_fetch` flags are independent and may remain enabled.
 
 ## Provider options
 
-Set defaults for one provider operation in TOML. Override individual fields for one call with CLI `--options` or MCP `options`. The gateway preserves native field names and nesting. If you are upgrading, first check the [11 settings that moved](#provider-options-migration).
+Set defaults per operation in TOML. For Search, supply native fields in each invocation’s `extra_body`. For Fetch, supply an alias map in CLI `--options` or MCP `options`. Keep the API’s field names and nesting. If upgrading, check the [11 settings that moved](#provider-options-migration).
 
 ### Setting defaults
 
@@ -635,8 +645,7 @@ limit = 20
 [oa_resolvers.unpaywall.extra_body.resolve]
 # Empty unless your resolver supports additional query fields.
 
-[[search_llm.providers]]
-provider = "openai_main"
+[llm_providers.openai_main.search]
 model = "gpt-4o-mini"
 extra_body = { temperature = 0.3 }
 
@@ -648,36 +657,37 @@ extra_body = { temperature = 0 }
 
 Web providers use `extra_body.search` and/or `extra_body.fetch` for the operations they support. Academic providers use `extra_body.search`. Web and academic `valyu` have separate settings. Only the logical provider owns these tables. Never add them to a credential.
 
-OA resolution and Fetch LLM stages are **configuration only**. Unpaywall uses `extra_body.resolve` on a normalized DOI cache miss. Its contact email still comes from a credential. Keep Fetch LLM settings on each public or [stage invocation](#fetch-llm-configuration-migration). URL Fetch options target Web providers only. Agent search has no options input.
+OA resolution and Fetch LLM stages are **configuration only**. Unpaywall uses `extra_body.resolve` on a normalized DOI cache miss. Its contact email still comes from a credential. Keep Fetch LLM settings on each public or [stage invocation](#fetch-llm-configuration-migration). URL Fetch options target Web providers only. Agent entries accept only an optional model.
 
 ### Overriding one request
 
-Use one `--options` argument containing a JSON object. These shell examples assume the aliases and capabilities in the sample and the defaults above. The second command can call **all enabled Web Search providers**.
+Pass one JSON object to `--providers` for Search or `--options` for Fetch. These commands assume the named services are enabled. The second can call **all eligible sources**, including academic providers.
 
 ```bash
-asg keyword-search "retrieval" --provider parallel --options '{"objective":"Find benchmark reports","advanced_settings":{"fetch_policy":{"timeout_seconds":8}}}'
-asg keyword-search "retrieval" --options '{"parallel":{"mode":"fast"},"tavily":{"max_results":5}}'
-asg paper-search "retrieval" --provider semantic_scholar --options '{"year":"2024-2025","limit":5}'
-asg llm-search "retrieval" --model gpt-4o-mini --options '{"openai_main":{"temperature":0.2}}'
-asg url-fetch https://example.org/ --options '{"firecrawl":{"parsers":["pdf"]}}'
+asg search --keywords retrieval --providers '{"web:parallel":[{"extra_body":{"objective":"Find benchmark reports","advanced_settings":{"fetch_policy":{"timeout_seconds":8}}}}]}'
+asg search --keywords retrieval --providers '{"web:parallel":[{"extra_body":{"mode":"fast"}}],"web:tavily":[{"extra_body":{"max_results":5}}]}' --include-others
+asg search --keywords retrieval --providers '{"academic:semantic_scholar":[{"extra_body":{"year":"2024-2025","limit":5}}]}'
+asg search --question retrieval --providers '{"llm:openai_main":[{"model":"gpt-4o-mini","extra_body":{"temperature":0.2}}]}'
+asg fetch https://example.org/ --options '{"firecrawl":{"parsers":["pdf"]}}'
 ```
 
 The first command sends Parallel the original query in `search_queries` and adds an `objective`. It changes only `timeout_seconds` within the policy, from 15 to 8. The sibling `max_age_seconds` stays 3600 and `mode` stays `turbo`. Semantic Scholar gets its own year filter and a limit of 5. The next unmodified call uses 20, or 10 without that TOML setting.
 
-For MCP, pass `options` as an object in the tool arguments. For example, the first command becomes a call to `keyword_search` with these arguments.
+For MCP, call `search` with these arguments for the first example.
 
 ```json
 {
-  "query": "retrieval",
-  "provider": "parallel",
-  "options": {
-    "objective": "Find benchmark reports",
-    "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}}
+  "keywords": ["retrieval"],
+  "providers": {
+    "web:parallel": [{"extra_body": {
+      "objective": "Find benchmark reports",
+      "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}}
+    }}]
   }
 }
 ```
 
-The last command uses `url_fetch` with a provider map.
+The last command calls `fetch` with a provider map.
 
 ```json
 {
@@ -688,9 +698,8 @@ The last command uses `url_fetch` with a provider map.
 
 ### Choosing targets and merging fields
 
-- With `--provider parallel` (MCP `"provider": "parallel"`), give Parallel its native object directly or wrap it as `{"parallel":{"mode":"fast"}}`. A top-level key matching the selected alias always means a wrapper. It must be the only key and hold an object. Nest a same-named native field inside that wrapper. Without the matching key, all fields are native.
-- Without a provider selector, **always use an alias map**, even with just one enabled provider or a `--model` filter. Aliases are exact and case-sensitive. A map never selects providers. Unlisted selected providers run with their defaults. Unknown, disabled, unsupported or unselected targets fail before any selected provider runs.
-- An LLM alias override applies independently to every selected Search invocation of that alias, including duplicates. A model filter narrows the set. Both branches of `--scope all` use the merged settings.
+- Search uses the `providers` object to select aliases and specify one or more calls per alias. Each entry starts from a fresh copy of its configured default. Web, academic and LLM entries accept `extra_body`. LLM and Agent entries accept `model` at the entry root.
+- Fetch uses an alias map of native objects. It changes no selection or priority. Unknown, disabled or unsupported targets fail before dispatch.
 - For Baidu Qianfan, put branch-specific fields under `web_search` and `agentic_search`. For Zhihu use `zhihu_search` and `global_search`. These wrappers belong inside the provider's Search object in TOML and requests. Both branches still run.
 - A You.com pool can mix REST and free MCP. Choose fields compatible with **every** eligible member. The same fields go into the REST body or MCP tool arguments on fallback. The RPC envelope and credentials stay under gateway control.
 
@@ -708,11 +717,11 @@ Local validation checks every target before dispatch. The upstream API can still
 
 ### Input limits and privacy
 
-Supply an object or omit options. Each map entry also needs an object. Use nonblank string keys and finite JSON values. TOML dates and times are invalid here. The CLI accepts `--options` once. The gateway rejects duplicate keys where it parses raw JSON or TOML. MCP can only check the object its SDK supplies.
+Use nonblank string keys and finite JSON values. TOML dates and times are invalid here. Supply `--providers` or Fetch `--options` at most once. The gateway rejects duplicate keys where it parses raw JSON or TOML. MCP can only check the object its SDK supplies.
 
 Each native object allows 32 levels of objects and arrays, counting its root as level 1 and excluding any alias map. The encoded daemon request, including options, must fit in 1 MiB before the newline. For HTTPX query parameters use supported non-null scalars. The limit is 65,536 characters for a constructed URL or 65,536 bytes for separately encoded parameters. Static endpoint query bindings are preserved and cannot be overridden. LLM body limits apply separately after merging.
 
-**Keep secrets out of options.** Providers receive accepted fields on actual calls. CLI arguments can appear in shell history and process lists. Use the credential settings for authentication. The gateway suppresses body previews on calls carrying new options. This does not hide normal result content, and separately enabling HTTPX INFO logging can expose query URLs.
+**Keep secrets out of requests.** Providers receive accepted fields. CLI arguments, including model overrides, can appear in shell history and process lists. Use the credential settings for authentication. The gateway suppresses body previews for private overrides. Results remain visible and separately enabled HTTPX INFO logging can expose query URLs.
 
 ### Provider options migration
 
@@ -738,7 +747,7 @@ Use matching versions of the CLI, daemon, MCP server and example configuration. 
 
 ## Commands
 
-For per-request API fields on the four supported commands, see [provider options](#provider-options). See [request filters](#request-scoped-provider-and-model-filters) to restrict Search to a provider or model.
+See [search examples](#unified-search-examples), [provider options](#provider-options) and [Fetch and results](#fetch-and-results) for business commands.
 
 Print the installed CLI package version without configuration or a running daemon:
 
@@ -771,78 +780,78 @@ Check whether the Gateway Unix socket accepts a connection:
 agent-search-gateway status
 ```
 
-Run keyword search:
+### Unified search examples
+
+Review the enabled providers before running these examples. The first search can call **every compatible source**, including paid Web and academic services, LLMs and local Agents. The fourth also keeps other eligible sources. The fifth assumes a configured `main` alias and two available models. Replace the example names with your own.
 
 ```bash
-agent-search-gateway keyword-search "query text"
+asg search --keywords GRPO DAPO --question 'Compare the published evidence on GRPO and DAPO'
+asg search --keywords '"retrieval evaluation"' --providers '{"academic:arxiv":[{}]}'
+asg search --keywords=-literal --providers '{"web:brave":[{}]}'
+asg search --keywords graph sampling --providers '{"web:parallel":[{"extra_body":{"objective":"Find benchmark reports"}}]}' --include-others
+asg search --question 'Which sources compare graph sampling methods?' --providers '{"llm:main":[{"model":"small"},{"model":"large"}]}'
+asg fetch https://example.org/paper --options '{"tavily":{"extract_depth":"basic"}}' 'evaluation method'
 ```
 
-Run direct academic paper search:
+The first search builds one expression, `GRPO DAPO`. Supply one argument for an existing expression such as `'site:example.org "graph sampling"'`. Shell quotes group words, while the inner quotes above survive as literal characters. Each adapter chooses the input it can use. arXiv requires keywords. LLMs and Agents need a question and return generated Web records. For structured papers include an academic source and give it suitable input. A model result can be generated without consulting any source.
+
+The second and third searches each target one service. The fourth calls Parallel once with an objective and keeps the other compatible defaults. The fifth makes two calls under the same alias, in the indicated result order. The final command requests a focused summary. Its options affect Tavily only if Fetch tries that provider.
+
+### Selecting sources
+
+Each line restricts one search. Enable the named capability first. The two Valyu namespaces use independent credentials and budgets.
 
 ```bash
-agent-search-gateway paper-search "research topic"
+agent-search-gateway search --keywords query --providers '{"web:tavily":[{}]}'
+agent-search-gateway search --keywords query --providers '{"web:nimble":[{}]}'
+agent-search-gateway search --keywords query --providers '{"web:context_dev":[{}]}'
+agent-search-gateway search --keywords query --providers '{"web:valyu":[{}]}'
+agent-search-gateway search --keywords query --providers '{"academic:arxiv":[{}]}'
+agent-search-gateway search --keywords query --providers '{"academic:valyu":[{}]}'
+agent-search-gateway search --question prompt --providers '{"llm:openai_main":[{}]}'
+agent-search-gateway search --question prompt --providers '{"llm:openai_main":[{"model":"gpt-5"}]}'
 ```
 
-Run LLM-assisted search. The default scope remains `web`, preserving the pre-academic-search output contract:
+Aliases match exactly, including case. A bare `valyu` targets both registrations when both are enabled. Use qualified names to control spending. `[{}]` requests the configured default once. Every additional entry, even an identical one, requests another invocation. Invalid or overlapping selectors fail before dispatch. Selection does not bypass startup validation, retries or normal OA enrichment. See the [public contract](docs/public-interface.md#search-and-fetch) for input rules and errors.
 
-```bash
-agent-search-gateway llm-search "research prompt"
+### Unified search migration
+
+**Breaking change after v8.0.0.** The old commands, tools, request fields and Search lists are rejected. There is no compatibility mode.
+
+| Previous interface | Replacement |
+|---|---|
+| `keyword-search`, `keyword_search` | Use `search` with the old query as one keyword and name the intended `web:` aliases. |
+| `paper-search`, `paper_search` | Supply `keywords` and select `academic:` aliases. |
+| `llm-search`, `llm_search`, `agent-search`, `agent_search` | Move the prompt to `question` and select `llm:` or `agent:` aliases. |
+| `--scope`, `scope` | Remove this field. Model paper generation is gone. Combine academic sources with Web or model calls to obtain both row types. |
+| `--provider`, Search `--options` and corresponding MCP fields | Use `--providers` or MCP `providers`. Put each native object under that entry’s `extra_body`. Add `--include-others` or `include_others: true` to retain other eligible sources across **all** families. For the old family-only set, list each desired alias explicitly. |
+| `--model` or top-level `model` | List the desired aliases and models explicitly. Entry `model` overrides the configured value for one invocation. Model-only discovery and filtering are gone. |
+| `url-fetch`, `url_fetch` | Use `fetch` with the same URL, optional focus, provider options map and text response. |
+| Per-family JSONL filenames and untagged rows | Read `search-<request_id>.jsonl` and inspect every row’s `type`, even for a single provider. MCP returns the file contents. |
+
+1. Back up `~/.config/agent-search-gateway-cli/config.toml`. Stop MCP clients and the old server and run `asg stop` with the old CLI. Install matching CLI, daemon and MCP versions.
+2. Edit your configuration by hand. Move each `[[search_llm.providers]]` entry to `[llm_providers.<alias>.search]` and each `[[search_agent.providers]]` entry to `[agent_providers.<alias>.search]`. Remove the old lists and their `provider` fields. For repeated aliases deliberately choose **one complete default**. To repeat calls, send an array and specify each difference from that default, including native options. Omitted fields inherit the default, with no deletion syntax.
+3. Keep connection settings and `[[fetch_llm.providers]]` and stage pools unchanged. LLM Search needs a model. Agent Search can omit it. Omitting the entire Search table excludes that alias. Configure Linkup depth for enabled Search even if requests override it. This fragment assumes existing connections named `main` and `helper`. Edit matching tables in place.
+
+```toml
+[web_providers.linkup.extra_body.search]
+depth = "standard"
+
+[llm_providers.main.search]
+model = "small"
+extra_body = { temperature = 0.2 }
+
+[agent_providers.helper.search]
+# The configured harness supplies its own model when omitted.
 ```
 
-Use the paper-only LLM grammar or run web and paper branches concurrently:
-
-```bash
-agent-search-gateway llm-search "research prompt" --scope paper
-agent-search-gateway llm-search "research prompt" --scope all
-```
-
-### Request-scoped provider and model filters
-
-Use `--provider` to select an enabled search provider for one request. `llm-search` also accepts `--model`; either flag can be used alone or together:
-
-```bash
-agent-search-gateway keyword-search "query" --provider tavily
-agent-search-gateway keyword-search "query" --provider nimble
-agent-search-gateway keyword-search "query" --provider context_dev
-agent-search-gateway keyword-search "query" --provider valyu
-agent-search-gateway paper-search "topic" --provider arxiv
-agent-search-gateway paper-search "topic" --provider valyu
-agent-search-gateway llm-search "prompt" --provider openai_main
-agent-search-gateway llm-search "prompt" --model gpt-5
-agent-search-gateway llm-search "prompt" --provider openai_main --model gpt-5
-```
-
-These example provider aliases and models must exist in your enabled search configuration; they are not guaranteed defaults. Selector values are exact and case-sensitive after the CLI trims surrounding whitespace. Each flag takes one name; comma-separated lists, wildcards, and partial matching are not supported.
-
-For keyword and paper search, `--provider` matches the enabled search provider's name, such as `tavily` or `arxiv`. Fetch-only or disabled providers do not match. For LLM search, it matches the configured provider alias in `[[search_llm.providers]]`, not the transport protocol name `openai` or an unrelated `llm_providers` entry.
-
-LLM selection preserves configured order and every matching invocation, including duplicate provider/model pairs:
-
-- Provider only runs all search models configured for that alias.
-- Model only runs that model across every matching search provider alias.
-- Both flags run their intersection: only invocations with that provider and model.
-- No flags run all configured search invocations, as before.
-
-The same selection applies to each LLM scope. With `--scope all`, both branches use the selected invocations:
-
-```bash
-agent-search-gateway llm-search "prompt" --provider openai_main --model gpt-5 --scope paper
-agent-search-gateway llm-search "prompt" --provider openai_main --model gpt-5 --scope all
-```
-
-An explicitly empty or whitespace-only selector is an input error. Unmatched selectors fail before provider work begins and never fall back to unselected backends. When both LLM flags are supplied, the error distinguishes a missing provider, a missing model, both names being absent, and both names existing separately without a matching provider/model pair. A runtime with no search providers retains its existing no-provider error; if every selected execution fails, the existing all-providers-failed error still applies.
-
-Filters affect search fan-out only. Normal paper OA enrichment can still run; keyword Search never invokes the Fetch body stages. `url-fetch`, `start`, `stop`, `doctor`, and `status` do not accept these flags. The daemon still validates and assembles all enabled providers at startup, so selecting one provider does not bypass startup validation for other enabled providers.
-
-Selection lasts for one request; the next command without flags uses the full configured set. After installing a version with these flags, stop and restart an already-running older daemon once to load the new code. Subsequent selector changes do not require restarting.
-
-For a smoke test, start the daemon with `--debug` and correlate the result filename's request ID with the search-stage provider/model events. Only the selected search pipelines should execute; legitimate OA enrichment events may name other services. Successful search stdout remains only the absolute result-file path.
+4. Check the earlier [provider options migration](#provider-options-migration) and [Fetch migration](#fetch-llm-configuration-migration) as applicable. Run `asg doctor`, fix reported errors, then run `asg start` in the foreground. Check `asg status` in another terminal and restart MCP. Update scripts and rediscover tools before sending requests. For diagnosis, correlate the file’s eight-hex-character request ID with the daemon's [DEBUG events](#debug-tracing).
 
 ### Fetch LLM configuration migration
 
 Before starting v4.0.0 with an existing configuration, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
 
-The `llm_providers.<alias>` definitions and their ordered `credentials` arrays stay unchanged. In each LLM invocation, `provider` is that exact alias, `model` is required, and `extra_body` is optional with default `{}`. Each invocation is complete: fields are never inherited or merged from a public invocation, another stage, or a Search entry. Preserve the old **resolved** provider, model and complete extra body when migrating; copying only an old stage override can change its meaning.
+The `llm_providers.<alias>` definitions and their ordered `credentials` arrays stay unchanged. In each Fetch LLM invocation, `provider` is that exact alias, `model` is required, and `extra_body` is optional with default `{}`. Each invocation is complete: fields are never inherited or merged from a public invocation, another stage, or a Search entry. Preserve the old **resolved** provider, model and complete extra body when migrating; copying only an old stage override can change its meaning.
 
 Fetch has an ordered public array, `[[fetch_llm.providers]]`, and four independent ordered stage arrays: `[[fetch_llm.judge.providers]]`, `[[fetch_llm.safety.providers]]`, `[[fetch_llm.content_clean.providers]]` and `[[fetch_llm.focus_summary.providers]]`. Selection first considers currently ready stage candidates, then ready unshadowed public candidates. If stage candidates are temporarily limited while a public candidate is ready, the public candidate runs immediately; the scheduler waits only when all remaining candidates are temporarily unavailable. Either pool may be omitted or empty, but each of the four stages must have at least one effective candidate.
 
@@ -906,8 +915,7 @@ provider = "openai_main"
 model = "gpt-4o"
 extra_body = { temperature = 0.2 }
 
-[[search_llm.providers]]
-provider = "openai_main"
+[llm_providers.openai_main.search]
 model = "gpt-4o-mini"
 # extra_body is omitted and resolves to {}, independently of Fetch.
 ```
@@ -953,13 +961,12 @@ provider = "openai_main"
 model = "gpt-4o-mini"
 extra_body = { temperature = 0 }
 
-[[search_llm.providers]]
-provider = "openai_main"
+[llm_providers.openai_main.search]
 model = "gpt-4o-mini"
 # extra_body is omitted and resolves to {}, independently of Fetch.
 ```
 
-Search entries also require explicit `provider` and `model`; omitted `extra_body` resolves to `{}`, as both examples demonstrate. Search does not inherit Fetch values or use Fetch failover. Its configured order, duplicate invocations, concurrent fan-out, request filters and partial-success behavior stay unchanged. An omitted Search configuration or `[search_llm]` with `providers = []` is legal and retains the existing no-search-provider behavior.
+For old Search lists, also follow the [unified search migration](#unified-search-migration).
 
 Remove the `global_default_llm` table itself, including an empty table. Its presence is rejected, as are direct `provider`, `model` or `extra_body` fields on `fetch_llm` or any of its four stage tables, including mixed old/new configurations and empty values (or `None` in programmatically supplied configuration). Startup and Doctor diagnostics point to this migration section. They do not print credentials or complete extra-body values and never rewrite your configuration automatically. All referenced aliases and their credentials must pass the existing resolver validation; this does not broaden validation of unreferenced aliases. Agent invocation `model` remains optional and still uses the Harness default when omitted.
 
@@ -976,23 +983,17 @@ max_concurrency = 1
 timeout_seconds = 300
 pass_env = []
 
-[[search_agent.providers]]
-provider = "antigravity_main"
+[agent_providers.antigravity_main.search]
 # Omit model to use the Harness default.
 # model = "MODEL"
 ```
 
 ```bash
-agent-search-gateway agent-search "Find sources about agent evaluation"
-agent-search-gateway agent-search "Find papers about agent evaluation" --scope paper
-agent-search-gateway agent-search "Find sources and papers about agent evaluation" --scope all
+agent-search-gateway search --question "Find sources about agent evaluation" --providers '{"agent:antigravity_main":[{}]}'
 ```
 
-The default scope is `web`. Each invocation starts a fresh Agent process.
-`--provider` selects an exact configured alias; `--model` only filters explicitly
-configured model entries. It does not override or discover the Harness default.
-Search results are written to `agent-<request_id>.jsonl`; stdout contains only
-the absolute result path. Agent and LLM search configuration are independent.
+Each entry starts a fresh Agent process. Its generated Web rows go into the same
+typed result file as other Search results. Agent and LLM search settings are independent.
 
 
 ### Agent configuration and selection
@@ -1010,14 +1011,13 @@ LLM provider aliases, even when their names match.
 | `min_interval_seconds` | Optional positive number, no default limit | Minimum time between CLI spawns |
 | `timeout_seconds` | Number, `300` | Representable finite positive number; no Gateway-imposed upper bound |
 | `pass_env` | Array of strings, `[]` | Additional environment-variable names, never values |
-| Invocation `provider` | Required string | Exact key in `agent_providers` |
-| Invocation `model` | Optional string | If present, nonempty; omission delegates to the Harness default |
+| `[agent_providers.<alias>.search]` | Optional table | Presence enables this alias for Search |
+| `search.model` | Optional string | A nonblank model slug, otherwise omit for the Harness default |
 
 Each of the four `fetch_llm` stages (judge, safety, content_clean, focus_summary)
 requires at least one invocation in its stage pool or the shared public pool.
-`search_llm` and `search_agent` are independently optional. Omit `search_agent`, or
-replace its entries with `[search_agent]` and `providers = []`, to disable Agent
-search. An Agent-only search setup still needs valid fetch LLM configuration.
+Omit `[agent_providers.<alias>.search]` to disable Search for that Agent.
+An Agent-only search setup still needs valid Fetch LLM configuration.
 
 Install, authenticate, and choose a saved default model in Antigravity before use.
 The gateway does not install it, log in, or discover models. An Agent invocation
@@ -1025,48 +1025,36 @@ with an omitted model uses the Harness default. `doctor` validates Agent configu
 checking executable availability, authentication, or model access.
 
 To pin a model, obtain its exact slug from your installed version's `agy models`
-and set `model` on the same invocation. For example, after configuring
-`model = "MODEL"` (replace `MODEL` with an available slug), select it with:
+and set `model` in the Search table. To override it for one call, replace
+`MODEL` with an available slug in this example.
 
 ```bash
-agent-search-gateway agent-search "Find sources about agent evaluation" --provider antigravity_main --model MODEL
+agent-search-gateway search --question "Find sources about agent evaluation" --providers '{"agent:antigravity_main":[{"model":"MODEL"}]}'
 ```
 
-Gateway selectors are exact and case-sensitive after CLI whitespace trimming.
-Provider-only selection retains both default and pinned entries for that alias;
-model-only selection matches pinned entries across aliases; both flags select their
-intersection. A default entry never matches an explicit model selector, even when
-the Harness currently uses that model. No match fails before any Agent starts.
-Every matching entry executes independently, including duplicates, in configured
-result order. A later request without selectors uses the full configuration.
+The override is a single validated model argument. A request cannot change the executable,
+flags, environment or authentication. An unknown alias fails before any Agent starts.
+Duplicate entries run independently and share the configured limits.
 
 ### Agent results and execution limits
 
-Web rows keep exactly `url` and `abstract`. Paper rows use the existing paper schema,
-with `agent:<alias>` in `sources` and source-specific citation counts. Academic
-provider metadata retains precedence over generated Agent and LLM metadata.
-`--scope all` emits Web rows first with `"type":"web"`, then paper rows with
-`"type":"paper"`. It schedules separate fresh calls for both branches; a quota of
-one makes them queue. Each call has its own temporary working directory and does
-not resume a previous conversation.
-
-A successful branch may return no admissible rows and still create an empty file.
-Individual invocation or branch failures do not discard successful siblings.
-If all selected invocations or both branches fail, no result file is created.
-Paper results add landing URLs to the shared store. Pass a PDF URL directly to `url-fetch` to attempt extraction.
+Each Agent process uses a private temporary working directory and starts a new
+conversation. Multiple calls can queue behind the same quota. A successful empty
+response counts toward partial success. If every invocation fails, Search writes
+no file. Use academic providers for paper metadata.
 
 | Budget | Limit |
 |---|---|
 | Harness print timeout | Configured `timeout_seconds`, explicitly passed to agy on every call |
 | Python process deadline | Print timeout plus 5 seconds, starting after quota acquisition |
 | Process termination | SIGTERM to the process group, then SIGKILL after up to 2 seconds |
-| Whole Agent workflow | No fixed Gateway deadline; quota queues, separate scope calls, and paper OA enrichment add to total time |
-| Business CLI response wait | No fixed default deadline for keyword-search, paper-search, llm-search, agent-search or url-fetch; interruption or disconnection ends the client wait |
+| Whole Agent workflow | No fixed Gateway deadline; quota queues, repeated calls, and paper OA enrichment add to total time |
+| Business CLI response wait | No fixed default deadline for search or fetch. Interruption or disconnection ends the client wait |
 | Captured output | stdout 4 MiB; stderr 256 KiB; overflow fails without accepting truncated output |
 
 The default single-process timeout remains 300 seconds. A configured Agent deadline
 still ends an overlong call and triggers process cleanup. Quota waiting happens
-before that process deadline begins. Two scope branches and any subsequent OA
+before that process deadline begins. Additional calls and any subsequent OA
 enrichment are separate work, so total workflow duration can exceed a single
 process budget. Provider HTTP timeouts and retry policies also remain in effect.
 
@@ -1107,16 +1095,16 @@ The child environment keeps `PATH`, `HOME`, standard XDG config/cache/data/state
 paths, temporary-directory variables, and locale variables, plus explicitly named
 `pass_env` entries that exist in the daemon environment. It does not copy arbitrary
 gateway credentials. Use `pass_env` only for variables your Harness needs; configuration
-contains names, not secret values. DEBUG events record alias, configured model
-(`null` when omitted), stage, timing, counts and failure classifications. A spawn
-attempt can also record bounded previews of the prepared prompt and captured stdout.
+contains names, not secret values. DEBUG events can record configured models,
+timing, counts and failure classifications. A private model override suppresses
+model details and body previews. For other calls, previews can include the prompt and captured stdout.
 See [DEBUG tracing](#debug-tracing) for the content and redaction rules.
 
 ## Academic paper search
 
-Direct paper discovery queries enabled academic providers concurrently and merges records by DOI, arXiv id, provider-native id, then a conservative bibliographic fallback. The built-in discovery order is arXiv, Semantic Scholar, OpenAlex, dblp, Crossref, CORE, then Valyu. Unpaywall is not a discovery provider; it runs after deduplication and only for DOI-bearing papers.
+Direct paper discovery queries enabled academic providers concurrently and merges records by DOI, arXiv id, provider-native id, then a conservative bibliographic fallback. Enabled searches follow TOML order. The built-in academic registrations are arXiv, Semantic Scholar, OpenAlex, dblp, Crossref, CORE, then Valyu. Unpaywall is not a discovery provider; it runs after deduplication and only for DOI-bearing papers.
 
-**Academic Valyu** supports paper discovery through `paper-search --provider valyu`. Bibliographic fields may be sparse. When Valyu supplies a native ID, the adapter retains it internally as `source_id`. The public paper record gains no Valyu-specific identifier. An opaque ID alone establishes neither that the hit represents a whole paper nor that its ID remains stable across searches. Only an explicit upstream abstract populates `abstract`. The gateway discards descriptions and content excerpts.
+**Academic Valyu** supports paper discovery through `asg search --keywords query --providers '{"academic:valyu":[{}]}'`. Bibliographic fields may be sparse. When Valyu supplies a native ID, the adapter retains it internally as `source_id`. The public paper record gains no Valyu-specific identifier. An opaque ID alone establishes neither that the hit represents a whole paper nor that its ID remains stable across searches. Only an explicit upstream abstract populates `abstract`. The gateway discards descriptions and content excerpts.
 
 **dblp availability warning:** dblp has been observed to trigger bot verification even with infrequent API calls. Reducing request frequency does not guarantee availability. If this affects your searches, you can optionally disable dblp by editing `enabled` in the existing `[academic_providers.dblp]` table (do not append a duplicate table):
 
@@ -1199,33 +1187,34 @@ arXiv and dblp require no credentials. Semantic Scholar may set `api_key_env`; o
 
 **OpenAlex migration.** Enabled OpenAlex now requires an API key. In your existing credential entry add the environment-variable name shown above, then supply that variable from your credential store to the daemon and restart it. Alternatively, set `enabled = false` to skip OpenAlex. An optional contact email cannot satisfy the key requirement. The gateway sends the key as a Bearer credential and never falls back to anonymous access. For an offline configuration check, a dummy value such as `OPENALEX_API_KEY=example-for-doctor-only` can satisfy the presence check. Live calls require a valid key. This is a gateway requirement even though OpenAlex still permits some basic anonymous queries.
 
-`paper-search` writes `paper-<request-id>.jsonl`. Each row uses the paper schema directly and has no `type` discriminator. Fields are `title`, `authors`, `abstract`, `identifiers`, `published_date`, `updated_date`, `url`, `pdf_url`, `venue`, `topics`, `citation_counts`, `is_open_access`, `oa_status`, `license`, and `sources`. `identifiers` contains `doi`, `arxiv_id`, `semantic_scholar_id`, `openalex_id`, `dblp_key`, and `core_id`.
+## Fetch and results
 
-`llm-search --scope paper` writes the same paper rows to `llm-<request-id>.jsonl`. `llm-search --scope all` uses the mixed sink: web rows are emitted first with `"type":"web"`, followed by paper rows with `"type":"paper"`. The `type` field is added only by the mixed writer. Plain `llm-search` remains the legacy web-only path and its JSONL bytes are unchanged.
+A successful CLI search prints only the absolute path to `search-<request_id>.jsonl`. MCP returns the JSONL text. Even single-family searches tag **every row**. For example, the following two rows show a Web record followed by a paper.
 
-Paper landing URLs are admitted to the shared URL store using the academic abstract, or the title when no abstract exists, so a later `url-fetch` may retrieve them. Paper Search returns PDF URLs as metadata and adds only landing URLs to the store. You can pass a `pdf_url` directly to `url-fetch`. Extraction depends on the configured provider and body validation. Unpaywall enrichment never replaces a stronger direct PDF and resolver failures do not discard an already discovered paper.
+```jsonl
+{"type":"web","url":"https://example.org/article","abstract":"A comparison of graph sampling methods."}
+{"type":"paper","title":"Graph sampling","authors":["A. Lee"],"abstract":"We compare three methods.","identifiers":{"doi":"","arxiv_id":"","semantic_scholar_id":"","openalex_id":"","dblp_key":"","core_id":""},"published_date":null,"updated_date":null,"url":"https://example.org/paper","pdf_url":null,"venue":"","topics":[],"citation_counts":{},"is_open_access":null,"oa_status":"","license":"","sources":["dblp"]}
+```
 
-Search commands create result files only after a successful branch has completed and all rows validate. Input/configuration errors, no-provider failures, and all-provider/all-branch failures do not create result files. A successful empty search may create an empty JSONL file.
+Search waits for all scheduled calls. It keeps Web rows in Web, LLM, then Agent order and merges the academic batches once. A matching normalized paper landing URL suppresses the Web row only. The first valid Web abstract and a usable body candidate, even from a later duplicate, remain available to Fetch. Titles, identifiers and PDF URLs do not trigger this suppression.
+
+Paper landing URLs are admitted to the shared URL store using the academic abstract, or the title when no abstract exists, so a later `fetch` may retrieve them. Paper Search returns PDF URLs as metadata and adds only landing URLs to the store. You can pass a `pdf_url` directly to `fetch`. Extraction depends on the configured provider and body validation. Unpaywall enrichment never replaces a stronger direct PDF and resolver failures do not discard an already discovered paper.
+
+A successful batch can be empty. If all accepted batches are empty the file is empty. Invalid input, no eligible calls and complete execution failure produce no file. See [errors](docs/public-interface.md#search-and-fetch).
 
 After a search, pass a result URL and an optional focus to Fetch.
 
 ```bash
-agent-search-gateway url-fetch "https://example.com/article" "pricing details"
+agent-search-gateway fetch "https://example.com/article" "pricing details"
 ```
 
 You can also fetch a known URL directly, even immediately after starting the daemon.
 
 ```bash
-asg url-fetch https://www.iana.org/help/example-domains
+asg fetch https://www.iana.org/help/example-domains
 ```
 
-`keyword-search`, `llm-search --scope web`, and `agent-search --scope web` print the absolute path of a newly created JSONL result file. Each line contains exactly two public fields:
-
-```json
-{"url":"https://example.com/article","abstract":"Short search abstract"}
-```
-
-Successful search files use `keyword-<request_id>.jsonl`, `llm-<request_id>.jsonl`, `paper-<request_id>.jsonl`, or `agent-<request_id>.jsonl`. In DEBUG mode that same eight-hex-character request ID appears on the daemon's internal events, making the result file a direct correlation key for the trace.
+Fetch prints the final text. When no Fetch provider is enabled and a provider is needed, the error is `no_url_fetch_providers`.
 
 The first Fetch of an unknown valid HTTP(S) URL creates an in-memory record and sends the URL to the configured Fetch providers. Each new URL uses memory and may consume both provider and LLM quota. Search can populate metadata or a body candidate ahead of time. If Fetch rejects a candidate supplied by Search, it discards the candidate and tries the Fetch providers. Once Fetch accepts a body, it cleans raw text when needed and checks the final content for safety.
 
@@ -1263,12 +1252,12 @@ DEBUG diagnostics cover Web search and Fetch providers, JSON/XML academic provid
 | HTTP retry and failure | `http_retrying` records another scheduled attempt; `http_failed` marks terminal HTTP failure |
 | LLM protocol and stages | `llm_protocol_attempt_started`, `provider_retrying`, and `llm_protocol_completed` describe protocol work; `llm_stage_*` events describe judge, safety, cleaning, and summary stages |
 | Credential and URL state | `credential_selected`, `credential_fallback`, `credential_exhausted`, `credential_waiting`, `credential_cancelled`, gate events, and `url_state_committed` correlate scheduling and committed transitions |
-| Provider terminal outcome | The owning search, Fetch, or OA pipeline emits one `provider_completed` or `provider_failed` for each invocation and scope; retries and different scopes are separate from that outcome |
+| Provider terminal outcome | The owning Search, Fetch or OA pipeline emits one `provider_completed` or `provider_failed` per invocation, separately from retries |
 | Workflow outcome | The daemon's `workflow_completed` or `workflow_failed` describes the whole command; one provider failure need not fail successful sibling work |
 
-Candidate summaries keep adapter parsing (`phase=adapter`) separate from keyword admission preparation (`phase=staging`). Each phase reports received, accepted, rejected, grouped rejection reasons, and rewritten counts where relevant. Early termination distinguishes processed from unprocessed candidates rather than calling untouched candidates rejected. Unpaywall HTTP 404 is a completed OA lookup with no match, not a provider failure. Agent diagnostics include safe process classifications, exit status, and stdout/stderr byte counts after cleanup.
+Candidate summaries keep adapter parsing (`phase=adapter`) separate from Web admission preparation (`phase=staging`). Each phase reports received, accepted, rejected, grouped rejection reasons, and rewritten counts where relevant. Early termination distinguishes processed from unprocessed candidates rather than calling untouched candidates rejected. Unpaywall HTTP 404 is a completed OA lookup with no match, not a provider failure. Agent diagnostics include safe process classifications, exit status, and stdout/stderr byte counts after cleanup.
 
-Events retain request ID, provider, stage, model, timing, scheduler/quota decisions, and safe URL components. HTTP member operations and gates include namespace, logical provider and zero-based `credential_index` when a member is known; Agent aliases have no HTTP credential index. Target URL path/query/fragment values are filtered before logging: paths may remain, while query and fragment are omitted. URI userinfo is stripped from logged URLs; HTTP transport endpoint fields follow the same rule. Upstream error text is redacted before sanitizing and truncating: code/status/type fields are capped at 128 characters and messages at 512. Message length and truncation metadata can explain omitted detail.
+Events retain request ID, provider, stage, public model metadata, timing, scheduler/quota decisions, and safe URL components. HTTP member operations and gates include namespace, logical provider and zero-based `credential_index` when a member is known; Agent aliases have no HTTP credential index. Target URL path/query/fragment values are filtered before logging: paths may remain, while query and fragment are omitted. URI userinfo is stripped from logged URLs; HTTP transport endpoint fields follow the same rule. Upstream error text is redacted before sanitizing and truncating: code/status/type fields are capped at 128 characters and messages at 512. Message length and truncation metadata can explain omitted detail.
 
 Ordinary mode emits no body previews. In DEBUG mode each actual HTTP send (including each retry) and each Agent spawn attempt produces one `upstream_body_preview` with request and response sides. The response side shows the HTTP body or captured Agent stdout. A missing response has a null preview. A preparation failure or rate wait that prevents the call produces no preview event.
 
@@ -1286,7 +1275,7 @@ Expected provider/retry/semantic failures are logged as concise events without t
 
 ## Public interface and compatibility
 
-The CLI commands, MCP command and tools, documented configuration, stdout contracts, result-file schemas, and runtime paths are the supported interfaces for the current `8.x` line. Python module imports and the local socket wire protocol remain internal implementation details. See [the public interface and compatibility policy](docs/public-interface.md) before building automation against the project.
+The CLI commands, MCP command and tools, documented configuration, stdout contracts, result-file schemas, and runtime paths are the supported interfaces. Python module imports and the local socket wire protocol remain internal implementation details. See [the public interface and compatibility policy](docs/public-interface.md) before building automation against the project.
 
 A static documentation site and generated internal Python reference are built in CI and published from the default branch at the [project documentation address](https://dingxingdi.github.io/agent-search-gateway/).
 
@@ -1375,8 +1364,8 @@ env WEB_SEARCH_RUN_INTEGRATION=1 uv run --extra mcp pytest tests/integration/tes
 
 Avoid running the entire `tests/integration` directory with this opt-in enabled,
 because other live checks can call additional providers. The test starts a private
-daemon with temporary socket and result paths, runs `keyword-search` with
-`--provider langsearch`, and closes its clients and socket on exit. It requests
+daemon with temporary socket and result paths, runs `search` with
+`--providers '{"web:langsearch":[{}]}'`, and closes its clients and socket on exit. It requests
 10 results without page bodies. A pass requires a successful LangSearch HTTP
 request and at least one admitted HTTP(S) URL whose title or snippet supplies
 the abstract. Each returned URL must still need Fetch and have empty body fields.

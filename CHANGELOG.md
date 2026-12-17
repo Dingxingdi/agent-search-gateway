@@ -8,6 +8,10 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking, unreleased.** CLI and MCP now expose `search` and `fetch`. Unfiltered searches can reach more sources. Use `--providers` to limit calls or `include_others` to retain eligible defaults. Every row in `search-<request_id>.jsonl` has a type. Replace `search_llm` and `search_agent` lists with one Search default per alias, preserve `fetch_llm` and configure Linkup depth. Follow the [unified search migration](README.md#unified-search-migration) before restarting matching clients and daemon.
+
 ## [8.0.0] - 2026-12-16
 
 ### Changed

@@ -10,7 +10,8 @@ import pytest
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
 from agent_search_gateway.models import (
     ErrorResponse,
-    KeywordSearchRequest,
+    SearchEntry,
+    SearchRequest,
     SuccessResponse,
     URLFetchRequest,
     URLRecord,
@@ -100,11 +101,11 @@ def _record(runtime: Runtime, url: str = _TARGET) -> URLRecord:
 async def _search_rows(
     paths: RuntimePaths, *options: str, query: str = _QUERY
 ) -> list[dict[str, str]]:
-    path = _successful_path(await _filtering_cli(paths, ["keyword-search", query, *options]))
+    path = _successful_path(await _filtering_cli(paths, ["search", "--keywords", query, *options]))
     assert path.parent == paths.results_dir
     text = path.read_bytes().decode("utf-8")
     rows = [json.loads(line) for line in text.splitlines()]
-    assert all(set(row) == {"url", "abstract"} for row in rows)
+    assert all(set(row) == {"type", "url", "abstract"} for row in rows)
     return rows
 
 
@@ -150,11 +151,13 @@ async def test_selected_search_only_dispatches_deepseek(paths: RuntimePaths) -> 
         },
     )
     async with _gateway(paths, upstream, web=("firecrawl", "deepseek")) as runtime:
-        results = await _search_rows(paths, "--provider", "deepseek", query=f"  {_QUERY} \t")
+        results = await _search_rows(
+            paths, "--providers", '{"web:deepseek":[{}]}', query=f"  {_QUERY} \t"
+        )
         assert results == [
-            {"url": _TARGET, "abstract": _ABSTRACT},
-            {"url": other, "abstract": "Short abstract"},
-            {"url": titled, "abstract": "Title fallback"},
+            {"type": "web", "url": _TARGET, "abstract": _ABSTRACT},
+            {"type": "web", "url": other, "abstract": "Short abstract"},
+            {"type": "web", "url": titled, "abstract": "Title fallback"},
         ]
         assert _routes(calls) == [("POST", _SEARCH)]
         assert json.loads(calls[0].content) == {"query": _QUERY}
@@ -213,10 +216,10 @@ async def test_default_search_preserves_configured_order_and_partial_success(
         successful = [name for name in web if name != failure]
         first_abstract = "DeepSeek shared" if successful[0] == "deepseek" else "Peer shared"
         unique_rows = {
-            "deepseek": {"url": deepseek_url, "abstract": "DeepSeek only"},
-            "firecrawl": {"url": peer_url, "abstract": "Peer only"},
+            "deepseek": {"type": "web", "url": deepseek_url, "abstract": "DeepSeek only"},
+            "firecrawl": {"type": "web", "url": peer_url, "abstract": "Peer only"},
         }
-        expected = [{"url": _TARGET, "abstract": first_abstract}]
+        expected = [{"type": "web", "url": _TARGET, "abstract": first_abstract}]
         expected.extend(unique_rows[name] for name in successful)
         assert results == expected
         for result in expected:
@@ -238,11 +241,11 @@ async def test_metadata_search_then_native_fetch_keeps_markdown_pair(paths: Runt
         replies=_SAFE,
     )
     async with _gateway(paths, upstream, web=("deepseek",)) as runtime:
-        assert await _search_rows(paths) == [{"url": _TARGET, "abstract": _ABSTRACT}]
+        assert await _search_rows(paths) == [{"type": "web", "url": _TARGET, "abstract": _ABSTRACT}]
         assert _record(runtime) == URLRecord(normalize_url(_TARGET), abstract=_ABSTRACT)
         assert _routes(calls) == [("POST", _SEARCH)]
 
-        outcome = await _filtering_cli(paths, ["url-fetch", " HTTPS://ARTICLE.test/page "])
+        outcome = await _filtering_cli(paths, ["fetch", " HTTPS://ARTICLE.test/page "])
         assert outcome == (0, _BODY, "")
         assert _routes(calls) == [
             ("POST", _SEARCH),
@@ -271,7 +274,7 @@ async def test_natural_search_body_is_judged_cleaned_and_cached_without_fetch(
         replies={**_SAFE, "content_clean": _CLEAN},
     )
     async with _gateway(paths, upstream, web=("deepseek",)) as runtime:
-        assert await _search_rows(paths) == [{"url": _TARGET, "abstract": _ABSTRACT}]
+        assert await _search_rows(paths) == [{"type": "web", "url": _TARGET, "abstract": _ABSTRACT}]
         assert _routes(calls) == [("POST", _SEARCH)]
         assert _record(runtime) == URLRecord(
             normalize_url(_TARGET),
@@ -279,7 +282,7 @@ async def test_natural_search_body_is_judged_cleaned_and_cached_without_fetch(
             abstract=_ABSTRACT,
             status=URLStatus.NEED_JUDGE,
         )
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{_CLEAN}\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{_CLEAN}\n", "")
         assert _routes(calls) == [("POST", _SEARCH)] + [("POST", _CHAT)] * 3
         assert _chat_models(calls) == ["judge", "content_clean", "safety"]
         assert json.loads(calls[1].content)["messages"][-1]["content"] == (
@@ -330,7 +333,7 @@ async def test_duplicate_search_keeps_first_natural_pair_and_first_abstract(
         return _completion(request, replies[model])
 
     async with _gateway(paths, httpx.MockTransport(respond), web=("deepseek",)) as runtime:
-        assert await _search_rows(paths) == [{"url": _TARGET, "abstract": _ABSTRACT}]
+        assert await _search_rows(paths) == [{"type": "web", "url": _TARGET, "abstract": _ABSTRACT}]
         admitted = URLRecord(
             normalize_url(_TARGET),
             raw_content=_NATURAL,
@@ -339,11 +342,11 @@ async def test_duplicate_search_keeps_first_natural_pair_and_first_abstract(
         )
         assert _record(runtime) == admitted
         assert await _search_rows(paths, query=updated_query) == [
-            {"url": _TARGET, "abstract": _ABSTRACT}
+            {"type": "web", "url": _TARGET, "abstract": _ABSTRACT}
         ]
         assert _record(runtime) == admitted
 
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, f"{_CLEAN}\n", "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{_CLEAN}\n", "")
         ready = URLRecord(
             normalize_url(_TARGET),
             raw_content=_NATURAL,
@@ -353,7 +356,7 @@ async def test_duplicate_search_keeps_first_natural_pair_and_first_abstract(
         )
         assert _record(runtime) == ready
         assert await _search_rows(paths, query=updated_query) == [
-            {"url": _TARGET, "abstract": _ABSTRACT}
+            {"type": "web", "url": _TARGET, "abstract": _ABSTRACT}
         ]
         assert _record(runtime) == ready
         assert _routes(calls) == [
@@ -402,7 +405,7 @@ async def test_cached_cheap_check_fault_injection_discards_pair_before_native_fe
         return _completion(request, _SAFE[model])
 
     async with _gateway(paths, httpx.MockTransport(respond), web=("deepseek",)) as runtime:
-        assert await _search_rows(paths) == [{"url": _TARGET, "abstract": _ABSTRACT}]
+        assert await _search_rows(paths) == [{"type": "web", "url": _TARGET, "abstract": _ABSTRACT}]
         assert _record(runtime) == URLRecord(
             normalize_url(_TARGET),
             raw_content=_NATURAL,
@@ -410,7 +413,7 @@ async def test_cached_cheap_check_fault_injection_discards_pair_before_native_fe
             status=URLStatus.NEED_JUDGE,
         )
         assert checks == []
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         assert checks == [_NATURAL]
         assert _routes(calls) == [
             ("POST", _SEARCH),
@@ -459,14 +462,14 @@ async def test_natural_judge_rejection_discards_pair_before_native_fetch(
         return _completion(request, '{"ok":true}')
 
     async with _gateway(paths, httpx.MockTransport(respond), web=("deepseek",)) as runtime:
-        assert await _search_rows(paths) == [{"url": _TARGET, "abstract": _ABSTRACT}]
+        assert await _search_rows(paths) == [{"type": "web", "url": _TARGET, "abstract": _ABSTRACT}]
         assert _record(runtime) == URLRecord(
             normalize_url(_TARGET),
             raw_content=_NATURAL,
             abstract=_ABSTRACT,
             status=URLStatus.NEED_JUDGE,
         )
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         assert _routes(calls) == [
             ("POST", _SEARCH),
             ("POST", _CHAT),
@@ -500,10 +503,10 @@ async def test_unusable_natural_body_keeps_metadata_and_requires_fetch(
         replies=_SAFE,
     )
     async with _gateway(paths, upstream, web=("deepseek",)) as runtime:
-        assert await _search_rows(paths) == [{"url": _TARGET, "abstract": _ABSTRACT}]
+        assert await _search_rows(paths) == [{"type": "web", "url": _TARGET, "abstract": _ABSTRACT}]
         assert _record(runtime) == URLRecord(normalize_url(_TARGET), abstract=_ABSTRACT)
         assert _routes(calls) == [("POST", _SEARCH)]
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         assert _routes(calls) == [
             ("POST", _SEARCH),
             ("POST", _FETCH),
@@ -526,7 +529,7 @@ async def test_direct_fetch_creates_record_and_ready_fetch_reuses_it(paths: Runt
     upstream = _transport(calls, {_FETCH: _fetch_response()}, replies=_SAFE)
     async with _gateway(paths, upstream, web=("deepseek",)) as runtime:
         assert runtime.store.get(normalize_url(_TARGET)) is None
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         assert _routes(calls) == [("POST", _FETCH), ("POST", _CHAT), ("POST", _CHAT)]
         assert json.loads(calls[0].content) == {"url": _TARGET}
         assert _chat_models(calls) == ["judge", "safety"]
@@ -538,7 +541,7 @@ async def test_direct_fetch_creates_record_and_ready_fetch_reuses_it(paths: Runt
         )
         assert _record(runtime) == ready
 
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         assert _routes(calls) == [("POST", _FETCH), ("POST", _CHAT), ("POST", _CHAT)]
         assert _record(runtime) == ready
 
@@ -554,7 +557,7 @@ async def test_focus_uses_cached_safe_content_without_replacing_full_body(
         replies={**_SAFE, "focus_summary": focused},
     )
     async with _gateway(paths, upstream, web=("deepseek",)) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         ready = URLRecord(
             normalize_url(_TARGET),
             raw_content=_BODY,
@@ -562,7 +565,7 @@ async def test_focus_uses_cached_safe_content_without_replacing_full_body(
             status=URLStatus.READY,
         )
         assert _record(runtime) == ready
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET, "  main conclusion  "]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET, "  main conclusion  "]) == (
             0,
             f"{focused}\n",
             "",
@@ -578,7 +581,7 @@ async def test_focus_uses_cached_safe_content_without_replacing_full_body(
             f"Focus: main conclusion\n\nPage content:\n{_BODY}"
         )
         assert _record(runtime) == ready
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         assert len(calls) == 4
         assert _record(runtime) == ready
 
@@ -602,8 +605,8 @@ async def test_search_rewrites_absolute_wrapper_and_individually_rejects_bad_wra
     )
     async with _gateway(paths, upstream, web=("deepseek",)) as runtime:
         assert await _search_rows(paths) == [
-            {"url": _TARGET, "abstract": _ABSTRACT},
-            {"url": sibling, "abstract": "Sibling title"},
+            {"type": "web", "url": _TARGET, "abstract": _ABSTRACT},
+            {"type": "web", "url": sibling, "abstract": "Sibling title"},
         ]
         assert _routes(calls) == [("POST", _SEARCH)]
         assert json.loads(calls[0].content) == {"query": _QUERY}
@@ -635,7 +638,9 @@ async def test_search_ordinary_invalid_url_fails_whole_pipeline_but_keeps_peer(
         },
     )
     async with _gateway(paths, upstream, web=("deepseek", "firecrawl")) as runtime:
-        assert await _search_rows(paths) == [{"url": peer, "abstract": "Independent peer result"}]
+        assert await _search_rows(paths) == [
+            {"type": "web", "url": peer, "abstract": "Independent peer result"}
+        ]
         assert sorted(_routes(calls)) == sorted([("POST", _SEARCH), ("POST", _PEER_SEARCH)])
         assert runtime.store.get(normalize_url(_TARGET)) is None
         assert runtime.store.get(normalize_url(later)) is None
@@ -673,8 +678,8 @@ async def test_search_rejects_unencodable_projected_metadata_and_writes_valid_ut
     )
     async with _gateway(paths, upstream, web=("deepseek",)) as runtime:
         assert await _search_rows(paths) == [
-            {"url": _TARGET, "abstract": "有效摘要 résumé"},
-            {"url": sibling, "abstract": "Τίτλος"},
+            {"type": "web", "url": _TARGET, "abstract": "有效摘要 résumé"},
+            {"type": "web", "url": sibling, "abstract": "Τίτλος"},
         ]
         assert _routes(calls) == [("POST", _SEARCH)]
         assert _record(runtime) == URLRecord(normalize_url(_TARGET), abstract="有效摘要 résumé")
@@ -694,14 +699,14 @@ async def test_selection_search_only_does_not_enable_native_fetch(paths: Runtime
         web=("deepseek",),
         web_options={"deepseek": {"enable_fetch": False}},
     ) as runtime:
-        assert await _search_rows(paths, "--provider", "deepseek") == [
-            {"url": _TARGET, "abstract": _ABSTRACT}
+        assert await _search_rows(paths, "--providers", '{"web:deepseek":[{}]}') == [
+            {"type": "web", "url": _TARGET, "abstract": _ABSTRACT}
         ]
         error = ErrorResponse(
             ErrorCode.NO_URL_FETCH_PROVIDERS, "No URL fetch providers are enabled"
         )
         assert await send_request(paths.socket_file, URLFetchRequest(_TARGET, None)) == error
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (1, "", f"{error.message}\n")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (1, "", f"{error.message}\n")
         assert _routes(calls) == [("POST", _SEARCH)]
         assert _record(runtime) == URLRecord(normalize_url(_TARGET), abstract=_ABSTRACT)
 
@@ -715,19 +720,21 @@ async def test_selection_fetch_only_does_not_enable_search(paths: RuntimePaths) 
         web=("deepseek",),
         web_options={"deepseek": {"enable_search": False}},
     ) as runtime:
-        error = ErrorResponse(
-            ErrorCode.NO_KEYWORD_SEARCH_PROVIDERS, "No keyword search providers are enabled"
-        )
+        error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
         assert await _filtering_cli(
-            paths, ["keyword-search", _QUERY, "--provider", "deepseek"]
+            paths, ["search", "--keywords", _QUERY, "--providers", '{"web:deepseek":[{}]}']
         ) == (1, "", f"{error.message}\n")
         assert (
-            await send_request(paths.socket_file, KeywordSearchRequest(_QUERY, "deepseek")) == error
+            await send_request(
+                paths.socket_file,
+                SearchRequest(keywords=(_QUERY,), providers={"web:deepseek": (SearchEntry(),)}),
+            )
+            == error
         )
         assert calls == []
         assert runtime.store.get(normalize_url(_TARGET)) is None
 
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         assert _routes(calls) == [("POST", _FETCH), ("POST", _CHAT), ("POST", _CHAT)]
         assert json.loads(calls[0].content) == {"url": _TARGET}
         assert _chat_models(calls) == ["judge", "safety"]
@@ -747,8 +754,11 @@ async def test_selection_both_disabled_dispatches_neither_stage(paths: RuntimePa
         web=("deepseek",),
         web_options={"deepseek": {"enable_search": False, "enable_fetch": False}},
     ) as runtime:
-        assert await send_request(paths.socket_file, KeywordSearchRequest(_QUERY)) == ErrorResponse(
-            ErrorCode.NO_KEYWORD_SEARCH_PROVIDERS, "No keyword search providers are enabled"
+        assert await send_request(
+            paths.socket_file, SearchRequest(keywords=(_QUERY,))
+        ) == ErrorResponse(
+            ErrorCode.NO_SEARCH_PROVIDERS,
+            "No enabled search provider can use the supplied inputs and selection.",
         )
         assert await send_request(
             paths.socket_file, URLFetchRequest(_TARGET, None)
@@ -772,19 +782,23 @@ async def test_selection_explicit_disabled_deepseek_does_not_query_enabled_peer(
         web=("deepseek", "firecrawl"),
         web_options={"deepseek": {"enable_search": False}},
     ) as runtime:
-        error = ErrorResponse(
-            ErrorCode.BAD_REQUEST, "No enabled keyword-search provider matches 'deepseek'"
-        )
+        error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
         assert await _filtering_cli(
-            paths, ["keyword-search", _QUERY, "--provider", "deepseek"]
+            paths, ["search", "--keywords", _QUERY, "--providers", '{"web:deepseek":[{}]}']
         ) == (1, "", f"{error.message}\n")
         assert (
-            await send_request(paths.socket_file, KeywordSearchRequest(_QUERY, "deepseek")) == error
+            await send_request(
+                paths.socket_file,
+                SearchRequest(keywords=(_QUERY,), providers={"web:deepseek": (SearchEntry(),)}),
+            )
+            == error
         )
         assert calls == []
         assert runtime.store.get(normalize_url(_TARGET)) is None
 
-        assert await _search_rows(paths) == [{"url": _TARGET, "abstract": "Peer abstract"}]
+        assert await _search_rows(paths) == [
+            {"type": "web", "url": _TARGET, "abstract": "Peer abstract"}
+        ]
         assert _routes(calls) == [("POST", _PEER_SEARCH)]
         assert _record(runtime) == URLRecord(normalize_url(_TARGET), abstract="Peer abstract")
 
@@ -799,14 +813,20 @@ async def test_selection_blank_search_input_never_dispatches(
         _transport(calls, {}),
         web=("deepseek", "firecrawl"),
     ) as runtime:
-        error = ErrorResponse(ErrorCode.EMPTY_QUERY, "Query must not be empty")
-        assert await _filtering_cli(paths, ["keyword-search", query, "--provider", "deepseek"]) == (
+        error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search text must be a nonblank UTF-8 string")
+        assert await _filtering_cli(
+            paths, ["search", "--keywords", query, "--providers", '{"web:deepseek":[{}]}']
+        ) == (
             1,
             "",
             f"{error.message}\n",
         )
         assert (
-            await send_request(paths.socket_file, KeywordSearchRequest(query, "deepseek")) == error
+            await send_request(
+                paths.socket_file,
+                SearchRequest(keywords=(query,), providers={"web:deepseek": (SearchEntry(),)}),
+            )
+            == error
         )
         assert calls == []
         assert runtime.store.get(normalize_url(_TARGET)) is None
@@ -822,7 +842,7 @@ async def test_selection_blank_fetch_input_never_dispatches(paths: RuntimePaths,
         web=("deepseek", "firecrawl"),
     ) as runtime:
         error = ErrorResponse(ErrorCode.INVALID_URL, "URL must be a valid HTTP or HTTPS URL")
-        assert await _filtering_cli(paths, ["url-fetch", url]) == (1, "", f"{error.message}\n")
+        assert await _filtering_cli(paths, ["fetch", url]) == (1, "", f"{error.message}\n")
         assert await send_request(paths.socket_file, URLFetchRequest(url, None)) == error
         assert calls == []
         assert runtime.store.get(normalize_url(_TARGET)) is None
@@ -837,16 +857,18 @@ async def test_selection_overlong_deepseek_only_query_fails_before_http(
     query = "x" * 129
     calls: list[httpx.Request] = []
     async with _gateway(paths, _transport(calls, {}), web=("deepseek",)) as runtime:
-        args = ["keyword-search", query]
+        args = ["search", "--keywords", query]
         if selected:
-            args.extend(["--provider", "deepseek"])
-        error = ErrorResponse(
-            ErrorCode.ALL_PROVIDERS_FAILED, "All keyword search provider pipelines failed"
-        )
+            args.extend(["--providers", '{"web:deepseek":[{}]}'])
+        error = ErrorResponse(ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed")
         assert await _filtering_cli(paths, args) == (1, "", f"{error.message}\n")
         assert (
             await send_request(
-                paths.socket_file, KeywordSearchRequest(query, "deepseek" if selected else None)
+                paths.socket_file,
+                SearchRequest(
+                    keywords=(query,),
+                    providers={"web:deepseek": (SearchEntry(),)} if selected else None,
+                ),
             )
             == error
         )
@@ -867,9 +889,9 @@ async def test_selection_overlong_query_leaves_enabled_peer_usable(
         {_PEER_SEARCH: _peer_response({"url": _TARGET, "description": "Peer abstract"})},
     )
     async with _gateway(paths, upstream, web=("deepseek", "firecrawl")) as runtime:
-        options = ["--provider", "firecrawl"] if selected_peer else []
+        options = ["--providers", '{"web:firecrawl":[{}]}'] if selected_peer else []
         assert await _search_rows(paths, *options, query=query) == [
-            {"url": _TARGET, "abstract": "Peer abstract"}
+            {"type": "web", "url": _TARGET, "abstract": "Peer abstract"}
         ]
         assert _routes(calls) == [("POST", _PEER_SEARCH)]
         assert json.loads(calls[0].content) == {
@@ -907,8 +929,8 @@ async def test_search_member_fallback_admits_only_successful_data(
     async with _gateway(
         paths, upstream, web=("deepseek",), web_options=_member_options()
     ) as runtime:
-        assert await _search_rows(paths, "--provider", "deepseek") == [
-            {"url": _TARGET, "abstract": _ABSTRACT}
+        assert await _search_rows(paths, "--providers", '{"web:deepseek":[{}]}') == [
+            {"type": "web", "url": _TARGET, "abstract": _ABSTRACT}
         ]
         assert _routes(calls) == [("POST", _SEARCH), ("POST", _BACKUP_SEARCH)]
         assert [json.loads(request.content) for request in calls] == [{"query": _QUERY}] * 2
@@ -952,7 +974,7 @@ async def test_fetch_member_fallback_precedes_eligible_peer(
         web_options=_member_options(),
         fetch_order=["deepseek", "firecrawl"],
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (0, _BODY, "")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _BODY, "")
         assert _routes(calls) == [
             ("POST", _FETCH),
             ("POST", _BACKUP_FETCH),
@@ -999,13 +1021,13 @@ async def test_successful_search_does_not_rotate_members(paths: RuntimePaths, ou
     ) as runtime:
         expected = (
             [
-                {"url": _TARGET, "abstract": _ABSTRACT},
-                {"url": sibling, "abstract": "Surviving sibling"},
+                {"type": "web", "url": _TARGET, "abstract": _ABSTRACT},
+                {"type": "web", "url": sibling, "abstract": "Surviving sibling"},
             ]
             if outcome == "partial"
             else []
         )
-        assert await _search_rows(paths, "--provider", "deepseek") == expected
+        assert await _search_rows(paths, "--providers", '{"web:deepseek":[{}]}') == expected
         assert _routes(calls) == [("POST", _SEARCH)]
         assert json.loads(calls[0].content) == {"query": _QUERY}
         assert calls[0].headers["authorization"] == "Bearer x"
@@ -1069,7 +1091,7 @@ async def test_fetch_provider_fallback_keeps_url_retryable_until_peer_succeeds(
             "deepseek",
             "firecrawl",
         ]
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
             0,
             f"{accepted_body}\n",
             "",
@@ -1119,7 +1141,7 @@ async def test_fetch_execution_exhaustion_preserves_need_fetch_for_retry(
         web=("firecrawl", "deepseek"),
         fetch_order=["deepseek", "firecrawl"],
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (1, "", f"{error.message}\n")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (1, "", f"{error.message}\n")
         assert _routes(calls) == [("POST", _FETCH), ("POST", _PEER_FETCH)]
         assert _record(runtime) == URLRecord(normalize_url(_TARGET))
 
@@ -1167,7 +1189,7 @@ async def test_fetch_semantic_exhaustion_caches_unavailable(
         web_options=_member_options(),
         fetch_order=["deepseek", "firecrawl"],
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
             0,
             f"{UNAVAILABLE_MESSAGE}\n",
             "",
@@ -1194,7 +1216,7 @@ async def test_fetch_semantic_exhaustion_caches_unavailable(
             UNAVAILABLE_MESSAGE
         )
         for options in ([], ["main conclusion"]):
-            assert await _filtering_cli(paths, ["url-fetch", _TARGET, *options]) == (
+            assert await _filtering_cli(paths, ["fetch", _TARGET, *options]) == (
                 0,
                 f"{UNAVAILABLE_MESSAGE}\n",
                 "",
@@ -1238,7 +1260,7 @@ async def test_judge_failure_stops_member_and_provider_fallback(
         web_options=_member_options(),
         fetch_order=["deepseek", "firecrawl"],
     ) as runtime:
-        assert await _filtering_cli(paths, ["url-fetch", _TARGET]) == (1, "", f"{error.message}\n")
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (1, "", f"{error.message}\n")
         assert _routes(calls) == [("POST", _FETCH), ("POST", _CHAT)]
         assert _record(runtime) == URLRecord(normalize_url(_TARGET))
 

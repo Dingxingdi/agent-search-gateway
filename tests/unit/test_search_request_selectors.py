@@ -1,61 +1,53 @@
 from dataclasses import FrozenInstanceError, fields
+from typing import get_args
 
 import pytest
 
-from agent_search_gateway.models import KeywordSearchRequest, LLMSearchRequest, PaperSearchRequest
+from agent_search_gateway.models import (
+    Request,
+    SearchEntry,
+    SearchRequest,
+    ShutdownRequest,
+    URLFetchRequest,
+)
 
 
-def test_keyword_request_has_optional_provider() -> None:
-    assert [field.name for field in fields(KeywordSearchRequest)] == [
-        "query",
-        "provider",
-        "options",
+def test_socket_request_types_and_public_fields() -> None:
+    assert set(get_args(Request)) == {SearchRequest, URLFetchRequest, ShutdownRequest}
+    assert [field.name for field in fields(SearchRequest)] == [
+        "keywords",
+        "question",
+        "providers",
+        "include_others",
     ]
-    assert KeywordSearchRequest("query").provider is None
-    assert KeywordSearchRequest("query", provider="exa").provider == "exa"
+    assert [field.name for field in fields(SearchEntry)] == ["model", "extra_body"]
+    assert [field.name for field in fields(URLFetchRequest)] == ["url", "focus", "options"]
+    assert SearchRequest(keywords=("query",)).providers is None
 
 
-@pytest.mark.parametrize(
-    ("request_type", "field_names"),
-    [
-        (PaperSearchRequest, ["query", "provider", "options"]),
-        (LLMSearchRequest, ["prompt", "scope", "provider", "model", "options"]),
-    ],
-)
-def test_search_request_selector_fields(
-    request_type: type[PaperSearchRequest] | type[LLMSearchRequest], field_names: list[str]
+@pytest.mark.parametrize("selector", ["web:exa", "academic:arxiv", "llm:chat", "agent:main"])
+def test_request_preserves_provider_selection(selector: str) -> None:
+    providers = {selector: (SearchEntry(),)}
+    request = SearchRequest(question="text", providers=providers)
+    assert request.providers == providers
+    assert request.include_others is None
+
+
+@pytest.mark.parametrize("model", [None, "gpt-5", "  Alias  ", "  "])
+@pytest.mark.parametrize("extra_body", [None, {}, {"key": True}])
+def test_entry_fields_are_independent_and_unnormalized(
+    model: str | None, extra_body: dict[str, object] | None
 ) -> None:
-    assert [field.name for field in fields(request_type)] == field_names
-    assert request_type("text").provider is None
-    assert request_type("text", provider="  Alias  ").provider == "  Alias  "
+    entry = SearchEntry(model=model, extra_body=extra_body)
+    assert (entry.model, entry.extra_body) == (model, extra_body)
 
 
-@pytest.mark.parametrize("provider", [None, "openai_main"])
-@pytest.mark.parametrize("model", [None, "gpt-5"])
-def test_llm_selectors_are_independent(provider: str | None, model: str | None) -> None:
-    request = LLMSearchRequest("prompt", "paper", provider=provider, model=model)
-    assert (request.prompt, request.scope, request.provider, request.model) == (
-        "prompt",
-        "paper",
-        provider,
-        model,
-    )
-
-
-@pytest.mark.parametrize(
-    "request_type", [KeywordSearchRequest, PaperSearchRequest, LLMSearchRequest]
-)
-def test_selectors_remain_frozen_and_slotted(
-    request_type: type[KeywordSearchRequest] | type[PaperSearchRequest] | type[LLMSearchRequest],
-) -> None:
-    request = request_type("text", provider="exa")
+def test_selectors_remain_frozen_and_slotted() -> None:
+    entry = SearchEntry("main")
+    request = SearchRequest(question="text", providers={"llm:main": (entry,)})
     with pytest.raises(FrozenInstanceError):
-        request.provider = "other"  # type: ignore[misc]  # Exercise frozen assignment at runtime.
+        request.providers = None  # type: ignore[misc]  # Exercise frozen assignment at runtime.
+    with pytest.raises(FrozenInstanceError):
+        entry.model = "other"  # type: ignore[misc]  # Exercise frozen assignment at runtime.
     assert not hasattr(request, "__dict__")
-
-
-def test_model_is_not_normalized_by_request() -> None:
-    request = LLMSearchRequest("prompt", model="  ")
-    assert request.model == "  "
-    with pytest.raises(FrozenInstanceError):
-        request.model = "other"  # type: ignore[misc]  # Exercise frozen assignment at runtime.
+    assert not hasattr(entry, "__dict__")

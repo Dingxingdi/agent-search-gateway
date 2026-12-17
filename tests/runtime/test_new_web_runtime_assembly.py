@@ -14,6 +14,7 @@ import pytest
 
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
@@ -105,13 +106,13 @@ def _config(web: dict[str, object]) -> dict[str, object]:
             name: {
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
+                **({"search": {"model": "search"}} if name == "secondary" else {}),
                 "credentials": [
                     {"api_url": f"https://{name}.example.test", "api_key_env": "TEST_LLM"}
                 ],
             }
             for name in ("primary", "secondary")
         },
-        "search_llm": {"providers": [{"provider": "secondary", "model": "search"}]},
         "fetch_llm": {"providers": [{"provider": "primary", "model": "global"}]},
         "retry": {"max_attempts": 1},
     }
@@ -375,7 +376,9 @@ async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
     try:
         async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
             search = tasks.create_task(
-                runtime.search_orchestrator.keyword_search("runtime query", request_id="12345678")
+                runtime.search_orchestrator.search(
+                    SearchRequest(keywords=("runtime query",)), request_id="12345678"
+                )
             )
             await search_entered.wait()
             fetch = tasks.create_task(
@@ -1248,7 +1251,9 @@ async def test_youcom_mcp_search_and_fetch_share_concurrency(
     try:
         async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
             search = tasks.create_task(
-                runtime.search_orchestrator.keyword_search("runtime query", request_id="12345678")
+                runtime.search_orchestrator.search(
+                    SearchRequest(keywords=("runtime query",)), request_id="12345678"
+                )
             )
             await search_entered.wait()
             fetch = tasks.create_task(

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from typing import cast
@@ -9,6 +10,7 @@ from agent_search_gateway import provider_options
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_options import OperationPolicy, OptionError, PreparedOptions
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
@@ -23,8 +25,14 @@ from agent_search_gateway.providers.contracts import (
     WebAdapter,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.search_inputs import (
+    BoundSearch,
+    SearchInputs,
+    prefer_terms,
+    require_terms,
+)
 from agent_search_gateway.rate_limit import SelectionBudget
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
@@ -110,6 +118,67 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
             {"urls": ["https://target.test/"], "extract_depth": "advanced"},
             {"urls": ["https://target.test/"], "extract_depth": "advanced"},
         ]
+    finally:
+        await runtime.aclose()
+
+
+async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_path: Path) -> None:
+    raw = _config()
+    raw["web_providers"] = {
+        "tinyfish": {
+            "enable_search": True,
+            "credentials": [
+                {
+                    "api_key_env": key,
+                    "search_api_url": f"https://{key}.test/search?{query}",
+                    "fetch_api_url": f"https://{key}.test/fetch",
+                }
+                for key, query in (("a", "tenant=a"), ("b", "purp%6Fse="))
+            ],
+        },
+        "deepseek": {
+            "enable_search": True,
+            "credentials": [{"api_key_env": "d", "api_url": "https://d.test"}],
+        },
+    }
+    resolved = resolve_config(raw, build_default_registry(), dict(a="a", b="b", d="d", LLM="llm"))
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"results": []})
+
+    runtime = await Runtime.build(
+        resolved,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        tinyfish, deepseek = runtime.web_search_providers
+        assert isinstance(tinyfish, PooledWebProvider)
+        assert isinstance(deepseek, PooledWebProvider)
+        inputs = SearchInputs("g" * 129, "goal")
+        tiny = tinyfish.prepare_search(inputs, SearchEntry())
+        assert tiny == BoundSearch("g" * 129, PreparedOptions({}, False))
+        with pytest.raises(OptionError, match="Protected"):
+            tinyfish.prepare_search(inputs, SearchEntry(extra_body={"purpose": "override"}))
+        long = deepseek.prepare_search(inputs, SearchEntry())
+        valid = deepseek.prepare_search(SearchInputs("g" * 128, "goal"), SearchEntry())
+        assert valid is not None and long is not None
+        assert requests == []
+        success, failure = await asyncio.gather(
+            tinyfish.search(tiny.query, effective_options=tiny.options),
+            deepseek.search(long.query, effective_options=long.options),
+            return_exceptions=True,
+        )
+        assert success == [] and isinstance(failure, ExecutionFailure)
+        [first] = requests
+        assert first.url.query == b"tenant=a&query=" + b"g" * 129
+        assert await deepseek.search(valid.query, effective_options=valid.options) == []
+        assert await tinyfish.search(tiny.query, effective_options=tiny.options) == []
+        _, second, third = requests
+        assert json.loads(second.content) == {"query": "g" * 128, "ori_question": "goal"}
+        assert third.url.query == b"purp%6Fse=&query=" + b"g" * 129
     finally:
         await runtime.aclose()
 
@@ -204,6 +273,12 @@ async def test_unbound_omission_keeps_legacy_calls_but_rejects_even_empty_target
         with pytest.raises(OptionError):
             provider_options.prepare_selected_options([target], "search", {"legacy": {}})
     assert await facade.search("query") == [KeywordSearchHit("query")]
+    inputs = SearchInputs("terms", "question?")
+    with pytest.raises(OptionError):
+        facade.prepare_search(inputs, SearchEntry(extra_body={}))
+    bound = facade.prepare_search(inputs, SearchEntry())
+    assert bound == BoundSearch("question?", None)
+    assert await facade.search(bound.query) == [KeywordSearchHit("question?")]
 
 
 async def test_reserved_fetch_gives_each_member_an_independent_snapshot() -> None:
@@ -280,6 +355,7 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
             requires_api_key=False,
             supports_optional_api_key=True,
             operation_policies={"search": OperationPolicy(validate_transport=validate)},
+            bind_search=prefer_terms,
             transport_kind=lambda settings, authenticated: "paid" if authenticated else "guest",
         )
     )
@@ -288,6 +364,7 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
         AcademicProviderRegistration(
             "custom",
             make_papers,
+            bind_search=require_terms,
             operation_policies={"search": OperationPolicy(defaults={"limit": 5})},
         )
     )
@@ -323,6 +400,26 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
                 runtime.web_search_providers, "search", {"custom": {"premium": True}}
             )
         assert seen == ["paid", "guest"]
+        search = runtime.web_search_providers[0]
+        paper = runtime.academic_search_providers[0]
+        assert isinstance(search, PooledWebProvider)
+        assert isinstance(paper, PooledAcademicProvider)
+        both = SearchInputs("terms", "question?")
+        question = SearchInputs(None, "question?")
+        seen.clear()
+        with pytest.raises(OptionError):
+            search.prepare_search(both, SearchEntry(extra_body={"premium": True}))
+        assert seen == ["paid", "guest"]
+        assert search.prepare_search(both, SearchEntry()) == BoundSearch(
+            "terms", PreparedOptions({"limit": 4}, True)
+        )
+        assert search.prepare_search(question, SearchEntry()) == BoundSearch(
+            "question?", PreparedOptions({"limit": 4}, True)
+        )
+        assert paper.prepare_search(question, SearchEntry()) is None
+        assert paper.prepare_search(both, SearchEntry()) == BoundSearch(
+            "terms", PreparedOptions({"limit": 5, "format": "text"}, True)
+        )
         assert not any(member.calls for member in members)
         await runtime.web_search_providers[0].search("query")
         await runtime.academic_search_providers[0].search("query")

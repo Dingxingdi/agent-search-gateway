@@ -43,6 +43,7 @@ from tests.support.academic_diagnostics import (
     event_fields,
 )
 from tests.support.http import provider_response
+from tests.support.provider_option_cases import linkup_search_options
 from tests.support.response_decoding import json_decode_calls, wire_decode_counts
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
@@ -261,7 +262,8 @@ async def test_web_search_shares_one_decode(
         adapter = _web_adapter(provider, executor)
         assert isinstance(adapter, KeywordSearchProvider)
         with wire_decode_counts(response) as counts:
-            hits = await adapter.search("graph")
+            options = linkup_search_options() if provider == "linkup" else None
+            hits = await adapter.search("graph", effective_options=options)
 
     assert [hit.title for hit in hits] == titles
     request = response.request

@@ -2,6 +2,7 @@
 
 from .contracts import ProviderCapabilities
 from .registry import ProviderRegistry, WebProviderRegistration
+from .search_inputs import prefer_terms
 from .web.anysearch import AnySearchAdapter
 from .web.apify import ApifyAdapter
 from .web.baiduqianfan import BaiduQianfanAdapter
@@ -77,6 +78,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": LinkupAdapter.search_policy,
                 "fetch": LinkupAdapter.fetch_policy,
             },
+            bind_search=LinkupAdapter.bind_search,
         ),
         WebProviderRegistration(
             "brave",
@@ -101,6 +103,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": TinyFishAdapter.search_policy,
                 "fetch": TinyFishAdapter.fetch_policy,
             },
+            bind_search=TinyFishAdapter.bind_search,
         ),
         WebProviderRegistration(
             "parallel",
@@ -111,6 +114,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": ParallelAdapter.search_policy,
                 "fetch": ParallelAdapter.fetch_policy,
             },
+            bind_search=ParallelAdapter.bind_search,
         ),
         WebProviderRegistration(
             "brightdata",
@@ -218,6 +222,7 @@ def build_default_registry() -> ProviderRegistry:
             ZhihuAdapter,
             frozenset({"api_url"}),
             operation_policies={"search": ZhihuAdapter.search_policy},
+            bind_search=ZhihuAdapter.bind_search,
         ),
         WebProviderRegistration(
             "doubao",
@@ -306,6 +311,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": ValyuAdapter.search_policy,
                 "fetch": ValyuAdapter.fetch_policy,
             },
+            bind_search=prefer_terms,
         ),
         WebProviderRegistration(
             "apify",
@@ -327,6 +333,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": DeepSeekAdapter.search_policy,
                 "fetch": DeepSeekAdapter.fetch_policy,
             },
+            bind_search=DeepSeekAdapter.bind_search,
         ),
     )
     for registration in registrations:

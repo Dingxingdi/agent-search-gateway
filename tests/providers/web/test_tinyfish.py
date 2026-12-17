@@ -5,7 +5,10 @@ import pytest
 
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.provider_options import prepare_options
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
@@ -15,6 +18,49 @@ _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/tinyfish"
 
 def _fixture(name: str) -> object:
     return json.loads((_FIXTURES / name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("terms", "question", "configured", "override", "query", "purpose"),
+    [
+        ("graph", "雪" * 2000, {}, {}, "graph", "%E9%9B%AA" * 2000),
+        ("graph", "雪" * 2001, {}, {}, "graph", None),
+        ("graph", "graph", {}, {}, "graph", None),
+        ("graph", None, {}, {}, "graph", None),
+        (None, "goal?", {}, {}, "goal%3F", None),
+        ("graph", "goal?", {"purpose": "default"}, {}, "graph", "default"),
+        ("graph", "goal?", {"purpose": "default"}, {"purpose": ""}, "graph", ""),
+        ("graph", "goal?", {}, {"purpose": "a +%&"}, "graph", "a+%2B%25%26"),
+    ],
+    ids=["limit", "over", "equal", "terms", "question", "configured", "blank", "explicit"],
+)
+async def test_tinyfish_binds_purpose_only_when_eligible(
+    terms: str | None,
+    question: str | None,
+    configured: dict[str, object],
+    override: dict[str, object],
+    query: str,
+    purpose: str | None,
+) -> None:
+    registration = build_default_registry().require("tinyfish")
+    policy = registration.operation_policies["search"]
+    options = prepare_options(policy, configured, override)
+    bound = registration.bind_search(SearchInputs(terms, question), options, policy)
+    assert bound is not None and bound.options is not None
+    assert bound.options.values == {**configured, **override}
+    executor = RecordingJsonExecutor([{"results": []}])
+    adapter = TinyFishAdapter(
+        name="tinyfish",
+        search_api_url="https://search.test",
+        fetch_api_url="https://fetch.test",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+    assert await adapter.search(bound.query, effective_options=bound.options) == []
+    [request] = executor.requests
+    suffix = "" if purpose is None else f"&purpose={purpose}"
+    assert request.url == f"https://search.test?query={query}{suffix}"
+    assert request.private_options == (purpose is not None)
 
 
 async def test_tinyfish_adapter_uses_separate_search_and_fetch_base_urls() -> None:

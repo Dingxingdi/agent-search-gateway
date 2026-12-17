@@ -1,0 +1,677 @@
+"""Event-controlled upstreams and a fresh offline runtime for four-family Search."""
+
+import asyncio
+import json
+import logging
+import sys
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+
+from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.models import SuccessResponse, URLStatus
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.protocol import parse_response_frame
+from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
+from agent_search_gateway.providers.academic.defaults import (
+    build_default_academic_registry,
+    build_default_oa_resolver_registry,
+)
+from agent_search_gateway.providers.contracts import KeywordSearchHit, ProviderCapabilities
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.search_inputs import (
+    BoundSearch,
+    SearchInputs,
+    prefer_question,
+    require_terms,
+)
+from agent_search_gateway.request_ids import current_request_id
+from agent_search_gateway.runtime import Runtime
+from tests.acceptance.test_gateway_workflows import _running_daemon
+from tests.support.agent_cli import write_fake_cli
+from tests.support.agent_search import web_markdown
+from tests.support.controlled import ControlledProvider
+
+QUESTION = "Which studies evaluate sampling methods for graphs?"
+PAPER = "https://example.org/paper"
+A = b'{"type":"web","url":"https://example.org/a","abstract":"First A"}\n'
+B = b'{"type":"web","url":"https://example.org/b","abstract":"B"}\n'
+C = b'{"type":"web","url":"https://example.org/c","abstract":"C"}\n'
+D = b'{"type":"web","url":"https://example.org/d","abstract":"D"}\n'
+PAPER_ROW = (
+    b'{"type":"paper","title":"Graph sampling","authors":["A. Author"],"abstract":"Academic P",'
+    b'"identifiers":{"doi":"10.1000/shared","arxiv_id":"","semantic_scholar_id":"",'
+    b'"openalex_id":"W2741809807","dblp_key":"","core_id":"123456"},'
+    b'"published_date":null,"updated_date":null,"url":"https://example.org/paper",'
+    b'"pdf_url":"https://example.org/paper.pdf","venue":"Archive","topics":[],'
+    b'"citation_counts":{"core":3},"is_open_access":true,"oa_status":"gold","license":"cc-by",'
+    b'"sources":["openalex","core"]}\n'
+)
+UNION = A + B + C + D + PAPER_ROW
+CALLS = ("first", "late", "openalex", "core", "small", "large", "helper")
+LATE_LAST = ("first", "openalex", "core", "small", "large", "helper", "late")
+
+
+async def cli(home: Path, executable: str, *args: str) -> str:
+    process = await asyncio.create_subprocess_exec(
+        Path(sys.executable).with_name(executable),
+        *args,
+        cwd=home,
+        env={"HOME": str(home)},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await process.communicate()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert (process.returncode, err) == (0, b""), (out, err)
+    assert out.endswith(b"\n")
+    return out[:-1].decode()
+
+
+async def frame(paths: RuntimePaths, command: str, fields: dict[str, object]) -> str:
+    reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+    try:
+        writer.write(json.dumps({"type": command, **fields}).encode() + b"\n")
+        await writer.drain()
+        line = await reader.readline()
+        assert line.endswith(b"\n")
+        response = parse_response_frame(line[:-1])
+        assert isinstance(response, SuccessResponse), response
+        return response.text
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+class _Web:
+    """A single Search branch that can return a whole candidate pair."""
+
+    def __init__(self, *, name: str, http_executor: HttpExecutor) -> None:
+        self.name = name
+        self.http = http_executor
+
+    async def search(self, query: str) -> list[KeywordSearchHit]:
+        rows = await self.http.request_json(
+            "POST", f"https://{self.name}.test/search", stage="search", json_body={"query": query}
+        )
+        assert isinstance(rows, list)
+        return [KeywordSearchHit(**row) for row in rows]
+
+
+def _config(command: Path, slots: int) -> dict[str, object]:
+    def member(**options: object) -> list[dict[str, object]]:
+        return [
+            {
+                "max_concurrency": 1,
+                "rate_limits": [{"requests": 10, "period_seconds": 60}],
+                **options,
+            }
+        ]
+
+    return {
+        "web_providers": {
+            "first": {"enable_search": True, "enable_fetch": False, "credentials": member()},
+            "late": {"enable_search": True, "enable_fetch": False, "credentials": member()},
+            "jina": {
+                "enable_search": False,
+                "enable_fetch": True,
+                "credentials": member(api_url="https://fetch.test"),
+            },
+        },
+        "academic_providers": {
+            name: {
+                "enabled": True,
+                "credentials": member(api_url=f"https://{name}.test", api_key_env="KEY"),
+            }
+            for name in ("openalex", "core")
+        },
+        "oa_resolvers": {
+            "unpaywall": {
+                "enabled": True,
+                "credentials": member(api_url="https://oa.test", contact_email_env="CONTACT"),
+            }
+        },
+        "llm_providers": {
+            "main": {
+                "protocol": "openai",
+                "api_endpoint": "chat_completions",
+                "credentials": member(
+                    api_url="https://main.test", api_key_env="KEY", max_concurrency=slots
+                ),
+                "search": {"model": "configured-default"},
+            }
+        },
+        "fetch_llm": {
+            stage: {"providers": [{"provider": "main", "model": stage}]}
+            for stage in ("judge", "safety", "content_clean", "focus_summary")
+        },
+        "agent_providers": {
+            "helper": {
+                "harness": "antigravity",
+                "command": str(command),
+                "max_concurrency": 1,
+                "timeout_seconds": 20,
+                "search": {"model": "assistant"},
+            }
+        },
+        "retry": {"max_attempts": 1},
+    }
+
+
+class _Events(logging.Handler):
+    """Observe logical completion after parsing, separately from physical sends."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.finished: list[tuple[str, str]] = []
+        self.done = {name: asyncio.Event() for name in CALLS}
+        self.counts: dict[str, Counter[str]] = {
+            key: Counter() for key in ("quota_acquired", "quota_released", "rate_gate_acquired")
+        }
+        self.waiting = asyncio.Event()
+        self.branches: Counter[tuple[str, str, int]] = Counter()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        event = getattr(record, "gateway_event", None)
+        fields = getattr(record, "gateway_fields", {})
+        if event == "search_call_finished":
+            name = fields["alias"]
+            if name == "main":
+                name = ("small", "large")[fields["ordinal"]]
+            self.finished.append((name, fields["outcome"]))
+            self.done[name].set()
+        elif event in self.counts:
+            self.counts[event][fields["provider"]] += 1
+        elif event == "quota_waiting" and fields["provider"] == "main":
+            self.waiting.set()
+        elif event == "provider_started" and "family" in fields:
+            self.branches[(fields["family"], fields["alias"], fields["ordinal"])] += 1
+
+
+class Scenario:
+    def __init__(self, home: Path, slots: int) -> None:
+        self.slots = slots
+        self.landing = PAPER
+        self.fail_oa = False
+        self.accept_large = False
+        self.with_body = True
+        self.home = home
+        self.paths = RuntimePaths.from_home(home)
+        self.runtime: Runtime
+        providers = {"llm:main": [{"model": "small"}, {"model": "large"}]}
+        self.request: dict[str, object] = {
+            "keywords": ["graph", "sampling"],
+            "question": QUESTION,
+            "providers": providers,
+            "include_others": True,
+        }
+        self.argv = [
+            "search",
+            "--keywords",
+            "graph",
+            "sampling",
+            "--question",
+            QUESTION,
+            "--providers",
+            json.dumps(providers),
+            "--include-others",
+        ]
+        self.events = _Events()
+        self.calls = {name: ControlledProvider() for name in CALLS}
+        self.attempts: list[str] = []
+        self.model_arrived = asyncio.Event()
+        self.stages: list[tuple[str, str]] = []
+        self.lookups: list[str] = []
+        self.retrievals: list[str] = []
+        self.agent_argv: list[list[str]] = []
+
+    async def agent(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            self.agent_argv.append(json.loads(await reader.readline()))
+            await self.calls["helper"].run(None)
+            writer.write(b"1")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def upstream(self, request: httpx.Request) -> httpx.Response:
+        name = request.url.host.removesuffix(".test")
+        assert request.url.host == f"{name}.test"
+        if name == "oa":
+            self.lookups.append(request.url.path)
+            assert len(self.events.finished) == 7
+            if self.fail_oa:
+                return httpx.Response(503)
+            location = {
+                "url_for_landing_page": "https://example.org/alternate",
+                "url_for_pdf": "https://example.org/alternate.pdf",
+                "license": "cc-by",
+            }
+            return httpx.Response(
+                200, json={"is_oa": True, "oa_status": "gold", "best_oa_location": location}
+            )
+        if name == "fetch":
+            self.retrievals.append(json.loads(request.content)["url"])
+            return httpx.Response(200, text="Retrieved study")
+        if name == "main":
+            assert request.url.path == "/v1/chat/completions"
+            payload = json.loads(request.content)
+            name = payload["model"]
+            system, user = payload["messages"]
+            if name in ("judge", "safety", "content_clean", "focus_summary"):
+                self.stages.append((name, user["content"]))
+                return _chat('{"ok":true}')
+            assert "## Result" in system["content"] and "## Paper" not in system["content"]
+            assert user == {"role": "user", "content": QUESTION}
+        self.attempts.append(name)
+        if name in ("first", "late"):
+            assert json.loads(request.content) == {"query": QUESTION}
+        elif name == "openalex":
+            assert request.url.params["search"] == "graph sampling"
+        elif name == "core":
+            assert request.url.params["q"] == QUESTION
+        else:
+            assert name in ("small", "large")
+            self.model_arrived.set()
+        await self.calls[name].run(None)
+        if name in ("first", "late"):
+            if name == "first":
+                rows = [
+                    {"url": "https://example.org/a", "snippet": "First A"},
+                    {"url": PAPER, "snippet": "Web P"},
+                ]
+            else:
+                rows = [
+                    {
+                        "url": PAPER,
+                        "snippet": "Later P",
+                        "raw_content": "Raw study",
+                        "content": "Clean study",
+                    },
+                    {"url": "https://example.org/b", "snippet": "B"},
+                ]
+                if not self.with_body:
+                    del rows[0]["raw_content"], rows[0]["content"]
+            return httpx.Response(200, json=rows)
+        if name == "openalex":
+            work = {
+                "id": "https://openalex.org/W2741809807",
+                "title": "Graph sampling",
+                "doi": "10.1000/shared",
+                "abstract_inverted_index": {"Academic": [0], "P": [1]},
+                "primary_location": {
+                    "landing_page_url": self.landing,
+                    "pdf_url": "https://example.org/paper.pdf",
+                },
+            }
+            return httpx.Response(200, json={"results": [work]})
+        if name == "core":
+            core = {
+                "id": 123456,
+                "title": "Graph sampling",
+                "doi": "10.1000/SHARED",
+                "authors": [{"name": "A. Author"}],
+                "repository": {"name": "Archive"},
+                "citationCount": 3,
+            }
+            return httpx.Response(200, json={"results": [core]})
+        if name == "small":
+            return _chat(
+                web_markdown("https://example.org/c", "C")
+                + web_markdown("https://example.org/a", "Later A")
+            )
+        assert name == "large"
+        if self.accept_large:
+            return _chat(web_markdown("https://example.org/e", "E"))
+        return httpx.Response(400, json={"error": {"message": "model rejected"}})
+
+    @property
+    def selected(self) -> tuple[str, ...]:
+        return CALLS if self.request["include_others"] else ("small", "large")
+
+    async def collect(self, search: Coroutine[Any, Any, str], order: tuple[str, ...]) -> str:
+        writer = self.runtime.search_orchestrator._result_writer
+        async with AsyncExitStack() as stack:
+            publish = stack.enter_context(
+                patch.object(writer, "write_mixed_results", wraps=writer.write_mixed_results)
+            )
+            tasks = await stack.enter_async_context(asyncio.TaskGroup())
+            request = tasks.create_task(search)
+            assert Counter(order) == Counter(self.selected)
+            initial = self.selected
+            if self.slots == 1:
+                # Whichever model holds the single slot has to finish before its peer can send.
+                await self.events.waiting.wait()
+                await self.model_arrived.wait()
+                models = ("small", "large")
+                (waiting,) = (n for n in models if not self.calls[n].entered.is_set())
+                initial = tuple(n for n in self.selected if n != waiting)
+                order = tuple(n for n in order if n != waiting) + (waiting,)
+            await asyncio.gather(*(self.calls[name].entered.wait() for name in initial))
+            self.check_attempts(initial)
+            assert not self.events.finished
+            for name in order:
+                await self.calls[name].entered.wait()
+                assert not request.done()
+                publish.assert_not_called()
+                assert not list(self.paths.results_dir.glob("*"))
+                assert not self.runtime.store._records
+                assert not (self.stages or self.lookups or self.retrievals)
+                self.calls[name].release.set()
+                await self.events.done[name].wait()
+                failed = name == "large" and not self.accept_large
+                assert self.events.finished[-1] == (name, "failure" if failed else "success")
+        publish.assert_called_once()
+        assert len(self.events.finished) == len(self.selected)
+        return request.result()
+
+    def check_attempts(self, selected: tuple[str, ...]) -> None:
+        assert Counter(self.attempts) == Counter(n for n in selected if n != "helper")
+        branches = [("llm", "main", 0), ("llm", "main", 1)]
+        if "helper" in selected:
+            branches.extend(
+                [
+                    ("web", "first", 0),
+                    ("web", "late", 0),
+                    ("academic", "openalex", 0),
+                    ("academic", "core", 0),
+                    ("agent", "helper", 0),
+                ]
+            )
+        assert self.events.branches == Counter(branches)
+        if "helper" not in selected:
+            assert not self.agent_argv
+            return
+        (argv,) = self.agent_argv
+        assert argv[argv.index("--model") + 1] == "assistant"
+        assert "## Result" in argv[1] and "## Paper" not in argv[1]
+        assert argv[1].split("[USER]\n")[1] == QUESTION
+
+    def check_cost(self, *, fetched: bool) -> None:
+        self.check_attempts(self.selected)
+        expected = Counter(main=2)
+        if "openalex" in self.selected:
+            assert self.lookups == ["/10.1000/shared"]
+            expected.update(first=1, late=1, openalex=1, core=1, helper=1, unpaywall=1)
+        else:
+            assert not self.lookups
+        if fetched:
+            expected["main"] += 2
+            if not self.with_body:
+                expected["jina"] = 1
+        assert self.retrievals == ([PAPER] if fetched and not self.with_body else [])
+        assert self.events.counts["quota_acquired"] == expected
+        assert self.events.counts["quota_released"] == expected
+        del expected["helper"]
+        assert self.events.counts["rate_gate_acquired"] == expected
+
+    def check_result(self, result: str, expected: bytes, *, mcp: bool = False) -> None:
+        (path,) = self.paths.results_dir.iterdir()
+        assert path.match("search-*.jsonl")
+        assert path.read_bytes() == expected
+        assert result == (expected.decode() if mcp else str(path))
+        self.check_cost(fetched=False)
+        assert self.stages == []
+        records = self.runtime.store._records
+        abstracts = {row["url"]: row["abstract"] for row in map(json.loads, expected.splitlines())}
+        if PAPER in abstracts:
+            abstracts[PAPER] = "Web P"
+        assert {str(url): record.abstract for url, record in records.items()} == abstracts
+        for url, record in records.items():
+            if url == PAPER and self.with_body:
+                assert record.status is URLStatus.NEED_JUDGE
+                assert (record.raw_content, record.content) == ("Raw study", "Clean study")
+            else:
+                assert record.status is URLStatus.NEED_FETCH
+                assert (record.raw_content, record.content) == ("", "")
+
+    async def check_fetch(self, fetch: Callable[[], Awaitable[str]]) -> None:
+        body = "Clean study" if self.with_body else "Retrieved study"
+        for _ in range(2):
+            assert await fetch() == body
+            assert self.stages == [
+                ("judge", "Candidate content:\n" + body),
+                ("safety", "Final content:\n" + body),
+            ]
+            self.check_cost(fetched=True)
+            (paper,) = (r for u, r in self.runtime.store._records.items() if u == PAPER)
+            assert paper.status is URLStatus.READY and paper.content == body
+
+
+def _chat(text: str) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+
+@asynccontextmanager
+async def unified_gateway(home: Path | None = None, *, slots: int = 2) -> AsyncIterator[Scenario]:
+    async with AsyncExitStack() as stack:
+        if home is None:
+            # Leave room for the default gateway socket on systems with a 104-byte limit.
+            home = Path(stack.enter_context(TemporaryDirectory(dir="/tmp")))
+        scenario = Scenario(home, slots)
+        socket = home / "agent.sock"
+        resolved, registry = _settings(home, socket, slots)
+        logger = logging.getLogger("agent_search_gateway")
+        stack.callback(scenario.events.close)
+        stack.callback(logger.setLevel, logger.level)
+        stack.callback(logger.removeHandler, scenario.events)
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(scenario.events)
+        await stack.enter_async_context(asyncio.timeout(25))
+        tasks = await stack.enter_async_context(asyncio.TaskGroup())
+
+        def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            tasks.create_task(scenario.agent(reader, writer))
+
+        await stack.enter_async_context(await asyncio.start_unix_server(accept, socket))
+        scenario.runtime = await Runtime.build(
+            resolved,
+            scenario.paths,
+            registry=registry,
+            http_client_factory=lambda **kw: httpx.AsyncClient(
+                transport=httpx.MockTransport(scenario.upstream), **kw
+            ),
+        )
+        daemon = ForegroundDaemon(scenario.paths, runtime_factory=lambda: scenario.runtime)
+        await stack.enter_async_context(_running_daemon(daemon))
+        assert [p.name for p in scenario.runtime.academic_search_providers] == ["openalex", "core"]
+        try:
+            yield scenario
+        finally:
+            for call in scenario.calls.values():
+                call.release.set()
+
+
+def _settings(home: Path, socket: Path, slots: int) -> tuple[ResolvedConfig, ProviderRegistry]:
+    command = write_fake_cli(
+        home,
+        f"""
+        import socket
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.connect({str(socket)!r})
+            peer.sendall(json.dumps(sys.argv[1:]).encode() + b"\\n")
+            assert peer.recv(1) == b"1"
+        response = {web_markdown("https://example.org/d", "D")!r}
+        print(json.dumps({{"status": "SUCCESS", "response": response}}))
+        """,
+    )
+    registry = build_default_registry()
+    for name in ("first", "late"):
+        registry.register(
+            WebProviderRegistration(
+                name,
+                ProviderCapabilities(search=True, fetch=False),
+                _Web,
+                frozenset(),
+                requires_api_key=False,
+            )
+        )
+    config = resolve_config(
+        _config(command, slots),
+        registry,
+        {"KEY": "offline", "CONTACT": "test@example.org"},
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+    return config, registry
+
+
+def _bind_ochre(
+    inputs: SearchInputs, options: PreparedOptions | None, policy: OperationPolicy | None
+) -> BoundSearch | None:
+    assert options is not None
+    choose = require_terms if options.values["mode"] == "index" else prefer_question
+    return choose(inputs, options, policy)
+
+
+class _Ochre:
+    def __init__(self, *, name: str, http_executor: HttpExecutor, api_url: str) -> None:
+        self.name = name
+        self.http = http_executor
+        self.endpoint = api_url
+
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions
+    ) -> list[KeywordSearchHit]:
+        fields = effective_options.values
+        try:
+            rows = await self.http.request_json(
+                "POST",
+                self.endpoint,
+                stage="search",
+                json_body={"query": query, **fields},
+                private_options=effective_options.private,
+            )
+        except ExecutionFailure:
+            # Mutate the actual member input, after the last same-member HTTP attempt.
+            filters = fields["filters"]
+            assert isinstance(filters, dict)
+            filters["region"] = "corrupted"
+            raise
+        assert isinstance(rows, list)
+        return [KeywordSearchHit(**row) for row in rows]
+
+
+@asynccontextmanager
+async def extension_gateway(
+    home: Path, upstream: Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
+) -> AsyncIterator[Runtime]:
+    registry = build_default_registry()
+    policy = OperationPolicy(
+        defaults={"mode": "flexible", "filters": {"region": "all"}},
+        protected=(("query",),),
+    )
+    registry.register(
+        WebProviderRegistration(
+            "ochre",
+            ProviderCapabilities(True, False),
+            _Ochre,
+            frozenset({"api_url"}),
+            requires_api_key=False,
+            operation_policies={"search": policy},
+            bind_search=_bind_ochre,
+        )
+    )
+    registry.register(
+        WebProviderRegistration(
+            "first", ProviderCapabilities(True, False), _Web, frozenset(), requires_api_key=False
+        )
+    )
+    credentials = [
+        {
+            "api_url": f"https://{member}.test/search",
+            "rate_limits": [{"requests": 20, "period_seconds": 60}],
+        }
+        for member in ("east", "west")
+    ]
+    settings: dict[str, object] = {
+        "web_providers": {
+            "ochre": {"enable_search": True, "credentials": credentials},
+            "first": {"enable_search": True, "credentials": [{}]},
+        },
+        "llm_providers": {
+            "main": {
+                "protocol": "openai",
+                "api_endpoint": "chat_completions",
+                "credentials": [{"api_url": "https://main.test", "api_key_env": "KEY"}],
+            }
+        },
+        "fetch_llm": {
+            stage: {"providers": [{"provider": "main", "model": stage}]}
+            for stage in ("judge", "safety", "content_clean", "focus_summary")
+        },
+        "retry": {"max_attempts": 2, "base_delay_seconds": 0.001},
+    }
+    async with _registered_gateway(home, settings, registry, upstream) as runtime:
+        yield runtime
+
+
+@asynccontextmanager
+async def model_gateway(
+    home: Path, command: Path, upstream: Callable[[httpx.Request], httpx.Response]
+) -> AsyncIterator[Runtime]:
+    settings = _config(command, 2)
+    for group in ("web_providers", "academic_providers", "oa_resolvers"):
+        del settings[group]
+    settings["retry"] = {"max_attempts": 2, "base_delay_seconds": 0.001}
+    async with _registered_gateway(home, settings, build_default_registry(), upstream) as runtime:
+        yield runtime
+
+
+@asynccontextmanager
+async def _registered_gateway(
+    home: Path,
+    settings: dict[str, object],
+    registry: ProviderRegistry,
+    upstream: Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
+) -> AsyncIterator[Runtime]:
+    paths = RuntimePaths.from_home(home)
+    runtime = await Runtime.build(
+        resolve_config(settings, registry, {"KEY": "private-credential"}),
+        paths,
+        registry=registry,
+        http_client_factory=lambda **kw: httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream), **kw
+        ),
+    )
+    async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
+        yield runtime
+
+
+@contextmanager
+def gateway_events() -> Iterator[list[tuple[str | None, str, dict[str, Any]]]]:
+    """Snapshot each structured event while its request context is still active."""
+    events: list[tuple[str | None, str, dict[str, Any]]] = []
+
+    class Observer(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if event := getattr(record, "gateway_event", None):
+                events.append(
+                    (current_request_id(), event, deepcopy(vars(record)["gateway_fields"]))
+                )
+
+    observer = Observer()
+    logger = logging.getLogger("agent_search_gateway")
+    logger.addHandler(observer)
+    try:
+        yield events
+    finally:
+        logger.removeHandler(observer)
+        observer.close()

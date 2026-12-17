@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from collections.abc import Iterator, Mapping
 from io import StringIO
@@ -14,11 +15,10 @@ from agent_search_gateway.doctor import DoctorCheck, DoctorReport, DoctorStatus
 from agent_search_gateway.errors import ConfigFailure, DaemonUnavailable, ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
     ErrorResponse,
-    KeywordSearchRequest,
-    LLMSearchRequest,
-    PaperSearchRequest,
     Request,
     Response,
+    SearchEntry,
+    SearchRequest,
     ShutdownRequest,
     SuccessResponse,
     URLFetchRequest,
@@ -81,11 +81,9 @@ def test_cli_version_flags_exit_before_runtime(
         ["doctor", "--version"],
         ["status", "--version"],
         ["status", "-v"],
-        ["keyword-search", "query", "-v"],
-        ["paper-search", "query", "--version"],
-        ["llm-search", "prompt", "-v"],
-        ["agent-search", "prompt", "--version"],
-        ["url-fetch", "https://example.com", "-v"],
+        ["search", "--keywords", "query", "-v"],
+        ["search", "--question", "question", "--version"],
+        ["fetch", "https://example.com", "-v"],
     ],
 )
 def test_cli_version_does_not_change_required_command_or_child_flags(argv: list[str]) -> None:
@@ -133,88 +131,154 @@ async def _invoke_selector_cli(
     return code, stdout.getvalue(), stderr.getvalue(), calls
 
 
-async def test_options_shorthand_sends_one_canonical_map(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    with pytest.raises(SystemExit) as caught:
-        build_parser().parse_args(["keyword-search", "--help"])
-    assert caught.value.code == 0
-    assert "--options JSON" in capsys.readouterr().out
-
-    argv = ["keyword-search", " retrieval ", "--provider", " parallel "]
-    expected = KeywordSearchRequest(
-        "retrieval", provider="parallel", options={"parallel": {"objective": "Find reports"}}
+async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path: Path) -> None:
+    argv = [
+        "search",
+        "--keywords",
+        " GRPO ",
+        "DAPO",
+        "--question",
+        " Compare their evidence ",
+        "--providers",
+        '{"web:tavily":[{"extra_body":{"max_results":8}}],"academic:arxiv":[{}],'
+        '"llm:main":[{"model":"small"},{"model":"large"}]}',
+        "--include-others",
+    ]
+    expected = SearchRequest(
+        keywords=("GRPO", "DAPO"),
+        question="Compare their evidence",
+        providers={
+            "web:tavily": (SearchEntry(extra_body={"max_results": 8}),),
+            "academic:arxiv": (SearchEntry(),),
+            "llm:main": (SearchEntry(model="small"), SearchEntry(model="large")),
+        },
+        include_others=True,
     )
-    for value in ('{"objective":"Find reports"}', '{"parallel":{"objective":"Find reports"}}'):
-        assert await _invoke_selector_cli(tmp_path, [*argv, "--options", value]) == (
-            0,
-            "/tmp/result.jsonl\n",
-            "",
-            [expected],
-        )
+    assert await _invoke_selector_cli(tmp_path, argv) == (0, "/tmp/result.jsonl\n", "", [expected])
 
 
 @pytest.mark.parametrize(
-    ("argv", "raw", "expected"),
+    ("argv", "expected"),
     [
+        (["--keywords=-literal"], SearchRequest(keywords=("-literal",))),
+        (["--keywords", ' "exact phrase" '], SearchRequest(keywords=('"exact phrase"',))),
+        (["--keywords", " one  expression "], SearchRequest(keywords=("one  expression",))),
+        (["--question", " question "], SearchRequest(question="question")),
         (
-            ["paper-search", " topic ", "--provider", " semantic_scholar "],
-            '{"limit":5}',
-            PaperSearchRequest(
-                "topic", provider="semantic_scholar", options={"semantic_scholar": {"limit": 5}}
+            [
+                "--providers",
+                '{"academic:semantic_scholar":[{"extra_body":{"limit":5}}]}',
+                "--keywords",
+                " topic ",
+            ],
+            SearchRequest(
+                keywords=("topic",),
+                providers={"academic:semantic_scholar": (SearchEntry(extra_body={"limit": 5}),)},
             ),
         ),
         (
-            ["llm-search", " topic ", "--scope", "paper", "--model", " Model "],
-            '{"Main":{"temperature":0.2}}',
-            LLMSearchRequest(
-                "topic", "paper", model="Model", options={"Main": {"temperature": 0.2}}
+            [
+                "--question",
+                " topic ",
+                '--providers={"llm:Main":[{"model":" Model ","extra_body":{"temperature":0.2}}]}',
+            ],
+            SearchRequest(
+                question="topic",
+                providers={
+                    "llm:Main": (SearchEntry(model=" Model ", extra_body={"temperature": 0.2}),)
+                },
             ),
         ),
         (
-            ["llm-search", "topic", "--provider", " Main "],
-            '{"Main":{"Main":{"native":true}}}',
-            LLMSearchRequest(
-                "topic", provider="Main", options={"Main": {"Main": {"native": True}}}
+            [
+                "--question",
+                "topic",
+                '--providers={"llm:Main":[{"extra_body":{"Main":{"native":true}}}]}',
+            ],
+            SearchRequest(
+                question="topic",
+                providers={"llm:Main": (SearchEntry(extra_body={"Main": {"native": True}}),)},
             ),
         ),
         (
-            ["url-fetch", " https://EXAMPLE.com/a ", " focus "],
-            '{"firecrawl":{"parsers":["pdf"]}}',
-            URLFetchRequest(
-                "https://example.com/a", "focus", options={"firecrawl": {"parsers": ["pdf"]}}
+            [
+                "--keywords",
+                "topic",
+                "--providers",
+                '{"web:parallel":[{"extra_body":{"mode":"fast"}}],'
+                '"web:tavily":[{"extra_body":{"max_results":5}}]}',
+            ],
+            SearchRequest(
+                keywords=("topic",),
+                providers={
+                    "web:parallel": (SearchEntry(extra_body={"mode": "fast"}),),
+                    "web:tavily": (SearchEntry(extra_body={"max_results": 5}),),
+                },
             ),
         ),
         (
-            ["keyword-search", "topic"],
-            '{"parallel":{"mode":"fast"},"tavily":{"max_results":5}}',
-            KeywordSearchRequest(
-                "topic", options={"parallel": {"mode": "fast"}, "tavily": {"max_results": 5}}
+            ["--keywords", "topic", '--providers={"web:parallel":[{"extra_body":{}}]}'],
+            SearchRequest(
+                keywords=("topic",), providers={"web:parallel": (SearchEntry(extra_body={}),)}
             ),
         ),
         (
-            ["keyword-search", "topic"],
-            '{"parallel":{}}',
-            KeywordSearchRequest("topic", options={"parallel": {}}),
-        ),
-        (
-            ["keyword-search", "topic", "--provider", "parallel"],
-            '{"settings":{"native":true}}',
-            KeywordSearchRequest(
-                "topic", provider="parallel", options={"parallel": {"settings": {"native": True}}}
+            [
+                "--keywords",
+                "topic",
+                "--providers",
+                '{"web:parallel":[{"extra_body":{"settings":{"native":true}}}]}',
+            ],
+            SearchRequest(
+                keywords=("topic",),
+                providers={
+                    "web:parallel": (SearchEntry(extra_body={"settings": {"native": True}}),)
+                },
             ),
         ),
     ],
-    ids=["paper", "model", "wrapped", "focus", "multiple", "single", "nested"],
+    ids=[
+        "dash",
+        "quotes",
+        "expression",
+        "question",
+        "paper",
+        "model",
+        "wrapped",
+        "multiple",
+        "single",
+        "nested",
+    ],
 )
 async def test_options_preserve_selection_and_positionals(
-    tmp_path: Path, argv: list[str], raw: str, expected: Request
+    tmp_path: Path, argv: list[str], expected: SearchRequest
 ) -> None:
-    assert await _invoke_selector_cli(tmp_path, [*argv, f"--options={raw}"]) == (
+    assert await _invoke_selector_cli(tmp_path, ["search", *argv]) == (
         0,
         "/tmp/result.jsonl\n",
         "",
         [expected],
+    )
+
+
+async def test_fetch_focus_before_options(tmp_path: Path) -> None:
+    assert await _invoke_selector_cli(
+        tmp_path,
+        [
+            "fetch",
+            " https://EXAMPLE.com/a ",
+            " focus ",
+            '--options={"firecrawl":{"parsers":["pdf"]}}',
+        ],
+    ) == (
+        0,
+        "/tmp/result.jsonl\n",
+        "",
+        [
+            URLFetchRequest(
+                "https://example.com/a", "focus", options={"firecrawl": {"parsers": ["pdf"]}}
+            )
+        ],
     )
 
 
@@ -231,7 +295,7 @@ async def test_fetch_options_after_url(
     tmp_path: Path, arguments: list[str], focus: str | None
 ) -> None:
     url = "https://example.com/a"
-    assert await _invoke_selector_cli(tmp_path, ["url-fetch", url, *arguments]) == (
+    assert await _invoke_selector_cli(tmp_path, ["fetch", url, *arguments]) == (
         0,
         "/tmp/result.jsonl\n",
         "",
@@ -242,48 +306,46 @@ async def test_fetch_options_after_url(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["keyword-search", "query", "--options", "{}", "--options=private-marker"],
-        ["llm-search", "prompt", "--options=private-marker", "--options", "{}"],
-        ["url-fetch", "https://example.com", "--options"],
-        ["url-fetch", "https://example.com", "--options={}", "focus", "--options=private-marker"],
-        ["url-fetch", "https://example.com", "--options={}", "focus", "private-marker"],
-        ["paper-search", "query", "--opt=private-marker"],
-        ["keyword-search", "query", "--o", "private-marker"],
-        ["agent-search", "--option", "private-marker", "prompt"],
+        ["search", "--keywords", "q", "--providers", "{}", "--providers=private-marker"],
+        ["search", "--question", "q", "--providers=private-marker", "--providers", "{}"],
+        ["search", "--keywords", "private-marker", "--providers"],
+        ["search", "--question"],
+        ["search", "--keywords"],
+        ["search", "private-marker"],
+        ["search", "--keywords", "q", "--provider", "private-marker"],
+        ["search", "--keywords", "q", "--prov=private-marker"],
+        ["search", "--keywords", "q", "--mod", "private-marker"],
+        ["search", "--keywords", "q", "--scope", "private-marker"],
+        ["search", "--keywords", "q", "--model=private-marker"],
+        ["search", "--question", "q", "--options", "private-marker"],
+        ["search", "--question", "q", "--options=private-marker"],
+        ["search", "--question", "q", "--include-o", "private-marker"],
+        ["search", "--question", "q", "--providers", "{}", "private-marker"],
+        ["fetch", "https://example.com", "--options"],
+        ["fetch", "https://example.com", "--options={}", "focus", "--options=private-marker"],
+        ["fetch", "https://example.com", "--options={}", "focus", "private-marker"],
+        ["fetch", "https://example.com", "--opt=private-marker"],
+        ["fetch", "https://example.com", "--o", "private-marker"],
+        ["fetch", "--option", "private-marker", "url"],
         ["--opt=private-marker", "doctor"],
         ["status", "--options-private-marker"],
         ["stop", "--", "--options", "private-marker"],
-        ["agent-search", "--options", "private-marker", "prompt"],
-        ["agent-search", "prompt", "--options=private-marker"],
         ["start", "--options", "private-marker"],
         ["stop", "--options=private-marker"],
         ["doctor", "--options", "private-marker"],
         ["status", "--options=private-marker"],
-        ["--options", "private-marker", "paper-search", "query"],
-        ["keyword-search", "query", "--options", "{}", "private-marker"],
-        ["llm-search", "q", "--options", "{}", "--scope", "private-marker"],
-    ],
-    ids=[
-        "repeat",
-        "repeat-first-attached",
-        "missing",
-        "fetch-repeat",
-        "fetch-extra",
-        "abbreviation",
-        "shortest-prefix",
-        "agent-prefix",
-        "global-prefix",
-        "malformed-flag",
-        "after-separator",
-        "agent-positional",
-        "agent-attached",
-        "start",
-        "stop",
-        "doctor",
-        "status",
-        "global",
-        "extra",
-        "scope",
+        ["--options", "private-marker", "search", "--keywords", "query"],
+        ["private-marker"],
+        *[
+            [command, "private-marker"]
+            for command in (
+                "keyword-search",
+                "paper-search",
+                "llm-search",
+                "agent-search",
+                "url-fetch",
+            )
+        ],
     ],
 )
 def test_options_usage_is_safe(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
@@ -294,35 +356,6 @@ def test_options_usage_is_safe(argv: list[str], capsys: pytest.CaptureFixture[st
     assert captured.out == ""
     assert "usage:" in captured.err
     assert "private-marker" not in captured.err
-
-
-def test_parser_keeps_legacy_diagnostics_after_rejected_options(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    parser = build_parser()
-    with pytest.raises(SystemExit) as caught:
-        parser.parse_args(["--options", "private-marker", "doctor"])
-    assert caught.value.code == 2
-    assert "private-marker" not in capsys.readouterr().err
-
-    for argv, detail in (
-        (["keyword-search"], "required: query"),
-        (["llm-search", "q", "--scope", "typo"], "invalid choice"),
-        (["status", "--json"], "unrecognized arguments: --json"),
-    ):
-        with pytest.raises(SystemExit) as caught:
-            parser.parse_args(argv)
-        assert caught.value.code == 2
-        assert detail in capsys.readouterr().err
-
-
-def test_parser_keeps_legacy_flag_abbreviations() -> None:
-    parser = build_parser()
-    for command in ("keyword-search", "paper-search"):
-        assert parser.parse_args([command, "q", "--prov", "p"]).provider == "p"
-    args = parser.parse_args(["llm-search", "q", "--prov=p", "--sc", "paper", "--mod", "m"])
-    assert (args.provider, args.scope, args.model) == ("p", "paper", "m")
-    assert parser.parse_args(["keyword-search", "--", "--opt"]).query == "--opt"
 
 
 def test_options_usage_is_safe_from_sys_argv(
@@ -336,19 +369,23 @@ def test_options_usage_is_safe_from_sys_argv(
 
 
 @pytest.mark.parametrize(
-    ("argv", "raw"),
+    "raw",
     [
-        (["keyword-search", "q"], '{"private-marker":'),
-        (["keyword-search", "q"], r'{"a":{"private-marker":0,"\u0070rivate-marker":1}}'),
-        (["keyword-search", "q"], '{"a":{"private-marker":' + "[" * 32 + "]" * 32 + "}}"),
-        (["paper-search", "q"], r'{"a":{"private-marker":"\ud800"}}'),
-        (["paper-search", "q"], "null"),
-        (["url-fetch", "https://example.com"], '["private-marker"]'),
-        (["url-fetch", "https://example.com"], '{"objective":"private-marker"}'),
-        (["llm-search", "q", "--model", "m"], '{"private-marker":1}'),
-        (["llm-search", "q", "--provider", "a"], '{"a":"private-marker"}'),
-        (["llm-search", "q", "--provider", "a"], '{"a":{},"private-marker":{}}'),
-        (["keyword-search", "q", "--provider", "a"], '{"private-marker":1e999}'),
+        '{"private-marker":',
+        r'{"web:a":[{"extra_body":{"private-marker":0,"\u0070rivate-marker":1}}]}',
+        '{"web:a":[{"extra_body":{"private-marker":' + "[" * 32 + "]" * 32 + "}}]}",
+        r'{"academic:a":[{"extra_body":{"private-marker":"\ud800"}}]}',
+        "null",
+        '["private-marker"]',
+        '{"llm:a":{"private-marker":1}}',
+        '{"llm:a":"private-marker"}',
+        '{"llm:a":[{}],"private-marker":{}}',
+        '{"web:a":[{"extra_body":{"private-marker":1e999}}]}',
+        '{"web:a":[{"private-marker":1}]}',
+        '{"web:a":[{"extra_body":null}]}',
+        '{"agent:a":[{"model":null}]}',
+        '{"web:a":[]}',
+        "{}",
     ],
     ids=[
         "syntax",
@@ -357,185 +394,132 @@ def test_options_usage_is_safe_from_sys_argv(
         "surrogate",
         "null",
         "array",
-        "fetch-shorthand",
         "model-shorthand",
         "scalar-wrapper",
         "mixed-wrapper",
         "nonfinite",
+        "entry-shorthand",
+        "null-body",
+        "null-model",
+        "empty-array",
+        "empty-map",
     ],
 )
-async def test_options_rejected_before_socket(tmp_path: Path, argv: list[str], raw: str) -> None:
-    code, stdout, stderr, calls = await _invoke_selector_cli(tmp_path, [*argv, "--options", raw])
+async def test_options_rejected_before_socket(tmp_path: Path, raw: str) -> None:
+    code, stdout, stderr, calls = await _invoke_selector_cli(
+        tmp_path, ["search", "--keywords", "q", "--providers", raw]
+    )
+    assert (code, stdout, calls) == (1, "", [])
+    assert stderr.startswith("Invalid ")
+    assert "private-marker" not in stderr
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '["private-marker"]',
+        '{"objective":"private-marker"}',
+        '{"private-marker":',
+        '{"a":{"private-marker":0,"private-marker":1}}',
+    ],
+)
+async def test_fetch_options_rejected_before_socket(tmp_path: Path, raw: str) -> None:
+    code, stdout, stderr, calls = await _invoke_selector_cli(
+        tmp_path, ["fetch", "https://example.com", "--options", raw]
+    )
     assert (code, stdout, calls) == (1, "", [])
     assert stderr.startswith("Invalid --options: ")
     assert "private-marker" not in stderr
 
 
-@pytest.mark.parametrize("command", ["keyword-search", "paper-search", "llm-search", "url-fetch"])
+@pytest.mark.parametrize("command", ["search", "fetch"])
 def test_options_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    parser = build_parser()
+    assert "{start,stop,doctor,status,search,fetch}" in parser.format_help()
     with pytest.raises(SystemExit) as caught:
-        build_parser().parse_args([command, "--help"])
+        parser.parse_args([command, "--help"])
     assert caught.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
-    assert "--options JSON" in help_text
-    assert '{"alias":{"field":1}}' in help_text
-    assert "does not select providers" in help_text
     assert "secrets" in help_text
-    if command == "url-fetch":
+    if command == "fetch":
+        assert "--options JSON" in help_text
+        assert '{"alias":{"field":1}}' in help_text
+        assert "does not select providers" in help_text
         assert "map only" in help_text
         assert "--provider" not in help_text
     else:
-        assert "--provider" in help_text
-        assert """use '{"field":1}'""" in help_text
-
-
-async def test_keyword_cli_forwards_trimmed_provider(tmp_path: Path) -> None:
-    code, stdout, stderr, calls = await _invoke_selector_cli(
-        tmp_path, ["keyword-search", "query", "--provider", "  exa  "]
-    )
-    assert (code, stdout, stderr) == (0, "/tmp/result.jsonl\n", "")
-    assert calls == [KeywordSearchRequest("query", provider="exa")]
-
-
-@pytest.mark.parametrize("command", ["keyword-search", "paper-search"])
-@pytest.mark.parametrize("provider", [None, "  MixedCase  "])
-async def test_discovery_cli_selector_values(
-    tmp_path: Path, command: str, provider: str | None
-) -> None:
-    argv = [command, "  query  "]
-    if provider is not None:
-        argv += ["--provider", provider]
-    code, _, stderr, calls = await _invoke_selector_cli(tmp_path, argv)
-    request_type = KeywordSearchRequest if command == "keyword-search" else PaperSearchRequest
-    assert code == 0 and stderr == ""
-    assert calls == [
-        request_type("query", provider=provider.strip() if provider is not None else None)
-    ]
-
-
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-@pytest.mark.parametrize("provider", [None, "  OpenAI_Main  "])
-@pytest.mark.parametrize("model", [None, "  Model-Name  "])
-async def test_llm_cli_selector_combinations(
-    tmp_path: Path, scope: str, provider: str | None, model: str | None
-) -> None:
-    argv = ["llm-search", "  prompt  ", "--scope", scope]
-    if provider is not None:
-        argv += ["--provider", provider]
-    if model is not None:
-        argv += ["--model", model]
-    code, _, stderr, calls = await _invoke_selector_cli(tmp_path, argv)
-    assert code == 0 and stderr == ""
-    request = calls[0]
-    assert isinstance(request, LLMSearchRequest)
-    assert (request.prompt, request.scope) == ("prompt", scope)
-    assert request.provider == (provider.strip() if provider is not None else None)
-    assert request.model == (model.strip() if model is not None else None)
+        for flag in ("--keywords", "--question", "--providers JSON", "--include-others"):
+            assert flag in help_text
+        assert "--options" not in help_text
+        assert '{"web:alias":[{}]}' in help_text
 
 
 @pytest.mark.parametrize(
-    ("command", "flag", "message"),
+    ("selector", "model"),
     [
-        ("keyword-search", "--provider", "Provider must not be empty"),
-        ("paper-search", "--provider", "Provider must not be empty"),
-        ("llm-search", "--provider", "Provider must not be empty"),
-        ("llm-search", "--model", "Model must not be empty"),
-        ("agent-search", "--provider", "Provider must not be empty"),
-        ("agent-search", "--model", "Model must not be empty"),
+        ("web:MixedCase", None),
+        ("academic:MixedCase", None),
+        ("llm:OpenAI_Main", None),
+        ("agent:AgY", None),
+        ("llm:OpenAI_Main", "  Model-Name  "),
+        ("agent:AgY", "  Pinned-Model  "),
+        ("llm:OpenAI_Main", "new-model"),
+        ("agent:AgY", "new-model"),
     ],
 )
+async def test_cli_selector_combinations(tmp_path: Path, selector: str, model: str | None) -> None:
+    selection = {selector: [{"model": model} if model else {}]}
+    entry = SearchEntry(model=model)
+    argv = ["search", "--question", "  prompt  ", "--providers", json.dumps(selection)]
+    code, stdout, stderr, calls = await _invoke_selector_cli(tmp_path, argv)
+    assert (code, stdout, stderr) == (0, "/tmp/result.jsonl\n", "")
+    assert calls == [SearchRequest(question="prompt", providers={selector: (entry,)})]
+
+
+@pytest.mark.parametrize("selector", [None, "llm:main", "agent:main"])
 @pytest.mark.parametrize("blank", ["", "   ", "\t"])
 async def test_cli_rejects_blank_selector_before_socket(
-    tmp_path: Path, command: str, flag: str, message: str, blank: str
+    tmp_path: Path, selector: str | None, blank: str
 ) -> None:
-    assert await _invoke_selector_cli(tmp_path, [command, "text", flag, blank]) == (
+    raw = json.dumps({blank: [{}]} if selector is None else {selector: [{"model": blank}]})
+    assert await _invoke_selector_cli(
+        tmp_path, ["search", "--question", "text", "--providers", raw]
+    ) == (
         1,
         "",
-        message + "\n",
+        "Invalid search providers\n",
         [],
     )
 
 
-@pytest.mark.parametrize(
-    "command", ["keyword-search", "paper-search", "llm-search", "agent-search"]
-)
-async def test_empty_query_precedes_empty_selector(tmp_path: Path, command: str) -> None:
-    message = "Prompt" if command in {"llm-search", "agent-search"} else "Query"
-    assert await _invoke_selector_cli(tmp_path, [command, " ", "--provider", " "]) == (
+@pytest.mark.parametrize("flag", ["--keywords", "--question"])
+async def test_empty_query_precedes_empty_selector(tmp_path: Path, flag: str) -> None:
+    assert await _invoke_selector_cli(
+        tmp_path, ["search", flag, " ", "--providers", '{" ":[{}]}']
+    ) == (
         1,
         "",
-        f"{message} must not be empty\n",
+        "Search text must be a nonblank UTF-8 string\n",
         [],
     )
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["url-fetch", "https://example.com", "--provider", "p"],
-        ["url-fetch", "https://example.com", "--model", "m"],
-        ["start", "--provider", "p"],
-        ["start", "--model", "m"],
-        ["stop", "--provider", "p"],
-        ["stop", "--model", "m"],
-        ["doctor", "--provider", "p"],
-        ["doctor", "--model", "m"],
-        ["status", "--provider", "p"],
-        ["status", "--model", "m"],
-        ["keyword-search", "query", "--model", "m"],
-        ["paper-search", "query", "--model", "m"],
-    ],
-)
-def test_selectors_are_not_global_cli_flags(argv: list[str]) -> None:
+@pytest.mark.parametrize("flag", ["--provider", "--model", "--providers", "--include-others"])
+@pytest.mark.parametrize("command", ["start", "stop", "doctor", "status", "fetch"])
+def test_selectors_are_not_global_cli_flags(command: str, flag: str) -> None:
+    argv = [command, "https://example.com"] if command == "fetch" else [command]
     with pytest.raises(SystemExit) as error:
-        build_parser().parse_args(argv)
+        build_parser().parse_args([*argv, flag, "p"])
     assert error.value.code == 2
 
 
-async def test_agent_cli_builds_independent_request(tmp_path: Path) -> None:
-    try:
-        result = await _invoke_selector_cli(tmp_path, ["agent-search", "  topic  "])
-    except SystemExit:
-        pytest.fail("agent-search must be registered in the CLI")
-    from agent_search_gateway.models import AgentSearchRequest
-
-    assert result == (0, "/tmp/result.jsonl\n", "", [AgentSearchRequest("topic")])
-
-
-@pytest.mark.parametrize("scope", ["web", "paper", "all"])
-@pytest.mark.parametrize("provider", [None, "  AgY  "])
-@pytest.mark.parametrize("model", [None, "  Pinned-Model  "])
-async def test_agent_cli_selector_combinations(
-    tmp_path: Path,
-    scope: str,
-    provider: str | None,
-    model: str | None,
-) -> None:
-    from agent_search_gateway.models import AgentSearchRequest
-
-    argv = ["agent-search", "  topic  ", "--scope", scope]
-    if provider is not None:
-        argv += ["--provider", provider]
-    if model is not None:
-        argv += ["--model", model]
-    code, stdout, stderr, calls = await _invoke_selector_cli(tmp_path, argv)
-    assert (code, stdout, stderr) == (0, "/tmp/result.jsonl\n", "")
-    [request] = calls
-    assert isinstance(request, AgentSearchRequest)
-    assert (request.prompt, request.scope) == ("topic", scope)
-    assert request.provider == (provider.strip() if provider is not None else None)
-    assert request.model == (model.strip() if model is not None else None)
-
-
-async def test_agent_cli_reports_daemon_failure_on_stderr(tmp_path: Path) -> None:
+async def test_search_cli_reports_daemon_failure_on_stderr(tmp_path: Path) -> None:
     async def client(path: Path, request: Request) -> Response:
-        return ErrorResponse(
-            ErrorCode.NO_AGENT_SEARCH_PROVIDERS, "No Agent search providers are configured"
-        )
+        return ErrorResponse(ErrorCode.NO_SEARCH_PROVIDERS, "No search providers are configured")
 
     out, err = StringIO(), StringIO()
     code = await run_command(
-        build_parser().parse_args(["agent-search", "q"]),
+        build_parser().parse_args(["search", "--question", "q"]),
         RuntimePaths.from_home(tmp_path),
         client=client,
         stdout=out,
@@ -544,14 +528,8 @@ async def test_agent_cli_reports_daemon_failure_on_stderr(tmp_path: Path) -> Non
     assert (code, out.getvalue(), err.getvalue()) == (
         1,
         "",
-        "No Agent search providers are configured\n",
+        "No search providers are configured\n",
     )
-
-
-def test_agent_cli_rejects_invalid_scope() -> None:
-    with pytest.raises(SystemExit) as caught:
-        build_parser().parse_args(["agent-search", "q", "--scope", "invalid"])
-    assert caught.value.code == 2
 
 
 class _FakeDaemon:
@@ -569,12 +547,10 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
         ["stop"],
         ["doctor"],
         ["status"],
-        ["keyword-search", "query"],
-        ["paper-search", "query"],
-        ["llm-search", "prompt"],
-        ["llm-search", "prompt", "--scope", "paper"],
-        ["url-fetch", "https://example.com"],
-        ["url-fetch", "https://example.com", "focus"],
+        ["search", "--keywords", "query"],
+        ["search", "--question", "prompt"],
+        ["fetch", "https://example.com"],
+        ["fetch", "https://example.com", "focus"],
     ):
         assert parser.parse_args(argv).command == argv[0]
 
@@ -611,22 +587,14 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
         return code, stdout.getvalue(), stderr.getvalue()
 
     before = len(calls)
-    assert await invoke(["keyword-search", "   "]) == (
-        1,
-        "",
-        "Query must not be empty\n",
-    )
-    assert await invoke(["paper-search", "   "]) == (
-        1,
-        "",
-        "Query must not be empty\n",
-    )
-    assert await invoke(["llm-search", "\t "]) == (
-        1,
-        "",
-        "Prompt must not be empty\n",
-    )
-    assert await invoke(["url-fetch", "ftp://example.com"]) == (
+    assert await invoke(["search"]) == (1, "", "Provide keywords or a question\n")
+    for flag in ("--keywords", "--question"):
+        assert await invoke(["search", flag, "   "]) == (
+            1,
+            "",
+            "Search text must be a nonblank UTF-8 string\n",
+        )
+    assert await invoke(["fetch", "ftp://example.com"]) == (
         1,
         "",
         "URL must be a valid HTTP or HTTPS URL\n",
@@ -634,7 +602,7 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
     assert len(calls) == before
 
     missing = True
-    assert await invoke(["keyword-search", "query"]) == (
+    assert await invoke(["search", "--keywords", "query"]) == (
         1,
         "",
         "Start the daemon with: agent-search-gateway start\n",
@@ -643,44 +611,31 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
     missing = False
 
     response = SuccessResponse("/tmp/results.jsonl")
-    assert await invoke(["keyword-search", "  query  "]) == (
+    assert await invoke(["search", "--keywords", "  query  "]) == (
         0,
         "/tmp/results.jsonl\n",
         "",
     )
-    keyword_request = calls[-1]
-    assert isinstance(keyword_request, KeywordSearchRequest)
-    assert keyword_request.query == "query"
+    assert calls[-1] == SearchRequest(keywords=("query",))
 
     response = SuccessResponse("/tmp/papers.jsonl")
-    assert await invoke(["paper-search", "  papers  "]) == (
+    assert await invoke(
+        ["search", "--keywords", "  papers  ", "--providers", '{"academic:arxiv":[{}]}']
+    ) == (
         0,
         "/tmp/papers.jsonl\n",
         "",
     )
-    paper_request = calls[-1]
-    assert isinstance(paper_request, PaperSearchRequest)
-    assert paper_request.query == "papers"
-
-    response = SuccessResponse("llm result")
-    assert await invoke(["llm-search", "  prompt  "]) == (0, "llm result\n", "")
-    llm_request = calls[-1]
-    assert isinstance(llm_request, LLMSearchRequest)
-    assert llm_request.prompt == "prompt"
-    assert llm_request.scope == "web"
-
-    response = SuccessResponse("paper llm result")
-    assert await invoke(["llm-search", "prompt", "--scope", "paper"]) == (
-        0,
-        "paper llm result\n",
-        "",
+    assert calls[-1] == SearchRequest(
+        keywords=("papers",), providers={"academic:arxiv": (SearchEntry(),)}
     )
-    scoped_request = calls[-1]
-    assert isinstance(scoped_request, LLMSearchRequest)
-    assert scoped_request == LLMSearchRequest("prompt", "paper")
+
+    response = SuccessResponse("/tmp/model.jsonl")
+    assert await invoke(["search", "--question", "  prompt  "]) == (0, "/tmp/model.jsonl\n", "")
+    assert calls[-1] == SearchRequest(question="prompt")
 
     response = SuccessResponse("content")
-    assert await invoke(["url-fetch", " https://EXAMPLE.com/a ", "   "]) == (
+    assert await invoke(["fetch", " https://EXAMPLE.com/a ", "   "]) == (
         0,
         "content\n",
         "",
@@ -691,14 +646,14 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
     assert fetch_request.focus is None
 
     response = ErrorResponse(ErrorCode.ALL_PROVIDERS_FAILED, "provider failure")
-    assert await invoke(["keyword-search", "query"]) == (
+    assert await invoke(["search", "--keywords", "query"]) == (
         1,
         "",
         "provider failure\n",
     )
 
     protocol_failure = True
-    assert await invoke(["keyword-search", "query"]) == (
+    assert await invoke(["search", "--keywords", "query"]) == (
         1,
         "",
         "bad local protocol\n",
@@ -736,9 +691,9 @@ def test_start_debug_is_scoped_to_start_parser() -> None:
         ["stop", "--debug"],
         ["doctor", "--debug"],
         ["status", "--debug"],
-        ["keyword-search", "query", "--debug"],
-        ["llm-search", "prompt", "--debug"],
-        ["url-fetch", "https://example.com", "--debug"],
+        ["search", "--keywords", "query", "--debug"],
+        ["search", "--question", "prompt", "--debug"],
+        ["fetch", "https://example.com", "--debug"],
     ):
         with pytest.raises(SystemExit) as caught:
             parser.parse_args(argv)

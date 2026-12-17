@@ -204,15 +204,18 @@ async def test_selected_keyword_search_and_explicit_fetch(
         url = normalize_url(_URL)
         assert runtime.store.get(url) is None
         if fetch_first:
-            assert await _filtering_cli(paths, ["url-fetch", _URL]) == (0, _BODY + "\n", "")
+            assert await _filtering_cli(paths, ["fetch", _URL]) == (0, _BODY + "\n", "")
             direct = runtime.store.get(url)
             assert direct is not None and direct.status is URLStatus.READY and direct.abstract == ""
             assert calls == [fetch_call] and stages == ["judge", "safety"]
         output = _successful_path(
-            await _filtering_cli(paths, ["keyword-search", _QUERY, "--provider", name])
+            await _filtering_cli(
+                paths,
+                ["search", "--keywords", _QUERY, "--providers", json.dumps({f"web:{name}": [{}]})],
+            )
         )
         assert [json.loads(line) for line in output.read_text().splitlines()] == [
-            {"url": _URL, "abstract": "Tidal energy"}
+            {"type": "web", "url": _URL, "abstract": "Tidal energy"}
         ]
         record = runtime.store.get(url)
         assert record is not None and record.abstract == "Tidal energy"
@@ -223,7 +226,7 @@ async def test_selected_keyword_search_and_explicit_fetch(
             assert record.status is URLStatus.NEED_FETCH
             assert record.raw_content == record.content == ""
             assert calls == [search_call] and not stages
-        assert await _filtering_cli(paths, ["url-fetch", _URL, "tides"]) == (
+        assert await _filtering_cli(paths, ["fetch", _URL, "tides"]) == (
             0,
             "Focused article\n",
             "",
@@ -256,8 +259,8 @@ async def test_invalid_extraction_preserves_admitted_metadata(
         return httpx.Response(200, json=_markdown(name, _URL, "  "))
 
     async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
-        _successful_path(await _filtering_cli(paths, ["keyword-search", _QUERY]))
-        code, _, error = await _filtering_cli(paths, ["url-fetch", _URL])
+        _successful_path(await _filtering_cli(paths, ["search", "--keywords", _QUERY]))
+        code, _, error = await _filtering_cli(paths, ["fetch", _URL])
         assert code != 0 and error == "All URL fetch provider pipelines failed\n"
         record = runtime.store.get(normalize_url(_URL))
         assert record is not None and record.status is URLStatus.NEED_FETCH
@@ -265,10 +268,10 @@ async def test_invalid_extraction_preserves_admitted_metadata(
         assert not stages
 
 
-@pytest.mark.parametrize("operation", ["keyword-search", "paper-search"])
+@pytest.mark.parametrize("family", ["web", "academic"])
 @pytest.mark.parametrize("outcome", ["partial", "failure", "empty"])
 async def test_default_fanout_preserves_success_and_failure_contract(
-    tmp_path: Path, operation: str, outcome: str
+    tmp_path: Path, family: str, outcome: str
 ) -> None:
     web: dict[str, object] = {
         name: {"enable_search": True, "credentials": [_member(name)]}
@@ -277,7 +280,7 @@ async def test_default_fanout_preserves_success_and_failure_contract(
     academic: dict[str, object] = {
         name: {"enabled": True, "credentials": [_member(name)]} for name in ("valyu", "core")
     }
-    paper = operation == "paper-search"
+    paper = family == "academic"
     calls: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -290,14 +293,16 @@ async def test_default_fanout_preserves_success_and_failure_contract(
             200, json={"success": True, "results": [item] if outcome == "partial" else []}
         )
 
-    async with _gateway(tmp_path, web, respond, academic=academic) as (paths, _, stages):
-        result = await _filtering_cli(paths, [operation, _QUERY])
+    async with _gateway(
+        tmp_path, {} if paper else web, respond, academic=academic if paper else None
+    ) as (paths, _, stages):
+        result = await _filtering_cli(paths, ["search", "--keywords", _QUERY])
         assert sorted(calls) == sorted(["valyu.test", "core.test" if paper else "nimble.test"])
         assert not stages
         if outcome == "failure":
             code, stdout, stderr = result
             assert code == 1 and stdout == ""
-            assert "provider pipelines failed" in stderr
+            assert stderr == "All search providers failed\n"
             assert not list(paths.results_dir.glob("*.jsonl"))
         else:
             lines = _successful_path(result).read_text().splitlines()
@@ -307,9 +312,10 @@ async def test_default_fanout_preserves_success_and_failure_contract(
                 [record] = [json.loads(line) for line in lines]
                 assert record["url"] == _URL
                 if paper:
+                    assert record["type"] == "paper"
                     assert record["sources"] == ["valyu"]
                 else:
-                    assert record == {"url": _URL, "abstract": "Tidal energy"}
+                    assert record == {"type": "web", "url": _URL, "abstract": "Tidal energy"}
 
 
 async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) -> None:
@@ -340,10 +346,13 @@ async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) ->
     async with _gateway(tmp_path, web, respond, academic=academic) as (paths, runtime, stages):
         assert runtime.oa_resolver is None
         path = _successful_path(
-            await _filtering_cli(paths, ["paper-search", _QUERY, "--provider", "valyu"])
+            await _filtering_cli(
+                paths, ["search", "--keywords", _QUERY, "--providers", '{"academic:valyu":[{}]}']
+            )
         )
         [record] = [json.loads(line) for line in path.read_text().splitlines()]
         assert record["sources"] == ["valyu"] and record["identifiers"]["doi"] == "10.1000/tidal"
+        assert record["type"] == "paper"
         assert "opaque-17" not in path.read_text()
         [request] = requests
         assert str(request.url) == "https://valyu.test/v1/search"
@@ -377,9 +386,11 @@ async def test_invalid_first_extraction_falls_back_and_cleans_raw_body(tmp_path:
 
     async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
         _successful_path(
-            await _filtering_cli(paths, ["keyword-search", _QUERY, "--provider", "valyu"])
+            await _filtering_cli(
+                paths, ["search", "--keywords", _QUERY, "--providers", '{"web:valyu":[{}]}']
+            )
         )
-        assert await _filtering_cli(paths, ["url-fetch", _URL]) == (0, "Clean article\n", "")
+        assert await _filtering_cli(paths, ["fetch", _URL]) == (0, "Clean article\n", "")
         record = runtime.store.get(normalize_url(_URL))
         assert record is not None and record.status is URLStatus.READY
         assert (record.raw_content, record.content) == (_BODY, "Clean article")

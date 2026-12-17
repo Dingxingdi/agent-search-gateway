@@ -5,12 +5,12 @@ import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import pytest
 
-from agent_search_gateway import __version__, provider_options
+from agent_search_gateway import provider_options
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import (
     ResolvedRatePolicy,
@@ -56,69 +56,16 @@ from tests.support.http import (
 from tests.support.logging import structured_test_logger
 from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
 from tests.support.response_decoding import wire_decode_counts
-
-_FIXTURES = Path(__file__).parents[1] / "fixtures/providers"
-_YOU_FREE = "https://api.you.com/mcp/free"
-_YOU_HITS = [
-    KeywordSearchHit(f"https://example.test/{i}", f"Example page {i}", f"Synthetic excerpt {i}.")
-    for i in range(1, 11)
-]
-
-
-def _assert_youcom_rpc(request: httpx.Request, tool: str, arguments: dict[str, object]) -> str:
-    assert request.method == "POST"
-    assert str(request.url) == _YOU_FREE
-    assert request.headers.get_list("content-type") == ["application/json"]
-    assert request.headers.get_list("accept") == ["application/json, text/event-stream"]
-    assert request.headers.get_list("mcp-protocol-version") == ["2026-07-28"]
-    assert request.headers.get_list("mcp-method") == ["tools/call"]
-    assert request.headers.get_list("mcp-name") == [tool]
-    assert not {"authorization", "x-api-key", "cookie", "mcp-session-id"} & request.headers.keys()
-    body = json.loads(request.content, object_pairs_hook=_unique_fields)
-    rpc_id = body["id"]
-    assert isinstance(rpc_id, str) and rpc_id
-    expected = {
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "method": "tools/call",
-        "params": {
-            "name": tool,
-            "arguments": arguments,
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-                "io.modelcontextprotocol/clientInfo": {
-                    "name": "agent-search-gateway",
-                    "version": __version__,
-                },
-            },
-        },
-    }
-    assert json.dumps(body, sort_keys=True) == json.dumps(expected, sort_keys=True)
-    return rpc_id
-
-
-def _youcom_reply(
-    request: httpx.Request, operation: str, wire: str, *, error: bool = False
-) -> httpx.Response:
-    rpc_id = json.loads(request.content)["id"]
-    if error:
-        envelope = {
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "error": {"code": -32602, "message": _REFLECTION},
-        }
-    else:
-        fixture = _FIXTURES / "youcom" / f"mcp_{operation}_structured.json"
-        envelope = json.loads(fixture.read_bytes())
-        envelope["id"] = rpc_id
-    if wire == "sse":
-        return httpx.Response(
-            200,
-            text=f"data: {json.dumps(envelope)}\n\n",
-            headers={"content-type": "text/event-stream"},
-        )
-    return httpx.Response(200, json=envelope)
+from tests.support.search_input_cases import FIXTURES as _FIXTURES
+from tests.support.search_input_cases import REFLECTION as _REFLECTION
+from tests.support.search_input_cases import YOU_FREE as _YOU_FREE
+from tests.support.search_input_cases import YOU_HITS as _YOU_HITS
+from tests.support.search_input_cases import academic_adapter as _academic_adapter
+from tests.support.search_input_cases import assert_request as _assert_request
+from tests.support.search_input_cases import assert_youcom_rpc as _assert_youcom_rpc
+from tests.support.search_input_cases import unique_fields as _unique_fields
+from tests.support.search_input_cases import web_adapter as _web_adapter
+from tests.support.search_input_cases import youcom_reply as _youcom_reply
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
@@ -502,21 +449,6 @@ _ACADEMIC_QUERY_PROVIDERS = ("semantic_scholar", "crossref", "openalex", "core",
 _ACADEMIC_PROVIDERS = (*_ACADEMIC_QUERY_PROVIDERS, "valyu")
 
 
-def _academic_adapter(
-    registration: AcademicProviderRegistration,
-    executor: HttpExecutor | RecordingJsonExecutor,
-    case: OperationCase,
-) -> AcademicSearchProvider:
-    credentials = {}
-    if registration.authentication != "none":
-        credentials["api_key"] = SecretValue("PRIVATE_AUTH")
-    if registration.contact != "none":
-        credentials["contact_email"] = SecretValue("contact@example.test")
-    adapter = registration.factory(executor=executor, api_url=case.api_url, **credentials)
-    assert isinstance(adapter, AcademicSearchProvider)
-    return adapter
-
-
 @pytest.mark.parametrize(
     ("provider", "operation"),
     [
@@ -630,24 +562,6 @@ async def test_academic_options_share_one_decode(
     [diagnostic] = event_fields(caplog.records, "provider_response_diagnostic")
     assert diagnostic["semantic_result"] == "success"
     assert diagnostic["response_kind"] == ("xml" if provider == "dblp" else "object")
-
-
-def _web_adapter(
-    registration: WebProviderRegistration,
-    executor: HttpExecutor | RecordingJsonExecutor,
-    case: OperationCase,
-) -> object:
-    settings: dict[str, object] = {"api_url": case.api_url}
-    if registration.name in {"apify", "tinyfish"}:
-        settings = {
-            "search_api_url": "https://api.example.test/custom-search",
-            "fetch_api_url": "https://api.example.test/custom-fetch",
-        }
-    if registration.name == "brightdata":
-        settings.update(search_zone="search-zone", fetch_zone="fetch-zone")
-    if registration.requires_api_key or registration.name == "youcom":
-        settings["secret"] = SecretValue("PRIVATE_AUTH")
-    return registration.factory(name=registration.name, http_executor=executor, **settings)
 
 
 @pytest.mark.parametrize(
@@ -864,7 +778,6 @@ async def test_private_jina_fetch_retains_json_looking_text(
     assert preview["request_body_preview"] is preview["response_body_preview"] is None
 
 
-_REFLECTION = "private-option-value"
 _OUT_OF_BAND_FIELDS = (
     "webhook",
     "webhook_url",
@@ -940,12 +853,12 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
             gateway = PooledWebProvider(
                 CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
                 policies=registration.operation_policies,
-                extra_body={operation: fields},
+                extra_body={operation: {**case.required_defaults, **fields}},
             )
             await getattr(gateway, operation)(target)
         else:
             policy = registration.operation_policies[operation]
-            options = provider_options.prepare_options(policy, {}, fields)
+            options = provider_options.prepare_options(policy, case.required_defaults, fields)
             await getattr(adapter, operation)(target, effective_options=options)
     [request] = http.requests
     assert request.private_options
@@ -1638,34 +1551,6 @@ def test_synthetic_operation_uses_registration_constraints() -> None:
         provider_options.prepare_options(registered, {}, {"palette": "missing"})
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    assert len(fields) == len(pairs), "duplicate JSON field"
-    return fields
-
-
-def _assert_request(
-    request: httpx.Request, case: OperationCase, expected: dict[str, object]
-) -> None:
-    assert request.method == case.method
-    assert request.url.copy_with(query=None) == "https://api.example.test" + case.path
-    for name, value in case.headers.items():
-        assert request.headers.get_list(name) == [value]
-    if not case.headers or "X-No-Cache" in case.headers:
-        assert "authorization" not in request.headers
-        assert "x-api-key" not in request.headers
-    if case.method == "GET":
-        assert request.content == b""
-        assert request.url.params.multi_items() == list(expected.items())
-        assert request.url.query == urlencode(expected).encode("ascii")
-        return
-    assert not request.url.query
-    assert request.headers["content-type"] == "application/json"
-    actual = json.loads(request.content, object_pairs_hook=_unique_fields)
-    # Python equality alone cannot tell false from zero or an integer from a float.
-    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
-
-
 def _prepare_probe(
     case: OperationCase, policy: provider_options.OperationPolicy, probe: str
 ) -> tuple[provider_options.PreparedOptions, dict[str, object]]:
@@ -1678,7 +1563,9 @@ def _prepare_probe(
         )
         return options, case.override.expected
     assert probe == "synthetic"
-    options = provider_options.prepare_options(policy, {}, case.synthetic.fields)
+    options = provider_options.prepare_options(
+        policy, case.required_defaults, case.synthetic.fields
+    )
     return options, case.synthetic.expected
 
 
@@ -1833,13 +1720,20 @@ async def test_operation_options(
             adapter = _web_adapter(registration, executor, case)
         invoke = getattr(adapter, operation)
         target = normalize_url(case.target) if operation == "fetch" else case.target
+
+        async def baseline() -> object:
+            if case.required_defaults:
+                options = provider_options.prepare_options(policy, case.required_defaults, {})
+                return await invoke(target, effective_options=options)
+            return await invoke(target)
+
         if probe == "protected":
             with pytest.raises(provider_options.OptionError):
-                provider_options.prepare_options(policy, {}, case.protected)
+                provider_options.prepare_options(policy, case.required_defaults, case.protected)
             assert not requests
         else:
             if probe == "omitted":
-                result = await invoke(target)
+                result = await baseline()
                 expected = case.baseline
             else:
                 options, expected = _prepare_probe(case, policy, probe)
@@ -1852,16 +1746,21 @@ async def test_operation_options(
             if probe == "synthetic" and key in _SYNTHETIC_QUERY_BYTES:
                 assert request.url.query == _SYNTHETIC_QUERY_BYTES[key]
             [attempt] = event_fields(caplog.records, "http_attempt_completed")
-            assert (attempt.get("endpoint") is None) == (probe != "omitted")
+            private = probe != "omitted" or bool(case.required_defaults)
+            assert (attempt.get("endpoint") is None) == private
             if provider in {"apify", "deepseek"}:
                 [preview] = event_fields(caplog.records, "upstream_body_preview")
                 assert preview["request_body_preview"] is preview["response_body_preview"] is None
             requests.clear()
-        # A fresh no-option call on the same instance must see only built-in defaults.
-        assert await invoke(target) == case.result
+        # A fresh call on the same instance must see only its baseline settings.
+        assert await baseline() == case.result
         [normal] = requests
         _assert_request(normal, case, case.baseline)
-        assert event_fields(caplog.records, "http_attempt_completed")[-1].get("endpoint")
+        endpoint = event_fields(caplog.records, "http_attempt_completed")[-1].get("endpoint")
+        if case.required_defaults:
+            assert endpoint is None
+        else:
+            assert endpoint
 
 
 @pytest.mark.parametrize(

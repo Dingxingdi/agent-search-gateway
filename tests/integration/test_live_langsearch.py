@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import os
+import re
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import asdict, dataclass
@@ -106,12 +107,17 @@ class _Evidence:
                 pass
 
 
+def _search_argv(selector: str, query: str) -> list[str]:
+    return ["search", "--keywords", query, "--providers", json.dumps({selector: [{}]})]
+
+
 def _admitted(path: Path, paths: RuntimePaths, runtime: Runtime) -> int:
-    assert path.parent == paths.results_dir and path.match("keyword-*.jsonl")
+    assert path.is_absolute() and path.parent == paths.results_dir and not path.is_symlink()
+    assert re.fullmatch(r"search-[0-9a-f]{8}\.jsonl", path.name)
     lines = path.read_text(encoding="utf-8").splitlines()
     for line in lines:
         row = json.loads(line)
-        assert set(row) == {"url", "abstract"}
+        assert set(row) == {"type", "url", "abstract"} and row["type"] == "web"
         record = runtime.store.get(normalize_url(row["url"]))
         assert record is not None and record.status is URLStatus.NEED_FETCH
         assert row["abstract"].strip() and record.abstract == row["abstract"]
@@ -155,9 +161,7 @@ async def _run(
         async with aclosing(runtime), _running_daemon(daemon), asyncio.timeout(budget):
             for query in _QUERIES:
                 stdout, stderr = io.StringIO(), io.StringIO()
-                args = cli.build_parser().parse_args(
-                    ["keyword-search", query, "--provider", "langsearch"]
-                )
+                args = cli.build_parser().parse_args(_search_argv("web:langsearch", query))
                 evidence.queries += 1
                 evidence.http_status = evidence.received = None
                 code = await cli.run_command(args, paths, stdout=stdout, stderr=stderr)

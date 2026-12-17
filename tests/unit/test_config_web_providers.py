@@ -1,4 +1,5 @@
 from collections import UserDict, UserString
+from dataclasses import replace
 
 import pytest
 
@@ -9,6 +10,67 @@ from agent_search_gateway.provider_options import OptionError, resolve_options
 from agent_search_gateway.providers.contracts import ProviderCapabilities
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+
+
+def test_enabled_linkup_requires_explicit_search_depth() -> None:
+    registry = build_default_registry()
+    table = {
+        "enable_search": True,
+        "enable_fetch": True,
+        "credentials": [{"api_key_env": "KEY", "api_url": "https://linkup.example/?id=1"}],
+    }
+    data = {"web_providers": {"linkup": table}}
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config(data, registry, {"KEY": "fixture"})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert "web_providers.linkup.extra_body.search.depth" in str(caught.value)
+
+    table["enable_search"] = False
+    [provider] = resolve_web_provider_config(data, registry, {"KEY": "fixture"}).providers
+    assert provider.enable_fetch
+    assert provider.extra_body == {}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_linkup_rejects_invalid_configured_depth_without_exposing_it(enabled: bool) -> None:
+    table = {
+        "enable_search": enabled,
+        "credentials": [{"api_key_env": "KEY", "api_url": "https://linkup.example/"}],
+        "extra_body": {"search": {"depth": "invalid-private-depth"}},
+    }
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config(
+            {"web_providers": {"linkup": table}}, build_default_registry(), {"KEY": "fixture"}
+        )
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert "web_providers.linkup.extra_body.search" in str(caught.value)
+    assert "invalid-private-depth" not in str(caught.value)
+
+
+def test_fetch_only_endpoint_query_check_does_not_require_search_default() -> None:
+    registration = build_default_registry().require("linkup")
+    search = replace(registration.operation_policies["search"], query_paths=((),))
+    registry = ProviderRegistry()
+    registry.register(
+        replace(
+            registration,
+            name="custom",
+            operation_policies={**registration.operation_policies, "search": search},
+        )
+    )
+    table = {
+        "enable_fetch": True,
+        "credentials": [{"api_key_env": "KEY", "api_url": "https://custom.example/?id=1"}],
+        "extra_body": {"search": {}},
+    }
+    data = {"web_providers": {"custom": table}}
+    [provider] = resolve_web_provider_config(data, registry, {"KEY": "fixture"}).providers
+    assert provider.enable_fetch
+    assert provider.extra_body == {"search": {}}
+
+    table["enable_search"] = True
+    with pytest.raises(ConfigFailure, match="web_providers.custom.extra_body.search.depth"):
+        resolve_web_provider_config(data, registry, {"KEY": "fixture"})
 
 
 @pytest.mark.parametrize("capacity", [None, 2])

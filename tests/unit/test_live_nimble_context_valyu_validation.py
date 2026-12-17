@@ -79,6 +79,53 @@ async def test_nimble_live_search_requires_positive_retrieval(
     assert len(set(queries)) == len(queries) == report["commands"] == 2
 
 
+@pytest.mark.parametrize(
+    ("label", "family", "row_type", "query"),
+    [
+        ("L5", "web", "web", "Python asyncio documentation"),
+        ("L7", "academic", "paper", "Attention Is All You Need transformer architecture"),
+    ],
+)
+async def test_live_valyu_drivers_target_disjoint_search_namespaces(
+    label: str, family: str, row_type: str, query: str, tmp_path: Path
+) -> None:
+    sent: list[object] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        item = _PAPER_ITEM if family == "academic" else _HIT
+        return httpx.Response(200, json={"success": True, "results": [item]})
+
+    paths = _paths(tmp_path)
+    with (
+        patch.object(Runtime, "build", wraps=Runtime.build) as build,
+        patch.object(cli, "run_command", wraps=cli.run_command) as command,
+    ):
+        await _run(_CASES[label], _env(label), paths, _client_factory(httpx.MockTransport(respond)))
+    build.assert_awaited_once()
+    assert build.await_args is not None
+    config = build.await_args.args[0]
+    assert [p.name for p in config.web.providers] == (["valyu"] if family == "web" else [])
+    assert [p.name for p in config.academic.providers] == (
+        ["valyu"] if family == "academic" else []
+    )
+    assert not config.llm.search_invocations and not config.agent.search_invocations
+    command.assert_awaited_once()
+    assert command.await_args is not None
+    args = command.await_args.args[0]
+    assert args.command == "search" and args.keywords == [query]
+    assert json.loads(args.providers) == {f"{family}:valyu": [{}]}
+    assert args.question is args.include_others is None
+    _, body = _SEARCH["valyu"]
+    assert isinstance(body, dict)
+    expected = {**body, "query": query}
+    if family == "academic":
+        expected.update(search_type="proprietary", included_sources=["academic"])
+    assert sent == [expected]
+    (result,) = paths.results_dir.glob("search-*.jsonl")
+    assert json.loads(result.read_text())["type"] == row_type
+
+
 @pytest.mark.parametrize("label", list(_CASES))
 async def test_verified_contract_through_private_cli(
     label: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -115,7 +162,7 @@ async def test_verified_contract_through_private_cli(
         args, used_paths = invocation.args
         assert used_paths == paths and method == "POST"
         if fetch:
-            assert args.command == "url-fetch" and not hasattr(args, "provider")
+            assert args.command == "fetch" and not hasattr(args, "providers")
             route, expected = _FETCH[provider]
             assert isinstance(expected, dict)
             expected = {
@@ -123,11 +170,13 @@ async def test_verified_contract_through_private_cli(
                 **({"urls": [_TARGET]} if provider == "valyu" else {"url": _TARGET}),
             }
         else:
-            assert args.command == ("paper-search" if label == "L7" else "keyword-search")
-            assert args.provider == provider
+            family = "academic" if label == "L7" else "web"
+            assert args.command == "search" and args.include_others is None
+            assert json.loads(args.providers) == {f"{family}:{provider}": [{}]}
+            assert args.question is None and len(args.keywords) == 1
             route, expected = _SEARCH[provider]
             assert isinstance(expected, dict)
-            expected = {**expected, "query": args.query}
+            expected = {**expected, "query": args.keywords[0]}
             if label == "L7":
                 expected.update(search_type="proprietary", included_sources=["academic"])
         assert url == "https://provider.example.test/custom" + route
@@ -459,8 +508,9 @@ async def test_valyu_papers_accept_result_ids_without_requiring_paper_granularit
     assert report["accepted"] == report["quality"]["native_id"] == accepted
     assert report["quality"]["doi"] == doi_count
     assert report["quality"]["arxiv_id"] == arxiv_count
-    [result_file] = _paths(tmp_path).results_dir.glob("paper-*.jsonl")
-    assert len(result_file.read_text().splitlines()) == accepted
+    [result_file] = _paths(tmp_path).results_dir.glob("search-*.jsonl")
+    rows = [json.loads(line) for line in result_file.read_text().splitlines()]
+    assert len(rows) == accepted and all(row["type"] == "paper" for row in rows)
 
 
 @pytest.mark.parametrize(
@@ -575,7 +625,9 @@ async def test_diagnostic_decode_error_does_not_change_adapter_response(cancel: 
             raise RuntimeError(_MARKER)
 
     case = nimble.SEARCH
-    e = Evidence(case.label, case.provider, case.operation, "/v2/search", attempts=[Attempt()])
+    e = Evidence(
+        case.label, case.provider, case.operation, case.family, "/v2/search", attempts=[Attempt()]
+    )
     probe = Probe(case, e, "https://provider.example.test", _MARKER)
     response = FaultyDiagnostic(200, content=b'{"results":[]}')
     if cancel:
@@ -633,10 +685,11 @@ def test_paper_evidence_requires_matching_upstream_paper(
 ) -> None:
     paths = _paths(tmp_path)
     paths.results_dir.mkdir()
-    result = paths.results_dir / "paper-test.jsonl"
+    result = paths.results_dir / "search-a1b2c3d4.jsonl"
     result.write_text(
         json.dumps(
             {
+                "type": "paper",
                 "sources": ["valyu"],
                 "title": _PAPER_ITEM["title"],
                 "url": _PAPER,

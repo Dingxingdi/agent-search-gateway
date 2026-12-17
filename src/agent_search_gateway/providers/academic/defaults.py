@@ -1,5 +1,6 @@
 """Built-in academic discovery and open-access resolver registrations."""
 
+from ..search_inputs import prefer_terms, require_terms
 from .arxiv import ArxivProvider
 from .core import CoreProvider
 from .crossref import CrossrefProvider
@@ -28,6 +29,7 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             "none",
             "none",
             operation_policies={"search": ArxivProvider.search_policy},
+            bind_search=require_terms,
         ),
         AcademicProviderRegistration(
             "semantic_scholar",
@@ -36,6 +38,7 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             "optional",
             "none",
             operation_policies={"search": SemanticScholarProvider.search_policy},
+            bind_search=prefer_terms,
         ),
         AcademicProviderRegistration(
             "openalex",
@@ -44,6 +47,7 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             "required",
             "optional",
             operation_policies={"search": OpenAlexProvider.search_policy},
+            bind_search=prefer_terms,
         ),
         AcademicProviderRegistration(
             "dblp",
@@ -52,6 +56,7 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             "none",
             "none",
             operation_policies={"search": DblpProvider.search_policy},
+            bind_search=prefer_terms,
         ),
         AcademicProviderRegistration(
             "crossref",
@@ -76,6 +81,7 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             "required",
             "none",
             operation_policies={"search": ValyuProvider.search_policy},
+            bind_search=prefer_terms,
         ),
     )
     for registration in registrations:

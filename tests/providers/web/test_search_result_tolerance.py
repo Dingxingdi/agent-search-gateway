@@ -33,6 +33,7 @@ from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.provider_option_cases import linkup_search_options
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 
@@ -268,7 +269,7 @@ async def test_linkup_skips_only_isolated_malformed_search_results() -> None:
         ),
     )
 
-    hits = await adapter.search("query")
+    hits = await adapter.search("query", effective_options=linkup_search_options())
 
     assert hits == [
         KeywordSearchHit(
@@ -277,6 +278,11 @@ async def test_linkup_skips_only_isolated_malformed_search_results() -> None:
             snippet="Useful snippet",
         )
     ]
+
+
+async def _search_with_defaults(adapter: _SearchAdapter) -> list[KeywordSearchHit]:
+    options = linkup_search_options() if isinstance(adapter, LinkupAdapter) else None
+    return await adapter.search("query", effective_options=options)
 
 
 def _linkup(executor: JsonRequester) -> _SearchAdapter:
@@ -844,7 +850,7 @@ async def test_json_search_adapters_report_response_and_candidate_diagnostics(
         )
     ) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="json")
-        hits = await factory(executor).search("query")
+        hits = await _search_with_defaults(factory(executor))
     accepted = len(candidates) - sum(rejections.values())
     assert len(hits) == accepted
     diagnostics = [
@@ -915,11 +921,11 @@ async def test_json_search_diagnostics_never_log_candidate_or_response_body(
             client, RetryPolicy(1, 0, 0, 5), provider_name="json", logger=logger
         )
         if mode == "success":
-            hits = await factory(executor).search("query")
+            hits = await _search_with_defaults(factory(executor))
             assert [hit.url for hit in hits] == [url]
         else:
             with pytest.raises(ExecutionFailure):
-                await factory(executor).search("query")
+                await _search_with_defaults(factory(executor))
     rendered = stream.getvalue()
     assert rendered.count("event=provider_response_diagnostic") == 1
     assert "PRIVATE_" not in without_debug_body_previews(rendered)
@@ -1274,7 +1280,7 @@ async def test_all_keyword_search_adapters_execute_candidate_count_contract(
         )
     ) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="all")
-        hits = await factory(executor).search("query")
+        hits = await _search_with_defaults(factory(executor))
     assert [hit.url for hit in hits] == ["https://example.com/good"]
     summaries = [
         vars(record)["gateway_fields"]

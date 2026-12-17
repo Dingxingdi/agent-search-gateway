@@ -46,10 +46,10 @@ class RecordingClient:
 
 def successful_response(paths: RuntimePaths, tool_name: str, text: str) -> SuccessResponse:
     """Prepare the typed daemon success for Fetch or a real temporary search file."""
-    if tool_name == "url_fetch":
+    if tool_name == "fetch":
         return SuccessResponse(text)
     paths.results_dir.mkdir(parents=True, exist_ok=True)
-    result = paths.results_dir / f"{tool_name.removesuffix('_search')}-1234abcd.jsonl"
+    result = paths.results_dir / "search-1234abcd.jsonl"
     result.write_bytes(text.encode("utf-8"))
     return SuccessResponse(str(result))
 
@@ -70,7 +70,7 @@ def guard_result_opens(root: Path, name: str) -> Iterator[list[int]]:
     ) -> int:
         if dir_fd is None:
             assert Path(path) == root and not opened
-            required = os.O_DIRECTORY | os.O_CLOEXEC
+            required = os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
         else:
             assert path == name and opened == [dir_fd]
             required = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC

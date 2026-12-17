@@ -15,11 +15,103 @@ import pytest
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.observability import configure_debug_logging
+from agent_search_gateway.observability import agent_model_context, configure_debug_logging
 from agent_search_gateway.providers.agent import antigravity_cli as adapter
 from agent_search_gateway.rate_limit import RateGate
 from tests.support.agent_cli import force_cleanup, process_is_alive, wait_for_json, write_fake_cli
 from tests.support.controlled import ManualClock
+
+
+async def test_agent_rejects_unsafe_model_before_capacity_or_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("unsafe model reached subprocess launch")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+    gate = CapacityGate(1)
+    with pytest.raises(ExecutionFailure) as caught:
+        await adapter.run_antigravity(
+            " --PRIVATE",
+            [],
+            provider_name="agy",
+            command="unused",
+            timeout_seconds=1,
+            pass_env=(),
+            quota=gate,
+        )
+    assert "PRIVATE" not in repr(caught.value)
+    assert gate.max_observed_in_use == 0
+
+
+async def test_private_agent_success_preserves_only_application_output(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    command = write_fake_cli(
+        tmp_path, 'print(json.dumps({"status": "SUCCESS", "response": sys.argv[-1]}))'
+    )
+    caplog.set_level(logging.DEBUG, logger=adapter.__name__)
+    with agent_model_context(supplied=True):
+        result = await adapter.run_antigravity(
+            "PRIVATE_MODEL",
+            [],
+            provider_name="agy",
+            command=str(command),
+            timeout_seconds=1,
+            pass_env=(),
+            quota=None,
+        )
+    assert result == "PRIVATE_MODEL"
+    records = [record for record in caplog.records if record.name == adapter.__name__]
+    assert "PRIVATE_MODEL" not in repr([record.__dict__ for record in records])
+    [diagnostic] = records
+    assert getattr(diagnostic, "gateway_event", None) == "agent_process_diagnostic"
+    fields = getattr(diagnostic, "gateway_fields", {})
+    assert fields["reason"] == "success" and fields["exit_code"] == 0
+
+
+@pytest.mark.parametrize("reason", ["spawn_failure", "invalid_json", "terminal_status_failure"])
+async def test_private_agent_failures_exclude_payload_and_exception_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    marker = "PRIVATE_MODEL"
+    command = write_fake_cli(
+        tmp_path,
+        """
+        model = sys.argv[-1]
+        print(json.dumps({"status": model, "error": {"message": model}}))
+        """
+        if reason == "terminal_status_failure"
+        else "print(sys.argv[-1])",
+    )
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("private invocation prepared a preview")
+
+    async def fail_spawn(*args: str, **kwargs: object) -> None:
+        raise OSError(args[-1])
+
+    monkeypatch.setattr(adapter, "make_input_preview_projector", forbidden)
+    monkeypatch.setattr(adapter, "log_upstream_body_preview", forbidden)
+    if reason == "spawn_failure":
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_spawn)
+    with agent_model_context(supplied=True), pytest.raises(ExecutionFailure) as caught:
+        await adapter.run_antigravity(
+            marker,
+            [],
+            provider_name="agy",
+            command=str(command),
+            timeout_seconds=1,
+            pass_env=(),
+            quota=CapacityGate(1),
+        )
+    failure = caught.value
+    assert failure.reason == reason
+    assert failure.__cause__ is failure.__context__ is None
+    assert marker not in repr(failure) + repr(vars(failure))
+    if reason == "terminal_status_failure":
+        assert failure.diagnostics["category"] == "provider_response"
+        assert failure.diagnostics["exit_code"] == 0
 
 
 @pytest.mark.parametrize("limit", [None, 1])
@@ -765,6 +857,13 @@ async def test_terminal_exit_cleans_remaining_descendants(
                 await asyncio.wait_for(task, 2)
             assert caught.value.reason == reason
             assert "private-payload" not in str(caught.value)
+        # This orphan has no inherited pipes. killpg returns before SIGKILL is
+        # necessarily delivered, and waitpid can only acknowledge the leader.
+        children = state["children"]
+        assert isinstance(children, list) and len(children) == 1
+        async with asyncio.timeout(1):
+            while process_is_alive(children[0]):
+                await asyncio.sleep(0.005)
         assert_clean(state, gate)
     finally:
         force_cleanup(state)

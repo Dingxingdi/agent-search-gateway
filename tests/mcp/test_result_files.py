@@ -2,7 +2,6 @@ import asyncio
 import errno
 import os
 import threading
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,7 +10,7 @@ import pytest
 from agent_search_gateway.mcp.adapter import AdapterFailure, GatewayAdapter
 from agent_search_gateway.models import SearchRecord, SuccessResponse
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.request_ids import ResultKind, result_filename
+from agent_search_gateway.request_ids import result_filename
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.mcp._support import RecordingClient, guard_result_opens
@@ -24,25 +23,15 @@ def paths(tmp_path: Path) -> RuntimePaths:
     return runtime_paths
 
 
-@pytest.mark.parametrize(
-    ("kind", "search", "ending"),
-    [
-        ("keyword", GatewayAdapter.keyword_search, "\n"),
-        ("paper", GatewayAdapter.paper_search, ""),
-        ("llm", GatewayAdapter.llm_search, "\r\n"),
-        ("agent", GatewayAdapter.agent_search, ""),
-    ],
-)
+@pytest.mark.parametrize("ending", ["\n", "", "\r\n"])
 @pytest.mark.parametrize("empty", [False, True], ids=["rows", "empty"])
 async def test_exact_search_result(
     paths: RuntimePaths,
-    kind: ResultKind,
-    search: Callable[[GatewayAdapter, str], Awaitable[str]],
     ending: str,
     empty: bool,
 ) -> None:
-    result = paths.results_dir / result_filename(kind, "89abcdef")
-    decoy = paths.results_dir / result_filename(kind, "01234567")
+    result = paths.results_dir / result_filename("89abcdef")
+    decoy = paths.results_dir / result_filename("01234567")
     expected = (
         ""
         if empty
@@ -59,7 +48,7 @@ async def test_exact_search_result(
     adapter = GatewayAdapter(paths, client)
 
     with guard_result_opens(paths.results_dir.resolve(), result.name) as opened:
-        assert await search(adapter, "query") == expected
+        assert await adapter.search({"question": "query"}) == expected
 
     assert len(opened) == 2
     assert len(client.calls) == 1
@@ -70,13 +59,14 @@ async def test_exact_search_result(
 async def assert_result_rejected(paths: RuntimePaths, response_text: str) -> None:
     client = RecordingClient(SuccessResponse(response_text))
     # A second result is available, but a failed read must never search for a substitute.
-    decoy = paths.results_dir / result_filename("keyword", "76543210")
+    decoy = paths.results_dir / result_filename("76543210")
     decoy.write_bytes(b"synthetic-private-marker")
     with (
         guard_result_opens(paths.results_dir.resolve(), Path(response_text).name),
         pytest.raises(AdapterFailure) as error,
     ):
-        await GatewayAdapter(paths, client).keyword_search("query")
+        await GatewayAdapter(paths, client).search({"question": "query"})
+    assert error.value.__cause__ is error.value.__context__ is None
     assert error.value.code is None
     assert str(error.value) == error.value.safe_message == "Search result unavailable or invalid"
     assert len(client.calls) == 1
@@ -105,7 +95,7 @@ async def test_safety_rejects_invalid_location_or_name(
     root = paths.results_dir
     (root / "nested").mkdir()
     monkeypatch.chdir(root)
-    name = result_filename("keyword", "89abcdef")
+    name = result_filename("89abcdef")
     candidates = {
         "relative": name,
         "traversal": str(root / "nested" / ".." / name),
@@ -115,9 +105,9 @@ async def test_safety_rejects_invalid_location_or_name(
         "outside": str(tmp_path / name),
         "sibling": str(root.with_name(root.name + "-old") / name),
         "nested": str(root / "nested" / name),
-        "kind": str(root / result_filename("paper", "89abcdef")),
-        "suffix": str(root / "keyword-89abcdef.txt"),
-        "id": str(root / "keyword-89abcdeF.jsonl"),
+        "kind": str(root / "paper-89abcdef.jsonl"),
+        "suffix": str(root / "search-89abcdef.txt"),
+        "id": str(root / "search-89abcdeF.jsonl"),
     }
     candidate = candidates[case]
     if case != "nul":
@@ -138,13 +128,15 @@ async def test_safety_accepts_writer_file_under_resolved_root(tmp_path: Path) ->
     paths.results_dir.parent.mkdir(parents=True)
     paths.results_dir.symlink_to(actual, target_is_directory=True)
     record = SearchRecord(normalize_url("https://example.org/"), "研究" * 50_000)
-    result = ResultWriter(paths.results_dir).write_results(
-        "keyword", [record], request_id="89abcdef"
+    result = ResultWriter(paths.results_dir).write_mixed_results(
+        [record], [], request_id="89abcdef"
     )
     original = result.read_bytes()
     client = RecordingClient(SuccessResponse(str(result)))
     assert result.parent == actual.resolve()
-    assert await GatewayAdapter(paths, client).keyword_search("query") == original.decode("utf-8")
+    assert await GatewayAdapter(paths, client).search({"question": "query"}) == original.decode(
+        "utf-8"
+    )
     assert len(client.calls) == 1
     assert result.read_bytes() == original
 
@@ -154,7 +146,7 @@ async def test_safety_rejects_nonregular_result(
     tmp_path: Path, paths: RuntimePaths, kind: str
 ) -> None:
     root = paths.results_dir
-    result = root / result_filename("keyword", "89abcdef")
+    result = root / result_filename("89abcdef")
     if kind == "directory":
         result.mkdir()
     elif kind == "fifo":
@@ -176,7 +168,7 @@ async def test_safety_rejects_nonregular_result(
 
 @pytest.mark.parametrize("error_number", [errno.ENOENT, errno.EACCES, errno.ELOOP])
 async def test_race_child_open_failure_is_safe(paths: RuntimePaths, error_number: int) -> None:
-    result = paths.results_dir / result_filename("keyword", "89abcdef")
+    result = paths.results_dir / result_filename("89abcdef")
     result.write_bytes(b"sample")
     real_open = os.open
 
@@ -196,7 +188,7 @@ async def test_race_child_open_failure_is_safe(paths: RuntimePaths, error_number
 async def test_race_rejects_changed_descriptor_before_read(
     tmp_path: Path, paths: RuntimePaths, changed_object: str
 ) -> None:
-    result = paths.results_dir / result_filename("keyword", "89abcdef")
+    result = paths.results_dir / result_filename("89abcdef")
     result.write_bytes(b"original")
     other = tmp_path / "other"
     if changed_object == "regular":
@@ -233,7 +225,7 @@ async def test_race_rejects_changed_descriptor_before_read(
 
 @pytest.mark.parametrize("contents", [None, b"sample\xff"], ids=["missing", "invalid-utf8"])
 async def test_safety_unavailable_result(paths: RuntimePaths, contents: bytes | None) -> None:
-    result = paths.results_dir / result_filename("keyword", "89abcdef")
+    result = paths.results_dir / result_filename("89abcdef")
     if contents is not None:
         result.write_bytes(contents)
 
@@ -246,7 +238,7 @@ async def test_safety_unavailable_result(paths: RuntimePaths, contents: bytes | 
 
 
 async def test_safety_read_failure_discards_partial_data(paths: RuntimePaths) -> None:
-    result = paths.results_dir / result_filename("keyword", "89abcdef")
+    result = paths.results_dir / result_filename("89abcdef")
     contents = b"synthetic-private-marker"
     result.write_bytes(contents)
     real_read = os.read
@@ -267,7 +259,7 @@ async def test_safety_read_failure_discards_partial_data(paths: RuntimePaths) ->
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["finish", "cancel"])
 async def test_offload_and_resource_cleanup(paths: RuntimePaths, cancel: bool) -> None:
-    result = paths.results_dir / result_filename("keyword", "89abcdef")
+    result = paths.results_dir / result_filename("89abcdef")
     result.write_bytes(b"worker data")
     client = RecordingClient(SuccessResponse(str(result)))
     adapter = GatewayAdapter(paths, client)
@@ -294,11 +286,11 @@ async def test_offload_and_resource_cleanup(paths: RuntimePaths, cancel: bool) -
             patch("os.read", side_effect=blocked_read),
             patch("os.close", side_effect=tracked_close),
         ):
-            search = asyncio.create_task(adapter.keyword_search("query"))
+            search = asyncio.create_task(adapter.search({"question": "query"}))
             try:
                 await asyncio.wait_for(started.wait(), 3)
                 # Fetch gets the same path-looking text and must not open a second file.
-                fetch = await asyncio.wait_for(adapter.url_fetch("https://example.org"), 3)
+                fetch = await asyncio.wait_for(adapter.fetch("https://example.org"), 3)
                 assert fetch == str(result)
                 assert not search.done()
                 if cancel:

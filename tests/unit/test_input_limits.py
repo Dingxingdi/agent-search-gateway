@@ -492,24 +492,8 @@ def _focus_messages(body: str) -> tuple[ChatMessage, ...]:
             "Abstract: concise non-empty summary\n"
             "Do not use Markdown links or other result formats.",
         ),
-        (
-            prompts.llm_paper_search_messages,
-            "",
-            True,
-            "Find relevant academic papers. Return only repeated blocks in exactly this "
-            "16-line restricted format, with every field present exactly once and in this order. "
-            "Optional values may be empty. Authors and Topics are semicolon-separated. "
-            "Dates are empty or YYYY-MM-DD. Citations are empty or a non-negative integer. "
-            "Open Access is true, false, or unknown. Do not use Markdown links, Result blocks, "
-            "or any text outside these blocks:\n"
-            "## Paper\nTitle: paper title\nAuthors: Alice Author; Bob Author\n"
-            "Abstract: concise abstract\nDOI: 10.1000/example\narXiv: 2401.12345\n"
-            "Published: 2024-01-02\nUpdated: 2024-02-03\nURL: https://example.com/paper\n"
-            "PDF: https://example.com/paper.pdf\nVenue: venue name\nTopics: topic one; topic two\n"
-            "Citations: 0\nOpen Access: unknown\nOA Status: \nLicense: ",
-        ),
     ],
-    ids=["judge", "safety", "clean", "focus", "search", "paper"],
+    ids=["judge", "safety", "clean", "focus", "search"],
 )
 def test_builders_protect_explicit_segments_and_preserve_wire_text(
     build: Callable[[str], tuple[ChatMessage, ...]], prefix: str, stripped: bool, system: str
@@ -528,3 +512,58 @@ def test_builders_protect_explicit_segments_and_preserve_wire_text(
     assert result.input_truncated
     with pytest.raises(input_limits.InputBudgetUnfit):
         input_limits.fit_messages_to_budget(messages, max_bytes=len(minimum) - 1, encode=_encode)
+
+
+async def test_search_model_cost_is_protected_before_reserving_a_credential() -> None:
+    import httpx
+
+    from agent_search_gateway.concurrency import CapacityGate
+    from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+    from agent_search_gateway.errors import ExecutionFailure
+    from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry
+    from agent_search_gateway.observability import SecretValue
+    from agent_search_gateway.providers.contracts import PreparedLLMClient
+    from agent_search_gateway.providers.http import HttpExecutor
+    from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+    from agent_search_gateway.providers.llm.options import prepare_search_llm_invocation
+    from agent_search_gateway.providers.pooled import PooledLLMClient
+
+    default = LLMInvocation("main", "m")
+    model = 'new/中"'
+    messages = prompts.llm_search_messages("x" * 64)
+    minimum = {
+        "model": model,
+        "messages": [dict(messages[0]), {"role": "user", "content": MARKER}],
+    }
+    expected = json.dumps(minimum, ensure_ascii=False, separators=(",", ":")).encode()
+    attempts: list[bytes] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    def prepare(value: str) -> LLMInvocation:
+        return prepare_search_llm_invocation(
+            default, "openai", "chat_completions", SearchEntry(value)
+        )
+
+    gate = CapacityGate(1)
+    policy = RetryPolicy(1, 0, 0, 1)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = OpenAIChatCompletionsClient(
+            name="main",
+            api_url="https://service.test",
+            secret=SecretValue("fixture"),
+            executor=HttpExecutor(http, policy, provider_name="main"),
+            retry_policy=policy,
+            request_body_bytes=len(expected),
+        )
+        pool = CredentialPool[PreparedLLMClient]("llm", "main", [CredentialMember(client, gate)])
+        provider = PooledLLMClient(pool, client.prepare_request)
+        with pytest.raises(ExecutionFailure) as failure:
+            await provider.complete_text(prepare(model + "x"), messages)
+        assert failure.value.reason == "input_budget_unfit"
+        assert not attempts and gate.max_observed_in_use == 0
+        assert await provider.complete_text(prepare(model), messages) == "ok"
+    assert attempts == [expected]
+    assert gate.in_use == 0

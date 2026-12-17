@@ -1,16 +1,23 @@
 """Independent fixture, option and wire expectations by registered operation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+from agent_search_gateway.provider_options import PreparedOptions, prepare_options
 from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
     PaperSearchHit,
     URLFetchCandidate,
 )
+from agent_search_gateway.providers.web.linkup import LinkupAdapter
 
 CaseKey = tuple[str, str, str]
+
+
+def linkup_search_options() -> PreparedOptions:
+    defaults = CASES["web", "linkup", "search"].required_defaults
+    return prepare_options(LinkupAdapter.search_policy, defaults, {})
 
 
 @dataclass(frozen=True)
@@ -124,6 +131,7 @@ class OperationCase:
     override: Probe
     synthetic: Probe
     protected: dict[str, object]
+    required_defaults: dict[str, object] = field(default_factory=dict)
     api_url: str = "https://api.example.test"
     second_branch: "OperationCase | None" = None
 
@@ -874,6 +882,7 @@ CASES: dict[CaseKey, OperationCase] = {
         path="/v1/search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
         baseline={"q": "graph", "depth": "standard", "outputType": "searchResults"},
+        required_defaults={"depth": "standard"},
         configured=Probe(
             {"depth": "deep", "includeImages": False},
             {"q": "graph", "depth": "deep", "outputType": "searchResults", "includeImages": False},

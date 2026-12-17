@@ -715,24 +715,32 @@ async def _search_both(
         return await adapter.search("two branches")
 
 
-async def test_baiduqianfan_starts_both_branches_before_either_finishes() -> None:
+@pytest.mark.parametrize("first", [_WEB, _AGENTIC], ids=["web", "agentic"])
+async def test_baiduqianfan_starts_both_branches_before_either_finishes(first: str) -> None:
     entered = {path: asyncio.Event() for path in (_WEB, _AGENTIC)}
-    release = asyncio.Event()
+    release = {path: asyncio.Event() for path in entered}
+    first_finished = asyncio.Event()
     fixtures = {_WEB: "web_success.json", _AGENTIC: "agentic_success.json"}
 
     async def respond(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         entered[path].set()
-        await release.wait()
+        await release[path].wait()
+        if path == first:
+            first_finished.set()
         return httpx.Response(200, json=_fixture(fixtures[path]))
 
     search = asyncio.create_task(_search_both(httpx.MockTransport(respond)))
     try:
         async with asyncio.timeout(1):
             await asyncio.gather(*(event.wait() for event in entered.values()))
-        assert not search.done()
+            assert not search.done()
+            release[first].set()
+            await first_finished.wait()
+            assert not search.done()
     finally:
-        release.set()
+        for event in release.values():
+            event.set()
         hits = await search
     assert [hit.title for hit in hits] == ["Web title", "Agentic title"]
 

@@ -25,7 +25,7 @@ from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration._live_nimble_context_valyu import _private_daemon, opt_in
-from tests.integration.test_live_langsearch import _admitted
+from tests.integration.test_live_langsearch import _admitted, _search_argv
 from tests.runtime.test_new_web_runtime_assembly import _config
 
 _KEY = "APIFY_API_TOKEN"
@@ -274,7 +274,9 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
             },
         }
     )
-    raw.pop("search_llm")
+    llms = raw["llm_providers"]
+    assert isinstance(llms, dict)
+    llms.pop("secondary")
     raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": 45}
     count = 0
     empty_before = False
@@ -299,9 +301,9 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
                                 AsyncMock(return_value=StageDecision(ok=True)),
                             )
                         )
-                    argv = ["url-fetch", _TARGET]
+                    argv = ["fetch", _TARGET]
                 else:
-                    argv = ["keyword-search", _QUERY, "--provider", "apify"]
+                    argv = _search_argv("web:apify", _QUERY)
                 stdout, stderr = io.StringIO(), io.StringIO()
                 commands += 1
                 code = await cli.run_command(
@@ -361,4 +363,12 @@ async def test_private_workflow_evidence(
             200, json={"url": _TARGET, "fetch": {"httpStatusCode": 200}, "markdown": "# Example\n"}
         )
 
-    await _live(stage, tmp_path, httpx.MockTransport(reply))
+    with patch.object(cli, "run_command", wraps=cli.run_command) as command:
+        await _live(stage, tmp_path, httpx.MockTransport(reply))
+    command.assert_awaited_once()
+    assert command.await_args is not None
+    args = command.await_args.args[0]
+    assert args.command == stage
+    if stage == "search":
+        assert json.loads(args.providers) == {"web:apify": [{}]}
+        assert args.keywords == [_QUERY] and args.question is args.include_others is None

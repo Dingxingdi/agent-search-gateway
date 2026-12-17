@@ -69,7 +69,12 @@ async def test_llm_stages_use_resolved_invocations_and_validate_outputs() -> Non
     focus_prompt = focus_client.text_calls[0][1][-1]["content"]
     assert "pricing details" in focus_prompt
     assert "final content" in focus_prompt
-    search_prompt = "\n".join(message["content"] for message in search_client.text_calls[0][1])
+    [(_, messages)] = search_client.text_calls
+    system, user = messages
+    assert system["role"] == "system"
+    assert user == {"role": "user", "content": "find docs"}
+    search_prompt = system["content"]
+    assert "## Paper" not in search_prompt
     assert "## Result" in search_prompt
     assert "URL:" in search_prompt
     assert "Abstract:" in search_prompt

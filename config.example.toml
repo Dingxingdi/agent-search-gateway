@@ -8,11 +8,13 @@
 # true honors HTTPX environment proxies/NO_PROXY; false connects directly with TLS verification.
 # Both modes keep SSL_CERT_FILE (preferred) / SSL_CERT_DIR CA settings. Restart after edits.
 #
-# See README.md#provider-options-migration before upgrading an existing configuration.
+# See README.md#unified-search-migration and README.md#provider-options-migration.
+# Without --providers, Search can call all eligible aliases. Repeated entries cost extra.
+# Use --providers '{"web:parallel":[{}]}' for one Search target. Fetch keeps its --options map.
 # Put native defaults in extra_body.search or extra_body.fetch on the Web provider,
 # extra_body.search on academic providers, or extra_body.resolve on an OA resolver.
-# Keep LLM extra_body on each invocation. Never put secrets or credentials in options.
-# CLI --options and MCP options override individual fields for one call after selection.
+# Put LLM Search defaults under llm_providers.<alias>.search and keep Fetch invocations separate.
+# Use extra_body in individual Search entries for overrides. Never put secrets in options.
 # OA and Fetch LLM settings are configuration only. Fetch may reuse cached content.
 [web_providers]
 # Optional fetch priority; unlisted enabled Fetch providers follow in declaration order.
@@ -61,6 +63,10 @@ api_key_env = "EXA_API_KEY"
 [web_providers.linkup]
 enable_search = true
 enable_fetch = true
+
+# Enabled Linkup Search requires a configured depth even if a request supplies one.
+[web_providers.linkup.extra_body.search]
+depth = "standard"
 
 [[web_providers.linkup.credentials]]
 # API-key Search and Fetch share an organization limit.
@@ -456,10 +462,9 @@ api_url = "https://api.openai.com"
 api_key_env = "OPENAI_API_KEY"
 max_concurrency = 2
 
-# Search requires explicit provider/model; extra_body may be omitted (defaults {}).
-# Search runs each selected entry, including duplicate provider/model pairs.
-[[search_llm.providers]]
-provider = "openai_main"
+# Set one complete default per searchable alias. Omit this table for Fetch-only aliases.
+# For multiple calls, send an explicit array of entries for llm:openai_main in the request.
+[llm_providers.openai_main.search]
 model = "gpt-4o-mini"
 extra_body = {}
 
@@ -486,8 +491,8 @@ extra_body = {}
 
 # Optional native LLMs. Uncomment the TOML between one pair of BEGIN/END markers,
 # set the credential's environment variable and choose a model available to your account.
-# Each block adds a Search invocation. For Fetch, use [[fetch_llm.providers]] or
-# [[fetch_llm.<stage>.providers]] as its invocation header (e.g. [[fetch_llm.judge.providers]]).
+# For Fetch, add a separate [[fetch_llm.providers]] or [[fetch_llm.<stage>.providers]]
+# entry with provider set to this alias, a model and any required extra_body fields.
 # The tools below enable provider-hosted search. Omit tools to use plain generation.
 # Anthropic still requires a positive integer max_tokens on every invocation.
 
@@ -499,8 +504,7 @@ extra_body = {}
 # api_url = "https://api.openai.com"
 # api_key_env = "OPENAI_API_KEY"
 #
-# [[search_llm.providers]]
-# provider = "openai_responses"
+# [llm_providers.openai_responses.search]
 # model = "gpt-4.1"
 # extra_body = { tools = [{ type = "web_search" }] }
 # END openai_responses
@@ -513,8 +517,7 @@ extra_body = {}
 # api_url = "https://api.anthropic.com"
 # api_key_env = "ANTHROPIC_API_KEY"
 #
-# [[search_llm.providers]]
-# provider = "anthropic_messages"
+# [llm_providers.anthropic_messages.search]
 # model = "claude-sonnet-4-6"
 # extra_body = { max_tokens = 8192, tools = [{ type = "web_search_20250305", name = "web_search" }] }
 # END anthropic_messages
@@ -527,8 +530,7 @@ extra_body = {}
 # api_url = "https://generativelanguage.googleapis.com"
 # api_key_env = "GEMINI_API_KEY"
 #
-# [[search_llm.providers]]
-# provider = "gemini_interactions"
+# [llm_providers.gemini_interactions.search]
 # model = "gemini-3.5-flash"
 # extra_body = { tools = [{ type = "google_search" }] }
 # END gemini_interactions
@@ -542,20 +544,18 @@ max_concurrency = 1       # Optional positive integer; shared by this alias's in
 # rate_limits and min_interval_seconds are optional per alias and count CLI spawns.
 # Representable finite positive seconds; default 300, no Gateway-imposed maximum.
 # Each agy call keeps its configured timeout and Python +5-second protection after quota.
-# Quota waits, both scopes, and OA enrichment can add to total workflow duration.
+# Quota waits and OA enrichment can add to total workflow duration.
 # All business CLI commands wait for a response without a default deadline.
 # Ctrl-C ends the client wait but does not cancel background work.
 # External agy may reject extreme durations.
 timeout_seconds = 300
 pass_env = []             # Additional environment-variable names only.
 
-# Omit this search_agent section, or replace it with [search_agent] providers = [],
-# to disable Agent search. Do not add a second entry just to demonstrate pinning.
-[[search_agent.providers]]
-provider = "antigravity_main"
+# Omit this table to disable Agent search for this alias.
+[agent_providers.antigravity_main.search]
 # Omit model to use the Harness default.
 # model = "MODEL"         # Optional exact slug from your installed agy models.
-# Gateway --model filters configured entries; it cannot override an omitted model.
+# Individual entries in the request can select a different model.
 
 [retry]
 max_attempts = 3

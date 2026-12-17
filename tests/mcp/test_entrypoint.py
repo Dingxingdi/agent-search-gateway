@@ -449,9 +449,18 @@ def test_optional_mcp_metadata() -> None:
     ]
     assert project["dependencies"] == ["httpx>=0.27,<1"]
     assert project["scripts"]["agent-search-gateway"] == "agent_search_gateway.cli:main"
+    assert project["scripts"]["asg"] == project["scripts"]["agent-search-gateway"]
 
 
-@pytest.mark.parametrize("module", ["agent_search_gateway.cli", "agent_search_gateway.mcp"])
+@pytest.mark.parametrize(
+    "module",
+    [
+        "agent_search_gateway.cli",
+        "agent_search_gateway.mcp",
+        "agent_search_gateway.mcp.__main__",
+        "agent_search_gateway.mcp.adapter",
+    ],
+)
 def test_import_has_no_optional_dependencies_or_runtime_side_effects(
     module: str, tmp_path: Path
 ) -> None:

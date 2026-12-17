@@ -135,7 +135,9 @@ async def test_zhihu_rate_gate_spaces_branches_and_refreshes_queued_timestamp(
     assert [(when, stamp) for _, when, stamp in sends] == [(0, 1_800_000_000), (2, 1_800_000_002)]
 
 
-async def test_zhihu_starts_both_branches_before_either_finishes() -> None:
+@pytest.mark.parametrize("first", _BRANCHES)
+async def test_zhihu_starts_both_branches_before_either_finishes(first: str) -> None:
+    second = next(branch for branch in _BRANCHES if branch != first)
     entered = {branch: asyncio.Event() for branch in _BRANCHES}
     release = {branch: asyncio.Event() for branch in _BRANCHES}
     finished = {branch: asyncio.Event() for branch in _BRANCHES}
@@ -159,10 +161,10 @@ async def test_zhihu_starts_both_branches_before_either_finishes() -> None:
         try:
             async with asyncio.timeout(1):
                 await asyncio.gather(*(event.wait() for event in entered.values()))
-                release["global_search"].set()
-                await finished["global_search"].wait()
+                release[first].set()
+                await finished[first].wait()
                 assert not search.done()
-                release["zhihu_search"].set()
+                release[second].set()
                 hits = await search
         finally:
             for event in release.values():
@@ -242,7 +244,9 @@ async def test_zhihu_branch_cancellation_cancels_and_awaits_sibling(
         await asyncio.gather(search, *tasks.values(), return_exceptions=True)
 
 
+@pytest.mark.parametrize("repeat_cancel", [False, True])
 async def test_zhihu_caller_cancellation_awaits_asynchronous_branch_cleanup(
+    repeat_cancel: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
@@ -285,6 +289,12 @@ async def test_zhihu_caller_cancellation_awaits_asynchronous_branch_cleanup(
                 await cleanup_started.wait()
                 await first_done.wait()
                 assert not search.done()
+                if repeat_cancel:
+                    # Let the parent start draining the branch still in its finalizer.
+                    await asyncio.sleep(0)
+                    search.cancel("second cancellation during cleanup")
+                    await asyncio.sleep(0)
+                    assert not search.done()
                 release_cleanup.set()
                 with pytest.raises(asyncio.CancelledError, match="caller cancelled"):
                     await search

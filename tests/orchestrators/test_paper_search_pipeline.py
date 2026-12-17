@@ -7,13 +7,15 @@ import pytest
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import OAResolution
-from agent_search_gateway.orchestrators.paper import PaperSearchOrchestrator
+from agent_search_gateway.models import OAResolution, SearchRequest
+from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import PaperSearchHit
 from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
+from tests.orchestrators.test_keyword_search_pipeline import _stages
 from tests.support.fakes import FakeAcademicSearchProvider, FakeOAResolver
 from tests.support.logging import structured_test_logger
 
@@ -49,11 +51,14 @@ def _orchestrator(
     resolver: object | None = None,
     store: URLStore | None = None,
     logger: object | None = None,
-) -> PaperSearchOrchestrator:
-    return PaperSearchOrchestrator(
-        providers=providers,  # type: ignore[arg-type]
-        aggregator=PaperAggregator(PRIORITY),
-        resolver=resolver,  # type: ignore[arg-type]
+) -> SearchOrchestrator:
+    return SearchOrchestrator(
+        keyword_providers=(),
+        llm_invocations=(),
+        stages=_stages(),
+        academic_providers=providers,  # type: ignore[arg-type]
+        paper_aggregator=PaperAggregator(PRIORITY),
+        paper_resolver=resolver,  # type: ignore[arg-type]
         store=store or URLStore(),
         result_writer=ResultWriter(tmp_path),
         logger=logger,  # type: ignore[arg-type]
@@ -63,13 +68,18 @@ def _orchestrator(
 async def test_paper_search_rejects_empty_query_and_missing_providers(tmp_path: Path) -> None:
     orchestrator = _orchestrator(tmp_path, [])
     with pytest.raises(InputFailure) as empty:
-        await orchestrator.paper_search("   ", request_id="11111111")
-    assert empty.value.code is ErrorCode.EMPTY_QUERY
+        await orchestrator.search(
+            parse_search_request({"keywords": ["   "]}), request_id="11111111"
+        )
+    assert empty.value.code is ErrorCode.BAD_REQUEST
+    with pytest.raises(InputFailure) as missing_text:
+        parse_search_request({})
+    assert missing_text.value.code is ErrorCode.EMPTY_QUERY
 
     with pytest.raises(ExecutionFailure) as missing:
-        await orchestrator.paper_search("query", request_id="22222222")
-    assert missing.value.code is ErrorCode.NO_ACADEMIC_SEARCH_PROVIDERS
-    assert not list(tmp_path.glob("paper-*.jsonl"))
+        await orchestrator.search(SearchRequest(keywords=("query",)), request_id="22222222")
+    assert missing.value.code is ErrorCode.NO_SEARCH_PROVIDERS
+    assert not list(tmp_path.glob("search-*.jsonl"))
 
 
 async def test_partial_success_and_completed_empty_are_success_but_all_fail_is_error(
@@ -78,23 +88,28 @@ async def test_partial_success_and_completed_empty_are_success_but_all_fail_is_e
     failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "failed")
     good = FakeAcademicSearchProvider("openalex", [_hit("openalex", "W1", title="Good")])
     failed = FakeAcademicSearchProvider("core", failure=failure)
-    target = await _orchestrator(tmp_path, [failed, good]).paper_search(
-        "query", request_id="11111111"
+    target = await _orchestrator(tmp_path, [failed, good]).search(
+        SearchRequest(keywords=("query",)), request_id="11111111"
     )
-    assert Path(target).read_text(encoding="utf-8").count("\n") == 1
+    assert Path(target).name == "search-11111111.jsonl"
+    contents = Path(target).read_text(encoding="utf-8")
+    assert contents.count("\n") == 1
+    assert json.loads(contents)["type"] == "paper"
 
     empty_dir = tmp_path / "empty"
     empty = FakeAcademicSearchProvider("openalex", [])
-    empty_target = await _orchestrator(empty_dir, [failed, empty]).paper_search(
-        "query", request_id="22222222"
+    empty_target = await _orchestrator(empty_dir, [failed, empty]).search(
+        SearchRequest(keywords=("query",)), request_id="22222222"
     )
     assert Path(empty_target).read_text(encoding="utf-8") == ""
 
     all_failed_dir = tmp_path / "failed"
     with pytest.raises(ExecutionFailure) as caught:
-        await _orchestrator(all_failed_dir, [failed]).paper_search("query", request_id="33333333")
+        await _orchestrator(all_failed_dir, [failed]).search(
+            SearchRequest(keywords=("query",)), request_id="33333333"
+        )
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
-    assert not list(all_failed_dir.glob("paper-*.jsonl"))
+    assert not list(all_failed_dir.glob("search-*.jsonl"))
 
 
 async def test_valyu_and_semantic_scholar_merge_strong_ids_and_keep_sparse_results(
@@ -155,10 +170,13 @@ async def test_valyu_and_semantic_scholar_merge_strong_ids_and_keep_sparse_resul
         ValyuProvider(valyu_http, api_key=SecretValue("fixture")),
     ]
     orchestrator = _orchestrator(tmp_path, list(providers))
-    target = Path(await orchestrator.paper_search("topic", request_id="12345678"))
+    target = Path(
+        await orchestrator.search(SearchRequest(keywords=("topic",)), request_id="12345678")
+    )
     rows = [json.loads(line) for line in target.read_text().splitlines()]
     assert len(scholar_http.requests) == len(valyu_http.requests) == 1
     assert len(rows) == 4
+    assert all(row["type"] == "paper" for row in rows)
     merged = [row for row in rows if row["sources"] == ["semantic_scholar", "valyu"]]
     assert len(merged) == 2
     merged_by_scholar_id = {row["identifiers"]["semantic_scholar_id"]: row for row in merged}
@@ -216,7 +234,9 @@ async def test_providers_run_concurrently_but_output_uses_configured_order(tmp_p
     second = ControlledProvider("core", _hit("core", "core-2", title="Second"))
     orchestrator = _orchestrator(tmp_path, [first, second])
 
-    task = asyncio.create_task(orchestrator.paper_search("query", request_id="44444444"))
+    task = asyncio.create_task(
+        orchestrator.search(SearchRequest(keywords=("query",)), request_id="44444444")
+    )
     await asyncio.wait_for(first.started.wait(), timeout=1)
     await asyncio.wait_for(second.started.wait(), timeout=1)
     second.release.set()
@@ -266,10 +286,11 @@ async def test_duplicate_hits_merge_then_resolve_doi_once_and_admit_only_landing
             [first, second],
             resolver=resolver,
             store=store,
-        ).paper_search("query", request_id="55555555")
+        ).search(SearchRequest(keywords=("query",)), request_id="55555555")
     )
     payloads = [json.loads(line) for line in target.read_text().splitlines()]
     assert len(payloads) == 1
+    assert payloads[0]["type"] == "paper"
     assert resolver.calls == ["10.1000/shared"]
     assert payloads[0]["pdf_url"] == direct_pdf
     landing = normalize_url("https://publisher.example/landing")
@@ -303,8 +324,9 @@ async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetc
     fetch = build_fetch(store, client, [web])
     assert await fetch.url_fetch(landing) == "landing body"
 
-    path = Path(await search.paper_search("query", request_id="ac001812"))
+    path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac001812"))
     row = json.loads(path.read_text())
+    assert row["type"] == "paper"
     assert (row["url"], row["title"], row["abstract"], row["pdf_url"]) == (
         landing,
         title,
@@ -342,8 +364,8 @@ async def test_title_fallback_is_used_for_landing_admission_and_logs_are_payload
         [_hit("openalex", "W4", title=title, doi=doi, url="https://example.test/paper")],
     )
     store = URLStore()
-    await _orchestrator(tmp_path, [provider], store=store, logger=logger).paper_search(
-        query, request_id="66666666"
+    await _orchestrator(tmp_path, [provider], store=store, logger=logger).search(
+        SearchRequest(keywords=(query,)), request_id="66666666"
     )
     admitted = store.get(normalize_url("https://example.test/paper"))
     assert admitted is not None and admitted.abstract == title
@@ -432,7 +454,9 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
             contact_email=SecretValue("offline@example.test"),
         )
         orchestrator = _orchestrator(tmp_path, providers, resolver=resolver)
-        target = await orchestrator.paper_search("mixed", request_id="77777777")
+        target = await orchestrator.search(
+            SearchRequest(keywords=("mixed",)), request_id="77777777"
+        )
         rows = [json.loads(line) for line in Path(target).read_text().splitlines()]
         assert len(rows) == 1
         assert sorted(sent_hosts) == [
@@ -441,6 +465,7 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
             "openalex.test",
             "semantic.test",
         ]
+        assert rows[0]["type"] == "paper"
         assert rows[0]["sources"] == ["openalex", "crossref"]
         assert rows[0]["abstract"] == "PRIVATE_ABSTRACT"
         assert rows[0]["url"] == "https://openalex.org/W123"
@@ -501,11 +526,12 @@ async def test_oa_outage_keeps_paper_search_completion_and_all_papers(
             contact_email=SecretValue("PRIVATE_EMAIL@example.test"),
         )
         search = _orchestrator(tmp_path, [provider], resolver=CachedOAResolver(resolver))
-        first = await search.paper_search("query", request_id="15151515")
+        first = await search.search(SearchRequest(keywords=("query",)), request_id="15151515")
         assert calls == 4
-        target = await search.paper_search("query", request_id="16161616")
+        target = await search.search(SearchRequest(keywords=("query",)), request_id="16161616")
         assert Path(target).read_bytes() == Path(first).read_bytes()
     rows = [json.loads(line) for line in Path(target).read_text().splitlines()]
+    assert all(row["type"] == "paper" for row in rows)
     assert [row["title"] for row in rows] == ["First", "Second"]
     assert calls == 8
     records = [record for record in caplog.records if getattr(record, "gateway_event", "")]

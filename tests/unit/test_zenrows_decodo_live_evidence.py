@@ -755,9 +755,12 @@ def _metadata(
 ) -> tuple[Runtime, str]:
     store = URLStore()
     paths.results_dir.mkdir(exist_ok=True)
-    result = paths.results_dir / "keyword-evidence.jsonl"
+    result = paths.results_dir / "search-a1b2c3d4.jsonl"
     result.write_text(
-        "".join(json.dumps({"url": url, "abstract": abstract}) + "\n" for url, abstract in rows),
+        "".join(
+            json.dumps({"type": "web", "url": url, "abstract": abstract}) + "\n"
+            for url, abstract in rows
+        ),
         encoding="utf-8",
     )
     if admit:
@@ -977,12 +980,12 @@ async def test_mixed_search_matches_real_admission(provider: str, tmp_path: Path
     )
     assert report["accepted"] == 3
     assert report["links"]["opaque"] == 1 and report["links"]["invalid_redirect"] == 1
-    (result,) = paths.results_dir.glob("keyword-*.jsonl")
+    (result,) = paths.results_dir.glob("search-*.jsonl")
     actual = [json.loads(line) for line in result.read_text().splitlines()]
     assert actual == [
-        {"url": _TARGET, "abstract": "Title fallback"},
-        {"url": "https://wrapped.test/article", "abstract": "Wrapped"},
-        {"url": opaque, "abstract": "Opaque"},
+        {"type": "web", "url": _TARGET, "abstract": "Title fallback"},
+        {"type": "web", "url": "https://wrapped.test/article", "abstract": "Wrapped"},
+        {"type": "web", "url": opaque, "abstract": "Opaque"},
     ]
 
 
@@ -1659,6 +1662,7 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     async def inspected(*args: Any, **kwargs: Any) -> Runtime:
         config = args[0]
         assert config.retry.max_attempts == 1
+        assert not config.llm.search_invocations and not config.agent.search_invocations
         assert config.retry.request_timeout_seconds == (200 if provider == "zenrows" else 170)
         runtime = await original(*args, **kwargs)
         built.append(runtime)
@@ -1685,9 +1689,11 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     assert built and command.await_count == 1
     assert command.await_args is not None
     args = command.await_args.args[0]
-    assert args.command == ("keyword-search" if stage == "search" else "url-fetch")
+    assert args.command == stage
     if stage == "search":
-        assert args.provider == provider
+        assert json.loads(args.providers) == {f"web:{provider}": [{}]}
+        assert args.keywords == ["Python asyncio documentation"]
+        assert args.question is args.include_others is None
 
 
 @pytest.mark.parametrize("status", [202, 204])

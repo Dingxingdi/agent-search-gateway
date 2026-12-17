@@ -221,7 +221,8 @@ async def test_partial_build_and_startup_error_resources(
 
 
 @pytest.mark.parametrize(
-    "failure", ["last-client", "stage-assembly", "build-cancel", "startup-cancel", "shutdown"]
+    "failure",
+    ["last-client", "stage-assembly", "catalog", "build-cancel", "startup-cancel", "shutdown"],
 )
 async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -234,6 +235,7 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
                 alias: {
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
+                    **({"search": {"model": "search"}} if alias == "public_only" else {}),
                     "credentials": [
                         {"api_url": f"https://{alias}-{index}.example.test", field: "SYNTHETIC"}
                         for index in range(2)
@@ -241,7 +243,6 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
                 }
                 for alias in ("public_only", "stage_only")
             },
-            "search_llm": {"providers": [{"provider": "public_only", "model": "search"}]},
             "fetch_llm": {
                 "providers": [{"provider": "public_only", "model": "public"}],
                 **{
@@ -278,12 +279,16 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
         error = primary if failure == "stage-assembly" else asyncio.CancelledError()
         # The actual Fetch scheduler has already been assembled when stages are built.
         monkeypatch.setattr(runtime, "LLMStages", Mock(side_effect=error))
+    elif failure == "catalog":
+        monkeypatch.setattr(
+            "agent_search_gateway.orchestrators.search.build_catalog", Mock(side_effect=primary)
+        )
     paths = RuntimePaths.from_home(tmp_path)
 
     async def build() -> runtime.Runtime:
         return await runtime.Runtime.build(config, paths, http_client_factory=factory)
 
-    if failure in {"last-client", "stage-assembly"}:
+    if failure in {"last-client", "stage-assembly", "catalog"}:
         with pytest.raises(ValueError) as caught:
             await build()
         assert caught.value is primary
