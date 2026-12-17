@@ -695,7 +695,7 @@ def test_readme_documents_request_scoped_provider_and_model_selection() -> None:
 def test_request_selectors_are_documented_in_public_policy_and_changelog() -> None:
     public = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
+    release = changelog.split("## [9.0.0]", 1)[1].split("\n## ", 1)[0]
     assert "breaking" in release.lower()
     for term in ("--providers", "include_others", "search_llm", "search_agent", "fetch_llm"):
         assert term in public and term in release

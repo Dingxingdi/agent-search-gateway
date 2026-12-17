@@ -5,7 +5,7 @@
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated Web results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
-**Unreleased interface.** These examples require matching builds from this checkout. For v8.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/README.md). Before upgrading, follow the [unified search migration](#unified-search-migration).
+**Breaking changes in v9.0.0.** Upgrade the CLI, daemon and MCP server together. For v8.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/README.md). Before upgrading, follow the [unified search migration](#unified-search-migration).
 
 The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently.
 
@@ -17,10 +17,10 @@ Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/
 
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v8.0.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v8.0.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v9.0.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v9.0.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-8.0.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-8.0.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-8.0.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-8.0.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-9.0.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-9.0.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-9.0.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-9.0.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
@@ -32,7 +32,7 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 ### Version-matched configuration
 
-For this unreleased checkout use the accompanying [config.example.toml](config.example.toml) and migrate existing files manually. The downloader below is for matching official releases with the unified Search schema. It rejects the old Search lists. For v8.0.0 follow its tagged installation instructions.
+For v9.0.0, use the [tagged configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/config.example.toml) or the downloader below. The downloader rejects the old Search lists. Migrate existing files manually. For v8.0.0, follow its tagged installation instructions.
 
 If you already use Parallel, Firecrawl, open-webSearch or arXiv, check the [provider options migration](#provider-options-migration) before starting an upgraded daemon.
 
@@ -133,7 +133,7 @@ else:
 PY
 ```
 
-If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `8.0.0` always selects the official `v8.0.0` template here.
+If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `9.0.0` always selects the official `v9.0.0` template here.
 
 Adjust the enabled providers in your file. Only providers that require credentials use `api_key_env` in the default template. Providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only. Credential values remain in the daemon process environment.
 
@@ -816,7 +816,7 @@ Aliases match exactly, including case. A bare `valyu` targets both registrations
 
 ### Unified search migration
 
-**Breaking change after v8.0.0.** The old commands, tools, request fields and Search lists are rejected. There is no compatibility mode.
+**Breaking change in v9.0.0.** The old commands, tools, request fields and Search lists are rejected. There is no compatibility mode.
 
 | Previous interface | Replacement |
 |---|---|
