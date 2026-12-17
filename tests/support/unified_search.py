@@ -425,7 +425,8 @@ class Scenario:
         (path,) = self.paths.results_dir.iterdir()
         assert path.match("search-*.jsonl")
         assert path.read_bytes() == expected
-        assert result == (expected.decode() if mcp else str(path))
+        # The writer returns the resolved path, including when /tmp is a symlink on macOS.
+        assert result == (expected.decode() if mcp else str(path.resolve()))
         self.check_cost(fetched=False)
         assert self.stages == []
         records = self.runtime.store._records
