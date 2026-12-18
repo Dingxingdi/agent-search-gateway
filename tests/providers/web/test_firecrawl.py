@@ -620,6 +620,20 @@ async def test_firecrawl_preserves_text_without_a_leading_pdf_signature(body: st
     assert await _scrape({"success": True, "data": page}, {}) == URLFetchCandidate(body, body)
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "%PDF- is the magic number for a PDF.",
+        "%PDF-1.7 starts the header of a version 1.7 file.",
+        "JVBERi0 is the Base64 prefix of a PDF.",
+        "JVBERi0xLjQKJSVFT0YK is an encoded example.",
+    ],
+)
+async def test_firecrawl_preserves_articles_opening_with_a_pdf_marker(body: str) -> None:
+    page = {"markdown": body, "metadata": {"contentType": "text/html"}}
+    assert await _scrape({"success": True, "data": page}, {}) == URLFetchCandidate(body, body)
+
+
 @pytest.mark.parametrize("field", ["markdown", "rawHtml"])
 @pytest.mark.parametrize(
     "signature",
@@ -628,6 +642,11 @@ async def test_firecrawl_preserves_text_without_a_leading_pdf_signature(body: st
         "JVBERi0xLjQKJSVFT0YK",
         "\ufeff%PDF-1.7",
         "DaTa:Application/PDF;BaSe64,JVBERi0xLjcK",
+        pytest.param(" " * 128 + "%PDF-1.7", id="long-leading-whitespace"),
+        pytest.param(
+            "data:application/pdf;name=" + "a" * 110 + ".pdf;base64,JVBERi0xLjcK",
+            id="long-data-uri-header",
+        ),
     ],
 )
 @pytest.mark.parametrize("fields", [{}, {"parsers": ["pdf"]}])

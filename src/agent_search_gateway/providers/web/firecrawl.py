@@ -1,6 +1,7 @@
 """Firecrawl v2 search and scrape adapter."""
 
 import logging
+import re
 from collections.abc import Mapping
 
 from ...errors import ExecutionFailure
@@ -39,13 +40,21 @@ def _v2_endpoint(api_url: str, suffix: str) -> str:
     return endpoint(base, f"/v2/{suffix.lstrip('/')}")
 
 
+# A versioned PDF header occupies its own line. An article may simply quote the marker.
+_PDF_HEADER = re.compile(r"[\s\ufeff]*%PDF-[0-9]\.[0-9][ \t]*(?:[\r\n]|\Z)")
+_BASE64_PDF = re.compile(r"[\s\ufeff]*(?:(?i:data:[^,]*;base64,)\s*)?JVBERi0")
+
+
 def _has_pdf_signature(value: str) -> bool:
-    # Firecrawl may return the original file as text or Base64 in either body field.
-    prefix = value[:128].lstrip().removeprefix("\ufeff").lstrip()
-    header, _, payload = prefix.partition(",")
-    if header.lower().startswith("data:") and header.lower().endswith(";base64"):
-        return payload.lstrip().startswith("JVBERi0")
-    return prefix.startswith(("%PDF-", "JVBERi0"))
+    if _PDF_HEADER.match(value):
+        return True
+    marker = _BASE64_PDF.match(value)
+    if marker is None:
+        return False
+    # Sample after the marker so padding and long data URI headers cannot hide it.
+    # An encoded eight-byte header has at least 12 characters including the seven above.
+    sample = value[marker.end() : marker.end() + 128].rstrip()
+    return len(sample) >= 5 and re.fullmatch(r"[A-Za-z0-9+/\r\n]+={0,2}", sample) is not None
 
 
 def _page_body(

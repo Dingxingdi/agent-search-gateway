@@ -350,6 +350,7 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
     [
         ("rawBase64", {}, ""),
         ("markdown", {}, ""),
+        ("markdown", {}, " " * 128),
         ("rawHtml", {"extra_body": {"fetch": {"parsers": ["pdf"]}}}, ""),
         (
             "rawHtml",
@@ -361,6 +362,7 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
     ids=[
         "raw-base64-only",
         "default-markdown",
+        "padded-markdown",
         "raw-html-with-pdf",
         "raw-html-data-uri",
         "raw-html-with-image-parser",
