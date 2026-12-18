@@ -3,7 +3,8 @@
 import logging
 import re
 from base64 import b64decode
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from itertools import chain, islice, takewhile
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
@@ -42,32 +43,83 @@ def _v2_endpoint(api_url: str, suffix: str) -> str:
 
 
 _PDF_HEADER = re.compile(r"[\s\ufeff]*%PDF-[0-9]\.[0-9][ \t]*(?:[\r\n]\s*|\Z)")
-_PDF_STRUCTURE = re.compile(
-    r"(?:\A|[\r\n])[ \t]*(?:[0-9]+[ \t]+[0-9]+[ \t]+obj\b|%%EOF\b|%[\x80-\xff]{4})"
-)
 _BASE64_PDF = re.compile(r"[\s\ufeff]*(?P<uri>(?i:data:[^,]*;base64,)\s*)?(?=JVBERi0)")
+_PDF_WHITESPACE = "\x00\t\n\f\r "
+
+
+def _decoded_chunks(value: str, start: int) -> Iterator[str]:
+    """Decode only as far as the first PDF tokens, even for line-wrapped data."""
+    chars = (char for char in islice(value, start, None) if char not in "\r\n")
+    while block := "".join(islice(chars, 1024)).rstrip():
+        yield b64decode(block + "=" * (-len(block) % 4), validate=True).decode("latin-1")
+
+
+def _pdf_comment(chars: Iterator[str], *, leading: bool) -> str | None:
+    """Consume a comment without buffering a potentially long line."""
+    line = takewhile(lambda c: c not in "\r\n", chars)
+    # Only leading comments can identify a file. Between tokens they are separators.
+    marker = "".join(islice(line, 4)) if leading else ""
+    if re.fullmatch(r"[\x80-\xff]{4}", marker):
+        return "%" + marker
+    if marker == "%EOF" and all(c in _PDF_WHITESPACE for c in line):
+        return "%%EOF"
+    for _ in line:
+        pass
+    return None
+
+
+def _pdf_tokens(chars: Iterator[str]) -> Iterator[str]:
+    """Read short tokens, treating comments as whitespace (ISO 32000-1 §7.2)."""
+    leading = True
+    token = ""
+    for char in chars:
+        if char not in _PDF_WHITESPACE + "%()<>[]{}/":
+            token += char
+            if len(token) > 32:
+                yield ""  # Too long to be an object number, generation or keyword.
+                return
+            continue
+        if token:
+            yield token
+            leading = False
+            token = ""
+        if char == "%":
+            if marker := _pdf_comment(chars, leading=leading):
+                yield marker
+        elif char not in _PDF_WHITESPACE:
+            yield char
+    if token:
+        yield token
 
 
 def _has_pdf_signature(value: str) -> bool:
     encoded = _BASE64_PDF.match(value)
-    if encoded:
-        # Inspect only the opening bytes, allowing for line-wrapped Base64.
-        sample = value[encoded.end() : encoded.end() + 2048].rstrip()
-        prefix = sample.replace("\r", "").replace("\n", "")[:1024]
-        try:
-            value = b64decode(prefix + "=" * (-len(prefix) % 4), validate=True).decode("latin-1")
-        except ValueError:
+    chunks = _decoded_chunks(value, encoded.end()) if encoded else iter((value,))
+    try:
+        first = next(chunks, "")
+        header = _PDF_HEADER.match(first)
+        if not header:
             return False
-
-    header = _PDF_HEADER.match(value)
-    if not header:
+        # Inspect only the opening tokens. Prose may quote PDF syntax later on.
+        body = chain(islice(first, header.end(), None), chain.from_iterable(chunks))
+        tokens = _pdf_tokens(body)
+        number = next(tokens, None)
+        if number is None:
+            # Only a bare file header has no following content. Preserve quoted examples.
+            return header.end() == len(first) and (encoded is None or encoded["uri"] is not None)
+        if number == "%%EOF":
+            return next(tokens, None) is None
+        if number.startswith("%"):  # Binary comment.
+            return True
+        if not (number.isdecimal() and next(tokens, "").isdecimal() and next(tokens, "") == "obj"):
+            return False
+        # A tutorial may put prose right after a quoted object declaration.
+        # PDF values starting with a word are limited to a few keywords.
+        word = next(tokens, "")
+        return not word.isalpha() or word in {"true", "false", "null", "stream"}
+    except ValueError:
+        # A sentence beginning with a Base64 example is not an encoded file.
         return False
-    if header.end() == len(value):
-        # An isolated raw header or data URI has no body. A bare encoded example can be text.
-        return encoded is None or encoded["uri"] is not None
-    # Articles can quote a version header on its own line. Look for an indirect
-    # object, end marker or binary comment before discarding the following text.
-    return _PDF_STRUCTURE.search(value[header.end() : header.end() + 1024]) is not None
 
 
 def _page_body(

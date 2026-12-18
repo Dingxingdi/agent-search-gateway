@@ -627,6 +627,14 @@ async def test_firecrawl_preserves_text_without_a_leading_pdf_signature(body: st
         "%PDF- is the magic number for a PDF.",
         "%PDF-1.7 starts the header of a version 1.7 file.",
         "%PDF-1.7\nThis is an article about PDF headers.",
+        "%PDF-1.7\nThis tutorial explains the declaration below.\n1 0 obj\n<<>>\nendobj",
+        "%PDF-1.7\n1 0 obj is the declaration for the first object.",
+        "%PDF-1.7\n1 0 obj\nThis article explains both lines.",
+        "%PDF-1.7\n% A note\nThe final marker looks like this.\n%%EOF",
+        "%PDF-1.7\n%%EOF is the final marker.",
+        "%PDF-1.7\nbinary-comment is a term used below.",
+        "%PDF-1.7\n%%EOF\nThese two lines illustrate a header and an end marker.",
+        b64encode(b"%PDF-1.7\nThe final marker looks like this.\n%%EOF").decode("ascii"),
         "\ufeff%PDF-1.7\r\n\r\nAn example of a header on its own line.",
         b64encode(b"%PDF-1.7\n").decode("ascii"),
         b64encode(b"%PDF-1.7\nThis is an article.").decode("ascii"),
@@ -637,6 +645,29 @@ async def test_firecrawl_preserves_text_without_a_leading_pdf_signature(body: st
 async def test_firecrawl_preserves_articles_opening_with_a_pdf_marker(body: str) -> None:
     page = {"markdown": body, "metadata": {"contentType": "text/html"}}
     assert await _scrape({"success": True, "data": page}, {}) == URLFetchCandidate(body, body)
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize("encoded", [False, True], ids=["raw", "base64"])
+@pytest.mark.parametrize(
+    "opening",
+    [
+        pytest.param("%comment\n" * 128 + "1 0 obj", id="comment-block"),
+        pytest.param("%" + "a" * 6000 + "\r1 0 obj", id="long-comment"),
+        pytest.param("1\n0\r\nobj", id="split-object"),
+        pytest.param("1% number\n0\fobj", id="comment-between-tokens"),
+        pytest.param("1%\xe2\xe3\xcf\xd3 note\n0 obj", id="binary-comment-between-tokens"),
+        pytest.param("%note\r" * 256 + "1\x000\tobj", id="null-separator"),
+    ],
+)
+async def test_firecrawl_detects_first_pdf_object_after_comments(
+    field: str, encoded: bool, opening: str
+) -> None:
+    document = "%PDF-1.7\n" + opening + "\n<< /Type /Catalog >>\nendobj\n" + " " * 2048 + "%%EOF"
+    value = encodebytes(document.encode("latin-1")).decode("ascii") if encoded else document
+    page = {"markdown": "Article", "rawHtml": "<p>Article</p>", field: value}
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": page})
 
 
 @pytest.mark.parametrize("field", ["markdown", "rawHtml"])

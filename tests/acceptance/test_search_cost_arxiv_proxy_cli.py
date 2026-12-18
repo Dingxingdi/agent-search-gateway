@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from base64 import b64encode
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -385,11 +386,24 @@ async def test_firecrawl_quoted_pdf_header_keeps_article_without_fallback(
         "raw-html-with-image-parser",
     ],
 )
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "JVBERi0xLjQKJSVFT0YK",
+        b64encode(
+            b"%PDF-1.7\n" + b"%comment\n" * 128 + b"1\n0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF"
+        ).decode("ascii"),
+    ],
+    ids=["minimal", "long-comments-split-object"],
+)
 async def test_firecrawl_base64_only_fetch_uses_existing_fallback(
-    paths: RuntimePaths, body_field: str, firecrawl_options: dict[str, object], prefix: str
+    paths: RuntimePaths,
+    body_field: str,
+    firecrawl_options: dict[str, object],
+    prefix: str,
+    marker: str,
 ) -> None:
     calls: list[httpx.Request] = []
-    marker = "JVBERi0xLjQKJSVFT0YK"
     page: dict[str, object] = {body_field: prefix + marker}
     if body_field != "rawBase64":
         page["metadata"] = {"contentType": "Application/PDF; version=1.4"}
