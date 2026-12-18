@@ -671,6 +671,16 @@ async def test_firecrawl_preserves_articles_opening_with_a_pdf_marker(body: str)
         "<< Here is how a dictionary is written >>\nendobj",
         "<< /Name /X >\nendobj",
         "123\nendobj\n2 more examples follow.",
+        "1" * 32 + "letters\nendobj",
+        "[1 2 The array has two entries.]\nendobj",
+        "[1 << /Type /Catalog\nExplanation in a nested dictionary.\n>>]\nendobj",
+        "<< /Type /Catalog\nThis line explains the dictionary.\n>>\nendobj",
+        "<< /Type /Catalog /Missing >>\nendobj",
+        "<< /Type /Catalog\nThis describes a stream.\n>>\nstream\nabc\nendstream\nendobj",
+        "<< /Length 3 >>\nstream\nA tutorial about stream contents.",
+        "<< /Length 3 >>\nstream\nabc\nendstream\nendobj\nThe previous example has three bytes.",
+        "2 0 Reference is a phrase.\nendobj",
+        "[2 0 R is a reference]\nendobj",
     ],
 )
 async def test_firecrawl_preserves_pdf_tutorials(field: str, encoded: bool, example: str) -> None:
@@ -694,6 +704,8 @@ async def test_firecrawl_preserves_pdf_tutorials(field: str, encoded: bool, exam
 @pytest.mark.parametrize(
     "operand",
     [
+        "2 0 R",
+        "2 % intervening comment\n0 R",
         "false",
         "true",
         "null",
@@ -709,6 +721,11 @@ async def test_firecrawl_preserves_pdf_tutorials(field: str, encoded: bool, exam
         "<" + "AF" * 1100 + ">",
         r"(percent % and escaped \(parenthesis\))",
         "[1 0 R /Foo (abc)]",
+        "[1 2 3 4 5.5 true false null [] <<>>]",
+        "<< /Kids [1 0 R 2 0 R] /Info << /Hex <DEADBEEF> /Flag true >> >>",
+        "<< /Long <" + "1234567890" * 100 + "> >>",
+        "<< /Length 2 0 R >>\nstream\nabc\nendstream",
+        "<< /Length 5 >>\r\nstream\r\na%()b\r\nendstream",
         "<<>>",
         "<< /Sub << /Key (x) >> /Key [ /X /Y ] >>",
         "<< /Key (percent % and /endobj) >>",
@@ -721,6 +738,26 @@ async def test_firecrawl_rejects_pdf_object_values(field: str, encoded: bool, op
     value = b64encode(document.encode("ascii")).decode("ascii") if encoded else document
     with pytest.raises(ExecutionFailure, match="page body is empty"):
         await _scrape({"success": True, "data": {field: value}})
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["fragment", "indexed"])
+@pytest.mark.parametrize("length", [4095, 4096, 4097])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_firecrawl_checks_long_unpadded_stream_ending(
+    indexed: bool, length: int, wrapped: bool
+) -> None:
+    start = f"%PDF-1.7\n1 0 obj\n<< /Length {length} >>\nstream\n".encode("ascii")
+    document = start + b"x" * length + b"\nendstream\nendobj\n"
+    if indexed:
+        offset = len(document)
+        document += b"xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 >>\n"
+        document += f"startxref\n{offset}\n".encode("ascii")
+    document += b"%%EOF"
+    encode = encodebytes if wrapped else b64encode
+    value = encode(document).decode("ascii").rstrip().rstrip("=")
+    page = {"markdown": "data:application/pdf;base64," + value}
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": page})
 
 
 @pytest.mark.parametrize("field", ["markdown", "rawHtml"])

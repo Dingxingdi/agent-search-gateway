@@ -823,6 +823,10 @@ asg search --keywords retrieval --providers '{"web:open_websearch":[{"extra_body
 
 For ZenRows, opt into adaptive access separately with `extra_body.search.mode = "auto"` and `extra_body.fetch.mode = "auto"`. Remove manual `js_render` and `premium_proxy` flags even when false, including in credential endpoint queries.
 
+If a ZenRows credential URL already sets adaptive mode, leave the corresponding mode out of `extra_body` to avoid a duplicate key.
+
+**Rolling back to v9.** Save a copy of your configuration before editing it. The v9 daemon sets ZenRows adaptive mode itself and rejects either explicit mode setting above. To roll back, restore your saved file or remove both ZenRows mode settings from `extra_body`. Remove any matching request overrides, run `asg doctor` with v9, then restart the matching daemon and clients.
+
 ### Check costs and restart
 
 Review the [2026-12-18 supplier defaults and costs](docs/provider-rate-limits.md#native-request-options-and-costs), especially Parallel mode, Nimble depth, Firecrawl PDF parsing and academic page sizes. Local request limits cannot cap spending. Retries, credential changes and Fetch fallback can each add charges, even when the gateway discards a result.
