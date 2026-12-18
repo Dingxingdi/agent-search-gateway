@@ -821,11 +821,14 @@ With [engines only](#doubao-youcom-keenable-and-open-websearch), the daemon choo
 asg search --keywords retrieval --providers '{"web:open_websearch":[{"extra_body":{"limit":7}}]}'
 ```
 
-For ZenRows, opt into adaptive access separately with `extra_body.search.mode = "auto"` and `extra_body.fetch.mode = "auto"`. Remove manual `js_render` and `premium_proxy` flags even when false, including in credential endpoint queries.
+To keep ZenRows adaptive access on every credential, including backups, choose one approach for the whole pool.
 
-If a ZenRows credential URL already sets adaptive mode, leave the corresponding mode out of `extra_body` to avoid a duplicate key.
+- **Provider settings.** Remove `mode` from every credential URL. Under `[web_providers.zenrows]`, set `extra_body.search.mode = "auto"` and `extra_body.fetch.mode = "auto"`. Set just one if you want adaptive access only for that operation.
+- **Credential URLs.** Set `mode=auto` on every credential URL. This applies to both operations. Omit `mode` from the provider settings and from request overrides.
 
-**Rolling back to v9.** Save a copy of your configuration before editing it. The v9 daemon sets ZenRows adaptive mode itself and rejects either explicit mode setting above. To roll back, restore your saved file or remove both ZenRows mode settings from `extra_body`. Remove any matching request overrides, run `asg doctor` with v9, then restart the matching daemon and clients.
+A mixed pool can leave a backup without adaptive access. If even one URL supplies `mode`, a shared setting or request override for that key conflicts with it. When using adaptive access, remove `js_render` and `premium_proxy` for that operation from the credential URLs, settings and requests, even when false.
+
+**Rolling back to v9.** Save a copy of your configuration before editing it. The v9 daemon adds `mode=auto` itself and rejects explicit ZenRows mode settings in `extra_body`. Restore the saved file or remove the new mode settings, including any you added to credential URLs. Remove matching request overrides, run `asg doctor` with v9, then restart the matching daemon and clients.
 
 ### Check costs and restart
 

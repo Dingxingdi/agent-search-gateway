@@ -52,16 +52,15 @@ def _page_body(
     raw = raw_html or markdown
     metadata = result.get("metadata")
     content_type = metadata.get("contentType") if isinstance(metadata, dict) else None
-    unparsed_pdf = (
-        not pdf_parser_enabled
-        and isinstance(content_type, str)
-        and content_type.partition(";")[0].strip().casefold() == "application/pdf"
+    media_type = (
+        content_type.partition(";")[0].strip().casefold() if isinstance(content_type, str) else ""
     )
+    text_page = media_type.startswith("text/") or media_type == "application/xhtml+xml"
     if (
-        unparsed_pdf
+        (not pdf_parser_enabled and media_type == "application/pdf")
         or not raw.strip()
-        or _has_pdf_signature(markdown)
-        or _has_pdf_signature(raw_html)
+        or _has_pdf_signature(markdown, text_page=text_page)
+        or _has_pdf_signature(raw_html, text_page=text_page)
     ):
         raise failure(
             provider,

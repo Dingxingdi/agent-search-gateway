@@ -678,6 +678,9 @@ async def test_firecrawl_preserves_articles_opening_with_a_pdf_marker(body: str)
         "<< /Type /Catalog /Missing >>\nendobj",
         "<< /Type /Catalog\nThis describes a stream.\n>>\nstream\nabc\nendstream\nendobj",
         "<< /Length 3 >>\nstream\nA tutorial about stream contents.",
+        "<< /Length 3 >>\nstream\nabc\nendstream\n% a comment\nendobj is the final keyword.",
+        "<< /Length 3 >>\nstream\nabc\nendstream\n% a comment containing endobj",
+        "<< /Length 3 >>\nstream\nabc\nendstream\n% endobj\nThe example ends here.",
         "<< /Length 3 >>\nstream\nabc\nendstream\nendobj\nThe previous example has three bytes.",
         "2 0 Reference is a phrase.\nendobj",
         "[2 0 R is a reference]\nendobj",
@@ -738,6 +741,56 @@ async def test_firecrawl_rejects_pdf_object_values(field: str, encoded: bool, op
     value = b64encode(document.encode("ascii")).decode("ascii") if encoded else document
     with pytest.raises(ExecutionFailure, match="page body is empty"):
         await _scrape({"success": True, "data": {field: value}})
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize(
+    "media_type", ["Text/HTML; charset=UTF-8", "text/plain", "application/xhtml+xml"]
+)
+async def test_firecrawl_preserves_a_literal_header_on_a_text_page(
+    field: str, media_type: str
+) -> None:
+    page = {
+        "metadata": {"contentType": media_type},
+        "markdown": "Article",
+        "rawHtml": "<p>Article</p>",
+        field: "%PDF-1.7",
+    }
+    candidate = await _scrape({"success": True, "data": page})
+    assert candidate.raw_content == page["rawHtml"]
+    assert candidate.content == page["markdown"]
+    page[field] = "%PDF-1.7\n1 0 obj\ntrue\nendobj\n%%EOF"
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": page})
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize("encoded", [False, True], ids=["raw", "base64"])
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "endstream\nendobj\n%%EOF\x00\t\n",
+        "endstream\n%comment\nendobj\n%%EOF",
+        "endstream%comment\rendobj%other comment\r%%EOF\r\n\x00",
+        "endstream\x00endobj\x00%%EOF\x00",
+        "endstream\n%comment\nendobj",
+        "endstream\nendobj\nstartxref\n%comment\n42\n%%EOF\x00",
+    ],
+)
+async def test_firecrawl_pdf_stream_end_ignores_comments_and_whitespace(
+    field: str, encoded: bool, ending: str
+) -> None:
+    document = "%PDF-1.7\n1 0 obj\n<< /Length 3 >>\nstream\nabc\n" + ending
+    value = b64encode(document.encode("ascii")).decode("ascii") if encoded else document
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": {field: value}})
+
+
+async def test_firecrawl_trims_pdf_whitespace_around_encoded_stream() -> None:
+    document = b"%PDF-1.7\n1 0 obj\n<< /Length 3 >>\nstream\nabc\nendstream\nendobj\n%%EOF"
+    value = "\x00\t" + b64encode(document).decode("ascii") + "\n\x00"
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": {"markdown": value}})
 
 
 @pytest.mark.parametrize("indexed", [False, True], ids=["fragment", "indexed"])

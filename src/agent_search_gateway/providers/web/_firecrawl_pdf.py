@@ -11,8 +11,8 @@ from collections.abc import Iterator
 from itertools import chain, islice, takewhile
 from string import hexdigits
 
-_PDF_HEADER = re.compile(r"[\s\ufeff]*%PDF-[0-9]\.[0-9][ \t]*(?:[\r\n]\s*|\Z)")
-_BASE64_PDF = re.compile(r"[\s\ufeff]*(?P<uri>(?i:data:[^,]*;base64,)\s*)?(?=JVBERi0)")
+_PDF_HEADER = re.compile(r"[\s\x00\ufeff]*%PDF-[0-9]\.[0-9][ \t\x00\f]*(?:[\r\n][\s\x00]*|\Z)")
+_BASE64_PDF = re.compile(r"[\s\x00\ufeff]*(?P<uri>(?i:data:[^,]*;base64,)[\s\x00]*)?(?=JVBERi0)")
 _PDF_WHITESPACE = "\x00\t\n\f\r "
 _PDF_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 
@@ -20,7 +20,7 @@ _PDF_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 def _decoded_chunks(value: str, start: int) -> Iterator[str]:
     """Decode only as far as the first PDF tokens, even for line-wrapped data."""
     chars = (char for char in islice(value, start, None) if char not in "\r\n")
-    while block := "".join(islice(chars, 1024)).rstrip():
+    while block := "".join(islice(chars, 1024)).rstrip(_PDF_WHITESPACE):
         yield b64decode(block + "=" * (-len(block) % 4), validate=True).decode("latin-1")
 
 
@@ -163,10 +163,21 @@ def _object_header(number: str, tokens: Iterator[str]) -> bool:
     return number.isdecimal() and next(tokens, "").isdecimal() and next(tokens, "") == "obj"
 
 
+def _closing_tokens(tail: str) -> list[str]:
+    """Read only non-comment tokens and the complete EOF marker in the tail."""
+    words = []
+    for item in re.findall(r"%[^\r\n]*|[^%\x00\t\n\f\r ]+", tail):
+        if not item.startswith("%"):
+            words.append(item)
+        elif item.rstrip(_PDF_WHITESPACE) == "%%EOF":
+            words.append("%%EOF")
+    return words
+
+
 def _stream_ending(value: str, encoded: re.Match[str] | None) -> bool:
     """Check the tail for a closed stream or file without decoding the full stream."""
     end = len(value)
-    while end and value[end - 1].isspace():
+    while end and value[end - 1] in _PDF_WHITESPACE:
         end -= 1
     tail = value[max(0, end - 4096) : end]
     if encoded:
@@ -177,19 +188,17 @@ def _stream_ending(value: str, encoded: re.Match[str] | None) -> bool:
             skipped -= value.count(newline, encoded.end(), start)
         block = value[start:end].replace("\r", "").replace("\n", "")
         block = block[-skipped % 4 :]
-        tail = b64decode(block + "=" * (-len(block) % 4), validate=True).decode("latin-1").rstrip()
-    parts = tail.removesuffix("%%EOF").split()
-    if parts[-2:] == ["endstream", "endobj"]:
-        return True
-    return (
-        tail.endswith("%%EOF")
-        and len(parts) >= 2
-        and parts[-2] == "startxref"
-        and parts[-1].isdecimal()
-    )
+        data = b64decode(block + "=" * (-len(block) % 4), validate=True)
+        tail = data.decode("latin-1").rstrip(_PDF_WHITESPACE)
+    words = _closing_tokens(tail)
+    if words[-1:] == ["%%EOF"]:
+        words.pop()
+        if len(words) >= 2 and words[-2] == "startxref" and words[-1].isdecimal():
+            return True
+    return words[-2:] == ["endstream", "endobj"]
 
 
-def has_pdf_signature(value: str) -> bool:
+def has_pdf_signature(value: str, *, text_page: bool = False) -> bool:
     """Recognize document structure, preserving text that only quotes PDF syntax."""
     encoded = _BASE64_PDF.match(value)
     chunks = _decoded_chunks(value, encoded.end()) if encoded else iter((value,))
@@ -202,7 +211,12 @@ def has_pdf_signature(value: str) -> bool:
         tokens = _references(_pdf_tokens(body))
         number = next(tokens, None)
         if number is None:
-            return header.end() == len(first) and (encoded is None or encoded["uri"] is not None)
+            # A text page can consist entirely of a literal version marker.
+            return (
+                not text_page
+                and header.end() == len(first)
+                and (encoded is None or encoded["uri"] is not None)
+            )
         if number == "%%EOF":
             return next(tokens, None) is None
         if number.startswith("%"):  # Binary comment.
