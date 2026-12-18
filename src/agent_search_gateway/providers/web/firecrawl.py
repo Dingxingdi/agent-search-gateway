@@ -45,6 +45,7 @@ def _v2_endpoint(api_url: str, suffix: str) -> str:
 _PDF_HEADER = re.compile(r"[\s\ufeff]*%PDF-[0-9]\.[0-9][ \t]*(?:[\r\n]\s*|\Z)")
 _BASE64_PDF = re.compile(r"[\s\ufeff]*(?P<uri>(?i:data:[^,]*;base64,)\s*)?(?=JVBERi0)")
 _PDF_WHITESPACE = "\x00\t\n\f\r "
+_PDF_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 
 
 def _decoded_chunks(value: str, start: int) -> Iterator[str]:
@@ -68,28 +69,97 @@ def _pdf_comment(chars: Iterator[str], *, leading: bool) -> str | None:
     return None
 
 
+def _pdf_literal_closed(chars: Iterator[str]) -> bool:
+    """A percent sign inside a literal string does not begin a comment."""
+    depth = 1
+    for char in chars:
+        if char == "\\":
+            next(chars, None)
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if not depth:
+                return True
+    return False
+
+
 def _pdf_tokens(chars: Iterator[str]) -> Iterator[str]:
     """Read short tokens, treating comments as whitespace (ISO 32000-1 §7.2)."""
     leading = True
     token = ""
     for char in chars:
         if char not in _PDF_WHITESPACE + "%()<>[]{}/":
-            token += char
-            if len(token) > 32:
-                yield ""  # Too long to be an object number, generation or keyword.
-                return
+            # Bound storage for long names, numbers and hexadecimal strings.
+            if len(token) < 32:
+                token += char
             continue
         if token:
-            yield token
+            # The stream keyword requires an immediate line ending.
+            yield "stream\n" if token == "stream" and char in "\r\n" else token
             leading = False
             token = ""
         if char == "%":
             if marker := _pdf_comment(chars, leading=leading):
                 yield marker
+        elif char == "/":
+            token = "/"
+        elif char == "(":
+            if not _pdf_literal_closed(chars):
+                return
+            yield "()"
         elif char not in _PDF_WHITESPACE:
             yield char
     if token:
         yield token
+
+
+def _pdf_object_header(number: str, tokens: Iterator[str]) -> bool:
+    return number.isdecimal() and next(tokens, "").isdecimal() and next(tokens, "") == "obj"
+
+
+def _pdf_after_object(tokens: Iterator[str]) -> bool:
+    # A complete object quoted at the start of a tutorial can still precede prose.
+    after = next(tokens, "")
+    return after in {"", "xref", "trailer", "startxref"} or _pdf_object_header(after, tokens)
+
+
+def _pdf_compound_value(tokens: Iterator[str], *, dictionary: bool) -> bool:
+    # Stop before the stream payload. Nested delimiters alone do not end an object.
+    previous = next(tokens, "") if dictionary else ""
+    if dictionary and not previous.startswith(("/", ">")):
+        return False
+    earlier = ""
+    for token in tokens:
+        closed = earlier == previous == ">" if dictionary else previous == "]"
+        if token == "endobj":
+            return closed and _pdf_after_object(tokens)
+        if token == "stream\n":
+            return dictionary and closed
+        earlier, previous = previous, token
+    return False
+
+
+def _pdf_object_value(tokens: Iterator[str]) -> bool:
+    """Recognize the first indirect value and its boundary (ISO 32000-1 §7.3)."""
+    value = next(tokens, "")
+    if value == "[":
+        return _pdf_compound_value(tokens, dictionary=False)
+    if value == "<":
+        item = next(tokens, "")
+        if item == "<":
+            return _pdf_compound_value(tokens, dictionary=True)
+        while re.fullmatch(r"[a-fA-F0-9]+", item):
+            item = next(tokens, "")
+        if item != ">":
+            return False
+    elif not (
+        value in {"true", "false", "null", "()"}
+        or value.startswith("/")
+        or _PDF_NUMBER.fullmatch(value)
+    ):
+        return False
+    return next(tokens, "") == "endobj" and _pdf_after_object(tokens)
 
 
 def _has_pdf_signature(value: str) -> bool:
@@ -111,12 +181,7 @@ def _has_pdf_signature(value: str) -> bool:
             return next(tokens, None) is None
         if number.startswith("%"):  # Binary comment.
             return True
-        if not (number.isdecimal() and next(tokens, "").isdecimal() and next(tokens, "") == "obj"):
-            return False
-        # A tutorial may put prose right after a quoted object declaration.
-        # PDF values starting with a word are limited to a few keywords.
-        word = next(tokens, "")
-        return not word.isalpha() or word in {"true", "false", "null", "stream"}
+        return _pdf_object_header(number, tokens) and _pdf_object_value(tokens)
     except ValueError:
         # A sentence beginning with a Base64 example is not an encoded file.
         return False

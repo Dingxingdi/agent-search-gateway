@@ -346,10 +346,17 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
     ]
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "%PDF-1.7\n\nThis example explains how to read a PDF version header.",
+        "%PDF-1.7\n1 0 obj\nPDF-1.7 uses this declaration.",
+        "%PDF-1.7\n1 0 obj\n<<\nThis delimiter opens a dictionary.",
+    ],
+)
 async def test_firecrawl_quoted_pdf_header_keeps_article_without_fallback(
-    paths: RuntimePaths,
+    paths: RuntimePaths, body: str
 ) -> None:
-    body = "%PDF-1.7\n\nThis example explains how to read a PDF version header."
     page = {"markdown": body, "metadata": {"contentType": "text/html"}}
     calls: list[httpx.Request] = []
     upstream = _transport(
