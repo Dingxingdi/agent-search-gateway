@@ -140,8 +140,6 @@ async def test_valyu_categories_select_independent_members(
         assert request.method == "POST" and request.url.path == "/v1/search"
         assert body == {
             "query": "topic",
-            "max_num_results": 10,
-            "response_length": 1000,
             "search_type": kind,
             **({"included_sources": ["academic"]} if kind == "proprietary" else {}),
         }
@@ -203,7 +201,10 @@ async def test_valyu_categories_select_independent_members(
         await runtime.aclose()
 
 
-async def test_academic_and_oa_credential_endpoints_and_contacts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("configured", [False, True])
+async def test_academic_and_oa_credential_endpoints_and_contacts(
+    tmp_path: Path, configured: bool
+) -> None:
     raw = _config()
     raw["web_providers"] = {}
     raw["academic_providers"] = {
@@ -218,6 +219,7 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(tmp_path: Path)
     raw["oa_resolvers"] = {
         "unpaywall": {
             "enabled": True,
+            "extra_body": {"resolve": {"filter": "图 +&"}} if configured else {},
             "credentials": [
                 {"api_url": f"https://oa-{i}.test", "contact_email_env": env}
                 for i, env in enumerate(("FIRST", "SECOND"))
@@ -255,7 +257,7 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(tmp_path: Path)
         assert runtime.oa_resolver is not None
         for doi in ("10.1234/example", "10.1234/another"):
             assert await provider.search("test query") == []
-            assert await runtime.oa_resolver.resolve(doi) is None
+            assert await runtime.oa_resolver.resolve(f"doi:{doi.upper()}") is None
         assert await runtime.oa_resolver.resolve("10.1234/example") is None
         assert [r.url.host for r in requests] == [
             "crossref-0.test",
@@ -269,11 +271,17 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(tmp_path: Path)
             env["SECOND"],
             env["SECOND"],
         ]
+        extra = b"&filter=%E5%9B%BE+%2B%26" if configured else b""
+        assert [r.url.raw_path for r in requests[1::2]] == [
+            b"/10.1234%2Fexample?email=first%40example.test" + extra,
+            b"/10.1234%2Fanother?email=second%40example.test" + extra,
+        ]
     finally:
         await runtime.aclose()
 
 
-async def test_unpaywall_defaults_apply_only_to_cache_misses(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outage", ["unavailable", "timeout"])
+async def test_unpaywall_defaults_apply_only_to_cache_misses(tmp_path: Path, outage: str) -> None:
     entered = asyncio.Event()
     joined = asyncio.Event()
     release = asyncio.Event()
@@ -291,6 +299,8 @@ async def test_unpaywall_defaults_apply_only_to_cache_misses(tmp_path: Path) -> 
         if request.url.path.endswith("/missing"):
             return httpx.Response(404)
         if request.url.path.endswith("/retry") and unavailable:
+            if outage == "timeout":
+                raise httpx.ReadTimeout("fixture timeout", request=request)
             return httpx.Response(503, headers={"Retry-After": "0"})
         return httpx.Response(200, json={"is_oa": True})
 
@@ -551,19 +561,23 @@ async def test_oa_retries_and_fallback_precede_cache_admission(tmp_path: Path) -
 async def test_oa_enrichment_obeys_configured_capacity(
     tmp_path: Path, capacity: int | None
 ) -> None:
-    names = ("one", "two", "three", "four")
+    names = tuple(f"paper-{i}" for i in range(12))
+    lookups: list[str] = []
     entered = asyncio.Event()
     release = asyncio.Event()
     active = 0
     peak = 0
-    calls = 0
 
     async def respond(request: httpx.Request) -> httpx.Response:
-        nonlocal active, peak, calls
+        nonlocal active, peak
         if request.url.path == "/works":
-            return openalex_response(*names)
+            payload = openalex_response(*names, "duplicate").json()
+            duplicate = payload["results"][-1]
+            duplicate["doi"] = "https://doi.org/10.1234/PAPER-0"
+            duplicate["primary_location"]["pdf_url"] = "https://publisher.test/direct.pdf"
+            return httpx.Response(200, json=payload)
+        lookups.append(request.url.path)
         active += 1
-        calls += 1
         peak = max(peak, active)
         if active == (capacity or len(names)):
             entered.set()
@@ -582,7 +596,7 @@ async def test_oa_enrichment_obeys_configured_capacity(
     try:
         gate = only_member(runtime.oa_resolver).capacity
         async with asyncio.timeout(3), asyncio.TaskGroup() as group:
-            group.create_task(
+            search = group.create_task(
                 runtime.search_orchestrator.search(
                     SearchRequest(keywords=("q",)), request_id="11111111"
                 )
@@ -593,7 +607,11 @@ async def test_oa_enrichment_obeys_configured_capacity(
             else:
                 assert gate is not None and gate.in_use == gate.limit == capacity
             release.set()
-        assert calls == len(names)
+        rows = [json.loads(line) for line in Path(search.result()).read_text().splitlines()]
+        dois = [f"10.1234/{name}" for name in names]
+        assert [row["identifiers"]["doi"] for row in rows] == dois
+        assert rows[0]["pdf_url"] == "https://publisher.test/direct.pdf"
+        assert sorted(lookups) == sorted(f"/v2/{doi}" for doi in dois)
         assert peak == (capacity or len(names))
         assert active == 0
         assert gate is None or gate.in_use == 0

@@ -132,7 +132,7 @@ async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
         assert request.method == "POST"
         payload = json.loads(request.content)
         if str(request.url) == "https://api.langsearch.com/v1/web-search":
-            assert payload == {"query": query, "count": 10}
+            assert payload == {"query": query}
             events.append("search")
             return httpx.Response(
                 200, json={"code": 200, "data": {"webPages": {"value": [article]}}}

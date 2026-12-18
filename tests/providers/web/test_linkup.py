@@ -53,7 +53,6 @@ async def test_linkup_adapter_maps_search_results_and_fetch_markdown() -> None:
     assert fetch_request.json_body == {
         "url": "https://example.com/linkup",
         "includeRawContent": True,
-        "extractImages": False,
     }
 
     bad = LinkupAdapter(

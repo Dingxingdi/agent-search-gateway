@@ -399,7 +399,7 @@ async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
         await runtime.aclose()
 
 
-async def test_engines_default_limit_yields_to_explicit_limit(
+async def test_engines_only_config_does_not_retain_request_limit(
     tmp_path: Path, client_factory: _ClientFactory
 ) -> None:
     parsed = tomllib.loads(
@@ -439,7 +439,6 @@ engines = ["custom_z", "bing", "custom_z", " custom_a "]
             {
                 "query": "runtime query",
                 "engines": ["custom_z", "bing", "custom_z", " custom_a "],
-                "limit": 50,
             },
             {"url": str(_TARGET)},
         ]
@@ -1035,7 +1034,7 @@ async def test_youcom_mcp_runtime_builds_without_secret(
             assert request.method == "POST"
             assert not any(key in request.headers for key in ("authorization", "x-api-key"))
         search_request, fetch_request = (json.loads(request.content) for request in requests)
-        assert search_request["params"]["arguments"] == {"query": "runtime query", "count": 10}
+        assert search_request["params"]["arguments"] == {"query": "runtime query"}
         assert fetch_request["params"]["arguments"] == {"url": str(_TARGET)}
     finally:
         await runtime.aclose()

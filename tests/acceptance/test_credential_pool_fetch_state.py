@@ -63,7 +63,7 @@ async def test_langsearch_search_requires_explicit_fetch(
         assert request.method == "POST"
         endpoint = str(request.url)
         if endpoint == search_url:
-            assert json.loads(request.content) == {"query": "article", "count": 10}
+            assert json.loads(request.content) == {"query": "article"}
             row = {
                 "url": _TARGET,
                 "name": "Article",

@@ -8,6 +8,10 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking change.** Omitted provider options now leave result sizes, access modes and parsing to suppliers. Costs can increase. [Review and pin the v9 request values you need](README.md#migrating-provider-request-options), run `asg doctor` and restart the matching daemon, MCP server and clients.
+
 ## [9.0.0] - 2026-12-17
 
 ### Changed

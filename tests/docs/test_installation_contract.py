@@ -86,6 +86,7 @@ def test_site_options_example_builds_a_canonical_request() -> None:
     readme = "https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md"
     anchor = heading.lower().replace(" ", "-")
     assert f'href="{readme}#{anchor}"' in section
+    assert f'href="{readme}#migrating-provider-request-options"' in section
 
     example = re.search(r"<pre><code>([^<]+)</code></pre>", section)
     assert example, "Missing search example"
@@ -244,6 +245,8 @@ def test_provider_options_are_documented_at_both_entry_points() -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
     assert "README.md#provider-options-migration" in policy
+    assert "(../README.md#migrating-provider-request-options)" in policy
+    assert "adapter defaults" not in policy.lower() and "adapter defaults" not in readme.lower()
     before, after = readme.split("### Provider options migration", 1)
     for document in (before + after.split("\n## ", 1)[1], policy):
         for removed in (

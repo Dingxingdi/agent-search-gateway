@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 from agent_search_gateway.paths import RuntimePaths
+from tests.support.template_config import assert_fresh_template
 
 _ROOT = Path(__file__).parents[2]
 _TEMPLATE = (_ROOT / "config.example.toml").read_bytes()
@@ -85,6 +86,7 @@ def test_installs_matching_official_template(
     ]
     assert list(destination.parent.iterdir()) == [destination]
     assert destination.read_bytes() == _TEMPLATE
+    assert_fresh_template(destination)
 
 
 @pytest.mark.parametrize(

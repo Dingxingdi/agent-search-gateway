@@ -330,16 +330,10 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
         assert json.loads(calls[0].content) == {
             "query": "article",
             "sources": ["web"],
-            "limit": 10,
-            "highlights": True,
         }
         fetch_args = ["fetch", _TARGET]
         assert await _filtering_cli(paths, fetch_args) == (0, f"{content}\n", "")
-        assert json.loads(calls[1].content) == {
-            "url": _TARGET,
-            "formats": ["markdown"],
-            "parsers": [],
-        }
+        assert json.loads(calls[1].content) == {"url": _TARGET}
         assert _chat_models(calls) == stages
         row = runtime.store.get(normalize_url(_TARGET))
         assert row is not None and row.content == content
@@ -352,20 +346,32 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
 
 
 @pytest.mark.parametrize(
-    ("body_field", "firecrawl_options"),
+    ("body_field", "firecrawl_options", "prefix"),
     [
-        ("rawBase64", {}),
-        ("markdown", {}),
-        ("rawHtml", {"extra_body": {"fetch": {"formats": ["rawHtml"], "parsers": ["image"]}}}),
+        ("rawBase64", {}, ""),
+        ("markdown", {}, ""),
+        ("rawHtml", {"extra_body": {"fetch": {"parsers": ["pdf"]}}}, ""),
+        (
+            "rawHtml",
+            {"extra_body": {"fetch": {"parsers": ["pdf"]}}},
+            "data:application/pdf;base64,",
+        ),
+        ("rawHtml", {"extra_body": {"fetch": {"formats": ["rawHtml"], "parsers": ["image"]}}}, ""),
     ],
-    ids=["raw-base64-only", "default-markdown", "raw-html-with-image-parser"],
+    ids=[
+        "raw-base64-only",
+        "default-markdown",
+        "raw-html-with-pdf",
+        "raw-html-data-uri",
+        "raw-html-with-image-parser",
+    ],
 )
 async def test_firecrawl_base64_only_fetch_uses_existing_fallback(
-    paths: RuntimePaths, body_field: str, firecrawl_options: dict[str, object]
+    paths: RuntimePaths, body_field: str, firecrawl_options: dict[str, object], prefix: str
 ) -> None:
     calls: list[httpx.Request] = []
     marker = "JVBERi0xLjQKJSVFT0YK"
-    page: dict[str, object] = {body_field: marker}
+    page: dict[str, object] = {body_field: prefix + marker}
     if body_field != "rawBase64":
         page["metadata"] = {"contentType": "Application/PDF; version=1.4"}
     upstream = _transport(
@@ -470,12 +476,10 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
         )
     [request] = calls
     assert request.method == "GET" and str(request.url.copy_with(query=None)) == _ARXIV
-    assert dict(request.url.params) == {
-        "search_query": compiled,
-        "max_results": "25" if custom else "10",
-        "sortBy": "submittedDate" if custom else "relevance",
-        "sortOrder": "ascending" if custom else "descending",
-    }
+    expected = {"search_query": compiled}
+    if custom:
+        expected.update(max_results="25", sortBy="submittedDate", sortOrder="ascending")
+    assert dict(request.url.params) == expected
     [row] = [json.loads(line) for line in output.read_text().splitlines()]
     assert row == {
         "type": "paper",

@@ -118,19 +118,23 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 
 
 def _validate_search(fields: NativeOptions) -> None:
-    limit = fields["max_results"]
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
-        raise OptionError("max_results must be an integer from 1 to 100")
-    if fields["sortBy"] not in ("relevance", "submittedDate", "lastUpdatedDate"):
+    if "max_results" in fields:
+        limit = fields["max_results"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise OptionError("max_results must be an integer from 1 to 100")
+    if "sortBy" in fields and fields["sortBy"] not in (
+        "relevance",
+        "submittedDate",
+        "lastUpdatedDate",
+    ):
         raise OptionError("sortBy must be relevance, submittedDate or lastUpdatedDate")
-    if fields["sortOrder"] not in ("ascending", "descending"):
+    if "sortOrder" in fields and fields["sortOrder"] not in ("ascending", "descending"):
         raise OptionError("sortOrder must be ascending or descending")
 
 
 class ArxivProvider:
     name = "arxiv"
     search_policy = OperationPolicy(
-        defaults={"max_results": 10, "sortBy": "relevance", "sortOrder": "descending"},
         protected=(
             ("search_query",),
             ("query_fields",),

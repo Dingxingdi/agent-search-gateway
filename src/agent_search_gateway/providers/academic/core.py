@@ -40,7 +40,6 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 class CoreProvider:
     name = "core"
     search_policy = OperationPolicy(
-        defaults={"limit": 10, "offset": 0},
         protected=(("q",), ("fields",), *SEARCH_RESPONSE_CONTROLS),
         query_paths=((),),
     )

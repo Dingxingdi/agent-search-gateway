@@ -268,7 +268,9 @@ async def test_invalid_doi_preserves_native_unpaywall_protocol_failure() -> None
 
 
 @pytest.mark.parametrize("outcome", ["found", "missing", "invalid"])
-async def test_singleflight_shares_one_pooled_lookup_for_equal_keys(outcome: str) -> None:
+async def test_singleflight_shares_one_pooled_lookup_for_equal_keys(
+    outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
     requests: list[str] = []
@@ -286,18 +288,14 @@ async def test_singleflight_shares_one_pooled_lookup_for_equal_keys(outcome: str
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         resolver = CachedOAResolver(_pooled_unpaywall(client))
-        second_started = asyncio.Event()
-
-        async def another_lookup() -> OAResolution | None:
-            second_started.set()
-            return await resolver.resolve("doi:10.1000/EXAMPLE")
+        joined = _watch_followers(resolver, monkeypatch)
 
         tasks = [asyncio.create_task(resolver.resolve(doi))]
         try:
             async with asyncio.timeout(3):
                 await entered.wait()
-                tasks.append(asyncio.create_task(another_lookup()))
-                await second_started.wait()
+                tasks.append(asyncio.create_task(resolver.resolve("doi:10.1000/EXAMPLE")))
+                await joined.wait()
                 release.set()
                 first, second = await asyncio.gather(*tasks, return_exceptions=True)
                 if outcome == "invalid":

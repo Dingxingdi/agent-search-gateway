@@ -47,8 +47,6 @@ async def test_valyu_paper_search_posts_academic_only_request() -> None:
                 "query": query,
                 "search_type": "proprietary",
                 "included_sources": ["academic"],
-                "max_num_results": 10,
-                "response_length": 1000,
             },
             response_mode="json",
         )

@@ -22,7 +22,7 @@ from tests.support.academic_diagnostics import (
     assert_private_payload_absent,
     assert_response_classification,
 )
-from tests.support.http import RecordingJsonExecutor
+from tests.support.http import RecordingJsonExecutor, recording_response_transport
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "academic" / "arxiv"
 
@@ -61,9 +61,6 @@ async def test_arxiv_binds_one_expression_for_configured_fields() -> None:
     expected = {
         "search_query": '(abs:-graph OR ti:-graph) AND (abs:"图 + 50% &" OR ti:"图 + 50% &")'
         ' AND (abs:"OR" OR ti:"OR")',
-        "max_results": "10",
-        "sortBy": "relevance",
-        "sortOrder": "descending",
     }
     assert request.url.query == urlencode(expected).encode("ascii")
 
@@ -222,6 +219,34 @@ async def test_arxiv_rejects_oversized_encoded_query_before_transport() -> None:
     assert requests == []
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"max_results": 1},
+        {"sortBy": "submittedDate"},
+        {"sortOrder": "ascending"},
+        {"max_results": 100, "sortBy": "lastUpdatedDate"},
+        {"max_results": 8, "sortOrder": "descending"},
+        {"sortBy": "relevance", "sortOrder": "ascending"},
+        {"max_results": 10, "sortBy": "relevance", "sortOrder": "descending"},
+    ],
+)
+async def test_arxiv_independent_search_options(fields: dict[str, object]) -> None:
+    transport, requests = recording_response_transport(200, (FIXTURES / "search.xml").read_bytes())
+    async with httpx.AsyncClient(transport=transport) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
+        provider = _registered_arxiv(ArxivProvider(executor, query_fields=["abs"]))
+        binding = provider.prepare_search(
+            SearchInputs("graph", None), SearchEntry(extra_body=fields)
+        )
+        assert binding is not None
+        await provider.search(binding.query, effective_options=binding.options)
+
+    [request] = requests
+    assert request.url.query == urlencode({"search_query": "(abs:graph)", **fields}).encode("ascii")
+
+
 @pytest.mark.parametrize("empty_response", [False, True])
 async def test_arxiv_uses_configured_search_options(empty_response: bool) -> None:
     requests: list[httpx.Request] = []
@@ -358,10 +383,9 @@ async def test_runtime_arxiv_options_reach_real_http_request(
             else '(ti:图谱 OR abs:图谱) AND (ti:"neural networks" OR abs:"neural networks")'
             ' AND (ti:"50%" OR abs:"50%") AND (ti:"%22" OR abs:"%22")'
         ),
-        "max_results": "25" if custom_options else "10",
-        "sortBy": "submittedDate" if custom_options else "relevance",
-        "sortOrder": "ascending" if custom_options else "descending",
     }
+    if custom_options:
+        expected.update(max_results="25", sortBy="submittedDate", sortOrder="ascending")
     assert dict(request.url.params) == expected
     assert request.url.query == urlencode(expected).encode("ascii")
 
@@ -425,12 +449,7 @@ async def test_arxiv_maps_atom_feed_and_isolates_malformed_entry() -> None:
     assert request.stage == "paper_search"
     assert request.response_mode == "xml"
     assert request.headers is None
-    assert request.params == {
-        "search_query": _GRAPH_TRANSFORMERS,
-        "max_results": 10,
-        "sortBy": "relevance",
-        "sortOrder": "descending",
-    }
+    assert request.params == {"search_query": _GRAPH_TRANSFORMERS}
 
 
 async def test_arxiv_malformed_xml_envelope_is_protocol_failure() -> None:
@@ -612,16 +631,16 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
         if custom_options
         else "https://export.arxiv.org/api/query"
     )
-    assert request.params == {
+    expected: dict[str, object] = {
         "search_query": (
             "(abs:graph OR ti:graph) AND (abs:transformers OR ti:transformers)"
             if custom_options
             else _GRAPH_TRANSFORMERS
         ),
-        "max_results": 100 if custom_options else 10,
-        "sortBy": "lastUpdatedDate" if custom_options else "relevance",
-        "sortOrder": "ascending" if custom_options else "descending",
     }
+    if custom_options:
+        expected.update(max_results=100, sortBy="lastUpdatedDate", sortOrder="ascending")
+    assert request.params == expected
 
 
 @pytest.mark.parametrize("enabled", [False, True])

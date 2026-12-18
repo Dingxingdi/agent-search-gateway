@@ -149,12 +149,7 @@ def verify_transcript(
     ):
         request = response.request
         if case.provider == "arxiv":
-            query = {
-                "search_query": "(ti:graph OR abs:graph)",
-                "max_results": "10",
-                "sortBy": "relevance",
-                "sortOrder": "descending",
-            }
+            query = {"search_query": "(ti:graph OR abs:graph)"}
             valid = (
                 request.method == "GET"
                 and request.url == httpx.URL(endpoint, params=query)
@@ -164,7 +159,6 @@ def verify_transcript(
             payload: dict[str, object] = {"url": TARGET} if stage == "fetch" else {"query": "graph"}
             header, key = "Authorization", "Bearer synthetic"
             if case.provider == "keenable":
-                payload["max_results"] = 10
                 header, key = "X-API-Key", "synthetic"
             valid = (
                 request.method == "POST"

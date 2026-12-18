@@ -39,6 +39,15 @@ def _v2_endpoint(api_url: str, suffix: str) -> str:
     return endpoint(base, f"/v2/{suffix.lstrip('/')}")
 
 
+def _has_pdf_signature(value: str) -> bool:
+    # Firecrawl may return the original file as text or Base64 in either body field.
+    prefix = value[:128].lstrip().removeprefix("\ufeff").lstrip()
+    header, _, payload = prefix.partition(",")
+    if header.lower().startswith("data:") and header.lower().endswith(";base64"):
+        return payload.lstrip().startswith("JVBERi0")
+    return prefix.startswith(("%PDF-", "JVBERi0"))
+
+
 def _page_body(
     result: dict[str, object],
     provider: str,
@@ -51,13 +60,17 @@ def _page_body(
     raw = raw_html or markdown
     metadata = result.get("metadata")
     content_type = metadata.get("contentType") if isinstance(metadata, dict) else None
-    # Firecrawl puts the original PDF bytes in markdown and rawHtml as Base64 without its parser.
     unparsed_pdf = (
         not pdf_parser_enabled
         and isinstance(content_type, str)
-        and content_type.partition(";")[0].strip().lower() == "application/pdf"
+        and content_type.partition(";")[0].strip().casefold() == "application/pdf"
     )
-    if unparsed_pdf or not raw.strip():
+    if (
+        unparsed_pdf
+        or not raw.strip()
+        or _has_pdf_signature(markdown)
+        or _has_pdf_signature(raw_html)
+    ):
         raise failure(
             provider,
             stage,
@@ -88,15 +101,18 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 
 def _validate_search(fields: NativeOptions) -> None:
-    limit = fields["limit"]
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
-        raise OptionError("limit must be an integer from 1 to 100")
-    if not isinstance(fields["highlights"], bool):
+    if "limit" in fields:
+        limit = fields["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise OptionError("limit must be an integer from 1 to 100")
+    if "highlights" in fields and not isinstance(fields["highlights"], bool):
         raise OptionError("highlights must be boolean")
 
 
 def _validate_fetch(fields: NativeOptions) -> None:
     for key, allowed in (("formats", ("markdown", "rawHtml")), ("parsers", ("pdf", "image"))):
+        if key not in fields:
+            continue
         items = fields[key]
         if not isinstance(items, list) or (key == "formats" and not items):
             raise OptionError(f"Invalid {key} array")
@@ -108,7 +124,6 @@ def _validate_fetch(fields: NativeOptions) -> None:
 
 class FirecrawlAdapter:
     search_policy = OperationPolicy(
-        defaults={"limit": 10, "highlights": True},
         protected=(
             ("query",),
             ("queries",),
@@ -125,7 +140,6 @@ class FirecrawlAdapter:
         removed_config_keys={"search_limit": "limit", "search_highlights": "highlights"},
     )
     fetch_policy = OperationPolicy(
-        defaults={"formats": ["markdown"], "parsers": []},
         protected=(("url",), ("urls",), *OUT_OF_BAND_ACTIONS),
         validate=_validate_fetch,
         removed_config_keys={"scrape_formats": "formats", "scrape_parsers": "parsers"},
@@ -207,8 +221,8 @@ class FirecrawlAdapter:
     ) -> URLFetchCandidate:
         options = effective_options or prepare_options(self.fetch_policy, {}, {})
         body = compose_parameters({"url": str(url)}, options.values)
-        parsers = body["parsers"]
-        pdf_parser_enabled = isinstance(parsers, list) and "pdf" in parsers
+        parsers = body.get("parsers")
+        pdf_parser_enabled = parsers is None or (isinstance(parsers, list) and "pdf" in parsers)
 
         def parse(value: object) -> URLFetchCandidate:
             root = self._successful_root(value, "fetch", private=options.private)

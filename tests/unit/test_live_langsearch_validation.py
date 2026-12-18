@@ -78,7 +78,7 @@ async def test_proves_retrieval_through_cli(
         (
             "POST",
             "https://api.langsearch.com/v1/web-search",
-            {"query": args.keywords[0], "count": 10},
+            {"query": args.keywords[0]},
         )
     ]
     (result,) = paths.results_dir.glob("search-*.jsonl")

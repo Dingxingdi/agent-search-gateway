@@ -46,18 +46,8 @@ _SEARCH_CONTROLS = (
     ("response_format",),
     *OUT_OF_BAND_ACTIONS,
 )
-_WEB_POLICY = OperationPolicy(
-    defaults={
-        "edition": "standard",
-        "resource_type_filter": [
-            {"type": "web", "top_k": 20},
-            {"type": "image", "top_k": 10},
-            {"type": "video", "top_k": 10},
-        ],
-    },
-    protected=_SEARCH_CONTROLS,
-)
-_AGENTIC_POLICY = OperationPolicy(defaults={"count": 10}, protected=_SEARCH_CONTROLS)
+_WEB_POLICY = OperationPolicy(protected=_SEARCH_CONTROLS)
+_AGENTIC_POLICY = OperationPolicy(protected=_SEARCH_CONTROLS)
 
 
 def _validate_branches(fields: NativeOptions) -> None:

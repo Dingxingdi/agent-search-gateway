@@ -51,7 +51,7 @@ async def test_core_maps_works_with_required_bearer_auth() -> None:
     assert request.method == "GET"
     assert request.url == "https://api.core.ac.uk/v3/search/works/"
     assert request.headers == {"Authorization": "Bearer [REDACTED_SECRET]"}
-    assert request.params == {"q": "repositories", "limit": 10, "offset": 0}
+    assert request.params == {"q": "repositories"}
 
 
 async def test_core_bearer_is_sent_without_authentication_fallback() -> None:

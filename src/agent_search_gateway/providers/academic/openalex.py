@@ -61,7 +61,6 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 class OpenAlexProvider:
     name = "openalex"
     search_policy = OperationPolicy(
-        defaults={"per_page": 10},
         protected=(
             ("search",),
             ("search.exact",),

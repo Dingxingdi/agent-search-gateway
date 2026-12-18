@@ -32,33 +32,29 @@ _SEARCH = {
         "/v2/search",
         {
             "query": _QUERY,
-            "max_results": 10,
-            "search_depth": "lite",
             "full_content": False,
             "include_answer": False,
         },
     ),
-    "context_dev": ("/v1/web/search", {"query": _QUERY, "numResults": 10}),
+    "context_dev": ("/v1/web/search", {"query": _QUERY}),
     "valyu": (
         "/v1/search",
-        {"query": _QUERY, "max_num_results": 10, "search_type": "web", "response_length": 1000},
+        {"query": _QUERY, "search_type": "web"},
     ),
 }
 _FETCH = {
     "nimble": ("/v2/extract", {"url": _URL, "formats": ["markdown"]}),
     "context_dev": (
         "/v1/web/scrape",
-        {"url": _URL, "formats": {"markdown": True}, "sharedParams": {"mainContentOnly": True}},
+        {"url": _URL, "formats": {"markdown": True}},
     ),
     "valyu": (
         "/v1/contents",
         {
             "urls": [_URL],
-            "extract_effort": "normal",
             "summary": False,
             "screenshot": False,
             "async": False,
-            "response_length": "short",
         },
     ),
 }
@@ -360,8 +356,6 @@ async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) ->
             "query": _QUERY,
             "search_type": "proprietary",
             "included_sources": ["academic"],
-            "response_length": 1000,
-            "max_num_results": 10,
         }
         assert not stages
 

@@ -56,11 +56,9 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 class ContextDevAdapter:
     search_policy = OperationPolicy(
-        defaults={"numResults": 10},
         protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS),
     )
     fetch_policy = OperationPolicy(
-        defaults={"sharedParams": {"mainContentOnly": True}},
         protected=(
             ("url",),
             ("urls",),

@@ -292,6 +292,9 @@ def _prepare(runtime: Runtime, request: SearchRequest) -> tuple[search_plan.Sear
         pytest.param("web:valyu", {"extra_body": {"model": "PRIVATE"}}, id="native-model"),
         pytest.param("academic:arxiv", {"model": "PRIVATE"}, id="academic-model"),
         pytest.param("academic:arxiv", {"extra_body": {"query": "PRIVATE"}}, id="arxiv-skip"),
+        pytest.param("academic:arxiv", {"extra_body": {"max_results": True}}, id="arxiv-count"),
+        pytest.param("academic:arxiv", {"extra_body": {"sortBy": "PRIVATE"}}, id="arxiv-sort"),
+        pytest.param("academic:arxiv", {"extra_body": {"sortOrder": "PRIVATE"}}, id="arxiv-order"),
         pytest.param("agent:local", {"extra_body": {}}, id="last-agent-body"),
         pytest.param("agent:local", {"model": "--PRIVATE"}, id="agent-flag"),
         pytest.param("llm:main", {"extra_body": {"input": "PRIVATE"}}, id="llm-input"),
@@ -424,8 +427,7 @@ def test_include_others_cannot_restore_an_incompatible_default(idle_runtime: Run
 
 def test_preflight_checks_complete_compiled_query_and_static_pairs(idle_runtime: Runtime) -> None:
     prefix = (
-        "https://paper.test/api?tenant=west&search_query=%28ti%3A%C3%A9+OR+abs%3A%C3%A9%29"
-        "&max_results=10&sortBy=relevance&sortOrder=descending&pad="
+        "https://paper.test/api?tenant=west&search_query=%28ti%3A%C3%A9+OR+abs%3A%C3%A9%29&pad="
     )
     padding = "x" * (65_536 - len(prefix))
 

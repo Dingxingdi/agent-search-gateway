@@ -53,7 +53,6 @@ def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object
 class ValyuProvider:
     name = "valyu"
     search_policy = OperationPolicy(
-        defaults={"max_num_results": 10, "response_length": 1000},
         protected=(
             ("query",),
             ("queries",),

@@ -256,6 +256,66 @@ async def test_preflight_checks_all_query_endpoints_before_reservation(tmp_path:
         await runtime.aclose()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_zenrows_validates_independent_endpoints_without_merging_queries(
+    tmp_path: Path, reverse: bool
+) -> None:
+    raw = _config()
+    endpoints = [
+        ("automatic", "mo%64e=%61uto&tag&tag=a%2bb&tag="),
+        ("manual", "premium_proxy=&js_render=false&tag=1&tag=2"),
+    ]
+    if reverse:
+        endpoints.reverse()
+    raw["web_providers"] = {
+        "zenrows": {
+            "enable_search": True,
+            "enable_fetch": True,
+            "credential_strategy": "fill_first",
+            "credentials": [
+                {
+                    "api_url": f"https://{key}.test?{query}#mode=bad&js_render",
+                    "api_key_env": key,
+                }
+                for key, query in endpoints
+            ],
+        }
+    }
+    environ = {"automatic": "one", "manual": "two", "LLM": "llm"}
+    resolved = resolve_config(raw, build_default_registry(), environ)
+    assert resolved.web.providers[0].transport_kinds == tuple(key for key, _ in endpoints)
+    calls: list[tuple[str, bytes]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, request.url.query))
+        if request.url.host == endpoints[0][0] + ".test":
+            return httpx.Response(400)
+        if "extract" in request.url.params:
+            return httpx.Response(200, json={"parsed": {"organic_results": []}})
+        return httpx.Response(200, text="body")
+
+    runtime = await Runtime.build(
+        resolved,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        [web] = runtime.web_search_providers
+        assert isinstance(web, PooledWebProvider)
+        assert await web.search("topic") == []
+        assert (await web.fetch(normalize_url("https://target.test/"))).content == "body"
+        assert calls == [
+            (f"{key}.test", f"{query}&apikey={environ[key]}&url={target}".encode())
+            for target in (
+                "https%3A%2F%2Fwww.google.com%2Fsearch%3Fq%3Dtopic&extract=auto",
+                "https%3A%2F%2Ftarget.test%2F&response_type=markdown",
+            )
+            for key, query in endpoints
+        ]
+    finally:
+        await runtime.aclose()
+
+
 async def test_unbound_omission_keeps_legacy_calls_but_rejects_even_empty_targets() -> None:
     class Legacy:
         name = "legacy"
@@ -300,8 +360,8 @@ async def test_reserved_fetch_gives_each_member_an_independent_snapshot() -> Non
     )
     provider = PooledWebProvider(
         pool,
-        policies={"fetch": OperationPolicy(defaults={"limit": 3})},
-        extra_body={"fetch": {"format": "plain"}},
+        policies={"fetch": OperationPolicy()},
+        extra_body={"fetch": {"limit": 3, "format": "plain"}},
     )
     fields = ["one"]
     prepared = provider_options.prepare_selected_options(
@@ -365,7 +425,7 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
             "custom",
             make_papers,
             bind_search=require_terms,
-            operation_policies={"search": OperationPolicy(defaults={"limit": 5})},
+            operation_policies={"search": OperationPolicy()},
         )
     )
     raw = _config()
@@ -380,7 +440,7 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
         "custom": {
             "enabled": True,
             "credentials": [{}],
-            "extra_body": {"search": {"format": "text"}},
+            "extra_body": {"search": {"limit": 5, "format": "text"}},
         }
     }
     config = resolve_config(raw, web, {"KEY": "one", "LLM": "two"}, academic_registry=academic)

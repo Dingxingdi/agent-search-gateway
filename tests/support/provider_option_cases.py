@@ -243,14 +243,8 @@ _YOU_CONTENTS: dict[str, object] = {"urls": ["https://example.com/page"], "forma
 _BAIDU_WEB: dict[str, object] = {
     "messages": [{"role": "user", "content": "graph"}],
     "search_source": "baidu_search_v2",
-    "edition": "standard",
-    "resource_type_filter": [
-        {"type": "web", "top_k": 20},
-        {"type": "image", "top_k": 10},
-        {"type": "video", "top_k": 10},
-    ],
 }
-_BAIDU_AGENTIC = {"query": "graph", "count": 10}
+_BAIDU_AGENTIC: dict[str, object] = {"query": "graph"}
 _ZHIHU_QUERY: dict[str, object] = {"Query": "雪 +%&"}
 _BRANCH_HEADERS = {"Authorization": "Bearer PRIVATE_AUTH", "Content-Type": "application/json"}
 
@@ -281,7 +275,11 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         override=Probe(
             {"edition": "standard"},
-            {**_BAIDU_WEB, "resource_type_filter": [{"type": "web", "top_k": 4}]},
+            {
+                **_BAIDU_WEB,
+                "edition": "standard",
+                "resource_type_filter": [{"type": "web", "top_k": 4}],
+            },
         ),
         synthetic=Probe(
             {"future": {"web": [1, False, None]}},
@@ -361,14 +359,14 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v1/search",
         headers={"X-API-Key": "PRIVATE_AUTH"},
-        baseline={"query": "graph", "count": 10},
+        baseline={"query": "graph"},
         configured=Probe(
             {"count": 4, "country": "US"}, {"query": "graph", "count": 4, "country": "US"}
         ),
         override=Probe({"count": 7}, {"query": "graph", "count": 7, "country": "US"}),
         synthetic=Probe(
             {"future": {"values": [False, None]}},
-            {"query": "graph", "count": 10, "future": {"values": [False, None]}},
+            {"query": "graph", "future": {"values": [False, None]}},
         ),
         protected={"queries": ["graph"]},
     ),
@@ -452,7 +450,6 @@ CASES: dict[CaseKey, OperationCase] = {
         {
             "apikey": "PRIVATE_AUTH",
             "url": "https://www.google.com/search?q=%E9%9B%AA+%2B%25%26",
-            "mode": "auto",
             "extract": "auto",
         },
         {"extract": "other"},
@@ -465,7 +462,7 @@ CASES: dict[CaseKey, OperationCase] = {
     ),
     _case_key("web", "zenrows", "fetch"): _proxy_query_case(
         "/v1/",
-        {"apikey": "PRIVATE_AUTH", "url": _PROXY_URL, "mode": "auto", "response_type": "markdown"},
+        {"apikey": "PRIVATE_AUTH", "url": _PROXY_URL, "response_type": "markdown"},
         {"response_type": "other"},
     ),
     _case_key("web", "scrapingdog", "search"): _proxy_query_case(
@@ -528,7 +525,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v1/search",
         headers={"X-API-Key": "PRIVATE_AUTH"},
-        baseline={"query": "graph", "max_results": 10},
+        baseline={"query": "graph"},
         configured=Probe(
             {"max_results": 3, "filters": {"language": "en"}},
             {"query": "graph", "max_results": 3, "filters": {"language": "en"}},
@@ -539,7 +536,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"futureSearch": {"kinds": ["news", "docs"]}},
-            {"query": "graph", "max_results": 10, "futureSearch": {"kinds": ["news", "docs"]}},
+            {"query": "graph", "futureSearch": {"kinds": ["news", "docs"]}},
         ),
         protected={"query": "other"},
     ),
@@ -612,7 +609,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="GET",
         path="/res/v1/web/search",
         headers={"X-Subscription-Token": "PRIVATE_AUTH"},
-        baseline={"q": "graph", "count": "10"},
+        baseline={"q": "graph"},
         configured=Probe(
             {"count": 3, "country": "us"},
             {"q": "graph", "count": "3", "country": "us"},
@@ -620,7 +617,7 @@ CASES: dict[CaseKey, OperationCase] = {
         override=Probe({"count": 5}, {"q": "graph", "count": "5", "country": "us"}),
         synthetic=Probe(
             {"futureSearch": "雪 +%&", "blank": ""},
-            {"q": "graph", "count": "10", "futureSearch": "雪 +%&", "blank": ""},
+            {"q": "graph", "futureSearch": "雪 +%&", "blank": ""},
         ),
         protected={"q": "graph"},
     ),
@@ -907,7 +904,6 @@ CASES: dict[CaseKey, OperationCase] = {
         baseline={
             "url": "https://example.com/linkup",
             "includeRawContent": True,
-            "extractImages": False,
         },
         configured=Probe(
             {"extractImages": True, "renderJs": True},
@@ -932,7 +928,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {
                 "url": "https://example.com/linkup",
                 "includeRawContent": True,
-                "extractImages": False,
                 "future": [False],
             },
         ),
@@ -947,7 +942,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v1/search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
-        baseline={"query": "graph", "format": "json", "max_results": 10},
+        baseline={"query": "graph", "format": "json"},
         configured=Probe(
             {"max_results": 8, "language": "en"},
             {"query": "graph", "format": "json", "max_results": 8, "language": "en"},
@@ -961,7 +956,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {
                 "query": "graph",
                 "format": "json",
-                "max_results": 10,
                 "future": {"labels": ["a", "b"]},
             },
         ),
@@ -1052,7 +1046,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v1/web-search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
-        baseline={"query": "graph", "count": 10},
+        baseline={"query": "graph"},
         configured=Probe(
             {"count": 6, "freshness": "oneMonth"},
             {"query": "graph", "count": 6, "freshness": "oneMonth"},
@@ -1063,7 +1057,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"future": {"labels": ["news"]}},
-            {"query": "graph", "count": 10, "future": {"labels": ["news"]}},
+            {"query": "graph", "future": {"labels": ["news"]}},
         ),
         protected={"query": "other"},
     ),
@@ -1077,7 +1071,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v2/search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
-        baseline={**_NIMBLE_METADATA, "max_results": 10, "search_depth": "lite"},
+        baseline=_NIMBLE_METADATA,
         configured=Probe(
             {"max_results": 6, "search_depth": "deep"},
             {**_NIMBLE_METADATA, "max_results": 6, "search_depth": "deep"},
@@ -1088,12 +1082,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"future": {"labels": ["a"]}},
-            {
-                **_NIMBLE_METADATA,
-                "max_results": 10,
-                "search_depth": "lite",
-                "future": {"labels": ["a"]},
-            },
+            {**_NIMBLE_METADATA, "future": {"labels": ["a"]}},
         ),
         protected={"full_content": True},
     ),
@@ -1139,7 +1128,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v1/web/search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
-        baseline={"query": "graph", "numResults": 10},
+        baseline={"query": "graph"},
         configured=Probe(
             {"numResults": 4, "language": "en"},
             {"query": "graph", "numResults": 4, "language": "en"},
@@ -1150,7 +1139,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"future": [True, "b"]},
-            {"query": "graph", "numResults": 10, "future": [True, "b"]},
+            {"query": "graph", "future": [True, "b"]},
         ),
         protected={"query": "graph"},
     ),
@@ -1166,7 +1155,6 @@ CASES: dict[CaseKey, OperationCase] = {
         baseline={
             "url": "https://example.test/guide",
             "formats": {"markdown": True},
-            "sharedParams": {"mainContentOnly": True},
         },
         configured=Probe(
             {"sharedParams": {"mainContentOnly": False, "language": "en"}},
@@ -1189,7 +1177,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {
                 "url": "https://example.test/guide",
                 "formats": {"markdown": True, "future": {"labels": ["a"]}},
-                "sharedParams": {"mainContentOnly": True},
             },
         ),
         protected={"formats": {"markdown": True}},
@@ -1204,7 +1191,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v1/search",
         headers={"X-API-Key": "PRIVATE_AUTH"},
-        baseline={**_WEB_QUERY, "max_num_results": 10, "response_length": 1000},
+        baseline={**_WEB_QUERY},
         configured=Probe(
             {"max_num_results": 6, "response_length": 800},
             {**_WEB_QUERY, "max_num_results": 6, "response_length": 800},
@@ -1217,8 +1204,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {"futureSearch": {"labels": ["news", None]}},
             {
                 **_WEB_QUERY,
-                "max_num_results": 10,
-                "response_length": 1000,
                 "futureSearch": {"labels": ["news", None]},
             },
         ),
@@ -1233,7 +1218,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v1/contents",
         headers={"X-API-Key": "PRIVATE_AUTH"},
-        baseline={**_VALYU_CONTENTS, "extract_effort": "normal", "response_length": "short"},
+        baseline={**_VALYU_CONTENTS},
         configured=Probe(
             {"extract_effort": "high", "response_length": "medium"},
             {**_VALYU_CONTENTS, "extract_effort": "high", "response_length": "medium"},
@@ -1246,8 +1231,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {"futureFetch": [True, 2]},
             {
                 **_VALYU_CONTENTS,
-                "extract_effort": "normal",
-                "response_length": "short",
                 "futureFetch": [True, 2],
             },
         ),
@@ -1286,7 +1269,7 @@ CASES: dict[CaseKey, OperationCase] = {
         api_url="https://api.example.test/graph/v1",
         path="/graph/v1/paper/search",
         headers={"x-api-key": "PRIVATE_AUTH"},
-        baseline={**_SCHOLAR_QUERY, "limit": "10"},
+        baseline={**_SCHOLAR_QUERY},
         configured=Probe(
             {"limit": 20, "offset": 1},
             {**_SCHOLAR_QUERY, "limit": "20", "offset": "1"},
@@ -1297,7 +1280,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"futureFilter": "图 +%&q=2", "blank": ""},
-            {**_SCHOLAR_QUERY, "limit": "10", "futureFilter": "图 +%&q=2", "blank": ""},
+            {**_SCHOLAR_QUERY, "futureFilter": "图 +%&q=2", "blank": ""},
         ),
         protected={"fields": "title"},
     ),
@@ -1324,12 +1307,7 @@ CASES: dict[CaseKey, OperationCase] = {
         api_url="https://api.example.test/api/query",
         path="/api/query",
         headers={},
-        baseline={
-            "search_query": "(ti:graph OR abs:graph)",
-            "max_results": "10",
-            "sortBy": "relevance",
-            "sortOrder": "descending",
-        },
+        baseline={"search_query": "(ti:graph OR abs:graph)"},
         configured=Probe(
             {"max_results": 8, "sortBy": "submittedDate", "sortOrder": "ascending"},
             {
@@ -1352,9 +1330,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {"futureFilter": "图 +%&q=2", "flag": False, "start": 0, "empty": "", "weight": 1.5},
             {
                 "search_query": "(ti:graph OR abs:graph)",
-                "max_results": "10",
-                "sortBy": "relevance",
-                "sortOrder": "descending",
                 "futureFilter": "图 +%&q=2",
                 "flag": "false",
                 "start": "0",
@@ -1392,10 +1367,10 @@ CASES: dict[CaseKey, OperationCase] = {
         method="GET",
         path="/works",
         headers={},
-        baseline={**_CROSSREF_QUERY, "rows": "10", "sort": "relevance", "order": "desc"},
+        baseline={**_CROSSREF_QUERY},
         configured=Probe(
             {"rows": 7, "sort": "published"},
-            {**_CROSSREF_QUERY, "rows": "7", "sort": "published", "order": "desc"},
+            {**_CROSSREF_QUERY, "rows": "7", "sort": "published"},
         ),
         override=Probe(
             {"order": "asc", "filter": "from-pub-date:2020-01-01"},
@@ -1409,13 +1384,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"futureFilter": "图 +%&q=2"},
-            {
-                **_CROSSREF_QUERY,
-                "rows": "10",
-                "sort": "relevance",
-                "order": "desc",
-                "futureFilter": "图 +%&q=2",
-            },
+            {**_CROSSREF_QUERY, "futureFilter": "图 +%&q=2"},
         ),
         protected={"mailto": "contact@example.test"},
     ),
@@ -1451,7 +1420,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="GET",
         path="/works",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
-        baseline={**_OPENALEX_QUERY, "per_page": "10"},
+        baseline={**_OPENALEX_QUERY},
         configured=Probe(
             {"per_page": 9, "filter": "is_oa:true"},
             {**_OPENALEX_QUERY, "per_page": "9", "filter": "is_oa:true"},
@@ -1462,7 +1431,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"futureFilter": "图 +%&q=2", "blank": ""},
-            {**_OPENALEX_QUERY, "per_page": "10", "futureFilter": "图 +%&q=2", "blank": ""},
+            {**_OPENALEX_QUERY, "futureFilter": "图 +%&q=2", "blank": ""},
         ),
         protected={"search": "graph"},
     ),
@@ -1498,7 +1467,7 @@ CASES: dict[CaseKey, OperationCase] = {
         api_url="https://api.example.test/v3",
         path="/v3/search/works/",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
-        baseline={"q": "graph", "limit": "10", "offset": "0"},
+        baseline={"q": "graph"},
         configured=Probe(
             {"limit": 8, "offset": 12},
             {"q": "graph", "limit": "8", "offset": "12"},
@@ -1509,13 +1478,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"futureFilter": "图 +%&q=2", "flag": False},
-            {
-                "q": "graph",
-                "limit": "10",
-                "offset": "0",
-                "futureFilter": "图 +%&q=2",
-                "flag": "false",
-            },
+            {"q": "graph", "futureFilter": "图 +%&q=2", "flag": "false"},
         ),
         protected={"q": "graph"},
     ),
@@ -1538,7 +1501,7 @@ CASES: dict[CaseKey, OperationCase] = {
         api_url="https://api.example.test/search/publ/api",
         path="/search/publ/api",
         headers={},
-        baseline={"q": "graph", "format": "xml", "h": "10"},
+        baseline={"q": "graph", "format": "xml"},
         configured=Probe(
             {"h": 11, "f": 3},
             {"q": "graph", "format": "xml", "h": "11", "f": "3"},
@@ -1549,7 +1512,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         synthetic=Probe(
             {"futureFilter": "图 +%&q=2"},
-            {"q": "graph", "format": "xml", "h": "10", "futureFilter": "图 +%&q=2"},
+            {"q": "graph", "format": "xml", "futureFilter": "图 +%&q=2"},
         ),
         protected={"format": "xml"},
     ),
@@ -1568,7 +1531,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v1/search",
         headers={"X-API-Key": "PRIVATE_AUTH"},
-        baseline={**_PAPER_QUERY, "max_num_results": 10, "response_length": 1000},
+        baseline={**_PAPER_QUERY},
         configured=Probe(
             {"max_num_results": 7, "response_length": 500},
             {**_PAPER_QUERY, "max_num_results": 7, "response_length": 500},
@@ -1581,8 +1544,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {"futureFilter": {"labels": ["图 +%&q=2", None, False]}},
             {
                 **_PAPER_QUERY,
-                "max_num_results": 10,
-                "response_length": 1000,
                 "futureFilter": {"labels": ["图 +%&q=2", None, False]},
             },
         ),
@@ -1649,7 +1610,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v2/search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
-        baseline={"query": "query", "sources": ["web"], "limit": 10, "highlights": True},
+        baseline={"query": "query", "sources": ["web"]},
         configured=Probe(
             {"limit": 25, "highlights": False},
             {"query": "query", "sources": ["web"], "limit": 25, "highlights": False},
@@ -1663,8 +1624,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {
                 "query": "query",
                 "sources": ["web"],
-                "limit": 10,
-                "highlights": True,
                 "futureSearch": {"filters": ["new"]},
             },
         ),
@@ -1677,7 +1636,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         path="/v2/scrape",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
-        baseline={"url": "https://example.com/fire", "formats": ["markdown"], "parsers": []},
+        baseline={"url": "https://example.com/fire"},
         configured=Probe(
             {"formats": ["rawHtml", "markdown"], "parsers": ["image", "pdf"]},
             {
@@ -1698,8 +1657,6 @@ CASES: dict[CaseKey, OperationCase] = {
             {"futureScrape": {"preview": False}},
             {
                 "url": "https://example.com/fire",
-                "formats": ["markdown"],
-                "parsers": [],
                 "futureScrape": {"preview": False},
             },
         ),
@@ -1830,7 +1787,7 @@ CASES: dict[CaseKey, OperationCase] = {
         baseline={"query": "query"},
         configured=Probe(
             {"engines": ["bing", "duckduckgo"]},
-            {"query": "query", "engines": ["bing", "duckduckgo"], "limit": 50},
+            {"query": "query", "engines": ["bing", "duckduckgo"]},
         ),
         override=Probe(
             {"limit": 7},

@@ -52,7 +52,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 class BraveAdapter:
     search_policy = OperationPolicy(
-        defaults={"count": 10},
         protected=(
             ("q",),
             ("query",),

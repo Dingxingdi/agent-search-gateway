@@ -23,7 +23,7 @@ def test_enabled_linkup_requires_explicit_search_depth() -> None:
     with pytest.raises(ConfigFailure) as caught:
         resolve_web_provider_config(data, registry, {"KEY": "fixture"})
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert "web_providers.linkup.extra_body.search.depth" in str(caught.value)
+    assert "web_providers.linkup.extra_body.search.depth is required" in str(caught.value)
 
     table["enable_search"] = False
     [provider] = resolve_web_provider_config(data, registry, {"KEY": "fixture"}).providers

@@ -147,7 +147,7 @@ async def test_search_omits_optional_extraction() -> None:
         "search",
     )
     assert request.headers == {"X-API-Key": adapter_key}
-    assert request.json_body == {"query": "合成查询", "count": 10}
+    assert request.json_body == {"query": "合成查询"}
     assert request.params is None
 
 
@@ -702,7 +702,7 @@ async def test_mcp_search_posts_only_you_search(api_url: str) -> None:
             "method": "tools/call",
             "params": {
                 "name": "you-search",
-                "arguments": {"query": "neutral query", "count": 10},
+                "arguments": {"query": "neutral query"},
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {},

@@ -47,7 +47,6 @@ def _request(provider: str, stage: str) -> httpx.Request:
                 if stage == "search"
                 else _TARGET
             ),
-            "mode": "auto",
             "extract" if stage == "search" else "response_type": "auto"
             if stage == "search"
             else "markdown",
@@ -153,6 +152,14 @@ async def test_request_guard_rejects_wrong_dispatch() -> None:
     probe = _Probe("zenrows", "search")
     with pytest.raises(ValueError, match="request_contract"):
         await probe.request(httpx.Request("GET", "https://unrelated.test/v1/"), "fixture")
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+async def test_zenrows_guard_rejects_unsolicited_auto_mode(stage: str) -> None:
+    request = _request("zenrows", stage)
+    request.url = request.url.copy_add_param("mode", "auto")
+    with pytest.raises(ValueError, match="request_contract"):
+        await _Probe("zenrows", stage).request(request, _SECRET)
 
 
 def test_no_request_cannot_be_positive_evidence() -> None:

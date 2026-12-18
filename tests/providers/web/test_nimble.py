@@ -57,8 +57,6 @@ async def test_nimble_search_posts_metadata_only_request(base: str, route: str) 
     assert request.params is None
     assert request.json_body == {
         "query": query,
-        "max_results": 10,
-        "search_depth": "lite",
         "full_content": False,
         "include_answer": False,
     }

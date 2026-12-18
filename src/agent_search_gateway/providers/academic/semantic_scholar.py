@@ -65,7 +65,6 @@ def _payload_diagnostics(payload: object) -> Mapping[str, object]:
 class SemanticScholarProvider:
     name = "semantic_scholar"
     search_policy = OperationPolicy(
-        defaults={"limit": 10},
         protected=(("query",), ("fields",), *SEARCH_RESPONSE_CONTROLS),
         query_paths=((),),
     )

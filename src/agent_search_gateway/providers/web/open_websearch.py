@@ -88,7 +88,6 @@ def _validate_search(fields: NativeOptions) -> None:
         or any(not isinstance(item, str) or not item.strip() for item in engines)
     ):
         raise OptionError("engines must be a non-empty list of non-blank strings")
-    fields.setdefault("limit", 50)
 
 
 class OpenWebSearchAdapter:

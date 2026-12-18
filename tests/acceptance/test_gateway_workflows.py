@@ -1848,7 +1848,6 @@ async def test_new_provider_open_websearch_multi_engine_results_use_existing_sta
         assert json.loads(request.content) == {
             "query": "article query",
             "engines": ["bing", "duckduckgo"],
-            "limit": 50,
         }
         return httpx.Response(
             200,
@@ -1917,7 +1916,7 @@ class _YouComMCPWorkflowHTTP(_NewWebHTTP):
         params = call["params"]
         if params["name"] == "you-search":
             self.calls.append(("youcom", "search"))
-            assert params["arguments"] == {"query": "article query", "count": 10}
+            assert params["arguments"] == {"query": "article query"}
             if self.search_failure:
                 return httpx.Response(403)
             result = {"structuredContent": _new_web_search_payload("youcom")}

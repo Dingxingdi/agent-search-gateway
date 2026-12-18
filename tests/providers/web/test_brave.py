@@ -28,7 +28,7 @@ async def test_brave_adapter_maps_web_results_as_search_only_provider() -> None:
     ]
     request = executor.requests[0]
     assert request.method == "GET"
-    assert request.url == "https://brave.example.test/res/v1/web/search?q=hello+world&count=10"
+    assert request.url == "https://brave.example.test/res/v1/web/search?q=hello+world"
     assert request.headers == {"X-Subscription-Token": "x"}
     assert request.json_body is None
     assert not hasattr(adapter, "fetch")

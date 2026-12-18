@@ -34,7 +34,7 @@ from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
-from tests.acceptance.test_search_cost_arxiv_proxy_cli import _gateway
+from tests.acceptance.test_search_cost_arxiv_proxy_cli import _completion, _gateway
 from tests.support.controlled import ControlledProvider, ManualClock
 
 _KEY = "hidden-feature"
@@ -238,6 +238,198 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
         assert not records.fields("upstream_body_preview")
 
 
+def _zenrows_pool(fallback_query: str = "") -> dict[str, dict[str, object]]:
+    return {
+        "zenrows": {
+            "credential_strategy": "fill_first",
+            "credentials": [
+                {
+                    "api_url": f"https://{key.lower()}.test?tenant={_ITEM}{query}",
+                    "api_key_env": key,
+                    "max_concurrency": 1,
+                    "rate_limits": [{"requests": 10, "period_seconds": 600}],
+                }
+                for key, query in (("FIRST", ""), ("SECOND", fallback_query))
+            ],
+        }
+    }
+
+
+async def test_zenrows_explicit_auto_survives_retry_and_fallback(
+    paths: RuntimePaths,
+    records: _Records,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    clock = ManualClock()
+    gate = ControlledProvider()
+    attempts: list[tuple[float, str, bytes]] = []
+
+    async def backoff(delay: float) -> None:
+        await clock.advance_to(clock.now + delay)
+
+    monkeypatch.setattr(
+        runtime_module,
+        "HttpExecutor",
+        partial(HttpExecutor, monotonic=clock.monotonic, sleep=backoff),
+    )
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path == "/v1/"
+        attempts.append((clock.now, request.url.host, request.url.query))
+        if len(attempts) == 1:
+            await gate.run(None)
+            return httpx.Response(429, headers={"Retry-After": "3"}, text=str(request.url))
+        if len(attempts) == 3:
+            return httpx.Response(400, json={"code": _ECHO, "message": str(request.url)})
+        row = {"url": "https://hit.test/", "snippet": "Genuine text"}
+        return httpx.Response(200, json={"parsed": {"organic_results": [row]}})
+
+    private = SearchRequest(
+        keywords=("topic",), providers={"zenrows": (SearchEntry(extra_body={"mode": "auto"}),)}
+    )
+    plain = SearchRequest(keywords=("topic",))
+    async with _gateway(
+        paths,
+        httpx.MockTransport(respond),
+        web=("zenrows",),
+        web_options=_zenrows_pool(),
+        environ=_AUTH,
+        overrides={"retry": {"max_attempts": 2}},
+    ) as runtime:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            initial = tasks.create_task(send_request(paths.socket_file, private))
+            await gate.entered.wait()
+            sibling = await send_request(paths.socket_file, plain)
+            assert not initial.done()
+            gate.release.set()
+            result = await initial
+        after = await send_request(paths.socket_file, plain)
+        for response in (sibling, result, after):
+            assert isinstance(response, SuccessResponse)
+            assert json.loads(Path(response.text).read_text()) == {
+                "type": "web",
+                "url": "https://hit.test/",
+                "abstract": "Genuine text",
+            }
+        [provider] = runtime.web_search_providers
+        assert isinstance(provider, PooledWebProvider)
+        for member, count in zip(provider._pool._members, (3, 2), strict=True):
+            assert member.capacity is not None and member.capacity.in_use == 0
+            assert member.rate is not None and len(member.rate._windows[0][1]) == count
+
+    def query(key: str) -> bytes:
+        return (
+            f"tenant={_ITEM}&apikey={_AUTH[key]}"
+            "&url=https%3A%2F%2Fwww.google.com%2Fsearch%3Fq%3Dtopic&extract=auto"
+        ).encode()
+
+    assert attempts == [
+        (0, "first.test", query("FIRST") + b"&mode=auto"),
+        (0, "second.test", query("SECOND")),
+        (3, "first.test", query("FIRST") + b"&mode=auto"),
+        (3, "second.test", query("SECOND") + b"&mode=auto"),
+        (3, "first.test", query("FIRST")),
+    ]
+    [retry] = records.fields("http_retrying")
+    assert retry["status"] == 429 and retry["delay_source"] == "retry_after"
+    previews = records.fields("upstream_body_preview")
+    assert [row["endpoint"] is None for row in previews] == [False, True, True, True, False]
+    assert all(row["response_body_preview"] is None for row in previews)
+
+
+async def test_zenrows_conflict_cannot_join_or_reuse_valid_fetch(
+    paths: RuntimePaths, records: _Records, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    gate = ControlledProvider()
+    queries: list[bytes] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "llm.test":
+            return _completion(request)
+        queries.append(request.url.query)
+        await gate.run(None)
+        return httpx.Response(200, text="Genuine page content")
+
+    target = "https://page.test/"
+    invalid = URLFetchRequest(target, options={"zenrows": {"mode": "auto"}})
+    expected = ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid provider options")
+    async with _gateway(
+        paths,
+        httpx.MockTransport(respond),
+        web=("zenrows",),
+        web_options=_zenrows_pool("&js%5Frender=false"),
+        environ=_AUTH,
+    ) as runtime:
+        fetch = runtime.fetch_orchestrator.url_fetch
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            leader = tasks.create_task(fetch(target, options={"zenrows": {_KEY: _VALUE}}))
+            await gate.entered.wait()
+            follower = tasks.create_task(fetch(target, options={"zenrows": {_KEY: _QUERY}}))
+            while not records.fields("singleflight_joined"):
+                await asyncio.sleep(0)
+            pending = runtime.store.get(normalize_url(target))
+            assert await send_request(paths.socket_file, invalid) == expected
+            assert runtime.store.get(normalize_url(target)) is pending
+            assert len(records.fields("singleflight_joined")) == 1
+            assert not records.fields("llm_stage_started")
+            assert not leader.done() and not follower.done()
+            gate.release.set()
+            assert await leader == await follower == "Genuine page content"
+        ready = runtime.store.get(normalize_url(target))
+        assert ready is not None and ready.status is URLStatus.READY
+        assert await send_request(paths.socket_file, invalid) == expected
+        assert runtime.store.get(normalize_url(target)) is ready
+        assert await fetch(target) == "Genuine page content"
+    [query] = queries
+    assert query.endswith(f"&response_type=markdown&{_KEY}={_VALUE}".encode())
+
+
+async def test_cancelled_zenrows_fetch_releases_member_without_replay(
+    paths: RuntimePaths, records: _Records, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    entered = asyncio.Event()
+    attempts: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.url.host)
+        assert request.url.params["mode"] == "auto"
+        entered.set()
+        await asyncio.Event().wait()
+        pytest.fail("Cancelled request resumed")
+
+    async with _gateway(
+        paths,
+        httpx.MockTransport(respond),
+        web=("zenrows",),
+        web_options=_zenrows_pool(),
+        environ=_AUTH,
+        overrides={"retry": {"max_attempts": 2}},
+    ) as runtime:
+        fetch = runtime.fetch_orchestrator.url_fetch
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(
+                fetch("https://page.test/", options={"zenrows": {"mode": "auto"}})
+            )
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert attempts == ["first.test"]
+        assert not runtime.fetch_orchestrator._request_singleflight._inflight
+        assert not runtime.store._locks._entries
+        assert not records.fields("http_retrying") and not records.fields("credential_fallback")
+        assert not records.fields("llm_stage_started")
+        [provider] = runtime.web_fetch_providers
+        assert isinstance(provider, PooledWebProvider)
+        for member, count in zip(provider._pool._members, (1, 0), strict=True):
+            assert member.capacity is not None and member.capacity.in_use == 0
+            assert member.rate is not None and len(member.rate._windows[0][1]) == count
+
+
 async def test_config_only_query_is_private_on_rejection_malformed_reply_and_success(
     paths: RuntimePaths, records: _Records, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -286,7 +478,7 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
         assert isinstance(provider, PooledWebProvider)
         assert provider._configured == before
 
-    assert queries == [b"q=topic&count=10&hidden-feature=hidden%2Fname+%2B%25%26"] * 3
+    assert queries == [b"q=topic&hidden-feature=hidden%2Fname+%2B%25%26"] * 3
     assert len(records.fields("provider_failed")) == len(records.fields("workflow_failed")) == 2
     [failure] = records.fields("http_failed")
     assert failure["attempt"] == 1 and failure["status"] == 400
