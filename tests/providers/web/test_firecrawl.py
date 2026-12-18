@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from base64 import b64encode, encodebytes
 from pathlib import Path
 
 import httpx
@@ -625,6 +626,10 @@ async def test_firecrawl_preserves_text_without_a_leading_pdf_signature(body: st
     [
         "%PDF- is the magic number for a PDF.",
         "%PDF-1.7 starts the header of a version 1.7 file.",
+        "%PDF-1.7\nThis is an article about PDF headers.",
+        "\ufeff%PDF-1.7\r\n\r\nAn example of a header on its own line.",
+        b64encode(b"%PDF-1.7\n").decode("ascii"),
+        b64encode(b"%PDF-1.7\nThis is an article.").decode("ascii"),
         "JVBERi0 is the Base64 prefix of a PDF.",
         "JVBERi0xLjQKJSVFT0YK is an encoded example.",
     ],
@@ -639,6 +644,13 @@ async def test_firecrawl_preserves_articles_opening_with_a_pdf_marker(body: str)
     "signature",
     [
         "%PDF-1.4\n%%EOF",
+        "%PDF-1.7\r\n%comment\r\n1 0 obj\n<< /Type /Catalog >>\nendobj",
+        "%PDF-2.0\n%\xe2\xe3\xcf\xd3\n",
+        b64encode(b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj").decode("ascii"),
+        pytest.param(
+            encodebytes(b"%PDF-1.7\n1 0 obj\nstream\n" + b"a" * 4096).decode("ascii"),
+            id="long-wrapped-base64",
+        ),
         "JVBERi0xLjQKJSVFT0YK",
         "\ufeff%PDF-1.7",
         "DaTa:Application/PDF;BaSe64,JVBERi0xLjcK",

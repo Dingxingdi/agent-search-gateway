@@ -345,6 +345,23 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
     ]
 
 
+async def test_firecrawl_quoted_pdf_header_keeps_article_without_fallback(
+    paths: RuntimePaths,
+) -> None:
+    body = "%PDF-1.7\n\nThis example explains how to read a PDF version header."
+    page = {"markdown": body, "metadata": {"contentType": "text/html"}}
+    calls: list[httpx.Request] = []
+    upstream = _transport(
+        calls, {_SCRAPE: httpx.Response(200, json={"success": True, "data": page})}
+    )
+    async with _gateway(paths, upstream, web=("firecrawl", "tavily")) as runtime:
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{body}\n", "")
+        row = runtime.store.get(normalize_url(_TARGET))
+        assert row is not None and (row.raw_content, row.content) == (body, body)
+    assert [str(r.url) for r in calls if str(r.url) != _CHAT] == [_SCRAPE]
+    assert _chat_models(calls) == ["judge", "safety"]
+
+
 @pytest.mark.parametrize(
     ("body_field", "firecrawl_options", "prefix"),
     [
