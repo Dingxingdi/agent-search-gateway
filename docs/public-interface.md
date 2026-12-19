@@ -4,7 +4,7 @@
 
 ## Supported user-facing interfaces
 
-This policy covers the v9.0.0 interfaces below. For v8.0.0, see its [tagged policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/docs/public-interface.md).
+This policy covers the v10.0.0 interfaces below. For v9.0.0, see its [tagged policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/docs/public-interface.md).
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -75,7 +75,7 @@ Unknown tools and schema violations (including extra fields and wrong types) pro
 
 ### Provider options
 
-**Breaking request change after v9.** Optional Web, academic and OA fields absent from configuration and the call are omitted upstream. Review [how to restore v9 requests](../README.md#migrating-provider-request-options) and [supplier defaults and costs](provider-rate-limits.md#native-request-options-and-costs). Upgrades preserve explicit values and never rewrite the installed file.
+**Breaking request change in v10.0.0.** Optional Web, academic and OA fields absent from configuration and the call are omitted upstream. Review [how to restore v9 requests](../README.md#migrating-provider-request-options) and [supplier defaults and costs](provider-rate-limits.md#native-request-options-and-costs). Upgrades preserve explicit values and never rewrite the installed file.
 
 **Breaking TOML change in v8.0.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
 

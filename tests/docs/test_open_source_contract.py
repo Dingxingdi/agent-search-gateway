@@ -61,9 +61,9 @@ def test_governance_markdown_has_no_broken_local_links() -> None:
     assert not broken
 
 
-def test_unreleased_provider_options_breaking_change() -> None:
+def test_v10_provider_options_breaking_change() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text()
-    notice = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
+    notice = changelog.split("## [10.0.0]", 1)[1].split("\n## ", 1)[0]
     assert "(README.md#migrating-provider-request-options)" in notice
     for term in ("breaking", "omitted", "asg doctor", "restart"):
         assert term in notice.lower()
