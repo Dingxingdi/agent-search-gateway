@@ -456,6 +456,32 @@ rate_limits = [{ requests = 25, period_seconds = 1 }]
 api_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 
+[web_providers.alphaxiv]
+enable_search = false
+enable_fetch = false
+# Fetch only. Reads full text from eligible arXiv and alphaXiv links.
+# The separate academic pool can share this account's allowance.
+
+[[web_providers.alphaxiv.credentials]]
+api_url = "https://api.alphaxiv.org/mcp/v1"
+api_key_env = "ALPHAXIV_API_KEY"
+
+[web_providers.epochal]
+enable_search = false
+enable_fetch = false
+# Live Search defaults to 10 results. More than 10 can cost more (range 1–20).
+# extra_body.search.num_results = 10
+# Shorten service-sized snippets to save context (1–10,000 characters).
+# extra_body.search.max_snippet_characters = 1000
+# Live Fetch defaults to 100,000 characters (1–1,000,000). Longer pages may be
+# truncated. Epochal can store and reuse page copies. Avoid sensitive URLs.
+# extra_body.fetch.max_characters = 100000
+
+[[web_providers.epochal.credentials]]
+api_url = "https://api.epochal.com"
+# To opt into the limited shared service, set the environment value to keyless.
+api_key_env = "EPOCHAL_API_KEY"
+
 [academic_providers.arxiv]
 use_proxy = true
 enabled = true
@@ -541,6 +567,18 @@ enabled = false
 [[academic_providers.valyu.credentials]]
 api_url = "https://api.valyu.ai"
 api_key_env = "VALYU_API_KEY"
+
+[academic_providers.alphaxiv]
+enabled = false
+# Required when enabled, even for lookup. Discovery uses assistant quota.
+# Try 3 for a focused question, 5 for general discovery or 8 for broader work.
+extra_body.search.difficulty = 5
+# Favor recent papers without excluding older ones. Omit for upstream balance.
+# extra_body.search.prioritize = "recency"
+
+[[academic_providers.alphaxiv.credentials]]
+api_url = "https://api.alphaxiv.org/mcp/v1"
+api_key_env = "ALPHAXIV_API_KEY"
 
 [oa_resolvers.unpaywall]
 use_proxy = true

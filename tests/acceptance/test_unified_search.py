@@ -8,17 +8,26 @@ from tempfile import TemporaryDirectory
 import httpx
 import pytest
 
+from agent_search_gateway.models import URLStatus
 from agent_search_gateway.paths import RuntimePaths
+from tests.support.alphaxiv import read_call
 from tests.support.unified_search import (
+    ALPHAXIV_LANDING,
+    ARXIV_LANDING,
+    ARXIV_PDF,
     CALLS,
     LATE_LAST,
     PAPER,
+    PAPER_CALLS,
     PAPER_ROW,
+    QUESTION,
     UNION,
     A,
+    AlphaXivScenario,
     B,
     C,
     D,
+    alphaxiv_gateway,
     cli,
     extension_gateway,
     frame,
@@ -140,3 +149,171 @@ async def test_unfamiliar_registration_routes_without_shared_code_changes() -> N
             result = await client.call_tool("search", {**missing, "include_others": True})
             assert _text(result).encode() == A
             assert sends == [("first.test", {"query": "q"})]
+
+
+_WEB_ROW = b'{"type":"web","url":"https://example.org/a","abstract":"Unique Web hit"}\n'
+_SHARED_ROW = (
+    '{"type":"paper","title":"Graph sampling","authors":["A. Author"],'
+    '"abstract":"Résumé from arXiv","identifiers":{"doi":"10.1000/shared",'
+    '"arxiv_id":"2401.12345","semantic_scholar_id":"","openalex_id":"","dblp_key":"","core_id":""},'
+    '"published_date":"2024-01-21","updated_date":null,"url":"https://arxiv.org/abs/2401.12345v2",'
+    '"pdf_url":"https://arxiv.org/pdf/2401.12345v2","venue":"","topics":[],"citation_counts":{},'
+    '"is_open_access":true,"oa_status":"gold","license":"cc-by","sources":["arxiv","alphaxiv"]}\n'
+).encode()
+_DISTINCT_ROW = (
+    b'{"type":"paper","title":"Distinct paper","authors":[],"abstract":"",'
+    b'"identifiers":{"doi":"","arxiv_id":"2402.12345","semantic_scholar_id":"","openalex_id":"",'
+    b'"dblp_key":"","core_id":""},"published_date":"2024-02-01","updated_date":null,'
+    b'"url":"https://www.alphaxiv.org/abs/2402.12345","pdf_url":null,"venue":"","topics":[],'
+    b'"citation_counts":{},"is_open_access":null,"oa_status":"","license":"","sources":["alphaxiv"]}\n'
+)
+
+
+async def _mixed_search(
+    scenario: AlphaXivScenario, frontend: str, *, question: str = QUESTION
+) -> bytes:
+    error = scenario.mode == "failure"
+    providers: dict[str, object] = {
+        "web:epochal": [{}],
+        "academic:arxiv": [{}],
+        "academic:alphaxiv": [{}],
+    }
+    keywords = ["graph", "search sampling"]
+    before = set(scenario.paths.results_dir.glob("*"))
+    if frontend == "cli":
+        output = await cli(
+            scenario.home,
+            "asg",
+            "search",
+            "--keywords",
+            *keywords,
+            "--question",
+            question,
+            "--providers",
+            json.dumps(providers),
+            error=error,
+        )
+    else:
+        from tests.mcp._support import http_frontend
+        from tests.mcp.test_stdio import _text
+
+        fields = {"keywords": keywords, "question": question, "providers": providers}
+        async with http_frontend(scenario.home) as client:
+            output = _text(await client.call_tool("search", fields), error=error)
+    new = set(scenario.paths.results_dir.glob("*")) - before
+    if error:
+        if frontend == "cli":
+            assert output == "All search providers failed\n"
+        else:
+            assert output.startswith("all_providers_failed:")
+        assert "PRIVATE_" not in output
+        assert not new
+        return b""
+    [path] = new
+    rows = path.read_bytes()
+    if frontend == "cli":
+        assert Path(output) == path.resolve()
+    else:
+        assert output.encode() == rows
+    return rows
+
+
+@pytest.mark.parametrize("frontend", ["cli", "mcp"])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_alphaxiv_arxiv_and_epochal_publish_identical_ordered_rows(
+    frontend: str, reverse: bool
+) -> None:
+    if frontend == "mcp":
+        pytest.importorskip("mcp")
+    async with alphaxiv_gateway() as scenario:
+        order = tuple(reversed(PAPER_CALLS)) if reverse else PAPER_CALLS
+        rows = await scenario.collect(_mixed_search(scenario, frontend), order)
+        assert rows == _WEB_ROW + _SHARED_ROW + _DISTINCT_ROW
+        *initial, oa = scenario.requests
+        assert len(initial) == 4
+        assert oa.url.host == "oa.test" and oa.url.path == "/10.1000/shared"
+        assert not scenario.stages
+        tools = [read_call(req) for req in initial if req.url.host == "alphaxiv.test"]
+        assert {call.name: call.arguments for call in tools} == {
+            "lookup_paper": {"query": "graph search sampling"},
+            "discover_papers": {
+                "keywords": ["graph", "search sampling"],
+                "question": QUESTION,
+                "difficulty": 5,
+            },
+        }
+        [web] = [req for req in initial if req.url.host == "epochal.test"]
+        assert web.url.path == "/v1/search" and json.loads(web.content) == {"query": QUESTION}
+        records = scenario.runtime.store._records
+        assert {str(url): r.abstract for url, r in records.items()} == {
+            ARXIV_LANDING: "Web snippet",
+            ALPHAXIV_LANDING: "Distinct paper",
+            "https://example.org/a": "Unique Web hit",
+        }
+        assert all(
+            r.status is URLStatus.NEED_FETCH and not r.content and not r.raw_content
+            for r in records.values()
+        )
+        assert ARXIV_PDF not in records
+
+        # Only a distinct explicit Fetch may read a PDF or invoke a model.
+        assert await cli(scenario.home, "asg", "fetch", ARXIV_PDF) == "# Retrieved study"
+        paper, fallback, judge, safety = scenario.requests[5:]
+        call = read_call(paper)
+        assert call.name == "get_paper_content"
+        assert call.arguments == {"url": ARXIV_PDF, "fullText": True}
+        assert call.arguments["fullText"] is True
+        assert fallback.url.path == "/v1/fetch"
+        assert json.loads(fallback.content) == {"url": ARXIV_PDF}
+        assert [req.url.host for req in (judge, safety)] == ["main.test"] * 2
+        assert scenario.stages == [
+            ("judge", "Candidate content:\n# Retrieved study"),
+            ("safety", "Final content:\n# Retrieved study"),
+        ]
+        assert records[ARXIV_PDF].status is URLStatus.READY
+        assert records[ARXIV_PDF].content == "# Retrieved study"
+        assert records[ARXIV_LANDING].status is URLStatus.NEED_FETCH
+        assert await cli(scenario.home, "asg", "fetch", ARXIV_PDF) == "# Retrieved study"
+        assert len(scenario.requests) == 9
+
+
+@pytest.mark.parametrize("mode", ["oa-failure", "invalid-url", "too-long"])
+async def test_mixed_search_preserves_paper_siblings(mode: str) -> None:
+    async with alphaxiv_gateway() as scenario:
+        scenario.mode = mode
+        for call in scenario.calls.values():
+            call.release.set()
+        question = "文" * 1001 if mode == "too-long" else QUESTION
+        rows = await _mixed_search(scenario, "cli", question=question)
+        assert not scenario.stages and scenario.requests[-1].url.host == "oa.test"
+        if mode == "oa-failure":
+            shared = _SHARED_ROW.replace(
+                b'"is_open_access":true,"oa_status":"gold","license":"cc-by"',
+                b'"is_open_access":null,"oa_status":"","license":""',
+            )
+            assert rows == _WEB_ROW + shared + _DISTINCT_ROW
+        else:
+            assert rows == _SHARED_ROW + _DISTINCT_ROW
+            assert set(scenario.runtime.store._records) == {ARXIV_LANDING, ALPHAXIV_LANDING}
+            sends = [req for req in scenario.requests if req.url.host == "epochal.test"]
+            assert len(sends) == (0 if mode == "too-long" else 1)
+
+
+@pytest.mark.parametrize("frontend", ["cli", "mcp"])
+async def test_mixed_failure_empty_and_next_request_recovery(frontend: str) -> None:
+    if frontend == "mcp":
+        pytest.importorskip("mcp")
+    async with alphaxiv_gateway() as scenario:
+        for call in scenario.calls.values():
+            call.release.set()
+        scenario.mode = "failure"
+        await _mixed_search(scenario, frontend)
+        assert not scenario.runtime.store._records
+        assert not list(scenario.paths.results_dir.glob("*"))
+        scenario.mode = "empty"
+        assert await _mixed_search(scenario, frontend) == b""
+        assert not scenario.runtime.store._records
+        scenario.mode = "success"
+        assert await _mixed_search(scenario, frontend) == _WEB_ROW + _SHARED_ROW + _DISTINCT_ROW
+        assert len(list(scenario.paths.results_dir.glob("*"))) == 2
+        assert not scenario.stages

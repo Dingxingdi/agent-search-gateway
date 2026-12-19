@@ -234,7 +234,7 @@ Use the CLI and MCP only with callers in a single trust domain. They share cache
 
 ## Configuration and runtime paths
 
-`config.example.toml` contains a selection of supported providers. ZenRows, Decodo and DeepSeek are included as disabled, opt-in templates. Only ScrapingDog and ScrapeGraphAI remain supported but omitted from this template. Its request timeout is 180.0 seconds; the runtime fallback when that setting is omitted remains 30.0 seconds. Changes to the template do not rewrite an existing user configuration. The daemon loads configuration at startup; edit your existing file and restart it normally for changes to take effect.
+`config.example.toml` contains a selection of supported providers. ZenRows, Decodo, DeepSeek, alphaXiv and Epochal are included as disabled, opt-in templates. Only ScrapingDog and ScrapeGraphAI remain supported but omitted from this template. Its request timeout is 180.0 seconds; the runtime fallback when that setting is omitted remains 30.0 seconds. Changes to the template do not rewrite an existing user configuration. The daemon loads configuration at startup; edit your existing file and restart it normally for changes to take effect.
 
 The daemon reads:
 
@@ -306,11 +306,13 @@ For each HTTP credential, optionally set `rate_limits` to an array of `{ request
 
 Initial member selection and first-permit waiting share a per-provider `[retry].request_timeout_seconds` budget for capacity and rate. Subsequent physical attempts retain their normal rate-wait timeout. Execution, HTTP retries/backoff, and Judge are outside that selection budget. Fetch tries the first provider in priority order with an available member; when none is available it waits for availability rather than dispatching duplicate network requests. A returned body rejected by Judge advances to the next logical provider, not another member of the same provider.
 
-The [provider rate reference](docs/provider-rate-limits.md) gives account and endpoint conditions, sources and optional configurations for all 38 unique Web, academic and OA service names. Some limits are unpublished. The count describes source coverage and does not certify live success. Edit your existing credential entries to adopt the settings that fit your account.
+The [provider rate reference](docs/provider-rate-limits.md) gives account and endpoint conditions, sources and optional configurations for all 40 unique Web, academic and OA service names. Some limits are unpublished. The count describes source coverage and does not certify live success. Edit your existing credential entries to adopt the settings that fit your account.
 
 Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the complete serialized LLM JSON body, and `agent_prompt_bytes` defaults to **98304** for the single serialized Agent prompt argument. Both measure UTF-8 bytes. Token counts depend on the model. For oversized input the gateway keeps approximately 80% of the retained variable text from its head and 20% from its tail, with an omission marker. It preserves the system instructions, template and protected user focus. If the protected content and required framing cannot fit, preparation fails with `input_budget_unfit` before any send or spawn.
 
 ### Web provider capabilities
+
+The gateway has 42 registrations across 33 Web providers, 8 Academic providers and 1 open-access resolver. Valyu and alphaXiv each span both provider families, giving 40 unique names.
 
 | Provider | Search | Fetch |
 |---|---:|---:|
@@ -345,6 +347,8 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 | Baidu Qianfan | yes | no |
 | LangSearch | yes | no |
 | DeepSeek | yes | yes |
+| alphaXiv | no | yes |
+| Epochal | yes | yes |
 
 Parallel accepts Search `mode` values `turbo`, `fast`, `basic` or `advanced` in `extra_body.search`. Omitting `mode` leaves Parallel to choose `advanced`, which can cost more than the v9 sample’s `turbo`. The service chooses the result count unless you set `advanced_settings.max_results`. Results beyond ten can add charges. Search and Extract accept separate `advanced_settings.fetch_policy` objects inside `extra_body.search` and `extra_body.fetch`. Their optional fields are integer `max_age_seconds` (at least 600), numeric `timeout_seconds` and boolean `disable_cache_fallback`. The gateway omits each policy unless supplied. Extract always requests full content internally. Set `api_key_env` in each credential. See [provider options](#provider-options) for a nested override.
 
@@ -370,8 +374,6 @@ Existing Decodo users must manually replace the old origin and Basic token with 
 ZenRows Search uses `extract=auto` for parsing and Fetch requests Markdown. Neither output choice enables adaptive access. Set `mode=auto` separately to allow escalation, which can increase credit use. Do not combine it with `js_render` or `premium_proxy`, including endpoint query flags. Decodo uses the service’s proxy and rendering settings unless overridden. See [costs, time budgets and provider limits](docs/provider-rate-limits.md#zenrows-and-decodo-costs-and-time-budgets) and the [public interface](docs/public-interface.md#zenrows-and-decodo).
 
 #### Enabling Nimble, Context.dev and Valyu
-
-The gateway has 39 registrations across 31 Web providers, 7 Academic providers and 1 open-access resolver, covering 38 unique names because Valyu appears in both Web and Academic search.
 
 The example configuration disables all four entries. Edit `[web_providers.nimble]`, `[web_providers.context_dev]` or `[web_providers.valyu]` to enable `enable_search` and `enable_fetch` independently. Set `enabled = true` in `[academic_providers.valyu]` to include Valyu in paper discovery. Supply the environment variable named by each enabled entry to the daemon, then run `agent-search-gateway stop` and `agent-search-gateway start` to load the changes.
 
@@ -412,6 +414,45 @@ agent-search-gateway fetch https://example.org/
 DeepSeek Search accepts 1–128 characters after outer whitespace trimming. By default it sends only the query. The returned `summary` (or fallback snippet) is metadata, not a page body. Search does not explicitly request content; any actual returned body follows the existing deferred cache pipeline. Fetch uses enabled Fetch providers and `fetch_order`, not `--providers`; enable Fetch only for DeepSeek to isolate it. DeepSeek Fetch accepts normalized URLs of at most 8192 characters without userinfo. Its Markdown candidate still goes through the normal Judge and Safety stages, and the response adds no URL identity guarantee. Both response-body previews are suppressed; failures use fixed safe messages and existing diagnostics.
 
 The example shares a 25-requests-per-second member window across Search, Fetch and retries. See [DeepSeek rate limits and billing](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and billing, and the [public interface](docs/public-interface.md#deepseek-search-and-fetch) for the request and response contracts.
+
+#### alphaXiv paper search and Fetch
+
+Enable either operation in [config.example.toml](config.example.toml) or copy its table and credentials into your configuration. Both start disabled. Each credential uses the **full MCP endpoint** `https://api.alphaxiv.org/mcp/v1` and an `api_key_env` such as `ALPHAXIV_API_KEY`. Supply the key to the daemon, run `asg doctor` and restart the daemon. The two local pools can spend the same [account allowance](docs/provider-rate-limits.md#alphaxiv-and-epochal-usage).
+
+| Operation | Table | What to set |
+|---|---|---|
+| Paper Search | `[academic_providers.alphaxiv]` | Set `enabled = true` and keep `extra_body.search.difficulty = 5` as a starting point. A configured value from 1 to 10 is required even for lookup alone. |
+| Paper Fetch | `[web_providers.alphaxiv]` | Set `enable_fetch = true` and leave `enable_search = false`. Fetch needs no discovery settings. |
+
+```bash
+asg search --keywords DDPM --providers '{"academic:alphaxiv":[{}]}'
+asg search --keywords RAG 'open-domain QA' --question 'Which RAG methods improve open-domain QA?' --providers '{"academic:alphaxiv":[{"extra_body":{"difficulty":5}}]}'
+asg fetch https://arxiv.org/abs/1706.03762
+```
+
+The first command looks up one named target. The second looks up `RAG open-domain QA` and concurrently runs discovery with two intact terms and the question. A question alone skips alphaXiv. Discovery uses assistant quota. Try difficulty 3 for a narrow question, 5 for general discovery or 8 for broader work. Higher effort can take longer. Only discovery uses these options. See [priorities and publication dates](docs/public-interface.md#alphaxiv-paper-search-and-fetch).
+
+The last command works without a prior Search. On a cache miss, alphaXiv can read extracted full text from arXiv abstract and PDF links and alphaXiv abstract links. Use a direct paper URL with no query string. Discovery links can include query parameters. Search retains these links, but alphaXiv Fetch skips them. To prefer it over Epochal, edit the existing `[web_providers]` table before any provider subtables.
+
+```toml
+[web_providers]
+fetch_order = ["alphaxiv", "epochal"]
+```
+
+The scheduler picks the first eligible provider with available capacity. Unlisted enabled providers follow in declaration order. A ready body avoids a new call. To isolate a Fetch, enable Fetch only for the intended provider.
+
+#### Epochal Live Search and Fetch
+
+Epochal currently [accepts requests only from the United States](https://docs.epochal.com/docs/resources/errors#outside-the-united-states). A daemon connecting from elsewhere gets HTTP 403 even with a valid key.
+
+In `[web_providers.epochal]`, set `enable_search`, `enable_fetch` or both to `true`. Both start disabled. Use the **origin** `https://api.epochal.com` as the credential’s `api_url`. The adapter appends `/v1/search` or `/v1/fetch`. Supply the variable named by `api_key_env` (the sample uses `EPOCHAL_API_KEY`) to the daemon and restart it. Explicitly set its value to `keyless` only if you want the limited shared service. A missing value fails activation.
+
+```bash
+asg search --question 'Which datasets cover battery recycling?' --providers '{"web:epochal":[{"extra_body":{"num_results":10}}]}'
+asg fetch https://example.org/ --options '{"epochal":{"max_characters":100000}}'
+```
+
+Search uses the question when supplied, otherwise the joined keywords. It returns metadata only. More than 10 results can cost more. Shorten snippets with `max_snippet_characters` to save context. Fetch requests Markdown. A character cap may truncate the page. `--options` applies only if the scheduler selects Epochal and cannot force a refresh. Epochal may store and reuse page copies. Check [pricing, keyless caps and retention](docs/provider-rate-limits.md#alphaxiv-and-epochal-usage) before sending sensitive URLs.
 
 #### Using a third-party Actor with an existing adapter
 
@@ -655,7 +696,7 @@ model = "gpt-4o-mini"
 extra_body = { temperature = 0 }
 ```
 
-Web providers use `extra_body.search` and/or `extra_body.fetch` for the operations they support. Academic providers use `extra_body.search`. Web and academic `valyu` have separate settings. Only the logical provider owns these tables. Never add them to a credential.
+Web providers use `extra_body.search` and/or `extra_body.fetch` for the operations they support. Academic providers use `extra_body.search`. Web and academic registrations of `valyu` and `alphaxiv` have separate settings. The Web `alphaxiv` registration accepts no Fetch tuning. Only the logical provider owns these tables. Never add them to a credential.
 
 OA resolution and Fetch LLM stages are **configuration only**. Unpaywall uses `extra_body.resolve` on a normalized DOI cache miss. Its contact email still comes from a credential. Keep Fetch LLM settings on each public or [stage invocation](#fetch-llm-configuration-migration). URL Fetch options target Web providers only. Agent entries accept only an optional model.
 
@@ -751,7 +792,7 @@ Keep arXiv `query_fields`, Bright Data zones, enablement, proxy settings, creden
 |---|---|
 | Existing file with omitted fields | Pin any v9 values you depend on. For example, a plain Brave search for `graph` now sends only `q=graph`. |
 | Existing file with explicit values | Keep the values you want, including any copied from the v9 sample. An existing engine list alone no longer adds a limit. Upgrades never rewrite your file. |
-| Fresh [template](config.example.toml) | Optional native examples are comments. Enable only the services and options you need. Enabled Linkup Search still requires `extra_body.search.depth` at startup. |
+| Fresh [template](config.example.toml) | Optional native examples are comments. Enable only the services and options you need. Enabled Linkup Search requires `extra_body.search.depth` and enabled academic alphaXiv requires `extra_body.search.difficulty` at startup. |
 
 Start with the configured fields for the operation. Each Web or academic Search entry and each Web Fetch alias can override its own copy. A field absent from both is omitted upstream. OA uses configuration only. See [merging and protected fields](#choosing-targets-and-merging-fields) and [Fetch reuse](#when-an-override-takes-effect). LLM and Agent invocation rules are unchanged.
 
@@ -1193,7 +1234,7 @@ See [DEBUG tracing](#debug-tracing) for the content and redaction rules.
 
 ## Academic paper search
 
-Direct paper discovery queries enabled academic providers concurrently and merges records by DOI, arXiv id, provider-native id, then a conservative bibliographic fallback. Enabled searches follow TOML order. The built-in academic registrations are arXiv, Semantic Scholar, OpenAlex, dblp, Crossref, CORE, then Valyu. Unpaywall is not a discovery provider; it runs after deduplication and only for DOI-bearing papers.
+Direct paper discovery queries enabled academic providers concurrently and merges records by DOI, arXiv id, provider-native id, then a conservative bibliographic fallback. Enabled searches follow TOML order. The built-in academic registrations are arXiv, Semantic Scholar, OpenAlex, dblp, Crossref, CORE, Valyu and [alphaXiv](#alphaxiv-paper-search-and-fetch). Unpaywall is not a discovery provider; it runs after deduplication and only for DOI-bearing papers.
 
 **Academic Valyu** supports paper discovery through `asg search --keywords query --providers '{"academic:valyu":[{}]}'`. Bibliographic fields may be sparse. When Valyu supplies a native ID, the adapter retains it internally as `source_id`. The public paper record gains no Valyu-specific identifier. An opaque ID alone establishes neither that the hit represents a whole paper nor that its ID remains stable across searches. Only an explicit upstream abstract populates `abstract`. The gateway discards descriptions and content excerpts.
 
@@ -1308,9 +1349,9 @@ You can also fetch a known URL directly, even immediately after starting the dae
 asg fetch https://www.iana.org/help/example-domains
 ```
 
-Fetch prints the final text. When no Fetch provider is enabled and a provider is needed, the error is `no_url_fetch_providers`.
+Fetch prints the final text. If a provider is needed and no enabled Fetch provider supports the URL, the error is `no_url_fetch_providers`.
 
-The first Fetch of an unknown valid HTTP(S) URL creates an in-memory record and sends the URL to the configured Fetch providers. Each new URL uses memory and may consume both provider and LLM quota. Search can populate metadata or a body candidate ahead of time. If Fetch rejects a candidate supplied by Search, it discards the candidate and tries the Fetch providers. Once Fetch accepts a body, it cleans raw text when needed and checks the final content for safety.
+The first Fetch of an unknown valid HTTP(S) URL creates an in-memory record and tries eligible Fetch providers in priority order. Each new URL uses memory and may consume both provider and LLM quota. Search can populate metadata or a body candidate ahead of time. If Fetch rejects a candidate supplied by Search, it discards the candidate and tries the Fetch providers. Once Fetch accepts a body, it cleans raw text when needed and checks the final content for safety.
 
 If all Fetch providers fail to execute or return an empty raw body, Fetch reports `all_providers_failed`. Execution errors are retryable from the last completed stage.
 
@@ -1481,6 +1522,13 @@ elapsed time, and hit/content counts. Default offline runs skip this case unless
 `WEB_SEARCH_RUN_INTEGRATION=1` is set. Use `-k youcom_mcp`; `-k youcom` would
 also select the original keyed REST checks. See the
 [free MCP guide](docs/youcom-free-mcp.md) for details.
+
+To check alphaXiv and Epochal separately, set only the matching variable (`ALPHAXIV_API_KEY` or `EPOCHAL_API_KEY`) and run the corresponding command. These opt-in probes spend real quota. alphaXiv checks lookup, discovery and a direct paper read. Epochal checks Live Search and Fetch. Once opted in, a missing credential fails the selected check.
+
+```bash
+env WEB_SEARCH_RUN_INTEGRATION=1 uv run pytest tests/integration/test_live_alphaxiv_epochal.py -k "test_live_alphaxiv_search or test_live_alphaxiv_fetch" -v -rs -rP
+env WEB_SEARCH_RUN_INTEGRATION=1 uv run pytest tests/integration/test_live_alphaxiv_epochal.py -k "test_live_epochal_search or test_live_epochal_fetch" -v -rs -rP
+```
 
 ## Contributing and support
 

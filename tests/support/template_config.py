@@ -33,7 +33,7 @@ def stub_environment(data: dict[str, object]) -> dict[str, str]:
 
 
 # Order matters for default fan-out and Fetch fallback. Each row preserves both
-# capability switches, the credential reference and the endpoint from v9.
+# capability switches, the credential reference and the endpoint.
 _WEB = [
     ("tavily", True, True, "TAVILY_API_KEY", "https://api.tavily.com"),
     ("firecrawl", True, True, "FIRECRAWL_API_KEY", "https://api.firecrawl.dev"),
@@ -64,6 +64,8 @@ _WEB = [
     ("yuanbao", True, False, "YUANBAO_API_KEY", "https://api.wsa.cloud.tencent.com"),
     ("zhihu", True, False, "ZHIHU_ACCESS_SECRET", "https://developer.zhihu.com"),
     ("deepseek", False, False, "DEEPSEEK_API_KEY", "https://api.deepseek.com"),
+    ("alphaxiv", False, False, "ALPHAXIV_API_KEY", "https://api.alphaxiv.org/mcp/v1"),
+    ("epochal", False, False, "EPOCHAL_API_KEY", "https://api.epochal.com"),
 ]
 
 _ACADEMIC = [
@@ -74,6 +76,7 @@ _ACADEMIC = [
     ("crossref", True, None, "https://api.crossref.org"),
     ("core", True, "CORE_API_KEY", "https://api.core.ac.uk/v3"),
     ("valyu", False, "VALYU_API_KEY", "https://api.valyu.ai"),
+    ("alphaxiv", False, "ALPHAXIV_API_KEY", "https://api.alphaxiv.org/mcp/v1"),
 ]
 
 
@@ -85,7 +88,10 @@ def assert_fresh_template(path: Path) -> None:
         for name, table in raw[family].items()
         if "extra_body" in table
     }
-    assert native == {("web_providers", "linkup"): {"search": {"depth": "standard"}}}
+    assert native == {
+        ("web_providers", "linkup"): {"search": {"depth": "standard"}},
+        ("academic_providers", "alphaxiv"): {"search": {"difficulty": 5}},
+    }
     assert raw["academic_providers"]["arxiv"]["query_fields"] == ["ti", "abs"]
     web = raw["web_providers"]
     academic = raw["academic_providers"]
@@ -111,7 +117,7 @@ def assert_fresh_template(path: Path) -> None:
             assert member["fetch_api_url"] == fetch_endpoints[name]
         else:
             assert member["api_url"] == endpoint, name
-    assert operations == 57
+    assert operations == 61
     for name, enabled, key, endpoint in _ACADEMIC:
         assert academic[name]["enabled"] is enabled, name
         [member] = academic[name]["credentials"]

@@ -58,10 +58,17 @@ class FetchScheduler:
             prepared = self.prepare_fetch_options(None, url=url)
         semantic_failure_seen = False
         failures: list[ExecutionFailure] = []
-        remaining = [
-            _Candidate(provider, SelectionBudget(self._request_timeout_seconds))
-            for provider in self._providers
-        ]
+        remaining = []
+        for provider in self._providers:
+            supports_url = getattr(provider, "supports_url", None)
+            if supports_url is None or supports_url(url):
+                remaining.append(
+                    _Candidate(provider, SelectionBudget(self._request_timeout_seconds))
+                )
+        if not remaining:
+            raise ExecutionFailure(
+                ErrorCode.NO_URL_FETCH_PROVIDERS, "No fetch provider supports this URL"
+            )
         while remaining:
             selected = await self._select_available_provider(remaining, failures)
             if selected is None:

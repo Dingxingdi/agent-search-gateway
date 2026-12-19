@@ -38,9 +38,11 @@ from agent_search_gateway.providers.search_inputs import (
 )
 from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.url_normalization import NormalizedURL
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
+from tests.support.alphaxiv import read_call, tool_response
 from tests.support.controlled import ControlledProvider
 
 QUESTION = "Which studies evaluate sampling methods for graphs?"
@@ -63,7 +65,7 @@ CALLS = ("first", "late", "openalex", "core", "small", "large", "helper")
 LATE_LAST = ("first", "openalex", "core", "small", "large", "helper", "late")
 
 
-async def cli(home: Path, executable: str, *args: str) -> str:
+async def cli(home: Path, executable: str, *args: str, error: bool = False) -> str:
     process = await asyncio.create_subprocess_exec(
         Path(sys.executable).with_name(executable),
         *args,
@@ -78,6 +80,9 @@ async def cli(home: Path, executable: str, *args: str) -> str:
         if process.returncode is None:
             process.kill()
             await process.wait()
+    if error:
+        assert process.returncode and not out, (out, err)
+        return err.decode()
     assert (process.returncode, err) == (0, b""), (out, err)
     assert out.endswith(b"\n")
     return out[:-1].decode()
@@ -645,10 +650,24 @@ async def _registered_gateway(
     | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
 ) -> AsyncIterator[Runtime]:
     paths = RuntimePaths.from_home(home)
+    academic = build_default_academic_registry() if "academic_providers" in settings else None
+    resolvers = build_default_oa_resolver_registry() if "oa_resolvers" in settings else None
+    environment = {"KEY": "private-credential"}
+    if resolvers is not None:
+        environment["CONTACT"] = "test@example.org"
+    config = resolve_config(
+        settings,
+        registry,
+        environment,
+        academic_registry=academic,
+        oa_resolver_registry=resolvers,
+    )
     runtime = await Runtime.build(
-        resolve_config(settings, registry, {"KEY": "private-credential"}),
+        config,
         paths,
         registry=registry,
+        academic_registry=academic,
+        oa_resolver_registry=resolvers,
         http_client_factory=lambda **kw: httpx.AsyncClient(
             transport=httpx.MockTransport(upstream), **kw
         ),
@@ -677,3 +696,137 @@ def gateway_events() -> Iterator[list[tuple[str | None, str, dict[str, Any]]]]:
     finally:
         logger.removeHandler(observer)
         observer.close()
+
+
+ARXIV_LANDING = NormalizedURL("https://arxiv.org/abs/2401.12345v2")
+ARXIV_PDF = NormalizedURL("https://arxiv.org/pdf/2401.12345v2")
+ALPHAXIV_LANDING = "https://www.alphaxiv.org/abs/2402.12345"
+PAPER_CALLS = ("arxiv", "lookup_paper", "discover_papers", "epochal")
+_ATOM = f"""<feed xmlns="http://www.w3.org/2005/Atom"
+    xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <entry>
+    <id>{ARXIV_LANDING}</id>
+    <title>Graph sampling</title>
+    <author><name>A. Author</name></author>
+    <summary>Résumé from arXiv</summary>
+    <arxiv:doi>10.1000/SHARED</arxiv:doi>
+    <link rel="alternate" href="{ARXIV_LANDING}"/>
+    <link type="application/pdf" href="{ARXIV_PDF}"/>
+  </entry>
+</feed>"""
+_LOOKUP = "[ID=1] **Shared lookup** (https://www.alphaxiv.org/abs/2401.12345)"
+_DISCOVERY = (
+    "1. [ID=1] **Shared discovery** (https://www.alphaxiv.org/abs/2401.12345). "
+    "Published 2024-01-21 by Example · 5 votes · 123 views: Short preview\n"
+    f"2. [ID=2] **Distinct paper** ({ALPHAXIV_LANDING}). "
+    "Published 2024-02-01 by Example · 4 votes · 52 views: Another preview"
+)
+
+
+class AlphaXivScenario:
+    """Four concurrent Search requests, followed only by OA enrichment or explicit Fetch."""
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.paths = RuntimePaths.from_home(home)
+        self.runtime: Runtime
+        self.mode = "success"
+        self.calls = {name: ControlledProvider() for name in PAPER_CALLS}
+        self.returned = {name: asyncio.Event() for name in PAPER_CALLS}
+        self.requests: list[httpx.Request] = []
+        self.stages: list[tuple[str, str]] = []
+
+    async def upstream(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        name = request.url.host.removesuffix(".test")
+        if name == "oa":
+            if self.mode == "oa-failure":
+                return httpx.Response(503)
+            location = {"url_for_pdf": "https://example.org/alternative.pdf", "license": "cc-by"}
+            return httpx.Response(
+                200, json={"is_oa": True, "oa_status": "gold", "best_oa_location": location}
+            )
+        if name == "main":
+            body = json.loads(request.content)
+            self.stages.append((body["model"], body["messages"][-1]["content"]))
+            return _chat('{"ok":true}')
+        if name == "alphaxiv":
+            name = read_call(request).name
+            if name == "get_paper_content":
+                return tool_response(request, "PRIVATE_TOOL_FAILURE", is_error=True)
+        if name == "epochal" and request.url.path == "/v1/fetch":
+            return httpx.Response(200, json={"status": "success", "content": "# Retrieved study"})
+        await self.calls[name].run(None)
+        self.returned[name].set()
+        if self.mode == "failure" or (self.mode == "empty" and name in ("arxiv", "epochal")):
+            return httpx.Response(400, json={"error": "PRIVATE_ERROR"})
+        if name == "arxiv":
+            return httpx.Response(200, text=_ATOM)
+        if name == "epochal":
+            rows = [
+                {"url": ARXIV_LANDING, "snippet": "Web snippet", "text": "Ignored body"},
+                {"url": "https://example.org/a", "title": "Unique Web hit"},
+            ]
+            if self.mode == "invalid-url":
+                rows.append({"url": "not an absolute URL", "snippet": "Invalid"})
+            return httpx.Response(200, json={"results": rows})
+        if self.mode == "empty":
+            if name == "discover_papers":
+                return tool_response(request, "PRIVATE_FAILURE", is_error=True)
+            fixture = Path(__file__).parents[1] / "fixtures/providers/alphaxiv/lookup.json"
+            return tool_response(request, json.loads(fixture.read_bytes())["no_match"])
+        return tool_response(request, _LOOKUP if name == "lookup_paper" else _DISCOVERY)
+
+    async def collect(self, search: Coroutine[Any, Any, bytes], order: tuple[str, ...]) -> bytes:
+        async with asyncio.TaskGroup() as tasks:
+            result = tasks.create_task(search)
+            await asyncio.gather(*(call.entered.wait() for call in self.calls.values()))
+            assert len(self.requests) == 4
+            for name in order:
+                assert not result.done()
+                assert not self.runtime.store._records
+                assert not list(self.paths.results_dir.glob("*"))
+                self.calls[name].release.set()
+                await self.returned[name].wait()
+        return result.result()
+
+
+@asynccontextmanager
+async def alphaxiv_gateway() -> AsyncIterator[AlphaXivScenario]:
+    with TemporaryDirectory(dir="/tmp") as directory:
+        home = Path(directory)
+        scenario = AlphaXivScenario(home)
+        settings = _config(home / "unused", 2)
+        del settings["agent_providers"]
+        settings["web_providers"] = {
+            "alphaxiv": {
+                "enable_search": False,
+                "enable_fetch": True,
+                "credentials": [{"api_url": "https://alphaxiv.test/mcp/v1", "api_key_env": "KEY"}],
+            },
+            "epochal": {
+                "enable_search": True,
+                "enable_fetch": True,
+                "credentials": [{"api_url": "https://epochal.test", "api_key_env": "KEY"}],
+            },
+        }
+        settings["academic_providers"] = {
+            "arxiv": {"enabled": True, "credentials": [{"api_url": "https://arxiv.test/query"}]},
+            "alphaxiv": {
+                "enabled": True,
+                "extra_body": {"search": {"difficulty": 5}},
+                "credentials": [{"api_url": "https://alphaxiv.test/mcp/v1", "api_key_env": "KEY"}],
+            },
+        }
+        async with (
+            asyncio.timeout(20),
+            _registered_gateway(
+                home, settings, build_default_registry(), scenario.upstream
+            ) as runtime,
+        ):
+            scenario.runtime = runtime
+            try:
+                yield scenario
+            finally:
+                for call in scenario.calls.values():
+                    call.release.set()

@@ -5,6 +5,7 @@ import re
 import shlex
 import ssl
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -29,13 +30,19 @@ from agent_search_gateway.providers.academic.defaults import (
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.provider_default_cases import V9_FIELDS
 from tests.support.provider_option_cases import (
     PARALLEL_EXAMPLE_FETCH,
     PARALLEL_EXAMPLE_SEARCH,
     CaseKey,
 )
-from tests.support.provider_option_examples import EXAMPLES, check_example_request
+from tests.support.provider_option_examples import (
+    EXAMPLES,
+    assert_alphaxiv_calls,
+    check_example_request,
+    run_search_example,
+)
 from tests.support.template_config import assert_fresh_template
 from tests.support.template_config import stub_environment as _stub_environment
 
@@ -54,6 +61,68 @@ def test_installed_template_migration_keeps_existing_brightdata_settings() -> No
 
 def test_template_has_only_required_native_settings() -> None:
     assert_fresh_template(_ROOT / "config.example.toml")
+
+
+def test_disabled_templates_preserve_existing_provider_settings() -> None:
+    raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    env = _stub_environment(raw)
+    del env["ALPHAXIV_API_KEY"], env["EPOCHAL_API_KEY"]
+    registry = build_default_registry()
+    academic = build_default_academic_registry()
+    fresh = resolve_config(raw, registry, env, academic_registry=academic)
+    del raw["web_providers"]["alphaxiv"], raw["web_providers"]["epochal"]
+    del raw["academic_providers"]["alphaxiv"]
+    previous = resolve_config(raw, registry, env, academic_registry=academic)
+
+    assert fresh.web.fetch_order == previous.web.fetch_order
+    assert [p.name for p in fresh.web.providers[-2:]] == ["alphaxiv", "epochal"]
+    assert fresh.academic.providers[-1].name == "alphaxiv"
+    assert all(not p.credentials for p in fresh.web.providers[-2:])
+    assert not fresh.academic.providers[-1].credentials
+    current: list[ResolvedWebProviderConfig | ResolvedAcademicProviderConfig] = [
+        *fresh.web.providers[:-2],
+        *fresh.academic.providers[:-1],
+    ]
+    original: list[ResolvedWebProviderConfig | ResolvedAcademicProviderConfig] = [
+        *previous.web.providers,
+        *previous.academic.providers,
+    ]
+    for new, old in zip(current, original, strict=True):
+        # Secret wrappers use identity equality. Compare every other member field.
+        assert replace(new, credentials=()) == replace(old, credentials=())
+        for left, right in zip(new.credentials, old.credentials, strict=True):
+            assert replace(left, api_key=None, contact_email=None) == replace(
+                right, api_key=None, contact_email=None
+            )
+
+
+@pytest.mark.parametrize("operation", ["search", "fetch"])
+async def test_epochal_omits_optional_fields(tmp_path: Path, operation: str) -> None:
+    raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    await check_example_request(tmp_path, raw, ("web", "epochal", operation), {})
+
+
+async def test_alphaxiv_template_requires_explicit_discovery_effort(tmp_path: Path) -> None:
+    source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
+    raw = tomllib.loads(
+        source.replace("extra_body.search.difficulty = 5", "extra_body.search.difficulty = 8")
+    )
+    table = raw["academic_providers"]["alphaxiv"]
+    assert table["extra_body"] == {"search": {"difficulty": 8}}
+    await check_example_request(
+        tmp_path, raw, ("academic", "alphaxiv", "search"), {"difficulty": 8}
+    )
+
+    table["enabled"] = True
+    del table["extra_body"]["search"]["difficulty"]
+    path = "academic_providers.alphaxiv.extra_body.search.difficulty"
+    with pytest.raises(ConfigFailure, match=re.escape(path)):
+        resolve_config(
+            raw,
+            build_default_registry(),
+            _stub_environment(raw),
+            academic_registry=build_default_academic_registry(),
+        )
 
 
 def _native_options(source: str) -> dict[tuple[CaseKey, str], int]:
@@ -183,6 +252,10 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
             registration = registry.require(name)
             table["enable_search"] = registration.capabilities.search
             table["enable_fetch"] = registration.capabilities.fetch
+        academic = raw["academic_providers"]
+        assert isinstance(academic, dict)
+        for table in academic.values():
+            table["enabled"] = True
         resolvers = raw["oa_resolvers"]
         assert isinstance(resolvers, dict)
         resolver = resolvers["unpaywall"]
@@ -209,6 +282,9 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     for stage in ("judge", "safety", "content_clean", "focus_summary"):
         assert getattr(config.llm, stage).invocations == ()
     if enable_templates:
+        assert len(enabled) == 31
+        assert len(config.academic.providers) == 8
+        assert all(provider.enabled for provider in config.academic.providers)
         assert config.oa_resolver is not None and config.oa_resolver.credentials
 
     # Diagnose the on-disk example and an opt-in open-webSearch variant.
@@ -438,12 +514,19 @@ def test_documented_rate_reference_covers_registered_non_llm_providers() -> None
     ]
     names = [cells[0].strip().strip("`") for cells in rows]
     assert set(names) == expected
-    assert len(rows) == len(expected) == 38
+    assert len(rows) == len(expected) == 40
     sizes = [len(reg.list_in_registration_order()) for reg in registries]
-    assert sizes == [31, 7, 1]
-    assert sum(sizes) == 39
-    [valyu] = [cells for cells in rows if cells[0].strip() == "`valyu`"]
-    assert "Web" in valyu[1] and "Academic" in valyu[1]
+    assert sizes == [33, 8, 1]
+    assert sum(sizes) == 42
+    for alias in ("valyu", "alphaxiv"):
+        [row] = [cells for cells in rows if cells[0].strip() == f"`{alias}`"]
+        assert "Web" in row[1] and "Academic" in row[1]
+    [alpha] = [cells for cells in rows if cells[0].strip() == "`alphaxiv`"]
+    [epochal] = [cells for cells in rows if cells[0].strip() == "`epochal`"]
+    assert "https://www.alphaxiv.org/docs/mcp" in alpha[5]
+    assert "organization" in epochal[3] and "per-IP" in epochal[3]
+    for page in ("rate-limits", "keyless"):
+        assert f"https://docs.epochal.com/docs/get-started/{page}" in epochal[5]
     [apify] = [cells for cells in rows if cells[0].strip() == "`apify`"]
     for actor in ("web-search", "web-fetch"):
         assert f"](https://apify.com/apify/{actor})" in apify[5]
@@ -460,6 +543,8 @@ def test_documented_rate_reference_covers_registered_non_llm_providers() -> None
             "zenrows": "2026-12-10",
             "decodo": "2026-12-10",
             "deepseek": "2026-12-13",
+            "alphaxiv": "2026-12-19",
+            "epochal": "2026-12-19",
         }.get(name.strip().strip("`"), "2026-11-19")
         assert checked.strip() == expected_date, name
 
@@ -502,7 +587,25 @@ def test_native_option_review_covers_registered_operations() -> None:
         assert re.search(r"\]\(https://[^)]+\)", sources), key
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", checked), key
     assert set(rows) == expected
-    assert len(rows) == 61
+    assert len(rows) == 65
+    for family, operation, tools in (
+        ("Academic", "Search", ("lookup_paper", "discover_papers", "difficulty", "quota")),
+        ("Web", "Fetch", ("get_paper_content", "fullText=true", "allowance")),
+    ):
+        row = rows[family, "alphaxiv", operation]
+        assert "`POST /mcp/v1`" in row and all(tool in row for tool in tools)
+        assert "https://www.alphaxiv.org/docs/mcp" in row and "2026-12-19" in row
+
+    for operation, guidance in (
+        ("Search", ("num_results", "max_snippet_characters", "10 results", "15 results")),
+        ("Fetch", ("max_characters", "100,000", "cached", "stale", "unbilled")),
+    ):
+        row = rows["Web", "epochal", operation]
+        assert f"`POST /v1/{operation.lower()}`" in row
+        assert all(term in row for term in guidance)
+        assert f"https://docs.epochal.com/docs/{operation.lower()}" in row
+        assert "https://docs.epochal.com/docs/get-started/pricing" in row
+        assert "2026-12-19" in row
 
     # Keep warnings tied to the affected operation without pinning vendor prices.
     for name in ("nimble", "parallel"):
@@ -516,6 +619,44 @@ def test_native_option_review_covers_registered_operations() -> None:
         assert "REST" in youcom and "/mcp/free" in youcom
     assert "numResults" in rows["Web", "context_dev", "Search"]
     assert "DOI" in review and "retries" in review
+
+
+def test_alphaxiv_and_epochal_quota_and_usage_guidance() -> None:
+    reference = (_ROOT / "docs/provider-rate-limits.md").read_text(encoding="utf-8")
+    guidance = reference.partition("## alphaXiv and Epochal usage")[2].split("\n## ")[0]
+    for term in (
+        "2026-12-19",
+        "assistant quota",
+        "published_after",
+        "published_before",
+        "per-IP",
+        "keyless",
+        "10 results",
+        "100,000",
+        "overages",
+        "retention",
+        "timeout",
+        "failover",
+        "DOI",
+        "Fetch LLM",
+    ):
+        assert term in guidance
+    for path in ("README.md", "docs/public-interface.md"):
+        guide = (_ROOT / path).read_text(encoding="utf-8")
+        for term in (
+            "[academic_providers.alphaxiv]",
+            "[web_providers.alphaxiv]",
+            "[web_providers.epochal]",
+            "https://api.alphaxiv.org/mcp/v1",
+            "https://api.epochal.com",
+            "ALPHAXIV_API_KEY",
+            "EPOCHAL_API_KEY",
+            "provider-rate-limits.md#alphaxiv-and-epochal-usage",
+        ):
+            assert term in guide, (path, term)
+    changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    added = changelog.partition("## [Unreleased]")[2].split("\n## ")[0]
+    assert "alphaXiv" in added and "Epochal" in added and "disabled" in added
 
 
 def test_optional_web_provider_appendix_contains_only_omitted_templates() -> None:
@@ -538,7 +679,8 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
         table["enable_fetch"] = capabilities.fetch
     academic_tables = raw["academic_providers"]
     assert isinstance(academic_tables, dict)
-    academic_tables["valyu"]["enabled"] = True
+    for table in academic_tables.values():
+        table["enabled"] = True
     assert raw.get("input_limits") == {
         "llm_request_body_bytes": 131072,
         "agent_prompt_bytes": 98304,
@@ -684,6 +826,108 @@ def test_documented_agent_timeout_policy_matches_config() -> None:
     assert not re.search(r"\b(?:540|1140|1200)\b", section), (
         "Current Agent documentation must not retain the old fixed budgets"
     )
+
+
+async def test_alphaxiv_and_epochal_examples_reach_the_documented_operations(
+    tmp_path: Path,
+) -> None:
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    sections = []
+    for heading in ("#### alphaXiv paper search and Fetch", "#### Epochal Live Search and Fetch"):
+        assert heading in readme
+        sections.append(re.split(r"^#{1,4} ", readme.split(heading)[1], maxsplit=1, flags=re.M)[0])
+    guide = "\n".join(sections)
+    parser = build_parser()
+    commands = re.findall(r"^asg (.+)$", guide, re.M)
+    requests = [_request_from_args(parser.parse_args(shlex.split(line))) for line in commands]
+    question = "Which RAG methods improve open-domain QA?"
+    topic = "Which datasets cover battery recycling?"
+    paper = "https://arxiv.org/abs/1706.03762"
+    page = "https://example.org/"
+    assert requests == [
+        SearchRequest(("DDPM",), providers={"academic:alphaxiv": (SearchEntry(),)}),
+        SearchRequest(
+            ("RAG", "open-domain QA"),
+            question=question,
+            providers={"academic:alphaxiv": (SearchEntry(extra_body={"difficulty": 5}),)},
+        ),
+        URLFetchRequest(paper),
+        SearchRequest(
+            question=topic,
+            providers={"web:epochal": (SearchEntry(extra_body={"num_results": 10}),)},
+        ),
+        URLFetchRequest(page, options={"epochal": {"max_characters": 100000}}),
+    ]
+    [priority] = re.findall(r"^```toml\n(.*?)^```", guide, re.S | re.M)
+    order = tomllib.loads(priority)["web_providers"]["fetch_order"]
+    assert order == ["alphaxiv", "epochal"]
+    raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    web = raw["web_providers"]
+    web["fetch_order"] = order
+    web["alphaxiv"]["enable_fetch"] = True
+    web["epochal"].update(enable_search=True, enable_fetch=True)
+    academic = raw["academic_providers"]["alphaxiv"]
+    academic["enabled"] = True
+    # The README's per-entry 5 must override a different configured effort.
+    academic["extra_body"]["search"]["difficulty"] = 8
+    config = resolve_config(
+        raw,
+        build_default_registry(),
+        _stub_environment(raw),
+        academic_registry=build_default_academic_registry(),
+    )
+    rpc = AlphaXivRecorder()
+    rest: list[tuple[str, object]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.alphaxiv.org":
+            return await rpc(request)
+        if request.url.host == "api.openai.com":
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
+        rest.append((str(request.url), json.loads(request.content)))
+        if request.url.path == "/v1/search":
+            return httpx.Response(200, json={"results": [{"url": page, "title": "Datasets"}]})
+        return httpx.Response(200, json={"status": "success", "content": "# Dataset list"})
+
+    transport = httpx.MockTransport(respond)
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=transport),
+    )
+    try:
+        names = [provider.name for provider in runtime.web_fetch_providers]
+        assert names[:2] == order and "tavily" in names[2:]
+        lookup, discovery, read_paper, search, read_page = requests
+        assert isinstance(lookup, SearchRequest) and isinstance(discovery, SearchRequest)
+        assert isinstance(search, SearchRequest) and isinstance(read_paper, URLFetchRequest)
+        assert isinstance(read_page, URLFetchRequest)
+        await run_search_example(runtime, lookup)
+        assert_alphaxiv_calls(rpc, {"lookup_paper": {"query": "DDPM"}})
+        rpc = AlphaXivRecorder()
+        await run_search_example(runtime, discovery)
+        fetch = runtime.fetch_orchestrator.url_fetch
+        assert await fetch(read_paper.url, options=read_paper.options) == "Synthetic paper text."
+        await run_search_example(runtime, search)
+        assert await fetch(read_page.url, options=read_page.options) == "# Dataset list"
+    finally:
+        await runtime.aclose()
+    assert_alphaxiv_calls(
+        rpc,
+        {
+            "lookup_paper": {"query": "RAG open-domain QA"},
+            "discover_papers": {
+                "keywords": ["RAG", "open-domain QA"],
+                "question": question,
+                "difficulty": 5,
+            },
+            "get_paper_content": {"url": paper, "fullText": True},
+        },
+    )
+    assert rest == [
+        ("https://api.epochal.com/v1/search", {"query": topic, "num_results": 10}),
+        ("https://api.epochal.com/v1/fetch", {"url": page, "max_characters": 100000}),
+    ]
 
 
 async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_path: Path) -> None:
@@ -1419,6 +1663,7 @@ def test_new_web_example_resolves_without_new_credentials_and_can_be_enabled(nam
         ("nimble", "https://sdk.nimbleway.com", "NIMBLE_API_KEY", {}),
         ("context_dev", "https://api.context.dev", "CONTEXT_DEV_API_KEY", {}),
         ("valyu", "https://api.valyu.ai", "VALYU_API_KEY", {}),
+        ("epochal", "https://api.epochal.com", "EPOCHAL_API_KEY", {}),
         ("zenrows", "https://api.zenrows.com", "ZENROWS_API_KEY", {"max_concurrency": 5}),
         (
             "decodo",
@@ -1915,7 +2160,7 @@ def test_example_provider_selection_omits_only_requested_templates() -> None:
     omitted = {"scrapingdog", "scrapegraphai"}
     assert omitted <= registered
     expected = registered - omitted
-    assert len(expected) == 29
+    assert len(expected) == 31
     assert {name for name, table in web.items() if isinstance(table, dict)} == expected
     resolved = resolve_config(data, build_default_registry(), _stub_environment(data))
     assert {provider.name for provider in resolved.web.providers} == expected
@@ -2040,6 +2285,8 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         "Valyu": ("yes", "yes"),
         "Apify": ("yes", "yes"),
         "DeepSeek": ("yes", "yes"),
+        "alphaXiv": ("no", "yes"),
+        "Epochal": ("yes", "yes"),
     }
     for display_name, (search_label, fetch_label) in expected_rows.items():
         assert f"| {display_name} | {search_label} | {fetch_label} |" in readme

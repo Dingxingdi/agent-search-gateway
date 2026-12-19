@@ -319,6 +319,15 @@ def _resolve_extra_body(
     return MappingProxyType(configured)
 
 
+def _require_search_defaults(
+    label: str, policy: OperationPolicy | None, extra_body: Mapping[str, NativeOptions]
+) -> None:
+    if policy is not None:
+        missing = policy.missing_default(extra_body.get("search", {}))
+        if missing is not None:
+            raise _config_error(f"{label}.extra_body.search.{missing} is required")
+
+
 def bind_endpoint_queries(
     registration: WebProviderRegistration | AcademicProviderRegistration | OAResolverRegistration,
     credentials: tuple[ResolvedCredential, ...],
@@ -377,11 +386,10 @@ def _resolve_one_web_provider(
     extra_body: Mapping[str, NativeOptions] = {}
     if registration is not None:
         extra_body = _resolve_extra_body(table, label, registration)
-        search_policy = registration.operation_policies.get("search")
-        if enable_search and search_policy is not None:
-            missing = search_policy.missing_default(extra_body.get("search", {}))
-            if missing is not None:
-                raise _config_error(f"{label}.extra_body.search.{missing} is required")
+        if enable_search:
+            _require_search_defaults(
+                label, registration.operation_policies.get("search"), extra_body
+            )
         _validate_options(registration, options)
         if enable_search and not registration.capabilities.search:
             raise _config_error(f"web provider {name} does not support search")
@@ -610,6 +618,8 @@ def _resolve_academic_entry(
     use_proxy = _resolve_use_proxy(table, label)
     strategy = _resolve_credential_strategy(table, label)
     extra_body = _resolve_extra_body(table, label, registration)
+    if enabled and isinstance(registration, AcademicProviderRegistration):
+        _require_search_defaults(label, registration.operation_policies.get("search"), extra_body)
     raw_options = {key: value for key, value in table.items() if key not in _ACADEMIC_SHARED_KEYS}
     options = dict(raw_options)
     _validate_academic_options(registration.name, registration, options, label=label)

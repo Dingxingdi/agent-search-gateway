@@ -260,7 +260,101 @@ def _case_key(category: str, provider: str, operation: str) -> CaseKey:
     return key
 
 
+_ALPHA_ENDPOINT = "https://api.example.test/mcp/v1"
+_PAPER_URL = "https://arxiv.org/abs/1706.03762v2"
+_DISCOVERY: dict[str, object] = {
+    "keywords": ["graph"],
+    "question": "Which graphs?",
+    "difficulty": 5,
+}
+_EPOCHAL_AUTH = {"x-api-key": "PRIVATE_AUTH"}
+_EPOCHAL_URL = "https://example.org/article"
+_FUTURE: dict[str, object] = {"future": {"choices": ["a", False]}}
+
+
 CASES: dict[CaseKey, OperationCase] = {
+    _case_key("academic", "alphaxiv", "search"): OperationCase(
+        target="graph",
+        fixture="lookup.json",
+        result=[
+            PaperSearchHit(
+                "alphaxiv",
+                "2402.12345",
+                "Example discovery",
+                arxiv_id="2402.12345",
+                url="https://www.alphaxiv.org/abs/2402.12345",
+                published_date=date(2024, 2, 1),
+            ),
+            PaperSearchHit(
+                "alphaxiv",
+                "2401.12345",
+                "Example lookup",
+                arxiv_id="2401.12345",
+                url="https://www.alphaxiv.org/abs/2401.12345",
+            ),
+        ],
+        method="POST",
+        api_url=_ALPHA_ENDPOINT,
+        path="/mcp/v1",
+        headers=_BRANCH_HEADERS,
+        required_defaults={"difficulty": 5},
+        baseline=_DISCOVERY,
+        configured=Probe(
+            {"difficulty": 8, "prioritize": "recency"},
+            {**_DISCOVERY, "difficulty": 8, "prioritize": "recency"},
+        ),
+        override=Probe({"difficulty": 3}, {**_DISCOVERY, "difficulty": 3, "prioritize": "recency"}),
+        synthetic=Probe(_FUTURE, {**_DISCOVERY, **_FUTURE}),
+        protected={"keywords": ["other"]},
+    ),
+    _case_key("web", "alphaxiv", "fetch"): OperationCase(
+        target=_PAPER_URL,
+        fixture="content.json",
+        result=URLFetchCandidate("Synthetic paper text.", "Synthetic paper text."),
+        method="POST",
+        api_url=_ALPHA_ENDPOINT,
+        path="/mcp/v1",
+        headers=_BRANCH_HEADERS,
+        baseline={"url": _PAPER_URL, "fullText": True},
+        configured=Probe({"format": "pdf"}, {}),
+        override=Probe({"report": True}, {}),
+        synthetic=Probe(_FUTURE, {}),
+        protected={"fullText": True},
+    ),
+    _case_key("web", "epochal", "search"): OperationCase(
+        target="graph",
+        fixture="search.json",
+        result=[
+            KeywordSearchHit("https://example.com/a", "Live result", "Search summary"),
+            KeywordSearchHit("https://example.com/b", "Second hit", "短い説明"),
+        ],
+        method="POST",
+        path="/v1/search",
+        headers=_EPOCHAL_AUTH,
+        baseline={"query": "graph"},
+        configured=Probe({"num_results": 8}, {"query": "graph", "num_results": 8}),
+        override=Probe(
+            {"num_results": 3, "max_snippet_characters": 500},
+            {"query": "graph", "num_results": 3, "max_snippet_characters": 500},
+        ),
+        synthetic=Probe(_FUTURE, {"query": "graph", **_FUTURE}),
+        protected={"include_text": False},
+    ),
+    _case_key("web", "epochal", "fetch"): OperationCase(
+        target=_EPOCHAL_URL,
+        fixture="fetch.json",
+        result=URLFetchCandidate(
+            "  # 阅读\n\nAn extracted page.\n", "  # 阅读\n\nAn extracted page.\n"
+        ),
+        method="POST",
+        path="/v1/fetch",
+        headers=_EPOCHAL_AUTH,
+        baseline={"url": _EPOCHAL_URL},
+        configured=Probe({"max_characters": 1200}, {"url": _EPOCHAL_URL, "max_characters": 1200}),
+        override=Probe({"max_characters": 450}, {"url": _EPOCHAL_URL, "max_characters": 450}),
+        synthetic=Probe(_FUTURE, {"url": _EPOCHAL_URL, **_FUTURE}),
+        protected={"url": _EPOCHAL_URL},
+    ),
     _case_key("web", "baiduqianfan", "search"): OperationCase(
         target="graph",
         fixture="web_success.json",

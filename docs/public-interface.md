@@ -26,7 +26,7 @@ Both executables provide `search [--keywords TERM ...] [--question TEXT] [--prov
 
 | Search field | Meaning |
 |---|---|
-| `keywords` | A nonempty list of nonblank strings. Trim each and join with one space to form one expression. Preserve inner whitespace, case, operator text and literal quotes. Use `--keywords=-literal` for a leading dash. |
+| `keywords` | A nonempty list of nonblank strings. Trim each and join with one space to form one expression. alphaXiv discovery also receives the trimmed list in order. Preserve inner whitespace, case, operator text and literal quotes. Use `--keywords=-literal` for a leading dash. |
 | `question` | One trimmed, nonblank information need. Supply this, keywords, or both. |
 | `providers` | A nonempty map of selectors to nonempty arrays of invocation objects. Omit it to run each eligible, enabled provider once. |
 | `include_others` | Boolean. With explicit selectors the default is false. Set true to add one default call for each other eligible source. |
@@ -35,7 +35,7 @@ Select exact case-sensitive aliases with `web:`, `academic:`, `llm:` and `agent:
 
 Each array replaces that target’s implicit call. Use `[{}]` for one default call. Each entry gets a separate copy of the same default. Repeated entries incur repeated work and may incur repeated charges. Results follow configured order within each family, then array, branch and source order, regardless of completion order or JSON key order. Local validation precedes scheduling. Incompatible inputs skip the affected calls. A single supplied form works for flexible adapters. Given both, adapters choose according to their endpoint and mode. For example, arXiv requires terms, LLMs and Agents require a question, and Parallel can use terms plus a distinct question as its objective unless configured or explicitly supplied. The gateway does no translation or rewriting.
 
-Enabled Linkup Search requires `web_providers.linkup.extra_body.search.depth` at startup, for example `"standard"`. Output type remains adapter-controlled. LLMs require one complete `[llm_providers.<alias>.search]` table with a nonblank `model` and optional `extra_body`. Agents use `[agent_providers.<alias>.search]` with an optional model only. Omit the table to opt out. An entry’s top-level `model` overrides the LLM or Agent model for that invocation. It can name a model absent from configuration. The provider may reject it. The gateway never discovers models or retries with a substitute.
+Enabled Linkup Search requires `web_providers.linkup.extra_body.search.depth` at startup, for example `"standard"`. Enabled academic alphaXiv requires `academic_providers.alphaxiv.extra_body.search.difficulty` at startup. Output type remains adapter-controlled. LLMs require one complete `[llm_providers.<alias>.search]` table with a nonblank `model` and optional `extra_body`. Agents use `[agent_providers.<alias>.search]` with an optional model only. Omit the table to opt out. An entry’s top-level `model` overrides the LLM or Agent model for that invocation. It can name a model absent from configuration. The provider may reject it. The gateway never discovers models or retries with a substitute.
 
 **Breaking migration in v9.0.0.** The previous family-specific CLI and MCP operations, old Fetch names, `query`, `prompt`, `scope`, flat Search `provider` and `model`, Search `options` and the `search_llm` and `search_agent` tables are rejected. See [all replacements and deployment steps](../README.md#unified-search-migration).
 
@@ -108,7 +108,7 @@ Old provider-level endpoint/authentication/limit fields and `default_max_concurr
 
 `credential_strategy` is `round_robin` by default, or `fill_first`. Round Robin advances stable array positions when selecting; Fill First selects the first currently available member on every call, so an unrestricted first member can handle every call. Existing HTTP and LLM protocol retries finish within the selected credential. Only terminal provider execution failure tries another untried member, for one pass through the pool. Empty results, OA no-match and accepted partial success complete successfully. Failures create no memory, cooldown or persistent disablement.
 
-`[web_providers].fetch_order` orders logical Fetch providers. Enabled providers omitted from the list append in TOML declaration order; this is ordering, not filtering. A disabled registered Fetch provider may appear; unknown, duplicate and search-only names are errors. Scheduling chooses a currently ready pool without waiting for a higher-priority limited pool. Credential fallback completes before trying another provider. A rejected body moves to the next logical provider.
+`[web_providers].fetch_order` orders logical Fetch providers. Enabled providers omitted from the list append in TOML declaration order; this is ordering, not filtering. A disabled registered Fetch provider may appear; unknown, duplicate and search-only names are errors. When a body is needed, the scheduler first excludes providers that do not support the URL, before spending any selection time or credential capacity. Scheduling chooses a currently ready pool without waiting for a higher-priority limited pool. Credential fallback completes before trying another provider. A rejected body moves to the next logical provider.
 
 For example, two independently configured Jina endpoints can omit all limits:
 
@@ -201,9 +201,38 @@ Fetch sends the normalized `url` by default, limited to 8192 characters with no 
 
 The example uses the existing shared member gate at 25 requests/1 second, including Search, Fetch and retries. It adds no account-wide limiter. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for the separate upstream quotas, per-domain Fetch throttling, successful-result billing and 402/429 meanings.
 
+### alphaXiv paper search and Fetch
+
+[Both registrations](../README.md#alphaxiv-paper-search-and-fetch) start disabled. Each uses its own ordered credentials array with the full `api_url` of `https://api.alphaxiv.org/mcp/v1` and a Bearer key resolved through `api_key_env` (sample name `ALPHAXIV_API_KEY`). The pools are independent even when the account allowance is shared. Supply the key to the daemon and restart after edits.
+
+**Search.** Set `enabled = true` under `[academic_providers.alphaxiv]`. Both `academic:alphaxiv` and the bare `alphaxiv` select the academic Search registration. Web alphaXiv supports Fetch only.
+
+| Search input per entry | First attempt |
+|---|---|
+| Keywords | `lookup_paper` receives only the joined `query`. |
+| Question | Skip alphaXiv. If no other entry can run, return `no_search_providers`. |
+| Both | Concurrent lookup and `discover_papers` under one academic reservation. Discovery receives the original trimmed `keywords` array, the `question` and its own settings. |
+
+Configure `extra_body.search.difficulty` as a finite number from 1 through 10. Booleans are invalid. A per-entry override cannot supply a missing configuration value. Use the same native field names directly in the entry’s `extra_body`. Optional `prioritize` accepts `default`, `recency`, `historical` or `popular`. Supply inclusive `published_after` and `published_before` as quoted `YYYY-MM-DD` calendar dates. Equal bounds select one day. Reversed bounds after merging fail before dispatch. These settings apply only to discovery. The gateway controls the tool name, RPC envelope, authentication and inputs.
+
+Discovery records precede lookup records regardless of completion order. A successful branch, including an empty result, survives a sibling failure without replay. Paper aggregation handles duplicate identifiers. Preview text alone cannot supply a full abstract.
+
+**Fetch.** Set `enable_fetch = true` under `[web_providers.alphaxiv]` and keep `enable_search = false`. On a cache miss, eligible normalized HTTP(S) links use `arxiv.org/abs/{id}`, `arxiv.org/pdf/{id}` or `alphaxiv.org/abs/{id}`. The corresponding `www` hosts, modern arXiv IDs with a version and the optional `.pdf` suffix on PDF paths are accepted. Userinfo, unexpected ports, extra query data and lookalike hosts disqualify the URL for alphaXiv. Other providers can still try it.
+
+A selected read sends the paper URL, preserving any version, and `fullText=true` to `get_paper_content`. Fetch accepts no tuning fields. It uses extracted text without downloading a PDF or requesting a generated report. A missing paper permits fallback. The landing page and PDF have distinct URL cache entries.
+
+### Epochal Live Search and Fetch
+
+[Epochal Live](../README.md#epochal-live-search-and-fetch) uses `[web_providers.epochal]`. Enable `enable_search` and `enable_fetch` independently. Both start false. Each member uses the origin `https://api.epochal.com` and an `api_key_env` such as `EPOCHAL_API_KEY`. Both operations share one local pool and POST JSON with `x-api-key`. Restart with a key or set the variable explicitly to `keyless` for limited service. Missing credentials fail activation.
+
+- `web:epochal` posts to `/v1/search` with the question if present, otherwise the joined keywords. The query must contain 1–1,000 characters. The adapter never truncates it. Optional integer fields are `num_results` (1–20) and `max_snippet_characters` (1–10,000). The gateway protects `query` and `include_text`. Ranked URL, title and snippet data supply Web metadata only.
+- A selected Fetch posts one normalized `url` to `/v1/fetch`. The optional integer `max_characters` (1–1,000,000) can truncate Markdown. Only `status=success` with a nonblank body yields a candidate. A page error inside HTTP 200 permits fallback.
+
+Both providers use the standard Judge and Safety checks for readable text. CLI `--options` and MCP `options` leave `fetch_order` and cache reuse unchanged. See [quota, pricing and page retention](provider-rate-limits.md#alphaxiv-and-epochal-usage).
+
 ### Provider rate policies, credentials and input limits
 
-Each HTTP credential accepts independently optional `rate_limits`, `min_interval_seconds` and `max_concurrency`. Windows contain a positive integer `requests` count and positive `period_seconds`; minimum intervals space physical attempts. Every physical HTTP attempt counts, including parallel branches and retries. Search and Fetch share the same member's policy. Capacity counts a logical operation including internal retries. Omitted limits create no gates and inherit no global or provider cap. HTTPX has unlimited active connections; its 20 idle keepalive connections are not an active-work limit. Agent limits remain at the CLI alias and count invocations; Agent has no HTTP credentials or multi-account fallback. See the [provider rate reference](provider-rate-limits.md) for the 38 unique provider names across 39 registrations (31 Web, 7 Academic and 1 OA) and explicit example policies; these examples are not runtime defaults or live verification.
+Each HTTP credential accepts independently optional `rate_limits`, `min_interval_seconds` and `max_concurrency`. Windows contain a positive integer `requests` count and positive `period_seconds`; minimum intervals space physical attempts. Every physical HTTP attempt counts, including parallel branches and retries. Search and Fetch share the same member's policy. Capacity counts a logical operation including internal retries. Omitted limits create no gates and inherit no global or provider cap. HTTPX has unlimited active connections; its 20 idle keepalive connections are not an active-work limit. Agent limits remain at the CLI alias and count invocations; Agent has no HTTP credentials or multi-account fallback. See the [provider rate reference](provider-rate-limits.md) for the 40 unique provider names across 42 registrations (33 Web, 8 Academic and 1 OA) and explicit example policies; these examples are not runtime defaults or live verification.
 
 `[retry].request_timeout_seconds` bounds credential selection waiting across rate and capacity checks. Rechecks consume the same budget. The scheduler and first send share the selected candidate's remaining wait budget. Existing per-attempt HTTP timeouts and Retry-After handling remain in effect; no new whole-operation deadline is added.
 
@@ -335,7 +364,7 @@ CLI and MCP `fetch` accept a valid HTTP(S) URL without prior Search. For example
 
 Fetch validates the map against every enabled candidate before cache lookup. It has no provider selector or refresh guarantee. The cache stays keyed by normalized URL. A cached candidate, ready body or unavailable record can avoid all provider calls. Concurrent requests with the same normalized URL and normalized focus (trimmed, blank treated as absent) share one execution. Only the leader's options apply. Different focuses can reuse a body. Retries retain the same fields, and a different fallback provider uses its own settings.
 
-Provider exhaustion without usable content or a Safety rejection can return a successful unavailable response. An `unavailable` record has no TTL. With no enabled Fetch provider, a direct Fetch returns `no_url_fetch_providers`. If every provider pipeline fails during execution, it returns `all_providers_failed`. Execution failures leave the last completed state available for retry. A plain Fetch reuses a `ready` body and its Safety result. The optional focus produces a request-specific summary. Restarting clears all URL state, and the same URL can be fetched directly again.
+Provider exhaustion without usable content or a Safety rejection can return a successful unavailable response. An `unavailable` record has no TTL. When a body is needed and no enabled provider supports the URL, Fetch returns `no_url_fetch_providers`. If every provider pipeline fails during execution, it returns `all_providers_failed`. Execution failures leave the last completed state available for retry. A plain Fetch reuses a `ready` body and its Safety result. The optional focus produces a request-specific summary. Restarting clears all URL state, and the same URL can be fetched directly again.
 
 Use Fetch only with trusted callers. Target reachability depends on the deployment and configured provider. Content Safety runs after retrieval and provides no network-layer SSRF protection.
 

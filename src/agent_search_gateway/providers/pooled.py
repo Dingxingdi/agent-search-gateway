@@ -52,6 +52,7 @@ class _PooledProvider(Generic[_Adapter]):
         extra_body: Mapping[str, NativeOptions] | None = None,
         transport_kinds: tuple[str, ...] = (),
         bind_search: SearchBinder = prefer_question,
+        supports_url: Callable[[NormalizedURL], bool] | None = None,
     ) -> None:
         self.name = pool.name
         self._pool = pool
@@ -59,6 +60,7 @@ class _PooledProvider(Generic[_Adapter]):
         self._configured = deepcopy(dict(extra_body or {}))
         self._transport_kinds = transport_kinds
         self._bind_search = bind_search
+        self._supports_url = supports_url
 
     def prepare_search(self, inputs: SearchInputs, entry: SearchEntry) -> BoundSearch | None:
         """Validate static settings even when the selected input will be ineligible."""
@@ -133,6 +135,9 @@ class _PooledProvider(Generic[_Adapter]):
 
 
 class PooledWebProvider(_PooledProvider[WebAdapter]):
+    def supports_url(self, url: NormalizedURL) -> bool:
+        return self._supports_url is None or self._supports_url(url)
+
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:

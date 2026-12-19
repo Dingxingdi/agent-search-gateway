@@ -8,6 +8,10 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to [alphaXiv paper search and full-text Fetch](README.md#alphaxiv-paper-search-and-fetch) or [Epochal Live Web Search and Fetch](README.md#epochal-live-search-and-fetch). Both are disabled in the example. Existing configurations need no changes.
+
 ## [10.0.0] - 2026-12-19
 
 ### Changed

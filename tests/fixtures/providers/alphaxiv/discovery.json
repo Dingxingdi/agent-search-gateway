@@ -1,0 +1,5 @@
+{
+  "success": "1. [ID=1] **Example discovery** (https://www.alphaxiv.org/abs/2402.12345). Published 2024-02-01 by Example · 5 votes · 123 views: Example preview",
+  "rejected": "1. [ID=1] **Bad link** (https://not-alphaxiv.org/abs/2402.12345). Published 2024-02-01 by Example · 2 votes · 10 views: Another preview",
+  "verified_list": "1. [ID=A] **Discovered first** (https://www.alphaxiv.org/abs/2403.12345?source=example). Published 2024-03-01 by Example Institute · 4 votes · 77 views: Example preview\n2. [ID=B] **Discovered second** (https://www.alphaxiv.org/abs/2404.12345?sample=1&ref=example). Published 2024-04-02 by Example Lab,\n\n  Another Lab · 3 votes · 30 views: Another preview\ncontinued"
+}

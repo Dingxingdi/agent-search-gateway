@@ -107,6 +107,31 @@ def _scheduler(
     )
 
 
+async def test_ineligible_provider_spends_no_selection_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = _ControlledFetchProvider("first"), _ControlledFetchProvider("second")
+    gates = {"first": CapacityGate(1), "second": CapacityGate(1)}
+    scheduler = _scheduler([first, second], gates)
+    budgets: list[SelectionBudget] = []
+
+    def count_budget(timeout: float) -> SelectionBudget:
+        budgets.append(SelectionBudget(timeout))
+        return budgets[-1]
+
+    def decline(provider: PooledWebProvider, url: NormalizedURL) -> bool:
+        return provider.name != "first"
+
+    monkeypatch.setattr("agent_search_gateway.scheduler.fetch.SelectionBudget", count_budget)
+    monkeypatch.setattr(PooledWebProvider, "supports_url", decline, raising=False)
+    url = normalize_url("https://example.org/")
+    assert scheduler.provider_names == ("first", "second")
+    assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
+    assert len(budgets) == 1
+    assert gates["first"].max_observed_in_use == 0 and not first.calls
+    assert gates["second"].max_observed_in_use == 1 and second.calls == [url]
+
+
 async def test_fetch_scheduler_uses_available_provider_without_parallel_attempts_for_one_job() -> (
     None
 ):

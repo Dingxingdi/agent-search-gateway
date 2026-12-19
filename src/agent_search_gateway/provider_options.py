@@ -43,6 +43,7 @@ class PreparedOptions:
     private: bool
     goal: str | None = field(default=None, repr=False)
     branch_queries: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    keywords: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 class OptionError(ValueError):

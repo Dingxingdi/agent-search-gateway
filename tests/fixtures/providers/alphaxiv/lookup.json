@@ -1,0 +1,9 @@
+{
+  "ranked": "[ID=1] **Exact work** (https://www.alphaxiv.org/abs/2401.12345v2) — exact title match\n[ID=2] **Bad host** (https://www.alphaxiv.org.example/abs/2401.12346)\n[ID=3] **Local work** (https://www.alphaxiv.org/abs/paper-7a56)",
+  "reuse": "[ID=1] **Another work** (https://www.alphaxiv.org/abs/2401.12346)",
+  "rejected": "[ID=1] **** (https://www.alphaxiv.org/abs/2401.12345)\n[ID=2] **Invalid** (https://www.alphaxiv.org/pdf/2401.12345)\n[ID=3] **No ID** (https://www.alphaxiv.org/abs/)",
+  "success": "[ID=1] **Example lookup** (https://www.alphaxiv.org/abs/2401.12345)",
+  "no_match": "No candidates found in the alphaXiv index. Supply a full title or a paper URL; the paper may not be indexed.",
+  "verified_ranked": "No exact title match. Example alternatives follow.\n1. [ID=A] **Synthetic multi-line\n   title** (https://www.alphaxiv.org/abs/2401.12345v2)\n2. [ID=B] **A second paper** (https://www.alphaxiv.org/abs/2402.12345)",
+  "verified_exact": "Candidates from the example index. Exact title matches are listed first.\n1. [ID=A] **Exact work** (https://www.alphaxiv.org/abs/2401.12345) — exact title match\n2. [ID=B] **Related work** (https://www.alphaxiv.org/abs/2402.12345)"
+}

@@ -11,6 +11,7 @@ from ..provider_options import OperationPolicy, PreparedOptions
 class SearchInputs:
     terms: str | None = field(repr=False)
     question: str | None = field(repr=False)
+    keywords: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

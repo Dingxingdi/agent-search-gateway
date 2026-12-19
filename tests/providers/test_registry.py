@@ -257,7 +257,7 @@ def test_apify_registration_contract() -> None:
     registration = registry.get("apify")
     assert registration is not None
     names = [item.name for item in registry.list_in_registration_order()]
-    assert names.count("apify") == 1 and names[-3:] == ["valyu", "apify", "deepseek"]
+    assert names.count("apify") == 1 and names[28:31] == ["valyu", "apify", "deepseek"]
     assert registration.factory is ApifyAdapter
     assert registration.capabilities == ProviderCapabilities(search=True, fetch=True)
     assert registration.requires_api_key and not registration.supports_optional_api_key
@@ -280,7 +280,7 @@ def test_deepseek_registration_contract() -> None:
 
     names = [item.name for item in registry.list_in_registration_order()]
     assert names.count("deepseek") == 1
-    assert names[-1] == "deepseek"
+    assert names[30] == "deepseek"
     assert registration.factory is DeepSeekAdapter
     assert registration.capabilities == ProviderCapabilities(search=True, fetch=True)
     assert registration.requires_api_key is True
@@ -289,12 +289,43 @@ def test_deepseek_registration_contract() -> None:
     assert registration.validate_config is None
 
 
+def test_alphaxiv_fetch_only_registration() -> None:
+    registry = build_default_registry()
+    registration = registry.require("alphaxiv")
+    from agent_search_gateway.providers.web.alphaxiv import AlphaXivFetchAdapter
+
+    assert registration.factory is AlphaXivFetchAdapter
+    assert registration.capabilities == ProviderCapabilities(False, True)
+    assert registration.requires_api_key and not registration.supports_optional_api_key
+    assert registration.allowed_config_keys == registration.credential_option_keys == {"api_url"}
+    assert registration.operation_policies == {"fetch": AlphaXivFetchAdapter.fetch_policy}
+    assert registration.supports_url is AlphaXivFetchAdapter.supports_url
+
+
+def test_epochal_appends_one_dual_capability_registration() -> None:
+    registry = build_default_registry()
+    registration = registry.require("epochal")
+    from agent_search_gateway.providers.search_inputs import prefer_question
+    from agent_search_gateway.providers.web.epochal import EpochalAdapter
+
+    assert registration.factory is EpochalAdapter
+    assert registration.capabilities == ProviderCapabilities(True, True)
+    assert registration.requires_api_key and not registration.supports_optional_api_key
+    assert registration.allowed_config_keys == registration.credential_option_keys == {"api_url"}
+    assert registration.supports_url is None
+    assert registration.bind_search is prefer_question
+    assert registration.operation_policies == {
+        "search": EpochalAdapter.search_policy,
+        "fetch": EpochalAdapter.fetch_policy,
+    }
+
+
 def test_new_rest_providers_are_registered_in_approved_order() -> None:
     registrations = build_default_registry().list_in_registration_order()
     names = [item.name for item in registrations]
     factories = {"nimble": NimbleAdapter, "context_dev": ContextDevAdapter, "valyu": ValyuAdapter}
     assert not (missing := factories.keys() - set(names)), f"missing registrations: {missing}"
-    assert len(names) == 31
+    assert len(names) == 33
     assert names[24:] == [
         "baiduqianfan",
         "langsearch",
@@ -303,6 +334,8 @@ def test_new_rest_providers_are_registered_in_approved_order() -> None:
         "valyu",
         "apify",
         "deepseek",
+        "alphaxiv",
+        "epochal",
     ]
     for entry in registrations[26:29]:
         assert entry.factory is factories[entry.name]

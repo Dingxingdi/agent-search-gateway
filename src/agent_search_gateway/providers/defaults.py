@@ -3,6 +3,7 @@
 from .contracts import ProviderCapabilities
 from .registry import ProviderRegistry, WebProviderRegistration
 from .search_inputs import prefer_terms
+from .web.alphaxiv import AlphaXivFetchAdapter
 from .web.anysearch import AnySearchAdapter
 from .web.apify import ApifyAdapter
 from .web.baiduqianfan import BaiduQianfanAdapter
@@ -12,6 +13,7 @@ from .web.context_dev import ContextDevAdapter
 from .web.decodo import DecodoAdapter
 from .web.deepseek import DeepSeekAdapter
 from .web.doubao import DoubaoAdapter
+from .web.epochal import EpochalAdapter
 from .web.exa import ExaAdapter
 from .web.firecrawl import FirecrawlAdapter
 from .web.jina import JinaReaderAdapter
@@ -335,6 +337,24 @@ def build_default_registry() -> ProviderRegistry:
                 "fetch": DeepSeekAdapter.fetch_policy,
             },
             bind_search=DeepSeekAdapter.bind_search,
+        ),
+        WebProviderRegistration(
+            "alphaxiv",
+            ProviderCapabilities(search=False, fetch=True),
+            AlphaXivFetchAdapter,
+            frozenset({"api_url"}),
+            operation_policies={"fetch": AlphaXivFetchAdapter.fetch_policy},
+            supports_url=AlphaXivFetchAdapter.supports_url,
+        ),
+        WebProviderRegistration(
+            "epochal",
+            ProviderCapabilities(search=True, fetch=True),
+            EpochalAdapter,
+            frozenset({"api_url"}),
+            operation_policies={
+                "search": EpochalAdapter.search_policy,
+                "fetch": EpochalAdapter.fetch_policy,
+            },
         ),
     )
     for registration in registrations:

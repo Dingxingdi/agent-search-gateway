@@ -41,12 +41,14 @@ from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.providers.web import youcom
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
+from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.controlled import ManualClock
 from tests.support.http import (
     RecordingJsonExecutor,
@@ -1544,10 +1546,10 @@ def test_operation_cases_equal_registered_capabilities() -> None:
     web = registry.list_in_registration_order()
     academics = build_default_academic_registry()
     academic = academics.list_in_registration_order()
-    assert len(web) == 31
-    assert sum(item.capabilities.search for item in web) == 29
-    assert sum(item.capabilities.fetch for item in web) == 24
-    assert len(academic) == 7
+    assert len(web) == 33
+    assert sum(item.capabilities.search for item in web) == 30
+    assert sum(item.capabilities.fetch for item in web) == 26
+    assert len(academic) == 8
 
     expected: set[CaseKey] = set()
     for item in web:
@@ -1575,7 +1577,7 @@ def test_operation_cases_equal_registered_capabilities() -> None:
                     {"academic_providers": {source.name: table}}, academics, {}
                 )
 
-    assert len(expected) == 60
+    assert len(expected) == 64
     assert set(CASES) == expected
     branches = {
         (key, case.path, case.second_branch.path)
@@ -1795,6 +1797,74 @@ async def _check_search_branches(
         check_requests("omitted")
 
 
+async def _check_alphaxiv_options(
+    registration: AcademicProviderRegistration | WebProviderRegistration,
+    case: OperationCase,
+    probe: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    recorder = AlphaXivRecorder()
+    academic = isinstance(registration, AcademicProviderRegistration)
+    policy = registration.operation_policies["search" if academic else "fetch"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
+
+        async def check(
+            options: provider_options.PreparedOptions, expected: dict[str, object]
+        ) -> None:
+            start = len(recorder.calls)
+            if isinstance(registration, AcademicProviderRegistration):
+                provider = _academic_adapter(registration, executor, case)
+                binding = registration.bind_search(
+                    SearchInputs(case.target, "Which graphs?", (case.target,)), options, policy
+                )
+                assert binding is not None
+                assert (
+                    await provider.search(binding.query, effective_options=binding.options)
+                    == case.result
+                )
+                tools = {"lookup_paper": {"query": case.target}, "discover_papers": expected}
+            else:
+                fetch = _web_adapter(registration, executor, case)
+                assert isinstance(fetch, URLFetchProvider)
+                assert (
+                    await fetch.fetch(normalize_url(case.target), effective_options=options)
+                    == case.result
+                )
+                tools = {"get_paper_content": expected}
+            calls = recorder.calls[start:]
+            assert len(calls) == len(tools)
+            assert len({call.id for call in recorder.calls}) == len(recorder.calls)
+            for call in calls:
+                assert call.request.method == case.method and str(call.request.url) == case.api_url
+                for name, value in case.headers.items():
+                    assert call.request.headers.get_list(name) == [value]
+            assert json.dumps({c.name: c.arguments for c in calls}, sort_keys=True) == json.dumps(
+                tools, sort_keys=True
+            )
+
+        if probe == "protected" or (not academic and probe != "omitted"):
+            fields = case.protected if probe == "protected" else getattr(case, probe).fields
+            with pytest.raises(provider_options.OptionError):
+                provider_options.prepare_options(policy, case.required_defaults, fields)
+            with pytest.raises(provider_options.OptionError):
+                provider_options.prepare_options(policy, {**case.required_defaults, **fields}, {})
+            assert not recorder.calls
+        elif probe != "omitted":
+            options, expected = _prepare_probe(case, policy, probe)
+            await check(options, expected)
+        await check(
+            provider_options.prepare_options(policy, case.required_defaults, {}), case.baseline
+        )
+    attempts = event_fields(caplog.records, "http_attempt_completed")
+    assert len(attempts) == len(recorder.calls)
+    assert all(row.get("endpoint") is None for row in attempts)
+    previews = event_fields(caplog.records, "upstream_body_preview")
+    assert all(
+        row["request_body_preview"] is row["response_body_preview"] is None for row in previews
+    )
+
+
 @pytest.mark.parametrize("key", CASES, ids=["-".join(key) for key in CASES])
 @pytest.mark.parametrize("probe", ["omitted", "configured", "override", "synthetic", "protected"])
 async def test_operation_options(
@@ -1813,6 +1883,9 @@ async def test_operation_options(
         directory = _FIXTURES
     assert operation in registration.operation_policies
     policy = registration.operation_policies[operation]
+    if provider == "alphaxiv":
+        await _check_alphaxiv_options(registration, case, probe, caplog)
+        return
     if case.second_branch is not None:
         assert isinstance(registration, WebProviderRegistration) and operation == "search"
         await _check_search_branches(registration, case, case.second_branch, probe, caplog)
@@ -1854,9 +1927,9 @@ async def test_operation_options(
             if probe == "synthetic" and key in _SYNTHETIC_QUERY_BYTES:
                 assert request.url.query == _SYNTHETIC_QUERY_BYTES[key]
             [attempt] = event_fields(caplog.records, "http_attempt_completed")
-            private = probe != "omitted" or bool(case.required_defaults)
+            private = provider == "epochal" or probe != "omitted" or bool(case.required_defaults)
             assert (attempt.get("endpoint") is None) == private
-            if provider in {"apify", "deepseek"}:
+            if provider in {"apify", "deepseek", "epochal"}:
                 [preview] = event_fields(caplog.records, "upstream_body_preview")
                 assert preview["request_body_preview"] is preview["response_body_preview"] is None
             requests.clear()
@@ -1865,7 +1938,7 @@ async def test_operation_options(
         [normal] = requests
         _assert_request(normal, case, case.baseline)
         endpoint = event_fields(caplog.records, "http_attempt_completed")[-1].get("endpoint")
-        if case.required_defaults:
+        if case.required_defaults or provider == "epochal":
             assert endpoint is None
         else:
             assert endpoint

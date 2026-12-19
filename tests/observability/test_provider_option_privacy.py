@@ -15,6 +15,8 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFai
 from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry, SearchRequest
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.provider_options import PreparedOptions
+from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
 from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.providers.http import (
     HttpExecutor,
@@ -29,6 +31,7 @@ from agent_search_gateway.providers.llm.options import (
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
+from tests.support.alphaxiv import AlphaXivRecorder, read_call, tool_response
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient
 from tests.support.http import RecordingHttpExecutor
@@ -242,6 +245,58 @@ async def test_private_retries_keep_query_deadlines_and_backoff() -> None:
     assert not events.fields("http_failed")
     _assert_clean(events.events)
     _assert_clean(stream.getvalue())
+
+
+async def test_alphaxiv_partial_failure_preserves_only_safe_branch_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    logger, stream = structured_test_logger("tests.options.alphaxiv")
+    events = _Events()
+    logger.addHandler(events)
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    recorder = AlphaXivRecorder()
+    calls: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        call = read_call(request)
+        calls.append(call.name)
+        if call.name == "lookup_paper":
+            return await recorder(request)
+        response = tool_response(request, "private-reflected-tool-error", is_error=True)
+        response.headers["X-Message"] = "private-header"
+        return response
+
+    options = PreparedOptions(
+        {"difficulty": 5, "filter": "private-option"},
+        True,
+        goal="private-question",
+        keywords=("private-keyword",),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(2, 0, 0, 5), provider_name="alphaxiv", logger=logger
+        )
+        adapter = AlphaXivProvider(
+            executor, api_url=_URL, api_key=SecretValue("private-credential")
+        )
+        hits = await adapter.search("private-query", effective_options=options)
+    assert [hit.title for hit in hits] == ["Example lookup"]
+    assert sorted(calls) == ["discover_papers", "lookup_paper"]
+    fields = [
+        getattr(r, "gateway_fields", {})
+        for r in caplog.records
+        if getattr(r, "gateway_event", None) == "provider_partial_failure"
+    ]
+    [partial] = fields
+    assert partial["branch"] == "discover_papers"
+    assert partial["reason"] and partial["category"] and partial["elapsed_ms"] >= 0
+    assert len(events.fields("http_attempt_completed")) == 2
+    for preview in events.fields("upstream_body_preview"):
+        assert preview["request_body_preview"] is preview["response_body_preview"] is None
+    _assert_clean((fields, stream.getvalue(), events.events))
+    for record in caplog.records:
+        if record.name.startswith("agent_search_gateway"):
+            _assert_clean((record.getMessage(), getattr(record, "gateway_fields", {})))
 
 
 async def test_private_attempt_discards_echo_before_first_event() -> None:

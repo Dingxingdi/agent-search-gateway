@@ -192,7 +192,7 @@ def build_catalog(
 def prepare_plan(request: SearchRequest, catalog: SearchCatalog) -> SearchPlan:
     """Resolve and prepare a normalized request completely before any scheduling."""
     terms = " ".join(request.keywords) if request.keywords else None
-    inputs = SearchInputs(terms, request.question)
+    inputs = SearchInputs(terms, request.question, keywords=request.keywords)
     selected = resolve_selection(catalog.keys, request)
 
     calls: list[SearchCall] = []

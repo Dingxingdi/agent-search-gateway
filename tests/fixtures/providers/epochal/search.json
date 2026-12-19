@@ -1,0 +1,17 @@
+{
+  "results": [
+    {
+      "url": "https://example.com/a",
+      "title": "Live result",
+      "snippet": "Search summary",
+      "text": "Full text must stay out of Search.",
+      "entities": ["Ignored"]
+    },
+    {
+      "url": "https://example.com/b",
+      "title": "Second hit",
+      "snippet": "短い説明"
+    }
+  ],
+  "billing": {"credits": 1}
+}

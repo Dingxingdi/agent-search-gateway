@@ -14,7 +14,7 @@ from agent_search_gateway.models import AgentInvocation, LLMInvocation, SearchEn
 from agent_search_gateway.orchestrators import search_plan
 from agent_search_gateway.orchestrators.search_plan import SearchKey, Selected, resolve_selection
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import OperationPolicy
+from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -26,7 +26,7 @@ from agent_search_gateway.providers.pooled import (
     PooledOAResolver,
     PooledWebProvider,
 )
-from agent_search_gateway.providers.search_inputs import BoundSearch
+from agent_search_gateway.providers.search_inputs import BoundSearch, SearchInputs
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search_request import parse_search_request
 from tests.support.fakes import FakeKeywordSearchProvider, pooled_web
@@ -174,6 +174,8 @@ async def idle_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
     raw = {
         "web_providers": {
             "valyu": {"enable_search": True, "credentials": [paid]},
+            "epochal": {"enable_search": True, "credentials": [paid]},
+            "alphaxiv": {"enable_fetch": True, "credentials": [paid]},
             "linkup": {
                 "enable_search": True,
                 "credentials": [paid],
@@ -190,6 +192,11 @@ async def idle_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
             "arxiv": {
                 "enabled": True,
                 "credentials": [{"api_url": "https://paper.test/api?tenant=west", **limits}],
+            },
+            "alphaxiv": {
+                "enabled": True,
+                "credentials": [paid],
+                "extra_body": {"search": {"difficulty": 5, "published_after": "2020-01-01"}},
             },
         },
         "oa_resolvers": {
@@ -288,6 +295,15 @@ def _prepare(runtime: Runtime, request: SearchRequest) -> tuple[search_plan.Sear
 @pytest.mark.parametrize(
     ("selector", "entry"),
     [
+        pytest.param("web:epochal", {"extra_body": {"include_text": False}}, id="epochal-body"),
+        pytest.param("epochal", {"extra_body": {"num_results": 21}}, id="epochal-limit"),
+        pytest.param("alphaxiv", {"extra_body": {"difficulty": True}}, id="alpha-effort"),
+        pytest.param("academic:alphaxiv", {"extra_body": {"_meta": {}}}, id="alpha-control"),
+        pytest.param(
+            "academic:alphaxiv",
+            {"extra_body": {"published_before": "2019-01-01"}},
+            id="alpha-merged",
+        ),
         pytest.param("web:valyu", {"model": "PRIVATE"}, id="web-model"),
         pytest.param("web:valyu", {"extra_body": {"model": "PRIVATE"}}, id="native-model"),
         pytest.param("academic:arxiv", {"model": "PRIVATE"}, id="academic-model"),
@@ -402,6 +418,41 @@ def test_compatible_entries_preserve_provider_order_and_duplicate_ordinals(
     assert "PRIVATE" not in repr(calls)
 
 
+@pytest.mark.parametrize("selector", ["alphaxiv", "academic:alphaxiv"])
+def test_alphaxiv_selection_ignores_fetch_namespace(idle_runtime: Runtime, selector: str) -> None:
+    entries = [{"extra_body": {"difficulty": 3}}, {}]
+    calls = _prepare(
+        idle_runtime,
+        parse_search_request(
+            {
+                "keywords": ["graph", "neural networks"],
+                "question": "Q",
+                "providers": {selector: entries},
+                "include_others": True,
+            }
+        ),
+    )
+    papers = [
+        c for c in calls if isinstance(c, search_plan.AcademicCall) and c.key.alias == "alphaxiv"
+    ]
+    assert [c.ordinal for c in papers] == [0, 1]
+    assert [c.binding.options.values["difficulty"] for c in papers if c.binding.options] == [3, 5]
+    assert [c.ordinal for c in calls if c.key.alias == "epochal"] == [0]
+    with pytest.raises(ExecutionFailure) as skipped:
+        _prepare(
+            idle_runtime, parse_search_request({"question": "Q", "providers": {selector: entries}})
+        )
+    assert skipped.value.code is ErrorCode.NO_SEARCH_PROVIDERS
+    invalid_maps: tuple[dict[str, object], ...] = (
+        {"web:alphaxiv": [{}]},
+        {"alphaxiv": [{}], "academic:alphaxiv": [{}]},
+    )
+    for invalid in invalid_maps:
+        with pytest.raises(InputFailure) as bad:
+            _prepare(idle_runtime, parse_search_request({"keywords": ["K"], "providers": invalid}))
+        assert bad.value.code is ErrorCode.BAD_REQUEST
+
+
 def test_include_others_cannot_restore_an_incompatible_default(idle_runtime: Runtime) -> None:
     request = parse_search_request(
         {
@@ -418,6 +469,7 @@ def test_include_others_cannot_restore_an_incompatible_default(idle_runtime: Run
     assert [(call.key.family, call.key.alias, call.ordinal) for call in calls] == [
         ("web", "valyu", 0),
         ("web", "valyu", 1),
+        ("web", "epochal", 0),
         ("web", "youcom", 0),
         ("academic", "valyu", 0),
         ("llm", "main", 0),
@@ -439,7 +491,10 @@ def test_preflight_checks_complete_compiled_query_and_static_pairs(idle_runtime:
         )
 
     calls = _prepare(idle_runtime, request(padding))
-    assert calls[-1].key == SearchKey("academic", "arxiv")
+    assert [call.key for call in calls[-2:]] == [
+        SearchKey("academic", "arxiv"),
+        SearchKey("academic", "alphaxiv"),
+    ]
     with pytest.raises(InputFailure) as caught:
         _prepare(idle_runtime, request(padding + "x"))
     assert caught.value.code is ErrorCode.BAD_REQUEST
@@ -497,6 +552,58 @@ def test_planner_uses_binding_even_for_an_unfamiliar_name() -> None:
     )
     with pytest.raises(ValueError, match="policy defect"):
         search_plan.prepare_calls(SearchRequest(question="Q"), web_providers=(broken_provider,))
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected_terms", "expected_question", "expected_keywords"),
+    [
+        (
+            {"keywords": [" RAG ", "open-domain QA", "RAG"], "question": " Which methods? "},
+            "RAG open-domain QA RAG",
+            "Which methods?",
+            ("RAG", "open-domain QA", "RAG"),
+        ),
+        (
+            {"keywords": ["RAG open-domain QA RAG"], "question": " Which methods? "},
+            "RAG open-domain QA RAG",
+            "Which methods?",
+            ("RAG open-domain QA RAG",),
+        ),
+        (
+            {"keywords": [' "東京  大学" ', "AND", "-arXiv"]},
+            '"東京  大学" AND -arXiv',
+            None,
+            ('"東京  大学"', "AND", "-arXiv"),
+        ),
+        ({"question": " Which methods? "}, None, "Which methods?", None),
+    ],
+    ids=["multiple-terms", "same-expression", "literal-syntax", "question-only"],
+)
+def test_planner_preserves_keyword_boundaries(
+    fields: dict[str, object],
+    expected_terms: str | None,
+    expected_question: str | None,
+    expected_keywords: tuple[str, ...] | None,
+) -> None:
+    recorded: list[SearchInputs] = []
+
+    def bind(
+        inputs: SearchInputs, options: PreparedOptions | None, policy: OperationPolicy | None
+    ) -> BoundSearch:
+        recorded.append(inputs)
+        query = inputs.terms or inputs.question
+        assert query is not None
+        return BoundSearch(query, options)
+
+    provider = PooledWebProvider(CredentialPool("web", "ochre", []), bind_search=bind)
+    catalog = search_plan.build_catalog(web_providers=(provider,))
+    [call] = search_plan.prepare_plan(parse_search_request(fields), catalog).require_calls()
+
+    assert isinstance(call, search_plan.WebCall)
+    assert call.binding.query == (expected_terms or expected_question)
+    [inputs] = recorded
+    assert (inputs.terms, inputs.question) == (expected_terms, expected_question)
+    assert inputs.keywords == expected_keywords
 
 
 def test_plain_provider_only_accepts_a_plain_query() -> None:

@@ -1,0 +1,6 @@
+{
+  "paper": "  # Synthetic study\n\n  Section one.  \n\n\tSecond section.\n",
+  "one_line": "We prove that every connected finite tree has one fewer edge than vertices.",
+  "quoted_notice": "On retrieval failures, one test server displayed “Paper not found for ID: 2402.54321”.\nWe compared the resulting request traces.",
+  "missing_paper": "Paper not found for ID: 2402.54321"
+}

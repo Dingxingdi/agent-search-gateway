@@ -109,6 +109,45 @@ async def test_direct_url_without_fetch_providers_remains_retryable() -> None:
     assert client.json_calls == client.text_calls == []
 
 
+async def test_declining_provider_leaves_miss_retryable_and_warm_urls_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = URLStore()
+    client = _CachedPathClient()
+    adapter = FakeURLFetchProvider("paper")
+    provider = pooled_web(adapter, policies={"fetch": OperationPolicy(protected=(("url",),))})
+    checked: list[str] = []
+
+    def decline(url: str) -> bool:
+        checked.append(url)
+        return False
+
+    monkeypatch.setattr(provider, "supports_url", decline)
+    fetch = _build(store, client, provider)
+    url = normalize_url("https://example.com/page")
+    with pytest.raises(InputFailure) as bad:
+        await fetch.url_fetch(url, options={"paper": {"url": "override"}})
+    assert bad.value.code is ErrorCode.BAD_REQUEST
+    assert store.get(url) is None and not checked
+    for _ in range(2):
+        with pytest.raises(ExecutionFailure) as failure:
+            await fetch.url_fetch(url)
+        assert failure.value.code is ErrorCode.NO_URL_FETCH_PROVIDERS
+        record = store.get(url)
+        assert record is not None and record.status is URLStatus.NEED_FETCH
+    assert not client.json_calls and not client.text_calls
+    await store.admit_candidate(url, "known", content="already available")
+    assert await fetch.url_fetch(url) == "already available"
+    assert await fetch.url_fetch(url) == "already available"
+    unavailable = normalize_url("https://example.com/no")
+    store.admit(unavailable, "known")
+    async with store.serialization(unavailable):
+        store.mark_unavailable(unavailable)
+    assert await fetch.url_fetch(unavailable) == UNAVAILABLE_MESSAGE
+    assert checked == [url, url]
+    assert not adapter.calls
+
+
 async def test_url_fetch_uses_admitted_cached_fields() -> None:
     store = URLStore()
     client = _CachedPathClient()

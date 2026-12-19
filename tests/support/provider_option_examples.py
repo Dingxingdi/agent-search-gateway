@@ -1,5 +1,6 @@
 """Reviewed template assignments and request checks shared with migration recipes."""
 
+import json
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -8,6 +9,8 @@ from typing import Any
 import httpx
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.models import SearchEntry, SearchRequest
+from agent_search_gateway.orchestrators.search_plan import AcademicCall, WebCall, prepare_calls
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -17,6 +20,7 @@ from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.provider_option_cases import CASES, CaseKey
 from tests.support.search_input_cases import FIXTURES, assert_request
 from tests.support.template_config import stub_environment
@@ -68,13 +72,39 @@ EXAMPLES: list[tuple[CaseKey, str, object]] = [
     (("web", "valyu", "search"), "max_num_results", 10),
     (("web", "valyu", "fetch"), "extract_effort", "normal"),
     (("web", "deepseek", "search"), "count", 5),
+    (("web", "epochal", "search"), "num_results", 10),
+    (("web", "epochal", "search"), "max_snippet_characters", 1000),
+    (("web", "epochal", "fetch"), "max_characters", 100000),
     (("academic", "arxiv", "search"), "max_results", 10),
     (("academic", "semantic_scholar", "search"), "limit", 10),
     (("academic", "openalex", "search"), "per_page", 10),
     (("academic", "dblp", "search"), "h", 10),
     (("academic", "crossref", "search"), "rows", 10),
     (("academic", "valyu", "search"), "max_num_results", 10),
+    (("academic", "alphaxiv", "search"), "prioritize", "recency"),
 ]
+
+
+async def run_search_example(runtime: Runtime, request: SearchRequest) -> None:
+    [call] = prepare_calls(
+        request,
+        web_providers=runtime.web_search_providers,
+        academic_providers=runtime.academic_search_providers,
+    )
+    assert isinstance(call, AcademicCall | WebCall)
+    assert await call.provider.search(call.binding.query, effective_options=call.binding.options)
+
+
+def assert_alphaxiv_calls(
+    recorder: AlphaXivRecorder, expected: dict[str, dict[str, object]]
+) -> None:
+    assert len(recorder.calls) == len(expected)
+    assert len({call.id for call in recorder.calls}) == len(expected)
+    assert recorder.by_tool.keys() == expected.keys()
+    for tool, arguments in expected.items():
+        [call] = recorder.by_tool[tool]
+        assert call.request.url == "https://api.alphaxiv.org/mcp/v1"
+        assert json.dumps(call.arguments, sort_keys=True) == json.dumps(arguments, sort_keys=True)
 
 
 async def check_example_request(
@@ -102,6 +132,38 @@ async def check_example_request(
     config = resolve_config(
         data, registry, env, academic_registry=academic, oa_resolver_registry=oa
     )
+
+    if name == "alphaxiv":
+        assert key == ("academic", "alphaxiv", "search")
+        recorder = AlphaXivRecorder()
+        transport = httpx.MockTransport(recorder)
+        runtime = await Runtime.build(
+            config,
+            RuntimePaths.from_home(home),
+            http_client_factory=lambda **_: httpx.AsyncClient(transport=transport),
+        )
+        request = SearchRequest(
+            ("RAG", "open-domain QA"),
+            question="Which RAG methods improve open-domain QA?",
+            providers={"academic:alphaxiv": (SearchEntry(extra_body=override),)},
+        )
+        try:
+            await run_search_example(runtime, request)
+        finally:
+            await runtime.aclose()
+        assert_alphaxiv_calls(
+            recorder,
+            {
+                "lookup_paper": {"query": "RAG open-domain QA"},
+                "discover_papers": {
+                    "keywords": ["RAG", "open-domain QA"],
+                    "question": "Which RAG methods improve open-domain QA?",
+                    "difficulty": 5,
+                    **expected,
+                },
+            },
+        )
+        return
 
     case = CASES[key]
     second = case.second_branch

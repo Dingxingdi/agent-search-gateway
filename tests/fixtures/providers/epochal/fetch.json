@@ -1,0 +1,6 @@
+{
+  "status": "success",
+  "source": "live",
+  "final_url": "https://example.com/redirected",
+  "content": "  # 阅读\n\nAn extracted page.\n"
+}
