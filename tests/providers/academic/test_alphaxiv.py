@@ -21,7 +21,12 @@ from agent_search_gateway.providers.contracts import AcademicSearchProvider, Pap
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from agent_search_gateway.providers.search_inputs import SearchInputs
-from agent_search_gateway.rate_limit import RateGate
+from agent_search_gateway.rate_limit import (
+    RateGate,
+    SelectionBudget,
+    consume_initial_rate_budget,
+    initial_rate_budget,
+)
 from tests.support.academic_diagnostics import assert_candidate_counts, event_fields
 from tests.support.alphaxiv import AlphaXivRecorder, ToolCall, read_call, tool_response
 from tests.support.controlled import ManualClock
@@ -260,6 +265,25 @@ async def test_unknown_lookup_layout_is_not_a_success(text: str) -> None:
     assert text not in repr(exc.value.args)
     assert exc.value.__context__ is None and exc.value.__cause__ is None
     assert len(recorder.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "No exact title match. Example alternatives follow.\n1. [ID=A] **Title without link**",
+        "[ID=A] **Title without link**\n[ID=B] **Another title**",
+    ],
+)
+async def test_rejected_lookup_rows_do_not_replay_on_another_key(
+    text: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    recorder = AlphaXivRecorder({"lookup_paper": text})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        assert await _search(_pooled(client, CapacityGate(1), CapacityGate(1))) == []
+    count = text.count("[ID=")
+    assert len(recorder.calls) == 1
+    assert_candidate_counts(caplog.records, "alphaxiv", count, 0, {"invalid_record_shape": count})
 
 
 async def test_lookup_no_match_requires_the_verified_whole_response() -> None:
@@ -593,6 +617,55 @@ async def test_missing_effort_or_missing_discovery_terms_never_dispatch() -> Non
     assert not recorder.calls
 
 
+async def test_only_first_tool_spends_remaining_selection_budget() -> None:
+    clock = ManualClock()
+    both_waiting = asyncio.Event()
+
+    async def wait(delay: float) -> None:
+        if clock.sleepers:
+            both_waiting.set()
+        await clock.sleep(delay)
+
+    gate = RateGate(
+        ResolvedRatePolicy(min_interval_seconds=2), monotonic=clock.monotonic, sleep=wait
+    )
+    # Another invocation wins the permit after selection. One second remains on this member.
+    await gate.permit(timeout_seconds=0)
+    budget = SelectionBudget(1, 4)
+    recorder = AlphaXivRecorder()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        executor = HttpExecutor(
+            client,
+            RetryPolicy(1, 0, 0, 5),
+            provider_name="alphaxiv",
+            rate_gate=gate,
+            monotonic=clock.monotonic,
+        )
+        provider = AlphaXivProvider(executor, api_url=_ENDPOINT, api_key=SecretValue("key"))
+        options = PreparedOptions({"difficulty": 3}, True, goal="Why?", keywords=_TERMS)
+
+        async def invoke() -> list[PaperSearchHit]:
+            with initial_rate_budget(gate, budget):
+                hits = await provider.search(_QUERY, effective_options=options)
+                assert consume_initial_rate_budget(gate) is None
+                return hits
+
+        task = asyncio.create_task(invoke())
+        try:
+            async with asyncio.timeout(2):
+                await both_waiting.wait()
+                assert sorted(clock.sleepers.values()) == [1, 2]
+                await clock.advance_to(1)
+                await clock.advance_to(2)
+                assert len(await task) == 1
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert [call.name for call in recorder.calls] == ["lookup_paper"]
+    assert budget == SelectionBudget(0, 5)
+    assert not clock.sleepers
+
+
 async def test_second_tool_gets_its_own_attempt_timeout(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -715,11 +788,12 @@ async def test_cancel_at_decode_boundary_also_cancels_sibling() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = _pooled(client, primary, spare)
-        async with asyncio.timeout(2):
-            with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(2):
                 await _search(provider, "Why?")
-            assert cleaned.is_set() and len(sends) == 2
-            assert primary.in_use == spare.in_use == spare.max_observed_in_use == 0
+        assert cleaned.is_set() and len(sends) == 2
+        assert primary.in_use == spare.in_use == spare.max_observed_in_use == 0
+        async with asyncio.timeout(2):
             assert len(await _search(provider)) == 1
 
 

@@ -1,6 +1,7 @@
 """Built-in first-version web provider registrations."""
 
 from .contracts import ProviderCapabilities
+from .http import validate_https_config
 from .registry import ProviderRegistry, WebProviderRegistration
 from .search_inputs import prefer_terms
 from .web.alphaxiv import AlphaXivFetchAdapter
@@ -345,12 +346,14 @@ def build_default_registry() -> ProviderRegistry:
             frozenset({"api_url"}),
             operation_policies={"fetch": AlphaXivFetchAdapter.fetch_policy},
             supports_url=AlphaXivFetchAdapter.supports_url,
+            validate_config=validate_https_config,
         ),
         WebProviderRegistration(
             "epochal",
             ProviderCapabilities(search=True, fetch=True),
             EpochalAdapter,
             frozenset({"api_url"}),
+            validate_config=validate_https_config,
             operation_policies={
                 "search": EpochalAdapter.search_policy,
                 "fetch": EpochalAdapter.fetch_policy,

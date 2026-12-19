@@ -23,6 +23,7 @@ class AcademicProviderRegistration:
     operation_policies: Mapping[str, OperationPolicy] = field(default_factory=dict, hash=False)
 
     bind_search: SearchBinder = prefer_question
+    validate_config: Callable[[Mapping[str, object], bool], None] | None = None
 
     @property
     def credential_option_keys(self) -> frozenset[str]:

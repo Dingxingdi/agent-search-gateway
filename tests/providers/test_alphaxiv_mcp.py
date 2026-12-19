@@ -8,7 +8,7 @@ import pytest
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
+from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers import _alphaxiv_mcp as mcp
@@ -20,6 +20,22 @@ from tests.support.response_decoding import json_decode_calls
 
 _URL = "https://alpha.test/custom/mcp/v1"
 _SECRET = SecretValue("synthetic-alpha")
+
+
+async def test_unprotected_mcp_endpoint_rejected_before_dispatch() -> None:
+    recorder = AlphaXivRecorder()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 2), provider_name="alphaxiv")
+        with pytest.raises(ConfigFailure, match="HTTPS"):
+            await mcp.call_tool(
+                executor,
+                api_url="http://alpha.test/mcp",
+                secret=_SECRET,
+                stage="paper_search",
+                tool="lookup_paper",
+                arguments={"query": "paper"},
+            )
+    assert not recorder.calls
 
 
 async def test_stateless_call_matches_only_its_own_reply() -> None:

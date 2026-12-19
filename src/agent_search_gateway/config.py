@@ -583,6 +583,11 @@ def _resolve_academic_credentials(
         if not enabled:
             continue
         auth_env, auth_value = values["api_key_env"]
+        if isinstance(registration, AcademicProviderRegistration) and registration.validate_config:
+            try:
+                registration.validate_config(effective, auth_value is not None)
+            except ConfigFailure as exc:
+                raise _config_error(f"{member_label}: {exc.message}") from exc
         contact_env, contact_value = values["contact_email_env"]
         credentials.append(
             ResolvedCredential(

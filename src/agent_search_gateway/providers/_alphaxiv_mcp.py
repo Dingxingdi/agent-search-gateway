@@ -10,7 +10,7 @@ import httpx
 
 from ..errors import ErrorCode, ProtocolFailure
 from ..observability import SecretValue
-from .http import HttpExecutor, ProviderResponseFailure
+from .http import HttpExecutor, ProviderResponseFailure, require_https_endpoint
 
 ToolName = Literal["lookup_paper", "discover_papers", "get_paper_content"]
 
@@ -26,6 +26,7 @@ async def call_tool(
 ) -> str:
     if tool not in get_args(ToolName):
         raise ValueError("Unsupported alphaXiv tool")
+    require_https_endpoint(api_url)
     rpc_id = uuid4().hex
     text = await executor.request_json(
         "POST",

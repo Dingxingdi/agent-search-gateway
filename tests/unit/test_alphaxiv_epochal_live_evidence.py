@@ -1,8 +1,11 @@
 """Offline controls for the four opt-in alphaXiv and Epochal probes."""
 
 import json
+import multiprocessing
 import os
 import runpy
+import time
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -189,6 +192,23 @@ async def test_unusable_native_response_cannot_pass(
     assert "private source" not in repr(report)
 
 
+async def test_invalid_epochal_text_cannot_interrupt_observation(tmp_path: Path) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/search":
+            rows = [{**_ROW, "snippet": "\ud800"}, _ROW]
+            return httpx.Response(200, content=json.dumps({"results": rows}).encode())
+        payload = {"status": "success", "source": "live", "content": _PAGE + "\ud800"}
+        return httpx.Response(200, content=json.dumps(payload).encode())
+
+    transport = httpx.MockTransport(respond)
+    search = await live._run("epochal_search", _ENV, tmp_path, transport)
+    assert search.category() == "simulation_passed" and search.admitted == 1
+    assert search.attempts["search"].hits == 1
+    fetch = await live._run("epochal_fetch", _ENV, tmp_path, transport)
+    assert fetch.category() == "fetch/invalid_text"
+    assert fetch.cleanup and not fetch.admitted
+
+
 async def test_cleanup_checks_the_actual_transport(tmp_path: Path) -> None:
     class FailingClose(httpx.MockTransport):
         async def aclose(self) -> None:
@@ -258,15 +278,35 @@ async def test_repeated_request_id_blocks_dispatch(tmp_path: Path) -> None:
     assert len(recorder.calls) == 1
 
 
+def _hang(case: str, tmp_path: Path, output: Connection) -> None:
+    time.sleep(30)
+
+
+def test_live_probe_reaps_a_worker_that_never_reports(tmp_path: Path) -> None:
+    previous = set(multiprocessing.active_children())
+    with patch.object(live, "_worker", _hang):
+        report = live._run_live("epochal_fetch", tmp_path, timeout=0.2)
+    assert report.category() == "timeout"
+    assert not report.cleanup
+    assert set(multiprocessing.active_children()) <= previous
+
+
+def test_live_worker_obeys_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WEB_SEARCH_RUN_INTEGRATION", "0")
+    report = live._run_live("epochal_fetch", tmp_path)
+    assert report.category() == "not_opted_in"
+    assert not report.attempts
+
+
 async def test_live_gate_cannot_certify_a_simulated_result(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     report = await live._run("epochal_fetch", _ENV, tmp_path, httpx.MockTransport(_positive))
     with (
-        patch.object(live, "_run", return_value=report),
+        patch.object(live, "_run_live", return_value=report),
         pytest.raises(pytest.fail.Exception, match="simulation_passed"),
     ):
-        await live._live("epochal_fetch", tmp_path, caplog)
+        live._live("epochal_fetch", tmp_path)
     output = capsys.readouterr().out
     assert _KEY not in output and _PAGE not in output
     assert json.loads(output)["controlled_stages"] == ["judge", "safety"]

@@ -15,7 +15,7 @@ from ...provider_options import (
 )
 from ...url_normalization import NormalizedURL
 from ..contracts import KeywordSearchHit, URLFetchCandidate
-from ..http import ResponseDiagnosticExtractor
+from ..http import ResponseDiagnosticExtractor, require_https_endpoint
 from ..response import ResponseContext
 from .common import (
     PROXY_CONTROLS,
@@ -58,6 +58,19 @@ def _validate_fetch(fields: NativeOptions) -> None:
     _check_limit(fields, "max_characters", 1_000_000)
 
 
+def _metadata_row(row: object) -> object:
+    # An escaped lone surrogate survives JSON decoding but cannot be stored as UTF-8.
+    if isinstance(row, dict):
+        for field in ("url", "title", "snippet"):
+            value = row.get(field)
+            if isinstance(value, str):
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError:
+                    return None  # Count one malformed row in the shared mapper.
+    return row
+
+
 def _search_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
         payload = response.payload
@@ -81,6 +94,7 @@ class EpochalAdapter:
         http_executor: JsonRequester,
     ) -> None:
         self.name = name
+        require_https_endpoint(api_url)
         self._api_url = api_url
         self._secret = secret
         self._http = http_executor
@@ -120,7 +134,9 @@ class EpochalAdapter:
                 diagnostics={"category": "provider_response", "semantic_result": "error"},
             )
         results = require_list(root.get("results"), self.name, "search", "results")
-        return keyword_hits_from_results(results, self.name, logger=logging.getLogger(__name__))
+        return keyword_hits_from_results(
+            [_metadata_row(row) for row in results], self.name, logger=logging.getLogger(__name__)
+        )
 
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None

@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import date
 from typing import Literal
@@ -18,6 +18,7 @@ from ...provider_options import (
     PreparedOptions,
     compose_parameters,
 )
+from ...rate_limit import transfer_initial_rate_budget
 from .._alphaxiv_mcp import call_tool
 from .._alphaxiv_url import paper_id
 from ..contracts import PaperSearchHit
@@ -135,6 +136,11 @@ def _papers(tool: _SearchTool, text: str) -> list[object]:
                 "alphaxiv", "unknown paper list", reason="invalid_results_envelope"
             )
 
+    # A recognized list can consist entirely of rejected rows. A handle alone
+    # is insufficient evidence that an unknown response is a result list.
+    if not rows or not (prefix or any(row.startswith("**") for row in rows)):
+        raise protocol_failure("alphaxiv", "invalid paper list", reason="invalid_results_envelope")
+
     entries: list[object] = []
     for row in rows:
         heading = _HEADING.match(row)
@@ -155,8 +161,6 @@ def _papers(tool: _SearchTool, text: str) -> list[object]:
             continue
         title = " ".join(heading[1].split())
         entries.append(_Paper(title, heading[2], published))
-    if not any(entries):
-        raise protocol_failure("alphaxiv", "invalid paper list", reason="invalid_results_envelope")
     return entries
 
 
@@ -247,12 +251,15 @@ class AlphaXivProvider:
     async def _combined(
         self, discovery: NativeOptions, lookup: NativeOptions
     ) -> list[PaperSearchHit]:
+        first_permit = transfer_initial_rate_budget()
+
         async def settle(
             tool: _SearchTool, arguments: NativeOptions
         ) -> tuple[list[PaperSearchHit] | ExecutionFailure, int]:
             start = time.monotonic()
             try:
-                result = await self._search_branch(tool, arguments)
+                with first_permit if tool == "discover_papers" else nullcontext():
+                    result = await self._search_branch(tool, arguments)
             except ExecutionFailure as failure:
                 return failure, seconds_to_ms(time.monotonic() - start)
             return result, seconds_to_ms(time.monotonic() - start)

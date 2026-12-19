@@ -194,6 +194,39 @@ def test_new_web_settings_validate_before_credentials(name: str, table: dict[str
     assert name in caught.value.message
 
 
+@pytest.mark.parametrize(
+    "name, operation",
+    [("alphaxiv", "search"), ("alphaxiv", "fetch"), ("epochal", "search"), ("epochal", "fetch")],
+)
+def test_new_providers_require_https_for_every_active_credential(name: str, operation: str) -> None:
+    env = {"TEST_KEY": "private-marker"}
+    first = {"api_key_env": "TEST_KEY", "api_url": "https://custom.test/prefix"}
+    second = {**first, "api_url": "http://other.test/private-marker"}
+    members = [first, second]
+
+    def resolve() -> None:
+        if name == "alphaxiv" and operation == "search":
+            academic = {
+                "enabled": True,
+                "extra_body": {"search": {"difficulty": 3}},
+                "credentials": members,
+            }
+            resolve_academic_provider_config(
+                {"academic_providers": {name: academic}}, build_default_academic_registry(), env
+            )
+        else:
+            web = {f"enable_{operation}": True, "credentials": members}
+            resolve_web_provider_config(
+                {"web_providers": {name: web}}, build_default_registry(), env
+            )
+
+    with pytest.raises(ConfigFailure, match=r"credentials\[1\].*HTTPS") as caught:
+        resolve()
+    assert "private-marker" not in repr(caught.value)
+    second["api_url"] = "https://other.test/custom"
+    resolve()
+
+
 def test_academic_and_oa_keep_native_fields_out_of_credentials() -> None:
     academic = AcademicProviderRegistry()
     oa = OAResolverRegistry()

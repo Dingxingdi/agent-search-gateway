@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import re
 import time
@@ -11,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
+from multiprocessing.connection import Connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
@@ -220,8 +222,12 @@ class _Probe:
                 if not isinstance(row, dict) or not isinstance(row.get("url"), str):
                     continue
                 try:
+                    for key in ("url", "title", "snippet"):
+                        field_value = row.get(key)
+                        if isinstance(field_value, str):
+                            field_value.encode("utf-8")
                     url = normalize_url(unwrap_search_result_url(row["url"].strip()))
-                except (InputFailure, InvalidSearchResultRedirect):
+                except (InputFailure, InvalidSearchResultRedirect, UnicodeEncodeError):
                     continue
                 for field_name in ("snippet", "title"):
                     text = row.get(field_name)
@@ -265,7 +271,11 @@ class _Probe:
         ):
             attempt.outcome = "insufficient_text"
             return
-        self.body = _digest(value)
+        try:
+            self.body = _digest(value)
+        except UnicodeEncodeError:
+            attempt.outcome = "invalid_text"
+            return
         attempt.outcome = "success"
 
 
@@ -478,7 +488,7 @@ async def _run(
         phase = "setup"
         runtime_closed = False
         try:
-            async with asyncio.timeout(110):
+            async with asyncio.timeout(105):
                 _observe(stack, probe)
                 runtime = await Runtime.build(
                     _resolved(case, key), paths, http_client_factory=factory
@@ -507,9 +517,40 @@ async def _run(
     return report
 
 
-async def _live(case: str, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.CRITICAL + 1)
-    report = await _run(case, os.environ, tmp_path)
+def _worker(case: str, tmp_path: Path, output: Connection) -> None:
+    logging.disable(logging.CRITICAL)
+    with output:
+        output.send(asyncio.run(_run(case, os.environ, tmp_path)))
+
+
+def _run_live(case: str, tmp_path: Path, *, timeout: float = 110) -> _Report:
+    # Runtime cleanup deliberately shields client close. A process boundary also
+    # bounds a stuck close without changing the daemon's cancellation semantics.
+    context = multiprocessing.get_context("spawn")
+    reader, writer = context.Pipe(duplex=False)
+    with reader, writer:
+        worker = context.Process(target=_worker, args=(case, tmp_path, writer))
+        worker.start()
+        try:
+            writer.close()
+            worker.join(timeout)
+            if worker.is_alive():
+                return _Report(case, simulated=False, failure="timeout")
+            if worker.exitcode == 0 and reader.poll():
+                with suppress(EOFError):
+                    report = reader.recv()
+                    if isinstance(report, _Report) and report.case == case:
+                        return report
+            return _Report(case, simulated=False, failure="worker_failure")
+        finally:
+            if worker.is_alive():
+                worker.kill()
+            worker.join()
+            worker.close()
+
+
+def _live(case: str, tmp_path: Path) -> None:
+    report = _run_live(case, tmp_path)
     category = report.category()
     print(
         json.dumps(
@@ -532,20 +573,20 @@ _opt_in = pytest.mark.skipif(
 
 
 @_opt_in
-async def test_live_alphaxiv_search(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    await _live("alphaxiv_search", tmp_path, caplog)
+def test_live_alphaxiv_search(tmp_path: Path) -> None:
+    _live("alphaxiv_search", tmp_path)
 
 
 @_opt_in
-async def test_live_alphaxiv_fetch(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    await _live("alphaxiv_fetch", tmp_path, caplog)
+def test_live_alphaxiv_fetch(tmp_path: Path) -> None:
+    _live("alphaxiv_fetch", tmp_path)
 
 
 @_opt_in
-async def test_live_epochal_search(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    await _live("epochal_search", tmp_path, caplog)
+def test_live_epochal_search(tmp_path: Path) -> None:
+    _live("epochal_search", tmp_path)
 
 
 @_opt_in
-async def test_live_epochal_fetch(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    await _live("epochal_fetch", tmp_path, caplog)
+def test_live_epochal_fetch(tmp_path: Path) -> None:
+    _live("epochal_fetch", tmp_path)

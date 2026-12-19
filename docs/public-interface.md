@@ -201,6 +201,12 @@ Fetch sends the normalized `url` by default, limited to 8192 characters with no 
 
 The example uses the existing shared member gate at 25 requests/1 second, including Search, Fetch and retries. It adds no account-wide limiter. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for the separate upstream quotas, per-domain Fetch throttling, successful-result billing and 402/429 meanings.
 
+### Upgrading and rolling back alphaXiv and Epochal
+
+Keep a copy of the previous configuration before adopting the new template. Upgrade the gateway first. For either provider, set each credential’s `api_url` to an absolute HTTPS endpoint without embedded credentials. This requirement applies to the provider endpoint, independent of the HTTP or HTTPS URL you want to fetch.
+
+To roll back, restore the previous configuration or remove the academic alphaXiv table, both new Web tables and their entries in `fetch_order`. Earlier versions reject the academic table even when disabled. Run `asg doctor` with the target version before restarting.
+
 ### alphaXiv paper search and Fetch
 
 [Both registrations](../README.md#alphaxiv-paper-search-and-fetch) start disabled. Each uses its own ordered credentials array with the full `api_url` of `https://api.alphaxiv.org/mcp/v1` and a Bearer key resolved through `api_key_env` (sample name `ALPHAXIV_API_KEY`). The pools are independent even when the account allowance is shared. Supply the key to the daemon and restart after edits.

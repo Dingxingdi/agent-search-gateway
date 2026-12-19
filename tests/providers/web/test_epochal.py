@@ -167,6 +167,25 @@ async def test_search_counts_malformed_records_and_leaves_url_staging_to_coordin
     assert counts["rejection_counts"] == {"invalid_record": 2, "missing_url": 2}
 
 
+async def test_search_skips_unencodable_metadata_before_admission(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    good = {"url": "https://example.test/ok", "title": "Résumé", "snippet": "文"}
+    rows = [{**good, field: good[field] + "\ud800"} for field in ("url", "title", "snippet")]
+    rows.append({**good, "text": "\ud800"})
+    async with _record(json.dumps({"results": rows}).encode()) as (adapter, requests):
+        assert await adapter.search("q") == [KeywordSearchHit(**good)]
+    assert len(requests) == 1
+    [counts] = [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == "provider_candidates_summary"
+    ]
+    assert counts["received"] == 4 and counts["accepted"] == 1
+    assert counts["rejection_counts"] == {"invalid_record": 3}
+
+
 async def test_fetch_rejects_page_error_despite_deceptive_content() -> None:
     payload = {
         "status": "error",
