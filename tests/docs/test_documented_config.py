@@ -655,7 +655,7 @@ def test_alphaxiv_and_epochal_quota_and_usage_guidance() -> None:
         ):
             assert term in guide, (path, term)
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    added = changelog.partition("## [Unreleased]")[2].split("\n## ")[0]
+    added = changelog.partition("## [10.1.0]")[2].split("\n## ")[0]
     assert "alphaXiv" in added and "Epochal" in added and "disabled" in added
 
 
