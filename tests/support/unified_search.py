@@ -574,10 +574,7 @@ async def extension_gateway(
     home: Path, upstream: Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
 ) -> AsyncIterator[Runtime]:
     registry = build_default_registry()
-    policy = OperationPolicy(
-        defaults={"mode": "flexible", "filters": {"region": "all"}},
-        protected=(("query",),),
-    )
+    policy = OperationPolicy(protected=(("query",),))
     registry.register(
         WebProviderRegistration(
             "ochre",
@@ -603,7 +600,11 @@ async def extension_gateway(
     ]
     settings: dict[str, object] = {
         "web_providers": {
-            "ochre": {"enable_search": True, "credentials": credentials},
+            "ochre": {
+                "enable_search": True,
+                "credentials": credentials,
+                "extra_body": {"search": {"mode": "flexible", "filters": {"region": "all"}}},
+            },
             "first": {"enable_search": True, "credentials": [{}]},
         },
         "llm_providers": {

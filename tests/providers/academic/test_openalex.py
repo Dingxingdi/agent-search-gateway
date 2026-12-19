@@ -62,7 +62,7 @@ async def test_openalex_sends_bearer_header_without_key_in_url(
     assert str(request.url).startswith("https://api.openalex.org/works?")
     assert secret.reveal() not in str(request.url)
     assert "api_key" not in request.url.params
-    expected_params = {"search": "open science", "per_page": "10"}
+    expected_params = {"search": "open science"}
     if with_contact:
         expected_params["mailto"] = "research@example.test"
     assert dict(request.url.params) == expected_params
@@ -176,7 +176,7 @@ async def test_openalex_maps_works_and_falls_back_to_canonical_landing() -> None
     request = executor.requests[0]
     assert request.method == "GET"
     assert request.url == "https://api.openalex.org/works"
-    assert request.params == {"search": "open science", "per_page": 10}
+    assert request.params == {"search": "open science"}
 
 
 async def test_openalex_optional_contact_is_request_identity_only() -> None:
@@ -189,7 +189,6 @@ async def test_openalex_optional_contact_is_request_identity_only() -> None:
     await provider.search("query")
     assert executor.requests[0].params == {
         "search": "query",
-        "per_page": 10,
         "mailto": "[REDACTED_SECRET]",
     }
 

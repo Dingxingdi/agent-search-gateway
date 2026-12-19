@@ -35,7 +35,7 @@ async def test_search_maps_keyed_results() -> None:
     ]
 
 
-async def test_search_sends_only_query_and_max_results() -> None:
+async def test_search_sends_only_query_by_default() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
     adapter = KeenableAdapter(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
@@ -49,7 +49,7 @@ async def test_search_sends_only_query_and_max_results() -> None:
         "search",
     )
     assert request.headers == {"X-API-Key": SecretValue("synthetic-key").reveal()}
-    assert request.json_body == {"query": "合成查询", "max_results": 10}
+    assert request.json_body == {"query": "合成查询"}
     assert request.params is None
 
 
@@ -274,7 +274,7 @@ async def test_search_never_falls_back_to_public_endpoint(status: int) -> None:
     assert calls[0].method == "POST"
     assert str(calls[0].url) == "https://api.keenable.ai/v1/search"
     assert calls[0].headers["X-API-Key"] == "synthetic-key"
-    assert json.loads(calls[0].content) == {"query": "合成查询", "max_results": 10}
+    assert json.loads(calls[0].content) == {"query": "合成查询"}
 
 
 @pytest.mark.parametrize(

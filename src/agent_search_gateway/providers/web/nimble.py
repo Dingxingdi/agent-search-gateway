@@ -46,7 +46,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 class NimbleAdapter:
     search_policy = OperationPolicy(
-        defaults={"max_results": 10, "search_depth": "lite"},
         protected=(
             ("query",),
             ("queries",),

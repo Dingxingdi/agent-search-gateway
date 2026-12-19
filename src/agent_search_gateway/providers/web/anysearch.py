@@ -55,7 +55,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 class AnySearchAdapter:
     search_policy = OperationPolicy(
-        defaults={"max_results": 10},
         protected=(("query",), ("queries",), ("format",), *OUT_OF_BAND_ACTIONS),
     )
 

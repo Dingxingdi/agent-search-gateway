@@ -110,7 +110,6 @@ class _Probe:
                 pairs = parse_qsl(address.query, keep_blank_values=True, errors="strict")
                 expected = {
                     "apikey": key,
-                    "mode": "auto",
                     "extract" if self.stage == "search" else "response_type": "auto"
                     if self.stage == "search"
                     else "markdown",
@@ -121,8 +120,8 @@ class _Probe:
                     and request.method == "GET"
                     and not request.content
                     and not request.headers.get_list("authorization")
-                    and len(pairs) == 4
-                    and len(set(names)) == 4
+                    and len(pairs) == 3
+                    and len(set(names)) == 3
                     and set(names) == {*expected, "url"}
                 )
                 if contract:

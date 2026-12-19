@@ -377,7 +377,7 @@ async def test_langsearch_posts_metadata_only_request(api_url: str, expected_url
     assert (request.method, request.stage, request.url) == ("POST", "search", expected_url)
     assert request.headers == {"Authorization": "Bearer example"}
     assert request.params is None
-    assert request.json_body == {"query": query, "count": 10}
+    assert request.json_body == {"query": query}
     assert hits == [
         KeywordSearchHit("https://first.example.test/", "First title", "First snippet"),
         KeywordSearchHit("https://second.example.test/", "Second title", "Second snippet"),

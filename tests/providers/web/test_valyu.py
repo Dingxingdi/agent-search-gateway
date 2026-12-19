@@ -53,8 +53,6 @@ async def test_valyu_search_posts_web_only_request(base: str, route: str) -> Non
     assert request.json_body == {
         "query": query,
         "search_type": "web",
-        "max_num_results": 10,
-        "response_length": 1000,
     }
     assert hits == [
         KeywordSearchHit("https://first.example.test/", "First", "First summary"),
@@ -298,11 +296,9 @@ async def test_valyu_fetch_uses_matching_successful_contents_result() -> None:
     assert request.params is None
     assert request.json_body == {
         "urls": [str(url)],
-        "extract_effort": "normal",
         "summary": False,
         "screenshot": False,
         "async": False,
-        "response_length": "short",
     }
     body = " \n# Verified page\n\nOriginal text.\n "
     assert candidate == URLFetchCandidate(raw_content=body, content=body)

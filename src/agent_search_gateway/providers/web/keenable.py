@@ -99,7 +99,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 class KeenableAdapter:
     search_policy = OperationPolicy(
-        defaults={"max_results": 10},
         protected=(
             ("query",),
             ("queries",),

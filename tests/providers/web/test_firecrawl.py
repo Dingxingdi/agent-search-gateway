@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from base64 import b64encode, encodebytes
 from pathlib import Path
 
 import httpx
@@ -33,6 +34,36 @@ def _fixture(name: str) -> object:
     return json.loads((_FIXTURES / name).read_text(encoding="utf-8"))
 
 
+async def _scrape(payload: object, fields: dict[str, object] | None = None) -> URLFetchCandidate:
+    url = normalize_url("https://example.com/document")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content) == {"url": str(url), **(fields or {})}
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter = FirecrawlAdapter(
+            name="firecrawl",
+            api_url="https://fire.example.test",
+            secret=SecretValue("x"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="firecrawl"),
+        )
+        options = prepare_options(adapter.fetch_policy, {}, fields) if fields is not None else None
+        return await adapter.fetch(url, effective_options=options)
+
+
+async def test_omitted_parsers_accept_extracted_pdf_without_sending_options(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    page = {"metadata": {"contentType": "Application/PDF; version=1.4"}, "markdown": "PDF text"}
+    candidate = await _scrape({"success": True, "data": page})
+
+    assert candidate == URLFetchCandidate("PDF text", "PDF text")
+    [diagnostic] = event_fields(caplog.records, "provider_response_diagnostic")
+    assert diagnostic["semantic_result"] == "success"
+
+
 async def test_concurrent_fetches_keep_independent_pdf_parser_decisions(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -43,7 +74,7 @@ async def test_concurrent_fetches_keep_independent_pdf_parser_decisions(
     started = {url: asyncio.Event() for url in (first, second)}
     release = {url: asyncio.Event() for url in (first, second)}
     attempts: dict[str, list[dict[str, object]]] = {first: [], second: [], plain: []}
-    page = {"metadata": {"contentType": "application/pdf"}, "markdown": "PDF text"}
+    page = {"metadata": {"contentType": " Application/PDF ; version=1.4"}, "markdown": "PDF text"}
 
     async def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -59,7 +90,9 @@ async def test_concurrent_fetches_keep_independent_pdf_parser_decisions(
     parsed = prepare_options(
         policies["fetch"], configured, {"parsers": ["pdf"], "future": {"labels": ["one"]}}
     )
-    unparsed = prepare_options(policies["fetch"], configured, {"future": {"labels": ["two"]}})
+    unparsed = prepare_options(
+        policies["fetch"], configured, {"parsers": [], "future": {"labels": ["two"]}}
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter = FirecrawlAdapter(
             name="firecrawl",
@@ -85,22 +118,21 @@ async def test_concurrent_fetches_keep_independent_pdf_parser_decisions(
                 await other
                 release[first].set()
             assert task.result() == URLFetchCandidate("PDF text", "PDF text")
-            with pytest.raises(ExecutionFailure, match="page body is empty"):
-                await adapter.fetch(normalize_url(plain))
+            assert await adapter.fetch(normalize_url(plain)) == task.result()
 
     assert configured == {"future": {"labels": ["base"]}}
     for url, label, parsers in [(first, "one", ["pdf"]), (second, "two", [])]:
-        expected = {"formats": ["markdown"], "parsers": parsers, "future": {"labels": [label]}}
+        expected = {"parsers": parsers, "future": {"labels": [label]}}
         assert attempts[url] == [{"url": url, **expected}] * 2
         assert (parsed if url == first else unparsed).values == expected
-    assert attempts[plain] == [{"url": plain, "formats": ["markdown"], "parsers": []}]
+    assert attempts[plain] == [{"url": plain}]
     diagnostics = event_fields(caplog.records, "provider_response_diagnostic")
     assert [fields["semantic_result"] for fields in diagnostics] == [
         "error",
         "empty",
         "error",
         "success",
-        "empty",
+        "success",
     ]
 
 
@@ -250,14 +282,8 @@ async def test_firecrawl_adapter_maps_v2_search_and_scrape_payloads() -> None:
     assert search_request.json_body == {
         "query": "query",
         "sources": ["web"],
-        "limit": 10,
-        "highlights": True,
     }
-    assert fetch_request.json_body == {
-        "url": "https://example.com/fire",
-        "formats": ["markdown"],
-        "parsers": [],
-    }
+    assert fetch_request.json_body == {"url": "https://example.com/fire"}
 
     markdown_only = FirecrawlAdapter(
         name="firecrawl",
@@ -338,20 +364,22 @@ async def test_firecrawl_search_never_requests_or_maps_body(body_fields: dict[st
     assert request.json_body == {
         "query": "query",
         "sources": ["web"],
-        "limit": 10,
-        "highlights": True,
     }
     assert "scrapeOptions" not in request.json_body
 
 
 @pytest.mark.parametrize(
-    ("search_limit", "search_highlights"),
-    [(25, True), (10, False), (25, False)],
-    ids=["limit-only", "highlights-only", "both"],
+    "fields",
+    [
+        {"limit": 1},
+        {"limit": 100},
+        {"highlights": False},
+        {"limit": 25, "highlights": True},
+        {"limit": 10, "highlights": False},
+        {"limit": 25, "highlights": False},
+    ],
 )
-async def test_firecrawl_search_uses_custom_metadata_parameters(
-    search_limit: int, search_highlights: bool
-) -> None:
+async def test_firecrawl_search_uses_custom_metadata_parameters(fields: dict[str, object]) -> None:
     executor = RecordingJsonExecutor([{"success": True, "data": {"web": []}}])
     adapter = FirecrawlAdapter(
         name="firecrawl",
@@ -359,9 +387,7 @@ async def test_firecrawl_search_uses_custom_metadata_parameters(
         secret=SecretValue("x"),
         http_executor=executor,
     )
-    options = prepare_options(
-        adapter.search_policy, {}, {"limit": search_limit, "highlights": search_highlights}
-    )
+    options = prepare_options(adapter.search_policy, {}, fields)
 
     assert await adapter.search("query", effective_options=options) == []
 
@@ -371,8 +397,7 @@ async def test_firecrawl_search_uses_custom_metadata_parameters(
     assert request.json_body == {
         "query": "query",
         "sources": ["web"],
-        "limit": search_limit,
-        "highlights": search_highlights,
+        **fields,
     }
     assert "scrapeOptions" not in request.json_body
 
@@ -506,11 +531,11 @@ async def test_fetch_reports_safe_response_diagnostics(
 
 @pytest.mark.parametrize(
     "formats",
-    [("markdown",), ("rawHtml",), ("markdown", "rawHtml"), ("rawHtml", "markdown")],
+    [None, ("markdown",), ("rawHtml",), ("markdown", "rawHtml"), ("rawHtml", "markdown")],
 )
-@pytest.mark.parametrize("parsers", [(), ("pdf",), ("image",), ("pdf", "image")])
+@pytest.mark.parametrize("parsers", [None, (), ("pdf",), ("image",), ("pdf", "image")])
 async def test_firecrawl_scrape_options_only_affect_fetch(
-    formats: tuple[str, ...], parsers: tuple[str, ...]
+    formats: tuple[str, ...] | None, parsers: tuple[str, ...] | None
 ) -> None:
     executor = RecordingJsonExecutor([_fixture("search.json"), _fixture("scrape.json")])
     adapter = FirecrawlAdapter(
@@ -519,9 +544,12 @@ async def test_firecrawl_scrape_options_only_affect_fetch(
         secret=SecretValue("x"),
         http_executor=executor,
     )
-    options = prepare_options(
-        adapter.fetch_policy, {}, {"formats": list(formats), "parsers": list(parsers)}
-    )
+    fields = {}
+    if formats is not None:
+        fields["formats"] = list(formats)
+    if parsers is not None:
+        fields["parsers"] = list(parsers)
+    options = prepare_options(adapter.fetch_policy, {}, fields)
 
     hits = await adapter.search("query")
     assert all(hit.raw_content == hit.content == "" for hit in hits)
@@ -533,13 +561,10 @@ async def test_firecrawl_scrape_options_only_affect_fetch(
     assert search.json_body == {
         "query": "query",
         "sources": ["web"],
-        "limit": 10,
-        "highlights": True,
     }
     assert fetch.json_body == {
         "url": "https://example.com/fire",
-        "formats": list(formats),
-        "parsers": list(parsers),
+        **fields,
     }
 
 
@@ -572,7 +597,8 @@ async def test_firecrawl_fetch_preserves_body_mapping(
     assert len(executor.requests) == 1
 
 
-async def test_firecrawl_fetch_accepts_parsed_pdf_markdown() -> None:
+@pytest.mark.parametrize("parsers", [["pdf"], ["image", "pdf"]])
+async def test_firecrawl_fetch_accepts_parsed_pdf_markdown(parsers: list[str]) -> None:
     page = {"metadata": {"contentType": "application/pdf"}, "markdown": "# Extracted PDF"}
     adapter = FirecrawlAdapter(
         name="firecrawl",
@@ -580,11 +606,304 @@ async def test_firecrawl_fetch_accepts_parsed_pdf_markdown() -> None:
         secret=SecretValue("x"),
         http_executor=RecordingJsonExecutor([{"success": True, "data": page}]),
     )
-    options = prepare_options(adapter.fetch_policy, {}, {"parsers": ["pdf"]})
+    options = prepare_options(adapter.fetch_policy, {}, {"parsers": parsers})
     candidate = await adapter.fetch(
         normalize_url("https://example.com/document"), effective_options=options
     )
     assert candidate == URLFetchCandidate("# Extracted PDF", "# Extracted PDF")
+
+
+@pytest.mark.parametrize(
+    "body", ["Article about %PDF-1.7 and JVBERi0", "data:application/pdf;base64,QUJD"]
+)
+async def test_firecrawl_preserves_text_without_a_leading_pdf_signature(body: str) -> None:
+    page = {"markdown": body, "metadata": {"contentType": "application/pdf"}}
+    assert await _scrape({"success": True, "data": page}, {}) == URLFetchCandidate(body, body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "%PDF- is the magic number for a PDF.",
+        "%PDF-1.7 starts the header of a version 1.7 file.",
+        "%PDF-1.7\nThis is an article about PDF headers.",
+        "%PDF-1.7\nThis tutorial explains the declaration below.\n1 0 obj\n<<>>\nendobj",
+        "%PDF-1.7\n1 0 obj is the declaration for the first object.",
+        "%PDF-1.7\n1 0 obj\nThis article explains both lines.",
+        "%PDF-1.7\n% A note\nThe final marker looks like this.\n%%EOF",
+        "%PDF-1.7\n%%EOF is the final marker.",
+        "%PDF-1.7\nbinary-comment is a term used below.",
+        "%PDF-1.7\n%%EOF\nThese two lines illustrate a header and an end marker.",
+        b64encode(b"%PDF-1.7\nThe final marker looks like this.\n%%EOF").decode("ascii"),
+        "\ufeff%PDF-1.7\r\n\r\nAn example of a header on its own line.",
+        b64encode(b"%PDF-1.7\n").decode("ascii"),
+        b64encode(b"%PDF-1.7\nThis is an article.").decode("ascii"),
+        "JVBERi0 is the Base64 prefix of a PDF.",
+        "JVBERi0xLjQKJSVFT0YK is an encoded example.",
+    ],
+)
+async def test_firecrawl_preserves_articles_opening_with_a_pdf_marker(body: str) -> None:
+    page = {"markdown": body, "metadata": {"contentType": "text/html"}}
+    assert await _scrape({"success": True, "data": page}, {}) == URLFetchCandidate(body, body)
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize("encoded", [False, True], ids=["raw", "base64"])
+@pytest.mark.parametrize(
+    "example",
+    [
+        "PDF-1.7 uses this declaration.",
+        "1.7.0 is a version, not a number.",
+        "2 examples follow.",
+        "true is a boolean.",
+        "# Understanding objects",
+        "<<\nThis line introduces a dictionary.",
+        "<< /Type /Catalog >>\nThis is a dictionary literal.",
+        "[1 2] is an array.",
+        "(a string) is a literal.",
+        "/Name is a name.",
+        "<< /Type /Catalog >>\nendobj\nThe example above is a catalog.",
+        "stream is a keyword only after a dictionary.",
+        "<< /Length 4 >> stream is followed by data.",
+        "<html>This is a page.</html>",
+        "an_identifier_with_more_than_thirty_two_characters is not a number.",
+        "endobj",
+        "<< Here is how a dictionary is written >>\nendobj",
+        "<< /Name /X >\nendobj",
+        "123\nendobj\n2 more examples follow.",
+        "1" * 32 + "letters\nendobj",
+        "[1 2 The array has two entries.]\nendobj",
+        "[1 << /Type /Catalog\nExplanation in a nested dictionary.\n>>]\nendobj",
+        "<< /Type /Catalog\nThis line explains the dictionary.\n>>\nendobj",
+        "<< /Type /Catalog /Missing >>\nendobj",
+        "<< /Type /Catalog\nThis describes a stream.\n>>\nstream\nabc\nendstream\nendobj",
+        "<< /Length 3 >>\nstream\nA tutorial about stream contents.",
+        "<< /Length 3 >>\nstream\nabc\nendstream\n% a comment\nendobj is the final keyword.",
+        "<< /Length 3 >>\nstream\nabc\nendstream\n% a comment containing endobj",
+        "<< /Length 3 >>\nstream\nabc\nendstream\n% endobj\nThe example ends here.",
+        "<< /Length 3 >>\nstream\nabc\nendstream\nendobj\nThe previous example has three bytes.",
+        "2 0 Reference is a phrase.\nendobj",
+        "[2 0 R is a reference]\nendobj",
+    ],
+)
+async def test_firecrawl_preserves_pdf_tutorials(field: str, encoded: bool, example: str) -> None:
+    article = "%PDF-1.7\n1 0 obj\n" + example
+    value = b64encode(article.encode("ascii")).decode("ascii") if encoded else article
+    page = {
+        "markdown": "Article",
+        "rawHtml": "<p>Article</p>",
+        "metadata": {"contentType": "text/html"},
+        field: value,
+    }
+    candidate = await _scrape({"success": True, "data": page})
+    assert candidate == URLFetchCandidate(
+        value if field == "rawHtml" else "<p>Article</p>",
+        value if field == "markdown" else "Article",
+    )
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize("encoded", [False, True], ids=["raw", "base64"])
+@pytest.mark.parametrize(
+    "operand",
+    [
+        "2 0 R",
+        "2 % intervening comment\n0 R",
+        "false",
+        "true",
+        "null",
+        "+17",
+        "-.25",
+        "12.",
+        "(literal % text with (nested) parentheses)",
+        "<CA FE 0>",
+        "/A#20Name",
+        "/endobj",
+        "/",
+        "/Name" + "x" * 128,
+        "<" + "AF" * 1100 + ">",
+        r"(percent % and escaped \(parenthesis\))",
+        "[1 0 R /Foo (abc)]",
+        "[1 2 3 4 5.5 true false null [] <<>>]",
+        "<< /Kids [1 0 R 2 0 R] /Info << /Hex <DEADBEEF> /Flag true >> >>",
+        "<< /Long <" + "1234567890" * 100 + "> >>",
+        "<< /Length 2 0 R >>\nstream\nabc\nendstream",
+        "<< /Length 5 >>\r\nstream\r\na%()b\r\nendstream",
+        "<<>>",
+        "<< /Sub << /Key (x) >> /Key [ /X /Y ] >>",
+        "<< /Key (percent % and /endobj) >>",
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Length 3 >>\nstream\nabc\nendstream",
+    ],
+)
+async def test_firecrawl_rejects_pdf_object_values(field: str, encoded: bool, operand: str) -> None:
+    document = "%PDF-1.7\n1 0 obj\n" + operand + "\nendobj\n%%EOF"
+    value = b64encode(document.encode("ascii")).decode("ascii") if encoded else document
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": {field: value}})
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize(
+    "media_type", ["Text/HTML; charset=UTF-8", "text/plain", "application/xhtml+xml"]
+)
+async def test_firecrawl_preserves_a_literal_header_on_a_text_page(
+    field: str, media_type: str
+) -> None:
+    page = {
+        "metadata": {"contentType": media_type},
+        "markdown": "Article",
+        "rawHtml": "<p>Article</p>",
+        field: "%PDF-1.7",
+    }
+    candidate = await _scrape({"success": True, "data": page})
+    assert candidate.raw_content == page["rawHtml"]
+    assert candidate.content == page["markdown"]
+    page[field] = "%PDF-1.7\n1 0 obj\ntrue\nendobj\n%%EOF"
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": page})
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize("encoded", [False, True], ids=["raw", "base64"])
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "endstream\nendobj\n%%EOF\x00\t\n",
+        "endstream\n%comment\nendobj\n%%EOF",
+        "endstream%comment\rendobj%other comment\r%%EOF\r\n\x00",
+        "endstream\x00endobj\x00%%EOF\x00",
+        "endstream\n%comment\nendobj",
+        "endstream\nendobj\nstartxref\n%comment\n42\n%%EOF\x00",
+    ],
+)
+async def test_firecrawl_pdf_stream_end_ignores_comments_and_whitespace(
+    field: str, encoded: bool, ending: str
+) -> None:
+    document = "%PDF-1.7\n1 0 obj\n<< /Length 3 >>\nstream\nabc\n" + ending
+    value = b64encode(document.encode("ascii")).decode("ascii") if encoded else document
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": {field: value}})
+
+
+async def test_firecrawl_trims_pdf_whitespace_around_encoded_stream() -> None:
+    document = b"%PDF-1.7\n1 0 obj\n<< /Length 3 >>\nstream\nabc\nendstream\nendobj\n%%EOF"
+    value = "\x00\t" + b64encode(document).decode("ascii") + "\n\x00"
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": {"markdown": value}})
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["fragment", "indexed"])
+@pytest.mark.parametrize("length", [4095, 4096, 4097])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_firecrawl_checks_long_unpadded_stream_ending(
+    indexed: bool, length: int, wrapped: bool
+) -> None:
+    start = f"%PDF-1.7\n1 0 obj\n<< /Length {length} >>\nstream\n".encode("ascii")
+    document = start + b"x" * length + b"\nendstream\nendobj\n"
+    if indexed:
+        offset = len(document)
+        document += b"xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 >>\n"
+        document += f"startxref\n{offset}\n".encode("ascii")
+    document += b"%%EOF"
+    encode = encodebytes if wrapped else b64encode
+    value = encode(document).decode("ascii").rstrip().rstrip("=")
+    page = {"markdown": "data:application/pdf;base64," + value}
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": page})
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize("encoded", [False, True], ids=["raw", "base64"])
+@pytest.mark.parametrize(
+    "opening",
+    [
+        pytest.param("%comment\n" * 128 + "1 0 obj", id="comment-block"),
+        pytest.param("%" + "a" * 6000 + "\r1 0 obj", id="long-comment"),
+        pytest.param("1\n0\r\nobj", id="split-object"),
+        pytest.param("1% number\n0\fobj", id="comment-between-tokens"),
+        pytest.param("1%\xe2\xe3\xcf\xd3 note\n0 obj", id="binary-comment-between-tokens"),
+        pytest.param("%note\r" * 256 + "1\x000\tobj", id="null-separator"),
+    ],
+)
+async def test_firecrawl_detects_first_pdf_object_after_comments(
+    field: str, encoded: bool, opening: str
+) -> None:
+    document = "%PDF-1.7\n" + opening + "\n<< /Type /Catalog >>\nendobj\n" + " " * 2048 + "%%EOF"
+    value = encodebytes(document.encode("latin-1")).decode("ascii") if encoded else document
+    page = {"markdown": "Article", "rawHtml": "<p>Article</p>", field: value}
+    with pytest.raises(ExecutionFailure, match="page body is empty"):
+        await _scrape({"success": True, "data": page})
+
+
+@pytest.mark.parametrize("field", ["markdown", "rawHtml"])
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "%PDF-1.4\n%%EOF",
+        "%PDF-1.7\r\n%comment\r\n1 0 obj\n<< /Type /Catalog >>\nendobj",
+        "%PDF-2.0\n%\xe2\xe3\xcf\xd3\n",
+        b64encode(b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj").decode("ascii"),
+        pytest.param(
+            encodebytes(
+                b"%PDF-1.7\n1 0 obj\n<< /Length 4096 >>\nstream\n"
+                + b"a" * 4096
+                + b"\nendstream\nendobj\n%%EOF"
+            ).decode("ascii"),
+            id="long-wrapped-base64",
+        ),
+        "JVBERi0xLjQKJSVFT0YK",
+        "\ufeff%PDF-1.7",
+        "DaTa:Application/PDF;BaSe64,JVBERi0xLjcK",
+        pytest.param(" " * 128 + "%PDF-1.7", id="long-leading-whitespace"),
+        pytest.param(
+            "data:application/pdf;name=" + "a" * 110 + ".pdf;base64,JVBERi0xLjcK",
+            id="long-data-uri-header",
+        ),
+    ],
+)
+@pytest.mark.parametrize("fields", [{}, {"parsers": ["pdf"]}])
+async def test_firecrawl_rejects_pdf_bytes_even_with_another_usable_field(
+    field: str, signature: str, fields: dict[str, object], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    page = {"markdown": "Article", "rawHtml": "<p>Article</p>", field: f" \n{signature}"}
+    with pytest.raises(ExecutionFailure, match="page body is empty") as caught:
+        await _scrape({"success": True, "data": page}, fields)
+    assert caught.value.diagnostics == {"semantic_result": "empty", "response_kind": "object"}
+    [diagnostic] = event_fields(caplog.records, "provider_response_diagnostic")
+    assert diagnostic["semantic_result"] == "empty"
+    assert signature not in repr(diagnostic)
+
+
+@pytest.mark.parametrize(
+    ("payload", "message", "semantic"),
+    [
+        ([], "response must be an object", "error"),
+        ({"success": True, "data": []}, "data must be an object", "error"),
+        ({"success": True, "data": {"markdown": []}}, "markdown must be a string", "error"),
+        ({"success": True, "data": {"rawHtml": "  "}}, "page body is empty", "empty"),
+        (
+            {
+                "success": True,
+                "data": {
+                    "metadata": {"contentType": " Application/PDF ; version=1.4"},
+                    "markdown": "PDF text",
+                },
+            },
+            "page body is empty",
+            "empty",
+        ),
+    ],
+)
+async def test_image_only_fetch_classifies_invalid_responses(
+    payload: object, message: str, semantic: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(ExecutionFailure, match=message):
+        await _scrape(payload, {"parsers": ["image"]})
+    [diagnostic] = event_fields(caplog.records, "provider_response_diagnostic")
+    assert diagnostic["semantic_result"] == semantic
 
 
 async def _invoke(adapter: FirecrawlAdapter, stage: str) -> object:

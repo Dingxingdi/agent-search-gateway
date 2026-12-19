@@ -88,7 +88,6 @@ def _assert_web_request(
             expected = {
                 "apikey": api_key,
                 "url": f"https://www.google.com/search?{urlencode({'q': _QUERY})}",
-                "mode": "auto",
                 "extract": "auto",
             }
             stage = "search"
@@ -96,11 +95,11 @@ def _assert_web_request(
             expected = {
                 "apikey": api_key,
                 "url": target,
-                "mode": "auto",
                 "response_type": "markdown",
             }
             stage = "fetch"
-        assert sorted(params.multi_items()) == sorted(expected.items())
+        assert params.multi_items() == list(expected.items())
+        assert request.url.query == urlencode(expected).encode("ascii")
         return stage
 
     assert provider == "decodo"

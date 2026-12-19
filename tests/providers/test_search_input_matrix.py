@@ -87,9 +87,11 @@ async def _check_web(
             reserve.assert_awaited_once()
 
     fields = expected if isinstance(expected, tuple) else (expected,)
+    by_path = {request.url.path: request for request in requests}
+    assert len(by_path) == len(requests) == len(branches)
     expected_hits: list[KeywordSearchHit] = []
-    for request, branch, changes in zip(requests, branches, fields, strict=True):
-        assert_request(request, branch, {**branch.baseline, **changes})
+    for branch, changes in zip(branches, fields, strict=True):
+        assert_request(by_path[branch.path], branch, {**branch.baseline, **changes})
         assert isinstance(branch.result, list)
         for hit in branch.result:
             assert isinstance(hit, KeywordSearchHit)
@@ -140,7 +142,7 @@ async def test_linkup_depth_override(
         (
             "open_websearch",
             {"engines": ["bing", "duckduckgo"]},
-            {"query": Q, "engines": ["bing", "duckduckgo"], "limit": 50},
+            {"query": Q, "engines": ["bing", "duckduckgo"]},
         ),
     ],
 )
@@ -209,7 +211,7 @@ async def test_youcom_preserves_input_on_keyless_fallback(mode: str, query: str,
             assert await provider.search(bound.query, effective_options=bound.options) == YOU_HITS
 
     paid, keyless = requests
-    expected = {"query": query, "count": 10}
+    expected: dict[str, object] = {"query": query}
     assert_request(paid, case, expected)
     assert_youcom_rpc(keyless, "you-search", expected)
 

@@ -69,7 +69,6 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 class DblpProvider:
     name = "dblp"
     search_policy = OperationPolicy(
-        defaults={"h": 10},
         protected=(("q",), ("jsonp",), *SEARCH_RESPONSE_CONTROLS),
         query_paths=((),),
     )

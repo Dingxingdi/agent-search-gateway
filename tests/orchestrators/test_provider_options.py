@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -162,18 +163,95 @@ async def test_invalid_last_target_prevents_first_provider_from_starting(tmp_pat
         assert calls == expected
 
 
-async def test_web_query_size_includes_every_member_endpoint_before_fanout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("member", [1, 0], ids=["fallback", "primary"])
+@pytest.mark.parametrize(
+    ("query", "fields"),
+    [
+        ("js%5Frender=false", {"mode": "auto"}),
+        ("premium_proxy=", {"mode": "auto"}),
+        ("mo%64e=%61uto", {"js_render": False}),
+        ("mode=auto", {"premium_proxy": False}),
+        ("mode=auto", {"mode": "auto"}),
+        ("js_render", {"js_render": True}),
+    ],
+)
+async def test_zenrows_fallback_manual_flag_conflicts_with_explicit_auto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    member: int,
+    query: str,
+    fields: dict[str, object],
+) -> None:
     calls: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.host)
+        return httpx.Response(200, json={"parsed": {"organic_results": []}})
+
+    members = _members("zenrows", api_key_env="KEY")
+    members[member]["api_url"] = f"https://zenrows-{member}.test?{query}"
+    web: dict[str, object] = {
+        "zenrows": {
+            "enable_search": True,
+            "enable_fetch": True,
+            "credential_strategy": "fill_first",
+            "credentials": members,
+        }
+    }
+    async with _runtime(tmp_path, respond, web=web) as runtime:
+        [provider] = runtime.web_search_providers
+        assert isinstance(provider, PooledWebProvider)
+        reserve = AsyncMock(wraps=provider._pool.try_reserve)
+        monkeypatch.setattr(provider._pool, "try_reserve", reserve)
+        search = runtime.search_orchestrator.search
+        with pytest.raises(InputFailure) as invalid:
+            await search(
+                SearchRequest(
+                    keywords=("query",),
+                    providers={"zenrows": (SearchEntry(), SearchEntry(extra_body=fields))},
+                ),
+                request_id="11111111",
+            )
+        assert invalid.value.code is ErrorCode.BAD_REQUEST
+        assert invalid.value.message == "Invalid provider options"
+        fetch = runtime.fetch_orchestrator.url_fetch
+        url = normalize_url("https://page.test/")
+        with pytest.raises(InputFailure) as fresh:
+            await fetch(str(url), options={"zenrows": fields})
+        assert fresh.value.code is ErrorCode.BAD_REQUEST
+        assert fresh.value.message == "Invalid provider options"
+        _assert_idle(runtime, tmp_path)
+        runtime.store.admit(url, "page")
+        runtime.store.accept_candidate(url, content="cached")
+        ready = runtime.store.mark_ready(url)
+        with pytest.raises(InputFailure) as cached:
+            await fetch(str(url), options={"zenrows": fields})
+        assert cached.value.code is ErrorCode.BAD_REQUEST
+        assert cached.value.message == "Invalid provider options"
+        assert runtime.store.get(url) is ready
+        assert await fetch(str(url)) == "cached"
+        assert not calls
+        reserve.assert_not_called()
+        await search(SearchRequest(keywords=("query",)), request_id="22222222")
+        assert calls == ["zenrows-0.test"]
+        reserve.assert_awaited_once()
+
+
+async def test_web_query_size_includes_every_member_endpoint_before_fanout(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "brave-1.test":
+            assert len(str(request.url).encode("ascii")) == 65_536
+            assert str(request.url) == full + fits
+        calls.append(request.url.host)
         return httpx.Response(200, json={"results": []})
 
     members = _members("brave", api_key_env="KEY")
-    members[1]["api_url"] = "https://brave-1.test/extra?tenant=xy"
+    members[1]["api_url"] = "https://brave-1.test/extra?tenant=xy&tenant="
     web = _web()
     web["brave"] = {"enable_search": True, "credentials": members}
-    full = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&q=%C3%A9&count=10&foo="
+    full = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&tenant=&q=%C3%A9&foo="
     fits = "x" * (65_536 - len(full))
     async with _runtime(tmp_path, respond, web=web) as runtime:
         search = runtime.search_orchestrator.search
@@ -254,7 +332,7 @@ async def test_paper_query_size_tracks_httpx_params_and_static_endpoints(
         return httpx.Response(200, json={"message": {"items": []}})
 
     members = _members("crossref", 1, contact_email_env="CONTACT")
-    params = "query=test&mailto=contact%40example.test&rows=10&sort=relevance&order=desc&foo="
+    params = "query=test&mailto=contact%40example.test&foo="
     if static_query:
         members[0]["api_url"] = "https://crossref-0.test?tenant=xy"
         params = "https://crossref-0.test/works?tenant=xy&" + params
@@ -291,18 +369,17 @@ async def test_paper_query_size_tracks_httpx_params_and_static_endpoints(
 
 
 async def test_arxiv_checks_compiled_size_and_preserves_compiler_failures(tmp_path: Path) -> None:
-    calls: list[str] = []
+    calls: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        calls.append(request.url.host)
+        calls.append(request)
+        if request.url.host == "arxiv-0.test":
+            return httpx.Response(200, text='<feed xmlns="http://www.w3.org/2005/Atom"/>')
         return httpx.Response(200, json={"data": []})
 
     papers = _papers()
     papers["arxiv"] = {"enabled": True, "credentials": _members("arxiv", 1)}
-    params = (
-        "search_query=%28ti%3Atest+OR+abs%3Atest%29"
-        "&max_results=10&sortBy=relevance&sortOrder=descending&foo="
-    )
+    params = "search_query=%28ti%3Atest+OR+abs%3Atest%29&foo="
     fields: dict[str, object] = {"foo": "x" * (65_537 - len(params))}
     async with _runtime(tmp_path, respond, papers=papers) as runtime:
         search = runtime.search_orchestrator.search
@@ -330,6 +407,19 @@ async def test_arxiv_checks_compiled_size_and_preserves_compiler_failures(tmp_pa
             )
         assert failed.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         assert calls == []
+        await search(
+            SearchRequest(
+                keywords=("test",),
+                providers={
+                    "academic:arxiv": (
+                        SearchEntry(extra_body={"foo": "x" * (65_536 - len(params))}),
+                    ),
+                },
+            ),
+            request_id="33333333",
+        )
+        [request] = calls
+        assert len(request.url.query) == 65_536
 
 
 async def test_web_options_preserve_selection_dedup_and_body(tmp_path: Path) -> None:
@@ -490,8 +580,6 @@ async def test_paper_options_apply_only_to_the_selected_source(tmp_path: Path) -
             ("query", "topic"),
             ("mailto", "contact@example.test"),
             ("rows", "7"),
-            ("sort", "relevance"),
-            ("order", "desc"),
         ]
         assert calls[1].url.params.multi_items() == calls[4].url.params.multi_items() == crossref
         assert Path(path).read_bytes() == Path(plain).read_bytes()
@@ -629,55 +717,152 @@ async def test_paper_search_retains_successful_sibling_on_rejection(
         assert attempts[3:] == attempts[1:3]
 
 
-async def test_valyu_overrides_do_not_cross_categories(tmp_path: Path) -> None:
+@asynccontextmanager
+async def _valyu_runtime(
+    home: Path,
+    respond: Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
+    *,
+    web: bool = True,
+    academic: bool = True,
+    fetch: bool = False,
+) -> AsyncIterator[Runtime]:
+    members = _members("web", 1, api_key_env="KEY")
+    if fetch:
+        members[0]["max_concurrency"] = 2
+    site = {"enable_search": web, "enable_fetch": fetch, "credentials": members}
+    papers = {"enabled": academic, "credentials": _members("papers", 1, api_key_env="KEY")}
+    async with _runtime(home, respond, web={"valyu": site}, papers={"valyu": papers}) as runtime:
+        yield runtime
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_valyu_overrides_do_not_cross_categories(tmp_path: Path, reverse: bool) -> None:
     calls: list[tuple[str, object]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         calls.append((request.url.host, json.loads(request.content)))
         return httpx.Response(200, json={"success": True, "results": []})
 
-    web = {"enable_search": True, "credentials": _members("web", 1, api_key_env="KEY")}
-    papers = {"enabled": True, "credentials": _members("papers", 1, api_key_env="KEY")}
-    async with _runtime(tmp_path, respond, web={"valyu": web}, papers={"valyu": papers}) as runtime:
+    selectors = [
+        ("web:valyu", (SearchEntry(extra_body={"max_num_results": 5}),)),
+        ("academic:valyu", (SearchEntry(extra_body={"response_length": 200}),)),
+    ]
+    expected = [
+        ("web-0.test", {"query": "query", "search_type": "web", "max_num_results": 5}),
+        (
+            "papers-0.test",
+            {
+                "query": "query",
+                "search_type": "proprietary",
+                "included_sources": ["academic"],
+                "response_length": 200,
+            },
+        ),
+    ]
+    if reverse:
+        selectors.reverse()
+        expected.reverse()
+    async with _valyu_runtime(tmp_path, respond) as runtime:
+        for index, (name, entries) in enumerate(selectors):
+            await runtime.search_orchestrator.search(
+                SearchRequest(keywords=("query",), providers={name: entries}),
+                request_id=f"{index + 1:08d}",
+            )
+        assert calls == expected
+
+
+@pytest.mark.parametrize("web,academic", [(True, False), (False, True), (True, True)])
+async def test_bare_valyu_reaches_enabled_routes(tmp_path: Path, web: bool, academic: bool) -> None:
+    calls: list[tuple[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, json.loads(request.content)))
+        return httpx.Response(200, json={"success": True, "results": []})
+
+    async with _valyu_runtime(tmp_path, respond, web=web, academic=academic) as runtime:
         await runtime.search_orchestrator.search(
             SearchRequest(
-                keywords=("query",),
-                providers={
-                    "web:valyu": (SearchEntry(extra_body={"max_num_results": 5}),),
-                },
+                keywords=("terms",),
+                question="question",
+                providers={"valyu": (SearchEntry(),)},
             ),
             request_id="11111111",
         )
-        await runtime.search_orchestrator.search(
-            SearchRequest(
-                keywords=("query",),
-                providers={
-                    "academic:valyu": (SearchEntry(extra_body={"response_length": 200}),),
-                },
-            ),
-            request_id="22222222",
-        )
-        assert calls == [
-            (
-                "web-0.test",
-                {
-                    "query": "query",
-                    "search_type": "web",
-                    "max_num_results": 5,
-                    "response_length": 1000,
-                },
-            ),
+    expected = []
+    if academic:
+        expected.append(
             (
                 "papers-0.test",
-                {
-                    "query": "query",
-                    "search_type": "proprietary",
-                    "included_sources": ["academic"],
-                    "max_num_results": 10,
-                    "response_length": 200,
-                },
-            ),
-        ]
+                {"query": "terms", "search_type": "proprietary", "included_sources": ["academic"]},
+            )
+        )
+    if web:
+        expected.append(("web-0.test", {"query": "terms", "search_type": "web"}))
+    assert sorted(calls) == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_concurrent_valyu_search_and_fetch(tmp_path: Path, reverse: bool) -> None:
+    target = "https://example.test/page"
+    barrier = asyncio.Barrier(3)
+    calls: list[tuple[str, str, object]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, request.url.path, json.loads(request.content)))
+        await barrier.wait()
+        results = []
+        if request.url.path == "/v1/contents":
+            results.append({"url": target, "status": "success", "content": "body"})
+        return httpx.Response(200, json={"success": True, "results": results})
+
+    selectors = [
+        ("web:valyu", (SearchEntry(extra_body={"response_length": 800}),)),
+        ("academic:valyu", (SearchEntry(extra_body={"max_num_results": 7}),)),
+    ]
+    if reverse:
+        selectors.reverse()
+    async with _valyu_runtime(tmp_path, respond, fetch=True) as runtime:
+        [fetch] = runtime.web_fetch_providers
+        assert isinstance(fetch, PooledWebProvider)
+        options = fetch.prepare_options("fetch", {"response_length": "long"})
+        async with asyncio.timeout(5):
+            _, result = await asyncio.gather(
+                runtime.search_orchestrator.search(
+                    SearchRequest(keywords=("terms",), providers=dict(selectors)),
+                    request_id="11111111",
+                ),
+                fetch.fetch(normalize_url(target), effective_options=options),
+            )
+        assert result.content == "body"
+    assert sorted(calls) == [
+        (
+            "papers-0.test",
+            "/v1/search",
+            {
+                "query": "terms",
+                "search_type": "proprietary",
+                "included_sources": ["academic"],
+                "max_num_results": 7,
+            },
+        ),
+        (
+            "web-0.test",
+            "/v1/contents",
+            {
+                "urls": [target],
+                "summary": False,
+                "screenshot": False,
+                "async": False,
+                "response_length": "long",
+            },
+        ),
+        (
+            "web-0.test",
+            "/v1/search",
+            {"query": "terms", "search_type": "web", "response_length": 800},
+        ),
+    ]
 
 
 async def test_concurrent_overrides_are_isolated_across_credential_fallback(tmp_path: Path) -> None:
@@ -794,7 +979,7 @@ async def test_fallback_size_rejects_the_whole_plan(tmp_path: Path, configured: 
 
     members = _members("brave", api_key_env="KEY")
     members[1]["api_url"] = "https://brave-1.test/extra?tenant=xy"
-    prefix = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&q=%C3%A9&count=10&foo="
+    prefix = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&q=%C3%A9&foo="
     fields: dict[str, object] = {"foo": "x" * (65_537 - len(prefix))}
     brave: dict[str, object] = {"enable_search": True, "credentials": members}
     if configured:

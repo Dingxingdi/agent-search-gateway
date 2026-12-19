@@ -8,6 +8,7 @@ import pytest
 from agent_search_gateway.config import (
     load_toml,
     resolve_academic_provider_config,
+    resolve_config,
     resolve_oa_resolver_config,
     resolve_web_provider_config,
 )
@@ -139,13 +140,13 @@ def test_no_policy_and_unregistered_disabled_web_providers() -> None:
 def test_academic_and_oa_keep_native_fields_out_of_credentials() -> None:
     academic = AcademicProviderRegistry()
     oa = OAResolverRegistry()
-    policy = OperationPolicy(defaults={"limit": 5}, protected=(("core",),))
+    policy = OperationPolicy(protected=(("core",),))
     academic.register(
         AcademicProviderRegistration("custom", object, operation_policies={"search": policy})
     )
     oa.register(OAResolverRegistration("custom", object, operation_policies={"resolve": policy}))
     base = {"enabled": True, "credentials": [{}]}
-    values = {"filter": ["private-marker"]}
+    values = {"limit": 5, "filter": ["private-marker"]}
     data = {
         "academic_providers": {"custom": {**base, "extra_body": {"search": values}}},
         "oa_resolvers": {"custom": {**base, "extra_body": {"resolve": values}}},
@@ -350,24 +351,91 @@ def test_validate_options_against_all_eligible_credential_transports() -> None:
     assert seen == ["paid", "guest"]
 
 
+_ZENROWS_CONFIG = """\
+[llm_providers.chat]
+protocol = "openai"
+api_endpoint = "chat_completions"
+credentials = [{{ api_url = "https://chat.test", api_key_env = "KEY" }}]
+[fetch_llm]
+providers = [{{ provider = "chat", model = "test" }}]
+[web_providers.zenrows]
+enable_search = true
+enable_fetch = true
+[[web_providers.zenrows.credentials]]
+api_url = "https://first.test"
+api_key_env = "KEY"
+[[web_providers.zenrows.credentials]]
+api_url = "https://second.test?tenant=private-marker&{query}"
+api_key_env = "KEY"
+[web_providers.zenrows.extra_body.{operation}]
+{fields}
+"""
+
+
+@pytest.mark.parametrize(
+    "query", ["mode=auto&js_render=", "premium_proxy&mo%64e=auto", "mode=bad&mode=auto", "mode"]
+)
+def test_zenrows_invalid_fixed_query_needs_no_native_fields(query: str) -> None:
+    source = _ZENROWS_CONFIG.format(query=query, operation="search", fields="")
+    with pytest.raises(ConfigFailure) as invalid:
+        resolve_config(tomllib.loads(source), build_default_registry(), {"KEY": "synthetic"})
+    assert invalid.value.message == (
+        "Invalid provider options at web_providers.zenrows.extra_body.search"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "path"),
+    [
+        (
+            '[web_providers.tavily.extra_body.search]\nquery = "private-marker"\n',
+            "web_providers.tavily.extra_body.search",
+        ),
+        *[
+            (
+                _ZENROWS_CONFIG.format(operation=operation, query=query, fields=fields),
+                f"web_providers.zenrows.extra_body.{operation}",
+            )
+            for operation in ("search", "fetch")
+            for query, fields in (
+                ("js%5Frender=false", 'mode = "auto"'),
+                ("mo%64e=auto", "premium_proxy = false"),
+                ("premium_proxy=", "premium_proxy = true"),
+            )
+        ],
+    ],
+    ids=[
+        "tavily",
+        "search-auto",
+        "search-manual",
+        "search-bound",
+        "fetch-auto",
+        "fetch-manual",
+        "fetch-bound",
+    ],
+)
 async def test_invalid_defaults_stop_doctor_and_start_before_assembly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, path: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     paths.config_file.parent.mkdir(parents=True, exist_ok=True)
-    paths.config_file.write_text(
-        '[web_providers.tavily.extra_body.search]\nquery = "private-marker"\n'
-    )
+    paths.config_file.write_text(source)
+    environ = {"KEY": "synthetic"}
+    with pytest.raises(ConfigFailure) as invalid:
+        resolve_config(tomllib.loads(source), build_default_registry(), environ)
+    assert invalid.value.message == f"Invalid provider options at {path}"
+    assert "private-marker" not in repr(invalid.value.__context__)
 
     def unexpected_build(*args: object, **kwargs: object) -> None:
         pytest.fail("Runtime assembly must not start")
 
     monkeypatch.setattr(Runtime, "build", unexpected_build)
-    doctor = await run_doctor(paths, environ={})
+    doctor = await run_doctor(paths, environ=environ)
     assert doctor.exit_code == 1
-    assert "web_providers.tavily.extra_body.search" in doctor.checks[0].message
+    assert path in doctor.checks[0].message
     assert "private-marker" not in repr(doctor)
     assert any("directory is creatable" in check.message for check in doctor.checks)
-    with pytest.raises(ConfigFailure, match="web_providers.tavily.extra_body.search"):
-        await ForegroundDaemon(paths, environ={}).start()
+    with pytest.raises(ConfigFailure) as startup:
+        await ForegroundDaemon(paths, environ=environ).start()
+    assert startup.value.message == invalid.value.message
     assert not paths.socket_file.exists()

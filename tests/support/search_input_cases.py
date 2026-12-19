@@ -192,10 +192,14 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def assert_request(
-    request: httpx.Request, case: OperationCase, expected: dict[str, object]
+    request: httpx.Request,
+    case: OperationCase,
+    expected: dict[str, object],
+    *,
+    origin: str = "https://api.example.test",
 ) -> None:
     assert request.method == case.method
-    assert request.url.copy_with(query=None) == "https://api.example.test" + case.path
+    assert request.url.copy_with(query=None) == origin + case.path
     for name, value in case.headers.items():
         assert request.headers.get_list(name) == [value]
     if not case.headers or "X-No-Cache" in case.headers:

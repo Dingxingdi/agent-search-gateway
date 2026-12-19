@@ -68,7 +68,7 @@ async def test_registration_binds_effective_settings_once_without_reserving() ->
             return []
 
     binder = Mock(wraps=choose)
-    policy = OperationPolicy(defaults={"settings": {"limit": 3, "question": False}})
+    policy = OperationPolicy()
     registration = WebProviderRegistration(
         "custom",
         ProviderCapabilities(True, False),
@@ -83,7 +83,7 @@ async def test_registration_binds_effective_settings_once_without_reserving() ->
     provider = PooledWebProvider(
         pool,
         policies=registration.operation_policies,
-        extra_body={"search": {"settings": {"size": 7}}},
+        extra_body={"search": {"settings": {"limit": 3, "question": False, "size": 7}}},
         bind_search=registration.bind_search,
     )
     inputs = SearchInputs("terms", "question?")
@@ -471,7 +471,10 @@ async def test_zhihu_branch_inputs_stay_out_of_native_options(
     assert bound.options.values == {"zhihu_search": {}, "global_search": {}}
     assert bound.options.branch_queries == (("zhihu_search", site), ("global_search", other))
     assert await provider.search(bound.query, effective_options=bound.options) == []
-    local, wide = http.requests
+    assert len(http.requests) == 2
+    by_path = {urlsplit(request.url).path: request for request in http.requests}
+    local = by_path["/api/v1/content/zhihu_search"]
+    wide = by_path["/api/v1/content/global_search"]
     assert parse_qsl(urlsplit(local.url).query) == [("Query", site)]
     assert parse_qsl(urlsplit(wide.url).query) == [("Query", other)]
     if site != other:
@@ -498,7 +501,10 @@ async def test_baidu_binds_one_query_for_web_and_agentic(
     bound = provider.prepare_search(inputs, entry)
     assert bound is not None
     assert await provider.search(bound.query, effective_options=bound.options) == []
-    web, agentic = http.requests
+    assert len(http.requests) == 2
+    by_path = {urlsplit(request.url).path: request for request in http.requests}
+    web = by_path["/v2/ai_search/web_search"]
+    agentic = by_path["/v2/ai_search/agentic_search"]
     assert isinstance(web.json_body, dict)
     assert web.json_body["messages"] == [{"role": "user", "content": expected}]
     assert web.json_body["edition"] == "lite"

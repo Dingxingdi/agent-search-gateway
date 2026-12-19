@@ -85,7 +85,6 @@ async def test_semantic_scholar_maps_graph_search_without_auth_when_omitted() ->
     assert request.headers is None
     assert request.params == {
         "query": "transformers",
-        "limit": 10,
         "fields": (
             "title,abstract,citationCount,authors,url,publicationDate,"
             "externalIds,fieldsOfStudy,openAccessPdf"

@@ -177,7 +177,6 @@ def _validate_transport(fields: NativeOptions, kind: str) -> None:
 
 class YouComAdapter:
     search_policy = OperationPolicy(
-        defaults={"count": 10},
         protected=(("query",), ("queries",), ("q",), *_CONTROLS),
         validate_transport=_validate_transport,
     )

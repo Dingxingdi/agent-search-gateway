@@ -719,7 +719,7 @@ async def test_new_web_retryable_http_status_recovers_with_shared_budget(
     assert _new_web_events(caplog, "http_retrying")[0]["category"] == "status"
     if provider == "open_websearch" and stage == "search":
         assert [json.loads(request.content) for request in requests] == [
-            {"query": _NEW_WEB_QUERY, "engines": ["bing", "duckduckgo", "bing"], "limit": 50}
+            {"query": _NEW_WEB_QUERY, "engines": ["bing", "duckduckgo", "bing"]}
         ] * 2
     _assert_new_web_safe(caplog)
 
@@ -1091,7 +1091,7 @@ async def _youcom_mcp_http(
         }
         call = json.loads(request.content)
         tool, arguments = (
-            ("you-search", {"query": "PRIVATE_QUERY", "count": 10})
+            ("you-search", {"query": "PRIVATE_QUERY"})
             if stage == "search"
             else ("you-extract", {"url": _MCP_URL})
         )

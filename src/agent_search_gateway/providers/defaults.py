@@ -142,6 +142,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ZenRowsAdapter,
             frozenset({"api_url"}),
+            transport_kind=ZenRowsAdapter.transport_kind,
             operation_policies={
                 "search": ZenRowsAdapter.search_policy,
                 "fetch": ZenRowsAdapter.fetch_policy,

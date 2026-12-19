@@ -85,7 +85,7 @@ class _Evidence:
         if (
             request.method != "POST"
             or str(request.url) != f"{_BASE}/v1/web-search"
-            or json.loads(request.content) != {"query": _QUERIES[self.queries - 1], "count": 10}
+            or json.loads(request.content) != {"query": _QUERIES[self.queries - 1]}
         ):
             self.category = "unexpected_request"
             raise ValueError("unexpected request")

@@ -210,8 +210,6 @@ async def test_default_search_preserves_configured_order_and_partial_success(
         assert by_endpoint[_PEER_SEARCH] == {
             "query": _QUERY,
             "sources": ["web"],
-            "limit": 10,
-            "highlights": True,
         }
         successful = [name for name in web if name != failure]
         first_abstract = "DeepSeek shared" if successful[0] == "deepseek" else "Peer shared"
@@ -897,8 +895,6 @@ async def test_selection_overlong_query_leaves_enabled_peer_usable(
         assert json.loads(calls[0].content) == {
             "query": query,
             "sources": ["web"],
-            "limit": 10,
-            "highlights": True,
         }
         assert _record(runtime) == URLRecord(normalize_url(_TARGET), abstract="Peer abstract")
 
@@ -1105,7 +1101,7 @@ async def test_fetch_provider_fallback_keeps_url_retryable_until_peer_succeeds(
         web_calls = [request for request in calls if str(request.url) != _CHAT]
         assert [json.loads(request.content) for request in web_calls] == [
             {"url": _TARGET},
-            {"url": _TARGET, "formats": ["markdown"], "parsers": []},
+            {"url": _TARGET},
         ]
         assert _chat_models(calls) == (["judge"] if rejected else []) + ["judge", "safety"]
         assert _record(runtime) == URLRecord(
@@ -1149,7 +1145,7 @@ async def test_fetch_execution_exhaustion_preserves_need_fetch_for_retry(
         assert _routes(calls) == [("POST", _FETCH), ("POST", _PEER_FETCH)] * 2
         assert [json.loads(request.content) for request in calls] == [
             {"url": _TARGET},
-            {"url": _TARGET, "formats": ["markdown"], "parsers": []},
+            {"url": _TARGET},
         ] * 2
         assert _chat_models(calls) == []
         assert _record(runtime) == URLRecord(normalize_url(_TARGET))
@@ -1200,11 +1196,7 @@ async def test_fetch_semantic_exhaustion_caches_unavailable(
             expected_routes.append(("POST", _CHAT))
         assert _routes(calls) == expected_routes
         assert json.loads(calls[0].content) == {"url": _TARGET}
-        assert json.loads(calls[2].content) == {
-            "url": _TARGET,
-            "formats": ["markdown"],
-            "parsers": [],
-        }
+        assert json.loads(calls[2].content) == {"url": _TARGET}
         assert _chat_models(calls) == ["judge"] * (2 if peer_rejected else 1)
         assert _user_prompt(calls[1]) == f"Candidate content:\n{rejected_body}"
         if peer_rejected:

@@ -67,7 +67,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 class LangSearchAdapter:
     search_policy = OperationPolicy(
-        defaults={"count": 10},
         protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS),
     )
 

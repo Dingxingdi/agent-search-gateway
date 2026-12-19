@@ -58,7 +58,6 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 
 class ValyuAdapter:
     search_policy = OperationPolicy(
-        defaults={"max_num_results": 10, "response_length": 1000},
         protected=(
             ("query",),
             ("queries",),
@@ -70,7 +69,6 @@ class ValyuAdapter:
         ),
     )
     fetch_policy = OperationPolicy(
-        defaults={"extract_effort": "normal", "response_length": "short"},
         protected=(
             ("urls",),
             ("url",),

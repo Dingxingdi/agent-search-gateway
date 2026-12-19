@@ -371,8 +371,6 @@ async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> No
                 assert request.url.params.multi_items() == [
                     ("query", "retrieval"),
                     ("rows", "3"),
-                    ("sort", "relevance"),
-                    ("order", "desc"),
                     ("filter", "type:journal-article"),
                 ]
             calls.clear()
@@ -1296,6 +1294,30 @@ async def test_overlapping_cli_and_mcp_preserve_native_entries_across_retries(
     [summary] = [f for name, f in events if name == "provider_candidates_summary" and f["received"]]
     assert summary["accepted"] == summary["rejected"] == 1
     assert summary["rejection_counts"] == {"empty_abstract": 1}
+
+
+async def test_configured_extension_keeps_only_its_own_search_previews_private(
+    mcp_home: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    monkeypatch.setattr(caplog.handler, "formatter", KeyValueFormatter(SecretRedactor([])))
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[])
+
+    with gateway_events() as trace:
+        async with extension_gateway(mcp_home, respond), http_frontend(mcp_home) as client:
+            for alias in ("ochre", "first"):
+                request = {"question": "visible-follow-up", "providers": {f"web:{alias}": [{}]}}
+                assert _text(await client.call_tool("search", request)) == ""
+
+    private, public = [fields for _, name, fields in trace if name == "upstream_body_preview"]
+    assert private["request_body_preview"] is None
+    assert private["response_body_preview"] is None
+    assert "visible-follow-up" in str(public["request_body_preview"])
+    assert public["response_body_preview"] is not None
 
 
 async def test_private_reflection_stays_out_of_socket_and_mcp_errors(mcp_home: Path) -> None:

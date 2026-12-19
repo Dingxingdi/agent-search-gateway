@@ -30,7 +30,7 @@ async def test_anysearch_adapter_maps_unified_search_json_as_search_only_provide
     request = executor.requests[0]
     assert request.url == "https://any.example.test/v1/search"
     assert request.headers == {"Authorization": "Bearer x"}
-    assert request.json_body == {"query": "query", "format": "json", "max_results": 10}
+    assert request.json_body == {"query": "query", "format": "json"}
     assert not hasattr(adapter, "fetch")
 
     malformed = AnySearchAdapter(

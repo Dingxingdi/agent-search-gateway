@@ -1,6 +1,7 @@
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import fields
 from datetime import date, datetime, time
 
 import pytest
@@ -8,8 +9,10 @@ import pytest
 from agent_search_gateway.provider_options import (
     OperationPolicy,
     OptionError,
+    PreparedOptions,
     compose_parameters,
     normalize_options,
+    prepare_options,
     resolve_options,
     strict_json_loads,
     validate_native,
@@ -17,6 +20,26 @@ from agent_search_gateway.provider_options import (
     validate_query_scalars,
     validate_targets,
 )
+
+
+def test_operation_policy_has_constraints_without_a_value_layer() -> None:
+    names = {field.name for field in fields(OperationPolicy)}
+    assert "defaults" not in names
+    assert "required_defaults" in names
+
+    policy = OperationPolicy()
+    assert prepare_options(policy, {}, {}) == PreparedOptions({}, False)
+    for prepared in (
+        prepare_options(policy, {"flag": False}, {}),
+        prepare_options(policy, {}, {"flag": False}),
+    ):
+        assert prepared.values["flag"] is False
+        assert prepared.private is True
+
+    required = OperationPolicy(required_defaults=("flag",))
+    with pytest.raises(OptionError, match="Missing required provider default"):
+        prepare_options(required, {}, {"flag": False})
+    assert prepare_options(required, {"flag": False}, {}) == PreparedOptions({"flag": False}, True)
 
 
 def test_query_scalars_must_fit_the_encoded_httpx_query_limit() -> None:
@@ -119,8 +142,8 @@ def test_target_check_allows_partial_overrides_without_changing_selection() -> N
 
 
 def test_nested_override_retains_sibling_and_replaces_array() -> None:
-    policy = OperationPolicy(defaults={"tuning": {"age": 600, "labels": ["default"]}})
-    configured = {"tuning": {"age": 3600}}
+    policy = OperationPolicy()
+    configured = {"tuning": {"age": 3600, "labels": ["default"]}}
     override: dict[str, object] = {"tuning": {"labels": []}}
 
     for _ in range(2):
@@ -135,20 +158,30 @@ def test_nested_override_retains_sibling_and_replaces_array() -> None:
 
 
 def test_empty_and_omitted_objects_preserve_siblings() -> None:
-    policy = OperationPolicy(defaults={"tuning": {"age": 600}})
-    assert resolve_options(policy, {}, {}) == {"tuning": {"age": 600}}
+    policy = OperationPolicy()
+    configured = {"tuning": {"age": 600}}
+    assert resolve_options(policy, {}, {}) == {}
+    assert resolve_options(policy, configured, {}) == configured
     assert resolve_options(policy, {"tuning": {"age": 700}}, {"tuning": {}}) == {
         "tuning": {"age": 700}
     }
-    assert resolve_options(policy, {}, {"extra": {}}) == {"tuning": {"age": 600}, "extra": {}}
+    assert resolve_options(policy, configured, {"extra": {}}) == {**configured, "extra": {}}
     assert resolve_options(OperationPolicy(), {}, {"tuning": {"age": 800}}) == {
         "tuning": {"age": 800}
     }
 
 
 def test_value_replacements_preserve_types_and_literal_null() -> None:
-    policy = OperationPolicy(defaults={"switch": False, "items": [{"id": 42}, {"id": 2}]})
-    source = {"switch": {"key": 1}, "count": False, "remove": {"child": "original"}}
+    policy = OperationPolicy()
+    source = {
+        "switch": {"key": 1},
+        "count": False,
+        "remove": {"child": "original"},
+        "items": [{"id": 42}, {"id": 2}],
+    }
+    assert resolve_options(policy, {"switch": False}, {"switch": {"key": 1}}) == {
+        "switch": {"key": 1}
+    }
     updates = {"count": 0, "active": False, "note": "", "remove": None, "items": [{"id": 3}]}
     result = resolve_options(policy, source, updates)
     assert result == {
@@ -166,8 +199,8 @@ def test_value_replacements_preserve_types_and_literal_null() -> None:
 
 def test_concurrent_resolutions_own_each_nested_container() -> None:
     shared: list[dict[str, list[str]]] = [{"items": []}]
-    policy = OperationPolicy(defaults={"default": shared})
-    configured = {"configured": shared}
+    policy = OperationPolicy()
+    configured = {"other": shared, "configured": shared}
     override = {"override": shared}
 
     def prepare(label: str) -> dict[str, object]:
@@ -182,7 +215,7 @@ def test_concurrent_resolutions_own_each_nested_container() -> None:
     assert shared == [{"items": []}]
     for label, result in (("first", first), ("second", second)):
         assert result == {
-            "default": [{"items": [f"{label}-default"]}],
+            "other": [{"items": [f"{label}-other"]}],
             "configured": [{"items": [f"{label}-configured"]}],
             "override": [{"items": [f"{label}-override"]}],
         }
@@ -235,19 +268,23 @@ def test_protection_preserves_spelling_and_allows_only_unrelated_paths() -> None
         resolve_options(dotted, {}, fields)
 
 
-def test_policy_additions_are_rechecked_without_leaking_conditional_defaults() -> None:
-    def add_limit(fields: dict[str, object]) -> None:
-        if fields.get("enabled_feature"):
-            fields.setdefault("limit", 50)
+def test_validator_sees_independent_configured_and_effective_fields() -> None:
+    seen: list[dict[str, object]] = []
 
-    policy = OperationPolicy(validate=add_limit)
+    def validate(fields: dict[str, object]) -> None:
+        if type(fields["enabled_feature"]) is not bool:
+            raise OptionError("Expected a boolean")
+        seen.append(fields)
+
+    policy = OperationPolicy(validate=validate)
     configured = {"enabled_feature": True}
-    assert resolve_options(policy, configured, {}) == {"enabled_feature": True, "limit": 50}
-    assert resolve_options(policy, configured, {"enabled_feature": False}) == {
-        "enabled_feature": False
-    }
+    override = {"enabled_feature": False}
+    assert resolve_options(policy, configured, override) == override
+    assert seen == [{"enabled_feature": True}, {"enabled_feature": False}]
     assert configured == {"enabled_feature": True}
 
+
+def test_validator_mutations_are_rechecked() -> None:
     def invalid(fields: dict[str, object]) -> None:
         fields["nested"] = {"key": float("inf")}
 

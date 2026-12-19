@@ -53,7 +53,7 @@ async def test_context_dev_search_posts_metadata_only_request(base: str) -> None
     )
     assert request.headers == {"Authorization": "Bearer PRIVATE_AUTH"}
     assert request.params is None
-    assert request.json_body == {"query": query, "numResults": 10}
+    assert request.json_body == {"query": query}
     assert "markdownOptions" not in request.json_body
     assert "highlightsOptions" not in request.json_body
     assert hits == [
@@ -78,7 +78,7 @@ async def test_context_dev_search_passes_boundary_query_unchanged(size: int) -> 
     query = "雪" * size
     assert await _adapter(executor).search(query) == []
     [request] = executor.requests
-    assert request.json_body == {"query": query, "numResults": 10}
+    assert request.json_body == {"query": query}
 
 
 @pytest.mark.parametrize("payload", [[], {}, {"results": None}, {"results": {}}])
@@ -259,7 +259,6 @@ async def test_context_dev_fetch_requires_markdown_success() -> None:
     assert request.json_body == {
         "url": str(_TARGET),
         "formats": {"markdown": True},
-        "sharedParams": {"mainContentOnly": True},
     }
     markdown = "# Guide\n\n  Context example.\n"
     assert candidate == URLFetchCandidate(raw_content=markdown, content=markdown)

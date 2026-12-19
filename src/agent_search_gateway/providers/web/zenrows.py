@@ -2,12 +2,14 @@
 
 import logging
 from collections.abc import Mapping
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode
 
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...provider_options import (
+    NativeOptions,
     OperationPolicy,
+    OptionError,
     PreparedOptions,
     compose_parameters,
     prepare_options,
@@ -60,11 +62,44 @@ def _search_results(payload: object, provider: str) -> list[object]:
     return require_list(parsed.get("organic_results"), provider, "search", "parsed.organic_results")
 
 
+_MANUAL_KEYS = frozenset({"js_render", "premium_proxy"})
+
+
+def _validate_mode(fields: NativeOptions) -> None:
+    if "mode" not in fields:
+        return
+    if fields["mode"] != "auto":
+        raise OptionError("Invalid ZenRows mode")
+    if not _MANUAL_KEYS.isdisjoint(fields):
+        raise OptionError("ZenRows auto mode conflicts with manual settings")
+
+
+def _endpoint_settings(api_url: str) -> tuple[str, set[str]]:
+    # Keep repeated pairs for validation only. The wire URL retains the original query.
+    query = api_url.partition("#")[0].partition("?")[2]
+    pairs = parse_qsl(query, keep_blank_values=True)
+    keys = {key for key, _ in pairs}
+    manual = not _MANUAL_KEYS.isdisjoint(keys)
+    if "mode" in keys:
+        if manual or any(value != "auto" for key, value in pairs if key == "mode"):
+            return "incompatible", keys
+        return "automatic", keys
+    return ("manual" if manual else "plain"), keys
+
+
+def _validate_transport(fields: NativeOptions, kind: str) -> None:
+    if (
+        kind == "incompatible"
+        or (kind == "automatic" and not _MANUAL_KEYS.isdisjoint(fields))
+        or (kind == "manual" and "mode" in fields)
+    ):
+        raise OptionError("Incompatible ZenRows endpoint settings")
+
+
 class ZenRowsAdapter:
     search_policy = OperationPolicy(
         protected=(
             ("apikey",),
-            ("mode",),
             ("extract",),
             ("autoparse",),
             ("css_extractor",),
@@ -77,8 +112,19 @@ class ZenRowsAdapter:
             *PROXY_CONTROLS,
         ),
         query_paths=((),),
+        validate=_validate_mode,
+        validate_transport=_validate_transport,
     )
     fetch_policy = search_policy
+
+    @staticmethod
+    def transport_kind(options: Mapping[str, object], has_api_key: bool) -> str:
+        # Configuration can omit the endpoint. Only an explicit URL binds query keys.
+        api_url = options.get("api_url")
+        if not isinstance(api_url, str):
+            return "plain"
+        kind, _ = _endpoint_settings(api_url.strip())
+        return kind
 
     def __init__(
         self,
@@ -178,6 +224,12 @@ class ZenRowsAdapter:
         validate_encoded_query(self._request_url(operation, target, options))
 
     def _request_url(self, operation: str, target: str, options: PreparedOptions) -> str:
+        if "?" in self._api_url:
+            kind, keys = _endpoint_settings(self._api_url)
+            if not keys.isdisjoint(options.values):
+                raise OptionError("Protected provider option")
+            _validate_transport(options.values, kind)
+
         if operation == "search":
             url = f"https://www.google.com/search?{urlencode({'q': target})}"
             output = {"extract": "auto"}
@@ -185,7 +237,7 @@ class ZenRowsAdapter:
             url = target
             output = {"response_type": "markdown"}
         parameters = compose_parameters(
-            {"apikey": self._secret.reveal(), "url": url, "mode": "auto", **output},
+            {"apikey": self._secret.reveal(), "url": url, **output},
             options.values,
         )
         return query_url(endpoint(self._api_url, "/v1/"), parameters)

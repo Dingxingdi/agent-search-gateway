@@ -46,12 +46,7 @@ async def test_crossref_maps_metadata_and_never_invents_missing_date() -> None:
     request = executor.requests[0]
     assert request.method == "GET"
     assert request.url == "https://api.crossref.org/works"
-    assert request.params == {
-        "query": "metadata",
-        "rows": 10,
-        "sort": "relevance",
-        "order": "desc",
-    }
+    assert request.params == {"query": "metadata"}
 
 
 def test_crossref_date_defaults_boolean_month_and_day() -> None:
@@ -71,9 +66,6 @@ async def test_crossref_optional_contact_adds_mailto_only_when_configured() -> N
     await provider.search("query")
     assert executor.requests[0].params == {
         "query": "query",
-        "rows": 10,
-        "sort": "relevance",
-        "order": "desc",
         "mailto": "[REDACTED_SECRET]",
     }
 

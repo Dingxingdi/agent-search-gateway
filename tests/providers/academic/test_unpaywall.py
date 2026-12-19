@@ -39,6 +39,24 @@ def test_disabled_unpaywall_validates_resolve_defaults(key: str, value: object) 
     assert "private-marker" not in repr(exc.value)
 
 
+@pytest.mark.parametrize("key", ["doi", "email", "contact_email", "tenant"])
+def test_enabled_resolve_options_cannot_override_member_identity_or_query(key: str) -> None:
+    resolver = {
+        "enabled": True,
+        "credentials": [
+            {"contact_email_env": "FIRST"},
+            {"contact_email_env": "SECOND", "api_url": "https://oa.test/v2?ten%61nt=bound"},
+        ],
+        "extra_body": {"resolve": {key: "override"}},
+    }
+    with pytest.raises(ConfigFailure, match=r"oa_resolvers\.unpaywall\.extra_body\.resolve"):
+        resolve_oa_resolver_config(
+            {"oa_resolvers": {"unpaywall": resolver}},
+            build_default_oa_resolver_registry(),
+            {"FIRST": "first@example.test", "SECOND": "second@example.test"},
+        )
+
+
 @pytest.mark.parametrize("static_query", [False, True])
 def test_resolve_defaults_fit_each_credential_query(static_query: bool) -> None:
     endpoint = "https://oa.test/v2"

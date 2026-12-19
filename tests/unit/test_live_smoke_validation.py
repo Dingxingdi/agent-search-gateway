@@ -129,7 +129,7 @@ async def test_youcom_mcp_smoke_uses_search_url_for_extract(
 
     assert await web_smoke._run_youcom_mcp("PRIVATE_QUERY", httpx.MockTransport(respond))
     assert calls == [
-        ("you-search", {"query": "PRIVATE_QUERY", "count": 10}),
+        ("you-search", {"query": "PRIVATE_QUERY"}),
         ("you-extract", {"url": target}),
     ]
     captured = capsys.readouterr()

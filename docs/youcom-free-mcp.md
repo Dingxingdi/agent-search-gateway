@@ -33,13 +33,17 @@ request.
 
 Use the exact complete URL `https://api.you.com/mcp/free`. The adapter sends MCP
 tool calls to that endpoint without appending REST Search or Fetch paths.
-Search calls `you-search`; Fetch calls `you-extract` with only the target URL.
+With this sample, `you-search` receives the query without a `count` and
+`you-extract` receives only the target URL. Leave Fetch options empty for
+the free tool. The gateway forwards supplied native fields as tool arguments,
+so fields intended for REST can fail on MCP in a mixed pool. See the
+[provider request migration](../README.md#migrating-provider-request-options).
 The provider name remains `youcom`. No mode option, SDK installation, or MCP
 service deployment is needed.
 
-After updating an existing configuration, restart the gateway. Restarting clears
-in-memory URL admission and prepared content, so search again before using
-`fetch`.
+After editing, run `asg doctor` and restart the gateway. Restarting clears
+in-memory URL admission and prepared content. You can still `fetch` a known
+HTTP(S) URL directly.
 
 ## Existing REST behavior and quota
 

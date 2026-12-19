@@ -89,6 +89,7 @@ async def test_incomplete_defaults_prevent_startup(
     write_valid_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(settings + "\n")
+    original = paths.config_file.read_bytes()
     build = AsyncMock(side_effect=AssertionError("unexpected provider construction"))
     monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
     environ = {environment_name(): "fixture"}
@@ -101,10 +102,21 @@ async def test_incomplete_defaults_prevent_startup(
     build.assert_not_awaited()
     assert not daemon.ready.is_set()
     assert not paths.socket_file.exists()
-    report = await run_doctor(paths, environ=environ)
+    assert paths.config_file.read_bytes() == original
+
+    def probe(directory: Path) -> DoctorCheck:
+        return DoctorCheck(DoctorStatus.FAIL, f"synthetic directory failure: {directory}")
+
+    report = await run_doctor(paths, environ=environ, directory_probe=probe)
     assert report.exit_code == 1
+    assert report.checks[0].status is DoctorStatus.FAIL
     assert path in report.checks[0].message
     assert "private-marker" not in repr(report)
+    assert report.checks[1:] == tuple(
+        probe(directory)
+        for directory in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
+    assert paths.config_file.read_bytes() == original
 
 
 @pytest.mark.parametrize("migration", MIGRATIONS, ids=lambda row: row.legacy)

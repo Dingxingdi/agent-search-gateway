@@ -13,6 +13,7 @@ from agent_search_gateway.observability import (
     SecretRedactor,
     SecretValue,
 )
+from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.response import ResponseContext
@@ -20,6 +21,41 @@ from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize(
+    ("query", "fields"),
+    [
+        ("js_render=", {"mode": "auto"}),
+        ("mo%64e=auto", {"premium_proxy": False}),
+        ("mode=auto&js_render=false", {}),
+        ("premium_proxy&mode=auto", {}),
+        ("mode=", {}),
+        ("mode=private-marker&mode=auto", {}),
+        ("ten%61nt=", {"tenant": "private-marker"}),
+    ],
+)
+async def test_zenrows_direct_request_checks_fixed_query(
+    stage: str, query: str, fields: dict[str, object]
+) -> None:
+    executor = RecordingHttpExecutor(
+        json_responses=[{"parsed": {"organic_results": []}}], text_responses=["article"]
+    )
+    adapter = ZenRowsAdapter(
+        name="zenrows",
+        api_url=f"https://zenrows.test?{query}",
+        secret=SecretValue("secret"),
+        http_executor=executor,
+    )
+    options = prepare_options(adapter.search_policy, {}, fields)
+    with pytest.raises(OptionError) as error:
+        if stage == "search":
+            await adapter.search("topic", effective_options=options)
+        else:
+            await adapter.fetch(normalize_url("https://page.test"), effective_options=options)
+    assert "private-marker" not in str(error.value)
+    assert not executor.requests
 
 
 @pytest.mark.parametrize("api_url", ["https://api.zenrows.test", "https://api.zenrows.test/"])
@@ -72,9 +108,8 @@ async def test_zenrows_search_uses_native_extract(api_url: str, query: str) -> N
     outer = urlparse(request.url)
     assert outer._replace(query="").geturl() == "https://api.zenrows.test/v1/"
     params = parse_qs(outer.query, keep_blank_values=True)
-    assert set(params) == {"apikey", "url", "mode", "extract"}
+    assert set(params) == {"apikey", "url", "extract"}
     assert params["apikey"] == ["secret"]
-    assert params["mode"] == ["auto"]
     assert params["extract"] == ["auto"]
     (google_url,) = params["url"]
     google = urlparse(google_url)
@@ -116,7 +151,6 @@ async def test_zenrows_fetch_uses_native_markdown(api_url: str, raw_url: str) ->
         {
             "apikey": ["secret"],
             "url": [str(target)],
-            "mode": ["auto"],
             "response_type": ["markdown"],
         },
     )

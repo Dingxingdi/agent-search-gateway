@@ -56,14 +56,8 @@ async def test_baiduqianfan_search_posts_both_official_payloads() -> None:
         f"https://qianfan.baidubce.com{_WEB}": {
             "messages": [{"role": "user", "content": query}],
             "search_source": "baidu_search_v2",
-            "edition": "standard",
-            "resource_type_filter": [
-                {"type": "web", "top_k": 20},
-                {"type": "image", "top_k": 10},
-                {"type": "video", "top_k": 10},
-            ],
         },
-        f"https://qianfan.baidubce.com{_AGENTIC}": {"query": query, "count": 10},
+        f"https://qianfan.baidubce.com{_AGENTIC}": {"query": query},
     }
     assert hits == [
         KeywordSearchHit("https://example.test/web", "Web title", "Web snippet"),
@@ -107,7 +101,7 @@ async def test_baiduqianfan_preserves_query_text() -> None:
     web = bodies["web_search"]
     assert isinstance(web, dict)
     assert web["messages"] == [{"role": "user", "content": query}]
-    assert bodies["agentic_search"] == {"query": query, "count": 10}
+    assert bodies["agentic_search"] == {"query": query}
 
 
 async def test_baiduqianfan_maps_web_search_url_bearing_results() -> None:

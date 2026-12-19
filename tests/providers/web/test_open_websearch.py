@@ -48,7 +48,7 @@ def _search_options(**fields: object) -> PreparedOptions:
     return prepare_options(OpenWebSearchAdapter.search_policy, {}, fields)
 
 
-async def test_search_sends_engines_with_default_limit() -> None:
+async def test_search_sends_engines_without_implicit_limit() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
     adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
     options = _search_options(engines=["bing", "duckduckgo"])
@@ -57,7 +57,6 @@ async def test_search_sends_engines_with_default_limit() -> None:
     assert http.requests[0].json_body == {
         "query": "query",
         "engines": ["bing", "duckduckgo"],
-        "limit": 50,
     }
 
 
@@ -76,7 +75,7 @@ async def test_search_preserves_opaque_engine_names_order_and_duplicates() -> No
     http = RecordingJsonExecutor([_fixture("search_success.json")])
     adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
     await adapter.search("query", effective_options=_search_options(engines=engines))
-    assert http.requests[0].json_body == {"query": "query", "engines": engines, "limit": 50}
+    assert http.requests[0].json_body == {"query": "query", "engines": engines}
 
 
 async def test_search_sends_limit_alone_without_adding_engines() -> None:
@@ -97,7 +96,6 @@ async def test_engines_snapshot_ignores_later_input_mutation() -> None:
     assert http.requests[0].json_body == {
         "query": "query",
         "engines": ["bing", "duckduckgo"],
-        "limit": 50,
     }
 
 
@@ -116,7 +114,6 @@ async def test_search_builds_a_fresh_engines_list_each_time() -> None:
     assert http.requests[1].json_body == {
         "query": "second",
         "engines": ["bing", "duckduckgo"],
-        "limit": 50,
     }
 
 
@@ -474,8 +471,8 @@ async def test_search_leaves_non_200_error_to_http_executor() -> None:
         assert await adapter.search("query", effective_options=options) == []
     assert len(calls) == 2
     assert [json.loads(request.content) for request in calls] == [
-        {"query": "query", "engines": ["bing", "duckduckgo"], "limit": 50},
-        {"query": "query", "engines": ["bing", "duckduckgo"], "limit": 50},
+        {"query": "query", "engines": ["bing", "duckduckgo"]},
+        {"query": "query", "engines": ["bing", "duckduckgo"]},
     ]
 
 
@@ -505,7 +502,7 @@ async def test_fetch_omits_search_options_when_engines_are_configured() -> None:
         api_url="https://daemon.example.test/base/",
         http_executor=http,
     )
-    options = _search_options(engines=["bing", "duckduckgo"])
+    options = _search_options(engines=["bing", "duckduckgo"], limit=50)
     await adapter.search("query", effective_options=options)
     target = normalize_url("https://example.com/page")
     await adapter.fetch(target)

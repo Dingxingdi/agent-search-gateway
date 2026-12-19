@@ -58,7 +58,6 @@ class LinkupAdapter:
         protected=(("q",), ("query",), ("queries",), ("outputType",), *OUT_OF_BAND_ACTIONS),
     )
     fetch_policy = OperationPolicy(
-        defaults={"extractImages": False},
         protected=(("url",), ("urls",), ("includeRawContent",), *OUT_OF_BAND_ACTIONS),
     )
 

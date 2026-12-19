@@ -17,9 +17,8 @@ _MAX_QUERY_BYTES = 65_536
 
 @dataclass(frozen=True)
 class OperationPolicy:
-    """Native defaults and constraints for one adapter operation."""
+    """Constraints on native fields for one adapter operation."""
 
-    defaults: NativeOptions = field(default_factory=dict, repr=False)
     protected: tuple[tuple[str, ...], ...] = ()
     validate: Callable[[NativeOptions], None] | None = None
     validate_transport: Callable[[NativeOptions, str], None] | None = None
@@ -395,31 +394,27 @@ def _validate_effective(policy: OperationPolicy, fields: NativeOptions) -> Nativ
         validate_query_scalars(query)
     if policy.validate is not None:
         policy.validate(fields)
-    # Check the final tree, including any conditional defaults added by the policy.
+    # Recheck structure and protected paths after the validator has run.
     return _checked_layer(policy, fields)
 
 
 def resolve_options(policy: OperationPolicy, configured: object, override: object) -> NativeOptions:
     """Resolve one operation without retaining references to any input."""
-    effective = _checked_layer(policy, policy.defaults)
     config = _checked_layer(policy, configured)
     request = _checked_layer(policy, override)
     if policy.missing_default(config) is not None:
         raise OptionError("Missing required provider default")
-    # Built-in defaults alone must not invalidate an existing credential.
     if policy.endpoint_query_keys:
         for layer in (config, request):
             for query in _query_objects(policy, layer):
                 if not policy.endpoint_query_keys.isdisjoint(query):
                     raise OptionError("Protected provider option")
-    _overlay(effective, config)
     if request:
-        # A request cannot repair an invalid configuration. Do not carry over
-        # conditional defaults inferred before the request was applied.
+        # Validate configuration independently so a request cannot repair it.
         if policy.validate is not None or policy.query_paths:
-            _validate_effective(policy, validate_native(effective))
-        _overlay(effective, request)
-    return _validate_effective(policy, effective)
+            _validate_effective(policy, validate_native(config))
+        _overlay(config, request)
+    return _validate_effective(policy, config)
 
 
 def prepare_options(
@@ -429,7 +424,7 @@ def prepare_options(
     *,
     transport_kinds: tuple[str, ...] = (),
 ) -> PreparedOptions:
-    """Track explicit options even if their values equal the built-in defaults."""
+    """Track privacy from explicit inputs independently of the resolved fields."""
     values = resolve_options(policy, configured, override)
     if policy.validate_transport is not None:
         for kind in transport_kinds:

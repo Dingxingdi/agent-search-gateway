@@ -44,7 +44,6 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
 class CrossrefProvider:
     name = "crossref"
     search_policy = OperationPolicy(
-        defaults={"rows": 10, "sort": "relevance", "order": "desc"},
         protected=(("query",), ("select",), ("mailto",), *SEARCH_RESPONSE_CONTROLS),
         query_paths=((),),
     )

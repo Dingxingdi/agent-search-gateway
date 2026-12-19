@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from base64 import b64encode
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -330,16 +331,10 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
         assert json.loads(calls[0].content) == {
             "query": "article",
             "sources": ["web"],
-            "limit": 10,
-            "highlights": True,
         }
         fetch_args = ["fetch", _TARGET]
         assert await _filtering_cli(paths, fetch_args) == (0, f"{content}\n", "")
-        assert json.loads(calls[1].content) == {
-            "url": _TARGET,
-            "formats": ["markdown"],
-            "parsers": [],
-        }
+        assert json.loads(calls[1].content) == {"url": _TARGET}
         assert _chat_models(calls) == stages
         row = runtime.store.get(normalize_url(_TARGET))
         assert row is not None and row.content == content
@@ -352,20 +347,71 @@ async def test_firecrawl_metadata_search_then_explicit_fetch(
 
 
 @pytest.mark.parametrize(
-    ("body_field", "firecrawl_options"),
+    "body",
     [
-        ("rawBase64", {}),
-        ("markdown", {}),
-        ("rawHtml", {"extra_body": {"fetch": {"formats": ["rawHtml"], "parsers": ["image"]}}}),
+        "%PDF-1.7\n\nThis example explains how to read a PDF version header.",
+        "%PDF-1.7\n1 0 obj\nPDF-1.7 uses this declaration.",
+        "%PDF-1.7\n1 0 obj\n<<\nThis delimiter opens a dictionary.",
     ],
-    ids=["raw-base64-only", "default-markdown", "raw-html-with-image-parser"],
+)
+async def test_firecrawl_quoted_pdf_header_keeps_article_without_fallback(
+    paths: RuntimePaths, body: str
+) -> None:
+    page = {"markdown": body, "metadata": {"contentType": "text/html"}}
+    calls: list[httpx.Request] = []
+    upstream = _transport(
+        calls, {_SCRAPE: httpx.Response(200, json={"success": True, "data": page})}
+    )
+    async with _gateway(paths, upstream, web=("firecrawl", "tavily")) as runtime:
+        assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{body}\n", "")
+        row = runtime.store.get(normalize_url(_TARGET))
+        assert row is not None and (row.raw_content, row.content) == (body, body)
+    assert [str(r.url) for r in calls if str(r.url) != _CHAT] == [_SCRAPE]
+    assert _chat_models(calls) == ["judge", "safety"]
+
+
+@pytest.mark.parametrize(
+    ("body_field", "firecrawl_options", "prefix"),
+    [
+        ("rawBase64", {}, ""),
+        ("markdown", {}, ""),
+        ("markdown", {}, " " * 128),
+        ("rawHtml", {"extra_body": {"fetch": {"parsers": ["pdf"]}}}, ""),
+        (
+            "rawHtml",
+            {"extra_body": {"fetch": {"parsers": ["pdf"]}}},
+            "data:application/pdf;base64,",
+        ),
+        ("rawHtml", {"extra_body": {"fetch": {"formats": ["rawHtml"], "parsers": ["image"]}}}, ""),
+    ],
+    ids=[
+        "raw-base64-only",
+        "default-markdown",
+        "padded-markdown",
+        "raw-html-with-pdf",
+        "raw-html-data-uri",
+        "raw-html-with-image-parser",
+    ],
+)
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "JVBERi0xLjQKJSVFT0YK",
+        b64encode(
+            b"%PDF-1.7\n" + b"%comment\n" * 128 + b"1\n0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF"
+        ).decode("ascii"),
+    ],
+    ids=["minimal", "long-comments-split-object"],
 )
 async def test_firecrawl_base64_only_fetch_uses_existing_fallback(
-    paths: RuntimePaths, body_field: str, firecrawl_options: dict[str, object]
+    paths: RuntimePaths,
+    body_field: str,
+    firecrawl_options: dict[str, object],
+    prefix: str,
+    marker: str,
 ) -> None:
     calls: list[httpx.Request] = []
-    marker = "JVBERi0xLjQKJSVFT0YK"
-    page: dict[str, object] = {body_field: marker}
+    page: dict[str, object] = {body_field: prefix + marker}
     if body_field != "rawBase64":
         page["metadata"] = {"contentType": "Application/PDF; version=1.4"}
     upstream = _transport(
@@ -470,12 +516,10 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
         )
     [request] = calls
     assert request.method == "GET" and str(request.url.copy_with(query=None)) == _ARXIV
-    assert dict(request.url.params) == {
-        "search_query": compiled,
-        "max_results": "25" if custom else "10",
-        "sortBy": "submittedDate" if custom else "relevance",
-        "sortOrder": "ascending" if custom else "descending",
-    }
+    expected = {"search_query": compiled}
+    if custom:
+        expected.update(max_results="25", sortBy="submittedDate", sortOrder="ascending")
+    assert dict(request.url.params) == expected
     [row] = [json.loads(line) for line in output.read_text().splitlines()]
     assert row == {
         "type": "paper",
