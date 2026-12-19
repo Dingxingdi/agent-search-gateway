@@ -1,6 +1,8 @@
 """Built-in academic discovery and open-access resolver registrations."""
 
+from ..http import validate_https_config
 from ..search_inputs import prefer_terms, require_terms
+from .alphaxiv import AlphaXivProvider
 from .arxiv import ArxivProvider
 from .core import CoreProvider
 from .crossref import CrossrefProvider
@@ -82,6 +84,16 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             "none",
             operation_policies={"search": ValyuProvider.search_policy},
             bind_search=prefer_terms,
+        ),
+        AcademicProviderRegistration(
+            "alphaxiv",
+            AlphaXivProvider,
+            _ALLOWED_OPTIONS,
+            "required",
+            "none",
+            operation_policies={"search": AlphaXivProvider.search_policy},
+            bind_search=AlphaXivProvider.bind_search,
+            validate_config=validate_https_config,
         ),
     )
     for registration in registrations:

@@ -534,6 +534,7 @@ class Runtime:
                 bind_search=registration.bind_search,
                 extra_body=provider.extra_body,
                 transport_kinds=provider.transport_kinds,
+                supports_url=registration.supports_url,
             )
             if provider.enable_search and registration.capabilities.search:
                 search.append(facade)

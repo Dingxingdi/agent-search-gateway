@@ -2,6 +2,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from agent_search_gateway import doctor
@@ -332,6 +333,50 @@ async def test_doctor_checks_youcom_protocol_credentials(
 
     assert report.checks[0].status is status
     assert message in report.checks[0].message
+
+
+@pytest.mark.parametrize("configured", [False, True])
+async def test_doctor_checks_paper_effort_without_probing_new_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_valid_config(paths.config_file)
+    data = load_toml(paths.config_file)
+    member = {"api_url": "https://example.test/mcp/v1", "api_key_env": "KEY"}
+    data["academic_providers"] = {
+        "alphaxiv": {
+            "enabled": True,
+            "credentials": [member],
+            "extra_body": {"search": {"difficulty": 5} if configured else {}},
+        }
+    }
+    data["web_providers"] = {
+        "alphaxiv": {"enable_fetch": True, "credentials": [member]},
+        "epochal": {
+            "enable_search": True,
+            "enable_fetch": True,
+            "credentials": [{"api_url": "https://example.test", "api_key_env": "KEY"}],
+        },
+    }
+    monkeypatch.setattr(doctor, "load_toml", lambda path: data)
+    probe = AsyncMock(side_effect=AssertionError("unexpected network probe"))
+    monkeypatch.setattr(httpx.AsyncClient, "send", probe)
+    report = await run_doctor(paths, environ={environment_name(): "test", "KEY": "test"})
+    probe.assert_not_awaited()
+    if configured:
+        assert report.exit_code == 0
+        messages = [check.message for check in report.checks]
+        for key in (
+            "academic_providers.alphaxiv",
+            "web_providers.alphaxiv",
+            "web_providers.epochal",
+        ):
+            assert f"{key}.credentials[0]: configuration valid" in messages
+    else:
+        assert report.exit_code == 1
+        assert (
+            "academic_providers.alphaxiv.extra_body.search.difficulty" in report.checks[0].message
+        )
 
 
 async def test_doctor_reports_missing_linkup_depth(tmp_path: Path) -> None:

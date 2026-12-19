@@ -416,6 +416,7 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
             supports_optional_api_key=True,
             operation_policies={"search": OperationPolicy(validate_transport=validate)},
             bind_search=prefer_terms,
+            supports_url=lambda url: str(url).endswith("/allowed"),
             transport_kind=lambda settings, authenticated: "paid" if authenticated else "guest",
         )
     )
@@ -464,6 +465,8 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
         paper = runtime.academic_search_providers[0]
         assert isinstance(search, PooledWebProvider)
         assert isinstance(paper, PooledAcademicProvider)
+        assert search.supports_url(normalize_url("https://example.org/allowed"))
+        assert not search.supports_url(normalize_url("https://example.org/declined"))
         both = SearchInputs("terms", "question?")
         question = SearchInputs(None, "question?")
         seen.clear()

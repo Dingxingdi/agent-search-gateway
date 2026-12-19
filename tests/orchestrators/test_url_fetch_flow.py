@@ -1,26 +1,45 @@
 import asyncio
-from collections.abc import Mapping, Sequence
+import json
+import logging
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
+import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import FetchLLMStage, ResolvedLLMInvocationPool
-from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.errors import (
+    UNAVAILABLE_MESSAGE,
+    ErrorCode,
+    ExecutionFailure,
+    InputFailure,
+)
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, SearchRequest, URLStatus
+from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchRequest, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators import fetch as fetch_module
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import ChatMessage, LLMClient, URLFetchCandidate
+from agent_search_gateway.providers.contracts import (
+    ChatMessage,
+    LLMClient,
+    URLFetchCandidate,
+    WebAdapter,
+)
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.web.alphaxiv import AlphaXivFetchAdapter
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
+from agent_search_gateway.providers.web.epochal import EpochalAdapter
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from agent_search_gateway.url_store import URLStore
+from tests.support.alphaxiv import read_call, tool_response
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
 from tests.support.http import RecordingJsonExecutor
 from tests.support.llm_stages import pooled_test_llm
@@ -32,6 +51,7 @@ class _FlowClient:
     def __init__(self) -> None:
         self.safety_ok = True
         self.fail_model = ""
+        self.invalid_judge_reply = False
         self.clean_output = "cleaned body"
         self.focus_calls = 0
         self.calls: list[tuple[str, str]] = []
@@ -63,6 +83,8 @@ class _FlowClient:
         if invocation.model == self.fail_model:
             raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "decision transport")
         if invocation.model == "judge-model":
+            if self.invalid_judge_reply:
+                return {"ok": "invalid"}
             if "semantic-reject" in text:
                 return {"ok": False, "reason": "semantic"}
             return {"ok": True}
@@ -1053,3 +1075,294 @@ async def test_ready_focus_failure_does_not_fallback_to_full_content(direct: boo
     assert all(prompt.endswith("full body") for _, prompt in client.calls)
     assert provider.calls == ([url] if direct else [])
     assert store.get(url) is ready
+
+
+_LANDING = normalize_url("https://arxiv.org/abs/2402.54321")
+_PDF = normalize_url("https://arxiv.org/pdf/2402.54321v2.pdf")
+_PAPER = "  Extracted text from the paper.\n"
+_PAGE = "  # Recovered Markdown\n\nA readable page.\n"
+
+
+class _PaperFlow:
+    """Run both Web adapters, their pools and the Fetch pipeline against scripted I/O."""
+
+    def __init__(self, http: httpx.AsyncClient) -> None:
+        self.store = URLStore()
+        self.client = _FlowClient()
+        self.stages = _flow_stages(self.client)
+        self.gate = CapacityGate(1)
+        self.paper = _PAPER
+        self.page: str | None = _PAGE
+        self.requests: list[httpx.Request] = []
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+        self.http = http
+        self.epochal = EpochalAdapter(
+            name="epochal",
+            api_url="https://live.test",
+            secret=SecretValue("synthetic"),
+            http_executor=HttpExecutor(http, RetryPolicy(2, 0, 0, 5), provider_name="epochal"),
+        )
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.url.path == "/mcp":
+            self.entered.set()
+            await self.release.wait()
+            return tool_response(request, self.paper)
+        if request.url.path == "/v1/search":
+            return httpx.Response(200, json={"results": [{"url": _LANDING, "title": "Web hit"}]})
+        if self.page is None:
+            return httpx.Response(
+                200,
+                json={"status": "error", "page_error": {"status": 503}, "content": "deceptive"},
+            )
+        return httpx.Response(200, json={"status": "success", "content": self.page})
+
+    def build(
+        self, *, alpha_only: bool = False, epochal_first: bool = False, keys: int = 1
+    ) -> FetchOrchestrator:
+        members: list[CredentialMember[WebAdapter]] = []
+        for index in range(keys):
+            adapter = AlphaXivFetchAdapter(
+                name="alphaxiv",
+                api_url="https://papers.test/mcp",
+                secret=SecretValue(f"synthetic-{index}"),
+                http_executor=HttpExecutor(
+                    self.http, RetryPolicy(2, 0, 0, 5), provider_name="alphaxiv"
+                ),
+            )
+            members.append(CredentialMember(adapter, self.gate if not index else CapacityGate(1)))
+        alpha = PooledWebProvider(
+            CredentialPool("web", "alphaxiv", members),
+            policies={"fetch": AlphaXivFetchAdapter.fetch_policy},
+            supports_url=AlphaXivFetchAdapter.supports_url,
+        )
+        providers = [alpha]
+        if not alpha_only:
+            providers.append(
+                pooled_web(self.epochal, policies={"fetch": self.epochal.fetch_policy})
+            )
+        if epochal_first:
+            providers.reverse()
+        return FetchOrchestrator(
+            store=self.store, scheduler=FetchScheduler(providers, self.stages), stages=self.stages
+        )
+
+    @property
+    def paths(self) -> list[str]:
+        return [request.url.path for request in self.requests]
+
+
+@pytest.fixture
+async def paper_flow() -> AsyncIterator[_PaperFlow]:
+    async def respond(request: httpx.Request) -> httpx.Response:
+        return await flow.respond(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        flow = _PaperFlow(http)
+        yield flow
+        assert flow.gate.in_use == 0
+
+
+@pytest.mark.parametrize("source", ["direct", "landing", "web"])
+async def test_missing_paper_falls_back_without_judging_the_notice(
+    paper_flow: _PaperFlow, source: str
+) -> None:
+    flow = paper_flow
+    if source == "landing":
+        flow.store.admit(_LANDING, "Paper abstract")
+    elif source == "web":
+        (hit,) = await flow.epochal.search("paper")
+        flow.store.admit(normalize_url(hit.url), hit.title)
+    fixture = Path(__file__).parents[1] / "fixtures" / "providers" / "alphaxiv" / "content.json"
+    flow.paper = json.loads(fixture.read_text())["missing_paper"]
+    fetch = flow.build()
+
+    assert await fetch.url_fetch(_LANDING) == _PAGE
+    assert flow.paths == (["/v1/search"] if source == "web" else []) + ["/mcp", "/v1/fetch"]
+    assert read_call(flow.requests[-2]).arguments == {"url": _LANDING, "fullText": True}
+    assert json.loads(flow.requests[-1].content) == {"url": _LANDING}
+    assert [model for model, _ in flow.client.calls] == ["judge-model", "safety-model"]
+    for _, prompt in flow.client.calls:
+        assert prompt.endswith(_PAGE) and flow.paper not in prompt
+    record = flow.store.get(_LANDING)
+    assert record is not None and record.status is URLStatus.READY
+    assert record.raw_content == record.content == _PAGE
+    assert await fetch.url_fetch(_LANDING) == _PAGE
+    assert flow.paths.count("/mcp") == flow.paths.count("/v1/fetch") == 1
+    assert len(flow.client.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://publisher.test/file.pdf",
+        "https://doi.org/10.1234/2402.54321",
+        "https://www.example.test/",
+        "https://arxiv.org.lookalike.test/abs/2402.54321",
+        str(httpx.URL(_LANDING, username="user")),
+        "https://arxiv.org:9999/abs/2402.54321",
+        "https://arxiv.org/abs/2402.54321?more=true",
+        "https://arxiv.org/abs%2f2402.54321",
+        "https://alphaxiv.org/pdf/2402.54321",
+    ],
+)
+async def test_ineligible_paper_skips_capacity_and_remains_retryable(
+    paper_flow: _PaperFlow, url: str
+) -> None:
+    flow = paper_flow
+    with pytest.raises(ExecutionFailure) as caught:
+        await flow.build(alpha_only=True).url_fetch(url)
+    assert caught.value.code is ErrorCode.NO_URL_FETCH_PROVIDERS
+    pending = flow.store.get(normalize_url(url))
+    assert pending is not None and pending.status is URLStatus.NEED_FETCH
+    assert not flow.paths and not flow.client.calls
+    assert await flow.build().url_fetch(url) == _PAGE
+    assert flow.gate.max_observed_in_use == 0
+    assert flow.paths == ["/v1/fetch"]
+    assert json.loads(flow.requests[0].content) == {"url": url}
+
+
+async def test_eligible_paper_respects_existing_order_and_capacity(paper_flow: _PaperFlow) -> None:
+    flow = paper_flow
+    assert await flow.build(epochal_first=True).url_fetch(_LANDING) == _PAGE
+    assert flow.gate.max_observed_in_use == 0
+    async with asyncio.timeout(5), flow.gate.lease():
+        assert await flow.build().url_fetch(_PDF) == _PAGE
+    assert flow.paths == ["/v1/fetch", "/v1/fetch"]
+    assert [json.loads(r.content)["url"] for r in flow.requests] == [_LANDING, _PDF]
+
+
+async def test_paper_and_page_execution_errors_preserve_retry_boundary(
+    paper_flow: _PaperFlow,
+) -> None:
+    flow = paper_flow
+    flow.paper = "  "
+    flow.page = None
+    fetch = flow.build(keys=2)
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(_LANDING)
+    assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+    pending = flow.store.get(_LANDING)
+    assert pending is not None and pending.status is URLStatus.NEED_FETCH
+    assert not pending.raw_content and not pending.content and not flow.client.calls
+    flow.paper = _PAPER
+    assert await fetch.url_fetch(_LANDING) == _PAPER
+    assert flow.paths == ["/mcp", "/mcp", "/v1/fetch", "/mcp"]
+    assert [r.headers["Authorization"] for r in flow.requests[:2]] == [
+        "Bearer synthetic-0",
+        "Bearer synthetic-1",
+    ]
+    assert [model for model, _ in flow.client.calls] == ["judge-model", "safety-model"]
+
+
+@pytest.mark.parametrize("decision", ["judge", "judge_and_page_error", "safety"])
+async def test_paper_rejection_precedence_and_cached_options(
+    paper_flow: _PaperFlow, decision: str
+) -> None:
+    flow = paper_flow
+    if decision == "safety":
+        flow.client.safety_ok = False
+    else:
+        flow.paper = "semantic-reject"
+        if decision == "judge_and_page_error":
+            flow.page = None
+
+    fetch = flow.build()
+    expected = _PAGE if decision == "judge" else UNAVAILABLE_MESSAGE
+    assert await fetch.url_fetch(_LANDING) == expected
+    record = flow.store.get(_LANDING)
+    assert record is not None
+    assert record.status is (URLStatus.READY if decision == "judge" else URLStatus.UNAVAILABLE)
+    calls = flow.client.calls.copy()
+    with pytest.raises(InputFailure) as caught:
+        await fetch.url_fetch(_LANDING, options={"alphaxiv": {"fullText": True}})
+    assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert await fetch.url_fetch(_LANDING) == expected
+    assert flow.client.calls == calls
+    assert flow.paths == (["/mcp"] if decision == "safety" else ["/mcp", "/v1/fetch"])
+
+
+@pytest.mark.parametrize(
+    ("model", "status", "sends"),
+    [
+        ("judge-model", URLStatus.NEED_FETCH, 2),
+        ("safety-model", URLStatus.NEED_SAFETY, 1),
+        ("focus-model", URLStatus.READY, 1),
+    ],
+)
+async def test_paper_llm_failure_resumes_without_provider_fallback(
+    paper_flow: _PaperFlow, model: str, status: URLStatus, sends: int
+) -> None:
+    flow = paper_flow
+    fetch = flow.build()
+    if model == "judge-model":
+        flow.client.invalid_judge_reply = True
+    else:
+        flow.client.fail_model = model
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(_PDF, "methods")
+    assert caught.value.code is ErrorCode.LLM_STAGE_FAILED
+    record = flow.store.get(_PDF)
+    assert record is not None and record.status is status
+    flow.client.fail_model = ""
+    flow.client.invalid_judge_reply = False
+    assert await fetch.url_fetch(_PDF, "methods") == "summary-1"
+    assert await fetch.url_fetch(_PDF) == _PAPER
+    assert flow.paths == ["/mcp"] * sends
+    assert all(read_call(request).arguments["url"] == _PDF for request in flow.requests)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_paper_singleflight_settles_before_reusing_capacity(
+    paper_flow: _PaperFlow, cancel: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    flow = paper_flow
+    fetch = flow.build()
+    flow.release.clear()
+    joined = asyncio.Event()
+    distinct = asyncio.Event()
+
+    def observe(record: logging.LogRecord) -> bool:
+        name = getattr(record, "gateway_event", None)
+        if name == "singleflight_joined":
+            joined.set()
+        if name == "singleflight_leader" and joined.is_set():
+            distinct.set()
+        return True
+
+    caplog.set_level(logging.DEBUG)
+    caplog.handler.addFilter(observe)
+    try:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            leader = tasks.create_task(fetch.url_fetch(_PDF, " methods "))
+            await flow.entered.wait()
+            follower = tasks.create_task(fetch.url_fetch(_PDF, "methods"))
+            await joined.wait()
+            with pytest.raises(InputFailure):
+                await fetch.url_fetch(_PDF, "methods", options={"alphaxiv": {"fullText": False}})
+            assert flow.gate.in_use == 1 and not follower.done()
+            if cancel:
+                leader.cancel()
+                for task in (leader, follower):
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                assert flow.gate.in_use == 0 and not flow.client.calls
+                flow.release.set()
+                assert await fetch.url_fetch(_PDF, "methods") == "summary-1"
+            else:
+                other = tasks.create_task(fetch.url_fetch(_PDF, "datasets"))
+                await distinct.wait()
+                assert not other.done() and flow.paths == ["/mcp"]
+                flow.release.set()
+                assert await leader == await follower == "summary-1"
+                assert await other == "summary-2"
+    finally:
+        flow.release.set()
+        caplog.handler.removeFilter(observe)
+
+    assert flow.paths == ["/mcp"] * (2 if cancel else 1)
+    assert await fetch.url_fetch(_PDF) == _PAPER
+    assert flow.client.focus_calls == (1 if cancel else 2)

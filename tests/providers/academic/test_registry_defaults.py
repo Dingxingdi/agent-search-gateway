@@ -23,7 +23,12 @@ def test_default_academic_registry_has_exact_order_factories_and_requirements() 
         "crossref",
         "core",
         "valyu",
+        "alphaxiv",
     ]
+    from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
+
+    assert registrations[-1].bind_search is AlphaXivProvider.bind_search
+    assert registrations[-1].operation_policies == {"search": AlphaXivProvider.search_policy}
     assert [item.factory for item in registrations] == [
         ArxivProvider,
         SemanticScholarProvider,
@@ -32,6 +37,7 @@ def test_default_academic_registry_has_exact_order_factories_and_requirements() 
         CrossrefProvider,
         CoreProvider,
         ValyuProvider,
+        AlphaXivProvider,
     ]
     assert [(item.authentication, item.contact) for item in registrations] == [
         ("none", "none"),
@@ -39,6 +45,7 @@ def test_default_academic_registry_has_exact_order_factories_and_requirements() 
         ("required", "optional"),
         ("none", "none"),
         ("none", "optional"),
+        ("required", "none"),
         ("required", "none"),
         ("required", "none"),
     ]

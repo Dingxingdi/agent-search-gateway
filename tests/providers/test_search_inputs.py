@@ -200,12 +200,17 @@ def test_native_entries_validate_before_skipping_incompatible_inputs() -> None:
 
 def test_bound_context_is_private_and_separate_from_native_values() -> None:
     options = PreparedOptions(
-        {"field": "private"}, False, goal="goal?", branch_queries=(("branch", "query!"),)
+        {"field": "private"},
+        False,
+        goal="goal?",
+        branch_queries=(("branch", "query!"),),
+        keywords=("keyword!",),
     )
     assert options.values == {"field": "private"}
     assert repr(options) == "PreparedOptions(private=False)"
     assert repr(BoundSearch("query!", options)) == "BoundSearch()"
-    assert repr(SearchInputs("query!", "goal?")) == "SearchInputs()"
+    assert repr(SearchInputs("query!", "goal?", keywords=("keyword!",))) == "SearchInputs()"
+    assert SearchInputs(None, None).keywords is PreparedOptions({}, False).keywords is None
 
 
 async def test_parallel_uses_one_expression_and_distinct_objective() -> None:

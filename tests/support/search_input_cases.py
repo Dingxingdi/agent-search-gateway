@@ -22,6 +22,7 @@ from tests.support.http import RecordingJsonExecutor
 from tests.support.provider_option_cases import OperationCase
 
 K = '-noise "graph  sampling" OR 雪 +%&'
+TERMS = ("-noise", '"graph  sampling"', "OR", "雪", "+%&")
 Q = "Which  studies compare graphs? 中文 +%&"
 
 Fields: TypeAlias = dict[str, object]
@@ -64,6 +65,7 @@ def _zhihu(site: str, global_query: str) -> tuple[Fields, Fields]:
 
 # Endpoint references and rationale: docs/designs/architectures/20261216-unified-search.md §3.3.
 WEB_CASES = (
+    InputCase("web", "epochal", _query(K), _query(Q), _query(Q)),
     InputCase("web", "tavily", _query(K), _query(Q), _query(Q)),
     InputCase("web", "firecrawl", _query(K), _query(Q), _query(Q)),
     InputCase("web", "exa", _query(K), _query(Q), _query(Q)),
@@ -139,6 +141,13 @@ ACADEMIC_CASES = (
     ),
     InputCase("academic", "core", {"q": K}, {"q": Q}, {"q": Q}),
     InputCase("academic", "valyu", _query(K), _query(Q), _query(K)),
+    InputCase(
+        "academic",
+        "alphaxiv",
+        _query(K),
+        None,
+        (_query(K), {"keywords": list(TERMS), "question": Q, "difficulty": 5}),
+    ),
 )
 
 FIXTURES = Path(__file__).parents[1] / "fixtures/providers"

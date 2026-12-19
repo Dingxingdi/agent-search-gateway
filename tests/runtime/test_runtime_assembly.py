@@ -448,6 +448,8 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
         ("valyu", True, True),
         ("apify", True, True),
         ("deepseek", True, True),
+        ("alphaxiv", False, True),
+        ("epochal", True, True),
     ]
     parallel_registration = registry.get("parallel")
     assert parallel_registration is not None

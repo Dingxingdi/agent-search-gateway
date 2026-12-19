@@ -137,6 +137,96 @@ def test_no_policy_and_unregistered_disabled_web_providers() -> None:
             )
 
 
+@pytest.mark.parametrize("extra", [{}, {"extra_body": {"search": {}}}])
+def test_enabled_academic_search_requires_configured_default(extra: dict[str, object]) -> None:
+    registry = AcademicProviderRegistry()
+    policy = OperationPolicy(required_defaults=("difficulty",))
+    registry.register(
+        AcademicProviderRegistration("custom", object, operation_policies={"search": policy})
+    )
+    disabled = {"academic_providers": {"custom": extra}}
+    assert not resolve_academic_provider_config(disabled, registry, {}).providers[0].enabled
+    active = {"enabled": True, "credentials": [{}], **extra}
+    with pytest.raises(
+        ConfigFailure, match=r"academic_providers\.custom\.extra_body\.search\.difficulty"
+    ) as caught:
+        resolve_academic_provider_config({"academic_providers": {"custom": active}}, registry, {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"difficulty": True},
+        {"difficulty": 0},
+        {"difficulty": 11},
+        {"difficulty": 5, "prioritize": "recent"},
+        {"difficulty": 5, "published_before": "2025-02-29"},
+        {"difficulty": 5, "published_after": "2025-03-01", "published_before": "2025-02-28"},
+        {"difficulty": 5, "keywords": []},
+    ],
+)
+def test_invalid_discovery_settings_fail_before_activation(
+    fields: dict[str, object], enabled: bool
+) -> None:
+    table = {"enabled": enabled, "extra_body": {"search": fields}}
+    with pytest.raises(ConfigFailure, match=r"academic_providers\.alphaxiv\.extra_body\.search"):
+        resolve_academic_provider_config(
+            {"academic_providers": {"alphaxiv": table}}, build_default_academic_registry(), {}
+        )
+
+
+@pytest.mark.parametrize(
+    "name, table",
+    [
+        ("alphaxiv", {"enable_search": True}),
+        ("alphaxiv", {"extra_body": {"fetch": {"fullText": True}}}),
+        ("epochal", {"extra_body": {"fetch": {"max_characters": False}}}),
+        ("epochal", {"extra_body": {"search": {"include_text": False}}}),
+        ("epochal", {"extra_body": {"search": {"num_results": 21}}}),
+    ],
+)
+def test_new_web_settings_validate_before_credentials(name: str, table: dict[str, object]) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_web_provider_config({"web_providers": {name: table}}, build_default_registry(), {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert name in caught.value.message
+
+
+@pytest.mark.parametrize(
+    "name, operation",
+    [("alphaxiv", "search"), ("alphaxiv", "fetch"), ("epochal", "search"), ("epochal", "fetch")],
+)
+def test_new_providers_require_https_for_every_active_credential(name: str, operation: str) -> None:
+    env = {"TEST_KEY": "private-marker"}
+    first = {"api_key_env": "TEST_KEY", "api_url": "https://custom.test/prefix"}
+    second = {**first, "api_url": "http://other.test/private-marker"}
+    members = [first, second]
+
+    def resolve() -> None:
+        if name == "alphaxiv" and operation == "search":
+            academic = {
+                "enabled": True,
+                "extra_body": {"search": {"difficulty": 3}},
+                "credentials": members,
+            }
+            resolve_academic_provider_config(
+                {"academic_providers": {name: academic}}, build_default_academic_registry(), env
+            )
+        else:
+            web = {f"enable_{operation}": True, "credentials": members}
+            resolve_web_provider_config(
+                {"web_providers": {name: web}}, build_default_registry(), env
+            )
+
+    with pytest.raises(ConfigFailure, match=r"credentials\[1\].*HTTPS") as caught:
+        resolve()
+    assert "private-marker" not in repr(caught.value)
+    second["api_url"] = "https://other.test/custom"
+    resolve()
+
+
 def test_academic_and_oa_keep_native_fields_out_of_credentials() -> None:
     academic = AcademicProviderRegistry()
     oa = OAResolverRegistry()

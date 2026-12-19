@@ -19,11 +19,13 @@ from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.search_inputs import SearchInputs
+from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.http import recording_response_transport
 from tests.support.provider_option_cases import CASES, OperationCase
 from tests.support.search_input_cases import (
     ACADEMIC_CASES,
     FIXTURES,
+    TERMS,
     WEB_CASES,
     YOU_FREE,
     YOU_HITS,
@@ -40,9 +42,9 @@ from tests.support.search_input_cases import (
 )
 
 _MODES = {
-    "terms": SearchInputs(K, None),
+    "terms": SearchInputs(K, None, keywords=TERMS),
     "question": SearchInputs(None, Q),
-    "both": SearchInputs(K, Q),
+    "both": SearchInputs(K, Q, keywords=TERMS),
 }
 
 
@@ -224,8 +226,15 @@ async def _check_academic(
 ) -> None:
     registration = build_default_academic_registry().require(name)
     case = CASES["academic", name, "search"]
-    directory = FIXTURES if name == "valyu" else FIXTURES / "academic"
-    transport, requests = recording_response_transport(200, case.response_bytes(directory / name))
+    recorder = AlphaXivRecorder()
+    if name == "alphaxiv":
+        transport = httpx.MockTransport(recorder)
+        requests: list[httpx.Request] = []
+    else:
+        directory = FIXTURES if name == "valyu" else FIXTURES / "academic"
+        transport, requests = recording_response_transport(
+            200, case.response_bytes(directory / name)
+        )
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name)
         if name == "valyu":
@@ -252,6 +261,16 @@ async def _check_academic(
             hits = await provider.search(bound.query, effective_options=bound.options)
             reserve.assert_awaited_once()
 
+    if name == "alphaxiv":
+        tools = {"lookup_paper": expected}
+        if isinstance(expected, tuple):
+            tools = {"lookup_paper": expected[0], "discover_papers": expected[1]}
+        assert len(recorder.calls) == len(tools)
+        assert {call.name: call.arguments for call in recorder.calls} == tools
+        assert len({call.id for call in recorder.calls}) == len(tools)
+        assert isinstance(case.result, list)
+        assert hits == case.result[-len(tools) :]
+        return
     (request,) = requests
     assert isinstance(expected, dict)
     assert_request(request, case, {**case.baseline, **expected})
@@ -274,7 +293,7 @@ def test_search_inputs_cover_registered_operations_once() -> None:
     web = build_default_registry()
     registered_web = web.for_stage("search")
     registered_academic = build_default_academic_registry().list_in_registration_order()
-    assert (len(registered_web), len(registered_academic)) == (29, 7)
+    assert (len(registered_web), len(registered_academic)) == (30, 8)
     registered = [("web", item.name) for item in registered_web]
     registered.extend(("academic", item.name) for item in registered_academic)
     rows = [(row.family, row.name) for row in (*WEB_CASES, *ACADEMIC_CASES)]
@@ -282,7 +301,7 @@ def test_search_inputs_cover_registered_operations_once() -> None:
     assert len(rows) == len(set(rows))
     assert len(registered) == len(set(registered))
     assert set(rows) == set(registered) == set(operations)
-    assert len(rows) * len(_MODES) == 108
+    assert len(rows) * len(_MODES) == 114
     fetch = {(family, name) for family, name, op in CASES if op == "fetch"}
     assert fetch == {("web", item.name) for item in web.for_stage("fetch")}
-    assert len(fetch) == 24
+    assert len(fetch) == 26

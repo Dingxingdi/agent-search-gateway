@@ -15,7 +15,7 @@ from typing import Any, Literal, cast
 
 import httpx
 
-from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
+from ..errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput, PreviewProjector
 from ..models import RetryPolicy
 from ..observability import (
@@ -38,6 +38,23 @@ from .diagnostics import (
     safe_failure_reason,
 )
 from .response import ResponseContext
+
+
+def require_https_endpoint(value: object) -> None:
+    """Validate with the same URL parser used to send the credential."""
+    if isinstance(value, str) and value == value.strip():
+        try:
+            endpoint = httpx.URL(value)
+        except (httpx.InvalidURL, UnicodeError, ValueError):
+            pass
+        else:
+            if endpoint.scheme == "https" and endpoint.raw_host and not endpoint.userinfo:
+                return
+    raise ConfigFailure(ErrorCode.CONFIG_ERROR, "api_url requires an HTTPS URL without userinfo")
+
+
+def validate_https_config(options: Mapping[str, object], has_api_key: bool) -> None:
+    require_https_endpoint(options.get("api_url"))
 
 
 def join_endpoint(base: str, suffix: str) -> str:

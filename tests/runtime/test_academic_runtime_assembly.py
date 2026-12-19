@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import tomllib
 from functools import partial
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.credential_pool import CredentialPool
-from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
@@ -20,6 +21,7 @@ from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
@@ -27,7 +29,173 @@ from tests.runtime.conftest import configured_capacity, only_member
 from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient, _environment
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
+from tests.support.alphaxiv import AlphaXivRecorder, read_call
 from tests.support.controlled import ManualClock
+
+
+def _provider_example() -> dict[str, object]:
+    from tests.runtime.test_new_web_runtime_assembly import _config as web_config
+
+    template = tomllib.loads((Path(__file__).parents[2] / "config.example.toml").read_text())
+    web = template["web_providers"]
+    raw = web_config({name: web[name] for name in ("alphaxiv", "epochal")})
+    raw["academic_providers"] = {"alphaxiv": template["academic_providers"]["alphaxiv"]}
+    return raw
+
+
+@pytest.mark.parametrize(
+    ("academic", "fetch"), [(False, False), (True, False), (False, True), (True, True)]
+)
+@pytest.mark.parametrize(
+    ("search", "read"), [(False, False), (True, False), (False, True), (True, True)]
+)
+async def test_opt_in_service_switches(
+    tmp_path: Path, academic: bool, fetch: bool, search: bool, read: bool
+) -> None:
+    raw = _provider_example()
+    sources, web = raw["academic_providers"], raw["web_providers"]
+    assert isinstance(sources, dict) and isinstance(web, dict)
+    sources["alphaxiv"]["enabled"] = academic
+    web["alphaxiv"]["enable_fetch"] = fetch
+    web["epochal"].update(enable_search=search, enable_fetch=read)
+    env = {"TEST_LLM": "fixture"}
+    registry = build_default_registry()
+    papers = build_default_academic_registry()
+    oa = build_default_oa_resolver_registry()
+    for active, ref, value in (
+        (academic or fetch, "ALPHAXIV_API_KEY", "one"),
+        (search or read, "EPOCHAL_API_KEY", "keyless"),
+    ):
+        if active:
+            with pytest.raises(ConfigFailure) as missing:
+                resolve_config(
+                    raw, registry, env, academic_registry=papers, oa_resolver_registry=oa
+                )
+            assert missing.value.code is ErrorCode.CONFIG_ERROR
+            env[ref] = value
+
+    clients: list[httpx.AsyncClient] = []
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"results": []})
+
+    def client_factory(**kwargs: object) -> httpx.AsyncClient:
+        clients.append(httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+        return clients[-1]
+
+    resolved = resolve_config(raw, registry, env, academic_registry=papers, oa_resolver_registry=oa)
+    runtime = await Runtime.build(
+        resolved,
+        RuntimePaths.from_home(tmp_path),
+        registry=registry,
+        academic_registry=papers,
+        oa_resolver_registry=oa,
+        http_client_factory=client_factory,
+    )
+    try:
+        assert not requests
+        assert [p.name for p in runtime.academic_search_providers] == ["alphaxiv"] * academic
+        assert [p.name for p in runtime.web_search_providers] == ["epochal"] * search
+        assert [p.name for p in runtime.web_fetch_providers] == ["alphaxiv"] * fetch + [
+            "epochal"
+        ] * read
+        if search:
+            assert await runtime.web_search_providers[0].search("query") == []
+            assert [r.headers["x-api-key"] for r in requests] == ["keyless"]
+    finally:
+        await runtime.aclose()
+    assert clients and all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("separate", [False, True])
+async def test_alphaxiv_namespaces_reserve_independent_members(
+    tmp_path: Path, separate: bool
+) -> None:
+    raw = _provider_example()
+    sources, web = raw["academic_providers"], raw["web_providers"]
+    assert isinstance(sources, dict) and isinstance(web, dict)
+    sources["alphaxiv"]["enabled"] = web["alphaxiv"]["enable_fetch"] = True
+    web["epochal"].update(enable_search=True, enable_fetch=True)
+    for table in (sources["alphaxiv"], web["alphaxiv"], web["epochal"]):
+        table["credentials"][0]["max_concurrency"] = 1
+    if separate:
+        web["alphaxiv"]["credentials"][0].update(
+            api_key_env="PAPER", api_url="https://reader.test/mcp/v1", max_concurrency=2
+        )
+    env = {
+        "ALPHAXIV_API_KEY": "one",
+        "PAPER": "two",
+        "EPOCHAL_API_KEY": "three",
+        "TEST_LLM": "fixture",
+    }
+    recorder = AlphaXivRecorder()
+    both, release, busy, resume = (asyncio.Event() for _ in range(4))
+    tools: set[str] = set()
+    epochal_paths: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.epochal.com":
+            epochal_paths.append(request.url.path)
+            if request.url.path == "/v1/search":
+                busy.set()
+                await resume.wait()
+                return httpx.Response(200, json={"results": []})
+            return httpx.Response(200, json={"status": "success", "content": "page"})
+        tool = read_call(request).name
+        if tool != "get_paper_content":
+            tools.add(tool)
+            if len(tools) == 2:
+                both.set()
+            await release.wait()
+        return await recorder(request)
+
+    config = resolve_config(
+        raw, build_default_registry(), env, academic_registry=build_default_academic_registry()
+    )
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        [paper] = runtime.academic_search_providers
+        reader, epochal = runtime.web_fetch_providers
+        [search] = runtime.web_search_providers
+        assert isinstance(paper, PooledAcademicProvider) and isinstance(reader, PooledWebProvider)
+        assert isinstance(epochal, PooledWebProvider) and epochal is search
+        assert configured_capacity(reader).limit == (2 if separate else 1)
+        binding = paper.prepare_search(
+            SearchInputs("graph", "Which graphs?", ("graph",)), SearchEntry()
+        )
+        assert binding is not None
+        url = normalize_url("https://arxiv.org/abs/1706.03762")
+        async with asyncio.timeout(4), asyncio.TaskGroup() as group:
+            result = group.create_task(
+                paper.search(binding.query, effective_options=binding.options)
+            )
+            await both.wait()
+            assert configured_capacity(paper).in_use == 1
+            assert (await reader.fetch(url)).content == "Synthetic paper text."
+            assert not result.done()
+            [call] = recorder.by_tool["get_paper_content"]
+            assert call.request.url.host == ("reader.test" if separate else "api.alphaxiv.org")
+            assert call.request.headers["authorization"] == (
+                "Bearer two" if separate else "Bearer one"
+            )
+            release.set()
+            group.create_task(search.search("question"))
+            await busy.wait()
+            assert await epochal.try_reserve_fetch() is None
+            assert epochal_paths == ["/v1/search"]
+            resume.set()
+        assert len(result.result()) == 2
+        assert (await epochal.fetch(url)).content == "page"
+        assert epochal_paths == ["/v1/search", "/v1/fetch"]
+        assert all(configured_capacity(p).in_use == 0 for p in (paper, reader, epochal))
+    finally:
+        await runtime.aclose()
 
 
 async def test_runtime_instantiates_only_enabled_academic_providers_in_configured_order(

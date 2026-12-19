@@ -171,6 +171,7 @@ _ORGANIC: dict[str, object] = {
 
 _WEB_SEARCH_CASES: list[tuple[str, str, str, str | dict[str, object], list[str]]] = [
     ("anysearch", "POST", "/v1/search", "search", ["AnySearch result"]),
+    ("epochal", "POST", "/v1/search", "search", ["Live result", "Second hit"]),
     ("apify", "POST", "/custom-search", "search", ["First", "Second"]),
     ("brave", "GET", "/res/v1/web/search", "search", ["Brave result"]),
     (
@@ -275,6 +276,14 @@ async def test_web_search_shares_one_decode(
 _WEB_FETCH_CASES: list[
     tuple[str, str, str, str | dict[str, object], str, str | URLFetchCandidate]
 ] = [
+    (
+        "epochal",
+        "POST",
+        "/v1/fetch",
+        "fetch",
+        "example.org/article",
+        "  # 阅读\n\nAn extracted page.\n",
+    ),
     ("apify", "POST", "/custom-fetch", "fetch", "origin.test/page", "  # Article\n\n正文。\n"),
     (
         "context_dev",
@@ -656,12 +665,38 @@ async def test_text_fetch_does_not_infer_json(provider: str) -> None:
     assert counts == [0]
 
 
+async def test_alphaxiv_mcp_skips_standard_decode() -> None:
+    from tests.support.alphaxiv import tool_response
+
+    responses: list[httpx.Response] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        response = tool_response(request, "A complete paper.")
+        responses.append(response)
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
+        adapter = _web_adapter("alphaxiv", executor)
+        assert isinstance(adapter, URLFetchProvider)
+        with json_decode_calls() as decodes:
+            result = await adapter.fetch(normalize_url("https://arxiv.org/abs/1706.03762"))
+    assert not decodes
+    assert result == URLFetchCandidate("A complete paper.", "A complete paper.")
+    assert len(responses) == 1
+
+
 def test_registered_web_capabilities_match_wire_cases() -> None:
     registry = build_default_registry()
     # Native dual searches live in test_baiduqianfan and test_zhihu. DeepSeek
     # and the Decodo custom codec have dedicated real-executor tests above.
     search = {case[0] for case in _WEB_SEARCH_CASES} | {"baiduqianfan", "zhihu", "deepseek"}
-    fetch = {case[0] for case in _WEB_FETCH_CASES} | {*_TEXT_FETCH, "deepseek", "decodo"}
+    fetch = {case[0] for case in _WEB_FETCH_CASES} | {
+        *_TEXT_FETCH,
+        "deepseek",
+        "decodo",
+        "alphaxiv",
+    }
     assert {item.name for item in registry.for_stage("search")} == search
     assert {item.name for item in registry.for_stage("fetch")} == fetch
 

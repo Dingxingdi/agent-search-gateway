@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from ..provider_options import OperationPolicy
+from ..url_normalization import NormalizedURL
 from .contracts import ProviderCapabilities
 from .search_inputs import SearchBinder, prefer_question
 
@@ -30,6 +31,7 @@ class WebProviderRegistration:
     transport_kind: Callable[[Mapping[str, object], bool], str] | None = None
 
     bind_search: SearchBinder = prefer_question
+    supports_url: Callable[[NormalizedURL], bool] | None = None
 
     @property
     def credential_option_keys(self) -> frozenset[str]:

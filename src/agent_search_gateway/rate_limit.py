@@ -3,7 +3,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -170,6 +170,17 @@ def initial_rate_budget(
         yield
     finally:
         _initial_budget.reset(token)
+
+
+def transfer_initial_rate_budget() -> AbstractContextManager[None]:
+    """Move the owner's one-shot permit budget to one explicitly chosen child."""
+    binding = _initial_budget.get()
+    if binding is None or binding[0] is not asyncio.current_task():
+        return nullcontext()
+    _, gate, budget = binding
+    _initial_budget.set(None)
+    # The context manager binds the task that enters it, preserving task and gate isolation.
+    return initial_rate_budget(gate, budget)
 
 
 def consume_initial_rate_budget(gate: RateGate) -> SelectionBudget | None:
