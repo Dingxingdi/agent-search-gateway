@@ -1018,9 +1018,10 @@ async def test_stdout_over_limit_fails_and_reaps_child(
     command = write_fake_cli(
         tmp_path,
         f"""
-        Path({str(ready)!r}).write_text(json.dumps({{
-            "pid": os.getpid(), "children": [], "cwd": os.getcwd(),
-        }}))
+        target = Path({str(ready)!r})
+        pending = target.with_suffix(".tmp")
+        pending.write_text(json.dumps({{"pid": os.getpid(), "children": [], "cwd": os.getcwd()}}))
+        pending.replace(target)
         if {stream!r} == "stdout":
             print(json.dumps({{"status": "SUCCESS", "response": "partial"}}), flush=True)
         output = sys.stdout.buffer if {stream!r} == "stdout" else sys.stderr.buffer
