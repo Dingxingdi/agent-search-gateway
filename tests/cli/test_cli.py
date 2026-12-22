@@ -470,7 +470,8 @@ def test_options_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert "secrets" in help_text
     if command == "fetch":
         assert "--options JSON" in help_text
-        assert '{"alias":{"field":1}}' in help_text
+        assert '{"name":{"field":1}}' in help_text
+        assert "native or LLM" in help_text and "provider name" in help_text
         assert "does not select providers" in help_text
         assert "map only" in help_text
         assert "--provider" not in help_text
@@ -479,6 +480,7 @@ def test_options_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
             assert flag in help_text
         assert "--options" not in help_text
         assert '{"name":[{"interface":"web"}]}' in help_text
+        assert "extra charges" in help_text
 
 
 @pytest.mark.parametrize(

@@ -124,8 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="JSON",
         action=_JSONOnce,
         help=(
-            """Native options by exact alias in one JSON map, e.g. '{"alias":{"field":1}}'. """
-            "The map does not select providers. Fetch accepts a map only. " + warning
+            "Set options for a native or LLM Fetch interface by exact provider name. "
+            """Fetch accepts a map only, e.g. '{"name":{"field":1}}'. """
+            "The map does not select providers or change post-processing. " + warning
         ),
     )
     return parser

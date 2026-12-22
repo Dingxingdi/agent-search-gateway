@@ -61,8 +61,9 @@ _TOOLS = {
     "fetch": (
         _FetchArgs.model_json_schema(),
         "Fetch an HTTP(S) URL directly and return its final text, optionally focused on a topic. "
-        "Pass native options only as an object keyed by exact provider alias. Options do not "
-        "select providers or bypass cached content. Never include secrets.",
+        "Set native or LLM Fetch options in an object keyed by exact provider name. "
+        "Options do not select providers, change post-processing or bypass cached content. "
+        "Never include secrets.",
     ),
 }
 

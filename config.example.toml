@@ -11,12 +11,13 @@
 # true honors HTTPX environment proxies/NO_PROXY; false connects directly with TLS verification.
 # Both modes keep SSL_CERT_FILE (preferred) / SSL_CERT_DIR CA settings. Restart after edits.
 #
-# See README.md#unified-search-migration and README.md#provider-options-migration.
-# Omitting interface tries all enabled Search interfaces. Each call can incur charges.
+# See README.md#provider-configuration-migration and README.md#provider-options-migration.
+# Omitting interface can add paid calls when several enabled Search interfaces accept the input.
 # Use --providers '{"parallel":[{"interface":"web"}]}' for one Search target. Fetch keeps its --options map.
 # Put native defaults in web.extra_body, academic.extra_body, fetch.extra_body or resolve.extra_body.
 # Each LLM interface needs its own model when enabled. Academic and Fetch are opt-in.
-# fetch.order ranks enabled content providers. fetch_llm selects separate post-processing calls.
+# fetch.order ranks enabled content providers. Generated Fetch adds a model call or process.
+# fetch_llm selects separate post-processing calls.
 # Use extra_body in individual Search entries for overrides. Never put secrets in options.
 # OA and Fetch LLM settings are configuration only. Fetch may reuse cached content.
 # Uncomment one provider option in place, before credentials. Without an explicit
@@ -403,6 +404,7 @@ api_url = "https://api.context.dev"
 api_key_env = "CONTEXT_DEV_API_KEY"
 
 [providers.valyu]
+# Web Search, Academic Search and Fetch use the same ordered credentials below.
 web.enabled = false
 fetch.enabled = false
 # Web Search requests 1–20 results (default 5). Pay 0.1 credit per returned result.
@@ -458,12 +460,14 @@ fetch.enabled = false
 # web.extra_body.count = 5
 
 [[providers.deepseek.credentials]]
-# Share the member window across Search, Fetch and retries; upstream account limits also apply.
+# Share this window across Search, Fetch and retries using this key, including a custom LLM
+# configured with the same key. Upstream account limits also apply.
 rate_limits = [{ requests = 25, period_seconds = 1 }]
 api_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 
 [providers.alphaxiv]
+# Academic Search and Fetch use the same ordered credentials below.
 web.enabled = false
 fetch.enabled = false
 # Fetch reads full text from eligible arXiv and alphaXiv links.

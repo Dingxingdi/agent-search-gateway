@@ -75,6 +75,9 @@ def _check_cli_parity(cli: Path, alias: Path, home: Path) -> None:
             else (canonical.stderr, canonical.stdout)
         )
         assert _CLI in output and expected in output and not empty, flags
+        if flags == ["search", "--help"]:
+            help_text = " ".join(output.split())
+            assert "interface" in help_text and "extra charges" in help_text
         if status == 1:
             assert "Traceback" not in output and "/" not in output and "wheel smoke" not in output
 
@@ -109,7 +112,9 @@ async def _check_fetch(
     ]
 
 
-async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
+async def _check_daemon_commands(
+    cli: Path, alias: Path, home: Path, mcp: Path | None = None
+) -> None:
     import httpx
 
     from agent_search_gateway.config import resolve_config
@@ -217,13 +222,17 @@ async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
                 ]
             events.clear()
             await _check_fetch(cli, alias, home, paths.socket_file, events)
+            if mcp is not None:
+                events.clear()
+                await _check_mcp(mcp, home, serving=True)
+                assert events == ["search"]
         finally:
             async with asyncio.timeout(5):
                 await daemon.stop_for_test()
                 await serving
 
 
-async def _check_mcp(executable: Path, home: Path) -> None:
+async def _check_mcp(executable: Path, home: Path, *, serving: bool = False) -> None:
     from mcp import types
     from mcp.client import Client
     from mcp.client.stdio import StdioServerParameters
@@ -234,6 +243,27 @@ async def _check_mcp(executable: Path, home: Path) -> None:
         assert client.protocol_version
         tools = (await client.list_tools()).tools
         assert sorted(tool.name for tool in tools) == ["fetch", "search"]
+        search = next(tool for tool in tools if tool.name == "search")
+        assert "costs" in (search.description or "")
+        schema = search.input_schema
+        items = schema["properties"]["providers"]["additionalProperties"]["items"]
+        entry = schema["$defs"][items["$ref"].split("/")[-1]]
+        assert entry["properties"]["interface"]["enum"] == ["web", "academic"]
+        if serving:
+            result = await client.call_tool(
+                "search",
+                {"keywords": ["wheel smoke"], "providers": {"langsearch": [{"interface": "web"}]}},
+            )
+            assert not result.is_error and result.structured_content is None
+            (message,) = result.content
+            assert isinstance(message, types.TextContent)
+            assert message.text.endswith("\n")
+            assert json.loads(message.text) == {
+                "type": "web",
+                "url": "https://example.test/article",
+                "abstract": "Abstract",
+            }
+            return
         result = await client.call_tool("search", {"keywords": ["wheel smoke"]})
         assert result.is_error and result.structured_content is None
         (message,) = result.content
@@ -258,7 +288,7 @@ def main() -> None:
     with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
         home = Path(directory)
         _check_cli_parity(cli, alias, home)
-        asyncio.run(_check_daemon_commands(cli, alias, home))
+        asyncio.run(_check_daemon_commands(cli, alias, home, mcp if args.mode == "mcp" else None))
 
         for flags in ([], ["--version"]):
             probe = _run(home, sys.executable, "-I", "-c", _CLI_PROBE, *flags)

@@ -46,6 +46,7 @@ async def test_mcp_lists_only_search_and_fetch_with_nonnullable_search_fields(
         if tool.name == "fetch":
             assert "http(s) url directly" in description and "text" in description
             assert "cache" in description
+            assert "native or llm" in description and "provider name" in description
             assert schema["required"] == ["url"]
             assert set(properties) == {"url", "focus", "options"}
             assert properties["url"]["type"] == "string"
@@ -58,6 +59,7 @@ async def test_mcp_lists_only_search_and_fetch_with_nonnullable_search_fields(
         assert (
             "jsonl" in description and "provider name" in description and "interface" in description
         )
+        assert "omitting interface" in description and "costs" in description
         assert not schema.get("required")
         assert set(properties) == {"keywords", "question", "providers", "include_others"}
         terms = properties["keywords"]

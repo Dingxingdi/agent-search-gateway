@@ -6,9 +6,9 @@ Search and Fetch remain independent capabilities of the same provider.
 ## Replace the existing You.com table
 
 The [main example configuration](../config.example.toml) retains its original
-disabled REST configuration. To use only free MCP, remove every existing
-`[[providers.youcom.credentials]]` entry, including all REST members, and
-replace the provider and its members with the following configuration.
+disabled REST configuration. To use only free MCP, replace the entire
+`[providers.youcom]` table, including any interface subtables and every
+`[[providers.youcom.credentials]]` entry, with the following configuration.
 
 ```toml
 [providers.youcom]
@@ -41,9 +41,11 @@ so fields intended for REST can fail on MCP in a mixed pool. See the
 The provider name remains `youcom`. No mode option, SDK installation, or MCP
 service deployment is needed.
 
-After editing, run `asg doctor` and restart the gateway. Restarting clears
-in-memory URL admission and prepared content. You can still `fetch` a known
-HTTP(S) URL directly.
+After editing, run `asg doctor` with the matching version. Once it succeeds,
+run `asg stop`, then `asg start`. Check `asg status` from another terminal.
+A restart clears local quota counters, cooldowns and cached content. The
+upstream daily allowance still applies. You can `fetch` a known HTTP(S) URL
+directly.
 
 ## Existing REST behavior and quota
 

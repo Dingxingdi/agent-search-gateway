@@ -8,6 +8,14 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking change.** [Migrate existing provider tables and Search selectors](README.md#provider-configuration-migration). One `providers` table now holds all interfaces for each name. Omitting `interface` can add paid Search calls. One daemon shares HTTP limits and 429 cooldowns by actual key value, including across provider names. Anonymous services share by name, and open-webSearch shares by instance URL.
+
+### Added
+
+- Opt in to Academic Search and generated Fetch for custom LLMs and Antigravity. Generated Fetch adds a body source before the existing post-processing stages.
+
 ## [10.1.0] - 2026-12-19
 
 ### Added

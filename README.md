@@ -7,6 +7,8 @@
 
 **Breaking change in v10.0.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. For v9.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/README.md).
 
+If your installed version uses the unified `providers` table, see [provider configuration migration](#provider-configuration-migration) before reusing an older configuration.
+
 The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently.
 
 ## Installation
@@ -277,7 +279,7 @@ Work on a copy of `~/.config/agent-search-gateway-cli/config.toml`. The daemon a
 
 Merge Valyu and alphaXiv by name. Check each account’s permissions, endpoints, regions, contacts and limits before choosing the ordered `credentials` array, `credential_strategy` and `use_proxy`. Every enabled interface can use every member. Combining old lists without checking can send requests to an unintended account.
 
-Change `{"academic:valyu":[{}]}` to `{"valyu":[{"interface":"academic"}]}`. To keep one Web call for a model or Agent, specify `"interface":"web"`. Omitting `interface` can trigger additional paid calls. See [unified Search migration](#unified-search-migration).
+Change `{"academic:valyu":[{}]}` to `{"valyu":[{"interface":"academic"}]}`. To keep one Web call for a model or Agent, specify `"interface":"web"`. Omitting `interface` can trigger additional paid calls. See the [complete TOML and Search request](docs/public-interface.md#unified-provider-migration-example) and the [unified Search migration](#unified-search-migration).
 
 Keep a backup when placing the edited file at the configuration path. Run `asg doctor` with the matching version. After it succeeds, run `asg stop`, then `asg start` in the foreground. Check `asg status` from another terminal. Restart MCP with the same version. To roll back, restore the old file and matching programs together. Restart after rotating keys. A restart clears local counters and cooldowns while upstream limits may still apply.
 
@@ -343,7 +345,7 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 
 ### Web provider capabilities
 
-The gateway has 42 registrations across 33 Web providers, 8 Academic providers and 1 open-access resolver. Valyu and alphaXiv each span both provider families, giving 40 unique names.
+The gateway has 42 registrations across 33 Web providers, 8 Academic providers and 1 open-access resolver. There are 40 unique built-in names. Valyu appears in both provider families with Web Search, Academic Search and Fetch. alphaXiv appears in both with Academic Search and Fetch.
 
 | Provider | Search | Fetch |
 |---|---:|---:|
@@ -444,7 +446,7 @@ agent-search-gateway fetch https://example.org/
 
 DeepSeek Search accepts 1–128 characters after outer whitespace trimming. By default it sends only the query. The returned `summary` (or fallback snippet) is metadata, not a page body. Search does not explicitly request content; any actual returned body follows the existing deferred cache pipeline. Fetch uses enabled Fetch providers and `fetch.order`, not `--providers`; enable Fetch only for DeepSeek to isolate it. DeepSeek Fetch accepts normalized URLs of at most 8192 characters without userinfo. Its Markdown candidate still goes through the normal Judge and Safety stages, and the response adds no URL identity guarantee. Both response-body previews are suppressed; failures use fixed safe messages and existing diagnostics.
 
-The example shares a 25-requests-per-second member window across Search, Fetch and retries. See [DeepSeek rate limits and billing](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and billing, and the [public interface](docs/public-interface.md#deepseek-search-and-fetch) for the request and response contracts.
+The example applies a 25-requests-per-second window to Search, Fetch and retries using the same key. A custom LLM configured with that key shares the quota and must set the same limits. See [DeepSeek rate limits and billing](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and billing, and the [public interface](docs/public-interface.md#deepseek-search-and-fetch) for the request and response contracts.
 
 #### alphaXiv paper search and Fetch
 
@@ -1220,7 +1222,7 @@ Duplicate entries run independently and share the configured limits.
 Each Agent process uses a private temporary working directory and starts a new
 conversation. Multiple calls can queue behind the same quota. A successful empty
 response counts toward partial success. If every invocation fails, Search writes
-no file. Use academic providers for paper metadata.
+no file. Use the Academic interface for paper metadata.
 
 | Budget | Limit |
 |---|---|

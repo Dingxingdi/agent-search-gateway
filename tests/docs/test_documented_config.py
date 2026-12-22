@@ -950,6 +950,51 @@ async def test_alphaxiv_and_epochal_examples_reach_the_documented_operations(
     ]
 
 
+async def test_migration_examples_preserve_interface_counts_and_shared_quota_rules(
+    tmp_path: Path,
+) -> None:
+    from agent_search_gateway.orchestrators.search_plan import prepare_plan
+    from agent_search_gateway.search_request import parse_search_request
+    from tests.support.unified_quotas import MIGRATION_CALLS, MIGRATION_ENV, migration_example
+
+    sample, fields = migration_example()
+    registry = build_default_registry()
+    config = resolve_config(sample, registry, MIGRATION_ENV)
+    native, llm, valyu, agent = config.providers
+    assert [p.name for p in config.providers] == [
+        "deepseek",
+        "deepseek_llm",
+        "valyu",
+        "antigravity",
+    ]
+    assert set(native.interfaces) == {"web", "fetch"}
+    assert all(set(p.interfaces) == {"web", "academic", "fetch"} for p in (llm, valyu, agent))
+    assert config.fetch_order == ("valyu", "deepseek", "deepseek_llm", "antigravity")
+    assert [len(p.credentials) for p in config.providers] == [1, 1, 1, 0]
+    assert native.credentials[0].quota_ref is llm.credentials[0].quota_ref
+    assert native.credentials[0].quota_ref is not valyu.credentials[0].quota_ref
+    model = LLMInvocation("deepseek_llm", "example-model", {})
+    assert all(interface.invocation == model for interface in llm.interfaces.values())
+    assert config.fetch_llm.public_pool.invocations == (model,)
+    runtime = await Runtime.build(config, RuntimePaths.from_home(tmp_path))
+    try:
+        request = parse_search_request(fields)
+        plan = prepare_plan(request, runtime.search_orchestrator._catalog)
+        assert tuple((c.key.provider, c.key.interface, c.ordinal) for c in plan.calls) == (
+            MIGRATION_CALLS
+        )
+    finally:
+        await runtime.aclose()
+
+    sample["providers"]["deepseek_llm"]["credentials"][0]["max_concurrency"] = 2
+    with pytest.raises(ConfigFailure, match="max_concurrency"):
+        resolve_config(sample, registry, MIGRATION_ENV)
+    resolve_config(sample, registry, {**MIGRATION_ENV, "KEY_B": "different"})
+    policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
+    section = policy.partition("### Unified provider migration example")[2].split("\n### ", 1)[0]
+    assert re.search(r"omit\w*\s+`interface`[^.]*\b(charges|costs|paid)\b", section, re.I)
+
+
 async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_path: Path) -> None:
     from agent_search_gateway.orchestrators.search_plan import LLMCall, prepare_plan
     from agent_search_gateway.search_request import parse_search_request
