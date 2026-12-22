@@ -38,7 +38,7 @@ from .providers.catalog import (
 )
 from .providers.llm.options import LLM_PROTOCOL_PAIRS, search_llm_option_error
 from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry, WebProviderRegistration
-from .quota import QuotaIndex, QuotaRef
+from .quota import QuotaIndex, QuotaRef, instance_base
 
 ProviderKind = Literal["native", "llm", "agent"]
 CredentialStrategy = Literal["round_robin", "fill_first"]
@@ -742,14 +742,21 @@ def _bind_interfaces(
 
 
 def _bind_quota(
-    credential: ResolvedCredential, quotas: QuotaIndex, path: str
+    name: str, credential: ResolvedCredential, quotas: QuotaIndex, path: str
 ) -> ResolvedCredential:
-    if credential.api_key is None:
-        return credential
     rate = credential.rate_policy
     windows = tuple(sorted((w.requests, w.period_seconds) for w in rate.windows))
     policy = (windows, rate.min_interval_seconds, credential.max_concurrency)
-    ref = quotas.match(("key", credential.api_key.reveal()), policy, path)
+    if credential.api_key is not None:
+        ref = quotas.match(("key", credential.api_key.reveal()), policy, path)
+    elif name == "open_websearch":
+        # The adapter imports HTTP runtime code that depends on configuration.
+        from .providers.web.open_websearch import DEFAULT_API_URL
+
+        url = cast(str, credential.options.get("api_url", DEFAULT_API_URL))
+        ref = quotas.match(("instance", instance_base(url)), policy, path)
+    else:
+        ref = quotas.match(("public", name), policy, path)
     if isinstance(ref, str):
         raise _config_error(ref)
     return replace(credential, quota_ref=ref)
@@ -830,7 +837,7 @@ def _resolve_credentials(
             if kind is not None:
                 kinds.append(kind)
         if provider.active:
-            credentials.append(_bind_quota(credential, quotas, path))
+            credentials.append(_bind_quota(provider.name, credential, quotas, path))
     if not provider.active:
         return provider
     resolved = tuple(credentials)

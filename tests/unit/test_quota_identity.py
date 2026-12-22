@@ -1,6 +1,10 @@
 import hashlib
 import json
+import socket
+import subprocess
+from collections.abc import Mapping
 
+import httpx
 import pytest
 
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
@@ -155,3 +159,142 @@ def _assert_invalid_limit(field: str, invalid: object) -> None:
         _resolve(first_policy=policy)
     assert field in exc.value.message
     assert exc.value.__context__ is None
+
+
+def _native(**providers: object) -> ProviderSet:
+    return resolve_providers(
+        {
+            "providers": {
+                **providers,
+                "judge": {
+                    "type": "llm",
+                    "protocol": "openai",
+                    "api_endpoint": "chat_completions",
+                    "credentials": [{"api_key_env": "KEY", "api_url": _URL}],
+                },
+            },
+            "fetch_llm": {"providers": [{"provider": "judge", "model": "judge"}]},
+        },
+        build_default_registry(),
+        {"KEY": _KEY, "MAIL_A": "a@example.test", "MAIL_B": "b@example.test"},
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+
+
+def _web(*members: Mapping[str, object]) -> dict[str, object]:
+    return {"web": {"enabled": True}, "credentials": list(members)}
+
+
+def test_instance_path_prefix_is_part_of_the_anonymous_quota() -> None:
+    first = {"api_url": "HTTP://EXAMPLE.TEST:80/a/"}
+    second = {"api_url": "http://example.test/a"}
+    third = {"api_url": "http://example.test/b"}
+    provider, _ = _native(open_websearch=_web(first, second, third)).providers
+    a, b, c = provider.credentials
+    assert a.quota_ref is b.quota_ref
+    assert c.quota_ref is not a.quota_ref
+    assert a.options == first
+    with pytest.raises(ConfigFailure) as exc:
+        _native(
+            open_websearch=_web(
+                {**first, "max_concurrency": 1}, {**second, "max_concurrency": 2}, third
+            )
+        )
+    assert exc.value.message == (
+        "providers.open_websearch.credentials[0] and "
+        "providers.open_websearch.credentials[1] disagree on max_concurrency"
+    )
+
+
+def test_public_quota_ignores_contact_email_and_separates_keyed_members() -> None:
+    free = {"api_url": "https://api.you.com/mcp/free"}
+    youcom, crossref, judge = _native(
+        youcom=_web(free, free, {"api_key_env": "KEY"}),
+        crossref={
+            "academic": {"enabled": True},
+            "credentials": [{"contact_email_env": "MAIL_A"}, {"contact_email_env": "MAIL_B"}],
+        },
+    ).providers
+    first, second, keyed = youcom.credentials
+    a, b = crossref.credentials
+    assert first.quota_ref is second.quota_ref
+    assert a.quota_ref is b.quota_ref
+    assert keyed.quota_ref is judge.credentials[0].quota_ref
+    assert len({a.quota_ref, first.quota_ref, keyed.quota_ref}) == 3
+
+
+def test_instance_identity_is_local_and_preserves_effective_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("quota resolution must not perform external I/O")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(httpx, "Client", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    provider, _ = _native(
+        open_websearch=_web(
+            {},
+            {"api_url": "http://127.0.0.1:3210/"},
+            {"api_url": "HTTPS://[2001:DB8::1]:443/A/"},
+            {"api_url": "https://[2001:db8::1]/A"},
+            {"api_url": "https://[2001:db8::1]/a"},
+            {"api_url": "https://[2001:db8::1]:444/A"},
+            {"api_url": "http://[2001:db8::1]/A"},
+        )
+    ).providers
+    default, explicit, upper, lower, path, port, scheme = (
+        c.quota_ref for c in provider.credentials
+    )
+    assert default is explicit
+    assert upper is lower
+    assert len({default, upper, path, port, scheme}) == 5
+    assert "2001:" not in repr(provider) + repr(upper)
+
+
+@pytest.mark.parametrize("port", ["bad", "65536", "0"])
+def test_invalid_instance_port_is_a_safe_field_error(port: str) -> None:
+    with pytest.raises(ConfigFailure) as exc:
+        _native(open_websearch=_web({"api_url": f"http://private.example:{port}/hidden"}))
+    assert exc.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.open_websearch.credentials[0].api_url" in exc.value.message
+    assert exc.value.__context__ is None
+    assert "private.example" not in repr(exc.value)
+
+
+@pytest.mark.parametrize("field", _POLICY)
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize("name", ["crossref", "open_websearch"])
+def test_anonymous_policy_conflicts(name: str, field: str, missing: bool) -> None:
+    other = dict(_POLICY)
+    if missing:
+        del other[field]
+    else:
+        other[field] = [_LONG] if field == "rate_limits" else 3
+    interface = "web" if name == "open_websearch" else "academic"
+    with pytest.raises(ConfigFailure) as exc:
+        _native(**{name: {interface: {"enabled": True}, "credentials": [_POLICY, other]}})
+    assert exc.value.message == (
+        f"providers.{name}.credentials[0] and providers.{name}.credentials[1] disagree on {field}"
+    )
+
+
+def test_agent_limits_belong_to_one_process_provider_outside_http_credentials() -> None:
+    agent, judge = _native(
+        antigravity={
+            **_POLICY,
+            "web": {"enabled": True},
+            "academic": {"enabled": True},
+            "fetch": {"enabled": True},
+        }
+    ).providers
+    assert set(agent.interfaces) == {"web", "academic", "fetch"}
+    assert not agent.credentials
+    assert agent.agent is not None
+    assert agent.agent.name == "antigravity"
+    assert agent.agent.max_concurrency == 2
+    assert agent.agent.rate_policy.min_interval_seconds == 1
+    assert judge.credentials[0].max_concurrency is None
