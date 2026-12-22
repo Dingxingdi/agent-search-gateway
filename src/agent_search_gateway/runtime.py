@@ -6,7 +6,7 @@ import os
 import ssl
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, TypeVar, cast
 
 import httpx
@@ -14,7 +14,7 @@ import httpx
 from .academic.aggregator import PaperAggregator
 from .academic.cached_resolver import CachedOAResolver
 from .concurrency import CapacityGate, ProviderQuotaManager, join_cleanup, make_capacity_gate
-from .config import ResolvedConfig, ResolvedCredential
+from .config import ResolvedConfig, ResolvedCredential, ResolvedLLMInvocationPool
 from .credential_pool import CredentialMember, CredentialPool
 from .errors import ConfigFailure, ErrorCode
 from .llm.stages import LLMStages
@@ -478,7 +478,7 @@ class OptionPrivacy:
             if "resolve" in p.interfaces
         )
         private = set[SearchKey]()
-        fetch = False
+        fetch = any(item.private or item.extra_body for _, item in config.fetch_llm.entries())
         for provider in config.providers:
             for key, interface in provider.interfaces.items():
                 if key == "resolve":
@@ -489,6 +489,17 @@ class OptionPrivacy:
                     else:
                         private.add(SearchKey(provider.name, key))
         return cls(search=frozenset(private), fetch=fetch)
+
+
+def _stage_pool(pool: ResolvedLLMInvocationPool) -> ResolvedLLMInvocationPool:
+    """Bind stage defaults without changing the resolved configuration."""
+    return replace(
+        pool,
+        invocations=tuple(
+            replace(item, options_supplied=True) if item.extra_body else item
+            for item in pool.invocations
+        ),
+    )
 
 
 def _ordered_fetch(
@@ -605,12 +616,12 @@ class Runtime:
                 llm_clients,
                 fetch_scheduler=FetchLLMScheduler(
                     llm_clients,
-                    public_pool=config.fetch_llm.public_pool,
+                    public_pool=_stage_pool(config.fetch_llm.public_pool),
                     stage_pools={
-                        "judge": config.fetch_llm.judge,
-                        "safety": config.fetch_llm.safety,
-                        "content_clean": config.fetch_llm.content_clean,
-                        "focus_summary": config.fetch_llm.focus_summary,
+                        "judge": _stage_pool(config.fetch_llm.judge),
+                        "safety": _stage_pool(config.fetch_llm.safety),
+                        "content_clean": _stage_pool(config.fetch_llm.content_clean),
+                        "focus_summary": _stage_pool(config.fetch_llm.focus_summary),
                     },
                     request_timeout_seconds=config.retry.request_timeout_seconds,
                 ),

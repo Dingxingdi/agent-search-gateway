@@ -11,7 +11,7 @@ from ..errors import ErrorCode, ExecutionFailure
 from ..fetch_content_parser import FetchUnavailable
 from ..llm.stages import LLMStages, cheap_check
 from ..models import FetchOutcome
-from ..observability import elapsed_ms, log_event, target_url_for_log
+from ..observability import elapsed_ms, fetch_stage_context, log_event, target_url_for_log
 from ..provider_options import OptionsMap, PreparedOptions, prepare_selected_options
 from ..providers.contracts import FetchReservation, ReservableFetchProvider, URLFetchCandidate
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
@@ -54,8 +54,14 @@ class FetchScheduler:
     async def fetch_until_accepted(
         self, url: NormalizedURL, *, prepared: Mapping[str, PreparedOptions] | None = None
     ) -> FetchOutcome:
-        if prepared is None:
-            prepared = self.prepare_fetch_options(None, url=url)
+        with fetch_stage_context("fetch"):
+            if prepared is None:
+                prepared = self.prepare_fetch_options(None, url=url)
+            return await self._fetch(url, prepared)
+
+    async def _fetch(
+        self, url: NormalizedURL, prepared: Mapping[str, PreparedOptions]
+    ) -> FetchOutcome:
         semantic_failure_seen = False
         failures: list[ExecutionFailure] = []
         remaining = []

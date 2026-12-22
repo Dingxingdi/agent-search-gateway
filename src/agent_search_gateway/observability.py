@@ -403,6 +403,19 @@ def search_invocation_context(provider: str, interface: str, ordinal: int) -> It
         _search_invocation.reset(previous)
 
 
+_fetch_stage: ContextVar[str | None] = ContextVar("fetch_stage", default=None)
+
+
+@contextmanager
+def fetch_stage_context(stage: str) -> Iterator[None]:
+    """Bind the stage to its pool observers and physical calls."""
+    previous = _fetch_stage.set(stage)
+    try:
+        yield
+    finally:
+        _fetch_stage.reset(previous)
+
+
 def log_event(
     logger: logging.Logger,
     level: int,
@@ -421,6 +434,9 @@ def log_event(
         if invocation is not None:
             # Never let fields originating downstream override the configured identity.
             fields["provider"], fields["interface"], fields["ordinal"] = invocation
+        stage = _fetch_stage.get()
+        if stage is not None:
+            fields["stage"] = stage
         identity = _credential_identity.get()
         if (
             identity is not None
