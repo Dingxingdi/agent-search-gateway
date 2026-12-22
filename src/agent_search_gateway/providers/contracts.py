@@ -194,6 +194,10 @@ class ReservableLLMClient(LLMClient, Protocol):
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
     ) -> PreparedInput: ...
 
+    def require_reservation(
+        self, first: FetchReservation
+    ) -> CredentialReservation[PreparedLLMClient]: ...
+
     async def complete_text_reserved(
         self,
         invocation: LLMInvocation,

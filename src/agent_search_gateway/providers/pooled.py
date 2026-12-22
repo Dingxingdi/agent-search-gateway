@@ -270,6 +270,11 @@ class PooledLLMClient:
     ) -> PreparedInput:
         return self._prepare_request(invocation, messages)
 
+    def require_reservation(
+        self, first: FetchReservation
+    ) -> CredentialReservation[PreparedLLMClient]:
+        return self._pool.require_reservation(first)
+
     async def complete_text_reserved(
         self,
         invocation: LLMInvocation,
