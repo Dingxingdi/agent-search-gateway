@@ -17,18 +17,16 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
-from agent_search_gateway.config import resolve_config
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration._live_nimble_context_valyu import _private_daemon, opt_in
 from tests.integration.test_live_langsearch import _admitted, _search_argv
-from tests.runtime.test_new_web_runtime_assembly import _config
+from tests.support.live_config import build_live_config, key_env
 
-_KEY = "APIFY_API_TOKEN"
+_KEY = key_env("apify")
 _ENDPOINTS = {"search": "https://web-search.apify.actor", "fetch": "https://web-fetch.apify.actor"}
 _QUERY = "Python asyncio documentation"
 _TARGET = "https://example.org/"
@@ -259,25 +257,6 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
         clients.append(client)
         return client
 
-    raw = _config(
-        {
-            "apify": {
-                "web": {"enabled": stage == "search"},
-                "fetch": {"enabled": stage == "fetch"},
-                "credentials": [
-                    {
-                        "api_key_env": _KEY,
-                        "search_api_url": _ENDPOINTS["search"],
-                        "fetch_api_url": _ENDPOINTS["fetch"],
-                    }
-                ],
-            },
-        }
-    )
-    providers = raw["providers"]
-    assert isinstance(providers, dict)
-    providers.pop("secondary")
-    raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": 45}
     count = 0
     empty_before = False
     cli_ok = False
@@ -285,7 +264,13 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
     category = "workflow"
     start = datetime.now(UTC).isoformat(timespec="seconds")
     try:
-        config = resolve_config(raw, build_default_registry(), {_KEY: token, "TEST_LLM": "fixture"})
+        config = build_live_config(
+            "apify",
+            "web" if stage == "search" else "fetch",
+            {_KEY: token},
+            attempts=1,
+            timeout=45,
+        )
         runtime = await Runtime.build(config, paths, http_client_factory=factory)
         async with _private_daemon(runtime, paths), asyncio.timeout(70):
             with ExitStack() as stack:

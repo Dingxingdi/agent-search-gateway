@@ -19,12 +19,11 @@ import pytest
 
 from agent_search_gateway import cli
 from agent_search_gateway.concurrency import join_cleanup
-from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.web._json_projection import (
     parse_json_integer,
     shallow_json_projection,
@@ -36,10 +35,10 @@ from agent_search_gateway.search_result_urls import (
 )
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
-from tests.runtime.test_new_web_runtime_assembly import _config
+from tests.support.live_config import build_live_config, key_env
 
 _BASE = {"zenrows": "https://api.zenrows.com", "decodo": "https://data.decodo.com"}
-_KEYS = {"zenrows": "ZENROWS_API_KEY", "decodo": "DECODO_API_KEY"}
+_KEYS = {provider: key_env(provider) for provider in _BASE}
 _QUERY = "Python asyncio documentation"
 _TARGET = str(normalize_url("https://example.org"))
 _REQUEST_TIMEOUT = {"zenrows": 200, "decodo": 170}
@@ -108,20 +107,18 @@ class _Probe:
             )
             if self.provider == "zenrows":
                 pairs = parse_qsl(address.query, keep_blank_values=True, errors="strict")
-                expected = {
-                    "apikey": key,
-                    "extract" if self.stage == "search" else "response_type": "auto"
-                    if self.stage == "search"
-                    else "markdown",
-                }
+                expected = {"apikey": key}
+                if self.stage == "search":
+                    expected.update(extract="auto", mode="auto")
+                else:
+                    expected["response_type"] = "markdown"
                 names = [name for name, _ in pairs]
                 contract = (
                     endpoint_ok
                     and request.method == "GET"
                     and not request.content
                     and not request.headers.get_list("authorization")
-                    and len(pairs) == 3
-                    and len(set(names)) == 3
+                    and len(pairs) == len(set(names))
                     and set(names) == {*expected, "url"}
                 )
                 if contract:
@@ -452,26 +449,15 @@ def _verified_output(
 
 
 def _resolved(provider: str, stage: str, key: str) -> ResolvedConfig:
-    raw = _config(
-        {
-            provider: {
-                "web": {"enabled": stage == "search"},
-                "fetch": {"enabled": stage == "fetch"},
-                "credentials": [{"api_key_env": _KEYS[provider], "api_url": _BASE[provider]}],
-            },
-        }
-    )
-    providers = raw["providers"]
-    if isinstance(providers, dict):
-        providers.pop("secondary")
-    raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": _REQUEST_TIMEOUT[provider]}
-    return resolve_config(
-        raw,
-        build_default_registry(),
-        {
-            _KEYS[provider]: key,
-            "TEST_LLM": "fixture",
-        },
+    # Google requires adaptive access. Keep the additional cost confined to this probe.
+    adaptive = provider == "zenrows" and stage == "search"
+    return build_live_config(
+        provider,
+        "web" if stage == "search" else "fetch",
+        {_KEYS[provider]: key},
+        attempts=1,
+        timeout=_REQUEST_TIMEOUT[provider],
+        extra_body={"mode": "auto"} if adaptive else None,
     )
 
 

@@ -12,12 +12,9 @@ from dataclasses import asdict, dataclass
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
-from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.observability import DiagnosticText
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
-from agent_search_gateway.rate_limit import RateGate
+from tests.support.live_config import build_live_config, direct_adapters
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
@@ -100,9 +97,7 @@ def _collect_evidence(evidence: _Evidence) -> Iterator[None]:
 
 
 async def _run(env: Mapping[str, str], client_factory: Callable[[], httpx.AsyncClient]) -> None:
-    key = env.get("BAIDUQIANFAN_API_KEY")
-    if not key or not key.strip():
-        pytest.skip("BAIDUQIANFAN_API_KEY is not set")
+    config = build_live_config("baiduqianfan", "web", env, timeout=30)
     evidence = _Evidence()
     started = time.monotonic()
     failed = False
@@ -110,21 +105,13 @@ async def _run(env: Mapping[str, str], client_factory: Callable[[], httpx.AsyncC
         async with client_factory() as client:
             client.event_hooks["request"].append(evidence.request)
             client.event_hooks["response"].append(evidence.response)
-            executor = HttpExecutor(
-                client,
-                RetryPolicy(3, 0.25, 2.0, 30.0),
-                provider_name="baiduqianfan",
-                rate_gate=RateGate(ResolvedRatePolicy((ResolvedRateWindow(3, 1.0),))),
-            )
-            adapter = BaiduQianfanAdapter(
-                name="baiduqianfan",
-                secret=SecretValue(key),
-                http_executor=executor,
-            )
+            adapters, options = direct_adapters(config, client)
+            adapter = adapters.require_web()
+            assert isinstance(adapter, BaiduQianfanAdapter)
             with _collect_evidence(evidence):
                 # Retry-After can exceed the local backoff limit.
                 async with asyncio.timeout(_BUDGET_SECONDS):
-                    await adapter.search("Python 官方文档")
+                    await adapter.search("Python 官方文档", effective_options=options)
     except Exception:
         failed = True
 

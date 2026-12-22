@@ -47,10 +47,11 @@ def _request(provider: str, stage: str) -> httpx.Request:
                 if stage == "search"
                 else _TARGET
             ),
-            "extract" if stage == "search" else "response_type": "auto"
-            if stage == "search"
-            else "markdown",
         }
+        if stage == "search":
+            fields.update(extract="auto", mode="auto")
+        else:
+            fields["response_type"] = "markdown"
         return httpx.Request("GET", _BASE[provider] + "/v1/?" + urlencode(fields))
     return httpx.Request(
         "POST",
@@ -155,9 +156,12 @@ async def test_request_guard_rejects_wrong_dispatch() -> None:
 
 
 @pytest.mark.parametrize("stage", ["search", "fetch"])
-async def test_zenrows_guard_rejects_unsolicited_auto_mode(stage: str) -> None:
+async def test_zenrows_guard_requires_adaptive_mode_for_search_only(stage: str) -> None:
     request = _request("zenrows", stage)
-    request.url = request.url.copy_add_param("mode", "auto")
+    if stage == "search":
+        request.url = request.url.copy_remove_param("mode")
+    else:
+        request.url = request.url.copy_add_param("mode", "auto")
     with pytest.raises(ValueError, match="request_contract"):
         await _Probe("zenrows", stage).request(request, _SECRET)
 

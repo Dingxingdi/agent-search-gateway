@@ -9,19 +9,16 @@ import httpx
 import pytest
 
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.provider_options import prepare_options
+from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.providers.contracts import KeywordSearchProvider, URLFetchProvider
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
-from agent_search_gateway.providers.web.doubao import DoubaoAdapter
-from agent_search_gateway.providers.web.keenable import KeenableAdapter
-from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
 from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.live_config import build_live_config, direct_adapters, live_retry
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
@@ -29,13 +26,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 _PROVIDERS = ("doubao", "youcom", "keenable", "open_websearch")
-_POLICY = RetryPolicy(3, 0.25, 2.0, 30.0)
 _ENGINES = ("bing", "duckduckgo")
-_KEY_ENV = {
-    "doubao": "DOUBAO_" + "API_KEY",
-    "youcom": "YDC_" + "API_KEY",
-    "keenable": "KEENABLE_" + "API_KEY",
-}
 _KNOWN_CODES = frozenset(
     {
         "10400",
@@ -85,7 +76,6 @@ _KNOWN_CODES = frozenset(
         "unknown",
     }
 )
-_Adapter = DoubaoAdapter | YouComAdapter | KeenableAdapter | OpenWebSearchAdapter
 
 
 @dataclass
@@ -125,38 +115,6 @@ class _Observation:
             ]
 
 
-def _settings(provider: str) -> tuple[str, SecretValue | None]:
-    if provider == "open_websearch":
-        root = os.environ.get("OPEN_WEBSEARCH_API_URL")
-        if not root:
-            pytest.skip("OPEN_WEBSEARCH_API_URL is not set")
-        return root, None
-    variable = _KEY_ENV[provider]
-    value = os.environ.get(variable)
-    if not value:
-        pytest.skip(f"{variable} is not set")
-    roots = {
-        "doubao": "https://open.feedcoopapi.com/search_api",
-        "youcom": "https://ydc-index.io",
-        "keenable": "https://api.keenable.ai",
-    }
-    return roots[provider], SecretValue(value)
-
-
-def _adapter(
-    provider: str, root: str, secret: SecretValue | None, executor: HttpExecutor
-) -> _Adapter:
-    if provider == "open_websearch":
-        return OpenWebSearchAdapter(name=provider, api_url=root, http_executor=executor)
-    if secret is None:
-        raise ValueError("credential prerequisite")
-    if provider == "doubao":
-        return DoubaoAdapter(name=provider, api_url=root, secret=secret, http_executor=executor)
-    if provider == "youcom":
-        return YouComAdapter(name=provider, api_url=root, secret=secret, http_executor=executor)
-    return KeenableAdapter(name=provider, api_url=root, secret=secret, http_executor=executor)
-
-
 def _failure_fields(exc: Exception) -> tuple[str, str | None]:
     if isinstance(exc, HttpStatusFailure):
         category = "http_status"
@@ -175,7 +133,24 @@ def _failure_fields(exc: Exception) -> tuple[str, str | None]:
 
 
 async def _run(provider: str, stage: str) -> None:
-    root, secret = _settings(provider)
+    # Explicit local endpoint remains mandatory for the self-hosted service.
+    credential = None
+    extra = None
+    if provider == "open_websearch":
+        root = os.environ.get("OPEN_WEBSEARCH_API_URL")
+        if not root:
+            pytest.skip("OPEN_WEBSEARCH_API_URL is not set")
+        credential = {"api_url": root}
+        if stage == "search":
+            extra = {"engines": list(_ENGINES)}
+    config = build_live_config(
+        provider,
+        "web" if stage == "search" else "fetch",
+        os.environ,
+        timeout=30,
+        credential=credential,
+        extra_body=extra,
+    )
     observed = _Observation()
     metrics: dict[str, object] = {
         "provider": provider,
@@ -191,17 +166,12 @@ async def _run(provider: str, stage: str) -> None:
             limits=httpx.Limits(max_connections=None),
             event_hooks={"request": [observed.request], "response": [observed.response]},
         ) as client:
-            executor = HttpExecutor(client, _POLICY, provider_name=provider)
-            adapter = _adapter(provider, root, secret, executor)
+            adapters, options = direct_adapters(config, client)
+            adapter = adapters.require_web()
             if stage == "search":
+                assert isinstance(adapter, KeywordSearchProvider)
                 query = "Python programming language official documentation"
-                if isinstance(adapter, OpenWebSearchAdapter):
-                    options = prepare_options(
-                        adapter.search_policy, {"engines": list(_ENGINES)}, {}
-                    )
-                    hits = await adapter.search(query, effective_options=options)
-                else:
-                    hits = await adapter.search(query)
+                hits = await adapter.search(query, effective_options=options)
                 metrics["hits"] = len(hits)
                 valid = bool(hits) and all(
                     isinstance(hit.url, str)
@@ -213,7 +183,10 @@ async def _run(provider: str, stage: str) -> None:
                 if provider == "open_websearch":
                     valid = valid and observed.effective_list_matches
             else:
-                candidate = await adapter.fetch(normalize_url("https://www.python.org/about/"))
+                assert isinstance(adapter, URLFetchProvider)
+                candidate = await adapter.fetch(
+                    normalize_url("https://www.python.org/about/"), effective_options=options
+                )
                 metrics["content_length"] = len(candidate.raw_content)
                 valid = (
                     bool(candidate.raw_content.strip())
@@ -335,7 +308,10 @@ async def _run_youcom_mcp(query: str, transport: httpx.AsyncBaseTransport | None
             follow_redirects=False,
             event_hooks={"request": [guard]},
         ) as client:
-            executor = HttpExecutor(client, RetryPolicy(1, 0.25, 2.0, 30.0), provider_name="youcom")
+            # This intentionally keyless MCP route is separate from the REST template.
+            executor = HttpExecutor(
+                client, live_retry(timeout=30, attempts=1), provider_name="youcom"
+            )
             adapter = YouComAdapter(
                 name="youcom", api_url=_MCP_ENDPOINT, secret=None, http_executor=executor
             )

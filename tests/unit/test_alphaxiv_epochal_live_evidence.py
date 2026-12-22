@@ -24,7 +24,7 @@ _ENV = {"ALPHAXIV_API_KEY": _KEY, "EPOCHAL_API_KEY": _KEY}
 _PAPER = (
     "Attention Is All You Need\nIntroduction\n" + "multi-head attention " * 600 + "\nReferences"
 )
-_PAGE = "# Example Domain\nThis domain is for use in documentation examples."
+_PAGE = "# asyncio\n" + "Write concurrent code using the async/await syntax. " * 12
 _ROW = {"url": "https://example.org/", "snippet": "Example documentation."}
 _CASES = ["alphaxiv_search", "alphaxiv_fetch", "epochal_search", "epochal_fetch"]
 
@@ -160,6 +160,16 @@ async def test_partial_search_does_not_mask_a_failed_tool(tmp_path: Path) -> Non
     ("case", "reply", "category"),
     [
         ("epochal_search", {"results": []}, "search/zero_hits"),
+        (
+            "epochal_fetch",
+            {"status": "success", "source": "live", "content": "Example Domain " * 50},
+            "fetch/insufficient_text",
+        ),
+        (
+            "epochal_fetch",
+            {"status": "success", "source": "live", "content": "asyncio concurrent"},
+            "fetch/insufficient_text",
+        ),
         (
             "epochal_search",
             {"results": [{"url": "ftp://bad.test", "title": "x"}]},

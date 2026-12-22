@@ -18,13 +18,12 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
-from agent_search_gateway.config import ResolvedConfig, load_toml, resolve_config
+from agent_search_gateway.config import ResolvedConfig, load_toml
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.response import ResponseHeaders
 from agent_search_gateway.providers.web.brightdata import (
     _RECOVERABLE_SEARCH_CODES,
@@ -51,7 +50,7 @@ from tests.integration.test_live_deepseek import (
 from tests.integration.test_live_langsearch import _search_argv
 from tests.integration.test_live_zenrows_decodo import _private_daemon, _timed_out
 from tests.runtime.conftest import only_member
-from tests.runtime.test_new_web_runtime_assembly import _config
+from tests.support.live_config import build_live_config
 
 _BASE = "https://ub.api.brightdata.com"
 _ENDPOINT = _BASE + "/request"
@@ -325,19 +324,29 @@ def _resolved(stage: str, source: Mapping[str, object], env: Mapping[str, str]) 
     else:
         raise _Rejected("missing_key_or_zones")
 
-    selected = {
-        **provider,
-        "credentials": [{**member, "api_url": _BASE}],
-        "web": {"enabled": stage == "search"},
-        "fetch": {"enabled": stage == "fetch"},
+    # Only account-specific settings come from the selected user member.
+    # Never forward this credential to an arbitrary endpoint from a local file.
+    settings = {
+        field: effective[field]
+        for field in (
+            "api_key_env",
+            "search_zone",
+            "fetch_zone",
+            "max_concurrency",
+            "rate_limits",
+            "min_interval_seconds",
+        )
+        if field in effective
     }
-    raw = _config({"brightdata": selected})
-    raw["fetch"] = {"order": ["brightdata"]}
-    providers = raw["providers"]
-    if isinstance(providers, dict):
-        providers.pop("secondary")
-    raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": 30.0}
-    return resolve_config(raw, build_default_registry(), {"TEST_LLM": "fixture", ref: env[ref]})
+    return build_live_config(
+        "brightdata",
+        "web" if stage == "search" else "fetch",
+        {ref: env[ref]},
+        attempts=1,
+        timeout=30,
+        credential=settings,
+        use_proxy=provider.get("use_proxy"),
+    )
 
 
 class _ObservedClient(httpx.AsyncClient):
