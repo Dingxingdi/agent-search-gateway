@@ -879,7 +879,8 @@ async def test_rest_web_members_share_each_facade_and_respect_fetch_order(
             assert provider is cast(object, fetch[provider.name])
             assert isinstance(provider, PooledWebProvider)
             first, second = provider._pool._members
-            assert first.rate is None and first.capacity is None
+            assert first.capacity is None
+            assert first.rate is not None and first.rate.next_available_in_seconds() == 0
             assert second.capacity is not None and second.capacity.limit == 2
             assert second.rate is not None
             for member, prefix in ((first, "first"), (second, "next")):
@@ -969,9 +970,9 @@ async def test_langsearch_runtime_rotates_unlimited_credentials_as_one_search_pr
         assert search.name == "langsearch"
         assert runtime.web_fetch_providers == ()
         assert isinstance(search, PooledWebProvider)
-        assert all(
-            member.rate is None and member.capacity is None for member in search._pool._members
-        )
+        for member in search._pool._members:
+            assert member.capacity is None
+            assert member.rate is not None and member.rate.next_available_in_seconds() == 0
         for query in ("first query", "second query"):
             assert await search.search(query) == []
         assert [(str(r.url), r.headers["authorization"]) for r in requests] == [

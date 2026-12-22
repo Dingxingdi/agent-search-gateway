@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import math
-from itertools import count
 
 import httpx
 import pytest
@@ -29,35 +28,132 @@ def window_gate(clock: ManualClock, requests: int, period: float) -> RateGate:
     return RateGate(policy, monotonic=clock.monotonic, sleep=clock.sleep)
 
 
+async def test_empty_policy_observes_a_deferred_deadline() -> None:
+    clock = ManualClock()
+    await clock.advance_to(100)
+    sleeping = asyncio.Event()
+
+    async def sleep(seconds: float) -> None:
+        sleeping.set()
+        await clock.sleep(seconds)
+
+    gate = make_rate_gate(ResolvedRatePolicy(), monotonic=clock.monotonic, sleep=sleep)
+    sent: list[float] = []
+
+    def record_send(_waited: float) -> None:
+        sent.append(clock.now)
+
+    assert await gate.permit(timeout_seconds=0, before_reserve=record_send) == 0
+    gate.defer_until(120)
+    async with asyncio.timeout(1), asyncio.TaskGroup() as tasks:
+        second = tasks.create_task(gate.permit(timeout_seconds=35, before_reserve=record_send))
+        await sleeping.wait()
+        await clock.advance_to(105, wake_early=True)
+        gate.defer_until(108)
+        assert gate.next_available_in_seconds() == 15
+        assert gate.next_available_in_seconds() == 15
+        await clock.advance_to(110, wake_early=True)
+        gate.defer_until(135)
+        assert gate.next_available_in_seconds() == 25
+        await clock.advance_to(120)
+        assert gate.next_available_in_seconds() == 15
+        assert sent == [100]
+        await clock.advance_to(math.nextafter(135, -math.inf), wake_early=True)
+        assert not second.done()
+        assert sent == [100]
+        await clock.advance_to(135)
+    assert second.result() == 35
+    assert sent == [100, 135]
+    assert gate.next_available_in_seconds() == 0
+
+
 @pytest.mark.parametrize("limit", [None, 1])
 @pytest.mark.parametrize(
     ("policy", "delay"),
     [
-        (ResolvedRatePolicy(), None),
+        (ResolvedRatePolicy(), 0),
         (ResolvedRatePolicy((ResolvedRateWindow(1, 8),)), 8),
         (ResolvedRatePolicy(min_interval_seconds=2), 2),
         (ResolvedRatePolicy((ResolvedRateWindow(1, 8),), min_interval_seconds=2), 8),
     ],
 )
-async def test_capacity_and_rate_gates_are_independently_optional(
-    limit: int | None, policy: ResolvedRatePolicy, delay: float | None
+async def test_rate_policy_does_not_require_a_capacity_gate(
+    limit: int | None, policy: ResolvedRatePolicy, delay: float
 ) -> None:
     clock = ManualClock()
     capacity = make_capacity_gate(limit)
     rate = make_rate_gate(policy, monotonic=clock.monotonic, sleep=clock.sleep)
     assert (capacity is None) == (limit is None)
-    assert (rate is None) == (delay is None)
     lease = await capacity.try_lease() if capacity else None
     if capacity is not None:
         assert lease is not None and await capacity.try_lease() is None
-    if rate is not None:
-        assert rate.next_available_in_seconds() == 0
-        assert await rate.permit(timeout_seconds=0) == 0
+    assert rate.next_available_in_seconds() == 0
+    assert await rate.permit(timeout_seconds=0) == 0
     if lease is not None:
         await lease.release()
         assert capacity is not None and capacity.in_use == 0
-    if rate is not None:
-        assert rate.next_available_in_seconds() == delay
+    assert rate.next_available_in_seconds() == delay
+
+
+async def test_cooldown_and_rolling_limits_use_the_latest_opening() -> None:
+    clock = ManualClock()
+    policy = ResolvedRatePolicy(
+        (ResolvedRateWindow(2, 5), ResolvedRateWindow(3, 10)), min_interval_seconds=1
+    )
+    gate = make_rate_gate(policy, monotonic=clock.monotonic, sleep=clock.sleep)
+    sends: list[float] = []
+
+    def record_send(_waited: float) -> None:
+        sends.append(clock.now)
+
+    for at, earlier_deadline in [(0, 0), (1, 0.75), (5, 4), (10, 8)]:
+        gate.defer_until(earlier_deadline)
+        assert gate.next_available_in_seconds() == at - clock.now
+        await clock.advance_to(at)
+        assert await gate.permit(timeout_seconds=0, before_reserve=record_send) == 0
+
+    assert sends == [0, 1, 5, 10]
+    gate.defer_until(21)
+    assert gate.next_available_in_seconds() == 11
+    with pytest.raises(RateLimitWaitTimeout):
+        await gate.permit(timeout_seconds=0)
+    await clock.advance_to(21)
+    assert await gate.permit(timeout_seconds=0, before_reserve=record_send) == 0
+    assert sends == [0, 1, 5, 10, 21]
+
+
+async def test_nonfinite_cooldowns_do_not_change_availability() -> None:
+    clock = ManualClock()
+    gate = make_rate_gate(ResolvedRatePolicy(), monotonic=clock.monotonic, sleep=clock.sleep)
+    gate.defer_until(1)
+    for invalid in (math.inf, -math.inf, math.nan):
+        gate.defer_until(invalid)
+        assert gate.next_available_in_seconds() == 1
+    await clock.advance_to(1)
+    assert await gate.permit(timeout_seconds=0) == 0
+
+
+async def test_two_ready_previews_compete_for_one_permit() -> None:
+    clock = ManualClock()
+    gate = window_gate(clock, 1, 1)
+    both_ready = asyncio.Event()
+    ready_previews: list[float] = []
+    permits: list[float] = []
+
+    async def request() -> None:
+        ready_previews.append(gate.next_available_in_seconds())
+        if len(ready_previews) == 2:
+            both_ready.set()
+        await both_ready.wait()
+        permits.append(await gate.permit(timeout_seconds=0))
+
+    results = await asyncio.wait_for(
+        asyncio.gather(request(), request(), return_exceptions=True), 1
+    )
+    assert ready_previews == [0, 0]
+    assert permits == [0]
+    assert sum(isinstance(result, RateLimitWaitTimeout) for result in results) == 1
+    assert results.count(None) == 1
 
 
 async def test_rate_gate_waits_for_oldest_request_in_sliding_window() -> None:
@@ -211,11 +307,22 @@ async def test_simultaneous_callers_receive_one_permit_per_second() -> None:
     assert sorted(task.result() for task in tasks) == list(range(25))
 
 
-async def test_empty_policy_returns_zero_and_provider_gates_are_independent() -> None:
+async def test_failed_dispatch_preparation_does_not_consume_a_permit() -> None:
     clock = ManualClock()
-    ticks = count()
-    unlimited = RateGate(ResolvedRatePolicy(), monotonic=ticks.__next__, sleep=clock.sleep)
-    assert await unlimited.permit(timeout_seconds=0) == 0
+    gate = window_gate(clock, 1, 1)
+
+    def fail_preparation(_waited: float) -> None:
+        raise ValueError("request preparation failed")
+
+    with pytest.raises(ValueError, match="request preparation failed"):
+        await gate.permit(timeout_seconds=0, before_reserve=fail_preparation)
+    assert gate.next_available_in_seconds() == 0
+    assert await gate.permit(timeout_seconds=0) == 0
+    assert gate.next_available_in_seconds() == 1
+
+
+async def test_provider_gates_are_independent() -> None:
+    clock = ManualClock()
 
     policy = ResolvedRatePolicy((ResolvedRateWindow(1, 60),))
     first = RateGate(policy, monotonic=clock.monotonic, sleep=clock.sleep)

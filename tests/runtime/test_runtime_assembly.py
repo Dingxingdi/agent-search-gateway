@@ -923,7 +923,7 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
     assert runtime.search_orchestrator._store is runtime.store
     for provider in (*runtime.academic_search_providers, runtime.oa_resolver):
         member = only_member(provider)
-        assert member.rate is None
+        assert member.rate is not None and member.rate.next_available_in_seconds() == 0
         assert member.adapter._executor._rate_gate is member.rate
     assert only_member(runtime.academic_search_providers[0]).capacity is None
     assert configured_capacity(runtime.academic_search_providers[-1]).limit == 4
@@ -1500,7 +1500,9 @@ async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_
                 assert adapter._http._client is client
                 assert member.capacity is not None and member.capacity.limit == limit
             assert members[0].rate is not None
-            assert members[1].rate is None
+            unrestricted_rate = members[1].rate
+            assert unrestricted_rate is not None
+            assert unrestricted_rate.next_available_in_seconds() == 0
         else:
             assert resolved.web.providers[0].credentials == ()
         assert set(runtime.llm_clients) == {"primary", "secondary"}

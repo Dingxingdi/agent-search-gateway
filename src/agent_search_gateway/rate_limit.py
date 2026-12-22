@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
@@ -38,6 +39,7 @@ class RateGate:
         ]
         self._min_interval = policy.min_interval_seconds
         self._last_sent: float | None = None
+        self._cooldown_deadline = -math.inf
         self._monotonic = monotonic
         self._sleep = sleep
         self._identity = identity
@@ -54,10 +56,15 @@ class RateGate:
         """Estimate the current wait without reserving a permit or changing history."""
         return self._delay_at(self._monotonic())
 
+    def defer_until(self, deadline: float) -> None:
+        """Extend the cooldown to a finite deadline on this gate's monotonic clock."""
+        if math.isfinite(deadline):
+            self._cooldown_deadline = max(self._cooldown_deadline, deadline)
+
     def _delay_at(self, now: float) -> float:
-        delay = 0.0
+        delay = max(0.0, self._cooldown_deadline - now)
         if self._last_sent is not None and self._min_interval is not None:
-            delay = max(0.0, self._last_sent + self._min_interval - now)
+            delay = max(delay, self._last_sent + self._min_interval - now)
         for window, sent in self._windows:
             if len(sent) == window.requests:
                 delay = max(delay, sent[0] + window.period_seconds - now)
@@ -71,10 +78,6 @@ class RateGate:
         budget: "SelectionBudget | None" = None,
     ) -> float:
         """Run synchronous dispatch preparation when eligible, then record the send time."""
-        if not self._windows and self._min_interval is None:
-            if before_reserve is not None:
-                before_reserve(0.0)
-            return 0.0
         started = self._monotonic()
         if budget is not None:
             timeout_seconds = min(timeout_seconds, budget.remaining_seconds)
@@ -96,10 +99,10 @@ class RateGate:
                         before_reserve(waited)
                     self._log("rate_gate_acquired", waited_ms=seconds_to_ms(waited))
                     # Dispatch preparation and synchronous logging can delay the physical send.
-                    now = self._monotonic()
+                    sent_at = self._monotonic()
                     for _, sent in self._windows:
-                        sent.append(now)
-                    self._last_sent = now
+                        sent.append(sent_at)
+                    self._last_sent = sent_at
                     return waited
                 if now >= deadline:
                     self._log("rate_gate_wait_timeout", waited_ms=seconds_to_ms(now - started))
@@ -120,9 +123,7 @@ def make_rate_gate(
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     identity: CredentialIdentity | None = None,
-) -> RateGate | None:
-    if not policy.windows and policy.min_interval_seconds is None:
-        return None
+) -> RateGate:
     return RateGate(policy, monotonic=monotonic, sleep=sleep, identity=identity)
 
 
