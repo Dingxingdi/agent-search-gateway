@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from ..concurrency import join_cleanup
 from ..errors import ErrorCode, ExecutionFailure
+from ..fetch_content_parser import FetchUnavailable
 from ..llm.stages import LLMStages, cheap_check
 from ..models import FetchOutcome
 from ..observability import elapsed_ms, log_event, target_url_for_log
@@ -202,6 +203,10 @@ class FetchScheduler:
                     url, first, selected.budget, effective_options=effective_options
                 )
             self._validate_candidate(candidate)
+        except FetchUnavailable:
+            self._log_body_rejected(provider.name, url, "unavailable")
+            self._log_provider_completed(provider.name, url, started, "semantic_failure")
+            return FetchOutcome("semantic_failure")
         except asyncio.CancelledError as exc:
             self._log_provider_failed(provider.name, url, started, exc)
             raise

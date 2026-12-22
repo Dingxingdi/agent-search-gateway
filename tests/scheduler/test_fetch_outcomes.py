@@ -77,6 +77,60 @@ def _scheduler(
     )
 
 
+@pytest.mark.parametrize("response", ["## Unavailable", "## Unavailable\nPRIVATE_PAGE"])
+@pytest.mark.parametrize("with_fallback", [False, True])
+async def test_generated_fetch_rejection_skips_judge_and_allows_fallback(
+    response: str, with_fallback: bool
+) -> None:
+    from agent_search_gateway.errors import ParserFailure
+    from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
+    from agent_search_gateway.providers.contracts import FetchReservation
+
+    class GeneratedProvider(PooledWebProvider):
+        async def fetch_reserved(
+            self,
+            url: NormalizedURL,
+            first: FetchReservation,
+            budget: SelectionBudget,
+            *,
+            effective_options: PreparedOptions | None = None,
+        ) -> URLFetchCandidate:
+            result = await super().fetch_reserved(
+                url, first, budget, effective_options=effective_options
+            )
+            return parse_fetch_markdown(result.raw_content)
+
+    adapter = FakeURLFetchProvider("generated", URLFetchCandidate(response))
+    member = CredentialMember(NativeAdapters(web=adapter), None, None)
+    generated = GeneratedProvider(CredentialPool("web", adapter.name, [member]))
+    providers: list[PooledWebProvider] = [generated]
+    later = URLFetchCandidate("later body")
+    if with_fallback:
+        providers.append(pooled_web(FakeURLFetchProvider("later", later)))
+    judge = FakeLLMClient("judge")
+    invocation = LLMInvocation("judge", "model", {})
+    stages = make_llm_stages(
+        {"judge": judge},
+        judge=invocation,
+        safety=invocation,
+        content_clean=invocation,
+        focus_summary=invocation,
+    )
+    scheduler = FetchScheduler(providers, stages)
+    outcome = await scheduler.fetch_until_accepted(normalize_url("https://example.org"))
+    if response == "## Unavailable":
+        assert not outcome.failures
+        assert outcome.kind == ("accepted" if with_fallback else "semantic_failure")
+    else:
+        assert len(outcome.failures) == 1
+        assert isinstance(outcome.failures[0], ParserFailure)
+        assert outcome.kind == ("accepted" if with_fallback else "execution_failure")
+    assert outcome.candidate == (later if with_fallback else None)
+    assert len(judge.json_calls) == int(with_fallback)
+    if with_fallback:
+        assert "later body" in judge.json_calls[0][1][-1]["content"]
+
+
 async def test_fetch_scheduler_classifies_execution_semantic_and_accepted_outcomes() -> None:
     url = normalize_url("https://example.com")
 

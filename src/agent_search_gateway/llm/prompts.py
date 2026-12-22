@@ -54,6 +54,22 @@ def focus_summary_messages(content: str, focus: str) -> tuple[ChatMessage, ...]:
     )
 
 
+def fetch_content_messages(url: str) -> tuple[ChatMessage, ...]:
+    return (
+        {
+            "role": "system",
+            "content": (
+                "Fetch the main body of the page at the supplied URL. "
+                "Return exactly ## Content on the first line, followed by the page body "
+                "in Markdown. Preserve headings, paragraphs, lists, code and links. "
+                "If the body cannot be retrieved, return only ## Unavailable. "
+                "Do not add explanations or wrap the response in a code fence."
+            ),
+        },
+        {"role": "user", "content": url},
+    )
+
+
 def llm_search_messages(prompt: str) -> tuple[ChatMessage, ...]:
     return (
         {
