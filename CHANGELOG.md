@@ -8,6 +8,8 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [11.0.0] - 2026-12-22
+
 ### Changed
 
 - **Breaking change.** [Migrate existing provider tables and Search selectors](README.md#provider-configuration-migration). One `providers` table now holds all interfaces for each name. Omitting `interface` can add paid Search calls. One daemon shares HTTP limits and 429 cooldowns by actual key value, including across provider names. Anonymous services share by name, and open-webSearch shares by instance URL.
