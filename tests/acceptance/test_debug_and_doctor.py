@@ -304,8 +304,8 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
     write_valid_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[web_providers.open_websearch]\nenable_search = true\n"
-            "[[web_providers.open_websearch.credentials]]\n"
+            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[[providers.open_websearch.credentials]]\n"
         )
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -337,7 +337,7 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
         ("GET", "http://127.0.0.1:3210/health")
     ]
     health = stdout.getvalue().splitlines()[-1]
-    assert "web_providers.open_websearch.credentials[0]" in health
+    assert "providers.open_websearch.credentials[0]" in health
     assert health.startswith(line.split(" ", 1)[0])
     assert health.endswith(line.split(" ", 1)[1])
     assert not any(
@@ -538,8 +538,9 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         assert doctor_stderr.getvalue() == ""
         assert doctor_stdout.getvalue().splitlines() == [
             "[ok] configuration valid",
-            "[ok] llm_providers.primary.credentials[0]: configuration valid",
-            "[info] llm_providers.primary.credentials[0]: max_concurrency=unlimited, "
+            "[info] providers.primary: interfaces=fetch_llm, credential_strategy=round_robin",
+            "[ok] providers.primary.credentials[0]: configuration valid",
+            "[info] providers.primary.credentials[0]: max_concurrency=unlimited, "
             "rate_limits=none, min_interval_seconds=none",
             f"[ok] environment variable {environment_name()} is set",
             f"[ok] directory writable: {paths.socket_file.parent}",
@@ -760,8 +761,8 @@ async def test_status_is_independent_of_open_websearch_health_failure(
     write_valid_config(paths.config_file)
     with paths.config_file.open("a", encoding="utf-8") as target:
         target.write(
-            "[web_providers.open_websearch]\nenable_search = true\n"
-            "[[web_providers.open_websearch.credentials]]\n"
+            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[[providers.open_websearch.credentials]]\n"
             'api_url = "http://127.0.0.1:3210?query=HEALTH_URL_SENTINEL#fragment"\n'
         )
     config_bytes = paths.config_file.read_bytes()
@@ -825,8 +826,7 @@ async def test_status_is_independent_of_open_websearch_health_failure(
 
         assert (doctor_code, doctor_stderr.getvalue()) == (1, "")
         assert doctor_stdout.getvalue().splitlines()[-1] == (
-            "[fail] web_providers.open_websearch.credentials[0]: "
-            "open-webSearch daemon unhealthy (503)"
+            "[fail] providers.open_websearch.credentials[0]: open-webSearch daemon unhealthy (503)"
         )
         assert doctor_stdout.getvalue().count("[fail]") == 1
         assert [(request.method, str(request.url)) for request in requests] == [
@@ -1253,7 +1253,7 @@ async def test_private_search_failures_across_cli_and_daemon(
                 "extra_body": {"private-feature": ["private-value"]},
             },
         ],
-        "helper": [
+        "antigravity": [
             {"interface": "web", "model": "assistant"},
             {"interface": "web", "model": "private-agent"},
         ],
@@ -1318,8 +1318,8 @@ async def test_private_search_failures_across_cli_and_daemon(
             } == {
                 ("web", "main", 0, "failure"),
                 ("web", "main", 1, "failure"),
-                ("web", "helper", 0, "failure"),
-                ("web", "helper", 1, "failure"),
+                ("web", "antigravity", 0, "failure"),
+                ("web", "antigravity", 1, "failure"),
             }
             processes = [f for _, name, f in events if name == "agent_process_diagnostic"]
             assert sorted(f["exit_code"] for f in processes) == [0, 7]

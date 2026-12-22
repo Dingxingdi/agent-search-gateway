@@ -38,28 +38,36 @@ from tests.runtime.test_runtime_assembly import _config, _environment
 
 def _proxy_config(*direct: str, disabled_direct: bool = False) -> ResolvedConfig:
     raw = _config()
-    web = raw["web_providers"]
-    llm = raw["llm_providers"]
-    assert isinstance(web, dict) and isinstance(llm, dict)
-    web["brave"]["use_proxy"] = "brave" not in direct
-    web["tavily"]["use_proxy"] = "tavily" not in direct
-    web["firecrawl"]["use_proxy"] = not disabled_direct
-    llm["primary"]["use_proxy"] = "primary" not in direct
-    llm["unreferenced"] = {"use_proxy": not disabled_direct}
-    raw["academic_providers"] = {
-        "arxiv": {
-            "enabled": "arxiv" in direct,
-            "credentials": [{}],
-            "use_proxy": "arxiv" not in direct and not disabled_direct,
-        }
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers["brave"]["use_proxy"] = "brave" not in direct
+    providers["tavily"]["use_proxy"] = "tavily" not in direct
+    providers["firecrawl"]["use_proxy"] = not disabled_direct
+    providers["primary"]["use_proxy"] = "primary" not in direct
+    providers["unreferenced"] = {
+        "type": "llm",
+        "protocol": "openai",
+        "api_endpoint": "chat_completions",
+        "use_proxy": not disabled_direct,
     }
-    raw["oa_resolvers"] = {
-        "unpaywall": {
-            "enabled": "unpaywall" in direct,
-            "use_proxy": "unpaywall" not in direct and not disabled_direct,
-            "credentials": [{"contact_email_env": "TEST_CONTACT"}],
+    providers.update(
+        {
+            "arxiv": {
+                "academic": {"enabled": "arxiv" in direct},
+                "credentials": [{}],
+                "use_proxy": "arxiv" not in direct and not disabled_direct,
+            }
         }
-    }
+    )
+    providers.update(
+        {
+            "unpaywall": {
+                "resolve": {"enabled": "unpaywall" in direct},
+                "use_proxy": "unpaywall" not in direct and not disabled_direct,
+                "credentials": [{"contact_email_env": "TEST_CONTACT"}],
+            }
+        }
+    )
     return resolve_config(
         raw,
         build_default_registry(),
@@ -257,37 +265,50 @@ async def test_proxy_factory_receives_only_limits_without_prepared_ssl_context(
 
 
 def _mixed_config() -> ResolvedConfig:
-    raw = _config()
-    raw["web_providers"] = {
-        "zhihu": {
-            "enable_search": True,
-            "credentials": [{"api_key_env": "ENV_A"}],
-            "use_proxy": False,
-        },
-        "firecrawl": {
-            "enable_search": True,
-            "enable_fetch": True,
-            "credentials": [{"api_key_env": "ENV_B", "api_url": "https://firecrawl.example.test"}],
-            "use_proxy": True,
-        },
-        "brave": {"enable_search": False, "use_proxy": False},
+
+    raw = _config(
+        {
+            "zhihu": {
+                "web": {"enabled": True},
+                "credentials": [{"api_key_env": "ENV_A"}],
+                "use_proxy": False,
+            },
+            "firecrawl": {
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
+                "credentials": [
+                    {"api_key_env": "ENV_B", "api_url": "https://firecrawl.example.test"}
+                ],
+                "use_proxy": True,
+            },
+            "brave": {"web": {"enabled": False}, "use_proxy": False},
+        }
+    )
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {
+            "arxiv": {"academic": {"enabled": True}, "use_proxy": True, "credentials": [{}]},
+            "openalex": {"academic": {"enabled": False}, "use_proxy": False},
+        }
+    )
+    providers.update(
+        {
+            "unpaywall": {
+                "resolve": {"enabled": True},
+                "credentials": [{"contact_email_env": "TEST_CONTACT"}],
+                "use_proxy": False,
+            },
+        }
+    )
+    providers["primary"]["use_proxy"] = False
+    providers["secondary"]["use_proxy"] = True
+    providers["unreferenced"] = {
+        "type": "llm",
+        "protocol": "openai",
+        "api_endpoint": "chat_completions",
+        "use_proxy": False,
     }
-    raw["academic_providers"] = {
-        "arxiv": {"enabled": True, "use_proxy": True, "credentials": [{}]},
-        "openalex": {"enabled": False, "use_proxy": False},
-    }
-    raw["oa_resolvers"] = {
-        "unpaywall": {
-            "enabled": True,
-            "credentials": [{"contact_email_env": "TEST_CONTACT"}],
-            "use_proxy": False,
-        },
-    }
-    llm = raw["llm_providers"]
-    assert isinstance(llm, dict)
-    llm["primary"]["use_proxy"] = False
-    llm["secondary"]["use_proxy"] = True
-    llm["unreferenced"] = {"use_proxy": False}
     raw["retry"] = {"max_attempts": 2, "base_delay_seconds": 0.001, "max_delay_seconds": 0.001}
     return resolve_config(
         raw,
@@ -709,14 +730,16 @@ async def test_provider_http_routing_uses_environment_or_direct_connection(
             environment.setenv(proxy_variable, proxy_url)
             if no_proxy:
                 environment.setenv("NO_PROXY", "127.0.0.1")
-            raw = _config()
-            raw["web_providers"] = {
-                "brave": {
-                    "enable_search": True,
-                    "credentials": [{"api_key_env": "ENV_B", "api_url": target_url}],
-                    "use_proxy": use_proxy,
+
+            raw = _config(
+                {
+                    "brave": {
+                        "web": {"enabled": True},
+                        "credentials": [{"api_key_env": "ENV_B", "api_url": target_url}],
+                        "use_proxy": use_proxy,
+                    }
                 }
-            }
+            )
             config = resolve_config(raw, build_default_registry(), _environment())
             runtime = await Runtime.build(config, RuntimePaths.from_home(tmp_path))
             try:

@@ -225,18 +225,14 @@ def test_configuration_isolated_to_one_native_member(case: str) -> None:
     resolved = live._resolved(case, _KEY)
     assert resolved.retry.max_attempts == 1
     assert 0 < resolved.retry.request_timeout_seconds < 110
-    assert not resolved.llm.search_invocations and not resolved.agent.search_invocations
-    assert resolved.oa_resolver is None
-    if case == "alphaxiv_search":
-        assert not resolved.web.providers
-        (academic,) = resolved.academic.providers
-        assert academic.enabled and academic.name == "alphaxiv" and len(academic.credentials) == 1
-    else:
-        assert not resolved.academic.providers
-        (web,) = resolved.web.providers
-        assert len(web.credentials) == 1 and web.name == case.split("_")[0]
-        assert web.enable_search is case.endswith("search")
-        assert web.enable_fetch is case.endswith("fetch")
+    provider, postprocessor = resolved.providers
+    assert provider.kind == "native" and postprocessor.kind == "llm"
+    assert not postprocessor.interfaces
+    assert len(provider.credentials) == 1 and provider.name == case.split("_")[0]
+    interface = (
+        "academic" if case == "alphaxiv_search" else ("web" if case.endswith("search") else "fetch")
+    )
+    assert set(provider.interfaces) == {interface}
 
 
 @pytest.mark.parametrize("status", [401, 402, 403, 429, 503])

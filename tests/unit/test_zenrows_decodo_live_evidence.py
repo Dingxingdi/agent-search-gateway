@@ -1669,7 +1669,7 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     async def inspected(*args: Any, **kwargs: Any) -> Runtime:
         config = args[0]
         assert config.retry.max_attempts == 1
-        assert not config.llm.search_invocations and not config.agent.search_invocations
+        assert not any(p.interfaces for p in config.providers if p.kind in ("agent", "llm"))
         assert config.retry.request_timeout_seconds == (200 if provider == "zenrows" else 170)
         runtime = await original(*args, **kwargs)
         built.append(runtime)

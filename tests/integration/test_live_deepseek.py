@@ -404,15 +404,15 @@ def _resolved(stage: str, key: str) -> ResolvedConfig:
     raw = _config(
         {
             "deepseek": {
-                "enable_search": stage == "search",
-                "enable_fetch": stage == "fetch",
+                "web": {"enabled": stage == "search"},
+                "fetch": {"enabled": stage == "fetch"},
                 "credentials": [{"api_key_env": _KEY_ENV, "api_url": _BASE}],
             }
         }
     )
-    llms = raw["llm_providers"]
-    if isinstance(llms, dict):
-        llms.pop("secondary")
+    providers = raw["providers"]
+    if isinstance(providers, dict):
+        providers.pop("secondary")
     raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": _REQUEST_TIMEOUT}
     return resolve_config(raw, build_default_registry(), {_KEY_ENV: key, "TEST_LLM": "fixture"})
 

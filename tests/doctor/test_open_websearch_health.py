@@ -19,9 +19,7 @@ from tests.doctor._support import environment_name, write_valid_config
 
 
 def _member_health(check: DoctorCheck) -> DoctorCheck:
-    return DoctorCheck(
-        check.status, f"web_providers.open_websearch.credentials[0]: {check.message}"
-    )
+    return DoctorCheck(check.status, f"providers.open_websearch.credentials[0]: {check.message}")
 
 
 @pytest.mark.parametrize(
@@ -45,9 +43,17 @@ async def test_doctor_probes_enabled_open_websearch_once(
     write_valid_config(paths.config_file)
     # TOML has no null literal. Supply parsed data so explicit None reaches the real resolver.
     data = load_toml(paths.config_file)
-    data["web_providers"] = {
-        "open_websearch": {"enable_search": search, "enable_fetch": fetch, "credentials": [options]}
-    }
+    providers = data["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {
+            "open_websearch": {
+                "web": {"enabled": search},
+                "fetch": {"enabled": fetch},
+                "credentials": [options],
+            }
+        }
+    )
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
     transport = httpx.MockTransport(
         lambda request: httpx.Response(200, json={"status": "ok", "data": {"daemon": "running"}})
@@ -62,7 +68,7 @@ async def test_doctor_probes_enabled_open_websearch_once(
         probe.assert_not_awaited()
         assert report.exit_code == 1
         assert report.checks[0].status is DoctorStatus.FAIL
-        assert "web_providers.open_websearch.credentials[0]" in report.checks[0].message
+        assert "providers.open_websearch.credentials[0]" in report.checks[0].message
         return
     probe.assert_awaited_once_with(expected_url)
     expected = (
@@ -81,8 +87,8 @@ async def test_doctor_health_failure_determines_exit_code(
     write_valid_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[web_providers.open_websearch]\nenable_search = true\n"
-            "[[web_providers.open_websearch.credentials]]\n"
+            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[[providers.open_websearch.credentials]]\n"
         )
     status = DoctorStatus.OK if healthy else DoctorStatus.FAIL
     check = DoctorCheck(status, "open-webSearch health result")
@@ -114,8 +120,8 @@ async def test_doctor_reports_malformed_health_response_and_finishes(
     write_valid_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[web_providers.open_websearch]\nenable_search = true\n"
-            "[[web_providers.open_websearch.credentials]]\n"
+            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[[providers.open_websearch.credentials]]\n"
         )
 
     response = httpx.Response(code, headers=headers, stream=httpx.ByteStream(body))
@@ -309,8 +315,8 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
     write_valid_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[web_providers.open_websearch]\nenable_search = true\n"
-            "[[web_providers.open_websearch.credentials]]\n"
+            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[[providers.open_websearch.credentials]]\n"
         )
 
     envelope = b'{"status":"ok","data":{"daemon":"running"}}'
@@ -463,9 +469,9 @@ async def test_doctor_checks_each_open_websearch_endpoint(
     write_valid_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[web_providers.open_websearch]\nenable_search = true\nenable_fetch = true\n"
-            '[[web_providers.open_websearch.credentials]]\napi_url = "https://healthy.example.test/base"\n'
-            '[[web_providers.open_websearch.credentials]]\napi_url = "https://failed.example.test/base"\n'
+            "[providers.open_websearch]\nweb.enabled = true\nfetch.enabled = true\n"
+            '[[providers.open_websearch.credentials]]\napi_url = "https://healthy.example.test/base"\n'
+            '[[providers.open_websearch.credentials]]\napi_url = "https://failed.example.test/base"\n'
         )
     requests: list[httpx.Request] = []
 
@@ -489,11 +495,11 @@ async def test_doctor_checks_each_open_websearch_endpoint(
     assert report.checks[-2:] == (
         DoctorCheck(
             DoctorStatus.OK,
-            "web_providers.open_websearch.credentials[0]: open-webSearch daemon healthy",
+            "providers.open_websearch.credentials[0]: open-webSearch daemon healthy",
         ),
         DoctorCheck(
             DoctorStatus.FAIL,
-            "web_providers.open_websearch.credentials[1]: open-webSearch daemon unhealthy (503)",
+            "providers.open_websearch.credentials[1]: open-webSearch daemon unhealthy (503)",
         ),
     )
     rendered = StringIO()

@@ -35,11 +35,12 @@ async def test_messages_sends_version_and_parses_final_json_after_search(tmp_pat
     provider = {"provider": "proxy", "model": "m", "extra_body": options}
     config = resolve_config(
         {
-            "llm_providers": {
+            "providers": {
                 "proxy": {
+                    "type": "llm",
                     "protocol": "anthropic",
                     "api_endpoint": "messages",
-                    "search": {"model": "m", "extra_body": options},
+                    "web": {"enabled": True, "model": "m", "extra_body": options},
                     "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
                 }
             },

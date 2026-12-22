@@ -59,7 +59,11 @@ _RAW = "<article>Offline raw body sentinel</article>"
 _ACCEPT = '{"ok":true}'
 _CLEAN = "Clean article"
 _RETRY = {"max_attempts": 2, "base_delay_seconds": 0.001, "max_delay_seconds": 0.001}
-_ENV = {"MEMBER_1": "offline-key-first", "MEMBER_2": "offline-key-second"}
+_ENV = {
+    "MEMBER_1": "offline-key-first",
+    "MEMBER_2": "offline-key-second",
+    "BACKUP_KEY": "offline-backup",
+}
 
 
 @pytest.fixture
@@ -79,10 +83,15 @@ def _alias(
     name: str, members: int = 1, *, endpoint: str = "chat_completions", **limits: int
 ) -> dict[str, object]:
     return {
+        "type": "llm",
         "protocol": _ENDPOINTS[endpoint][0],
         "api_endpoint": endpoint,
         "credentials": [
-            {"api_url": f"https://{name}.test", "api_key_env": f"MEMBER_{n}", **limits}
+            {
+                "api_url": f"https://{name}.test",
+                "api_key_env": "BACKUP_KEY" if name == "backup" else f"MEMBER_{n}",
+                **limits,
+            }
             for n in range(1, members + 1)
         ],
     }
@@ -152,7 +161,7 @@ def _assert_wire(
     _, path, header = _ENDPOINTS[endpoint]
     assert request.method == "POST"
     assert str(request.url) == f"https://{host}.test{path}"
-    credential = _ENV[member]
+    credential = _ENV["BACKUP_KEY" if host == "backup" else member]
     assert request.headers[header] == ("Bearer " if header == "authorization" else "") + credential
     assert {"authorization", "x-api-key", "x-goog-api-key"}.intersection(request.headers) == {
         header
@@ -164,7 +173,7 @@ async def test_mixed_protocol_fetch_runs_four_stages(paths: RuntimePaths) -> Non
     endpoints = ("responses", "messages", "interactions", "chat_completions")
     pairs = list(zip(_STAGES, endpoints, strict=True))
     overrides = {
-        "llm_providers": {ep: _alias(ep, endpoint=ep) for ep in endpoints},
+        "providers": {ep: _alias(ep, endpoint=ep) for ep in endpoints},
         "fetch_llm": {
             stage: {"providers": [_invocation(ep, stage, endpoint=ep)]} for stage, ep in pairs
         },
@@ -250,7 +259,7 @@ async def test_native_nested_llm_provider_failover_refits_original_page(
         providers=[_invocation("public", "backup", endpoint="messages")],
     )
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": _alias("primary"),
             "preferred": preferred,
             "public": _alias("public", endpoint="messages"),
@@ -317,7 +326,7 @@ async def test_fresh_fetch_completes_after_nested_llm_provider_failover(
         providers=[_invocation("backup", "general", route="public")],
     )
     overrides = {
-        "llm_providers": {"primary": _alias("primary", 2), "backup": _alias("backup")},
+        "providers": {"primary": _alias("primary", 2), "backup": _alias("backup")},
         "fetch_llm": pools,
         "retry": _RETRY,
     }
@@ -362,7 +371,7 @@ async def test_fresh_fetch_completes_after_nested_llm_provider_failover(
             ("primary.test", "safety"),
         ]
         assert [r.headers["Authorization"] for r in chat[:4]] == [
-            f"Bearer {_ENV[name]}" for name in ("MEMBER_1", "MEMBER_1", "MEMBER_2", "MEMBER_1")
+            f"Bearer {_ENV[name]}" for name in ("MEMBER_1", "MEMBER_1", "MEMBER_2", "BACKUP_KEY")
         ]
         messages = payloads[0]["messages"]
         assert messages[-1] == {"role": "user", "content": f"Candidate content:\n{_RAW}"}
@@ -396,20 +405,18 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
     }
     default_options = {"max_tokens": 64} if endpoint == "messages" else {}
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": {
                 **_alias("primary", endpoint=endpoint),
-                "search": {"model": "plain", "extra_body": default_options},
+                "web": {"enabled": True, "model": "plain", "extra_body": default_options},
             },
-            "chat": {**_alias("chat"), "search": {"model": "lookup"}},
+            "chat": {**_alias("chat"), "web": {"enabled": True, "model": "lookup"}},
+            "unpaywall": {
+                "resolve": {"enabled": True},
+                "credentials": [{"api_url": "https://oa.test", "contact_email_env": "OA_EMAIL"}],
+            },
         },
         "fetch_llm": pools,
-        "oa_resolvers": {
-            "unpaywall": {
-                "enabled": True,
-                "credentials": [{"api_url": "https://oa.test", "contact_email_env": "OA_EMAIL"}],
-            }
-        },
     }
     calls: list[tuple[str, str]] = []
     resolved: list[str] = []
@@ -463,7 +470,10 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
         paths,
         httpx.MockTransport(respond),
         academic={
-            "crossref": {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]}
+            "crossref": {
+                "academic": {"enabled": True},
+                "credentials": [{"api_url": "https://crossref.test"}],
+            }
         },
         overrides=overrides,
         environ={**_ENV, "OA_EMAIL": "test@example.org"},
@@ -528,14 +538,14 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
 ) -> None:
     # A fixed native option cannot fit even after truncating the user prompt.
     oversized = "private-preflight-value" * 400
-    search_default: dict[str, object] = {"model": native_model}
+    search_default: dict[str, object] = {"enabled": True, "model": native_model}
     if native_model == "oversized":
         search_default["extra_body"] = {"generation_config": {"padding": oversized}}
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     overrides = {
-        "llm_providers": {
-            "primary": {**_alias("primary", endpoint="interactions"), "search": search_default},
-            "chat": {**_alias("chat"), "search": {"model": "valid"}},
+        "providers": {
+            "primary": {**_alias("primary", endpoint="interactions"), "web": search_default},
+            "chat": {**_alias("chat"), "web": {"enabled": True, "model": "valid"}},
         },
         "fetch_llm": _stage_pools(),
         "retry": _RETRY,
@@ -643,10 +653,10 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
         return _wire_reply(request, _ACCEPT)
 
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": {
                 **_alias("primary", endpoint=endpoint, max_concurrency=1),
-                "search": {"model": "lookup"},
+                "web": {"enabled": True, "model": "lookup"},
             },
             "backup": _alias("backup"),
         },
@@ -716,7 +726,7 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         ],
     )
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": {
                 **_alias("primary", 2, endpoint=preferred),
                 "credential_strategy": "fill_first",
@@ -757,7 +767,7 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         httpx.MockTransport(respond),
         web=("firecrawl", "jina"),
         web_options={
-            "jina": {"enable_search": False, "credentials": [{"api_url": "https://jina.test"}]}
+            "jina": {"web": {"enabled": False}, "credentials": [{"api_url": "https://jina.test"}]}
         },
         fetch_order=["firecrawl", "jina"],
         overrides=overrides,
@@ -789,7 +799,7 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
     pools = _stage_pools()
     pools["providers"] = [_invocation("backup", "alternate")]
     overrides = {
-        "llm_providers": {"primary": _alias("primary"), "backup": _alias("backup")},
+        "providers": {"primary": _alias("primary"), "backup": _alias("backup")},
         "fetch_llm": pools,
     }
     calls: list[str] = []
@@ -824,7 +834,7 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
 
     credential = {
         "api_url": "https://firecrawl.test",
-        "api_key_env": "TEST_KEY",
+        "api_key_env": "FIRECRAWL_KEY",
         "max_concurrency": 1,
     }
     async with _gateway(
@@ -834,7 +844,7 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
         web_options={"firecrawl": {"credentials": [credential]}},
         fetch_order=["firecrawl", "tavily"],
         overrides=overrides,
-        environ=_ENV,
+        environ={**_ENV, "FIRECRAWL_KEY": "offline-firecrawl"},
     ) as runtime:
         assert [p.name for p in runtime.web_fetch_providers] == ["firecrawl", "tavily"]
         if search_first:
@@ -921,7 +931,7 @@ async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
     pools = _stage_pools(primary)
     pools["providers"] = [_invocation("backup", "alternate", endpoint=backup)]
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": _alias("primary", endpoint=primary, max_concurrency=1),
             "backup": _alias("backup", endpoint=backup, max_concurrency=1),
         },
@@ -1046,12 +1056,16 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
         ],
     }
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": {
                 **_alias("primary", endpoint=endpoint),
-                "search": {"model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
+                "web": {
+                    "enabled": True,
+                    "model": "lookup",
+                    "extra_body": {"metadata": {"variant": "one"}},
+                },
             },
-            "backup": {**_alias("backup"), "search": {"model": "lookup"}},
+            "backup": {**_alias("backup"), "web": {"enabled": True, "model": "lookup"}},
             "fetchonly": _alias("fetchonly"),
         },
         "fetch_llm": {
@@ -1167,7 +1181,7 @@ async def test_cancelled_fetch_joins_both_observers_and_releases_active_lease(
     pools = _stage_pools()
     pools["providers"] = [_invocation("backup", "alternate")]
     overrides = {
-        "llm_providers": {name: _alias(name, max_concurrency=1) for name in ("primary", "backup")},
+        "providers": {name: _alias(name, max_concurrency=1) for name in ("primary", "backup")},
         "fetch_llm": pools,
     }
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credential_pool")
@@ -1255,7 +1269,7 @@ async def test_interleaved_judge_logs_identify_each_request_and_hide_payloads(
         providers=[_invocation("backup", "last")],
     )
     overrides = {
-        "llm_providers": {name: _alias(name) for name in ("primary", "secondary", "backup")},
+        "providers": {name: _alias(name) for name in ("primary", "secondary", "backup")},
         "fetch_llm": pools,
     }
 
@@ -1424,24 +1438,26 @@ async def test_migrated_disk_config_runs_every_fetch_stage(
             for stage in _STAGES
         )
     document += """
-[[llm_providers.primary.credentials]]
+[[providers.primary.credentials]]
 api_url = "https://llm-two.test"
 api_key_env = "MEMBER_2"
 
-[llm_providers.searchonly]
+[providers.searchonly]
+type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
-[[llm_providers.searchonly.credentials]]
+[[providers.searchonly.credentials]]
 api_url = "https://searchonly.test"
 api_key_env = "MEMBER_1"
 
-[llm_providers.searchonly.search]
+[providers.searchonly.web]
+enabled = true
 model = "lookup"
 
-[web_providers.firecrawl]
-enable_search = true
-enable_fetch = true
-[[web_providers.firecrawl.credentials]]
+[providers.firecrawl]
+web.enabled = true
+fetch.enabled = true
+[[providers.firecrawl.credentials]]
 api_url = "https://firecrawl.test"
 api_key_env = "MEMBER_1"
 """
@@ -1452,7 +1468,7 @@ api_key_env = "MEMBER_1"
     code, stdout, stderr = await _filtering_cli(paths, ["doctor"])
     assert (code, stderr) == (0, "")
     for label in ("primary.credentials[0]", "primary.credentials[1]", "searchonly.credentials[0]"):
-        assert f"llm_providers.{label}: configuration valid" in stdout
+        assert f"providers.{label}: configuration valid" in stdout
     assert all(value not in stdout for value in env.values())
 
     calls: list[tuple[str, str]] = []
@@ -1513,7 +1529,7 @@ api_key_env = "MEMBER_1"
 async def test_two_invocations_share_one_member_and_wait_for_rejection(slots: int) -> None:
     async with unified_gateway(slots=slots) as scenario:
         search = frame(scenario.paths, "search", scenario.request)
-        order = ("core", "first", "helper", "small", "late", "openalex", "large")
+        order = ("core", "first", "antigravity", "small", "late", "openalex", "large")
         result = await scenario.collect(search, order)
         scenario.check_result(result, UNION)
         await scenario.check_fetch(lambda: cli(scenario.home, "asg", "fetch", PAPER))

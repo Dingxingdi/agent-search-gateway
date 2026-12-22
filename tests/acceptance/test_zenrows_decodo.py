@@ -561,7 +561,7 @@ async def test_stage_enablement(
         (provider, "fetch"): httpx.Response(200, text=_BODY),
     }
     options: dict[str, dict[str, object]] = {
-        provider: {"enable_search": enable_search, "enable_fetch": enable_fetch}
+        provider: {"web": {"enabled": enable_search}, "fetch": {"enabled": enable_fetch}}
     }
     async with _gateway(
         paths, _transport(calls, responses), web=(provider,), web_options=options
@@ -640,8 +640,8 @@ async def test_disabled_search_selection_does_not_dispatch_active_peer(
     calls: list[httpx.Request] = []
     responses = {(peer, "search"): _search_response(peer, [_result(peer)])}
     options: dict[str, dict[str, object]] = {
-        provider: {"enable_search": False, "enable_fetch": True},
-        peer: {"enable_search": True, "enable_fetch": False},
+        provider: {"web": {"enabled": False}, "fetch": {"enabled": True}},
+        peer: {"web": {"enabled": True}, "fetch": {"enabled": False}},
     }
     error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
     async with _gateway(
@@ -743,7 +743,8 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths, provider: str) ->
         (provider, "fetch"): httpx.Response(200, text=_BODY),
     }
     options: dict[str, dict[str, object]] = {
-        name: {"enable_search": True, "enable_fetch": name == provider} for name in _PROVIDERS
+        name: {"web": {"enabled": True}, "fetch": {"enabled": name == provider}}
+        for name in _PROVIDERS
     }
     async with _gateway(
         paths, _transport(calls, responses), web=_PROVIDERS, web_options=options
@@ -781,7 +782,7 @@ async def test_direct_fetch_cache_and_focus(
 ) -> None:
     calls: list[httpx.Request] = []
     responses = {(provider, "fetch"): httpx.Response(200, text=_BODY)}
-    options: dict[str, dict[str, object]] = {provider: {"enable_search": False}}
+    options: dict[str, dict[str, object]] = {provider: {"web": {"enabled": False}}}
     async with _gateway(
         paths, _transport(calls, responses), web=(provider,), web_options=options
     ) as runtime:

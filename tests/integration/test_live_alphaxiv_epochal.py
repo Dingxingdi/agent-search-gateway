@@ -370,27 +370,18 @@ def _resolved(case: str, key: str) -> ResolvedConfig:
     provider, stage = case.split("_")
     name = f"{provider.upper()}_API_KEY"
     credentials = [{"api_key_env": name, "api_url": _ALPHA if provider == "alphaxiv" else _EPOCH}]
-    raw = _config({})
-    if case == "alphaxiv_search":
-        raw["academic_providers"] = {
-            provider: {
-                "enabled": True,
-                "credentials": credentials,
-                "extra_body": {"search": {"difficulty": 3}},
-            }
-        }
-    else:
-        raw["web_providers"] = {
-            provider: {
-                "enable_search": stage == "search",
-                "enable_fetch": stage == "fetch",
-                "credentials": credentials,
-                "extra_body": {"search": {"num_results": 3}} if stage == "search" else {},
-            }
-        }
-    llms = raw["llm_providers"]
-    if isinstance(llms, dict):
-        llms.pop("secondary")
+    interface = (
+        "academic" if case == "alphaxiv_search" else ("web" if stage == "search" else "fetch")
+    )
+    options: dict[str, object] = {"enabled": True}
+    if interface == "academic":
+        options["extra_body"] = {"difficulty": 3}
+    elif interface == "web":
+        options["extra_body"] = {"num_results": 3}
+    raw = _config({provider: {interface: options, "credentials": credentials}})
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.pop("secondary")
     raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": 90}
     return resolve_config(
         raw,

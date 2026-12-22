@@ -286,30 +286,29 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
     calls: list[str] = []
     large_sends: dict[str, int] = {}
     config = {
-        "web_providers": {
+        "providers": {
             "tavily": {
-                "enable_search": True,
-                "enable_fetch": True,
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
                 "credentials": [
                     {
-                        "api_key_env": "TEST_KEY",
+                        "api_key_env": "TAVILY_KEY",
                         "api_url": "https://tavily.test",
                         "min_interval_seconds": 600,
                     }
                 ],
             },
             "firecrawl": {
-                "enable_search": False,
-                "enable_fetch": True,
+                "web": {"enabled": False},
+                "fetch": {"enabled": True},
                 "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://firecrawl.test"}],
             },
-        },
-        "llm_providers": {
             "chat": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
-                "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
-            }
+                "credentials": [{"api_url": "https://llm.test", "api_key_env": "POSTPROCESSOR"}],
+            },
         },
         "fetch_llm": {
             stage: {"providers": [{"provider": "chat", "model": stage}]}
@@ -352,7 +351,15 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
     try:
         registry = build_default_registry()
         runtime = await Runtime.build(
-            resolve_config(config, registry, {"TEST_KEY": "offline-credential"}),
+            resolve_config(
+                config,
+                registry,
+                {
+                    "TEST_KEY": "offline-credential",
+                    "TAVILY_KEY": "offline-native",
+                    "POSTPROCESSOR": "offline-llm",
+                },
+            ),
             paths,
             http_client_factory=lambda **_: httpx.AsyncClient(
                 transport=httpx.MockTransport(handler)

@@ -78,11 +78,13 @@ async def test_doctor_is_independent_of_gateway_socket_state(
         assert report.checks == (
             DoctorCheck(DoctorStatus.OK, "configuration valid"),
             DoctorCheck(
-                DoctorStatus.OK, "llm_providers.primary.credentials[0]: configuration valid"
+                DoctorStatus.INFO,
+                "providers.primary: interfaces=fetch_llm, credential_strategy=round_robin",
             ),
+            DoctorCheck(DoctorStatus.OK, "providers.primary.credentials[0]: configuration valid"),
             DoctorCheck(
                 DoctorStatus.INFO,
-                "llm_providers.primary.credentials[0]: max_concurrency=unlimited, "
+                "providers.primary.credentials[0]: max_concurrency=unlimited, "
                 "rate_limits=none, min_interval_seconds=none",
             ),
             DoctorCheck(DoctorStatus.OK, f"environment variable {environment_name()} is set"),

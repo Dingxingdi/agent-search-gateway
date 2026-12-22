@@ -12,10 +12,11 @@ def write_valid_config(path: Path) -> None:
     path.write_text(
         "\n".join(
             (
-                "[llm_providers.primary]",
+                "[providers.primary]",
+                'type = "llm"',
                 'protocol = "openai"',
                 'api_endpoint = "chat_completions"',
-                "[[llm_providers.primary.credentials]]",
+                "[[providers.primary.credentials]]",
                 'api_url = "https://llm.example.test"',
                 f'{credential_field} = "{env_name}"',
                 "",

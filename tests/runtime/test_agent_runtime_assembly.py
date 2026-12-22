@@ -37,19 +37,19 @@ from tests.support.controlled import ManualClock
 
 
 def agent_config(command: str, *, model: str | None = None) -> dict[str, object]:
-    raw = _config()
-    raw["web_providers"] = {}
-    llm = raw["llm_providers"]
-    assert isinstance(llm, dict)
-    llm["secondary"].pop("search")
-    raw["agent_providers"] = {
-        "primary": {
-            "harness": "antigravity",
-            "command": command,
-            "max_concurrency": 1,
-            "search": {} if model is None else {"model": model},
+    raw = _config({})
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers["secondary"].pop("web")
+    providers.update(
+        {
+            "antigravity": {
+                "command": command,
+                "max_concurrency": 1,
+                "web": {"enabled": True, **({} if model is None else {"model": model})},
+            }
         }
-    }
+    )
     return raw
 
 
@@ -109,9 +109,9 @@ async def test_runtime_agent_search_uses_configured_cli_without_llm_transport(
         ]
         assert len(events) == 1
         fields = getattr(events[0], "gateway_fields", {})
-        assert fields["provider"] == "primary" and fields["model"] == model
+        assert fields["provider"] == "antigravity" and fields["model"] == model
         assert fields["stage"] == "agent_process"
-        gate = runtime.quotas.get_agent("primary")
+        gate = runtime.quotas.get_agent("antigravity")
         assert gate is not None and gate.max_observed_in_use == 1
         assert configured_capacity(runtime.llm_clients["primary"]).max_observed_in_use == 0
     finally:
@@ -157,31 +157,30 @@ async def test_runtime_anchors_agent_paths_before_invocation_cwd_changes(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
     resolved = resolve_config(agent_config(command), build_default_registry(), _environment())
-    quotas = ProviderQuotaManager(agent_limits={"primary": 1})
+    quotas = ProviderQuotaManager(agent_limits={"antigravity": 1})
     runners = Runtime._build_agent_runners(resolved, quotas)
     later_cwd = tmp_path / "later"
     later_cwd.mkdir()
     monkeypatch.chdir(later_cwd)
 
-    invocation_cwd = Path(await runners["primary"](None, []))
+    invocation_cwd = Path(await runners["antigravity"](None, []))
 
     assert invocation_cwd.is_absolute()
     assert invocation_cwd not in (tmp_path, later_cwd)
     assert invocation_cwd.name.startswith("agent-search-")
     assert not invocation_cwd.exists()
-    gate = quotas.get_agent("primary")
+    gate = quotas.get_agent("antigravity")
     assert gate is not None and gate.in_use == 0
 
 
-async def test_runtime_binds_each_alias_and_does_not_retry_or_invoke_unselected_alias(
+async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_agent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AGENT_OPTION_A", "a-option")
     monkeypatch.setenv("AGENT_OPTION_B", "b-option")
     evidence = tmp_path / "calls.jsonl"
-    providers: dict[str, object] = {}
-    for alias, timeout in [("primary", 7), ("second", 9)]:
+    for alias, timeout in [("antigravity", 7), ("second", 9)]:
         command = write_fake_cli(
             tmp_path,
             f"""
@@ -194,15 +193,28 @@ async def test_runtime_binds_each_alias_and_does_not_retry_or_invoke_unselected_
         """,
             name=alias,
         )
-        providers[alias] = {
-            "harness": "antigravity",
-            "command": str(command),
-            "timeout_seconds": timeout,
-            "search": {} if alias == "primary" else {"model": "pin"},
-            "pass_env": ["AGENT_OPTION_A" if alias == "primary" else "AGENT_OPTION_B"],
-        }
+        if alias == "antigravity":
+            selected = {
+                "command": str(command),
+                "timeout_seconds": timeout,
+                "web": {"enabled": True},
+                "pass_env": ["AGENT_OPTION_A"],
+            }
+        else:
+            unselected = {
+                "command": str(command),
+                "timeout_seconds": timeout,
+                "web": {"enabled": True, "model": "pin"},
+                "pass_env": ["AGENT_OPTION_B"],
+            }
     raw = agent_config("unused")
-    raw["agent_providers"] = providers
+    declarations = raw["providers"]
+    assert isinstance(declarations, dict)
+    declarations["antigravity"] = selected
+    declarations["second"] = unselected
+    with pytest.raises(ConfigFailure, match="providers.second.type"):
+        resolve_config(raw, build_default_registry(), _environment())
+    del declarations["second"]
     raw["retry"] = {"max_attempts": 3}
     runtime = await Runtime.build(
         resolve_config(raw, build_default_registry(), _environment()),
@@ -221,32 +233,51 @@ async def test_runtime_binds_each_alias_and_does_not_retry_or_invoke_unselected_
                 SearchRequest(
                     question="q",
                     providers={
-                        "primary": (SearchEntry(interface="web"), SearchEntry(interface="web"))
+                        "antigravity": (SearchEntry(interface="web"), SearchEntry(interface="web"))
                     },
                 ),
                 request_id="11111111",
             )
         first = [json.loads(line) for line in evidence.read_text().splitlines()]
-        assert len(first) == 2 and {row["alias"] for row in first} == {"primary"}
+        assert len(first) == 2 and {row["alias"] for row in first} == {"antigravity"}
         assert len({row["pid"] for row in first}) == 2
         assert all(row["a"] == "a-option" and row["b"] is None for row in first)
         assert all(row["argv"][5] == "7s" and "--model" not in row["argv"] for row in first)
-        with pytest.raises(ExecutionFailure):
+        with pytest.raises(InputFailure):
             await runtime.search_orchestrator.search(
                 SearchRequest(question="q", providers={"second": (SearchEntry(interface="web"),)}),
                 request_id="22222222",
             )
-        last = json.loads(evidence.read_text().splitlines()[-1])
-        assert last["argv"][5:] == ["9s", "--model", "pin"]
-        assert last["a"] is None and last["b"] == "b-option"
-        assert len(evidence.read_text().splitlines()) == 3
-        assert runtime.quotas.get_agent("primary") is None
-        assert runtime.quotas.get_agent("second") is None
+        assert len(evidence.read_text().splitlines()) == 2
+        assert runtime.quotas.get_agent("antigravity") is None
     finally:
         await runtime.aclose()
 
+    # A different command requires replacing the single declaration and rebuilding.
+    declarations["antigravity"] = unselected
+    rebuilt = await Runtime.build(
+        resolve_config(raw, build_default_registry(), _environment()),
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=_CountingAsyncClient,
+    )
+    try:
+        with pytest.raises(ExecutionFailure):
+            await rebuilt.search_orchestrator.search(
+                SearchRequest(
+                    question="q", providers={"antigravity": (SearchEntry(interface="web"),)}
+                ),
+                request_id="33333333",
+            )
+        calls = evidence.read_text().splitlines()
+        assert len(calls) == 3
+        last = json.loads(calls[-1])
+        assert last["argv"][5:] == ["9s", "--model", "pin"]
+        assert last["a"] is None and last["b"] == "b-option"
+    finally:
+        await rebuilt.aclose()
 
-async def test_agent_alias_rate_is_shared_by_models_with_configured_wait_budget(
+
+async def test_agent_rate_is_shared_by_models_with_configured_wait_budget(
     tmp_path: Path,
 ) -> None:
     command = write_fake_cli(
@@ -254,24 +285,26 @@ async def test_agent_alias_rate_is_shared_by_models_with_configured_wait_budget(
     )
     raw = agent_config(str(command))
     provider = {
-        "harness": "antigravity",
         "command": str(command),
         "min_interval_seconds": 60,
         "timeout_seconds": 120,
-        "search": {},
+        "web": {"enabled": True},
     }
-    raw["agent_providers"] = {"primary": provider, "second": dict(provider)}
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.update({"antigravity": provider})
     raw["retry"] = {"request_timeout_seconds": 0.01}
     resolved = resolve_config(raw, build_default_registry(), _environment())
-    quotas = ProviderQuotaManager(agent_limits={"primary": None, "second": None})
+    quotas = ProviderQuotaManager(agent_limits={"antigravity": None})
     runners = Runtime._build_agent_runners(resolved, quotas)
 
     async with asyncio.timeout(2):
-        assert await runners["primary"]("first-model", []) == "first-model"
+        assert await runners["antigravity"]("first-model", []) == "first-model"
         with pytest.raises(ExecutionFailure) as expired:
-            await runners["primary"]("second-model", [])
+            await runners["antigravity"]("second-model", [])
         assert expired.value.reason == "rate_limit_wait_timeout"
-        assert await runners["second"]("second-model", []) == "second-model"
+        rebuilt = Runtime._build_agent_runners(resolved, quotas)
+        assert await rebuilt["antigravity"]("second-model", []) == "second-model"
 
 
 async def test_runtime_build_is_lazy_and_closes_only_http_resources_once(tmp_path: Path) -> None:
@@ -299,13 +332,15 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
     from tests.runtime.test_academic_runtime_assembly import openalex_response
 
     raw = agent_config("/not-installed/agy")
-    raw["academic_providers"] = {
-        "openalex": {"enabled": True, "credentials": [{"api_key_env": "ENV_A"}]},
-        "crossref": {"enabled": True, "credentials": [{}]},
-    }
-    llm_aliases = raw["llm_providers"]
-    assert isinstance(llm_aliases, dict)
-    llm_aliases["secondary"]["search"] = {"model": "search"}
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {
+            "openalex": {"academic": {"enabled": True}, "credentials": [{"api_key_env": "ENV_A"}]},
+            "crossref": {"academic": {"enabled": True}, "credentials": [{}]},
+        }
+    )
+    providers["secondary"]["web"] = {"enabled": True, "model": "search"}
     hosts: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -346,7 +381,7 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
         assert record["title"] == "shared"
         assert record["identifiers"]["doi"] == "10.1234/shared"
         assert record["sources"] == ["openalex", "crossref"]
-        gate = runtime.quotas.get_agent("primary")
+        gate = runtime.quotas.get_agent("antigravity")
         assert gate is not None and gate.max_observed_in_use == 0
     finally:
         await runtime.aclose()
@@ -354,14 +389,14 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
 
 async def test_runtime_rejects_unknown_resolved_harness(tmp_path: Path) -> None:
     resolved = resolve_config(agent_config("agy"), build_default_registry(), _environment())
-    invalid = replace(
-        resolved.agent, providers=(replace(resolved.agent.providers[0], harness="unknown"),)
-    )
+    agent = resolved.providers[-1]
+    assert agent.agent is not None
+    invalid = replace(agent, agent=replace(agent.agent, harness="unknown"))
     with pytest.raises(ConfigFailure) as caught:
         Runtime._build_agent_runners(
-            replace(resolved, agent=invalid),
+            replace(resolved, providers=(*resolved.providers[:-1], invalid)),
             ProviderQuotaManager(
-                agent_limits={"primary": 1},
+                agent_limits={"antigravity": 1},
             ),
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR

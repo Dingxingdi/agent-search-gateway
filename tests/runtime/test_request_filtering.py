@@ -115,9 +115,9 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
 
     registry = build_default_registry()
     raw = _config()
-    aliases = raw["llm_providers"]
+    aliases = raw["providers"]
     assert isinstance(aliases, dict)
-    aliases["secondary"]["search"]["extra_body"] = {"temperature": 0.3}
+    aliases["secondary"]["web"]["extra_body"] = {"temperature": 0.3}
     resolved = resolve_config(raw, registry, _environment())
     runtime = await Runtime.build(
         resolved,
@@ -159,7 +159,7 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
         assert runtime.llm_clients is clients and runtime.quotas is quotas
         assert search._catalog.llms is invocations and search._stages is stages
         assert stages._fetch_scheduler is scheduler and scheduler._public_pool is public_pool
-        assert public_pool.config.invocations == resolved.llm.public_pool.invocations
+        assert public_pool.config.invocations == resolved.fetch_llm.public_pool.invocations
         assert [item.provider for item in public_pool.config.invocations] == ["primary"]
         await search.search(
             SearchRequest(

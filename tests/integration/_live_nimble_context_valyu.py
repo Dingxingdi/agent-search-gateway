@@ -82,21 +82,13 @@ def _contract(case: Case, query: str) -> tuple[str, dict[str, object]]:
 def _resolved(case: Case, base: str, ref: str, key: str) -> ResolvedConfig:
     provider, operation = case.provider, case.operation
     members = [{"api_key_env": ref, "api_url": base}]
-    raw = _config({})
-    # The config resolves one inert LLM for the required Fetch stages.
-    llms = raw["llm_providers"]
-    if isinstance(llms, dict):
-        llms.pop("secondary")
-    if case.family == "academic":
-        raw["academic_providers"] = {provider: {"enabled": True, "credentials": members}}
-    else:
-        raw["web_providers"] = {
-            provider: {
-                "enable_fetch": operation == "fetch",
-                "enable_search": operation == "search",
-                "credentials": members,
-            }
-        }
+    interface = (
+        "academic" if case.family == "academic" else ("web" if operation == "search" else "fetch")
+    )
+    raw = _config({provider: {interface: {"enabled": True}, "credentials": members}})
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.pop("secondary")
     raw["retry"] = {
         "max_attempts": 2,
         "base_delay_seconds": 0.25,

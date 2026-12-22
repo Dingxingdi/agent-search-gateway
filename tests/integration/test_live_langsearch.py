@@ -37,10 +37,10 @@ _QUERIES = ("Python documentation asyncio", "NASA Mars exploration")
 def _config(key: str) -> ResolvedConfig:
     return resolve_config(
         {
-            "web_providers": {
+            "providers": {
                 "langsearch": {
-                    "enable_search": True,
-                    "enable_fetch": False,
+                    "web": {"enabled": True},
+                    "fetch": {"enabled": False},
                     "credentials": [
                         {
                             "api_url": _BASE,
@@ -48,14 +48,13 @@ def _config(key: str) -> ResolvedConfig:
                             "rate_limits": [{"requests": 5, "period_seconds": 1}],
                         }
                     ],
-                }
-            },
-            "llm_providers": {
+                },
                 "unused": {
+                    "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "credentials": [{"api_url": "https://llm.invalid", "api_key_env": "UNUSED"}],
-                }
+                },
             },
             "fetch_llm": {"providers": [{"provider": "unused", "model": "unused"}]},
             "retry": {

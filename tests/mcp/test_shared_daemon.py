@@ -92,18 +92,19 @@ async def _web_daemon(paths: RuntimePaths) -> AsyncIterator[list[str]]:
     events: list[str] = []
     config = resolve_config(
         {
-            "web_providers": {
+            "providers": {
                 "tavily": {
-                    "enable_search": True,
-                    "enable_fetch": True,
+                    "web": {"enabled": True},
+                    "fetch": {"enabled": True},
                     "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://tavily.test"}],
                 },
-            },
-            "llm_providers": {
                 "chat": {
+                    "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
-                    "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://llm.test"}],
+                    "credentials": [
+                        {"api_key_env": "POSTPROCESSOR", "api_url": "https://llm.test"}
+                    ],
                 },
             },
             "fetch_llm": {
@@ -112,7 +113,7 @@ async def _web_daemon(paths: RuntimePaths) -> AsyncIterator[list[str]]:
             "retry": {"max_attempts": 1},
         },
         build_default_registry(),
-        {"TEST_KEY": "offline-credential"},
+        {"TEST_KEY": "offline-credential", "POSTPROCESSOR": "offline-llm"},
     )
 
     def upstream(request: httpx.Request) -> httpx.Response:
@@ -196,32 +197,42 @@ async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Reque
         return _completion(request)
 
     defaults = {
-        "search": {
-            "mode": "turbo",
-            "advanced_settings": {
-                "fetch_policy": {
-                    "max_age_seconds": 3600,
-                    "timeout_seconds": 15,
-                    "disable_cache_fallback": True,
-                }
+        "web": {
+            "enabled": True,
+            "extra_body": {
+                "mode": "turbo",
+                "advanced_settings": {
+                    "fetch_policy": {
+                        "max_age_seconds": 3600,
+                        "timeout_seconds": 15,
+                        "disable_cache_fallback": True,
+                    }
+                },
             },
         },
-        "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
+        "fetch": {
+            "enabled": True,
+            "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
+        },
     }
-    academic = {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]}
+    academic = {
+        "academic": {"enabled": True},
+        "credentials": [{"api_url": "https://crossref.test"}],
+    }
     chat = {
+        "type": "llm",
         "protocol": "openai",
         "api_endpoint": "chat_completions",
-        "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
-        "search": {"model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}},
+        "credentials": [{"api_url": "https://llm.test", "api_key_env": "POSTPROCESSOR"}],
+        "web": {"enabled": True, "model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}},
     }
     async with _gateway(
         paths,
         httpx.MockTransport(upstream),
         web=("parallel",),
-        web_options={"parallel": {"extra_body": defaults}},
+        web_options={"parallel": defaults},
         academic={"crossref": academic},
-        overrides={"llm_providers": {"chat": chat}},
+        overrides={"providers": {"chat": chat}},
     ):
         yield calls
 
@@ -585,7 +596,10 @@ async def test_fetch_reuses_suppressed_candidate_across_frontends(mcp_home: Path
         paper = {"DOI": "10.1000/example", "title": ["Shared landing page"], "URL": _TARGET}
         return httpx.Response(200, json={"message": {"items": [paper]}})
 
-    crossref = {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]}
+    crossref = {
+        "academic": {"enabled": True},
+        "credentials": [{"api_url": "https://crossref.test"}],
+    }
     async with (
         asyncio.timeout(15),
         _gateway(
@@ -846,6 +860,7 @@ async def _scheduled_gateway(
                 httpx.MockTransport(upstream.respond),
                 web=("firecrawl",),
                 web_options={"firecrawl": options},
+                environ={"FIRST": "offline-first", "SECOND": "offline-second"},
             ) as runtime,
             capture.client as stdio,
             http_frontend(home) as http,
@@ -871,7 +886,7 @@ async def _keyword_call(home: Path, client: Client | None, query: str) -> None:
 async def test_shared_pool_skips_the_member_held_by_cli(mcp_home: Path) -> None:
     upstream = _SearchBarrier(["cli"])
     credentials = [
-        {"api_url": f"https://{name}.test", "api_key_env": "TEST_KEY", "max_concurrency": 1}
+        {"api_url": f"https://{name}.test", "api_key_env": name.upper(), "max_concurrency": 1}
         for name in ("first", "second")
     ]
     async with (

@@ -19,22 +19,26 @@ async def test_enabled_deepseek_doctor_stays_local(
     paths = RuntimePaths.from_home(tmp_path)
     write_valid_config(paths.config_file)
     data = load_toml(paths.config_file)
-    llm_providers = data["llm_providers"]
-    assert isinstance(llm_providers, dict)
-    primary = llm_providers["primary"]
+    providers = data["providers"]
+    assert isinstance(providers, dict)
+    primary = providers["primary"]
     assert isinstance(primary, dict)
     credentials = primary["credentials"]
     assert isinstance(credentials, list)
     (primary_credential,) = credentials
     assert isinstance(primary_credential, dict)
     member = {**primary_credential, "api_url": "https://deepseek.example.test/gateway"}
-    data["web_providers"] = {
-        "deepseek": {
-            "enable_search": True,
-            "enable_fetch": True,
-            "credentials": [member],
+    providers = data["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {
+            "deepseek": {
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
+                "credentials": [member],
+            }
         }
-    }
+    )
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -56,7 +60,7 @@ async def test_enabled_deepseek_doctor_stays_local(
     assert report.exit_code == 0
     assert report.checks[0].message == "configuration valid"
     messages = [check.message for check in report.checks]
-    assert "web_providers.deepseek.credentials[0]: configuration valid" in messages
+    assert "providers.deepseek.credentials[0]: configuration valid" in messages
     assert f"environment variable {environment_name()} is set" in messages
     assert all(value not in repr(report) for value in environment.values())
     assert not paths.debug_log_file.exists()

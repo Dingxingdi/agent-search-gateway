@@ -8,12 +8,12 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.observability import (
     current_credential,
     log_event,
     seconds_to_ms,
 )
+from agent_search_gateway.provider_config import ResolvedRatePolicy, ResolvedRateWindow
 
 
 class RateLimitWaitTimeout(TimeoutError):

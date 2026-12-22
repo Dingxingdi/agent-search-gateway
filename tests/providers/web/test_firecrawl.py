@@ -7,7 +7,6 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_web_provider_config
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
@@ -30,6 +29,7 @@ from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
 from tests.support.http import RecordingJsonExecutor
+from tests.support.native_config import resolve_with_postprocessor
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/firecrawl"
 
@@ -143,22 +143,21 @@ async def test_concurrent_fetches_keep_independent_pdf_parser_decisions(
 @pytest.mark.parametrize(
     "options",
     [
-        {},
+        {"web": {"enabled": True}},
         {
-            "extra_body": {
-                "search": {"limit": 25, "highlights": False},
-                "fetch": {"formats": ["rawHtml", "markdown"], "parsers": ["image", "pdf"]},
-            }
+            "web": {"enabled": True, "extra_body": {"limit": 25, "highlights": False}},
+            "fetch": {
+                "extra_body": {"formats": ["rawHtml", "markdown"], "parsers": ["image", "pdf"]}
+            },
         },
     ],
 )
 def test_firecrawl_registry_factory_accepts_resolved_options(options: dict[str, object]) -> None:
     registry = build_default_registry()
-    [provider] = resolve_web_provider_config(
+    [provider, _] = resolve_with_postprocessor(
         {
-            "web_providers": {
+            "providers": {
                 "firecrawl": {
-                    "enable_search": True,
                     "credentials": [
                         {"api_key_env": "TEST_KEY", "api_url": "https://fire.example.test"}
                     ],
@@ -167,8 +166,8 @@ def test_firecrawl_registry_factory_accepts_resolved_options(options: dict[str, 
                 }
             }
         },
-        registry,
-        {"TEST_KEY": "[REDACTED_SECRET]"},
+        {"TEST_KEY": "fixture"},
+        registry=registry,
     ).providers
     [member] = provider.credentials
     assert set(member.options) == {"api_url"}
@@ -188,13 +187,12 @@ async def test_firecrawl_resolved_options_snapshot_lists_before_factory(
     formats = ["rawHtml", "markdown"]
     original_parsers = tuple(parsers)
     table = {
-        "enable_fetch": True,
         "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://fire.example.test"}],
-        "extra_body": {"fetch": {"formats": formats, "parsers": parsers}},
+        "fetch": {"enabled": True, "extra_body": {"formats": formats, "parsers": parsers}},
     }
     registry = build_default_registry()
-    [config] = resolve_web_provider_config(
-        {"web_providers": {"firecrawl": table}}, registry, {"TEST_KEY": "[REDACTED_SECRET]"}
+    [config, _] = resolve_with_postprocessor(
+        {"providers": {"firecrawl": table}}, {"TEST_KEY": "fixture"}, registry=registry
     ).providers
     assert formats == ["rawHtml", "markdown"]
     assert parsers == list(original_parsers)
@@ -210,7 +208,7 @@ async def test_firecrawl_resolved_options_snapshot_lists_before_factory(
     )
     assert isinstance(adapter, FirecrawlAdapter)
 
-    prepared = prepare_options(adapter.fetch_policy, config.extra_body["fetch"], {})
+    prepared = prepare_options(adapter.fetch_policy, config.interfaces["fetch"].extra_body, {})
     await adapter.fetch(normalize_url("https://example.com/fire"), effective_options=prepared)
 
     [request] = executor.requests

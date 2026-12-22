@@ -1,13 +1,7 @@
 import pytest
 
-from agent_search_gateway.config import (
-    ResolvedAcademicProviderConfig,
-    ResolvedCredential,
-    ResolvedOAResolverConfig,
-    resolve_academic_provider_config,
-    resolve_oa_resolver_config,
-)
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.provider_config import ResolvedProvider
 from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
@@ -16,6 +10,7 @@ from agent_search_gateway.providers.academic.registry import (
     OAResolverRegistry,
     Requirement,
 )
+from tests.support.native_config import resolve_with_postprocessor
 
 
 def _factory(**_kwargs: object) -> object:
@@ -59,13 +54,18 @@ def _resolver_registry() -> OAResolverRegistry:
 def test_arxiv_oa_resolver_uses_its_own_registered_options() -> None:
     registry = OAResolverRegistry()
     registry.register(OAResolverRegistration("arxiv", _factory, frozenset({"max_results"})))
-    resolver = resolve_oa_resolver_config(
-        {"oa_resolvers": {"arxiv": {"enabled": True, "credentials": [{}], "max_results": 200}}},
-        registry,
+    resolver, _ = resolve_with_postprocessor(
+        {
+            "providers": {
+                "arxiv": {"resolve": {"enabled": True}, "credentials": [{}], "max_results": 200}
+            }
+        },
         {},
-    )
-    assert resolver is not None
-    assert resolver.options == {"max_results": 200}
+        academic_registry=AcademicProviderRegistry(),
+        oa_resolver_registry=registry,
+    ).providers
+    assert "resolve" in resolver.interfaces
+    assert resolver.credentials[0].options == {"max_results": 200}
 
 
 def test_enabled_openalex_requires_api_key_environment_name(
@@ -83,10 +83,10 @@ def test_enabled_openalex_requires_api_key_environment_name(
 
     monkeypatch.setattr(httpx.AsyncClient, "send", reject_http)
     with pytest.raises(ConfigFailure, match="requires api_key_env") as caught:
-        resolve_academic_provider_config(
-            {"academic_providers": {"openalex": {"enabled": True, "credentials": [{}]}}},
-            build_default_academic_registry(),
+        resolve_with_postprocessor(
+            {"providers": {"openalex": {"academic": {"enabled": True}, "credentials": [{}]}}},
             {},
+            academic_registry=build_default_academic_registry(),
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert requests == []
@@ -98,14 +98,17 @@ def test_enabled_openalex_rejects_missing_or_empty_api_key(value: str | None) ->
 
     environment = {} if value is None else {"AUTH_ENV": value}
     with pytest.raises(ConfigFailure) as caught:
-        resolve_academic_provider_config(
+        resolve_with_postprocessor(
             {
-                "academic_providers": {
-                    "openalex": {"enabled": True, "credentials": [{"api_key_env": "AUTH_ENV"}]}
+                "providers": {
+                    "openalex": {
+                        "academic": {"enabled": True},
+                        "credentials": [{"api_key_env": "AUTH_ENV"}],
+                    }
                 }
             },
-            build_default_academic_registry(),
             environment,
+            academic_registry=build_default_academic_registry(),
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
 
@@ -113,12 +116,12 @@ def test_enabled_openalex_rejects_missing_or_empty_api_key(value: str | None) ->
 def test_disabled_openalex_does_not_require_api_key() -> None:
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
-    [provider] = resolve_academic_provider_config(
-        {"academic_providers": {"openalex": {"enabled": False}}},
-        build_default_academic_registry(),
+    [provider, _] = resolve_with_postprocessor(
+        {"providers": {"openalex": {"academic": {"enabled": False}}}},
         {},
+        academic_registry=build_default_academic_registry(),
     ).providers
-    assert provider.enabled is False
+    assert ("academic" in provider.interfaces) is False
     assert provider.credentials == ()
 
 
@@ -127,15 +130,15 @@ def test_enabled_openalex_resolves_api_key_and_optional_contact(with_contact: bo
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
     member = {"api_key_env": "AUTH_ENV"}
-    table: dict[str, object] = {"enabled": True, "credentials": [member]}
+    table: dict[str, object] = {"academic": {"enabled": True}, "credentials": [member]}
     environment = {"AUTH_ENV": "[REDACTED_SECRET]"}
     if with_contact:
         member["contact_email_env"] = "CONTACT_ENV"
         environment["CONTACT_ENV"] = "research@example.test"
-    [provider] = resolve_academic_provider_config(
-        {"academic_providers": {"openalex": table}},
-        build_default_academic_registry(),
+    [provider, _] = resolve_with_postprocessor(
+        {"providers": {"openalex": table}},
         environment,
+        academic_registry=build_default_academic_registry(),
     ).providers
     assert provider.credentials[0].api_key is not None
     assert provider.credentials[0].api_key.reveal() == "[REDACTED_SECRET]"
@@ -145,7 +148,7 @@ def test_enabled_openalex_resolves_api_key_and_optional_contact(with_contact: bo
         assert provider.credentials[0].contact_email.reveal() == "research@example.test"
     else:
         assert provider.credentials[0].contact_email is None
-    assert dict(provider.options) == {}
+    assert dict(provider.credentials[0].options) == {}
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -157,7 +160,7 @@ def test_valyu_academic_credentials_are_resolved_per_member(enabled: bool) -> No
         {"api_key_env": name, "api_url": f"https://member-{i}.test"} for i, name in enumerate(names)
     ]
     table = {
-        "enabled": enabled,
+        "academic": {"enabled": enabled},
         "use_proxy": False,
         "credential_strategy": "fill_first",
         "credentials": [
@@ -170,12 +173,12 @@ def test_valyu_academic_credentials_are_resolved_per_member(enabled: bool) -> No
             },
         ],
     }
-    [provider] = resolve_academic_provider_config(
-        {"academic_providers": {"valyu": table}},
-        build_default_academic_registry(),
-        dict.fromkeys(names, "fixture") if enabled else {},
+    [provider, _] = resolve_with_postprocessor(
+        {"providers": {"valyu": table}},
+        {name: f"fixture-{index}" for index, name in enumerate(names)} if enabled else {},
+        academic_registry=build_default_academic_registry(),
     ).providers
-    assert provider.enabled is enabled
+    assert ("academic" in provider.interfaces) is enabled
     if enabled:
         a, b = provider.credentials
         assert provider.credential_strategy == "fill_first"
@@ -205,35 +208,40 @@ def test_valyu_academic_rejects_invalid_enabled_member(member: dict[str, object]
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
     with pytest.raises(ConfigFailure) as caught:
-        resolve_academic_provider_config(
-            {"academic_providers": {"valyu": {"enabled": True, "credentials": [member]}}},
-            build_default_academic_registry(),
+        resolve_with_postprocessor(
+            {"providers": {"valyu": {"academic": {"enabled": True}, "credentials": [member]}}},
             {"KEY": "fixture", "CONTACT": "example@example.test"},
+            academic_registry=build_default_academic_registry(),
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
 
 
 def test_academic_config_supports_none_optional_and_required_modes() -> None:
     data = {
-        "academic_providers": {
+        "providers": {
             "no_auth": {
-                "enabled": True,
+                "academic": {"enabled": True},
                 "credentials": [{"api_url": "https://no-auth.example/v1", "max_concurrency": 4}],
             },
-            "optional": {"enabled": True, "credentials": [{}]},
+            "optional": {"academic": {"enabled": True}, "credentials": [{}]},
             "required": {
-                "enabled": True,
+                "academic": {"enabled": True},
                 "credentials": [{"api_key_env": "AUTH_ENV", "contact_email_env": "CONTACT_ENV"}],
             },
         }
     }
-    resolved = resolve_academic_provider_config(
+    resolved = resolve_with_postprocessor(
         data,
-        _academic_registry(),
-        {"AUTH_ENV": "[REDACTED_SECRET]", "CONTACT_ENV": "[REDACTED_SECRET]"},
+        {"AUTH_ENV": "synthetic", "CONTACT_ENV": "test@example.test"},
+        academic_registry=_academic_registry(),
     )
     assert resolved.providers[0].credentials[0].max_concurrency == 4
-    assert [item.name for item in resolved.providers] == ["no_auth", "optional", "required"]
+    assert [item.name for item in resolved.providers] == [
+        "no_auth",
+        "optional",
+        "required",
+        "postprocessor",
+    ]
     assert resolved.providers[0].credentials[0].api_key is None
     assert resolved.providers[1].credentials[0].api_key is None
     assert resolved.providers[2].credentials[0].api_key is not None
@@ -243,16 +251,32 @@ def test_academic_config_supports_none_optional_and_required_modes() -> None:
 @pytest.mark.parametrize(
     ("provider", "table", "environment"),
     [
-        ("missing", {"enabled": True, "credentials": [{}]}, {}),
-        ("no_auth", {"enabled": True, "credentials": [{"api_key_env": "AUTH_ENV"}]}, {}),
-        ("optional", {"enabled": True, "credentials": [{"api_key_env": "MISSING_ENV"}]}, {}),
-        ("optional", {"enabled": True, "credentials": [{"contact_email_env": "MISSING_ENV"}]}, {}),
-        ("required", {"enabled": True, "credentials": [{}]}, {}),
-        ("optional", {"enabled": True, "credentials": [{"max_concurrency": 0}]}, {}),
-        ("optional", {"enabled": "yes"}, {}),
-        ("optional", {"enabled": True, "credentials": [{"api_url": "ftp://invalid.example"}]}, {}),
-        ("optional", {"enabled": True, "unknown": True}, {}),
-        ("optional", {"enabled": True, "executor": "reserved"}, {}),
+        ("missing", {"academic": {"enabled": True}, "credentials": [{}]}, {}),
+        (
+            "no_auth",
+            {"academic": {"enabled": True}, "credentials": [{"api_key_env": "AUTH_ENV"}]},
+            {},
+        ),
+        (
+            "optional",
+            {"academic": {"enabled": True}, "credentials": [{"api_key_env": "MISSING_ENV"}]},
+            {},
+        ),
+        (
+            "optional",
+            {"academic": {"enabled": True}, "credentials": [{"contact_email_env": "MISSING_ENV"}]},
+            {},
+        ),
+        ("required", {"academic": {"enabled": True}, "credentials": [{}]}, {}),
+        ("optional", {"academic": {"enabled": True}, "credentials": [{"max_concurrency": 0}]}, {}),
+        ("optional", {"academic": {"enabled": "yes"}}, {}),
+        (
+            "optional",
+            {"academic": {"enabled": True}, "credentials": [{"api_url": "ftp://invalid.example"}]},
+            {},
+        ),
+        ("optional", {"academic": {"enabled": True}, "unknown": True}, {}),
+        ("optional", {"academic": {"enabled": True}, "executor": "reserved"}, {}),
     ],
 )
 def test_academic_config_rejects_invalid_configuration(
@@ -261,48 +285,53 @@ def test_academic_config_rejects_invalid_configuration(
     environment: dict[str, str],
 ) -> None:
     with pytest.raises(ConfigFailure) as caught:
-        resolve_academic_provider_config(
-            {"academic_providers": {provider: table}},
-            _academic_registry(),
-            environment,
+        resolve_with_postprocessor(
+            {"providers": {provider: table}}, environment, academic_registry=_academic_registry()
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
 
 
 def test_disabled_required_provider_does_not_require_environment_values() -> None:
-    resolved = resolve_academic_provider_config(
-        {"academic_providers": {"required": {"enabled": False}}},
-        _academic_registry(),
+    resolved = resolve_with_postprocessor(
+        {"providers": {"required": {"academic": {"enabled": False}}}},
         {},
+        academic_registry=_academic_registry(),
     )
-    assert len(resolved.providers) == 1
-    assert resolved.providers[0].enabled is False
+    assert [p.name for p in resolved.providers] == ["required", "postprocessor"]
+    assert not resolved.providers[0].interfaces
     assert resolved.providers[0].credentials == ()
 
 
 def test_unpaywall_is_optional_but_enabled_instance_requires_contact() -> None:
     registry = _resolver_registry()
-    assert resolve_oa_resolver_config({}, registry, {}) is None
+    assert not any(
+        "resolve" in p.interfaces
+        for p in resolve_with_postprocessor({}, {}, oa_resolver_registry=registry).providers
+    )
     assert (
-        resolve_oa_resolver_config(
-            {"oa_resolvers": {"unpaywall": {"enabled": False}}}, registry, {}
+        not resolve_with_postprocessor(
+            {"providers": {"unpaywall": {"resolve": {"enabled": False}}}},
+            {},
+            oa_resolver_registry=registry,
         )
-        is None
+        .providers[0]
+        .active
     )
 
     data = {
-        "oa_resolvers": {
-            "unpaywall": {"enabled": True, "credentials": [{"contact_email_env": "CONTACT_ENV"}]}
+        "providers": {
+            "unpaywall": {
+                "resolve": {"enabled": True},
+                "credentials": [{"contact_email_env": "CONTACT_ENV"}],
+            }
         }
     }
     with pytest.raises(ConfigFailure):
-        resolve_oa_resolver_config(data, registry, {})
-    resolved = resolve_oa_resolver_config(
-        data,
-        registry,
-        {"CONTACT_ENV": "[REDACTED_SECRET]"},
-    )
-    assert resolved is not None
+        resolve_with_postprocessor(data, {}, oa_resolver_registry=registry)
+    resolved, _ = resolve_with_postprocessor(
+        data, {"CONTACT_ENV": "test@example.test"}, oa_resolver_registry=registry
+    ).providers
+    assert "resolve" in resolved.interfaces
     assert resolved.credentials[0].contact_email is not None
 
     registry.register(
@@ -315,18 +344,18 @@ def test_unpaywall_is_optional_but_enabled_instance_requires_contact() -> None:
         )
     )
     with pytest.raises(ConfigFailure, match="only one OA resolver may be enabled"):
-        resolve_oa_resolver_config(
+        resolve_with_postprocessor(
             {
-                "oa_resolvers": {
+                "providers": {
                     "unpaywall": {
-                        "enabled": True,
+                        "resolve": {"enabled": True},
                         "credentials": [{"contact_email_env": "CONTACT_ENV"}],
                     },
-                    "other": {"enabled": True, "credentials": [{}]},
+                    "other": {"resolve": {"enabled": True}, "credentials": [{}]},
                 }
             },
-            registry,
-            {"CONTACT_ENV": "[REDACTED_SECRET]"},
+            {"CONTACT_ENV": "test@example.test"},
+            oa_resolver_registry=registry,
         )
 
 
@@ -358,27 +387,27 @@ def test_academic_and_oa_rate_policy_values(
     expected_interval: float | None,
 ) -> None:
     member = {"api_url": "https://example.test", **rate_fields}
-    table = {"enabled": True, "credentials": [member]}
-    provider: ResolvedAcademicProviderConfig | ResolvedOAResolverConfig | None
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": True},
+        "credentials": [member],
+    }
     if kind == "academic":
-        [provider] = resolve_academic_provider_config(
-            {"academic_providers": {"optional": table}},
-            _academic_registry(),
-            {},
+        [provider, _] = resolve_with_postprocessor(
+            {"providers": {"optional": table}}, {}, academic_registry=_academic_registry()
         ).providers
     else:
         member["contact_email_env"] = "TEST_CONTACT"
-        provider = resolve_oa_resolver_config(
-            {"oa_resolvers": {"unpaywall": table}},
-            _resolver_registry(),
+        provider, _ = resolve_with_postprocessor(
+            {"providers": {"unpaywall": table}},
             {"TEST_CONTACT": "test@example.test"},
-        )
-        assert provider is not None
+            oa_resolver_registry=_resolver_registry(),
+        ).providers
+        assert "resolve" in provider.interfaces
     assert isinstance(provider.credentials[0].rate_policy.windows, tuple)
     windows = [(w.requests, w.period_seconds) for w in provider.credentials[0].rate_policy.windows]
     assert windows == expected_windows
     assert provider.credentials[0].rate_policy.min_interval_seconds == expected_interval
-    assert dict(provider.options) == {}
+    assert set(provider.interfaces) == ({"academic"} if kind == "academic" else {"resolve"})
     assert dict(provider.credentials[0].options) == {"api_url": "https://example.test"}
 
 
@@ -438,33 +467,34 @@ def test_academic_and_oa_rate_policy_rejects_invalid_fields(
     path: str,
 ) -> None:
     member = dict(rate_fields)
-    table = {"enabled": enabled, "credentials": [member]}
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": enabled},
+        "credentials": [member],
+    }
     with pytest.raises(ConfigFailure) as caught:
         if kind == "academic":
-            resolve_academic_provider_config(
-                {"academic_providers": {"optional": table}},
-                _academic_registry(),
-                {},
+            resolve_with_postprocessor(
+                {"providers": {"optional": table}}, {}, academic_registry=_academic_registry()
             )
         else:
             member["contact_email_env"] = "TEST_CONTACT"
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {"unpaywall": table}},
-                _resolver_registry(),
+            resolve_with_postprocessor(
+                {"providers": {"unpaywall": table}},
                 {"TEST_CONTACT": "test@example.test"},
+                oa_resolver_registry=_resolver_registry(),
             )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    prefix = "academic_providers.optional" if kind == "academic" else "oa_resolvers.unpaywall"
+    prefix = "providers.optional" if kind == "academic" else "providers.unpaywall"
     assert f"{prefix}.credentials[0].{path}" in str(caught.value)
     assert "do-not-echo" not in str(caught.value)
 
 
 def test_disabled_academic_rate_policy_needs_no_credentials() -> None:
-    [provider] = resolve_academic_provider_config(
+    [provider, _] = resolve_with_postprocessor(
         {
-            "academic_providers": {
+            "providers": {
                 "required": {
-                    "enabled": False,
+                    "academic": {"enabled": False},
                     "credentials": [
                         {
                             "rate_limits": [{"requests": 2, "period_seconds": 1}],
@@ -474,20 +504,20 @@ def test_disabled_academic_rate_policy_needs_no_credentials() -> None:
                 }
             }
         },
-        _academic_registry(),
         {},
+        academic_registry=_academic_registry(),
     ).providers
     assert provider.credentials == ()
-    assert dict(provider.options) == {}
+    assert not provider.active and not provider.interfaces
 
 
 def test_disabled_oa_rate_policy_needs_no_credentials() -> None:
     assert (
-        resolve_oa_resolver_config(
+        not resolve_with_postprocessor(
             {
-                "oa_resolvers": {
+                "providers": {
                     "unpaywall": {
-                        "enabled": False,
+                        "resolve": {"enabled": False},
                         "credentials": [
                             {
                                 "rate_limits": [{"requests": 2, "period_seconds": 1}],
@@ -497,59 +527,79 @@ def test_disabled_oa_rate_policy_needs_no_credentials() -> None:
                     }
                 }
             },
-            _resolver_registry(),
             {},
+            oa_resolver_registry=_resolver_registry(),
         )
-        is None
+        .providers[0]
+        .active
     )
 
 
 @pytest.mark.parametrize("kind", ["academic", "oa"])
 def test_unknown_disabled_academic_or_oa_provider_still_fails(kind: str) -> None:
-    table = {"enabled": False, "credentials": [{"rate_limits": []}]}
-    with pytest.raises(ConfigFailure, match="unknown"):
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": False},
+        "credentials": [{"rate_limits": []}],
+    }
+    with pytest.raises(ConfigFailure, match="providers.missing.type"):
         if kind == "academic":
-            resolve_academic_provider_config(
-                {"academic_providers": {"missing": table}},
-                _academic_registry(),
-                {},
+            resolve_with_postprocessor(
+                {"providers": {"missing": table}}, {}, academic_registry=_academic_registry()
             )
         else:
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {"missing": table}},
-                _resolver_registry(),
-                {},
+            resolve_with_postprocessor(
+                {"providers": {"missing": table}}, {}, oa_resolver_registry=_resolver_registry()
             )
 
 
 def test_academic_rate_policy_preserves_required_credential_checks() -> None:
     with pytest.raises(ConfigFailure, match="requires api_key_env"):
-        resolve_academic_provider_config(
+        resolve_with_postprocessor(
             {
-                "academic_providers": {
-                    "required": {"enabled": True, "credentials": [{"rate_limits": []}]}
+                "providers": {
+                    "required": {
+                        "academic": {"enabled": True},
+                        "credentials": [{"rate_limits": []}],
+                    }
                 }
             },
-            _academic_registry(),
             {},
+            academic_registry=_academic_registry(),
         )
     with pytest.raises(ConfigFailure, match="requires contact_email_env"):
-        resolve_oa_resolver_config(
+        resolve_with_postprocessor(
             {
-                "oa_resolvers": {
-                    "unpaywall": {"enabled": True, "credentials": [{"rate_limits": []}]}
+                "providers": {
+                    "unpaywall": {
+                        "resolve": {"enabled": True},
+                        "credentials": [{"rate_limits": []}],
+                    }
                 }
             },
-            _resolver_registry(),
             {},
+            oa_resolver_registry=_resolver_registry(),
         )
 
 
-def test_academic_and_oa_constructors_default_to_empty_credential_limits() -> None:
-    member = ResolvedCredential({})
-    academic = ResolvedAcademicProviderConfig("name", True, {}, (member,))
-    resolver = ResolvedOAResolverConfig("name", {}, (member,))
-    for provider in (academic, resolver):
+def _active_academic_and_resolver(**limits: object) -> tuple[ResolvedProvider, ResolvedProvider]:
+    providers = {
+        "no_auth": {"academic": {"enabled": True}, "credentials": [limits]},
+        "unpaywall": {
+            "resolve": {"enabled": True},
+            "credentials": [{"contact_email_env": "EMAIL", **limits}],
+        },
+    }
+    academic, resolver, _ = resolve_with_postprocessor(
+        {"providers": providers},
+        {"EMAIL": "test@example.test"},
+        academic_registry=_academic_registry(),
+        oa_resolver_registry=_resolver_registry(),
+    ).providers
+    return academic, resolver
+
+
+def test_academic_and_oa_default_to_empty_credential_limits() -> None:
+    for provider in _active_academic_and_resolver():
         assert provider.credentials[0].max_concurrency is None
         assert provider.credentials[0].rate_policy.windows == ()
         assert provider.credentials[0].rate_policy.min_interval_seconds is None
@@ -562,12 +612,8 @@ def test_academic_and_oa_use_proxy_preserves_credential_rate_policy_and_frozen_c
 
     from agent_search_gateway.config import ResolvedRatePolicy
 
-    policy = ResolvedRatePolicy(min_interval_seconds=0.5)
-    member = ResolvedCredential({}, rate_policy=policy)
-    academic = ResolvedAcademicProviderConfig("name", True, {}, (member,))
-    resolver = ResolvedOAResolverConfig("name", {}, (member,))
-    for provider in (academic, resolver):
-        assert provider.credentials[0].rate_policy is policy
+    for provider in _active_academic_and_resolver(min_interval_seconds=0.5):
+        assert provider.credentials[0].rate_policy == ResolvedRatePolicy(min_interval_seconds=0.5)
         assert provider.use_proxy is True
         with pytest.raises(FrozenInstanceError):
             provider.use_proxy = False  # type: ignore[misc]
@@ -584,7 +630,7 @@ def test_academic_and_oa_provider_use_proxy_defaults_and_boolean_values(
 ) -> None:
     member = {"api_url": "https://provider.example.test"}
     table: dict[str, object] = {
-        "enabled": enabled,
+        "academic" if kind == "academic" else "resolve": {"enabled": enabled},
         "credentials": [member],
         **proxy_fields,
     }
@@ -596,11 +642,11 @@ def test_academic_and_oa_provider_use_proxy_defaults_and_boolean_values(
             member["api_key_env"] = "TEST_KEY"
             environment["TEST_KEY"] = "fixture-value"
     if kind == "academic":
-        [provider] = resolve_academic_provider_config(
-            {"academic_providers": {"required": table}}, _academic_registry(), environment
+        [provider, _] = resolve_with_postprocessor(
+            {"providers": {"required": table}}, environment, academic_registry=_academic_registry()
         ).providers
         assert provider.use_proxy is expected
-        assert dict(provider.options) == {}
+        assert provider.active is enabled
         if enabled:
             assert dict(provider.credentials[0].options) == {
                 "api_url": "https://provider.example.test"
@@ -608,18 +654,20 @@ def test_academic_and_oa_provider_use_proxy_defaults_and_boolean_values(
         if not enabled:
             assert provider.credentials == ()
     else:
-        resolver = resolve_oa_resolver_config(
-            {"oa_resolvers": {"unpaywall": table}}, _resolver_registry(), environment
-        )
+        resolver, _ = resolve_with_postprocessor(
+            {"providers": {"unpaywall": table}},
+            environment,
+            oa_resolver_registry=_resolver_registry(),
+        ).providers
         if enabled:
-            assert resolver is not None
+            assert "resolve" in resolver.interfaces
             assert resolver.use_proxy is expected
-            assert dict(resolver.options) == {}
+            assert resolver.active
             assert dict(resolver.credentials[0].options) == {
                 "api_url": "https://provider.example.test"
             }
         else:
-            assert resolver is None
+            assert not resolver.active and not resolver.credentials
 
 
 @pytest.mark.parametrize("kind", ["academic", "oa"])
@@ -628,18 +676,21 @@ def test_academic_and_oa_provider_use_proxy_defaults_and_boolean_values(
 def test_academic_and_oa_provider_use_proxy_is_strict_boolean(
     kind: str, enabled: bool, value: object
 ) -> None:
-    table = {"enabled": enabled, "use_proxy": value}
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": enabled},
+        "use_proxy": value,
+    }
     with pytest.raises(ConfigFailure) as caught:
         if kind == "academic":
-            resolve_academic_provider_config(
-                {"academic_providers": {"required": table}}, _academic_registry(), {}
+            resolve_with_postprocessor(
+                {"providers": {"required": table}}, {}, academic_registry=_academic_registry()
             )
         else:
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {"unpaywall": table}}, _resolver_registry(), {}
+            resolve_with_postprocessor(
+                {"providers": {"unpaywall": table}}, {}, oa_resolver_registry=_resolver_registry()
             )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    prefix = "academic_providers.required" if kind == "academic" else "oa_resolvers.unpaywall"
+    prefix = "providers.required" if kind == "academic" else "providers.unpaywall"
     assert f"{prefix}.use_proxy" in str(caught.value)
     assert "do-not-echo-proxy" not in str(caught.value)
 
@@ -666,19 +717,26 @@ def test_config_accepts_arxiv_search_options(enabled: bool, option: str, value: 
 
     registry = build_default_academic_registry()
     fields = {option: value}
-    settings = fields if option == "query_fields" else {"extra_body": {"search": fields}}
-    table = {"enabled": enabled, "credentials": [{}], **settings}
-    [provider] = resolve_academic_provider_config(
-        {"academic_providers": {"arxiv": table}}, registry, {}
+    interface: dict[str, object] = {"enabled": enabled}
+    table: dict[str, object] = {"academic": interface, "credentials": [{}]}
+    if option == "query_fields":
+        table.update(fields)
+    else:
+        interface["extra_body"] = fields
+    [provider, _] = resolve_with_postprocessor(
+        {"providers": {"arxiv": table}}, {}, academic_registry=registry
     ).providers
-    assert provider.enabled is enabled
+    assert ("academic" in provider.interfaces) is enabled
+    if not enabled:
+        assert not provider.credentials and not provider.interfaces
+        return
     if option == "query_fields":
         assert isinstance(value, list)
-        assert provider.options == {option: tuple(value)}
-        assert provider.extra_body == {}
+        assert provider.credentials[0].options == {option: tuple(value)}
+        assert provider.interfaces["academic"].extra_body == {}
     else:
-        assert provider.options == {}
-        assert provider.extra_body == {"search": fields}
+        assert provider.credentials[0].options == {}
+        assert provider.interfaces["academic"].extra_body == fields
         policy = registry.require("arxiv").operation_policies["search"]
         assert prepare_options(policy, {}, fields).values[option] == value
 
@@ -686,13 +744,13 @@ def test_config_accepts_arxiv_search_options(enabled: bool, option: str, value: 
 def test_config_omitted_arxiv_search_options_remain_empty() -> None:
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
-    [provider] = resolve_academic_provider_config(
-        {"academic_providers": {"arxiv": {"enabled": True, "credentials": [{}]}}},
-        build_default_academic_registry(),
+    [provider, _] = resolve_with_postprocessor(
+        {"providers": {"arxiv": {"academic": {"enabled": True}, "credentials": [{}]}}},
         {},
+        academic_registry=build_default_academic_registry(),
     ).providers
-    assert dict(provider.options) == {}
-    assert provider.extra_body == {}
+    assert dict(provider.credentials[0].options) == {}
+    assert provider.interfaces["academic"].extra_body == {}
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -757,13 +815,17 @@ def test_config_rejects_invalid_arxiv_search_options(
 
     registry = build_default_academic_registry()
     fields = {option: value}
-    settings = fields if option == "query_fields" else {"extra_body": {"search": fields}}
-    table = {"enabled": enabled, "credentials": [{}], **settings}
+    interface: dict[str, object] = {"enabled": enabled}
+    table: dict[str, object] = {"academic": interface, "credentials": [{}]}
+    if option == "query_fields":
+        table.update(fields)
+    else:
+        interface["extra_body"] = fields
     with pytest.raises(ConfigFailure) as caught:
-        resolve_academic_provider_config({"academic_providers": {"arxiv": table}}, registry, {})
+        resolve_with_postprocessor({"providers": {"arxiv": table}}, {}, academic_registry=registry)
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    path = "query_fields" if option == "query_fields" else "extra_body.search"
-    assert f"academic_providers.arxiv.{path}" in str(caught.value)
+    path = "query_fields" if option == "query_fields" else "academic.extra_body"
+    assert f"providers.arxiv.{path}" in str(caught.value)
     assert "PRIVATE_INVALID_OPTION" not in str(caught.value)
     policy = registry.require("arxiv").operation_policies["search"]
     with pytest.raises(OptionError) as invalid:
@@ -792,40 +854,48 @@ def test_arxiv_options_are_not_shared_with_other_providers(
         build_default_oa_resolver_registry,
     )
 
-    with pytest.raises(ConfigFailure, match="unknown config key") as caught:
+    with pytest.raises(ConfigFailure, match="is not supported") as caught:
         if name == "unpaywall":
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {name: {"enabled": enabled, "credentials": [{}], option: value}}},
-                build_default_oa_resolver_registry(),
-                {},
-            )
-        else:
-            resolve_academic_provider_config(
+            resolve_with_postprocessor(
                 {
-                    "academic_providers": {
-                        name: {"enabled": enabled, "credentials": [{}], option: value}
+                    "providers": {
+                        name: {"resolve": {"enabled": enabled}, "credentials": [{}], option: value}
                     }
                 },
-                build_default_academic_registry(),
                 {},
+                oa_resolver_registry=build_default_oa_resolver_registry(),
+            )
+        else:
+            resolve_with_postprocessor(
+                {
+                    "providers": {
+                        name: {"academic": {"enabled": enabled}, "credentials": [{}], option: value}
+                    }
+                },
+                {},
+                academic_registry=build_default_academic_registry(),
             )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert option in str(caught.value)
 
 
 def test_academic_rejects_legacy_default_max_concurrency() -> None:
-    with pytest.raises(ConfigFailure, match="academic_providers.default_max_concurrency.*removed"):
-        resolve_academic_provider_config(
-            {"academic_providers": {"default_max_concurrency": 3}},
-            _academic_registry(),
+    with pytest.raises(ConfigFailure, match="providers.default_max_concurrency.*removed"):
+        resolve_with_postprocessor(
+            {"providers": {"default_max_concurrency": 3}},
             {},
+            academic_registry=_academic_registry(),
         )
 
 
 @pytest.mark.parametrize("kind", ["academic", "oa"])
 def test_academic_and_oa_validate_all_credentials(kind: str) -> None:
-    members = [
-        {"api_url": "https://first.example.test", "contact_email_env": "FIRST_EMAIL"},
+    members: list[dict[str, object]] = [
+        {
+            "api_url": "https://first.example.test",
+            "contact_email_env": "FIRST_EMAIL",
+            "max_concurrency": 7,
+        },
         {
             "api_url": "https://second.example.test",
             "contact_email_env": "SECOND_EMAIL",
@@ -833,18 +903,25 @@ def test_academic_and_oa_validate_all_credentials(kind: str) -> None:
         },
     ]
     environment = {"FIRST_EMAIL": "first@example.test", "SECOND_EMAIL": "second@example.test"}
-    provider: ResolvedAcademicProviderConfig | ResolvedOAResolverConfig | None
-    table = {"enabled": True, "credentials": members, "credential_strategy": "fill_first"}
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": True},
+        "credentials": members,
+        "credential_strategy": "fill_first",
+    }
     try:
         if kind == "academic":
-            [provider] = resolve_academic_provider_config(
-                {"academic_providers": {"optional": table}}, _academic_registry(), environment
+            [provider, _] = resolve_with_postprocessor(
+                {"providers": {"optional": table}},
+                environment,
+                academic_registry=_academic_registry(),
             ).providers
         else:
-            provider = resolve_oa_resolver_config(
-                {"oa_resolvers": {"unpaywall": table}}, _resolver_registry(), environment
-            )
-            assert provider is not None
+            provider, _ = resolve_with_postprocessor(
+                {"providers": {"unpaywall": table}},
+                environment,
+                oa_resolver_registry=_resolver_registry(),
+            ).providers
+            assert "resolve" in provider.interfaces
     except ConfigFailure as exc:
         pytest.fail(f"valid ordered credentials must resolve: {exc}")
     assert provider.credential_strategy == "fill_first"
@@ -858,8 +935,16 @@ def test_academic_and_oa_validate_all_credentials(kind: str) -> None:
         "first@example.test",
         "second@example.test",
     ]
-    assert [c.max_concurrency for c in provider.credentials] == [None, 7]
-    assert dict(provider.options) == {}
+    assert [c.max_concurrency for c in provider.credentials] == [7, 7]
+    assert provider.credentials[0].quota_ref is provider.credentials[1].quota_ref
+    members[0].pop("max_concurrency")
+    with pytest.raises(ConfigFailure, match="max_concurrency"):
+        resolve_with_postprocessor(
+            {"providers": {"optional" if kind == "academic" else "unpaywall": table}},
+            environment,
+            academic_registry=_academic_registry(),
+            oa_resolver_registry=_resolver_registry(),
+        )
 
 
 @pytest.mark.parametrize("kind", ["academic", "oa"])
@@ -874,20 +959,23 @@ def test_academic_and_oa_validate_all_credentials(kind: str) -> None:
 def test_academic_and_oa_credential_strategy_defaults_and_valid_values(
     kind: str, fields: dict[str, object], expected: str
 ) -> None:
-    provider: ResolvedAcademicProviderConfig | ResolvedOAResolverConfig | None
-    table = {"enabled": True, "credentials": [{}], **fields}
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": True},
+        "credentials": [{}],
+        **fields,
+    }
     if kind == "academic":
-        [provider] = resolve_academic_provider_config(
-            {"academic_providers": {"no_auth": table}}, _academic_registry(), {}
+        [provider, _] = resolve_with_postprocessor(
+            {"providers": {"no_auth": table}}, {}, academic_registry=_academic_registry()
         ).providers
     else:
         table["credentials"] = [{"contact_email_env": "EMAIL"}]
-        provider = resolve_oa_resolver_config(
-            {"oa_resolvers": {"unpaywall": table}},
-            _resolver_registry(),
+        provider, _ = resolve_with_postprocessor(
+            {"providers": {"unpaywall": table}},
             {"EMAIL": "a@example.test"},
-        )
-        assert provider is not None
+            oa_resolver_registry=_resolver_registry(),
+        ).providers
+        assert "resolve" in provider.interfaces
     assert provider.credential_strategy == expected
 
 
@@ -898,17 +986,21 @@ def test_academic_and_oa_credential_strategy_defaults_and_valid_values(
 def test_academic_and_oa_credential_strategy_rejects_invalid_values(
     kind: str, value: object
 ) -> None:
-    table = {"enabled": True, "credentials": [{}], "credential_strategy": value}
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": True},
+        "credentials": [{}],
+        "credential_strategy": value,
+    }
     with pytest.raises(ConfigFailure) as caught:
         if kind == "academic":
-            resolve_academic_provider_config(
-                {"academic_providers": {"no_auth": table}}, _academic_registry(), {}
+            resolve_with_postprocessor(
+                {"providers": {"no_auth": table}}, {}, academic_registry=_academic_registry()
             )
         else:
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {"unpaywall": table}}, _resolver_registry(), {}
+            resolve_with_postprocessor(
+                {"providers": {"unpaywall": table}}, {}, oa_resolver_registry=_resolver_registry()
             )
-    prefix = "academic_providers.no_auth" if kind == "academic" else "oa_resolvers.unpaywall"
+    prefix = "providers.no_auth" if kind == "academic" else "providers.unpaywall"
     assert f"{prefix}.credential_strategy" in str(caught.value)
     assert "do-not-echo-invalid" not in str(caught.value)
 
@@ -931,27 +1023,32 @@ def test_academic_and_oa_credential_strategy_rejects_invalid_values(
 def test_academic_and_oa_reject_legacy_fields(
     kind: str, enabled: bool, mixed: bool, field: str
 ) -> None:
-    table: dict[str, object] = {"enabled": enabled, field: "do-not-echo-legacy-value"}
+    table: dict[str, object] = {
+        "academic" if kind == "academic" else "resolve": {"enabled": enabled},
+        field: "do-not-echo-legacy-value",
+    }
     if mixed:
         table["credentials"] = [{}]
     with pytest.raises(ConfigFailure) as caught:
         if kind == "academic":
-            resolve_academic_provider_config(
-                {"academic_providers": {"optional": table}}, _academic_registry(), {}
+            resolve_with_postprocessor(
+                {"providers": {"optional": table}}, {}, academic_registry=_academic_registry()
             )
         else:
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {"unpaywall": table}}, _resolver_registry(), {}
+            resolve_with_postprocessor(
+                {"providers": {"unpaywall": table}}, {}, oa_resolver_registry=_resolver_registry()
             )
-    prefix = "academic_providers.optional" if kind == "academic" else "oa_resolvers.unpaywall"
+    prefix = "providers.optional" if kind == "academic" else "providers.unpaywall"
     assert f"{prefix}.{field} was removed" in str(caught.value)
     assert "do-not-echo-legacy-value" not in str(caught.value)
 
 
 def test_oa_rejects_legacy_default_max_concurrency() -> None:
-    with pytest.raises(ConfigFailure, match="oa_resolvers.default_max_concurrency.*removed"):
-        resolve_oa_resolver_config(
-            {"oa_resolvers": {"default_max_concurrency": 3}}, _resolver_registry(), {}
+    with pytest.raises(ConfigFailure, match="providers.default_max_concurrency.*removed"):
+        resolve_with_postprocessor(
+            {"providers": {"default_max_concurrency": 3}},
+            {},
+            oa_resolver_registry=_resolver_registry(),
         )
 
 
@@ -960,15 +1057,18 @@ def test_oa_rejects_legacy_default_max_concurrency() -> None:
 def test_academic_and_oa_credentials_require_nonempty_table_array(
     kind: str, members: object
 ) -> None:
-    table = {"enabled": True, "credentials": members}
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": True},
+        "credentials": members,
+    }
     with pytest.raises(ConfigFailure) as caught:
         if kind == "academic":
-            resolve_academic_provider_config(
-                {"academic_providers": {"optional": table}}, _academic_registry(), {}
+            resolve_with_postprocessor(
+                {"providers": {"optional": table}}, {}, academic_registry=_academic_registry()
             )
         else:
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {"unpaywall": table}}, _resolver_registry(), {}
+            resolve_with_postprocessor(
+                {"providers": {"unpaywall": table}}, {}, oa_resolver_registry=_resolver_registry()
             )
     assert ".credentials" in str(caught.value)
 
@@ -992,21 +1092,24 @@ def test_academic_and_oa_credentials_reject_invalid_second_member(
     kind: str, invalid: dict[str, object], field: str
 ) -> None:
     members = [{"contact_email_env": "EMAIL"}, {"contact_email_env": "EMAIL", **invalid}]
-    table = {"enabled": True, "credentials": members}
+    table = {
+        "academic" if kind == "academic" else "resolve": {"enabled": True},
+        "credentials": members,
+    }
     with pytest.raises(ConfigFailure) as caught:
         if kind == "academic":
-            resolve_academic_provider_config(
-                {"academic_providers": {"optional": table}},
-                _academic_registry(),
+            resolve_with_postprocessor(
+                {"providers": {"optional": table}},
                 {"EMAIL": "a@example.test"},
+                academic_registry=_academic_registry(),
             )
         else:
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {"unpaywall": table}},
-                _resolver_registry(),
+            resolve_with_postprocessor(
+                {"providers": {"unpaywall": table}},
                 {"EMAIL": "a@example.test"},
+                oa_resolver_registry=_resolver_registry(),
             )
-    prefix = "academic_providers.optional" if kind == "academic" else "oa_resolvers.unpaywall"
+    prefix = "providers.optional" if kind == "academic" else "providers.unpaywall"
     assert f"{prefix}.credentials[1].{field}" in str(caught.value)
     assert "do-not-echo-" not in str(caught.value)
 
@@ -1022,40 +1125,40 @@ def test_academic_and_oa_credentials_reject_invalid_second_member(
         {"max_concurrency": 9, "rate_limits": [], "min_interval_seconds": 0.1},
     ],
 )
-def test_academic_and_oa_optional_limits_are_per_credential(
-    kind: str, fields: dict[str, object]
-) -> None:
-    provider: ResolvedAcademicProviderConfig | ResolvedOAResolverConfig | None
+def test_academic_and_oa_anonymous_limits_must_agree(kind: str, fields: dict[str, object]) -> None:
     table = {
-        "enabled": True,
-        "credentials": [{"contact_email_env": "EMAIL", **fields}, {"contact_email_env": "EMAIL"}],
+        "academic" if kind == "academic" else "resolve": {"enabled": True},
+        "credentials": [
+            {"contact_email_env": "EMAIL", **fields},
+            {"contact_email_env": "EMAIL", **fields},
+        ],
     }
     if kind == "academic":
-        [provider] = resolve_academic_provider_config(
-            {"academic_providers": {"optional": table}},
-            _academic_registry(),
+        [provider, _] = resolve_with_postprocessor(
+            {"providers": {"optional": table}},
             {"EMAIL": "a@example.test"},
+            academic_registry=_academic_registry(),
         ).providers
     else:
-        provider = resolve_oa_resolver_config(
-            {"oa_resolvers": {"unpaywall": table}},
-            _resolver_registry(),
+        provider, _ = resolve_with_postprocessor(
+            {"providers": {"unpaywall": table}},
             {"EMAIL": "a@example.test"},
-        )
-        assert provider is not None
+            oa_resolver_registry=_resolver_registry(),
+        ).providers
+        assert "resolve" in provider.interfaces
     first, second = provider.credentials
     assert first.max_concurrency == fields.get("max_concurrency")
     assert len(first.rate_policy.windows) == len(fields.get("rate_limits", []))  # type: ignore[arg-type]
     assert first.rate_policy.min_interval_seconds == fields.get("min_interval_seconds")
-    assert second.max_concurrency is None
-    assert second.rate_policy.windows == ()
-    assert second.rate_policy.min_interval_seconds is None
+    assert second.max_concurrency == first.max_concurrency
+    assert second.rate_policy == first.rate_policy
+    assert first.quota_ref is second.quota_ref
 
 
 @pytest.mark.parametrize("kind", ["academic", "oa"])
 def test_academic_and_oa_disabled_credentials_do_not_resolve_environment(kind: str) -> None:
     table = {
-        "enabled": False,
+        "academic" if kind == "academic" else "resolve": {"enabled": False},
         "credentials": [
             {"contact_email_env": "[REDACTED_SECRET]"},
             {"contact_email_env": "[REDACTED_SECRET]"},
@@ -1066,16 +1169,17 @@ def test_academic_and_oa_disabled_credentials_do_not_resolve_environment(kind: s
             {"api_key_env": "[REDACTED_SECRET]", "contact_email_env": "[REDACTED_SECRET]"},
             {"api_key_env": "[REDACTED_SECRET]", "contact_email_env": "[REDACTED_SECRET]"},
         ]
-        [provider] = resolve_academic_provider_config(
-            {"academic_providers": {"required": table}}, _academic_registry(), {}
+        [provider, _] = resolve_with_postprocessor(
+            {"providers": {"required": table}}, {}, academic_registry=_academic_registry()
         ).providers
         assert provider.credentials == ()
     else:
         assert (
-            resolve_oa_resolver_config(
-                {"oa_resolvers": {"unpaywall": table}}, _resolver_registry(), {}
+            not resolve_with_postprocessor(
+                {"providers": {"unpaywall": table}}, {}, oa_resolver_registry=_resolver_registry()
             )
-            is None
+            .providers[0]
+            .active
         )
 
 
@@ -1096,29 +1200,31 @@ def test_academic_credentials_do_not_accept_business_or_unregistered_fields(fiel
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
     with pytest.raises(ConfigFailure) as caught:
-        resolve_academic_provider_config(
+        resolve_with_postprocessor(
             {
-                "academic_providers": {
-                    "arxiv": {"enabled": True, "credentials": [{field: "do-not-echo-value"}]}
+                "providers": {
+                    "arxiv": {
+                        "academic": {"enabled": True},
+                        "credentials": [{field: "do-not-echo-value"}],
+                    }
                 }
             },
-            build_default_academic_registry(),
             {},
+            academic_registry=build_default_academic_registry(),
         )
-    assert "academic_providers.arxiv.credentials[0]" in str(caught.value)
+    assert "providers.arxiv.credentials[0]" in str(caught.value)
     assert "do-not-echo-" not in str(caught.value)
 
 
 def test_arxiv_credentials_inherit_compiler_settings_only() -> None:
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
-    [provider] = resolve_academic_provider_config(
+    [provider, _] = resolve_with_postprocessor(
         {
-            "academic_providers": {
+            "providers": {
                 "arxiv": {
-                    "enabled": True,
+                    "academic": {"enabled": True, "extra_body": {"max_results": 10}},
                     "query_fields": ["ti", "abs"],
-                    "extra_body": {"search": {"max_results": 10}},
                     "credentials": [
                         {"api_url": "https://first.example.test"},
                         {"api_url": "https://second.example.test"},
@@ -1126,11 +1232,10 @@ def test_arxiv_credentials_inherit_compiler_settings_only() -> None:
                 }
             }
         },
-        build_default_academic_registry(),
         {},
+        academic_registry=build_default_academic_registry(),
     ).providers
-    assert provider.options == {"query_fields": ("ti", "abs")}
-    assert provider.extra_body == {"search": {"max_results": 10}}
+    assert provider.interfaces["academic"].extra_body == {"max_results": 10}
     for member in provider.credentials:
         assert member.api_key is None
         assert member.options["query_fields"] == ("ti", "abs")
@@ -1142,11 +1247,11 @@ def test_openalex_credentials_validate_second_required_key() -> None:
     from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 
     with pytest.raises(ConfigFailure) as caught:
-        resolve_academic_provider_config(
+        resolve_with_postprocessor(
             {
-                "academic_providers": {
+                "providers": {
                     "openalex": {
-                        "enabled": True,
+                        "academic": {"enabled": True},
                         "credentials": [
                             {"api_key_env": "FIRST_ENV"},
                             {"api_key_env": "MISSING_ENV"},
@@ -1154,8 +1259,8 @@ def test_openalex_credentials_validate_second_required_key() -> None:
                     }
                 }
             },
-            build_default_academic_registry(),
-            {"FIRST_ENV": "[REDACTED_SECRET]"},
+            {"FIRST_ENV": "fixture-first"},
+            academic_registry=build_default_academic_registry(),
         )
-    assert "academic_providers.openalex.credentials[1].api_key_env" in str(caught.value)
-    assert "[REDACTED_SECRET]" not in str(caught.value)
+    assert "providers.openalex.credentials[1].api_key_env" in str(caught.value)
+    assert "fixture-first" not in str(caught.value)

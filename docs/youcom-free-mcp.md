@@ -7,15 +7,15 @@ Search and Fetch remain independent capabilities of the same provider.
 
 The [main example configuration](../config.example.toml) retains its original
 disabled REST configuration. To use only free MCP, remove every existing
-`[[web_providers.youcom.credentials]]` entry, including all REST members, and
+`[[providers.youcom.credentials]]` entry, including all REST members, and
 replace the provider and its members with the following configuration.
 
 ```toml
-[web_providers.youcom]
-enable_search = true
-enable_fetch = true
+[providers.youcom]
+web.enabled = true
+fetch.enabled = true
 
-[[web_providers.youcom.credentials]]
+[[providers.youcom.credentials]]
 api_url = "https://api.you.com/mcp/free"
 ```
 
@@ -62,10 +62,10 @@ remaining-balance meter or a daily quota ledger shared across processes. The
 Choose a local rate policy suitable for your usage rather than treating the
 public daily allowance as a tracked gateway balance.
 
-Free MCP uses the shared HTTP executor and existing retry policy. Each member's
-capacity and rate gates are independently optional: omitting limits creates no
-gates and inherits no provider or global cap. The fragment deliberately has no
-limits. Even this keyless endpoint requires a nonempty credentials array.
+Free MCP uses the shared HTTP executor and existing retry policy. The fragment
+omits static limits. All free members share one local quota and must agree on
+all three limits. A valid `Retry-After` on HTTP 429 delays later attempts by
+any of those members. Keep at least one credential entry even without a key.
 
 A free-only You.com pool uses MCP for every You.com attempt. Other configured
 providers still participate in Search fan-out and Fetch fallback. If you include

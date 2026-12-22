@@ -303,7 +303,7 @@ class _Probe:
 
 def _resolved(stage: str, source: Mapping[str, object], env: Mapping[str, str]) -> ResolvedConfig:
     """Copy only one member. Normal resolution merges shared zones and its overrides."""
-    web = source.get("web_providers")
+    web = source.get("providers")
     provider = web.get("brightdata") if isinstance(web, dict) else None
     if not isinstance(provider, dict) or not isinstance(provider.get("credentials"), list):
         raise _Rejected("missing_configuration")
@@ -328,13 +328,14 @@ def _resolved(stage: str, source: Mapping[str, object], env: Mapping[str, str]) 
     selected = {
         **provider,
         "credentials": [{**member, "api_url": _BASE}],
-        "enable_search": stage == "search",
-        "enable_fetch": stage == "fetch",
+        "web": {"enabled": stage == "search"},
+        "fetch": {"enabled": stage == "fetch"},
     }
-    raw = _config({"brightdata": selected, "fetch_order": ["brightdata"]})
-    llms = raw["llm_providers"]
-    if isinstance(llms, dict):
-        llms.pop("secondary")
+    raw = _config({"brightdata": selected})
+    raw["fetch"] = {"order": ["brightdata"]}
+    providers = raw["providers"]
+    if isinstance(providers, dict):
+        providers.pop("secondary")
     raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": 30.0}
     return resolve_config(raw, build_default_registry(), {"TEST_LLM": "fixture", ref: env[ref]})
 
@@ -357,7 +358,7 @@ async def _run_case(
     transport: httpx.MockTransport | None = None,
 ) -> dict[str, Any]:
     probe = _Probe(stage)
-    (provider,) = config.web.providers
+    (provider,) = (p for p in config.providers if p.kind == "native")
     (member,) = provider.credentials
     secret, zone = member.api_key, member.options[stage + "_zone"]
     if secret is None or not isinstance(zone, str):

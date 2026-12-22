@@ -180,6 +180,43 @@ def _resolve_credential_strategy(table: Mapping[str, object], label: str) -> Cre
 
 
 _INTERFACES: tuple[ProviderInterface, ...] = ("web", "academic", "fetch", "resolve")
+_LIMIT_FIELDS = {"max_concurrency", "min_interval_seconds", "rate_limits"}
+_CREDENTIAL_FIELDS = WEB_ENDPOINT_KEYS | _LIMIT_FIELDS | {"api_key_env", "contact_email_env"}
+_SECRET_FIELDS = {"api_key", "contact_email", "secret"}
+# Never interpolate arbitrary user-supplied keys in a configuration error.
+_DIAGNOSTIC_FIELDS = (
+    _CREDENTIAL_FIELDS
+    | _SECRET_FIELDS
+    | set(_INTERFACES)
+    | {
+        "alias",
+        "search",
+        "enabled",
+        "model",
+        "extra_body",
+        "credentials",
+        "credential_strategy",
+        "type",
+        "protocol",
+        "api_endpoint",
+        "use_proxy",
+        "command",
+        "pass_env",
+        "harness",
+        "timeout_seconds",
+        "query_fields",
+        "search_zone",
+        "fetch_zone",
+        "order",
+        "search_limit",
+        "search_highlights",
+        "scrape_formats",
+        "scrape_parsers",
+        "max_results",
+        "sort_by",
+        "sort_order",
+    }
+)
 
 
 def _config_policy(policy: OperationPolicy) -> OperationPolicy:
@@ -187,10 +224,19 @@ def _config_policy(policy: OperationPolicy) -> OperationPolicy:
     return replace(policy, required_defaults=()) if policy.required_defaults else policy
 
 
-def _check_keys(table: Mapping[str, object], allowed: set[str], label: str) -> None:
+def _check_keys(
+    table: Mapping[str, object], allowed: set[str], label: str, *, credential: bool = False
+) -> None:
+    _reject_removed_default_limit(table, label)
     for key in table:
-        if key not in allowed:
+        if key in allowed:
+            continue
+        if credential and key not in {"api_key_env", "contact_email_env"}:
+            path = f"{label}.{key}" if key in _DIAGNOSTIC_FIELDS else label
+            raise _config_error(f"{path} contains an unknown credential option")
+        if key in _DIAGNOSTIC_FIELDS:
             raise _config_error(f"{label}.{key} is not supported")
+        raise _config_error(f"{label} contains an unknown config key")
 
 
 def _reject_removed_default_limit(table: Mapping[str, object], label: str) -> None:
@@ -550,6 +596,30 @@ def _declaration(
     label = f"providers.{name}"
     kind = _provider_kind(name, table, catalog)
     capabilities = catalog.get(name, {})
+    for key, capability in capabilities.items():
+        registration = capability.registration
+        if registration is None:
+            continue
+        policy = registration.operation_policies.get(capability.operation)
+        if policy is not None:
+            for legacy, target in policy.removed_config_keys.items():
+                if legacy in table:
+                    raise _config_error(
+                        f"{label}.{legacy} was removed. "
+                        f"Move it to {label}.{key}.extra_body.{target}."
+                    )
+    if kind != "agent":
+        for field_name in table:
+            if field_name in _CREDENTIAL_FIELDS:
+                raise _config_error(
+                    f"{label}.{field_name} was removed. Move it to "
+                    f"{label}.credentials[].{field_name}."
+                )
+            if field_name in _SECRET_FIELDS:
+                raise _config_error(
+                    f"{label}.{field_name} was removed. Configure environment references "
+                    f"in {label}.credentials."
+                )
     _check_keys(table, _provider_keys(kind, capabilities), label)
 
     pair = _llm_protocol_pair(table, label) if kind == "llm" else None
@@ -614,9 +684,6 @@ def _fetch_order(
             preferred.append(name)
             del remaining[name]
     return (*preferred, *remaining)
-
-
-_LIMIT_FIELDS = {"max_concurrency", "min_interval_seconds", "rate_limits"}
 
 
 def _requirements(
@@ -687,9 +754,20 @@ def _validate_connection(
         ):
             return registration.transport_kind(options, authenticated)
         return None
-    except (ConfigFailure, ValueError):
-        # Callback errors can carry a parser exception with the original address.
-        pass
+    except (ConfigFailure, ValueError) as exc:
+        # Only propagate known diagnostics, outside the handler. Callback errors
+        # can carry a parser exception with the original address.
+        message = exc.message if isinstance(exc, ConfigFailure) else None
+    if message == "api_url requires an HTTPS URL without userinfo":
+        raise _config_error(f"{path}.{message}")
+    if registration.name == "youcom":
+        if message in {
+            "You.com REST requires an API key",
+            "You.com free MCP does not accept an API key",
+        }:
+            raise _config_error(f"{path}.api_key_env: {message}")
+        if message == "Unsupported You.com MCP endpoint":
+            raise _config_error(f"{path}.api_url: {message}")
     fields = sorted(registration.credential_option_keys & WEB_ENDPOINT_KEYS)
     fields.append("api_key_env")
     raise _config_error(f"{path} has incompatible settings for {', '.join(fields)}")
@@ -807,7 +885,7 @@ def _resolve_credentials(
     for index, raw in enumerate(members):
         path = f"{label}[{index}]"
         member = _require_mapping(raw, path)
-        _check_keys(member, fields, path)
+        _check_keys(member, fields, path, credential=True)
         capacity, rate_policy = _resolve_credential_limits(member, path)
         effective = options.copy()
         for key in allowed & member.keys():
@@ -861,10 +939,18 @@ def resolve_providers(
     """Preserve all declarations, exposing only enabled interfaces as candidates."""
     catalog = build_provider_catalog(registry, academic_registry, oa_resolver_registry)
     declarations = _require_mapping(data.get("providers", {}), "providers")
+    if "default_max_concurrency" in declarations and not isinstance(
+        declarations["default_max_concurrency"], dict
+    ):
+        raise _config_error(
+            "providers.default_max_concurrency was removed. Configure credentials individually."
+        )
     providers = tuple(
         _declaration(name, _require_mapping(raw, f"providers.{name}"), catalog)
         for name, raw in declarations.items()
     )
+    if sum("resolve" in provider.interfaces for provider in providers) > 1:
+        raise _config_error("only one OA resolver may be enabled")
     order = _fetch_order(data, providers, catalog)
     pools = _fetch_pools(data)
     llms = {p.name: p for p in providers if p.kind == "llm"}

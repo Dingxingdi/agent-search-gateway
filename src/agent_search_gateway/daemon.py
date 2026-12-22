@@ -248,19 +248,10 @@ class ForegroundDaemon:
                 oa_resolver_registry=resolver_registry,
             )
             if self._logging_session is not None:
-                active = (
-                    *(
-                        item
-                        for item in config.web.providers
-                        if item.enable_search or item.enable_fetch
-                    ),
-                    *(item for item in config.academic.providers if item.enabled),
-                    *((config.oa_resolver,) if config.oa_resolver is not None else ()),
-                    *config.llm.providers,
-                )
                 self._logging_session.add_secrets(
                     secret
-                    for provider in active
+                    for provider in config.providers
+                    if provider.active
                     for credential in provider.credentials
                     for secret in (credential.api_key, credential.contact_email)
                     if secret is not None

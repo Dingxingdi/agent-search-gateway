@@ -32,57 +32,69 @@ class MigrationCase:
     def hint(self) -> str:
         return (
             f"{self.provider}.{self.legacy} was removed. "
-            f"Move it to {self.provider}.extra_body.{self.replacement}."
+            f"Move it to {self.provider}.{self.replacement}."
         )
 
     def toml(self, variant: str) -> bytes:
-        enabled = "enabled" if self.provider.startswith("academic_providers.") else "enable_search"
+        interface = self.replacement.split(".", 1)[0]
         lines = [f"[{self.provider}]"]
         if variant == "disabled":
             lines.append(f'{self.legacy} = "private-marker"')
         else:
-            lines.extend([f"{enabled} = true", f"{self.legacy} = {self.original}"])
+            lines.extend([f"{interface}.enabled = true", f"{self.legacy} = {self.original}"])
             if variant in ("equal", "conflict"):
                 new = self.original if variant == "equal" else self.conflict
-                lines.append(f"extra_body.{self.replacement} = {new}")
+                lines.append(f"{self.replacement} = {new}")
         return "\n".join(lines).encode()
 
 
 MIGRATIONS = (
-    MigrationCase("academic_providers.arxiv", "max_results", "search.max_results", "8", "25"),
+    MigrationCase("providers.arxiv", "max_results", "academic.extra_body.max_results", "8", "25"),
     MigrationCase(
-        "academic_providers.arxiv", "sort_by", "search.sortBy", '"submittedDate"', '"relevance"'
+        "providers.arxiv", "sort_by", "academic.extra_body.sortBy", '"submittedDate"', '"relevance"'
     ),
     MigrationCase(
-        "academic_providers.arxiv", "sort_order", "search.sortOrder", '"ascending"', '"descending"'
+        "providers.arxiv",
+        "sort_order",
+        "academic.extra_body.sortOrder",
+        '"ascending"',
+        '"descending"',
     ),
-    MigrationCase("web_providers.firecrawl", "search_limit", "search.limit", "25", "10"),
+    MigrationCase("providers.firecrawl", "search_limit", "web.extra_body.limit", "25", "10"),
     MigrationCase(
-        "web_providers.firecrawl", "search_highlights", "search.highlights", "false", "true"
+        "providers.firecrawl", "search_highlights", "web.extra_body.highlights", "false", "true"
     ),
     MigrationCase(
-        "web_providers.firecrawl", "scrape_formats", "fetch.formats", '["rawHtml"]', '["markdown"]'
+        "providers.firecrawl",
+        "scrape_formats",
+        "fetch.extra_body.formats",
+        '["rawHtml"]',
+        '["markdown"]',
     ),
     MigrationCase(
-        "web_providers.firecrawl", "scrape_parsers", "fetch.parsers", '["pdf"]', '["image"]'
+        "providers.firecrawl", "scrape_parsers", "fetch.extra_body.parsers", '["pdf"]', '["image"]'
     ),
-    MigrationCase("web_providers.parallel", "mode", "search.mode", '"turbo"', '"advanced"'),
+    MigrationCase("providers.parallel", "mode", "web.extra_body.mode", '"turbo"', '"advanced"'),
     MigrationCase(
-        "web_providers.parallel",
+        "providers.parallel",
         "search_fetch_policy",
-        "search.advanced_settings.fetch_policy",
+        "web.extra_body.advanced_settings.fetch_policy",
         "{ max_age_seconds = 3600 }",
         "{ max_age_seconds = 600 }",
     ),
     MigrationCase(
-        "web_providers.parallel",
+        "providers.parallel",
         "extract_fetch_policy",
-        "fetch.advanced_settings.fetch_policy",
+        "fetch.extra_body.advanced_settings.fetch_policy",
         "{ timeout_seconds = 30 }",
         "{ timeout_seconds = 15 }",
     ),
     MigrationCase(
-        "web_providers.open_websearch", "engines", "search.engines", '["bing"]', '["duckduckgo"]'
+        "providers.open_websearch",
+        "engines",
+        "web.extra_body.engines",
+        '["bing"]',
+        '["duckduckgo"]',
     ),
 )
 

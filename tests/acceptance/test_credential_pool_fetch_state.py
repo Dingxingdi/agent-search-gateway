@@ -86,8 +86,8 @@ async def test_langsearch_search_requires_explicit_fetch(
         httpx.MockTransport(respond),
         web=("langsearch", "jina"),
         web_options={
-            "langsearch": {"enable_fetch": False},
-            "jina": {"enable_search": False, "credentials": [{"api_url": fetch_url}]},
+            "langsearch": {"fetch": {"enabled": False}},
+            "jina": {"web": {"enabled": False}, "credentials": [{"api_url": fetch_url}]},
         },
     ) as runtime:
         path = _successful_path(
@@ -137,7 +137,7 @@ async def test_ordered_fetch_exhausts_member_retry_before_fallback(paths: Runtim
 
     options = {
         "jina": {
-            "enable_search": False,
+            "web": {"enabled": False},
             "credentials": [{"api_url": f"https://{label}.test"} for label in ("first", "second")],
         }
     }
@@ -242,14 +242,16 @@ async def test_independent_member_windows_count_physical_retries(
             return _completion(request)
         sent_at.append(clock.now)
         sends.append(request.url.host.split(".")[0])
+        assert request.headers["Authorization"] == f"Bearer offline-{sends[-1]}"
         attempts.append(json.loads(request.content)["url"])
         if attempts == [*urls[:4], urls[4]]:
             return httpx.Response(503)
-        return httpx.Response(200, text="Article")
+        return httpx.Response(200, json={"content": "Article"})
 
     credentials = [
         {
             "api_url": f"https://{name}.test",
+            "api_key_env": name.upper(),
             "rate_limits": [{"requests": 2, "period_seconds": period}],
         }
         for name in ("a", "b")
@@ -257,15 +259,16 @@ async def test_independent_member_windows_count_physical_retries(
     async with _gateway(
         paths,
         httpx.MockTransport(respond),
-        web=("firecrawl", "jina"),
+        web=("firecrawl", "deepseek"),
         web_options={
-            "firecrawl": {"enable_fetch": False},
-            "jina": {
-                "enable_search": False,
+            "firecrawl": {"fetch": {"enabled": False}},
+            "deepseek": {
+                "web": {"enabled": False},
                 "credentials": credentials,
                 "credential_strategy": strategy,
             },
         },
+        environ={"A": "offline-a", "B": "offline-b"},
         overrides={"retry": _RETRY},
     ):
         code, _, stderr = await _filtering_cli(paths, ["search", "--keywords", "articles"])
@@ -327,9 +330,9 @@ async def test_metadata_and_candidate_arrive_during_direct_fetch(
             httpx.MockTransport(respond),
             web=("firecrawl", "exa", "tavily"),
             web_options={
-                "firecrawl": {"enable_fetch": False},
-                "exa": {"enable_fetch": False},
-                "tavily": {"enable_search": False},
+                "firecrawl": {"fetch": {"enabled": False}},
+                "exa": {"fetch": {"enabled": False}},
+                "tavily": {"web": {"enabled": False}},
             },
         ) as runtime,
         asyncio.TaskGroup() as tasks,
@@ -495,8 +498,8 @@ async def test_cached_rejection_clears_both_fields_before_actual_fetch(
         httpx.MockTransport(respond),
         web=("exa", "jina"),
         web_options={
-            "exa": {"enable_fetch": False},
-            "jina": {"enable_search": False, "credentials": [{"api_url": "https://jina.test"}]},
+            "exa": {"fetch": {"enabled": False}},
+            "jina": {"web": {"enabled": False}, "credentials": [{"api_url": "https://jina.test"}]},
         },
     ) as runtime:
         await _keyword(paths, "exa")
@@ -550,11 +553,12 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
         return [{"api_url": f"https://{prefix}-{n}.test"} for n in (1, 2)]
 
     academic: dict[str, object] = {
-        "crossref": {"enabled": True, "credentials": endpoints("crossref")}
+        "crossref": {"academic": {"enabled": True}, "credentials": endpoints("crossref")}
     }
     llm = {
+        "type": "llm",
         "protocol": "openai",
-        "search": {"model": "other"},
+        "web": {"enabled": True, "model": "other"},
         "api_endpoint": "chat_completions",
         "credentials": [
             dict(member, api_key_env=f"MEMBER_{index}")
@@ -562,12 +566,11 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
         ],
     }
     oa = {
-        "enabled": True,
+        "resolve": {"enabled": True},
         "credentials": [dict(member, contact_email_env="CONTACT") for member in endpoints("oa")],
     }
     overrides = {
-        "oa_resolvers": {"unpaywall": oa},
-        "llm_providers": {"chat": llm},
+        "providers": {"unpaywall": oa, "chat": llm},
     }
     async with _gateway(
         paths,
@@ -651,9 +654,9 @@ async def test_stop_releases_retry_lease_and_pending_fetch_selection(
         return httpx.Response(200, text="Recovered") if recovering else httpx.Response(503)
 
     options: dict[str, dict[str, object]] = {
-        "firecrawl": {"enable_fetch": False},
+        "firecrawl": {"fetch": {"enabled": False}},
         "jina": {
-            "enable_search": False,
+            "web": {"enabled": False},
             "credentials": [{"api_url": "https://jina.test", "max_concurrency": 1}],
         },
     }
@@ -739,24 +742,24 @@ async def test_doctor_reports_each_member_and_rejects_legacy_schema(
     monkeypatch.setenv(environment_name(), sentinel)
     write_valid_config(paths.config_file)
     valid = paths.config_file.read_text() + (
-        "\n[web_providers.jina]\nenable_fetch = true\n"
-        "[[web_providers.jina.credentials]]\napi_url = 'https://member-one.test'\n"
-        "[[web_providers.jina.credentials]]\napi_url = 'https://member-two.test'\n"
+        "\n[providers.jina]\nfetch.enabled = true\n"
+        "[[providers.jina.credentials]]\napi_url = 'https://member-one.test'\n"
+        "[[providers.jina.credentials]]\napi_url = 'https://member-two.test'\n"
     )
     paths.config_file.write_text(valid)
     code, stdout, stderr = await _filtering_cli(paths, ["doctor"])
     assert (code, stderr) == (0, "")
     for label in (
-        "web_providers.jina.credentials[0]",
-        "web_providers.jina.credentials[1]",
-        "llm_providers.primary.credentials[0]",
+        "providers.jina.credentials[0]",
+        "providers.jina.credentials[1]",
+        "providers.primary.credentials[0]",
     ):
         assert f"{label}: configuration valid" in stdout
     assert sentinel not in stdout
-    paths.config_file.write_text(valid.replace("[[llm_providers.primary.credentials]]\n", ""))
+    paths.config_file.write_text(valid.replace("[[providers.primary.credentials]]\n", ""))
     code, stdout, stderr = await _filtering_cli(paths, ["doctor"])
     assert code != 0 and stderr == ""
-    assert "llm_providers.primary" in stdout and "credentials" in stdout
+    assert "providers.primary" in stdout and "credentials" in stdout
     assert sentinel not in stdout
 
 

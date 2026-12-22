@@ -653,12 +653,11 @@ async def test_socket_presence_is_checked_independently(tmp_path: Path) -> None:
 @pytest.mark.parametrize("stage", ["search", "fetch"])
 def test_isolated_config_has_one_member_and_single_attempt(stage: str) -> None:
     resolved = _resolved(stage, _SECRET)
-    assert not resolved.llm.search_invocations and not resolved.agent.search_invocations
-    assert len(resolved.web.providers) == 1
-    provider = resolved.web.providers[0]
+    provider, postprocessor = resolved.providers
+    assert provider.kind == "native" and postprocessor.kind == "llm"
+    assert not postprocessor.interfaces
     assert provider.name == "deepseek" and len(provider.credentials) == 1
-    assert provider.enable_search is (stage == "search")
-    assert provider.enable_fetch is (stage == "fetch")
+    assert set(provider.interfaces) == ({"web"} if stage == "search" else {"fetch"})
     assert resolved.retry.max_attempts == 1
     assert resolved.retry.request_timeout_seconds == 30.0
 

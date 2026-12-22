@@ -71,12 +71,12 @@ class _CountingAsyncClient(httpx.AsyncClient):
         await super().aclose()
 
 
-def _config() -> dict[str, object]:
-    return {
-        "web_providers": {
+def _config(web: dict[str, object] | None = None) -> dict[str, object]:
+    if web is None:
+        web = {
             "tavily": {
-                "enable_search": True,
-                "enable_fetch": True,
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
                 "credentials": [
                     {
                         "api_key_env": "ENV_A",
@@ -86,8 +86,8 @@ def _config() -> dict[str, object]:
                 ],
             },
             "brave": {
-                "enable_search": True,
-                "enable_fetch": False,
+                "web": {"enabled": True},
+                "fetch": {"enabled": False},
                 "credentials": [
                     {
                         "api_key_env": "ENV_B",
@@ -97,8 +97,8 @@ def _config() -> dict[str, object]:
                 ],
             },
             "tinyfish": {
-                "enable_search": False,
-                "enable_fetch": True,
+                "web": {"enabled": False},
+                "fetch": {"enabled": True},
                 "credentials": [
                     {
                         "api_key_env": "ENV_C",
@@ -108,12 +108,11 @@ def _config() -> dict[str, object]:
                     }
                 ],
             },
-            "firecrawl": {"enable_search": False, "enable_fetch": False},
+            "firecrawl": {"web": {"enabled": False}, "fetch": {"enabled": False}},
             "parallel": {
-                "enable_search": True,
-                "enable_fetch": True,
-                "extra_body": {
-                    "search": {
+                "web": {
+                    "enabled": True,
+                    "extra_body": {
                         "mode": "turbo",
                         "advanced_settings": {
                             "fetch_policy": {
@@ -123,7 +122,10 @@ def _config() -> dict[str, object]:
                             }
                         },
                     },
-                    "fetch": {
+                },
+                "fetch": {
+                    "enabled": True,
+                    "extra_body": {
                         "advanced_settings": {
                             "fetch_policy": {
                                 "max_age_seconds": 600,
@@ -141,9 +143,12 @@ def _config() -> dict[str, object]:
                     }
                 ],
             },
-        },
-        "llm_providers": {
+        }
+    return {
+        "providers": {
+            **web,
             "primary": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
                 "credentials": [
@@ -155,9 +160,10 @@ def _config() -> dict[str, object]:
                 ],
             },
             "secondary": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
-                "search": {"model": "search"},
+                "web": {"enabled": True, "model": "search"},
                 "credentials": [
                     {
                         "api_url": "https://llm-secondary.example.test",
@@ -175,10 +181,11 @@ def _config() -> dict[str, object]:
 def _environment() -> dict[str, str]:
     return {
         "ENV_A": "RUNTIME_CREDENTIAL_SENTINEL",
-        "ENV_B": "x",
-        "ENV_C": "x",
-        "ENV_D": "x",
-        "ENV_E": "x",
+        "PAPER_KEY": "paper-fixture",
+        "ENV_B": "value-ENV_B",
+        "ENV_C": "value-ENV_C",
+        "ENV_D": "value-ENV_D",
+        "ENV_E": "value-ENV_E",
         "ENV_F": "PARALLEL_CREDENTIAL_SENTINEL",
     }
 
@@ -269,11 +276,10 @@ async def test_physical_llm_client_prepares_chat_request(tmp_path: Path) -> None
 
 
 async def test_url_fetch_judge_rate_timeout_on_retry_and_pool_selection(tmp_path: Path) -> None:
-    raw = _config()
-    raw["web_providers"] = {
-        "jina": {"enable_fetch": True, "credentials": [{"api_url": "https://jina.test"}]}
-    }
-    llm = raw["llm_providers"]
+    raw = _config(
+        {"jina": {"fetch": {"enabled": True}, "credentials": [{"api_url": "https://jina.test"}]}}
+    )
+    llm = raw["providers"]
     assert isinstance(llm, dict)
     llm["primary"]["credentials"][0]["min_interval_seconds"] = 3600
     raw["retry"] = {"max_attempts": 2, "base_delay_seconds": 0.001, "request_timeout_seconds": 0.03}
@@ -322,7 +328,7 @@ async def test_runtime_search_and_fetch_share_one_rate_gate(
         partial(make_rate_gate, monotonic=clock.monotonic, sleep=clock.sleep),
     )
     raw = _config()
-    web = raw["web_providers"]
+    web = raw["providers"]
     assert isinstance(web, dict)
     web["tavily"]["credentials"][0]["rate_limits"] = [{"requests": 1, "period_seconds": 1}]
     target = normalize_url("https://example.test/paper")
@@ -364,19 +370,16 @@ async def test_runtime_search_and_fetch_share_one_rate_gate(
 
 async def test_runtime_exhausted_web_rate_allows_separate_llm_and_agent(tmp_path: Path) -> None:
     raw = _config()
-    web = raw["web_providers"]
-    llm = raw["llm_providers"]
-    assert isinstance(web, dict) and isinstance(llm, dict)
-    web["tavily"]["credentials"][0]["min_interval_seconds"] = 3600
-    llm["tavily_llm"] = llm.pop("primary")
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers["tavily"]["credentials"][0]["min_interval_seconds"] = 3600
+    providers["tavily_llm"] = providers.pop("primary")
     raw["fetch_llm"] = {"providers": [{"provider": "tavily_llm", "model": "global"}]}
     command = write_fake_cli(
         tmp_path,
         f'print(json.dumps({{"status": "SUCCESS", "response": {web_markdown()!r}}}))',
     )
-    raw["agent_providers"] = {
-        "antigravity": {"harness": "antigravity", "command": str(command), "search": {}}
-    }
+    providers.update({"antigravity": {"command": str(command), "web": {"enabled": True}}})
     registry = build_default_registry()
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -511,11 +514,11 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
     assert all(client.close_calls == 1 for client in clients)
 
     bad = _config()
-    web = bad["web_providers"]
+    web = bad["providers"]
     assert isinstance(web, dict)
     brave = web["brave"]
     assert isinstance(brave, dict)
-    brave["enable_fetch"] = True
+    brave["fetch"] = {"enabled": True}
     with pytest.raises(ConfigFailure):
         resolve_config(bad, registry, environment)
 
@@ -536,16 +539,16 @@ async def test_runtime_assembles_service_key_search_provider_with_owned_resource
     api_url: str | None,
 ) -> None:
     registry = build_default_registry()
-    raw = _config()
+
     credential: dict[str, object] = {"api_key_env": "SERVICE_KEY", "max_concurrency": 7}
     provider_data: dict[str, object] = {
-        "enable_search": True,
-        "enable_fetch": False,
+        "web": {"enabled": True},
+        "fetch": {"enabled": False},
         "credentials": [credential],
     }
     if api_url is not None:
         credential["api_url"] = api_url
-    raw["web_providers"] = {provider_name: provider_data}
+    raw = _config({provider_name: provider_data})
     environment = _environment()
     environment["SERVICE_KEY"] = "synthetic-service-value"
     resolved = resolve_config(raw, registry, environment)
@@ -587,16 +590,18 @@ async def test_runtime_assembles_credentialless_jina_fetch_provider(
     tmp_path: Path,
 ) -> None:
     registry = build_default_registry()
-    raw = _config()
-    raw["web_providers"] = {
-        "jina": {
-            "enable_search": False,
-            "enable_fetch": True,
-            "credentials": [{"api_url": "https://reader.example.test/", "max_concurrency": 5}],
-        },
-    }
+
+    raw = _config(
+        {
+            "jina": {
+                "web": {"enabled": False},
+                "fetch": {"enabled": True},
+                "credentials": [{"api_url": "https://reader.example.test/", "max_concurrency": 5}],
+            },
+        }
+    )
     resolved = resolve_config(raw, registry, _environment())
-    [jina_config] = resolved.web.providers
+    [jina_config] = (p for p in resolved.providers if p.name == "jina")
     assert jina_config.credentials[0].api_key is None
     clients: list[_CountingAsyncClient] = []
 
@@ -631,22 +636,24 @@ async def test_runtime_assembles_brightdata_with_one_shared_dual_adapter(
     tmp_path: Path,
 ) -> None:
     registry = build_default_registry()
-    raw = _config()
-    raw["web_providers"] = {
-        "brightdata": {
-            "enable_search": True,
-            "enable_fetch": True,
-            "credentials": [
-                {
-                    "api_key_env": "ENV_BRIGHT",
-                    "api_url": "https://bright.example.test",
-                    "max_concurrency": 7,
-                }
-            ],
-            "search_zone": "search-zone",
-            "fetch_zone": "fetch-zone",
-        },
-    }
+
+    raw = _config(
+        {
+            "brightdata": {
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
+                "credentials": [
+                    {
+                        "api_key_env": "ENV_BRIGHT",
+                        "api_url": "https://bright.example.test",
+                        "max_concurrency": 7,
+                    }
+                ],
+                "search_zone": "search-zone",
+                "fetch_zone": "fetch-zone",
+            },
+        }
+    )
     environment = _environment()
     environment["ENV_BRIGHT"] = "BRIGHT_CREDENTIAL_SENTINEL"
     resolved = resolve_config(raw, registry, environment)
@@ -692,22 +699,24 @@ async def test_runtime_maps_invalid_brightdata_zone_to_config_failure(
     tmp_path: Path,
 ) -> None:
     registry = build_default_registry()
-    raw = _config()
-    raw["web_providers"] = {
-        "brightdata": {
-            "enable_search": True,
-            "enable_fetch": True,
-            "credentials": [
-                {
-                    "api_key_env": "ENV_BRIGHT",
-                    "api_url": "https://bright.example.test",
-                    "max_concurrency": 7,
-                }
-            ],
-            "search_zone": "   ",
-            "fetch_zone": "fetch-zone",
+
+    raw = _config(
+        {
+            "brightdata": {
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
+                "credentials": [
+                    {
+                        "api_key_env": "ENV_BRIGHT",
+                        "api_url": "https://bright.example.test",
+                        "max_concurrency": 7,
+                    }
+                ],
+                "search_zone": "   ",
+                "fetch_zone": "fetch-zone",
+            }
         }
-    }
+    )
     environment = _environment()
     environment["ENV_BRIGHT"] = "x"
     with pytest.raises(ConfigFailure, match="search_zone must be a non-empty string"):
@@ -715,14 +724,14 @@ async def test_runtime_maps_invalid_brightdata_zone_to_config_failure(
 
 
 async def test_linkup_pool_binds_depth_per_entry_before_dispatch(tmp_path: Path) -> None:
-    raw = _config()
-    raw["web_providers"] = {
-        "linkup": {
-            "enable_search": True,
-            "extra_body": {"search": {"depth": "standard"}},
-            "credentials": [{"api_key_env": "ENV_A", "api_url": "https://linkup.example.test"}],
+    raw = _config(
+        {
+            "linkup": {
+                "web": {"enabled": True, "extra_body": {"depth": "standard"}},
+                "credentials": [{"api_key_env": "ENV_A", "api_url": "https://linkup.example.test"}],
+            }
         }
-    }
+    )
     requests: list[dict[str, object]] = []
     completed: list[str] = []
     started = asyncio.Event()
@@ -776,10 +785,10 @@ async def test_linkup_pool_binds_depth_per_entry_before_dispatch(tmp_path: Path)
 
 def test_invalid_parallel_options_fail_before_runtime_assembly() -> None:
     raw = _config()
-    web = raw["web_providers"]
+    web = raw["providers"]
     assert isinstance(web, dict)
-    web["parallel"]["extra_body"]["search"]["mode"] = "invalid"
-    with pytest.raises(ConfigFailure, match="web_providers.parallel.extra_body.search"):
+    web["parallel"]["web"]["extra_body"]["mode"] = "invalid"
+    with pytest.raises(ConfigFailure, match="providers.parallel.web.extra_body"):
         resolve_config(raw, build_default_registry(), _environment())
 
 
@@ -795,8 +804,8 @@ async def test_parallel_pool_overrides_one_call_without_changing_defaults(tmp_pa
         return httpx.Response(200, json={"results": [result], "errors": []})
 
     config = resolve_config(_config(), build_default_registry(), _environment())
-    parallel = next(provider for provider in config.web.providers if provider.name == "parallel")
-    assert parallel.options == {}
+    parallel = next(provider for provider in config.providers if provider.name == "parallel")
+    assert set(parallel.interfaces) == {"web", "fetch"}
     assert parallel.credentials[0].options == {"api_url": "https://parallel.example.test"}
     runtime = await Runtime.build(
         config,
@@ -837,19 +846,24 @@ async def test_runtime_rejects_reserved_web_adapter_kwargs(
             allowed_config_keys=frozenset({"name", "http_executor", "secret"}),
         )
     )
-    raw = _config()
-    raw["web_providers"] = {
-        "custom": {
-            "enable_search": True,
-            "credentials": [{"api_key_env": "ENV_CUSTOM"}],
-            reserved_key: "override",
-        },
+
+    custom: dict[str, object] = {
+        "web": {"enabled": True},
+        "credentials": [{"api_key_env": "ENV_CUSTOM"}],
+        reserved_key: "override",
     }
-    resolved = resolve_config(
-        raw,
-        registry,
-        {"ENV_CUSTOM": "x", "ENV_D": "x", "ENV_E": "x"},
-    )
+    raw = _config({"custom": custom})
+    env = {**_environment(), "ENV_CUSTOM": "value-ENV_CUSTOM"}
+    if reserved_key == "secret":
+        with pytest.raises(ConfigFailure, match=r"providers\.custom\.secret was removed"):
+            resolve_config(raw, registry, env)
+        del custom[reserved_key]
+    resolved = resolve_config(raw, registry, env)
+    if reserved_key == "secret":
+        # Also verify the runtime guard when a custom registration supplies this option.
+        first, *rest = resolved.providers
+        member = replace(first.credentials[0], options={reserved_key: "override"})
+        resolved = replace(resolved, providers=(replace(first, credentials=(member,)), *rest))
 
     with pytest.raises(ConfigFailure, match="Reserved config key"):
         await Runtime.build(resolved, RuntimePaths.from_home(tmp_path), registry=registry)
@@ -862,28 +876,41 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
     academic_registry = build_default_academic_registry()
     resolver_registry = build_default_oa_resolver_registry()
     raw = _config()
-    raw["academic_providers"] = {
-        "arxiv": {"enabled": True, "credentials": [{}]},
-        "semantic_scholar": {"enabled": True, "credentials": [{}]},
-        "openalex": {"enabled": True, "credentials": [{"api_key_env": "ENV_A"}]},
-        "dblp": {"enabled": True, "credentials": [{}]},
-        "crossref": {"enabled": True, "credentials": [{}]},
-        "core": {
-            "enabled": True,
-            "credentials": [{"api_key_env": "ENV_CORE", "max_concurrency": 4}],
-        },
-    }
-    raw["oa_resolvers"] = {
-        "unpaywall": {"enabled": True, "credentials": [{"contact_email_env": "OA_CONTACT"}]}
-    }
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {
+            "arxiv": {"academic": {"enabled": True}, "credentials": [{}]},
+            "semantic_scholar": {"academic": {"enabled": True}, "credentials": [{}]},
+            "openalex": {
+                "academic": {"enabled": True},
+                "credentials": [{"api_key_env": "PAPER_KEY"}],
+            },
+            "dblp": {"academic": {"enabled": True}, "credentials": [{}]},
+            "crossref": {"academic": {"enabled": True}, "credentials": [{}]},
+            "core": {
+                "academic": {"enabled": True},
+                "credentials": [{"api_key_env": "ENV_CORE", "max_concurrency": 4}],
+            },
+        }
+    )
+    providers.update(
+        {
+            "unpaywall": {
+                "resolve": {"enabled": True},
+                "credentials": [{"contact_email_env": "OA_CONTACT"}],
+            }
+        }
+    )
     environment = {
-        "ENV_A": "x",
-        "ENV_B": "x",
-        "ENV_C": "x",
-        "ENV_D": "x",
-        "ENV_E": "x",
-        "ENV_F": "x",
-        "ENV_CORE": "x",
+        "ENV_A": "value-ENV_A",
+        "ENV_B": "value-ENV_B",
+        "ENV_C": "value-ENV_C",
+        "ENV_D": "value-ENV_D",
+        "ENV_E": "value-ENV_E",
+        "ENV_F": "value-ENV_F",
+        "ENV_CORE": "value-ENV_CORE",
+        "PAPER_KEY": "paper-fixture",
         "OA_CONTACT": "tester@example.test",
     }
     resolved = resolve_config(
@@ -970,14 +997,15 @@ async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path)
         if name == "claude":
             default["extra_body"] = {"max_tokens": 128}
         providers[name] = {
+            "type": "llm",
             "protocol": protocol,
             "api_endpoint": endpoint,
             "credentials": credentials,
             "use_proxy": name != "shared",
-            "search": default,
+            "web": {"enabled": True, **default},
         }
     raw = {
-        "llm_providers": providers,
+        "providers": providers,
         "fetch_llm": {"providers": [{"provider": "shared", "model": "second"}]},
         "retry": {"max_attempts": 1, "request_timeout_seconds": 1},
     }
@@ -1049,7 +1077,9 @@ async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path)
             "claude": {"system": "rules", "messages": [user], "max_tokens": 128},
             "google": {"system_instruction": "rules", "input": "question", "store": False},
         }
-        for invocation in config.llm.search_invocations:
+        for provider in config.providers:
+            invocation = provider.interfaces["web"].invocation
+            assert isinstance(invocation, LLMInvocation)
             name = invocation.provider
             client = runtime.llm_clients[name]
             assert isinstance(client, PooledLLMClient)
@@ -1083,8 +1113,9 @@ async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path)
                 assert json.loads(req.content) == {"model": "same", **bodies[name]}
 
         search_invocation = next(
-            item for item in config.llm.search_invocations if item.provider == "shared"
+            p.interfaces["web"].invocation for p in config.providers if p.name == "shared"
         )
+        assert isinstance(search_invocation, LLMInvocation)
         search = runtime.search_orchestrator._stages
         fetch = runtime.fetch_orchestrator._stages
         assert await search.llm_search_markdown(search_invocation, "query") == answer
@@ -1104,19 +1135,20 @@ async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path)
 
 async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None:
     alias = {
+        "type": "llm",
         "protocol": "openai",
         "api_endpoint": "responses",
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
     }
     raw = {
-        "llm_providers": {"ready": alias, "unknown": alias},
+        "providers": {"ready": alias, "unknown": alias},
         "fetch_llm": {
             "providers": [{"provider": name, "model": "m"} for name in ("ready", "unknown")]
         },
     }
     config = resolve_config(raw, build_default_registry(), {"TEST_TOKEN": "fixture"})
-    first, second = config.llm.providers
-    broken = replace(config.llm, providers=(first, replace(second, api_endpoint="unknown")))
+    first, second = config.providers
+    broken = replace(config, providers=(first, replace(second, api_endpoint="unknown")))
     clients: list[_CountingAsyncClient] = []
 
     def factory(**kwargs: object) -> httpx.AsyncClient:
@@ -1126,7 +1158,7 @@ async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None
 
     with pytest.raises(ConfigFailure) as caught:
         await Runtime.build(
-            replace(config, llm=broken),
+            broken,
             RuntimePaths.from_home(tmp_path),
             http_client_factory=factory,
         )
@@ -1142,24 +1174,31 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
         tmp_path,
         f'print(json.dumps({{"status": "SUCCESS", "response": {web_markdown()!r}}}))',
     )
-    raw = _config()
-    web, llm = raw["web_providers"], raw["llm_providers"]
-    assert isinstance(web, dict) and isinstance(llm, dict)
-    raw["web_providers"] = {"tavily": web["tavily"]}
-    raw["academic_providers"] = {
-        "openalex": {"enabled": True, "credentials": [{"api_key_env": "ENV_A"}]}
+    previous = _config()["providers"]
+    assert isinstance(previous, dict)
+    raw = _config({"tavily": previous["tavily"]})
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers["openalex"] = {
+        "academic": {"enabled": True},
+        "credentials": [{"api_key_env": "PAPER_KEY"}],
     }
-    llm["secondary"]["credentials"][0]["max_concurrency"] = 1
-    llm["secondary"]["search"] = {"model": "default", "extra_body": {"stop": ["end"]}}
-    raw["agent_providers"] = {
-        "cli": {
-            "harness": "antigravity",
-            "command": str(command),
-            "max_concurrency": 1,
-            "timeout_seconds": 10,
-            "search": {"model": "agent-model"},
+    providers["secondary"]["credentials"][0]["max_concurrency"] = 1
+    providers["secondary"]["web"] = {
+        "enabled": True,
+        "model": "default",
+        "extra_body": {"stop": ["end"]},
+    }
+    providers.update(
+        {
+            "antigravity": {
+                "command": str(command),
+                "max_concurrency": 1,
+                "timeout_seconds": 10,
+                "web": {"enabled": True, "model": "agent-model"},
+            }
         }
-    }
+    )
     raw["fetch_llm"] = {
         "providers": [{"provider": "primary", "model": "fallback"}],
         "judge": {"providers": [{"provider": "secondary", "model": "judge"}]},
@@ -1170,7 +1209,11 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
         _environment(),
         academic_registry=build_default_academic_registry(),
     )
-    stops = config.llm.search_invocations[0].extra_body["stop"]
+    invocation = next(
+        p.interfaces["web"].invocation for p in config.providers if p.name == "secondary"
+    )
+    assert isinstance(invocation, LLMInvocation)
+    stops = invocation.extra_body["stop"]
     assert isinstance(stops, list)
     target = "https://example.test/article"
     started, release = asyncio.Event(), asyncio.Event()
@@ -1226,7 +1269,7 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
             "https://example.test/web",
             "https://publisher.test/study",
         ]
-        gate = runtime.quotas.get_agent("cli")
+        gate = runtime.quotas.get_agent("antigravity")
         assert gate is not None and gate.max_observed_in_use == 1
         with pytest.raises(InputFailure) as caught:
             await search.search(
@@ -1256,13 +1299,13 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
         assert json.loads(Path(result).read_text())["url"] == "https://example.test/default"
         assert (await fetch._stages.judge("next")).ok
         assert sends == [
-            (3, "default", ["end"]),
-            (3, "override", ["end"]),
-            (2, "fallback", None),  # Judge, Clean, Safety use the public pool during contention.
-            (2, "fallback", None),
-            (2, "fallback", None),
-            (3, "default", ["end"]),
-            (3, "judge", None),
+            (2, "default", ["end"]),
+            (2, "override", ["end"]),
+            (1, "fallback", None),  # Judge, Clean, Safety use the public pool during contention.
+            (1, "fallback", None),
+            (1, "fallback", None),
+            (2, "default", ["end"]),
+            (2, "judge", None),
         ]
         assert capacity.in_use == 0 and capacity.max_observed_in_use == 1
     finally:
@@ -1273,17 +1316,16 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
 async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
     tmp_path: Path,
 ) -> None:
-    raw = _config()
-    raw["web_providers"] = {}
-    llm = raw["llm_providers"]
+    raw = _config({})
+    llm = raw["providers"]
     assert isinstance(llm, dict)
     llm["primary"]["credentials"].append(
         {"api_key_env": "ENV_D2", "api_url": "https://llm-primary-2.example.test"}
     )
     shared = {"provider": "primary", "model": "shared"}
     other = {"provider": "primary", "model": "other"}
-    llm["secondary"].pop("search")
-    llm["primary"]["search"] = {"model": "shared"}
+    llm["secondary"].pop("web")
+    llm["primary"]["web"] = {"enabled": True, "model": "shared"}
     raw["fetch_llm"] = {
         "providers": [shared, other],
         "judge": {"providers": [shared]},
@@ -1313,10 +1355,9 @@ async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
     try:
         search = runtime.search_orchestrator._stages
         fetch = runtime.fetch_orchestrator._stages
-        assert (
-            await search.llm_search_markdown(config.llm.search_invocations[0], "find")
-            == '{"ok":true}'
-        )
+        invocation = config.providers[0].interfaces["web"].invocation
+        assert isinstance(invocation, LLMInvocation)
+        assert await search.llm_search_markdown(invocation, "find") == '{"ok":true}'
         assert (await fetch.judge("body")).ok
         assert await fetch.content_clean("body") == '{"ok":true}'
         assert (await fetch.safety("body")).ok
@@ -1338,9 +1379,8 @@ async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
 async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
     tmp_path: Path, gate: str
 ) -> None:
-    raw = _config()
-    raw["web_providers"] = {}
-    llm = raw["llm_providers"]
+    raw = _config({})
+    llm = raw["providers"]
     assert isinstance(llm, dict)
     llm["primary"]["credentials"][0]["max_concurrency"] = 1
     if gate == "rate":
@@ -1445,25 +1485,27 @@ async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_
     search: bool,
     fetch: bool,
 ) -> None:
-    raw = _config()
+
     origins = ("http://first.example.test:8080/gateway", "https://second.example.test/native")
-    raw["web_providers"] = {
-        provider_name: {
-            "enable_search": search,
-            "enable_fetch": fetch,
-            "credential_strategy": "fill_first",
-            "use_proxy": False,
-            "credentials": [
-                {
-                    "api_key_env": "FIRST",
-                    "api_url": origins[0],
-                    "max_concurrency": 3,
-                    "rate_limits": [{"requests": 10, "period_seconds": 1}],
-                },
-                {"api_key_env": "SECOND", "api_url": origins[1], "max_concurrency": 5},
-            ],
+    raw = _config(
+        {
+            provider_name: {
+                "web": {"enabled": search},
+                "fetch": {"enabled": fetch},
+                "credential_strategy": "fill_first",
+                "use_proxy": False,
+                "credentials": [
+                    {
+                        "api_key_env": "FIRST",
+                        "api_url": origins[0],
+                        "max_concurrency": 3,
+                        "rate_limits": [{"requests": 10, "period_seconds": 1}],
+                    },
+                    {"api_key_env": "SECOND", "api_url": origins[1], "max_concurrency": 5},
+                ],
+            }
         }
-    }
+    )
     environment = _environment()
     if search or fetch:
         environment.update(FIRST="first-fixture", SECOND="second-fixture")
@@ -1516,7 +1558,7 @@ async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_
             assert unrestricted_rate is not None
             assert unrestricted_rate.next_available_in_seconds() == 0
         else:
-            assert resolved.web.providers[0].credentials == ()
+            assert resolved.providers[0].credentials == ()
         assert set(runtime.llm_clients) == {"primary", "secondary"}
         assert len(clients) == (2 if search or fetch else 0) + len(runtime.llm_clients)
         assert len({id(client) for client in clients}) == len(clients)
@@ -1538,13 +1580,29 @@ async def test_runtime_native_missing_api_url_fails_at_startup_and_closes_client
         {"api_key_env": "ENV_A", "api_url": "https://second.example.test"},
     ]
     del members[missing_member]["api_url"]
-    raw = _config()
-    raw["web_providers"] = {
-        provider_name: {"enable_search": True, "enable_fetch": True, "credentials": members}
-    }
+
+    raw = _config(
+        {
+            provider_name: {
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
+                "credentials": members,
+            }
+        }
+    )
     registry = build_default_registry()
+    with pytest.raises(ConfigFailure) as invalid:
+        resolve_config(raw, registry, _environment())
+    assert f"providers.{provider_name}.credentials[{missing_member}].api_url" in str(invalid.value)
+
+    # Also exercise cleanup if an invalid resolved member reaches the factory.
+    members[missing_member]["api_url"] = "https://valid.example.test"
     resolved = resolve_config(raw, registry, _environment())
-    assert len(resolved.web.providers[0].credentials) == 2
+    first, *rest = resolved.providers
+    credentials = list(first.credentials)
+    credentials[missing_member] = replace(credentials[missing_member], options={})
+    resolved = replace(resolved, providers=(replace(first, credentials=tuple(credentials)), *rest))
+    assert len(resolved.providers[0].credentials) == 2
     clients: list[_CountingAsyncClient] = []
 
     def client_factory(**kwargs: object) -> httpx.AsyncClient:
@@ -1571,11 +1629,12 @@ async def test_runtime_native_missing_api_url_fails_at_startup_and_closes_client
 
 async def test_runtime_builds_one_pool_per_logical_provider(tmp_path: Path) -> None:
     raw = _config()
-    web = raw["web_providers"]
-    llm = raw["llm_providers"]
-    assert isinstance(web, dict) and isinstance(llm, dict)
-    web["tavily"]["credentials"].append({"api_key_env": "SECOND", "api_url": "https://second.test"})
-    llm["primary"]["credentials"].append(
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers["tavily"]["credentials"].append(
+        {"api_key_env": "SECOND", "api_url": "https://second.test"}
+    )
+    providers["primary"]["credentials"].append(
         {"api_key_env": "SECOND", "api_url": "https://second.test"}
     )
     requests: list[httpx.Request] = []
@@ -1624,9 +1683,9 @@ async def test_runtime_builds_one_pool_per_logical_provider(tmp_path: Path) -> N
 
 async def test_runtime_sorts_fetch_only_without_changing_search_order(tmp_path: Path) -> None:
     raw = _config()
-    web = raw["web_providers"]
+    web = raw["providers"]
     assert isinstance(web, dict)
-    web["fetch_order"] = ["firecrawl", "parallel"]
+    raw["fetch"] = {"order": ["firecrawl", "parallel"]}
     registry = build_default_registry()
     runtime = await Runtime.build(
         resolve_config(raw, registry, _environment()),
@@ -1638,3 +1697,53 @@ async def test_runtime_sorts_fetch_only_without_changing_search_order(tmp_path: 
         assert [p.name for p in runtime.web_search_providers] == ["tavily", "brave", "parallel"]
     finally:
         await runtime.aclose()
+
+
+async def test_runtime_assembles_architecture_example_in_declaration_order(tmp_path: Path) -> None:
+    from agent_search_gateway.config import load_toml
+    from agent_search_gateway.orchestrators.search_plan import SearchKey
+
+    spec = (
+        Path(__file__).parents[2] / "docs/designs/architectures/20261221-unified-provider-quotas.md"
+    )
+    example = (
+        spec.read_text().split("#### 6.1 TOML", 1)[1].split("```toml", 1)[1].split("```", 1)[0]
+    )
+    path = tmp_path / "architecture.toml"
+    path.write_text(example)
+    config = resolve_config(
+        load_toml(path),
+        build_default_registry(),
+        {"KEY_A": "shared", "KEY_B": "shared", "KEY_C": "other"},
+    )
+    clients: list[_CountingAsyncClient] = []
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        client = _CountingAsyncClient()
+        clients.append(client)
+        return client
+
+    runtime = await Runtime.build(
+        config, RuntimePaths.from_home(tmp_path), http_client_factory=factory
+    )
+    try:
+        assert len(clients) == 3
+        assert runtime.search_orchestrator._catalog.keys == (
+            SearchKey("deepseek", "web"),
+            SearchKey("deepseek_llm", "web"),
+            SearchKey("deepseek_llm", "academic"),
+            SearchKey("valyu", "web"),
+            SearchKey("valyu", "academic"),
+            SearchKey("antigravity", "web"),
+            SearchKey("antigravity", "academic"),
+        )
+        assert [item.name for item in runtime.web_fetch_providers] == [
+            "valyu",
+            "deepseek",
+            "deepseek_llm",
+            "antigravity",
+        ]
+        assert runtime.oa_resolver is None
+    finally:
+        await runtime.aclose()
+    assert all(client.close_calls == 1 for client in clients)

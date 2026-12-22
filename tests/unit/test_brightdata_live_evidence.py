@@ -122,7 +122,7 @@ async def test_fetch_native_success_does_not_imply_gateway_success(
 
 def _source() -> dict[str, object]:
     return {
-        "web_providers": {
+        "providers": {
             "other": {},
             "brightdata": {
                 "use_proxy": False,
@@ -151,11 +151,12 @@ async def test_isolated_simulation_is_safe_and_disclosed(
     before = deepcopy(source)
     config = live._resolved(stage, source, {"TEST_WEB": _KEY})
     assert before == source
-    (provider,) = config.web.providers
+    provider, postprocessor = config.providers
+    assert provider.kind == "native" and postprocessor.kind == "llm"
+    assert not postprocessor.interfaces
     (member,) = provider.credentials
     assert provider.name == "brightdata" and not provider.use_proxy
-    assert provider.enable_search is (stage == "search")
-    assert provider.enable_fetch is (stage == "fetch")
+    assert set(provider.interfaces) == ({"web"} if stage == "search" else {"fetch"})
     assert member.api_key_env == "TEST_WEB" and member.max_concurrency == 3
     assert member.rate_policy.windows[0].requests == 2
     assert dict(member.options) == {
@@ -165,7 +166,7 @@ async def test_isolated_simulation_is_safe_and_disclosed(
     }
     assert config.retry.max_attempts == 1
     if stage == "fetch":
-        assert config.web.fetch_order == ("brightdata",)
+        assert config.fetch_order == ("brightdata",)
 
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.url == "https://ub.api.brightdata.com/request"
@@ -175,7 +176,6 @@ async def test_isolated_simulation_is_safe_and_disclosed(
         return httpx.Response(200, text=_TEXT, headers={"x-brd-error-code": "captcha"})
 
     paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
-    assert not config.llm.search_invocations and not config.agent.search_invocations
     with patch.object(cli, "run_command", wraps=cli.run_command) as command:
         report = await live._run_case(stage, config, paths, transport=httpx.MockTransport(respond))
     command.assert_awaited_once()

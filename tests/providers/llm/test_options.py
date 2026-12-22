@@ -3,11 +3,12 @@ import json
 import httpx
 import pytest
 
-from agent_search_gateway.config import _llm_search_invocations, resolve_llm_config
+from agent_search_gateway.config import resolve_config
 from agent_search_gateway.errors import ConfigFailure, ProtocolFailure
 from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.provider_options import OptionError
+from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm import options
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
@@ -18,6 +19,7 @@ from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesC
 from agent_search_gateway.providers.llm.options import prepare_llm_invocation
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
+from tests.support.native_config import resolve_with_postprocessor
 
 
 @pytest.mark.parametrize(
@@ -50,24 +52,28 @@ def test_search_defaults_fail_before_request_options_can_repair_them(
     protocol: str, endpoint: str, body: dict[str, object], field: str
 ) -> None:
     alias = {
+        "type": "llm",
         "protocol": protocol,
         "api_endpoint": endpoint,
-        "search": {"model": "configured", "extra_body": body},
+        "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM_KEY"}],
+        "web": {"enabled": True, "model": "configured", "extra_body": body},
     }
     with pytest.raises(ConfigFailure) as caught:
-        _llm_search_invocations({"llm_providers": {"main": alias}})
-    assert f"llm_providers.main.search.extra_body.{field}" in str(caught.value)
+        resolve_with_postprocessor({"providers": {"main": alias}}, {"LLM_KEY": "fixture"})
+    assert f"providers.main.web.extra_body.{field}" in str(caught.value)
     assert "private" not in str(caught.value)
 
 
 @pytest.mark.parametrize("budget", [64, 128])
 def test_anthropic_partial_override_inherits_required_max_tokens(budget: int) -> None:
     data = {
-        "llm_providers": {
+        "providers": {
             "primary": {
+                "type": "llm",
                 "protocol": "anthropic",
                 "api_endpoint": "messages",
-                "search": {
+                "web": {
+                    "enabled": True,
                     "model": "same",
                     "extra_body": {"max_tokens": budget, "vendor": {"keep": [budget], "level": 1}},
                 },
@@ -78,9 +84,11 @@ def test_anthropic_partial_override_inherits_required_max_tokens(budget: int) ->
             "providers": [{"provider": "primary", "model": "same", "extra_body": {"max_tokens": 8}}]
         },
     }
-    resolved = resolve_llm_config(data, {"LLM_KEY": "test"})
+    resolved = resolve_config(data, build_default_registry(), {"LLM_KEY": "test"})
     (provider,) = resolved.providers
-    (item,) = resolved.search_invocations
+    item = provider.interfaces["web"].invocation
+    assert isinstance(item, LLMInvocation)
+    assert provider.protocol == "anthropic" and provider.api_endpoint == "messages"
     assert not item.options_supplied
     prepared = prepare_llm_invocation(
         item, provider.protocol, provider.api_endpoint, {"vendor": {"level": 0}}
@@ -295,11 +303,15 @@ async def test_request_model_only_is_serialized_but_hidden_on_retry(
     if endpoint == "messages":
         extra["max_tokens"] = 64
     alias = {
+        "type": "llm",
         "protocol": protocol,
         "api_endpoint": endpoint,
-        "search": {"model": "configured", "extra_body": extra},
+        "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM_KEY"}],
+        "web": {"enabled": True, "model": "configured", "extra_body": extra},
     }
-    (default,) = _llm_search_invocations({"llm_providers": {"main": alias}})
+    resolved = resolve_with_postprocessor({"providers": {"main": alias}}, {"LLM_KEY": "fixture"})
+    default = resolved.providers[0].interfaces["web"].invocation
+    assert isinstance(default, LLMInvocation)
     assert hasattr(options, "prepare_search_llm_invocation")
     call = options.prepare_search_llm_invocation(default, protocol, endpoint, SearchEntry(marker))
     user = {"role": "user", "content": "what?"}

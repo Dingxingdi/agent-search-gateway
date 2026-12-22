@@ -96,22 +96,35 @@ def _provider_config(name: str, **options: object) -> dict[str, object]:
     ):
         if field in options:
             credential[field] = options.pop(field)
-    return {"enable_search": True, "enable_fetch": True, "credentials": [credential], **options}
+    return {
+        "web": {
+            "enabled": options.pop("search", True),
+            **({"extra_body": options.pop("web_defaults")} if "web_defaults" in options else {}),
+        },
+        "fetch": {"enabled": options.pop("fetch", True)},
+        "credentials": [credential],
+        **options,
+    }
 
 
 def _config(web: dict[str, object]) -> dict[str, object]:
     return {
-        "web_providers": web,
-        "llm_providers": {
-            name: {
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
-                **({"search": {"model": "search"}} if name == "secondary" else {}),
-                "credentials": [
-                    {"api_url": f"https://{name}.example.test", "api_key_env": "TEST_LLM"}
-                ],
-            }
-            for name in ("primary", "secondary")
+        "providers": {
+            **web,
+            **{
+                name: {
+                    "type": "llm",
+                    "protocol": "openai",
+                    "api_endpoint": "chat_completions",
+                    **(
+                        {"web": {"enabled": True, "model": "search"}} if name == "secondary" else {}
+                    ),
+                    "credentials": [
+                        {"api_url": f"https://{name}.example.test", "api_key_env": "TEST_LLM"}
+                    ],
+                }
+                for name in ("primary", "secondary")
+            },
         },
         "fetch_llm": {"providers": [{"provider": "primary", "model": "global"}]},
         "retry": {"max_attempts": 1},
@@ -119,11 +132,18 @@ def _config(web: dict[str, object]) -> dict[str, object]:
 
 
 async def _build_runtime(
-    tmp_path: Path, web: dict[str, object], client_factory: _ClientFactory, **web_keys: str
+    tmp_path: Path,
+    web: dict[str, object],
+    client_factory: _ClientFactory,
+    *,
+    order: tuple[str, ...] = (),
+    **web_keys: str,
 ) -> Runtime:
     registry = build_default_registry()
     resolved = resolve_config(
-        _config(web), registry, {"TEST_WEB": "x", "TEST_LLM": "x", **web_keys}
+        {**_config(web), "fetch": {"order": list(order)}},
+        registry,
+        {"TEST_WEB": "x", "TEST_LLM": "fixture-llm", **web_keys},
     )
     return await Runtime.build(
         resolved,
@@ -143,7 +163,14 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     name = "open_websearch"
     config = _provider_config(name)
-    config["credentials"] = [{"max_concurrency": 1, "min_interval_seconds": interval}] * 2
+    config["credentials"] = [
+        {
+            "api_url": f"http://instance-{n}.test",
+            "max_concurrency": 1,
+            "min_interval_seconds": interval,
+        }
+        for n in range(2)
+    ]
     runtime = await _build_runtime(tmp_path, {name: config}, client_factory)
     try:
         provider = runtime.web_fetch_providers[0]
@@ -180,7 +207,7 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
             for record in caplog.records
             if getattr(record, "gateway_event", None) == event
         ]
-        assert all(f["provider"] == name and f["namespace"] == "web" for f in fields)
+        assert all(f["provider"] == name and f["namespace"] == "native" for f in fields)
         return [f["credential_index"] for f in fields]
 
     assert indices("quota_acquired") == [0, 1]
@@ -193,7 +220,7 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
         for record in caplog.records
         if getattr(record, "gateway_event", None) == "credential_cancelled"
     ]
-    assert cancelled == [{"namespace": "web", "provider": name}]
+    assert cancelled == [{"namespace": "native", "provider": name}]
 
 
 def _response(name: str, *, search: bool) -> httpx.Response:
@@ -287,7 +314,7 @@ async def test_new_web_provider_obeys_capability_switches(
 ) -> None:
     runtime = await _build_runtime(
         tmp_path,
-        {name: _provider_config(name, enable_search=search_enabled, enable_fetch=fetch_enabled)},
+        {name: _provider_config(name, search=search_enabled, fetch=fetch_enabled)},
         client_factory,
     )
     try:
@@ -406,15 +433,15 @@ async def test_engines_only_config_does_not_retain_request_limit(
 ) -> None:
     parsed = tomllib.loads(
         """
-[web_providers.open_websearch]
-enable_search = true
-enable_fetch = true
+[providers.open_websearch]
+web.enabled = true
+fetch.enabled = true
 credentials = [{max_concurrency = 7}]
-[web_providers.open_websearch.extra_body.search]
+[providers.open_websearch.web.extra_body]
 engines = ["custom_z", "bing", "custom_z", " custom_a "]
 """
     )
-    web = parsed["web_providers"]
+    web = parsed["providers"]
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -459,11 +486,11 @@ async def test_invalid_engines_fail_before_client_creation(
 ) -> None:
     table = _provider_config(
         "open_websearch",
-        enable_search=enabled,
-        enable_fetch=enabled,
-        extra_body={"search": {"engines": engines}},
+        search=enabled,
+        fetch=enabled,
+        web_defaults={"engines": engines},
     )
-    with pytest.raises(ConfigFailure, match=r"web_providers\.open_websearch\.extra_body\.search"):
+    with pytest.raises(ConfigFailure, match=r"providers\.open_websearch\.web\.extra_body"):
         await _build_runtime(tmp_path, {"open_websearch": table}, client_factory)
     assert client_factory.clients == []
 
@@ -489,12 +516,14 @@ async def test_invalid_web_factory_closes_client(
 async def test_new_web_provider_rejects_unknown_key_even_when_disabled(
     tmp_path: Path, client_factory: _ClientFactory
 ) -> None:
-    with pytest.raises(ConfigFailure, match="unknown config key"):
+    with pytest.raises(
+        ConfigFailure, match=r"^providers\.open_websearch contains an unknown config key$"
+    ):
         await _build_runtime(
             tmp_path,
             {
                 "open_websearch": _provider_config(
-                    "open_websearch", enable_search=False, enable_fetch=False, limit=50
+                    "open_websearch", search=False, fetch=False, limit=50
                 )
             },
             client_factory,
@@ -552,8 +581,8 @@ async def test_baiduqianfan_runtime_owns_one_executor_and_gate(
         {
             "baiduqianfan": _provider_config(
                 "baiduqianfan",
-                enable_search=True,
-                enable_fetch=False,
+                search=True,
+                fetch=False,
                 rate_limits=[{"requests": 3, "period_seconds": 1}],
             )
         },
@@ -604,7 +633,7 @@ async def test_baiduqianfan_without_rate_limits_has_no_hidden_three_request_wind
     client_factory.transport = httpx.MockTransport(respond)
     runtime = await _build_runtime(
         tmp_path,
-        {"baiduqianfan": _provider_config("baiduqianfan", enable_fetch=False)},
+        {"baiduqianfan": _provider_config("baiduqianfan", fetch=False)},
         client_factory,
     )
     try:
@@ -633,8 +662,8 @@ async def test_inactive_langsearch_skips_runtime_construction(
     web: dict[str, object] = {}
     if configured:
         web["langsearch"] = {
-            "enable_search": False,
-            "enable_fetch": False,
+            "web": {"enabled": False},
+            "fetch": {"enabled": False},
             "credentials": [{"api_key_env": "MISSING"}],
         }
     runtime = await _build_runtime(tmp_path, web, client_factory)
@@ -666,8 +695,8 @@ async def test_apify_members_share_search_and_fetch(
     web: dict[str, object] = {
         "open_websearch": _provider_config("open_websearch"),
         "apify": {
-            "enable_search": enable_search,
-            "enable_fetch": enable_fetch,
+            "web": {"enabled": enable_search},
+            "fetch": {"enabled": enable_fetch},
             "credential_strategy": "round_robin",
             "credentials": [
                 {
@@ -683,10 +712,10 @@ async def test_apify_members_share_search_and_fetch(
             ],
         },
     }
-    if enable_fetch:
-        web["fetch_order"] = ["apify"]
     client_factory.transport = httpx.MockTransport(respond)
-    runtime = await _build_runtime(tmp_path, web, client_factory, FIRST="one", SECOND="two")
+    runtime = await _build_runtime(
+        tmp_path, web, client_factory, order=("apify",), FIRST="one", SECOND="two"
+    )
     try:
         searches, fetches = runtime.web_search_providers, runtime.web_fetch_providers
         assert [p.name for p in searches] == (
@@ -760,8 +789,8 @@ async def test_deepseek_members_share_search_and_fetch(
     web: dict[str, object] = {
         "open_websearch": _provider_config("open_websearch"),
         "deepseek": {
-            "enable_search": enable_search,
-            "enable_fetch": enable_fetch,
+            "web": {"enabled": enable_search},
+            "fetch": {"enabled": enable_fetch},
             "credential_strategy": "round_robin",
             "credentials": [
                 {
@@ -774,11 +803,11 @@ async def test_deepseek_members_share_search_and_fetch(
             ],
         },
     }
-    if enable_fetch:
-        web["fetch_order"] = ["deepseek"]
     client_factory.transport = httpx.MockTransport(respond)
     environment = {"FIRST": values[0], "SECOND": values[1]} if enable_search or enable_fetch else {}
-    runtime = await _build_runtime(tmp_path, web, client_factory, **environment)
+    runtime = await _build_runtime(
+        tmp_path, web, client_factory, order=("deepseek",), **environment
+    )
     try:
         searches, fetches = runtime.web_search_providers, runtime.web_fetch_providers
         assert [provider.name for provider in searches] == (
@@ -855,24 +884,26 @@ async def test_rest_web_members_share_each_facade_and_respect_fetch_order(
     tmp_path: Path, client_factory: _ClientFactory
 ) -> None:
     names = ("nimble", "context_dev", "valyu")
-    web: dict[str, object] = {"fetch_order": ["valyu"]}
+    web: dict[str, object] = {}
     for name in names:
         web[name] = {
-            "enable_search": True,
-            "enable_fetch": True,
+            "web": {"enabled": True},
+            "fetch": {"enabled": True},
             "use_proxy": False,
             "credential_strategy": "fill_first",
             "credentials": [
                 {"api_key_env": "TEST_WEB", "api_url": f"https://first-{name}.test"},
                 {
-                    "api_key_env": "TEST_WEB",
+                    "api_key_env": "TEST_SECOND",
                     "api_url": f"https://next-{name}.test",
                     "max_concurrency": 2,
                     "rate_limits": [{"requests": 2, "period_seconds": 60}],
                 },
             ],
         }
-    runtime = await _build_runtime(tmp_path, web, client_factory)
+    runtime = await _build_runtime(
+        tmp_path, web, client_factory, order=("valyu",), TEST_SECOND="other"
+    )
     try:
         assert [p.name for p in runtime.web_search_providers] == list(names)
         assert [p.name for p in runtime.web_fetch_providers] == ["valyu", "nimble", "context_dev"]
@@ -905,7 +936,7 @@ async def test_langsearch_runtime_injects_the_member_executor_and_rate_gate(
         {
             "langsearch": _provider_config(
                 "langsearch",
-                enable_fetch=False,
+                fetch=False,
                 api_url=endpoint,
                 rate_limits=[{"requests": 5, "period_seconds": 1}],
             )
@@ -943,8 +974,8 @@ async def test_langsearch_runtime_rotates_unlimited_credentials_as_one_search_pr
     client_factory.transport = httpx.MockTransport(respond)
     web: dict[str, object] = {
         "langsearch": {
-            "enable_search": True,
-            "enable_fetch": False,
+            "web": {"enabled": True},
+            "fetch": {"enabled": False},
             "credentials": [
                 {"api_url": "https://first.test", "api_key_env": "FIRST"},
                 {"api_url": "https://second.test", "api_key_env": "SECOND"},
@@ -955,7 +986,7 @@ async def test_langsearch_runtime_rotates_unlimited_credentials_as_one_search_pr
     config = resolve_config(
         _config(web), registry, {"FIRST": "one", "SECOND": "two", "TEST_LLM": "example"}
     )
-    [resolved] = config.web.providers
+    [resolved] = (p for p in config.providers if p.name == "langsearch")
     for credential in resolved.credentials:
         assert credential.max_concurrency is None
         assert credential.rate_policy.windows == ()
@@ -1016,7 +1047,7 @@ async def test_youcom_mcp_runtime_builds_without_secret(
         registry,
         {"TEST_LLM": "x", "YDC_API_KEY": "x"},
     )
-    [provider] = resolved.web.providers
+    [provider] = (p for p in resolved.providers if p.name == "youcom")
     assert provider.credentials[0].api_key is None
     assert provider.credentials[0].api_key_env is None
     runtime = await Runtime.build(
@@ -1133,8 +1164,8 @@ async def test_youcom_runtime_rejects_invalid_protocol_credentials_before_http(
                 _config(
                     {
                         "youcom": {
-                            "enable_search": True,
-                            "enable_fetch": True,
+                            "web": {"enabled": True},
+                            "fetch": {"enabled": True},
                             "credentials": [options],
                         }
                     }
@@ -1171,11 +1202,7 @@ async def test_youcom_mcp_runtime_obeys_capability_switches(
         options = {"api_key_env": "MISSING", "api_url": "https://api.you.com/mcp/unsupported"}
     runtime = await _build_runtime(
         tmp_path,
-        {
-            "youcom": _youcom_mcp_config(
-                enable_search=search_enabled, enable_fetch=fetch_enabled, **options
-            )
-        },
+        {"youcom": _youcom_mcp_config(search=search_enabled, fetch=fetch_enabled, **options)},
         client_factory,
     )
     try:
@@ -1318,7 +1345,7 @@ async def test_provider_credential_endpoints_and_options(tmp_path: Path, name: s
             member = {"api_url": "https://api.you.com/mcp/free"}
         members.append(member)
     web: dict[str, object] = {
-        name: {"enable_search": True, "enable_fetch": True, "credentials": members}
+        name: {"web": {"enabled": True}, "fetch": {"enabled": True}, "credentials": members}
     }
     registry = build_default_registry()
     env_values = {"FIRST": "one", "SECOND": "two", "TEST_LLM": "example"}
@@ -1357,3 +1384,16 @@ async def test_provider_credential_endpoints_and_options(tmp_path: Path, name: s
             assert [r.headers.get("x-api-key") for r in requests] == ["one", None] * 2
     finally:
         await runtime.aclose()
+
+
+def test_disabled_youcom_validates_url_without_loading_environment() -> None:
+    declaration = _youcom_mcp_config(
+        search=False,
+        fetch=False,
+        api_key_env="MISSING",
+        api_url="not-a-url",
+    )
+    with pytest.raises(ConfigFailure, match=r"providers\.youcom\.credentials\[0\]\.api_url"):
+        resolve_config(
+            _config({"youcom": declaration}), build_default_registry(), {"TEST_LLM": "model"}
+        )

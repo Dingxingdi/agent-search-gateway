@@ -105,11 +105,9 @@ async def test_live_valyu_drivers_target_disjoint_search_namespaces(
     build.assert_awaited_once()
     assert build.await_args is not None
     config = build.await_args.args[0]
-    assert [p.name for p in config.web.providers] == (["valyu"] if family == "web" else [])
-    assert [p.name for p in config.academic.providers] == (
-        ["valyu"] if family == "academic" else []
-    )
-    assert not config.llm.search_invocations and not config.agent.search_invocations
+    native, postprocessor = config.providers
+    assert native.name == "valyu" and set(native.interfaces) == {family}
+    assert postprocessor.kind == "llm" and not postprocessor.interfaces
     command.assert_awaited_once()
     assert command.await_args is not None
     args = command.await_args.args[0]

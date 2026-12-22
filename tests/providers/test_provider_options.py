@@ -14,9 +14,7 @@ from agent_search_gateway import provider_options
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import (
     ResolvedRatePolicy,
-    resolve_academic_provider_config,
     resolve_config,
-    resolve_web_provider_config,
 )
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
@@ -28,6 +26,7 @@ from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     OAResolverRegistration,
 )
+from agent_search_gateway.providers.catalog import ProviderInterface
 from agent_search_gateway.providers.contracts import (
     AcademicSearchProvider,
     KeywordSearchHit,
@@ -56,6 +55,7 @@ from tests.support.http import (
     recording_response_transport,
 )
 from tests.support.logging import structured_test_logger
+from tests.support.native_config import resolve_with_postprocessor
 from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
 from tests.support.response_decoding import wire_decode_counts
 from tests.support.search_input_cases import FIXTURES as _FIXTURES
@@ -76,12 +76,13 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
     registration = registry.require("youcom")
     policy = registration.operation_policies[operation]
     marker = {"future": {"name": "ordinary sibling", "id": 2}}
-    table: dict[str, object] = {"extra_body": {operation: marker}}
-    raw = {"web_providers": {"youcom": table}}
-    [disabled] = resolve_web_provider_config(raw, registry, {}).providers
+    interface: ProviderInterface = "web" if operation == "search" else "fetch"
+    table: dict[str, object] = {interface: {"extra_body": marker}}
+    raw = {"providers": {"youcom": table}}
+    [disabled, _] = resolve_with_postprocessor(raw, {}, registry=registry).providers
     assert disabled.credentials == ()
     assert disabled.transport_kinds == ()
-    assert disabled.extra_body == {operation: marker}
+    assert not disabled.active and not disabled.interfaces
     for key in (
         "jsonrpc",
         "method",
@@ -98,23 +99,24 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         "X-API-Key",
     ):
         fields = {key: _REFLECTION}
-        table["extra_body"] = {operation: fields}
-        with pytest.raises(ConfigFailure, match=f"youcom.extra_body.{operation}") as config:
-            resolve_web_provider_config(raw, registry, {})
+        table[interface] = {"extra_body": fields}
+        with pytest.raises(ConfigFailure, match=f"youcom.{interface}.extra_body") as config:
+            resolve_with_postprocessor(raw, {}, registry=registry)
         with pytest.raises(provider_options.OptionError) as request:
             provider_options.prepare_options(policy, {}, fields)
         assert _REFLECTION not in str(config.value) + str(request.value)
 
     table.update(
-        enable_search=True,
-        enable_fetch=True,
+        web={"enabled": True},
+        fetch={"enabled": True},
         credentials=[{"api_key_env": "PAID"}, {"api_url": _YOU_FREE}],
-        extra_body={operation: marker},
     )
+    table[interface] = {"enabled": True, "extra_body": marker}
     env = {"PAID": "PRIVATE_AUTH"}
     with patch.object(youcom, "_use_free_mcp", wraps=youcom._use_free_mcp) as classify:
-        [mixed] = resolve_web_provider_config(raw, registry, env).providers
+        [mixed, _] = resolve_with_postprocessor(raw, env, registry=registry).providers
     assert classify.call_count == 2
+    assert mixed.interfaces[interface].extra_body == marker
     assert mixed.transport_kinds == ("rest", "free_mcp")
     for key in (
         "Accept",
@@ -128,9 +130,9 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         "io.modelcontextprotocol/clientInfo",
         "io.modelcontextprotocol/protocolVersion",
     ):
-        table["extra_body"] = {operation: {key: _REFLECTION}}
-        with pytest.raises(ConfigFailure, match=f"youcom.extra_body.{operation}") as config:
-            resolve_web_provider_config(raw, registry, env)
+        table[interface] = {"enabled": True, "extra_body": {key: _REFLECTION}}
+        with pytest.raises(ConfigFailure, match=f"youcom.{interface}.extra_body") as config:
+            resolve_with_postprocessor(raw, env, registry=registry)
         assert _REFLECTION not in str(config.value)
 
 
@@ -175,21 +177,22 @@ async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
     if free_first:
         credentials.reverse()
     raw = {
-        "web_providers": {
+        "providers": {
             "youcom": {
-                "enable_search": True,
-                "enable_fetch": True,
+                "web": {"enabled": True, "extra_body": configured if operation == "search" else {}},
+                "fetch": {
+                    "enabled": True,
+                    "extra_body": configured if operation == "fetch" else {},
+                },
                 "credential_strategy": "fill_first",
                 "credentials": credentials,
-                "extra_body": {operation: configured},
-            }
-        },
-        "llm_providers": {
+            },
             "llm": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM"}],
-            }
+            },
         },
         "fetch_llm": {"providers": [{"provider": "llm", "model": "test"}]},
         "retry": {"max_attempts": 2},
@@ -988,9 +991,9 @@ def test_scrapingant_options_cannot_enable_search() -> None:
     registration = registry.require("scrapingant")
     assert set(registration.operation_policies) == {"fetch"}
     assert registration not in registry.for_stage("search")
-    data = {"web_providers": {"scrapingant": {"extra_body": {"search": {"country": "us"}}}}}
-    with pytest.raises(ConfigFailure, match="extra_body"):
-        resolve_web_provider_config(data, registry, {})
+    data = {"providers": {"scrapingant": {"web": {"extra_body": {"country": "us"}}}}}
+    with pytest.raises(ConfigFailure, match="scrapingant.web"):
+        resolve_with_postprocessor(data, {}, registry=registry)
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
@@ -1018,14 +1021,19 @@ def test_zenrows_manual_controls_conflict_by_presence(
         with pytest.raises(provider_options.OptionError):
             provider_options.prepare_options(policy, config, request)
 
-    other = "search" if operation == "fetch" else "fetch"
-    fields: provider_options.OptionsMap = {operation: auto, other: manual}
-    raw = {"web_providers": {"zenrows": {"extra_body": fields}}}
-    [provider] = resolve_web_provider_config(raw, registry, {}).providers
-    assert provider.extra_body == fields
-    fields[operation] = both
-    with pytest.raises(ConfigFailure, match=f"zenrows.extra_body.{operation}"):
-        resolve_web_provider_config(raw, registry, {})
+    interface = "web" if operation == "search" else "fetch"
+    interfaces: dict[str, dict[str, object]] = {
+        "web": {"enabled": True, "extra_body": auto if interface == "web" else manual},
+        "fetch": {"enabled": True, "extra_body": auto if interface == "fetch" else manual},
+    }
+    table = {**interfaces, "credentials": [{"api_key_env": "ZEN", "api_url": "https://zen.test"}]}
+    raw = {"providers": {"zenrows": table}}
+    provider, _ = resolve_with_postprocessor(raw, {"ZEN": "test"}, registry=registry).providers
+    assert provider.interfaces["web"].extra_body == interfaces["web"]["extra_body"]
+    assert provider.interfaces["fetch"].extra_body == interfaces["fetch"]["extra_body"]
+    interfaces[interface]["extra_body"] = both
+    with pytest.raises(ConfigFailure, match=f"zenrows.{interface}.extra_body"):
+        resolve_with_postprocessor(raw, {"ZEN": "test"}, registry=registry)
 
 
 @pytest.mark.parametrize(("provider", "operation"), _PROXY_OPERATIONS)
@@ -1406,10 +1414,10 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
         fields: dict[str, object] = {first: {"future": True}, **bad}
         with pytest.raises(provider_options.OptionError):
             gateway.prepare_options("search", fields)
-        table = {"extra_body": {"search": fields}}
-        with pytest.raises(ConfigFailure, match="extra_body.search"):
-            resolve_web_provider_config(
-                {"web_providers": {provider: table}}, build_default_registry(), {}
+        table = {"web": {"extra_body": fields}}
+        with pytest.raises(ConfigFailure, match="web.extra_body"):
+            resolve_with_postprocessor(
+                {"providers": {provider: table}}, {}, registry=build_default_registry()
             )
     assert not http.requests
 
@@ -1598,9 +1606,10 @@ def test_operation_cases_equal_registered_capabilities() -> None:
         assert set(item.operation_policies) == supported
         expected.update(("web", item.name, operation) for operation in supported)
         for operation in {"search", "fetch", "resolve"} - supported:
-            table: dict[str, object] = {"extra_body": {operation: {}}}
-            with pytest.raises(ConfigFailure, match="unsupported operation"):
-                resolve_web_provider_config({"web_providers": {item.name: table}}, registry, {})
+            interface = "web" if operation == "search" else operation
+            table: dict[str, object] = {interface: {"extra_body": {}}}
+            with pytest.raises(ConfigFailure, match=f"{item.name}.{interface} is not supported"):
+                resolve_with_postprocessor({"providers": {item.name: table}}, {}, registry=registry)
         assert (item in registry.for_stage("search")) == item.capabilities.search
         assert (item in registry.for_stage("fetch")) == item.capabilities.fetch
 
@@ -1608,10 +1617,13 @@ def test_operation_cases_equal_registered_capabilities() -> None:
         assert set(source.operation_policies) == {"search"}
         expected.add(("academic", source.name, "search"))
         for operation in ("fetch", "resolve"):
-            table = {"extra_body": {operation: {}}}
-            with pytest.raises(ConfigFailure, match="unsupported operation"):
-                resolve_academic_provider_config(
-                    {"academic_providers": {source.name: table}}, academics, {}
+            table = {operation: {"extra_body": {}}}
+            with pytest.raises(ConfigFailure, match=f"{source.name}.{operation} is not supported"):
+                resolve_with_postprocessor(
+                    {"providers": {source.name: table}},
+                    {},
+                    registry=ProviderRegistry(),
+                    academic_registry=academics,
                 )
 
     assert len(expected) == 64

@@ -324,25 +324,29 @@ async def test_runtime_arxiv_options_reach_real_http_request(
     web_registry = build_default_registry()
     academic_registry = build_default_academic_registry()
     resolver_registry = build_default_oa_resolver_registry()
-    raw = _config()
-    raw["web_providers"] = {}
     options: dict[str, object] = (
         {
             "query_fields": ["abs"],
-            "extra_body": {
-                "search": {"max_results": 25, "sortBy": "submittedDate", "sortOrder": "ascending"}
+            "academic": {
+                "enabled": True,
+                "extra_body": {
+                    "max_results": 25,
+                    "sortBy": "submittedDate",
+                    "sortOrder": "ascending",
+                },
             },
         }
         if custom_options
-        else {}
+        else {"academic": {"enabled": True}}
     )
-    raw["academic_providers"] = {
-        "arxiv": {
-            "enabled": True,
-            "credentials": [{"api_url": "https://arxiv.example.test/query"}],
-            **options,
+    raw = _config(
+        {
+            "arxiv": {
+                "credentials": [{"api_url": "https://arxiv.example.test/query"}],
+                **options,
+            }
         }
-    }
+    )
     resolved = resolve_config(
         raw,
         web_registry,
@@ -595,39 +599,36 @@ async def test_xml_provider_reports_response_and_candidate_diagnostics(
 
 @pytest.mark.parametrize("custom_options", [False, True])
 async def test_arxiv_registry_constructs_resolved_search_options(custom_options: bool) -> None:
-    from agent_search_gateway.config import resolve_academic_provider_config
+    from tests.support.native_config import resolve_with_postprocessor
 
     registry = build_default_academic_registry()
     options: dict[str, object] = (
         {
             "query_fields": ["abs", "ti"],
-            "extra_body": {
-                "search": {
+            "academic": {
+                "enabled": True,
+                "extra_body": {
                     "max_results": 100,
                     "sortBy": "lastUpdatedDate",
                     "sortOrder": "ascending",
-                }
+                },
             },
         }
         if custom_options
-        else {}
+        else {"academic": {"enabled": True}}
     )
     credential = {"api_url": "https://arxiv.example.test/query"} if custom_options else {}
-    [config] = resolve_academic_provider_config(
-        {
-            "academic_providers": {
-                "arxiv": {"enabled": True, "credentials": [credential], **options}
-            }
-        },
-        registry,
+    [config, _] = resolve_with_postprocessor(
+        {"providers": {"arxiv": {"credentials": [credential], **options}}},
         {},
+        academic_registry=registry,
     ).providers
     executor = RecordingJsonExecutor([(FIXTURES / "search.xml").read_text()])
     provider = registry.require("arxiv").factory(executor=executor, **config.credentials[0].options)
     assert isinstance(provider, ArxivProvider)
     assert provider._query_fields == (("abs", "ti") if custom_options else ("ti", "abs"))
     policy = registry.require("arxiv").operation_policies["search"]
-    prepared = prepare_options(policy, config.extra_body.get("search", {}), {})
+    prepared = prepare_options(policy, config.interfaces["academic"].extra_body, {})
     assert len(await provider.search("graph transformers", effective_options=prepared)) == 1
     [request] = executor.requests
     assert request.private_options is custom_options
@@ -650,19 +651,25 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_arxiv_resolved_options_snapshot_lists_before_factory(enabled: bool) -> None:
-    from agent_search_gateway.config import resolve_academic_provider_config
+    from tests.support.native_config import resolve_with_postprocessor
 
     fields = ["abs", "ti"]
-    table = {"enabled": enabled, "query_fields": fields, "credentials": [{}]}
+    table = {"academic": {"enabled": enabled}, "query_fields": fields, "credentials": [{}]}
     registry = build_default_academic_registry()
-    [config] = resolve_academic_provider_config(
-        {"academic_providers": {"arxiv": table}}, registry, {}
+    [config, _] = resolve_with_postprocessor(
+        {"providers": {"arxiv": table}}, {}, academic_registry=registry
     ).providers
     assert table["query_fields"] == ["abs", "ti"]
+    if not enabled:
+        assert config.credentials == () and not config.interfaces
+        table["academic"] = {"enabled": True}
+        config, _ = resolve_with_postprocessor(
+            {"providers": {"arxiv": table}}, {}, academic_registry=registry
+        ).providers
     fields.clear()
 
     provider = registry.require("arxiv").factory(
-        executor=RecordingJsonExecutor([]), **config.options
+        executor=RecordingJsonExecutor([]), **config.credentials[0].options
     )
 
     assert isinstance(provider, ArxivProvider)

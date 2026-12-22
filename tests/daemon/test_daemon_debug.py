@@ -147,22 +147,14 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
         return SimpleNamespace(api_key=key, contact_email=email)
 
     config = SimpleNamespace(
-        web=SimpleNamespace(
-            providers=(
-                SimpleNamespace(
-                    enable_search=True,
-                    enable_fetch=False,
-                    credentials=(member(), member(first_secret), member()),
-                ),
-            )
+        providers=(
+            SimpleNamespace(active=True, credentials=(member(), member(first_secret), member())),
+            SimpleNamespace(active=True, credentials=(member(), member(second_secret))),
+            SimpleNamespace(active=True, credentials=(member(), member(third_secret))),
+            SimpleNamespace(
+                active=True, credentials=(member(), member(), member(email=fourth_secret))
+            ),
         ),
-        llm=SimpleNamespace(
-            providers=(SimpleNamespace(credentials=(member(), member(second_secret))),)
-        ),
-        academic=SimpleNamespace(
-            providers=(SimpleNamespace(enabled=True, credentials=(member(), member(third_secret))),)
-        ),
-        oa_resolver=SimpleNamespace(credentials=(member(), member(), member(email=fourth_secret))),
     )
     registry = object()
     expected_academic_registry = object()
@@ -235,13 +227,15 @@ async def _option_runtime(
     paths: RuntimePaths, configured: dict[str, object], calls: list[httpx.Request]
 ) -> Runtime:
     raw = _config()
-    raw["web_providers"] = {
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    raw["providers"] = {
+        **providers,
         "tavily": {
-            "enable_search": True,
-            "enable_fetch": True,
+            "web": {"enabled": True, "extra_body": configured},
+            "fetch": {"enabled": True},
             "credentials": [{"api_url": "https://web.test", "api_key_env": "WEB"}],
-            "extra_body": {"search": configured},
-        }
+        },
     }
     config = resolve_config(raw, build_default_registry(), {"WEB": "web", "LLM": "llm"})
 
@@ -429,7 +423,7 @@ async def test_failed_plan_hides_model_and_oa_defaults_before_binding(
     requests = (
         SearchRequest(question="implicit"),
         SearchRequest(("q",), providers={"openalex": (SearchEntry(interface="academic"),)}),
-        SearchRequest(question="agent", providers={"local": (SearchEntry(interface="web"),)}),
+        SearchRequest(question="agent", providers={"antigravity": (SearchEntry(interface="web"),)}),
         SearchRequest(question="llm", providers={"secondary": (SearchEntry(interface="web"),)}),
         SearchRequest(question="all", providers={"missing": (SearchEntry(),)}, include_others=True),
         SearchRequest(question="late", providers={"missing": (SearchEntry(), SearchEntry("x"))}),

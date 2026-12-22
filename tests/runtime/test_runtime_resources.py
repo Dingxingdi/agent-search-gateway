@@ -172,13 +172,14 @@ async def test_partial_build_and_startup_error_resources(
     )
     config = resolve_config(
         {
-            "web_providers": {"mock": {"enable_search": True, "credentials": [{}, {}]}},
-            "llm_providers": {
+            "providers": {
+                "mock": {"web": {"enabled": True}, "credentials": [{}, {}]},
                 "local": {
+                    "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "credentials": [{"api_url": "https://example.test", "api_key_env": "ENV_D"}],
-                }
+                },
             },
             "fetch_llm": {
                 stage: {"providers": [{"provider": "local", "model": stage}]}
@@ -231,11 +232,16 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
     field = "api_" + "key_env"
     config = resolve_config(
         {
-            "llm_providers": {
+            "providers": {
                 alias: {
+                    "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
-                    **({"search": {"model": "search"}} if alias == "public_only" else {}),
+                    **(
+                        {"web": {"enabled": True, "model": "search"}}
+                        if alias == "public_only"
+                        else {}
+                    ),
                     "credentials": [
                         {"api_url": f"https://{alias}-{index}.example.test", field: "SYNTHETIC"}
                         for index in range(2)

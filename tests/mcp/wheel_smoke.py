@@ -156,25 +156,26 @@ async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
     registry = build_default_registry()
     config = resolve_config(
         {
-            "web_providers": {
-                name: {
-                    "enable_search": True,
-                    "enable_fetch": name == "tavily",
-                    "credentials": [{"api_url": endpoint, "api_key_env": "WHEEL_TEST"}],
-                }
-                for name, endpoint in (
-                    ("langsearch", "https://api.langsearch.com"),
-                    ("tavily", "https://tavily.invalid"),
-                )
-            },
-            "llm_providers": {
+            "providers": {
+                **{
+                    name: {
+                        "web": {"enabled": True},
+                        "fetch": {"enabled": name == "tavily"},
+                        "credentials": [{"api_url": endpoint, "api_key_env": "WHEEL_TEST"}],
+                    }
+                    for name, endpoint in (
+                        ("langsearch", "https://api.langsearch.com"),
+                        ("tavily", "https://tavily.invalid"),
+                    )
+                },
                 "chat": {
+                    "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "credentials": [
                         {"api_url": "https://llm.invalid", "api_key_env": "WHEEL_TEST"}
                     ],
-                }
+                },
             },
             "fetch_llm": {
                 stage: {"providers": [{"provider": "chat", "model": stage}]} for stage in replies

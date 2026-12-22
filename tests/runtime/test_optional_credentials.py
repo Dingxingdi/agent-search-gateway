@@ -33,11 +33,11 @@ async def test_runtime_injects_optional_credential_only_when_present(
             supports_optional_api_key=True,
         )
     )
-    options: dict[str, object] = {"enable_search": True, "credentials": [{}]}
+    options: dict[str, object] = {"web": {"enabled": True}, "credentials": [{}]}
     if with_key:
         options["credentials"] = [{"api_key_env": "ENV_A"}]
-    raw = _config()
-    raw["web_providers"] = {"optional": options}
+
+    raw = _config({"optional": options})
     resolved = resolve_config(raw, registry, _environment())
     runtime = await Runtime.build(
         resolved,
@@ -47,8 +47,8 @@ async def test_runtime_injects_optional_credential_only_when_present(
     )
     try:
         if with_key:
-            assert resolved.web.providers[0].credentials[0].api_key is not None
-            assert captured["secret"] is resolved.web.providers[0].credentials[0].api_key
+            assert resolved.providers[0].credentials[0].api_key is not None
+            assert captured["secret"] is resolved.providers[0].credentials[0].api_key
         else:
             assert "secret" not in captured
     finally:

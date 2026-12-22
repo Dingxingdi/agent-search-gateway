@@ -262,8 +262,8 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
     raw = _config(
         {
             "apify": {
-                "enable_search": stage == "search",
-                "enable_fetch": stage == "fetch",
+                "web": {"enabled": stage == "search"},
+                "fetch": {"enabled": stage == "fetch"},
                 "credentials": [
                     {
                         "api_key_env": _KEY,
@@ -274,9 +274,9 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
             },
         }
     )
-    llms = raw["llm_providers"]
-    assert isinstance(llms, dict)
-    llms.pop("secondary")
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.pop("secondary")
     raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": 45}
     count = 0
     empty_before = False

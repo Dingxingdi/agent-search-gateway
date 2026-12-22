@@ -1541,17 +1541,23 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
         return {"provider": "main", "model": model, "extra_body": {"vendor": {"default": model}}}
 
     raw = {
-        "llm_providers": {
+        "providers": {
             "main": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
-                "search": {"model": "search", "extra_body": {"vendor": {"default": "search"}}},
+                "web": {
+                    "enabled": True,
+                    "model": "search",
+                    "extra_body": {"vendor": {"default": "search"}},
+                },
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "FIXTURE"}],
             },
             "last": {
+                "type": "llm",
                 "protocol": "anthropic",
                 "api_endpoint": "messages",
-                "search": {"model": "alt", "extra_body": {"max_tokens": 64}},
+                "web": {"enabled": True, "model": "alt", "extra_body": {"max_tokens": 64}},
                 "credentials": [{"api_url": "https://last.test", "api_key_env": "FIXTURE"}],
             },
         },

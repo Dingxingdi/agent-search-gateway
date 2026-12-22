@@ -204,42 +204,44 @@ async def idle_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
     limits = {"max_concurrency": 1, "rate_limits": [{"requests": 5, "period_seconds": 60}]}
     paid = {"api_key_env": "KEY", "api_url": "https://provider.test", **limits}
     raw = {
-        "web_providers": {
-            "valyu": {"enable_search": True, "credentials": [paid]},
-            "epochal": {"enable_search": True, "credentials": [paid]},
-            "alphaxiv": {"enable_fetch": True, "credentials": [paid]},
-            "linkup": {
-                "enable_search": True,
+        "providers": {
+            "valyu": {
+                "web": {"enabled": True},
+                "academic": {"enabled": True},
                 "credentials": [paid],
-                "extra_body": {"search": {"depth": "standard"}},
+            },
+            "epochal": {"web": {"enabled": True}, "credentials": [paid]},
+            "linkup": {
+                "web": {"enabled": True, "extra_body": {"depth": "standard"}},
+                "credentials": [paid],
             },
             "youcom": {
-                "enable_search": True,
+                "web": {"enabled": True},
                 "credential_strategy": "fill_first",
                 "credentials": [paid, {"api_url": YOU_FREE, **limits}],
             },
-        },
-        "academic_providers": {
-            "valyu": {"enabled": True, "credentials": [paid]},
             "arxiv": {
-                "enabled": True,
+                "academic": {"enabled": True},
                 "credentials": [{"api_url": "https://paper.test/api?tenant=west", **limits}],
             },
             "alphaxiv": {
-                "enabled": True,
+                "fetch": {"enabled": True},
                 "credentials": [paid],
-                "extra_body": {"search": {"difficulty": 5, "published_after": "2020-01-01"}},
+                "academic": {
+                    "enabled": True,
+                    "extra_body": {"difficulty": 5, "published_after": "2020-01-01"},
+                },
             },
-        },
-        "oa_resolvers": {
-            "unpaywall": {"enabled": True, "credentials": [{"contact_email_env": "OA", **limits}]}
-        },
-        "llm_providers": {
+            "unpaywall": {
+                "resolve": {"enabled": True},
+                "credentials": [{"contact_email_env": "OA", **limits}],
+            },
             "main": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "responses",
                 "credentials": [paid],
-            }
+            },
         },
         "fetch_llm": {"providers": [{"provider": "main", "model": "default"}]},
     }
