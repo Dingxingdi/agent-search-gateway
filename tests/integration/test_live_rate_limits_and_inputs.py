@@ -17,52 +17,39 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.input_limits import MAX_PREVIEW_SCAN_BYTES
 from agent_search_gateway.llm.prompts import judge_messages
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
+from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.providers.academic.arxiv import ArxivProvider
-from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
-from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
-from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.agent.antigravity_cli import run_antigravity
-from agent_search_gateway.providers.contracts import AcademicSearchProvider
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.rate_limit import RateGate
+from tests.support.live_config import (
+    build_live_config,
+    chat_settings,
+    direct_adapters,
+    input_limit,
+    live_retry,
+    provider_template,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
     reason="live probes require WEB_SEARCH_RUN_INTEGRATION=1",
 )
-_POLICY = RetryPolicy(1, 0, 0, 60)
 _TIME = re.compile(r"^[A-Z]+ time=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z ")
 _QUERY = "Attention Is All You Need"
 
 
-def _required(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        pytest.skip(f"{name} is not set")
-    return value
-
-
 def _llm_probe_settings() -> tuple[SecretValue, str, str]:
-    if os.environ.get("OPENROUTER_API_KEY"):
-        return (
-            SecretValue(_required("OPENROUTER_API_KEY")),
-            os.environ.get("OPENROUTER_MODEL") or "openrouter/free",
-            os.environ.get("OPENROUTER_BASE_URL") or "https://openrouter.ai/api",
-        )
-    return (
-        SecretValue(_required("OPENAI_API_KEY")),
-        os.environ.get("OPENAI_MODEL") or "gpt-4o-mini",
-        os.environ.get("OPENAI_BASE_URL")
-        or os.environ.get("OPENAI_API_URL")
-        or "https://api.openai.com",
-    )
+    return chat_settings(os.environ, allow_template=True)
+
+
+def _academic_query(provider: str) -> str:
+    # Quote the title and add a phrase from the abstract. Broader results can
+    # include control characters that correctly suppress the response preview.
+    return f'"{_QUERY}" "sequence transduction"' if provider == "arxiv" else _QUERY
 
 
 def _article(cap: int) -> str:
@@ -220,13 +207,24 @@ def _probe(obs: _Observation, secrets: tuple[SecretValue, ...]) -> Iterator[None
 
 @pytest.mark.parametrize("provider", ["openalex", "arxiv", "semantic_scholar", "unpaywall"])
 async def test_live_academic(provider: str) -> None:
-    secrets: tuple[SecretValue, ...] = ()
-    if provider == "openalex":
-        secrets = (SecretValue(_required("OPENALEX_API_KEY")),)
-    elif provider == "unpaywall":
-        secrets = (SecretValue(_required("UNPAYWALL_CONTACT_EMAIL")),)
-    elif provider == "semantic_scholar" and os.environ.get("SEMANTIC_SCHOLAR_API_KEY"):
-        secrets = (SecretValue(_required("SEMANTIC_SCHOLAR_API_KEY")),)
+    # The template offers anonymous S2 access. Keep the opt-in keyed probe when available.
+    credential = None
+    if provider == "semantic_scholar":
+        member_template = provider_template(provider)["credentials"][0]
+        ref = member_template.get("api_key_env", "SEMANTIC_SCHOLAR_API_KEY")
+        if os.environ.get(ref, "").strip():
+            credential = {"api_key_env": ref}
+    config = build_live_config(
+        provider,
+        "resolve" if provider == "unpaywall" else "academic",
+        os.environ,
+        attempts=1,
+        timeout=60,
+        credential=credential,
+    )
+    (native,) = (p for p in config.providers if p.kind == "native")
+    (member,) = native.credentials
+    secrets = tuple(s for s in (member.api_key, member.contact_email) if s is not None)
     auth = {
         "openalex": "bearer",
         "unpaywall": "contact",
@@ -239,48 +237,40 @@ async def test_live_academic(provider: str) -> None:
             limits=httpx.Limits(max_connections=None),
             event_hooks={"request": [obs.request], "response": [obs.response]},
         ) as client:
-            executor = HttpExecutor(
-                client,
-                _POLICY,
-                provider_name=provider,
-                rate_gate=RateGate(ResolvedRatePolicy(min_interval_seconds=3)),
-            )
+            adapters, options = direct_adapters(config, client)
             if provider == "unpaywall":
-                resolution = await UnpaywallResolver(executor, contact_email=secrets[0]).resolve(
-                    "10.1038/nature14539"
+                resolution = await adapters.require_resolver().resolve(
+                    "10.1038/nature14539", effective_options=options
                 )
                 obs.valid = resolution is not None and isinstance(resolution.is_open_access, bool)
             else:
-                adapter: AcademicSearchProvider
-                if provider == "openalex":
-                    adapter = OpenAlexProvider(executor, api_key=secrets[0])
-                elif provider == "arxiv":
-                    adapter = ArxivProvider(executor)
-                else:
-                    adapter = SemanticScholarProvider(
-                        executor, api_key=secrets[0] if secrets else None
-                    )
-                papers = await adapter.search(_QUERY)
+                papers = await adapters.require_academic().search(
+                    _academic_query(provider), effective_options=options
+                )
                 obs.valid = bool(papers) and all(
                     paper.title and paper.source_id for paper in papers
                 )
+                if provider == "arxiv":
+                    obs.valid = obs.valid and any(p.source_id == "1706.03762" for p in papers)
 
 
 async def test_live_llm_large_input() -> None:
     key, model, base = _llm_probe_settings()
-    obs = _Observation("llm_large_input", "bearer", cap=131072)
+    policy = live_retry(attempts=1, timeout=60)
+    obs = _Observation("llm_large_input", "bearer", cap=input_limit("llm_request_body_bytes"))
     with _probe(obs, (key,)):
         async with httpx.AsyncClient(
             limits=httpx.Limits(max_connections=None),
             event_hooks={"request": [obs.request], "response": [obs.response]},
         ) as client:
-            executor = HttpExecutor(client, _POLICY, provider_name="live_llm")
+            executor = HttpExecutor(client, policy, provider_name="live_llm")
             llm = OpenAIChatCompletionsClient(
                 name="live_llm",
                 api_url=base.rstrip("/").removesuffix("/v1"),
                 secret=key,
                 executor=executor,
-                retry_policy=_POLICY,
+                retry_policy=policy,
+                request_body_bytes=obs.cap,
             )
             result = await llm.complete_json(
                 LLMInvocation("live_llm", model), judge_messages(_article(obs.cap))
@@ -310,10 +300,13 @@ def _agent_reply_error(reply: str) -> str | None:
 
 
 async def test_live_agent_large_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    command = shutil.which("agy")
+    agent = provider_template("antigravity")
+    command = shutil.which(agent["command"])
     if command is None:
-        pytest.skip("agy is not installed")
-    obs = _Observation("agent_large_input", "installed_session", cap=98304)
+        pytest.skip("Configured Agent command is not installed")
+    obs = _Observation(
+        "agent_large_input", "installed_session", cap=input_limit("agent_prompt_bytes")
+    )
     proxy_names = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
     pass_env = tuple(
         name for upper in proxy_names for name in (upper, upper.lower()) if name in os.environ
@@ -333,13 +326,14 @@ async def test_live_agent_large_input(monkeypatch: pytest.MonkeyPatch) -> None:
     with _probe(obs, ()):
         monkeypatch.setattr(asyncio, "create_subprocess_exec", observed_spawn)
         reply = await run_antigravity(
-            None,
+            agent["web"].get("model"),
             judge_messages(_article(obs.cap)),
             provider_name="live_agent",
             command=command,
-            timeout_seconds=120,
+            timeout_seconds=min(120, agent["timeout_seconds"]),
+            prompt_max_bytes=obs.cap,
             pass_env=pass_env,
-            quota=CapacityGate(1),
+            quota=CapacityGate(agent["max_concurrency"]),
         )
         error = _agent_reply_error(reply)
         obs.valid = error is None

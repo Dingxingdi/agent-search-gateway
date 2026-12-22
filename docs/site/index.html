@@ -167,6 +167,11 @@ uv tool install .
 
     <section id="provider-options">
       <h2>Provider options</h2>
+      <p>Moving to the unified <code>providers</code> configuration?
+        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-configuration-migration">Migrate each provider and review shared quotas</a>.
+        Omitting <code>interface</code> can add paid calls. With the unified configuration and
+        Parallel Web Search enabled, this example sets an <code>objective</code> for one call.</p>
+      <pre><code>asg search --keywords retrieval --providers &#39;{&quot;parallel&quot;:[{&quot;interface&quot;:&quot;web&quot;,&quot;extra_body&quot;:{&quot;objective&quot;:&quot;Find benchmark reports&quot;}}]}&#39;</code></pre>
       <p><strong>Migrating to v10.0.0.</strong> Omitted request fields can change results and costs.
         <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#migrating-provider-request-options">Review provider settings and restore v9 values</a>
         before restarting the daemon and clients.</p>
@@ -175,9 +180,7 @@ uv tool install .
         and the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-options-migration">11 settings that moved</a>.</p>
       <p><strong>Migrating to v9.0.0.</strong> Upgrade the CLI, daemon and MCP server together.
         Follow the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#unified-search-migration">unified search migration</a>
-        and run <code>asg doctor</code> before restarting. Search can reach every eligible source.
-        This example sets an <code>objective</code> for a single call to Parallel.</p>
-      <pre><code>asg search --keywords retrieval --providers &#39;{&quot;web:parallel&quot;:[{&quot;extra_body&quot;:{&quot;objective&quot;:&quot;Find benchmark reports&quot;}}]}&#39;</code></pre>
+        and run <code>asg doctor</code> before restarting. Search can reach every eligible source.</p>
     </section>
 
     <div class="grid">

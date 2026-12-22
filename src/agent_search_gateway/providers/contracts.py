@@ -83,15 +83,21 @@ class URLFetchProvider(Protocol):
 WebAdapter = KeywordSearchProvider | URLFetchProvider
 
 
+class FetchReservation(Protocol):
+    """A provider-owned ticket. Releasing it after handoff must be safe."""
+
+    async def release(self) -> None: ...
+
+
 class ReservableFetchProvider(URLFetchProvider, Protocol):
-    async def try_reserve_fetch(self) -> CredentialReservation[WebAdapter] | None: ...
+    async def try_reserve_fetch(self) -> FetchReservation | None: ...
 
     async def wait_fetch_available(self, budget: SelectionBudget) -> None: ...
 
     async def fetch_reserved(
         self,
         url: NormalizedURL,
-        first: CredentialReservation[WebAdapter],
+        first: FetchReservation,
         budget: SelectionBudget,
         *,
         effective_options: PreparedOptions | None = None,
@@ -122,6 +128,30 @@ class OAResolverMember(Protocol):
     async def resolve(
         self, doi: str, *, effective_options: PreparedOptions | None = None
     ) -> OAResolution | None: ...
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class NativeAdapters:
+    """Capabilities bound to one HTTP credential and executor."""
+
+    web: WebAdapter | None = None
+    academic: AcademicSearchProvider | None = None
+    resolve: OAResolverMember | None = None
+
+    def require_web(self) -> WebAdapter:
+        if self.web is None:
+            raise TypeError("Missing web adapter")
+        return self.web
+
+    def require_academic(self) -> AcademicSearchProvider:
+        if self.academic is None:
+            raise TypeError("Missing academic adapter")
+        return self.academic
+
+    def require_resolver(self) -> OAResolverMember:
+        if self.resolve is None:
+            raise TypeError("Missing OA resolver")
+        return self.resolve
 
 
 @runtime_checkable
@@ -163,6 +193,10 @@ class ReservableLLMClient(LLMClient, Protocol):
     def prepare_request(
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
     ) -> PreparedInput: ...
+
+    def require_reservation(
+        self, first: FetchReservation
+    ) -> CredentialReservation[PreparedLLMClient]: ...
 
     async def complete_text_reserved(
         self,

@@ -36,7 +36,8 @@ from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
 from tests.support.search_input_cases import FIXTURES, assert_request
 
 _INERT_STAGES = """
-[llm_providers.llm]
+[providers.llm]
+type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
 credentials = [{ api_url = "https://llm.test", api_key_env = "LLM" }]
@@ -104,15 +105,17 @@ async def _send(runtime: Runtime, key: CaseKey, supplied: NativeOptions) -> obje
         [web] = runtime.web_search_providers
         assert isinstance(web, PooledWebProvider)
         search = web
-    selector = f"{family}:{name}"
+    fields: dict[str, object] = {"interface": family}
+    if supplied:
+        fields["extra_body"] = supplied
     request = parse_search_request(
         {
             "keywords": [target],
-            "providers": {selector: [{"extra_body": supplied} if supplied else {}]},
+            "providers": {name: [fields]},
         }
     )
     assert request.providers is not None
-    [entry] = request.providers[selector]
+    [entry] = request.providers[name]
     binding = search.prepare_search(SearchInputs(target, None), entry)
     assert binding is not None and binding.options is not None
     with _check_snapshot(binding.options, supplied, entry.extra_body, search._configured):
@@ -132,7 +135,7 @@ async def _runtime(
         source = build_default_academic_registry().require(name)
         factory = Mock(wraps=source.factory)
         academic.register(replace(source, factory=factory))
-        enabled = "enabled"
+        interface = "academic"
         keyed = source.authentication != "none"
         contact = source.contact != "none"
         kwargs = {"executor", "api_url"}
@@ -144,17 +147,17 @@ async def _runtime(
         adapter = build_default_registry().require(name)
         factory = Mock(wraps=adapter.factory)
         web.register(replace(adapter, factory=factory))
-        enabled = f"enable_{operation}"
+        interface = "web" if operation == "search" else "fetch"
         keyed = adapter.requires_api_key or name == "youcom"
         contact = False
         kwargs = {"name", "http_executor", "api_url"}
         if keyed:
             kwargs.add("secret")
 
-    table = f"{family}_providers.{name}"
-    lines = [_INERT_STAGES, f"[{table}]", f"{enabled} = true"]
+    table = f"providers.{name}"
+    lines = [_INERT_STAGES, f"[{table}]", f"{interface}.enabled = true"]
     for row in pins:
-        lines.append(f"extra_body.{operation}.{'.'.join(row.path)} = {row.toml_value}")
+        lines.append(f"{interface}.extra_body.{'.'.join(row.path)} = {row.toml_value}")
     lines.extend([f"[[{table}.credentials]]", f'api_url = "{case.api_url}"'])
     if keyed:
         lines.append('api_key_env = "KEY"')
@@ -172,13 +175,12 @@ async def _runtime(
         academic_registry=academic,
         oa_resolver_registry=oa,
     )
-    providers = config.academic.providers if family == "academic" else config.web.providers
-    [provider] = providers
+    [provider] = (p for p in config.providers if p.name == name)
     [member] = provider.credentials
     assert member.options == {"api_url": case.api_url}
-    assert provider.options == {}
+    assert list(provider.interfaces) == [interface]
     configured = _fields(pins)
-    assert provider.extra_body == ({operation: configured} if pins else {})
+    assert next(iter(provider.interfaces.values())).extra_body == configured
 
     directory = FIXTURES / "academic" if family == "academic" and name != "valyu" else FIXTURES
     branches = (case,) if case.second_branch is None else (case, case.second_branch)
@@ -204,7 +206,7 @@ async def _runtime(
         assert set(factory.call_args.kwargs) == kwargs
         yield runtime, requests
         assert raw == before
-        assert provider.extra_body == ({operation: configured} if pins else {})
+        assert next(iter(provider.interfaces.values())).extra_body == configured
     finally:
         await runtime.aclose()
 

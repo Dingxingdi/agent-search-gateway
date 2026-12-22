@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon import ForegroundDaemon, _private_workflow
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.models import (
     ErrorResponse,
@@ -20,6 +20,7 @@ from agent_search_gateway.models import (
     URLFetchRequest,
 )
 from agent_search_gateway.observability import SecretValue, configure_debug_logging, log_event
+from agent_search_gateway.orchestrators.search_plan import SearchKey
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import encode_request, parse_response_frame, send_request
 from agent_search_gateway.provider_options import OptionsMap, PreparedOptions
@@ -146,22 +147,14 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
         return SimpleNamespace(api_key=key, contact_email=email)
 
     config = SimpleNamespace(
-        web=SimpleNamespace(
-            providers=(
-                SimpleNamespace(
-                    enable_search=True,
-                    enable_fetch=False,
-                    credentials=(member(), member(first_secret), member()),
-                ),
-            )
+        providers=(
+            SimpleNamespace(active=True, credentials=(member(), member(first_secret), member())),
+            SimpleNamespace(active=True, credentials=(member(), member(second_secret))),
+            SimpleNamespace(active=True, credentials=(member(), member(third_secret))),
+            SimpleNamespace(
+                active=True, credentials=(member(), member(), member(email=fourth_secret))
+            ),
         ),
-        llm=SimpleNamespace(
-            providers=(SimpleNamespace(credentials=(member(), member(second_secret))),)
-        ),
-        academic=SimpleNamespace(
-            providers=(SimpleNamespace(enabled=True, credentials=(member(), member(third_secret))),)
-        ),
-        oa_resolver=SimpleNamespace(credentials=(member(), member(), member(email=fourth_secret))),
     )
     registry = object()
     expected_academic_registry = object()
@@ -234,13 +227,15 @@ async def _option_runtime(
     paths: RuntimePaths, configured: dict[str, object], calls: list[httpx.Request]
 ) -> Runtime:
     raw = _config()
-    raw["web_providers"] = {
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    raw["providers"] = {
+        **providers,
         "tavily": {
-            "enable_search": True,
-            "enable_fetch": True,
+            "web": {"enabled": True, "extra_body": configured},
+            "fetch": {"enabled": True},
             "credentials": [{"api_url": "https://web.test", "api_key_env": "WEB"}],
-            "extra_body": {"search": configured},
-        }
+        },
     }
     config = resolve_config(raw, build_default_registry(), {"WEB": "web", "LLM": "llm"})
 
@@ -266,22 +261,26 @@ async def test_socket_policy_failures_keep_error_precedence_and_release_ids(
     )
     task = asyncio.create_task(daemon.start())
     foreign: OptionsMap = {"PRIVATE_ALIAS": {}}
-    missing = {"web:PRIVATE_ALIAS": (SearchEntry(),)}
+    missing = {"PRIVATE_ALIAS": (SearchEntry(interface="web"),)}
     protected = SearchEntry(extra_body={"query": "PRIVATE_QUERY"})
     failures = (
         (SearchRequest(providers=missing), ErrorCode.EMPTY_QUERY),
         (SearchRequest(("q",), providers=missing), ErrorCode.BAD_REQUEST),
         (
-            SearchRequest(("q",), providers={"web:tavily": (SearchEntry(),), **missing}),
+            SearchRequest(("q",), providers={"tavily": (SearchEntry(interface="web"),), **missing}),
             ErrorCode.BAD_REQUEST,
         ),
-        (SearchRequest(("q",), providers={"web:tavily": (protected,)}), ErrorCode.BAD_REQUEST),
+        (SearchRequest(("q",), providers={"tavily": (protected,)}), ErrorCode.BAD_REQUEST),
         (
-            SearchRequest(("q",), providers={"academic:PRIVATE_ALIAS": (SearchEntry(),)}),
+            SearchRequest(
+                ("q",), providers={"PRIVATE_ALIAS": (SearchEntry(interface="academic"),)}
+            ),
             ErrorCode.BAD_REQUEST,
         ),
         (
-            SearchRequest(question="q", providers={"llm:PRIVATE_ALIAS": (SearchEntry(),)}),
+            SearchRequest(
+                question="q", providers={"PRIVATE_ALIAS": (SearchEntry(interface="web"),)}
+            ),
             ErrorCode.BAD_REQUEST,
         ),
         (URLFetchRequest("invalid", options=foreign), ErrorCode.INVALID_URL),
@@ -359,7 +358,7 @@ async def test_debug_preflight_failure_keeps_private_options_out_of_tracebacks(
             with monkeypatch.context() as patch:
                 patch.setattr(provider, "prepare_options", broken_preflight)
                 response = await send_request(
-                    paths.socket_file, SearchRequest(("query",), providers={"web:tavily": (entry,)})
+                    paths.socket_file, SearchRequest(("query",), providers={"tavily": (entry,)})
                 )
             assert response == ErrorResponse(ErrorCode.PROTOCOL_ERROR, "Internal daemon error")
             assert not calls and not daemon._active_workflows and not daemon._request_ids._active
@@ -374,6 +373,25 @@ async def test_debug_preflight_failure_keeps_private_options_out_of_tracebacks(
     assert "event=workflow_failed" in log
     assert "PRIVATE_NAME" not in log and "PRIVATE_VALUE" not in log
     assert "traceback=" not in log
+
+
+@pytest.mark.parametrize("include_others", [False, True])
+def test_private_defaults_respect_declared_interface_and_claimed_names(
+    include_others: bool,
+) -> None:
+    defaults = OptionPrivacy(search=frozenset({SearchKey("valyu", "academic")}))
+
+    def private(name: str, *entries: SearchEntry) -> bool:
+        return _private_workflow(
+            SearchRequest(("q",), providers={name: entries}, include_others=include_others),
+            defaults,
+        )
+
+    web = SearchEntry(interface="web")
+    assert not private("valyu", web)
+    assert private("valyu", web, SearchEntry())
+    assert private("valyu", SearchEntry(interface="academic"))
+    assert private("other", web) is include_others
 
 
 async def test_failed_plan_hides_model_and_oa_defaults_before_binding(
@@ -404,9 +422,9 @@ async def test_failed_plan_hides_model_and_oa_defaults_before_binding(
     task = asyncio.create_task(daemon.start())
     requests = (
         SearchRequest(question="implicit"),
-        SearchRequest(("q",), providers={"academic:openalex": (SearchEntry(),)}),
-        SearchRequest(question="agent", providers={"local": (SearchEntry(),)}),
-        SearchRequest(question="llm", providers={"llm:secondary": (SearchEntry(),)}),
+        SearchRequest(("q",), providers={"openalex": (SearchEntry(interface="academic"),)}),
+        SearchRequest(question="agent", providers={"antigravity": (SearchEntry(interface="web"),)}),
+        SearchRequest(question="llm", providers={"secondary": (SearchEntry(interface="web"),)}),
         SearchRequest(question="all", providers={"missing": (SearchEntry(),)}, include_others=True),
         SearchRequest(question="late", providers={"missing": (SearchEntry(), SearchEntry("x"))}),
     )

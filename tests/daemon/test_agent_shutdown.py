@@ -62,7 +62,9 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
         active = asyncio.create_task(
             send_request(
                 paths.socket_file,
-                SearchRequest(question="q", providers={"agent:primary": (SearchEntry(),)}),
+                SearchRequest(
+                    question="q", providers={"antigravity": (SearchEntry(interface="web"),)}
+                ),
             )
         )
         try:
@@ -81,7 +83,7 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
                 with pytest.raises(ProtocolFailure, match="ended before newline"):
                     await active
                 await daemon_task
-            gate = runtime.quotas.get_agent("primary")
+            gate = runtime.quotas.get_agent("antigravity")
             assert gate is not None
             assert_clean(state, gate)
             assert close_calls == 1

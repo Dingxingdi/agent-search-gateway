@@ -34,14 +34,12 @@ async def test_doctor_without_enabled_open_websearch_skips_runtime_and_http_clie
     write_valid_config(paths.config_file)
     if web_provider == "open_websearch":
         with paths.config_file.open("a") as target:
-            target.write(
-                "[web_providers.open_websearch]\nenable_search = false\nenable_fetch = false\n"
-            )
+            target.write("[providers.open_websearch]\nweb.enabled = false\nfetch.enabled = false\n")
     elif web_provider == "langsearch":
         with paths.config_file.open("a") as target:
             target.write(
-                "[web_providers.langsearch]\nenable_search = true\nenable_fetch = false\n"
-                "[[web_providers.langsearch.credentials]]\n"
+                "[providers.langsearch]\nweb.enabled = true\nfetch.enabled = false\n"
+                "[[providers.langsearch.credentials]]\n"
                 'api_url = "https://langsearch.example.test"\n'
                 'api_key_env = "TEST_LANGSEARCH"\n'
             )
@@ -67,7 +65,7 @@ async def test_doctor_without_enabled_open_websearch_skips_runtime_and_http_clie
 
     assert report.exit_code == 0
     if web_provider == "langsearch":
-        assert "web_providers.langsearch.credentials[0]: configuration valid" in repr(report)
+        assert "providers.langsearch.credentials[0]: configuration valid" in repr(report)
         assert langsearch_value not in repr(report)
     assert not paths.debug_log_file.exists()
     assert not paths.results_dir.exists()
@@ -84,9 +82,9 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
     write_valid_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            '[agent_providers.local]\nharness = "antigravity"\n'
+            "[providers.antigravity]\n"
             'command = "/missing/agy"\n'
-            "[agent_providers.local.search]\n"
+            "[providers.antigravity.web]\nenabled = true\n"
         )
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -111,7 +109,7 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
     field = "api_" + "key_env"
     with paths.config_file.open("a") as target:
         target.write(
-            '[llm_providers.primary.search]\nmodel = "search"\n'
+            '[providers.primary.web]\nenabled = true\nmodel = "search"\n'
             '[[fetch_llm.providers]]\nprovider = "public_only"\nmodel = "unknown-public-model"\n'
         )
         for stage in ("judge", "safety", "content_clean", "focus_summary"):
@@ -121,11 +119,12 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
             )
         for alias in ("public_only", "stage_only"):
             target.write(
-                f'[llm_providers.{alias}]\nprotocol = "openai"\napi_endpoint = "chat_completions"\n'
+                f'[providers.{alias}]\ntype = "llm"\nprotocol = "openai"\n'
+                'api_endpoint = "chat_completions"\n'
             )
             for index in range(2):
                 target.write(
-                    f"[[llm_providers.{alias}.credentials]]\n"
+                    f"[[providers.{alias}.credentials]]\n"
                     'api_url = "https://not-contacted.example.test"\n'
                     f'{field} = "{alias.upper()}_{index}"\n'
                 )
@@ -152,7 +151,7 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
     messages = [check.message for check in report.checks]
     for alias in ("public_only", "stage_only"):
         for index in range(2):
-            assert f"llm_providers.{alias}.credentials[{index}]: configuration valid" in messages
+            assert f"providers.{alias}.credentials[{index}]: configuration valid" in messages
             assert f"environment variable {alias.upper()}_{index} is set" in messages
     assert all(value not in repr(report) for value in environ.values())
     assert not paths.results_dir.exists() and not paths.debug_log_file.exists()
@@ -169,26 +168,30 @@ async def test_doctor_disabled_and_unreferenced_credentials_stay_local(
         "contact_email_env": "MISSING_CONTACT",
         "api_url": "https://unused.example.test",
     }
-    data["web_providers"] = {
-        "open_websearch": {
-            "enable_search": False,
-            "enable_fetch": False,
-            "credentials": [{"api_url": "https://unused.example.test"}],
-        },
-        "tavily": {"enable_search": False, "credentials": [{"api_key_env": "MISSING_ENV"}]},
-    }
-    data["academic_providers"] = {"openalex": {"enabled": False, "credentials": [dormant]}}
-    data["oa_resolvers"] = {
-        "unpaywall": {
-            "enabled": False,
-            "credentials": [
-                {"contact_email_env": "MISSING_CONTACT", "api_url": "https://unused.example.test"}
-            ],
-        }
-    }
-    llm = data["llm_providers"]
+    llm = data["providers"]
     assert isinstance(llm, dict)
+    llm.update(
+        {
+            "open_websearch": {
+                "web": {"enabled": False},
+                "fetch": {"enabled": False},
+                "credentials": [{"api_url": "https://unused.example.test"}],
+            },
+            "tavily": {"web": {"enabled": False}, "credentials": [{"api_key_env": "MISSING_ENV"}]},
+            "openalex": {"academic": {"enabled": False}, "credentials": [dormant]},
+            "unpaywall": {
+                "resolve": {"enabled": False},
+                "credentials": [
+                    {
+                        "contact_email_env": "MISSING_CONTACT",
+                        "api_url": "https://unused.example.test",
+                    }
+                ],
+            },
+        }
+    )
     llm["unused"] = {
+        "type": "llm",
         "protocol": "openai",
         "api_endpoint": "chat_completions",
         "credentials": [{"api_key_env": "MISSING_ENV"}],

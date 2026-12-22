@@ -1,25 +1,29 @@
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import (
     AgentInvocation,
     LLMInvocation,
     OAResolution,
+    RetryPolicy,
     SearchEntry,
     SearchRequest,
     URLRecord,
     URLStatus,
 )
-from agent_search_gateway.observability import log_event
+from agent_search_gateway.observability import SecretValue, log_event
 from agent_search_gateway.orchestrators import search
 from agent_search_gateway.orchestrators.search_plan import (
     AcademicCall,
@@ -27,16 +31,254 @@ from agent_search_gateway.orchestrators.search_plan import (
     LLMCall,
     SearchKey,
     WebCall,
+    build_catalog,
     prepare_calls,
+    prepare_plan,
 )
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import KeywordSearchHit, PaperSearchHit
-from agent_search_gateway.providers.search_inputs import BoundSearch
+from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
+from agent_search_gateway.providers.contracts import (
+    ChatMessage,
+    KeywordSearchHit,
+    NativeAdapters,
+    PaperSearchHit,
+)
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.search_inputs import BoundSearch, require_terms
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.controlled import ControlledProvider
 from tests.support.fakes import FakeAcademicSearchProvider, FakeKeywordSearchProvider
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm
+
+_PAPER = (
+    "## Paper\nTitle: Generated paper\nAuthors: A\nAbstract: Research\nDOI:\narXiv:\n"
+    "Published:\nUpdated:\nURL: https://a.test/paper\nPDF:\nVenue:\nTopics:\n"
+    "Citations:\nOpen Access: unknown\nOA Status:\nLicense:"
+)
+_WEB = "## Result\nURL: https://a.test/web\nAbstract: Page"
+
+
+@pytest.mark.parametrize("valid_paper", [True, False], ids=["paper", "wrong-format"])
+async def test_generated_academic_uses_its_own_model_and_never_falls_back_to_web(
+    tmp_path: Path, valid_paper: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger=search.__name__)
+    web = LLMInvocation("custom", "pages", {"temperature": 0.5})
+    academic = LLMInvocation("custom", "papers", {"temperature": 0})
+    sent: list[dict[str, object]] = []
+    finished: list[str] = []
+    paper_returned = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        if body["model"] == "pages":
+            await paper_returned.wait()
+            content = _WEB
+        else:
+            paper_returned.set()
+            content = _PAPER if valid_paper else _WEB.replace("/web", "/wrong")
+        finished.append(body["model"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    retry = RetryPolicy(2, 0.01, 0.02, 1.0)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = OpenAIChatCompletionsClient(
+            name="custom",
+            api_url="https://llm.test",
+            secret=SecretValue("test"),
+            executor=HttpExecutor(http, retry, provider_name="custom"),
+            retry_policy=retry,
+        )
+        stages = make_llm_stages(
+            {"custom": pooled_test_llm(client)},
+            judge=web,
+            safety=web,
+            content_clean=web,
+            focus_summary=web,
+        )
+        coordinator = search.SearchOrchestrator(
+            keyword_providers=(),
+            llm_invocations=(web,),
+            academic_llm_invocations=(academic,),
+            llm_protocols={"custom": ("openai", "chat_completions")},
+            stages=stages,
+            store=URLStore(),
+            result_writer=ResultWriter(tmp_path),
+        )
+        async with asyncio.timeout(3):
+            path = await coordinator.search(SearchRequest(question="topic"), request_id="bb000001")
+
+    assert finished == ["papers", "pages"]
+    outcomes = {event["interface"]: event for event in _terminal_events(caplog)}
+    assert outcomes["web"]["outcome"] == "success"
+    if valid_paper:
+        assert outcomes["academic"]["outcome"] == "success"
+    else:
+        assert outcomes["academic"]["outcome"] == "failure"
+        assert outcomes["academic"]["reason"] == "invalid_markdown"
+    assert [(body["model"], body["temperature"]) for body in sent] == [
+        ("pages", 0.5),
+        ("papers", 0),
+    ]
+    for body, heading in zip(sent, ("## Result", "## Paper"), strict=True):
+        system, user = cast(list[dict[str, str]], body["messages"])
+        assert heading in system["content"]
+        assert user == {"role": "user", "content": "topic"}
+    rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    assert rows[0] == {"type": "web", "url": "https://a.test/web", "abstract": "Page"}
+    if valid_paper:
+        assert len(rows) == 2 and rows[1]["type"] == "paper"
+        assert rows[1]["sources"] == ["llm:custom"]
+    else:
+        assert len(rows) == 1
+
+
+def test_missing_inputs_precede_selection_and_options() -> None:
+    with pytest.raises(InputFailure) as exc:
+        prepare_calls(SearchRequest(providers={"unknown": (SearchEntry(),)}))
+    assert exc.value.code == ErrorCode.EMPTY_QUERY
+
+
+def test_generated_defaults_and_overrides_are_isolated_in_declaration_order() -> None:
+    web = LLMInvocation("custom", "web-model", {"nested": {"keep": "page", "replace": [1, 2]}})
+    academic = LLMInvocation("custom", "paper-model", {"nested": {"keep": "paper", "replace": [3]}})
+    catalog = build_catalog(
+        provider_order=("agent", "native", "custom"),
+        web_providers=(FakeKeywordSearchProvider("native", []),),
+        llm_invocations=(web,),
+        academic_llm_invocations=(academic,),
+        llm_protocols={"custom": ("openai", "responses")},
+        agent_invocations=(AgentInvocation("agent", "agent-web"),),
+        academic_agent_invocations=(AgentInvocation("agent", "agent-paper"),),
+    )
+    override: dict[str, object] = {"nested": {"replace": [False, 0, None]}}
+    request = SearchRequest(
+        question="Q",
+        keywords=("K",),
+        providers={
+            "custom": (SearchEntry(model="local", extra_body=override), SearchEntry()),
+            "agent": (SearchEntry(model="one", interface="academic"), SearchEntry()),
+        },
+        include_others=True,
+    )
+    calls = prepare_plan(request, catalog).require_calls()
+    assert [(call.key.provider, call.key.interface, call.ordinal) for call in calls] == [
+        ("agent", "academic", 0),
+        ("agent", "web", 1),
+        ("agent", "academic", 1),
+        ("native", "web", 0),
+        ("custom", "web", 0),
+        ("custom", "academic", 0),
+        ("custom", "web", 1),
+        ("custom", "academic", 1),
+    ]
+    agents = [call.invocation.model for call in calls if isinstance(call, AgentCall)]
+    assert agents == ["one", "agent-web", "agent-paper"]
+    llms = [call.invocation for call in calls if isinstance(call, LLMCall)]
+    assert [item.model for item in llms] == ["local", "local", "web-model", "paper-model"]
+    for item, label in zip(llms[:2], ("page", "paper"), strict=True):
+        assert item.extra_body == {"nested": {"keep": label, "replace": [False, 0, None]}}
+    cast(dict[str, object], llms[0].extra_body["nested"]).clear()
+    assert llms[1].extra_body == {"nested": {"keep": "paper", "replace": [False, 0, None]}}
+    assert override == {"nested": {"replace": [False, 0, None]}}
+    assert [item.extra_body for item in llms[2:]] == [web.extra_body, academic.extra_body]
+    assert web.extra_body == {"nested": {"keep": "page", "replace": [1, 2]}}
+    fresh = prepare_plan(SearchRequest(question="next"), catalog).require_calls()
+    assert [call.invocation.extra_body for call in fresh if isinstance(call, LLMCall)] == [
+        web.extra_body,
+        academic.extra_body,
+    ]
+
+
+async def test_agent_dispatch_and_preflight_share_question_only_inputs(tmp_path: Path) -> None:
+    calls: list[tuple[str | None, Sequence[ChatMessage]]] = []
+
+    async def run(model: str | None, messages: Sequence[ChatMessage]) -> str:
+        calls.append((model, messages))
+        return _PAPER if model == "papers" else _WEB
+
+    fallback = LLMInvocation("custom", "fetch")
+    stages = make_llm_stages(
+        {},
+        judge=fallback,
+        safety=fallback,
+        content_clean=fallback,
+        focus_summary=fallback,
+        agent_runners={"antigravity": run},
+    )
+    coordinator = search.SearchOrchestrator(
+        keyword_providers=(),
+        agent_invocations=(AgentInvocation("antigravity", "pages"),),
+        academic_agent_invocations=(AgentInvocation("antigravity", "papers"),),
+        llm_invocations=(LLMInvocation("custom", "pages"),),
+        academic_llm_invocations=(LLMInvocation("custom", "papers"),),
+        llm_protocols={"custom": ("openai", "responses")},
+        stages=stages,
+        store=URLStore(),
+        result_writer=ResultWriter(tmp_path),
+    )
+    with pytest.raises(ExecutionFailure) as skipped:
+        await coordinator.search(SearchRequest(keywords=("terms",)), request_id="aa000001")
+    assert skipped.value.code == ErrorCode.NO_SEARCH_PROVIDERS
+    for name, invalid in (
+        ("antigravity", SearchEntry(model="--flag")),
+        ("antigravity", SearchEntry(interface="academic", extra_body={})),
+        ("custom", SearchEntry(interface="academic", extra_body={"input": "protected"})),
+    ):
+        request = SearchRequest(keywords=("terms",), providers={name: (SearchEntry(), invalid)})
+        with pytest.raises(InputFailure) as exc:
+            await coordinator.search(request, request_id="aa000002")
+        assert exc.value.code == ErrorCode.BAD_REQUEST
+    assert not calls and not list(tmp_path.iterdir())
+
+    request = SearchRequest(question="topic", providers={"antigravity": (SearchEntry(),)})
+    path = await coordinator.search(request, request_id="aa000003")
+    assert [model for model, _ in calls] == ["pages", "papers"]
+    assert "## Result" in calls[0][1][0]["content"]
+    assert "## Paper" in calls[1][1][0]["content"]
+    web, paper = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    assert web["type"] == "web"
+    assert paper["type"] == "paper" and paper["sources"] == ["agent:antigravity"]
+
+
+async def test_ineligible_academic_override_blocks_every_dispatch(tmp_path: Path) -> None:
+    # Only the Web sibling can accept this field. Academic also requires missing terms.
+    web = FakeKeywordSearchProvider("dual", [])
+    academic = FakeAcademicSearchProvider("dual", [])
+    adapters = NativeAdapters(web=web, academic=academic)
+    pool = CredentialPool("native", "dual", [CredentialMember(adapters, None) for _ in range(2)])
+    pages = PooledWebProvider(pool, policies={"search": OperationPolicy()})
+    papers = PooledAcademicProvider(
+        pool,
+        policies={"search": OperationPolicy(protected=(("web_only",),))},
+        bind_search=require_terms,
+    )
+    stages = Mock(spec=LLMStages)
+    coordinator = search.SearchOrchestrator(
+        provider_order=("agent", "custom", "dual"),
+        keyword_providers=(pages,),
+        academic_providers=(papers,),
+        agent_invocations=(AgentInvocation("agent"),),
+        llm_invocations=(LLMInvocation("custom", "model"),),
+        llm_protocols={"custom": ("openai", "responses")},
+        stages=stages,
+        store=URLStore(),
+        result_writer=ResultWriter(tmp_path),
+    )
+    request = SearchRequest(
+        question="topic",
+        providers={"dual": (SearchEntry(), SearchEntry(extra_body={"web_only": False}))},
+        include_others=True,
+    )
+    with pytest.raises(InputFailure) as exc:
+        await coordinator.search(request, request_id="aa000004")
+    assert exc.value.code == ErrorCode.BAD_REQUEST
+    assert pool._cursor == 0 and not web.calls and not academic.calls
+    assert not stages.mock_calls and not list(tmp_path.iterdir())
 
 
 @pytest.fixture
@@ -69,8 +311,8 @@ async def test_invalid_web_batch_cannot_admit_an_earlier_valid_body(
     broken = FakeKeywordSearchProvider("a", [first, cast(KeywordSearchHit, object()), second])
     healthy = FakeKeywordSearchProvider("b", [second])
     binding = BoundSearch("query", None)
-    bad = WebCall(SearchKey("web", "a"), 3, broken, binding)
-    good = WebCall(SearchKey("web", "b"), 0, healthy, binding)
+    bad = WebCall(SearchKey("a", "web"), 3, broken, binding)
+    good = WebCall(SearchKey("b", "web"), 0, healthy, binding)
 
     assert callable(getattr(orchestrator, "_run_call", None))
     failed = await orchestrator._run_call(bad)
@@ -99,7 +341,7 @@ async def test_academic_batch_preserves_paper_fields_and_prepared_binding(
     paper = PaperSearchHit("db", "id", "private title", doi="10.1234/id", url="https://a.test/")
     provider = FakeAcademicSearchProvider("db", [paper])
     options = PreparedOptions({"size": 3}, private=True)
-    call = AcademicCall(SearchKey("academic", "db"), 2, provider, BoundSearch("terms", options))
+    call = AcademicCall(SearchKey("db", "academic"), 2, provider, BoundSearch("terms", options))
     batch = await orchestrator._run_call(call)
     assert batch == search.PaperBatch(call.key, 2, (paper,))
     assert "private title" not in repr(batch)
@@ -139,7 +381,7 @@ async def test_academic_rejects_invalid_results(
 ) -> None:
     provider = Mock(search=AsyncMock(return_value=result))
     provider.name = "db"
-    call = AcademicCall(SearchKey("academic", "db"), 0, provider, BoundSearch("q", None))
+    call = AcademicCall(SearchKey("db", "academic"), 0, provider, BoundSearch("q", None))
     failed = await orchestrator._run_call(call)
     assert failed == search.CallFailure(call.key, 0, "execution_failure")
 
@@ -191,13 +433,11 @@ async def test_provider_failure_is_local_but_staging_defects_and_cancellation_pr
 
 
 _MODELS: list[LLMCall | AgentCall] = [
-    LLMCall(
-        SearchKey("llm", "shared"), 4, LLMInvocation("shared", "secret", model_supplied=True), "q"
-    ),
+    LLMCall(SearchKey("llm", "web"), 4, LLMInvocation("llm", "secret", model_supplied=True), "q"),
     AgentCall(
-        SearchKey("agent", "shared"),
+        SearchKey("agent", "web"),
         4,
-        AgentInvocation("shared", "secret", model_supplied=True),
+        AgentInvocation("agent", "secret", model_supplied=True),
         "q",
     ),
 ]
@@ -214,7 +454,9 @@ async def test_model_results_are_bodyless_web_hits_without_api_redirect_rewritin
     caplog.set_level("DEBUG", logger=search.__name__)
     doi = "https://doi.org/10.1234/id"
     wrapper = "https://google.com/goto?url=https%3A%2F%2Fa.test%2F"
-    generate = getattr(stages, f"{call.key.family}_search_markdown")
+    generate = (
+        stages.llm_search_markdown if isinstance(call, LLMCall) else stages.agent_search_markdown
+    )
     generate.return_value = (
         f"## Result\nURL: {doi}\nAbstract: A\n## Result\nURL: {wrapper}\nAbstract: B"
     )
@@ -226,7 +468,7 @@ async def test_model_results_are_bodyless_web_hits_without_api_redirect_rewritin
         (wrapper, "B", "", ""),
     ]
     assert store.get(normalize_url(doi)) is store.get(normalize_url(wrapper)) is None
-    generate.assert_awaited_once_with(call.invocation, "q")
+    generate.assert_awaited_once_with(call.invocation, "q", "web")
     assert len(stages.mock_calls) == 1
     assert "secret" not in repr([vars(record) for record in caplog.records])
 
@@ -235,7 +477,9 @@ async def test_model_results_are_bodyless_web_hits_without_api_redirect_rewritin
 async def test_model_empty_success_and_malformed_batches_are_distinct(
     orchestrator: search.SearchOrchestrator, stages: Mock, call: LLMCall | AgentCall
 ) -> None:
-    generate = getattr(stages, f"{call.key.family}_search_markdown")
+    generate = (
+        stages.llm_search_markdown if isinstance(call, LLMCall) else stages.agent_search_markdown
+    )
     generate.return_value = "## Result\nURL: https://a.test/\nAbstract: "
     assert await orchestrator._run_call(call) == search.WebBatch(call.key, 4, ())
     invalid = search.CallFailure(call.key, 4, "invalid_markdown")
@@ -253,7 +497,9 @@ async def test_model_failure_only_retains_safe_reason_and_diagnostics(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("DEBUG", logger=search.__name__)
-    generate = getattr(stages, f"{call.key.family}_search_markdown")
+    generate = (
+        stages.llm_search_markdown if isinstance(call, LLMCall) else stages.agent_search_markdown
+    )
     generate.side_effect = ExecutionFailure(
         ErrorCode.LLM_STAGE_FAILED,
         "secret",
@@ -303,11 +549,11 @@ async def test_late_unique_source_blocks_publication_until_settled(
     async def academic(query: str) -> list[PaperSearchHit]:
         return await empty.run([])
 
-    async def llm(invocation: LLMInvocation, question: str) -> str:
+    async def llm(invocation: LLMInvocation, question: str, interface: str) -> str:
         await failed.run(None)
         raise ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "private", reason="timeout")
 
-    async def agent(invocation: AgentInvocation, question: str) -> str:
+    async def agent(invocation: AgentInvocation, question: str, interface: str) -> str:
         return await fast.run("## Result\nURL: https://fast.test/\nAbstract: fast")
 
     stages.llm_search_markdown.side_effect = llm
@@ -316,8 +562,8 @@ async def test_late_unique_source_blocks_publication_until_settled(
     native.name = papers.name = "shared"
     binding = BoundSearch("q", None)
     calls = (
-        WebCall(SearchKey("web", "shared"), 0, native, binding),
-        AcademicCall(SearchKey("academic", "shared"), 1, papers, binding),
+        WebCall(SearchKey("shared", "web"), 0, native, binding),
+        AcademicCall(SearchKey("shared", "academic"), 1, papers, binding),
         *_MODELS,
     )
     async with asyncio.timeout(3):
@@ -333,10 +579,10 @@ async def test_late_unique_source_blocks_publication_until_settled(
         slow.release.set()
         batches = await pending
 
-    assert [(batch.key.family, batch.ordinal) for batch in batches] == [
-        ("web", 0),
-        ("academic", 1),
-        ("agent", 4),
+    assert [(batch.key.provider, batch.key.interface, batch.ordinal) for batch in batches] == [
+        ("shared", "web", 0),
+        ("shared", "academic", 1),
+        ("agent", "web", 4),
     ]
     assert [[hit.url for hit in batch.hits] for batch in batches] == [
         [late.url],
@@ -344,13 +590,19 @@ async def test_late_unique_source_blocks_publication_until_settled(
         ["https://fast.test/"],
     ]
     assert [
-        (event["family"], event["alias"], event["ordinal"], event["outcome"], event.get("reason"))
+        (
+            event["provider"],
+            event["interface"],
+            event["ordinal"],
+            event["outcome"],
+            event.get("reason"),
+        )
         for event in _terminal_events(caplog)
     ] == [
-        ("agent", "shared", 4, "success", None),
-        ("academic", "shared", 1, "empty", None),
-        ("llm", "shared", 4, "failure", "timeout"),
-        ("web", "shared", 0, "success", None),
+        ("agent", "web", 4, "success", None),
+        ("shared", "academic", 1, "empty", None),
+        ("llm", "web", 4, "failure", "timeout"),
+        ("shared", "web", 0, "success", None),
     ]
     assert "secret" not in repr([vars(record) for record in caplog.records])
 
@@ -373,7 +625,7 @@ async def test_only_eligible_batches_count_as_completed(
     assert not stages.mock_calls
 
     empty = FakeKeywordSearchProvider("empty", [])
-    key = SearchKey("web", "empty")
+    key = SearchKey("empty", "web")
     batches = await orchestrator._collect_calls(
         (WebCall(key, 0, empty, BoundSearch("q", None)), *calls)
     )
@@ -395,7 +647,7 @@ async def test_collector_drains_once_and_preserves_original_exit(
     cleanup = ControlledProvider()
     cleaned = asyncio.Event()
 
-    async def agent(invocation: AgentInvocation, question: str) -> str:
+    async def agent(invocation: AgentInvocation, question: str, interface: str) -> str:
         running.set()
         try:
             await asyncio.Event().wait()
@@ -428,7 +680,7 @@ async def test_collector_drains_once_and_preserves_original_exit(
                 await owner
     assert cleaned.is_set()
     assert cleanup.calls == 1
-    assert [(event["family"], event["outcome"]) for event in _terminal_events(caplog)] == [
+    assert [(event["provider"], event["outcome"]) for event in _terminal_events(caplog)] == [
         ("llm", "failure" if defect else "success"),
         ("agent", "cancelled"),
     ]
@@ -483,7 +735,7 @@ async def test_partial_scheduling_failure_drains_even_unstarted_calls(
         await orchestrator._collect_calls(_MODELS)
     assert not stages.mock_calls
     (event,) = _terminal_events(caplog)
-    assert (event["family"], event["ordinal"], event["outcome"]) == ("llm", 4, "cancelled")
+    assert (event["provider"], event["ordinal"], event["outcome"]) == ("llm", 4, "cancelled")
 
 
 async def test_invocation_identity_overrides_nested_fields_and_resets(
@@ -497,14 +749,16 @@ async def test_invocation_identity_overrides_nested_fields_and_resets(
             logger,
             logging.DEBUG,
             "attempt",
-            family="spoof",
-            alias="secret",
+            interface="spoof",
+            provider="secret",
             ordinal=999,
             branch="web",
             attempt=2,
         )
 
-    async def model(invocation: LLMInvocation | AgentInvocation, question: str) -> str:
+    async def model(
+        invocation: LLMInvocation | AgentInvocation, question: str, interface: str
+    ) -> str:
         await asyncio.create_task(nested())
         return "## Result\nURL: https://ok.test/\nAbstract: ok"
 
@@ -514,8 +768,8 @@ async def test_invocation_identity_overrides_nested_fields_and_resets(
     log_event(logger, logging.DEBUG, "followup")
     fields = [vars(record)["gateway_fields"] for record in caplog.records]
     assert fields.pop() == {}
-    assert {entry["family"] for entry in fields} == {"llm", "agent"}
-    assert all((entry["alias"], entry["ordinal"]) == ("shared", 4) for entry in fields)
+    assert {entry["provider"] for entry in fields} == {"llm", "agent"}
+    assert all((entry["interface"], entry["ordinal"]) == ("web", 4) for entry in fields)
     attempts = [entry for entry in fields if "attempt" in entry]
     assert [(entry["branch"], entry["attempt"]) for entry in attempts] == [
         ("web", 2),
@@ -608,16 +862,22 @@ async def test_input_incompatible_calls_have_private_safe_diagnostics(
     web = FakeKeywordSearchProvider("eligible", [])
     coordinator = search.SearchOrchestrator(
         keyword_providers=(web,),
-        llm_invocations=(LLMInvocation("shared", "default"),),
-        llm_protocols={"shared": ("openai", "responses")},
-        agent_invocations=(AgentInvocation("shared", "default"),),
+        llm_invocations=(LLMInvocation("llm", "default"),),
+        llm_protocols={"llm": ("openai", "responses")},
+        agent_invocations=(AgentInvocation("agent", "default"),),
         stages=stages,
         store=store,
         result_writer=writer,
     )
     request = SearchRequest(
         keywords=("private-term",),
-        providers={"shared": (SearchEntry(), SearchEntry(model="private-model"))},
+        providers={
+            name: (
+                SearchEntry(interface="web"),
+                SearchEntry(model="private-model", interface="web"),
+            )
+            for name in ("llm", "agent")
+        },
         include_others=not all_skipped,
     )
 
@@ -638,8 +898,8 @@ async def test_input_incompatible_calls_have_private_safe_diagnostics(
         if getattr(record, "gateway_event", None) == "search_call_skipped"
     ]
     assert skipped == [
-        {"family": family, "alias": "shared", "ordinal": index, "reason": "input_incompatible"}
-        for family in ("llm", "agent")
+        {"provider": provider, "interface": "web", "ordinal": index, "reason": "input_incompatible"}
+        for provider in ("llm", "agent")
         for index in (0, 1)
     ]
     assert not stages.mock_calls

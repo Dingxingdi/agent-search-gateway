@@ -105,16 +105,14 @@ async def test_live_valyu_drivers_target_disjoint_search_namespaces(
     build.assert_awaited_once()
     assert build.await_args is not None
     config = build.await_args.args[0]
-    assert [p.name for p in config.web.providers] == (["valyu"] if family == "web" else [])
-    assert [p.name for p in config.academic.providers] == (
-        ["valyu"] if family == "academic" else []
-    )
-    assert not config.llm.search_invocations and not config.agent.search_invocations
+    native, postprocessor = config.providers
+    assert native.name == "valyu" and set(native.interfaces) == {family}
+    assert postprocessor.kind == "llm" and not postprocessor.interfaces
     command.assert_awaited_once()
     assert command.await_args is not None
     args = command.await_args.args[0]
     assert args.command == "search" and args.keywords == [query]
-    assert json.loads(args.providers) == {f"{family}:valyu": [{}]}
+    assert json.loads(args.providers) == {"valyu": [{"interface": family}]}
     assert args.question is args.include_others is None
     _, body = _SEARCH["valyu"]
     assert isinstance(body, dict)
@@ -172,7 +170,7 @@ async def test_verified_contract_through_private_cli(
         else:
             family = "academic" if label == "L7" else "web"
             assert args.command == "search" and args.include_others is None
-            assert json.loads(args.providers) == {f"{family}:{provider}": [{}]}
+            assert json.loads(args.providers) == {provider: [{"interface": family}]}
             assert args.question is None and len(args.keywords) == 1
             route, expected = _SEARCH[provider]
             assert isinstance(expected, dict)

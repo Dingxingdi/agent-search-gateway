@@ -17,8 +17,8 @@ import httpx
 
 from agent_search_gateway.config import ResolvedConfig, resolve_config
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import SuccessResponse, URLStatus
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.models import ErrorResponse, SuccessResponse, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import parse_response_frame
 from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
@@ -43,7 +43,8 @@ from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.alphaxiv import read_call, tool_response
-from tests.support.controlled import ControlledProvider
+from tests.support.controlled import ControlledProvider, ManualClock
+from tests.support.unified_quotas import MIGRATION_ENV
 
 QUESTION = "Which studies evaluate sampling methods for graphs?"
 PAPER = "https://example.org/paper"
@@ -61,8 +62,8 @@ PAPER_ROW = (
     b'"sources":["openalex","core"]}\n'
 )
 UNION = A + B + C + D + PAPER_ROW
-CALLS = ("first", "late", "openalex", "core", "small", "large", "helper")
-LATE_LAST = ("first", "openalex", "core", "small", "large", "helper", "late")
+CALLS = ("first", "late", "openalex", "core", "small", "large", "antigravity")
+LATE_LAST = ("first", "openalex", "core", "small", "large", "antigravity", "late")
 
 
 async def cli(home: Path, executable: str, *args: str, error: bool = False) -> str:
@@ -88,7 +89,13 @@ async def cli(home: Path, executable: str, *args: str, error: bool = False) -> s
     return out[:-1].decode()
 
 
-async def frame(paths: RuntimePaths, command: str, fields: dict[str, object]) -> str:
+async def frame(
+    paths: RuntimePaths,
+    command: str,
+    fields: dict[str, object],
+    *,
+    error: ErrorCode | None = None,
+) -> str:
     reader, writer = await asyncio.open_unix_connection(paths.socket_file)
     try:
         writer.write(json.dumps({"type": command, **fields}).encode() + b"\n")
@@ -96,6 +103,9 @@ async def frame(paths: RuntimePaths, command: str, fields: dict[str, object]) ->
         line = await reader.readline()
         assert line.endswith(b"\n")
         response = parse_response_frame(line[:-1])
+        if error is not None:
+            assert isinstance(response, ErrorResponse) and response.error is error, response
+            return response.message
         assert isinstance(response, SuccessResponse), response
         return response.text
     finally:
@@ -129,50 +139,52 @@ def _config(command: Path, slots: int) -> dict[str, object]:
         ]
 
     return {
-        "web_providers": {
-            "first": {"enable_search": True, "enable_fetch": False, "credentials": member()},
-            "late": {"enable_search": True, "enable_fetch": False, "credentials": member()},
+        "providers": {
+            "first": {
+                "web": {"enabled": True},
+                "fetch": {"enabled": False},
+                "credentials": member(),
+            },
+            "late": {
+                "web": {"enabled": True},
+                "fetch": {"enabled": False},
+                "credentials": member(),
+            },
             "jina": {
-                "enable_search": False,
-                "enable_fetch": True,
+                "web": {"enabled": False},
+                "fetch": {"enabled": True},
                 "credentials": member(api_url="https://fetch.test"),
             },
-        },
-        "academic_providers": {
-            name: {
-                "enabled": True,
-                "credentials": member(api_url=f"https://{name}.test", api_key_env="KEY"),
-            }
-            for name in ("openalex", "core")
-        },
-        "oa_resolvers": {
+            **{
+                name: {
+                    "academic": {"enabled": True},
+                    "credentials": member(api_url=f"https://{name}.test", api_key_env=name.upper()),
+                }
+                for name in ("openalex", "core")
+            },
             "unpaywall": {
-                "enabled": True,
+                "resolve": {"enabled": True},
                 "credentials": member(api_url="https://oa.test", contact_email_env="CONTACT"),
-            }
-        },
-        "llm_providers": {
+            },
             "main": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
                 "credentials": member(
                     api_url="https://main.test", api_key_env="KEY", max_concurrency=slots
                 ),
-                "search": {"model": "configured-default"},
-            }
+                "web": {"enabled": True, "model": "configured-default"},
+            },
+            "antigravity": {
+                "command": str(command),
+                "max_concurrency": 1,
+                "timeout_seconds": 20,
+                "web": {"enabled": True, "model": "assistant"},
+            },
         },
         "fetch_llm": {
             stage: {"providers": [{"provider": "main", "model": stage}]}
             for stage in ("judge", "safety", "content_clean", "focus_summary")
-        },
-        "agent_providers": {
-            "helper": {
-                "harness": "antigravity",
-                "command": str(command),
-                "max_concurrency": 1,
-                "timeout_seconds": 20,
-                "search": {"model": "assistant"},
-            }
         },
         "retry": {"max_attempts": 1},
     }
@@ -195,7 +207,7 @@ class _Events(logging.Handler):
         event = getattr(record, "gateway_event", None)
         fields = getattr(record, "gateway_fields", {})
         if event == "search_call_finished":
-            name = fields["alias"]
+            name = fields["provider"]
             if name == "main":
                 name = ("small", "large")[fields["ordinal"]]
             self.finished.append((name, fields["outcome"]))
@@ -204,8 +216,8 @@ class _Events(logging.Handler):
             self.counts[event][fields["provider"]] += 1
         elif event == "quota_waiting" and fields["provider"] == "main":
             self.waiting.set()
-        elif event == "provider_started" and "family" in fields:
-            self.branches[(fields["family"], fields["alias"], fields["ordinal"])] += 1
+        elif event == "provider_started" and "interface" in fields:
+            self.branches[(fields["interface"], fields["provider"], fields["ordinal"])] += 1
 
 
 class Scenario:
@@ -218,7 +230,9 @@ class Scenario:
         self.home = home
         self.paths = RuntimePaths.from_home(home)
         self.runtime: Runtime
-        providers = {"llm:main": [{"model": "small"}, {"model": "large"}]}
+        providers = {
+            "main": [{"interface": "web", "model": "small"}, {"interface": "web", "model": "large"}]
+        }
         self.request: dict[str, object] = {
             "keywords": ["graph", "sampling"],
             "question": QUESTION,
@@ -248,7 +262,7 @@ class Scenario:
     async def agent(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             self.agent_argv.append(json.loads(await reader.readline()))
-            await self.calls["helper"].run(None)
+            await self.calls["antigravity"].run(None)
             writer.write(b"1")
             await writer.drain()
         finally:
@@ -387,20 +401,20 @@ class Scenario:
         return request.result()
 
     def check_attempts(self, selected: tuple[str, ...]) -> None:
-        assert Counter(self.attempts) == Counter(n for n in selected if n != "helper")
-        branches = [("llm", "main", 0), ("llm", "main", 1)]
-        if "helper" in selected:
+        assert Counter(self.attempts) == Counter(n for n in selected if n != "antigravity")
+        branches = [("web", "main", 0), ("web", "main", 1)]
+        if "antigravity" in selected:
             branches.extend(
                 [
                     ("web", "first", 0),
                     ("web", "late", 0),
                     ("academic", "openalex", 0),
                     ("academic", "core", 0),
-                    ("agent", "helper", 0),
+                    ("web", "antigravity", 0),
                 ]
             )
         assert self.events.branches == Counter(branches)
-        if "helper" not in selected:
+        if "antigravity" not in selected:
             assert not self.agent_argv
             return
         (argv,) = self.agent_argv
@@ -413,7 +427,7 @@ class Scenario:
         expected = Counter(main=2)
         if "openalex" in self.selected:
             assert self.lookups == ["/10.1000/shared"]
-            expected.update(first=1, late=1, openalex=1, core=1, helper=1, unpaywall=1)
+            expected.update(first=1, late=1, openalex=1, core=1, antigravity=1, unpaywall=1)
         else:
             assert not self.lookups
         if fetched:
@@ -423,7 +437,7 @@ class Scenario:
         assert self.retrievals == ([PAPER] if fetched and not self.with_body else [])
         assert self.events.counts["quota_acquired"] == expected
         assert self.events.counts["quota_released"] == expected
-        del expected["helper"]
+        del expected["antigravity"]
         assert self.events.counts["rate_gate_acquired"] == expected
 
     def check_result(self, result: str, expected: bytes, *, mcp: bool = False) -> None:
@@ -531,7 +545,12 @@ def _settings(home: Path, socket: Path, slots: int) -> tuple[ResolvedConfig, Pro
     config = resolve_config(
         _config(command, slots),
         registry,
-        {"KEY": "offline", "CONTACT": "test@example.org"},
+        {
+            "KEY": "offline",
+            "OPENALEX": "offline-openalex",
+            "CORE": "offline-core",
+            "CONTACT": "test@example.org",
+        },
         academic_registry=build_default_academic_registry(),
         oa_resolver_registry=build_default_oa_resolver_registry(),
     )
@@ -604,20 +623,21 @@ async def extension_gateway(
         for member in ("east", "west")
     ]
     settings: dict[str, object] = {
-        "web_providers": {
+        "providers": {
             "ochre": {
-                "enable_search": True,
+                "web": {
+                    "enabled": True,
+                    "extra_body": {"mode": "flexible", "filters": {"region": "all"}},
+                },
                 "credentials": credentials,
-                "extra_body": {"search": {"mode": "flexible", "filters": {"region": "all"}}},
             },
-            "first": {"enable_search": True, "credentials": [{}]},
-        },
-        "llm_providers": {
+            "first": {"web": {"enabled": True}, "credentials": [{}]},
             "main": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://main.test", "api_key_env": "KEY"}],
-            }
+            },
         },
         "fetch_llm": {
             stage: {"providers": [{"provider": "main", "model": stage}]}
@@ -634,8 +654,9 @@ async def model_gateway(
     home: Path, command: Path, upstream: Callable[[httpx.Request], httpx.Response]
 ) -> AsyncIterator[Runtime]:
     settings = _config(command, 2)
-    for group in ("web_providers", "academic_providers", "oa_resolvers"):
-        del settings[group]
+    providers = settings["providers"]
+    assert isinstance(providers, dict)
+    settings["providers"] = {name: providers[name] for name in ("main", "antigravity")}
     settings["retry"] = {"max_attempts": 2, "base_delay_seconds": 0.001}
     async with _registered_gateway(home, settings, build_default_registry(), upstream) as runtime:
         yield runtime
@@ -648,13 +669,18 @@ async def _registered_gateway(
     registry: ProviderRegistry,
     upstream: Callable[[httpx.Request], httpx.Response]
     | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
+    *,
+    environment: dict[str, str] | None = None,
 ) -> AsyncIterator[Runtime]:
     paths = RuntimePaths.from_home(home)
-    academic = build_default_academic_registry() if "academic_providers" in settings else None
-    resolvers = build_default_oa_resolver_registry() if "oa_resolvers" in settings else None
-    environment = {"KEY": "private-credential"}
-    if resolvers is not None:
-        environment["CONTACT"] = "test@example.org"
+    academic = build_default_academic_registry()
+    resolvers = build_default_oa_resolver_registry()
+    environment = environment or {
+        "KEY": "private-credential",
+        "CONTACT": "test@example.org",
+        "ALPHAXIV": "offline-alphaxiv",
+        "EPOCHAL": "offline-epochal",
+    }
     config = resolve_config(
         settings,
         registry,
@@ -673,6 +699,91 @@ async def _registered_gateway(
         ),
     )
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
+        yield runtime
+
+
+class InterfaceTraffic:
+    """Record actual HTTP sends and process launches separately from logical calls."""
+
+    def __init__(self, home: Path, clock: ManualClock) -> None:
+        self.clock = clock
+        self.http: list[tuple[str, str]] = []
+        self.launches = home / "launches"
+        self.launches.touch()
+        self.command = write_fake_cli(
+            home,
+            f"""
+            prompt = sys.argv[2]
+            paper = "## Paper" in prompt
+            assert paper != ("## Result" in prompt)
+            with Path({str(self.launches)!r}).open("a") as log:
+                print("academic" if paper else "web", file=log)
+            response = {self._generated("agent", True)!r} if paper else (
+                {self._generated("agent", False)!r}
+            )
+            print(json.dumps({{"status": "SUCCESS", "response": response}}))
+            """,
+        )
+
+    @staticmethod
+    def _generated(name: str, academic: bool) -> str:
+        if not academic:
+            return web_markdown(f"https://{name}.test/web", name)
+        return (
+            f"## Paper\nTitle: {name} paper\nAuthors: A\nAbstract: Research\nDOI:\narXiv:\n"
+            f"Published:\nUpdated:\nURL: https://{name}.test/paper\nPDF:\nVenue:\nTopics:\n"
+            "Citations:\nOpen Access: unknown\nOA Status:\nLicense:"
+        )
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        # Each send takes a synthetic second, beyond the documented 0.5 s interval.
+        await self.clock.advance_to(self.clock.now + 1)
+        if request.url.path.endswith("/chat/completions"):
+            prompt = body["messages"][0]["content"]
+            academic = "## Paper" in prompt
+            assert academic != ("## Result" in prompt)
+            self.http.append(("deepseek_llm", "academic" if academic else "web"))
+            return _chat(self._generated("llm", academic))
+        if request.url.path == "/v1/tools/search":
+            self.http.append(("deepseek", "web"))
+            hit = {"url": "https://deepseek.test/web", "summary": "DeepSeek"}
+            return httpx.Response(200, json={"results": [hit]})
+        assert request.url.path == "/v1/search"
+        academic = body["search_type"] == "proprietary"
+        self.http.append(("valyu", "academic" if academic else "web"))
+        assert body["max_num_results"] == (10 if academic else 5)
+        item = (
+            {
+                "id": "v",
+                "title": "Valyu paper",
+                "url": "https://v.test/paper",
+                "source_type": "paper",
+            }
+            if academic
+            else {"url": "https://v.test/web", "description": "Valyu"}
+        )
+        return httpx.Response(200, json={"success": True, "results": [item]})
+
+    def check(self, expected: tuple[tuple[str, str, int], ...]) -> None:
+        assert Counter(self.http) == Counter(
+            (name, kind) for name, kind, _ in expected if name != "antigravity"
+        )
+        assert Counter(self.launches.read_text().splitlines()) == Counter(
+            kind for name, kind, _ in expected if name == "antigravity"
+        )
+        self.http.clear()
+        self.launches.write_text("")
+
+
+@asynccontextmanager
+async def interface_gateway(
+    home: Path, settings: dict[str, Any], traffic: InterfaceTraffic
+) -> AsyncIterator[Runtime]:
+    settings["providers"]["antigravity"]["command"] = str(traffic.command)
+    async with _registered_gateway(
+        home, settings, build_default_registry(), traffic.respond, environment=MIGRATION_ENV
+    ) as runtime:
         yield runtime
 
 
@@ -797,26 +908,27 @@ async def alphaxiv_gateway() -> AsyncIterator[AlphaXivScenario]:
         home = Path(directory)
         scenario = AlphaXivScenario(home)
         settings = _config(home / "unused", 2)
-        del settings["agent_providers"]
-        settings["web_providers"] = {
+        providers = settings["providers"]
+        assert isinstance(providers, dict)
+        settings["providers"] = {
+            "arxiv": {
+                "academic": {"enabled": True},
+                "credentials": [{"api_url": "https://arxiv.test/query"}],
+            },
             "alphaxiv": {
-                "enable_search": False,
-                "enable_fetch": True,
-                "credentials": [{"api_url": "https://alphaxiv.test/mcp/v1", "api_key_env": "KEY"}],
+                "academic": {"enabled": True, "extra_body": {"difficulty": 5}},
+                "fetch": {"enabled": True},
+                "credentials": [
+                    {"api_url": "https://alphaxiv.test/mcp/v1", "api_key_env": "ALPHAXIV"}
+                ],
             },
             "epochal": {
-                "enable_search": True,
-                "enable_fetch": True,
-                "credentials": [{"api_url": "https://epochal.test", "api_key_env": "KEY"}],
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
+                "credentials": [{"api_url": "https://epochal.test", "api_key_env": "EPOCHAL"}],
             },
-        }
-        settings["academic_providers"] = {
-            "arxiv": {"enabled": True, "credentials": [{"api_url": "https://arxiv.test/query"}]},
-            "alphaxiv": {
-                "enabled": True,
-                "extra_body": {"search": {"difficulty": 5}},
-                "credentials": [{"api_url": "https://alphaxiv.test/mcp/v1", "api_key_env": "KEY"}],
-            },
+            "unpaywall": providers["unpaywall"],
+            "main": providers["main"],
         }
         async with (
             asyncio.timeout(20),

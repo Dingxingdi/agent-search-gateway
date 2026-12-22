@@ -42,7 +42,8 @@ class CredentialReservation(Generic[A]):
             raise RuntimeError("credential reservation is no longer available")
         self._state = "active"
         try:
-            yield self.member
+            with credential_context(self._pool._identity(self.index)):
+                yield self.member
         finally:
             self._state = "closed"
             await self.release()
@@ -54,17 +55,9 @@ class CredentialReservation(Generic[A]):
         if self._lease is None:
             return
         if self._cleanup is None:
-            self._cleanup = asyncio.create_task(self._lease.release())
-        # Even repeated cancellation must leave the slot free before it propagates.
-        cancelled = None
-        while not self._cleanup.done():
-            try:
-                await asyncio.shield(self._cleanup)
-            except asyncio.CancelledError as exc:
-                cancelled = exc
-        self._cleanup.result()
-        if cancelled is not None:
-            raise cancelled
+            with credential_context(self._pool._identity(self.index)):
+                self._cleanup = asyncio.create_task(self._lease.release())
+        await join_cleanup(self._cleanup)
 
 
 class CredentialPool(Generic[A]):
@@ -119,13 +112,14 @@ class CredentialPool(Generic[A]):
                 if index in attempted:
                     continue
                 member = self._members[index]
-                if member.rate is not None and member.rate.next_available_in_seconds() > 0:
-                    continue
-                lease = None
-                if member.capacity is not None:
-                    lease = await member.capacity.try_lease()
-                    if lease is None:
+                with credential_context(self._identity(index)):
+                    if member.rate is not None and member.rate.next_available_in_seconds() > 0:
                         continue
+                    lease = None
+                    if member.capacity is not None:
+                        lease = await member.capacity.try_lease()
+                        if lease is None:
+                            continue
                 if self._strategy == "round_robin":
                     self._cursor = (index + 1) % size
                 return CredentialReservation(index, member, self, lease)
@@ -140,7 +134,7 @@ class CredentialPool(Generic[A]):
     ) -> None:
         """Observe an eligible member without claiming its capacity or rate permit."""
         while True:
-            full: list[CapacityGate] = []
+            full: list[tuple[int, CapacityGate]] = []
             earliest_rate = None
             for index, member in enumerate(self._members):
                 if index in attempted:
@@ -162,7 +156,7 @@ class CredentialPool(Generic[A]):
                 if member.capacity is None or member.capacity.in_use < member.capacity.limit:
                     return
                 self._log("credential_waiting", index, reason="capacity")
-                full.append(member.capacity)
+                full.append((index, member.capacity))
 
             if not full and earliest_rate is None:
                 raise ExecutionFailure(self._error_code, "No unattempted credential")
@@ -175,8 +169,9 @@ class CredentialPool(Generic[A]):
                     on_rate_wait(max(0, earliest_rate - self._monotonic()))
             waiters: list[asyncio.Task[None]] = []
             try:
-                for gate in full:
-                    waiters.append(asyncio.create_task(gate.wait_until_available()))
+                for index, gate in full:
+                    with credential_context(self._identity(index)):
+                        waiters.append(asyncio.create_task(gate.wait_until_available()))
                 waiters.append(asyncio.create_task(self._wake_at(deadline)))
                 with budget.waiting(self._monotonic):
                     done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
@@ -205,6 +200,14 @@ class CredentialPool(Generic[A]):
         if delay > 0:
             await self._sleep(delay)
 
+    def require_reservation(self, first: object) -> CredentialReservation[A]:
+        """Check ownership before a caller can prepare, consume or release a ticket."""
+        if not isinstance(first, CredentialReservation):
+            raise TypeError("expected a credential reservation")
+        if first._pool is not self:
+            raise ValueError("reservation belongs to another pool")
+        return first
+
     async def invoke(
         self,
         operation: Callable[[A], Awaitable[T]],
@@ -212,8 +215,8 @@ class CredentialPool(Generic[A]):
         first: CredentialReservation[A] | None = None,
         budget: SelectionBudget | None = None,
     ) -> T:
-        if first is not None and first._pool is not self:
-            raise ValueError("reservation belongs to another pool")
+        if first is not None:
+            self.require_reservation(first)
         if budget is None:
             budget = SelectionBudget(self._request_timeout_seconds)
         attempted: set[int] = set()
@@ -245,13 +248,12 @@ class CredentialPool(Generic[A]):
                 self._log("credential_selected", index)
                 async with reservation.consume() as member:
                     try:
-                        with (
-                            credential_context(self._identity(index)),
-                            initial_rate_budget(member.rate, budget),
-                        ):
+                        with initial_rate_budget(member.rate, budget):
                             result = await operation(member.adapter)
                     except ExecutionFailure as exc:
-                        last_failure = exc
+                        # A lost permit race must not hide a previous member's failure.
+                        if last_failure is None or exc.reason != "rate_limit_wait_timeout":
+                            last_failure = exc
                         self._log(
                             "credential_exhausted"
                             if len(attempted) == len(self._members)

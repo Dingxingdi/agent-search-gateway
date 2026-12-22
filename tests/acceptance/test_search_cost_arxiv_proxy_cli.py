@@ -3,7 +3,7 @@
 import asyncio
 import json
 from base64 import b64encode
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -54,29 +54,37 @@ async def _gateway(
     transport: httpx.MockTransport,
     *,
     web: tuple[str, ...] = (),
-    web_options: dict[str, dict[str, object]] | None = None,
+    web_options: Mapping[str, Mapping[str, object]] | None = None,
     academic: dict[str, object] | None = None,
-    overrides: dict[str, object] | None = None,
+    overrides: Mapping[str, object] | None = None,
     fetch_order: list[str] | None = None,
     environ: dict[str, str] | None = None,
 ) -> AsyncIterator[Runtime]:
-    raw: dict[str, object] = {
-        "web_providers": {
-            name: {
-                "enable_search": True,
-                "enable_fetch": True,
-                "credentials": [{"api_url": f"https://{name}.test", "api_key_env": "TEST_KEY"}],
-                **(web_options or {}).get(name, {}),
-            }
-            for name in web
-        },
-        "academic_providers": academic or {},
-        "llm_providers": {
+    additional = (overrides or {}).get(
+        "providers",
+        {
             "chat": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
-                "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
+                "credentials": [{"api_url": "https://llm.test", "api_key_env": "POSTPROCESSOR"}],
             }
+        },
+    )
+    assert isinstance(additional, dict)
+    raw: dict[str, object] = {
+        "providers": {
+            **{
+                name: {
+                    "web": {"enabled": True},
+                    "fetch": {"enabled": True},
+                    "credentials": [{"api_url": f"https://{name}.test", "api_key_env": "TEST_KEY"}],
+                    **(web_options or {}).get(name, {}),
+                }
+                for name in web
+            },
+            **(academic or {}),
+            **additional,
         },
         "fetch_llm": {
             stage: {"providers": [{"provider": "chat", "model": stage}]}
@@ -85,13 +93,12 @@ async def _gateway(
         "retry": {"max_attempts": 1},
     }
     if fetch_order is not None:
-        assert isinstance(raw["web_providers"], dict)
-        raw["web_providers"]["fetch_order"] = fetch_order
-    raw.update(overrides or {})
+        raw["fetch"] = {"order": fetch_order}
+    raw.update({name: value for name, value in (overrides or {}).items() if name != "providers"})
     config = resolve_config(
         raw,
         build_default_registry(),
-        {"TEST_KEY": "x", **(environ or {})},
+        {"TEST_KEY": "x", "POSTPROCESSOR": "offline-llm", **(environ or {})},
         academic_registry=build_default_academic_registry(),
         oa_resolver_registry=build_default_oa_resolver_registry(),
     )
@@ -170,7 +177,7 @@ async def _keyword(paths: RuntimePaths, provider: str) -> None:
                 "--keywords",
                 "article",
                 "--providers",
-                json.dumps({f"web:{provider}": [{}]}),
+                json.dumps({provider: [{"interface": "web"}]}),
             ],
         )
     )
@@ -204,26 +211,30 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
         },
     )
     defaults = {
-        "search": {
-            "mode": "turbo",
-            "advanced_settings": {
-                "fetch_policy": {
-                    "max_age_seconds": 3600,
-                    "timeout_seconds": 15,
-                    "disable_cache_fallback": True,
-                }
+        "web": {
+            "enabled": True,
+            "extra_body": {
+                "mode": "turbo",
+                "advanced_settings": {
+                    "fetch_policy": {
+                        "max_age_seconds": 3600,
+                        "timeout_seconds": 15,
+                        "disable_cache_fallback": True,
+                    }
+                },
             },
         },
-        "fetch": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
+        "fetch": {
+            "enabled": True,
+            "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
+        },
     }
     query = ["search", "--keywords", "retrieval"]
-    async with _gateway(
-        paths, upstream, web=("parallel",), web_options={"parallel": {"extra_body": defaults}}
-    ):
+    async with _gateway(paths, upstream, web=("parallel",), web_options={"parallel": defaults}):
         for raw, message in (
-            ('{"web:Parallel":[{}]}', "Search selector has no enabled match"),
+            ('{"Parallel":[{"interface":"web"}]}', "Search selector has no enabled match"),
             (
-                '{"web:parallel":[{"extra_body":{"search_queries":["private-marker"]}}]}',
+                '{"parallel":[{"extra_body":{"search_queries":["private-marker"]}}]}',
                 "Invalid provider options",
             ),
         ):
@@ -235,7 +246,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
         assert calls == []
 
         raw = (
-            '{"web:parallel":[{"extra_body":{"objective":"Find benchmark reports",'
+            '{"parallel":[{"extra_body":{"objective":"Find benchmark reports",'
             '"advanced_settings":{"fetch_policy":{"timeout_seconds":8,'
             '"disable_cache_fallback":false}}}}]}'
         )
@@ -260,7 +271,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
             },
         }
 
-        selected = [*query, "--providers", '{"web:parallel":[{}]}']
+        selected = [*query, "--providers", '{"parallel":[{"interface":"web"}]}']
         _successful_path(await _filtering_cli(paths, selected))
         assert len(calls) == 2
         assert json.loads(calls[1].content) == {
@@ -376,13 +387,22 @@ async def test_firecrawl_quoted_pdf_header_keeps_article_without_fallback(
         ("rawBase64", {}, ""),
         ("markdown", {}, ""),
         ("markdown", {}, " " * 128),
-        ("rawHtml", {"extra_body": {"fetch": {"parsers": ["pdf"]}}}, ""),
+        ("rawHtml", {"fetch": {"enabled": True, "extra_body": {"parsers": ["pdf"]}}}, ""),
         (
             "rawHtml",
-            {"extra_body": {"fetch": {"parsers": ["pdf"]}}},
+            {"fetch": {"enabled": True, "extra_body": {"parsers": ["pdf"]}}},
             "data:application/pdf;base64,",
         ),
-        ("rawHtml", {"extra_body": {"fetch": {"formats": ["rawHtml"], "parsers": ["image"]}}}, ""),
+        (
+            "rawHtml",
+            {
+                "fetch": {
+                    "enabled": True,
+                    "extra_body": {"formats": ["rawHtml"], "parsers": ["image"]},
+                }
+            },
+            "",
+        ),
     ],
     ids=[
         "raw-base64-only",
@@ -468,8 +488,11 @@ async def test_tavily_search_body_defers_cheap_check_and_judge_until_fetch(
 
 def _academic(options: dict[str, object]) -> dict[str, object]:
     return {
-        "arxiv": {"enabled": True, "credentials": [{"api_url": _ARXIV}], **options},
-        "crossref": {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]},
+        "arxiv": {"academic": {"enabled": True}, "credentials": [{"api_url": _ARXIV}], **options},
+        "crossref": {
+            "academic": {"enabled": True},
+            "credentials": [{"api_url": "https://crossref.test"}],
+        },
     }
 
 
@@ -501,8 +524,13 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
     options: dict[str, object] = (
         {
             "query_fields": ["abs"],
-            "extra_body": {
-                "search": {"max_results": 25, "sortBy": "submittedDate", "sortOrder": "ascending"}
+            "academic": {
+                "enabled": True,
+                "extra_body": {
+                    "max_results": 25,
+                    "sortBy": "submittedDate",
+                    "sortOrder": "ascending",
+                },
             },
         }
         if custom
@@ -511,7 +539,14 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
     async with _gateway(paths, upstream, academic=_academic(options)):
         output = _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", query, "--providers", '{"academic:arxiv":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    query,
+                    "--providers",
+                    '{"arxiv":[{"interface":"academic"}]}',
+                ],
             )
         )
     [request] = calls
@@ -606,7 +641,8 @@ async def test_client_disconnect_does_not_cancel_running_workflow(
             writer.write(
                 encode_request(
                     SearchRequest(
-                        keywords=("article",), providers={"web:firecrawl": (SearchEntry(),)}
+                        keywords=("article",),
+                        providers={"firecrawl": (SearchEntry(interface="web"),)},
                     )
                 )
             )

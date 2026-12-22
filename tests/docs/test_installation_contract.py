@@ -96,7 +96,9 @@ def test_site_options_example_builds_a_canonical_request() -> None:
     assert request == SearchRequest(
         ("retrieval",),
         providers={
-            "web:parallel": (SearchEntry(extra_body={"objective": "Find benchmark reports"}),)
+            "parallel": (
+                SearchEntry(extra_body={"objective": "Find benchmark reports"}, interface="web"),
+            )
         },
     )
 
@@ -227,12 +229,13 @@ async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> N
         SearchRequest(
             ("retrieval",),
             providers={
-                "web:parallel": (
+                "parallel": (
                     SearchEntry(
                         extra_body={
                             "objective": "Find benchmark reports",
                             "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
-                        }
+                        },
+                        interface="web",
                     ),
                 )
             },
@@ -246,6 +249,8 @@ def test_provider_options_are_documented_at_both_entry_points() -> None:
     policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
     assert "README.md#provider-options-migration" in policy
     assert "(../README.md#migrating-provider-request-options)" in policy
+    assert "providers.linkup.web.extra_body.depth" in policy
+    assert "providers.alphaxiv.academic.extra_body.difficulty" in policy
     assert "adapter defaults" not in policy.lower() and "adapter defaults" not in readme.lower()
     before, after = readme.split("### Provider options migration", 1)
     for document in (before + after.split("\n## ", 1)[1], policy):
@@ -262,9 +267,10 @@ def test_provider_options_are_documented_at_both_entry_points() -> None:
             assert f"`{removed}`" not in document
         for term in (
             "--options",
-            "extra_body.search",
-            "extra_body.fetch",
-            "extra_body.resolve",
+            "web.extra_body",
+            "academic.extra_body",
+            "fetch.extra_body",
+            "resolve.extra_body",
             "32",
             "1 MiB",
             "65,536",

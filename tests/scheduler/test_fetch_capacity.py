@@ -8,15 +8,22 @@ from contextlib import asynccontextmanager, nullcontext
 import httpx
 import pytest
 
-from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.concurrency import CapacityGate, CapacityLease
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import FetchOutcome, LLMInvocation, RetryPolicy, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
+from agent_search_gateway.provider_options import OptionError, PreparedOptions
+from agent_search_gateway.providers.contracts import (
+    ChatMessage,
+    FetchReservation,
+    NativeAdapters,
+    ReservableFetchProvider,
+    URLFetchCandidate,
+)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
@@ -75,20 +82,128 @@ class _ControlledFetchProvider:
             self.active -= 1
 
 
-def _scheduler(
-    providers: list[_ControlledFetchProvider],
-    capacities: dict[str, CapacityGate],
-    clock: ManualClock | None = None,
-    rates: dict[str, RateGate] | None = None,
-) -> FetchScheduler:
+async def test_scheduler_releases_an_opaque_non_web_reservation() -> None:
+    gate = CapacityGate(1)
+
+    class Ticket:
+        def __init__(self, lease: CapacityLease) -> None:
+            self._lease = lease
+
+        async def release(self) -> None:
+            await self._lease.release()
+
+    class Provider(_ControlledFetchProvider):
+        async def try_reserve_fetch(self) -> Ticket | None:
+            acquired = await gate.try_lease()
+            assert acquired is not None
+            ticket = Ticket(acquired)
+            issued.append(ticket)
+            return ticket
+
+        async def wait_fetch_available(self, budget: SelectionBudget) -> None:
+            await gate.wait_until_available()
+
+        async def fetch_reserved(
+            self,
+            url: NormalizedURL,
+            first: FetchReservation,
+            budget: SelectionBudget,
+            *,
+            effective_options: PreparedOptions | None = None,
+        ) -> URLFetchCandidate:
+            assert isinstance(first, Ticket) and first is issued[-1]
+            received.append(first)
+            await self.release.wait()
+            await first.release()
+            return await self.fetch(url, effective_options=effective_options)
+
+    issued: list[Ticket] = []
+    received: list[object] = []
+    implementation = Provider("opaque")
+    provider: ReservableFetchProvider = implementation
+    scheduler = FetchScheduler([provider], _stages())
+    url = normalize_url("https://example.org/")
+    task = asyncio.create_task(scheduler.fetch_until_accepted(url))
+    try:
+        await _until(lambda: bool(received))
+        assert gate.in_use == 1
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert gate.in_use == 0
+    implementation.release.set()
+    assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
+    assert len(issued) == 2 and received == issued
+    assert gate.in_use == 0
+
+
+async def test_fetch_rejects_foreign_pool_before_preparing_options() -> None:
+    gate = CapacityGate(1)
+    rate = RateGate(ResolvedRatePolicy(windows=()))
+    a, b = _ControlledFetchProvider("a"), _ControlledFetchProvider("b")
+    owner, other = pooled_web(a, gate, rate), pooled_web(b, gate, rate)
+    url = normalize_url("https://example.org/")
+    ticket = await owner.try_reserve_fetch()
+    assert ticket is not None
+    try:
+        with pytest.raises(ValueError, match="another pool"):
+            await other.fetch_reserved(
+                url, ticket, SelectionBudget(1), effective_options=PreparedOptions({}, False)
+            )
+        assert gate.in_use == 1
+        await owner.fetch_reserved(url, ticket, SelectionBudget(1))
+        with pytest.raises(RuntimeError, match="no longer available"):
+            await owner.fetch_reserved(url, ticket, SelectionBudget(1))
+        assert a.calls == [url] and not b.calls
+    finally:
+        await ticket.release()
+    assert gate.in_use == 0
+
+
+async def test_native_fetch_releases_only_its_own_ticket_on_preparation_failure() -> None:
+    gate = CapacityGate(1)
+    adapter = _ControlledFetchProvider("native")
+    provider = pooled_web(adapter, gate)
+    url = normalize_url("https://example.org/")
+    options = PreparedOptions({}, False)
+    foreign = await gate.try_lease()
+    assert foreign is not None
+    try:
+        with pytest.raises(TypeError, match="credential reservation"):
+            await provider.fetch_reserved(
+                url, foreign, SelectionBudget(1), effective_options=options
+            )
+        assert gate.in_use == 1
+    finally:
+        await foreign.release()
+
+    ticket = await provider.try_reserve_fetch()
+    assert ticket is not None
+    with pytest.raises(OptionError, match="Unsupported provider operation"):
+        await provider.fetch_reserved(url, ticket, SelectionBudget(1), effective_options=options)
+    assert gate.in_use == 0
+    assert not adapter.calls
+
+
+def _stages() -> LLMStages:
     invocation = LLMInvocation("judge", "model", {})
-    stages = make_llm_stages(
+    return make_llm_stages(
         {"judge": _AlwaysAcceptJudge()},
         judge=invocation,
         safety=invocation,
         content_clean=invocation,
         focus_summary=invocation,
     )
+
+
+def _scheduler(
+    providers: list[_ControlledFetchProvider],
+    capacities: dict[str, CapacityGate],
+    clock: ManualClock | None = None,
+    rates: dict[str, RateGate] | None = None,
+) -> FetchScheduler:
+    stages = _stages()
     facades = [
         pooled_web(
             provider,
@@ -521,7 +636,7 @@ async def test_rate_and_capacity_waits_spend_one_first_attempt_budget(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     clock = ManualClock()
-    capacities = {"a": CapacityGate(1, provider="a", quota_kind="web", logger=logging.getLogger())}
+    capacities = {"a": CapacityGate(1, logger=logging.getLogger())}
     rates: dict[str, RateGate] = {}
     gate = await _blocked_gate(rates, "a", clock, 0.1)
     provider = _BudgetProvider("a", gate)
@@ -632,8 +747,8 @@ async def test_fetch_uses_first_logical_provider_with_ready_credential(both_bloc
             "web",
             "a",
             [
-                CredentialMember(first, one),
-                CredentialMember(second, two),
+                CredentialMember(NativeAdapters(web=first), one),
+                CredentialMember(NativeAdapters(web=second), two),
             ],
         )
     )
@@ -702,8 +817,8 @@ async def test_late_pool_timeout_survives_cancellation_during_waiter_cleanup() -
             "web",
             "a",
             [
-                CredentialMember(first, capacity),
-                CredentialMember(second, rate=rates["a2"]),
+                CredentialMember(NativeAdapters(web=first), capacity),
+                CredentialMember(NativeAdapters(web=second), rate=rates["a2"]),
             ],
             monotonic=clock.monotonic,
             sleep=clock.sleep,

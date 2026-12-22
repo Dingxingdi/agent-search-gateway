@@ -15,14 +15,14 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
-from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.models import URLStatus
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
+from tests.support.live_config import build_live_config, key_env
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
@@ -30,44 +30,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 _BASE = "https://api.langsearch.com"
-_KEY_ENV = "LANGSEARCH_API_KEY"
+_KEY_ENV = key_env("langsearch")
 _QUERIES = ("Python documentation asyncio", "NASA Mars exploration")
 
 
 def _config(key: str) -> ResolvedConfig:
-    return resolve_config(
-        {
-            "web_providers": {
-                "langsearch": {
-                    "enable_search": True,
-                    "enable_fetch": False,
-                    "credentials": [
-                        {
-                            "api_url": _BASE,
-                            "api_key_env": _KEY_ENV,
-                            "rate_limits": [{"requests": 5, "period_seconds": 1}],
-                        }
-                    ],
-                }
-            },
-            "llm_providers": {
-                "unused": {
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
-                    "credentials": [{"api_url": "https://llm.invalid", "api_key_env": "UNUSED"}],
-                }
-            },
-            "fetch_llm": {"providers": [{"provider": "unused", "model": "unused"}]},
-            "retry": {
-                "max_attempts": 2,
-                "base_delay_seconds": 0.25,
-                "max_delay_seconds": 2.0,
-                "request_timeout_seconds": 15.0,
-            },
-        },
-        build_default_registry(),
-        {_KEY_ENV: key, "UNUSED": "inert"},
-    )
+    return build_live_config("langsearch", "web", {_KEY_ENV: key}, attempts=2, timeout=15)
 
 
 @dataclass
@@ -107,8 +75,14 @@ class _Evidence:
                 pass
 
 
-def _search_argv(selector: str, query: str) -> list[str]:
-    return ["search", "--keywords", query, "--providers", json.dumps({selector: [{}]})]
+def _search_argv(provider: str, query: str, interface: str = "web") -> list[str]:
+    return [
+        "search",
+        "--keywords",
+        query,
+        "--providers",
+        json.dumps({provider: [{"interface": interface}]}),
+    ]
 
 
 def _admitted(path: Path, paths: RuntimePaths, runtime: Runtime) -> int:
@@ -141,7 +115,7 @@ async def _run(
 ) -> None:
     key = env.get(_KEY_ENV, "")
     if not key.strip():
-        pytest.skip("LANGSEARCH_API_KEY is not set")
+        pytest.skip(f"{_KEY_ENV} is not set")
 
     evidence = _Evidence()
     clients: list[httpx.AsyncClient] = []
@@ -161,7 +135,7 @@ async def _run(
         async with aclosing(runtime), _running_daemon(daemon), asyncio.timeout(budget):
             for query in _QUERIES:
                 stdout, stderr = io.StringIO(), io.StringIO()
-                args = cli.build_parser().parse_args(_search_argv("web:langsearch", query))
+                args = cli.build_parser().parse_args(_search_argv("langsearch", query))
                 evidence.queries += 1
                 evidence.http_status = evidence.received = None
                 code = await cli.run_command(args, paths, stdout=stdout, stderr=stderr)

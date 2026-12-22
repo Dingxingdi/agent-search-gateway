@@ -3,40 +3,25 @@ import os
 import httpx
 import pytest
 
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
-from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.models import LLMInvocation
+from agent_search_gateway.providers.contracts import KeywordSearchProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
+from tests.support.live_config import build_live_config, chat_settings, direct_adapters, live_retry
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
     reason="live provider integration tests are opt-in",
 )
 
-_TAVILY_ENV = "TAVILY_" + "API_KEY"
-_OPENAI_ENV = "OPENAI_" + "API_KEY"
-_POLICY = RetryPolicy(3, 0.25, 2.0, 30.0)
-
 
 async def test_live_tavily_search_response_shape() -> None:
-    private_value = os.environ.get(_TAVILY_ENV)
-    if not private_value:
-        pytest.skip(f"{_TAVILY_ENV} is not set")
-
+    config = build_live_config("tavily", "web", os.environ, timeout=30)
     async with httpx.AsyncClient(limits=httpx.Limits(max_connections=None)) as client:
-        executor = HttpExecutor(
-            client,
-            _POLICY,
-            provider_name="tavily",
-        )
-        adapter = TavilyAdapter(
-            name="tavily",
-            api_url="https://api.tavily.com",
-            secret=SecretValue(private_value),
-            http_executor=executor,
-        )
-        hits = await adapter.search("OpenAI official website")
+        adapters, options = direct_adapters(config, client)
+        adapter = adapters.require_web()
+        assert isinstance(adapter, KeywordSearchProvider)
+        hits = await adapter.search("OpenAI official website", effective_options=options)
 
     assert isinstance(hits, list)
     for hit in hits:
@@ -46,30 +31,30 @@ async def test_live_tavily_search_response_shape() -> None:
 
 
 async def test_live_openai_chat_response_shape() -> None:
-    private_value = os.environ.get(_OPENAI_ENV)
-    if not private_value:
-        pytest.skip(f"{_OPENAI_ENV} is not set")
+    # Agents should skip this probe if a required variable is missing or blank.
+    # Report its name and ask the user whether they forgot to set it. Before retrying,
+    # confirm the API key variable name, model and base URL (or their variable names).
+    # Never request the key value or guess another provider. Apply the confirmed
+    # ASG_LIVE_LLM_KEY_ENV, ASG_LIVE_LLM_MODEL and ASG_LIVE_LLM_BASE_URL for this run.
+    key, model, base_url = chat_settings(os.environ)
+    policy = live_retry(timeout=30)
 
     client = httpx.AsyncClient(limits=httpx.Limits(max_connections=None))
     executor = HttpExecutor(
         client,
-        _POLICY,
-        provider_name="openai-live",
+        policy,
+        provider_name="chat-live",
     )
     llm = OpenAIChatCompletionsClient(
-        name="openai-live",
-        api_url="https://api.openai.com",
-        secret=SecretValue(private_value),
+        name="chat-live",
+        api_url=base_url.rstrip("/").removesuffix("/v1"),
+        secret=key,
         executor=executor,
-        retry_policy=_POLICY,
+        retry_policy=policy,
     )
     try:
         text = await llm.complete_text(
-            LLMInvocation(
-                provider="openai-live",
-                model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                extra_body={},
-            ),
+            LLMInvocation(provider=llm.name, model=model),
             ({"role": "user", "content": "Reply with the word OK."},),
         )
     finally:

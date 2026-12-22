@@ -15,7 +15,7 @@ from agent_search_gateway.models import OAResolution, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-from agent_search_gateway.providers.contracts import OAResolverMember
+from agent_search_gateway.providers.contracts import NativeAdapters
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.pooled import PooledOAResolver
 from tests.support.controlled import ControlledProvider, ManualClock
@@ -36,7 +36,7 @@ async def test_fixed_options_are_owned_per_member_attempt_and_cache_miss() -> No
                 raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "try another member")
             return None
 
-    members = [CredentialMember[OAResolverMember](MutatingResolver()) for _ in range(2)]
+    members = [CredentialMember(NativeAdapters(resolve=MutatingResolver())) for _ in range(2)]
     options = PreparedOptions({"fixture": "original"}, private=True)
     pool = CredentialPool("oa", "recording", members)
     resolver = CachedOAResolver(PooledOAResolver(pool, effective_options=options))
@@ -160,11 +160,13 @@ async def test_invalid_doi_bypasses_cache_with_original_input() -> None:
 
 
 def _pooled_unpaywall(client: httpx.AsyncClient, *, attempts: int = 1) -> PooledOAResolver:
-    members: list[CredentialMember[OAResolverMember]] = [
+    members: list[CredentialMember[NativeAdapters]] = [
         CredentialMember(
-            UnpaywallResolver(
-                HttpExecutor(client, RetryPolicy(attempts, 0, 0, 5), provider_name="unpaywall"),
-                contact_email=SecretValue(f"member{index}@example.test"),
+            NativeAdapters(
+                resolve=UnpaywallResolver(
+                    HttpExecutor(client, RetryPolicy(attempts, 0, 0, 5), provider_name="unpaywall"),
+                    contact_email=SecretValue(f"member{index}@example.test"),
+                )
             )
         )
         for index in (1, 2)

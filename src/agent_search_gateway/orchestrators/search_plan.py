@@ -14,14 +14,11 @@ from ..providers.contracts import AcademicSearchProvider, KeywordSearchProvider
 from ..providers.llm.options import prepare_search_llm_invocation
 from ..providers.search_inputs import BoundSearch, SearchInputs, prefer_question
 
-SearchFamily = Literal["web", "academic", "llm", "agent"]
-_SEARCH_FAMILIES = frozenset({"web", "academic", "llm", "agent"})
-
 
 @dataclass(frozen=True, slots=True)
 class SearchKey:
-    family: SearchFamily
-    alias: str
+    provider: str
+    interface: Literal["web", "academic"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,33 +28,38 @@ class Selected:
     entry: SearchEntry = field(repr=False)
 
 
+def _group_keys(ordered_keys: Sequence[SearchKey]) -> dict[str, list[SearchKey]]:
+    """Keep declaration order across names and always try Web before Academic."""
+    grouped: dict[str, list[SearchKey]] = {}
+    for key in ordered_keys:
+        grouped.setdefault(key.provider, []).append(key)
+    for interfaces in grouped.values():
+        interfaces.sort(key=lambda key: key.interface == "academic")
+    return grouped
+
+
 def resolve_selection(
     ordered_keys: Sequence[SearchKey], request: SearchRequest
 ) -> tuple[Selected, ...]:
-    """Expand explicit arrays and add defaults in enabled inventory order."""
-    claimed: dict[SearchKey, tuple[SearchEntry, ...]] = {}
-    if request.providers is not None:
-        for selector, entries in request.providers.items():
-            prefix, separator, remainder = selector.partition(":")
-            family = prefix if separator and prefix in _SEARCH_FAMILIES else None
-            alias = remainder if family is not None else selector
-            matches = tuple(
-                key
-                for key in ordered_keys
-                if alias and key.alias == alias and (family is None or key.family == family)
-            )
-            if not matches:
-                raise InputFailure(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
-            if any(key in claimed for key in matches):
-                raise InputFailure(ErrorCode.BAD_REQUEST, "Search selectors overlap")
-            claimed.update(dict.fromkeys(matches, entries))
+    """Validate the entire selection before expanding entries in their original order."""
+    enabled = _group_keys(ordered_keys)
+    claimed = request.providers or {}
+    for name, entries in claimed.items():
+        keys = enabled.get(name)
+        if not keys or any(
+            entry.interface is not None and SearchKey(name, entry.interface) not in keys
+            for entry in entries
+        ):
+            raise InputFailure(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
 
     include_defaults = request.providers is None or request.include_others is True
     defaults = (SearchEntry(),) if include_defaults else ()
     return tuple(
         Selected(key, ordinal, entry)
-        for key in ordered_keys
-        for ordinal, entry in enumerate(claimed.get(key, defaults))
+        for name, keys in enabled.items()
+        for ordinal, entry in enumerate(claimed.get(name, defaults))
+        for key in keys
+        if entry.interface is None or entry.interface == key.interface
     )
 
 
@@ -106,7 +108,7 @@ def _bind_native(
     inputs: SearchInputs,
     entry: SearchEntry,
 ) -> BoundSearch | None:
-    if entry.model is not None:
+    if entry.model is not None or (entry.extra_body is not None and "model" in entry.extra_body):
         raise OptionError("Unsupported search entry field")
     if isinstance(provider, _SearchPreparer):
         return provider.prepare_search(inputs, entry)
@@ -136,6 +138,9 @@ def prepare_calls(
     academic_providers: Sequence[AcademicSearchProvider] = (),
     llm_invocations: Sequence[LLMInvocation] = (),
     agent_invocations: Sequence[AgentInvocation] = (),
+    academic_llm_invocations: Sequence[LLMInvocation] = (),
+    academic_agent_invocations: Sequence[AgentInvocation] = (),
+    provider_order: Sequence[str] = (),
     llm_protocols: Mapping[str, tuple[str, str]] | None = None,
 ) -> tuple[SearchCall, ...]:
     """Return only runnable calls, rejecting a valid but ineligible selection."""
@@ -144,6 +149,9 @@ def prepare_calls(
         academic_providers=academic_providers,
         llm_invocations=llm_invocations,
         agent_invocations=agent_invocations,
+        academic_llm_invocations=academic_llm_invocations,
+        academic_agent_invocations=academic_agent_invocations,
+        provider_order=provider_order,
         llm_protocols=llm_protocols,
     )
     return prepare_plan(request, catalog).require_calls()
@@ -167,68 +175,89 @@ def build_catalog(
     academic_providers: Sequence[AcademicSearchProvider] = (),
     llm_invocations: Sequence[LLMInvocation] = (),
     agent_invocations: Sequence[AgentInvocation] = (),
+    academic_llm_invocations: Sequence[LLMInvocation] = (),
+    academic_agent_invocations: Sequence[AgentInvocation] = (),
+    provider_order: Sequence[str] = (),
     llm_protocols: Mapping[str, tuple[str, str]] | None = None,
 ) -> SearchCatalog:
-    web = {SearchKey("web", item.name): item for item in web_providers}
-    academic = {SearchKey("academic", item.name): item for item in academic_providers}
-    llms = {
-        SearchKey("llm", item.provider): replace(
-            item, extra_body=MappingProxyType(deepcopy(dict(item.extra_body)))
-        )
-        for item in llm_invocations
-    }
-    agents = {SearchKey("agent", item.provider): item for item in agent_invocations}
+    web = {SearchKey(item.name, "web"): item for item in web_providers}
+    academic = {SearchKey(item.name, "academic"): item for item in academic_providers}
+    llms: dict[SearchKey, LLMInvocation] = {}
+    agents: dict[SearchKey, AgentInvocation] = {}
+
+    def register(
+        interface: Literal["web", "academic"],
+        models: Sequence[LLMInvocation],
+        runners: Sequence[AgentInvocation],
+    ) -> None:
+        for model in models:
+            llms[SearchKey(model.provider, interface)] = replace(
+                model, extra_body=MappingProxyType(deepcopy(dict(model.extra_body)))
+            )
+        for runner in runners:
+            agents[SearchKey(runner.provider, interface)] = runner
+
+    register("web", llm_invocations, agent_invocations)
+    register("academic", academic_llm_invocations, academic_agent_invocations)
     pairs = llm_protocols or {}
+    ordered = _group_keys((*web, *academic, *llms, *agents))
+    names = dict.fromkeys((*provider_order, *ordered))
     return SearchCatalog(
-        keys=(*web, *academic, *llms, *agents),
+        keys=tuple(key for name in names for key in ordered.get(name, ())),
         web=MappingProxyType(web),
         academic=MappingProxyType(academic),
         llms=MappingProxyType(llms),
         agents=MappingProxyType(agents),
-        protocols=MappingProxyType({key: pairs[key.alias] for key in llms if key.alias in pairs}),
+        protocols=MappingProxyType(
+            {key: pairs[key.provider] for key in llms if key.provider in pairs}
+        ),
     )
+
+
+def _prepare_call(
+    item: Selected, inputs: SearchInputs, catalog: SearchCatalog
+) -> SearchCall | None:
+    """Validate each target's options even if its required input is missing."""
+    key, ordinal, entry = item.key, item.ordinal, item.entry
+    if key in catalog.web:
+        web = catalog.web[key]
+        binding = _bind_native(web, inputs, entry)
+        return WebCall(key, ordinal, web, binding) if binding is not None else None
+    if key in catalog.academic:
+        academic = catalog.academic[key]
+        binding = _bind_native(academic, inputs, entry)
+        return AcademicCall(key, ordinal, academic, binding) if binding is not None else None
+    question = inputs.question
+    if key in catalog.llms:
+        if key not in catalog.protocols:
+            raise RuntimeError("Missing LLM protocol pair")
+        protocol, endpoint = catalog.protocols[key]
+        llm = prepare_search_llm_invocation(catalog.llms[key], protocol, endpoint, entry)
+        return LLMCall(key, ordinal, llm, question) if question is not None else None
+    agent = prepare_search_agent_invocation(catalog.agents[key], entry)
+    return AgentCall(key, ordinal, agent, question) if question is not None else None
 
 
 def prepare_plan(request: SearchRequest, catalog: SearchCatalog) -> SearchPlan:
     """Resolve and prepare a normalized request completely before any scheduling."""
+    if not request.keywords and not request.question:
+        raise InputFailure(ErrorCode.EMPTY_QUERY, "Provide keywords or a question")
     terms = " ".join(request.keywords) if request.keywords else None
     inputs = SearchInputs(terms, request.question, keywords=request.keywords)
     selected = resolve_selection(catalog.keys, request)
 
     calls: list[SearchCall] = []
+    skipped: list[tuple[SearchKey, int]] = []
     try:
         for item in selected:
-            key, ordinal, entry = item.key, item.ordinal, item.entry
-            if entry.extra_body is not None and "model" in entry.extra_body:
-                raise OptionError("Unsupported native model override")
-            if key.family == "web":
-                binding = _bind_native(catalog.web[key], inputs, entry)
-                if binding is not None:
-                    calls.append(WebCall(key, ordinal, catalog.web[key], binding))
-            elif key.family == "academic":
-                binding = _bind_native(catalog.academic[key], inputs, entry)
-                if binding is not None:
-                    calls.append(AcademicCall(key, ordinal, catalog.academic[key], binding))
-            elif key.family == "llm":
-                if key not in catalog.protocols:
-                    raise RuntimeError("Missing LLM protocol pair")
-                protocol, endpoint = catalog.protocols[key]
-                llm = prepare_search_llm_invocation(catalog.llms[key], protocol, endpoint, entry)
-                if inputs.question is not None:
-                    calls.append(LLMCall(key, ordinal, llm, inputs.question))
+            call = _prepare_call(item, inputs, catalog)
+            if call is None:
+                skipped.append((item.key, item.ordinal))
             else:
-                agent = prepare_search_agent_invocation(catalog.agents[key], entry)
-                if inputs.question is not None:
-                    calls.append(AgentCall(key, ordinal, agent, inputs.question))
+                calls.append(call)
     except OptionError:
         # Leave the handler before raising so no native exception context escapes.
         pass
     else:
-        scheduled = {(call.key, call.ordinal) for call in calls}
-        skipped = tuple(
-            (item.key, item.ordinal)
-            for item in selected
-            if (item.key, item.ordinal) not in scheduled
-        )
-        return SearchPlan(tuple(calls), skipped)
+        return SearchPlan(tuple(calls), tuple(skipped))
     raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid provider options")

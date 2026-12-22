@@ -94,6 +94,7 @@ def build_default_academic_registry() -> AcademicProviderRegistry:
             operation_policies={"search": AlphaXivProvider.search_policy},
             bind_search=AlphaXivProvider.bind_search,
             validate_config=validate_https_config,
+            required_config_keys=_ALLOWED_OPTIONS,
         ),
     )
     for registration in registrations:

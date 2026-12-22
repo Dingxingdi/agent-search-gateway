@@ -23,11 +23,10 @@ import pytest
 
 from agent_search_gateway import cli
 from agent_search_gateway.concurrency import join_cleanup
-from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
@@ -37,10 +36,10 @@ from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.integration.test_live_langsearch import _search_argv
 from tests.integration.test_live_zenrows_decodo import _private_daemon, _timed_out
-from tests.runtime.test_new_web_runtime_assembly import _config
+from tests.support.live_config import build_live_config, key_env
 
 _BASE = "https://api.deepseek.com"
-_KEY_ENV = "DEEPSEEK_API_KEY"
+_KEY_ENV = key_env("deepseek")
 _QUERY = "Python asyncio documentation"
 _TARGET = "https://example.org/"
 _ENDPOINTS = {stage: f"{_BASE}/v1/tools/{stage}" for stage in ("search", "fetch")}
@@ -401,20 +400,13 @@ def _verify_final(
 
 
 def _resolved(stage: str, key: str) -> ResolvedConfig:
-    raw = _config(
-        {
-            "deepseek": {
-                "enable_search": stage == "search",
-                "enable_fetch": stage == "fetch",
-                "credentials": [{"api_key_env": _KEY_ENV, "api_url": _BASE}],
-            }
-        }
+    return build_live_config(
+        "deepseek",
+        "web" if stage == "search" else "fetch",
+        {_KEY_ENV: key},
+        attempts=1,
+        timeout=_REQUEST_TIMEOUT,
     )
-    llms = raw["llm_providers"]
-    if isinstance(llms, dict):
-        llms.pop("secondary")
-    raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": _REQUEST_TIMEOUT}
-    return resolve_config(raw, build_default_registry(), {_KEY_ENV: key, "TEST_LLM": "fixture"})
 
 
 def _phase_timeout(_phase: str, deadline: float) -> asyncio.Timeout:
@@ -589,7 +581,7 @@ async def _run_case(
                                     )
                                 )
                         argv = (
-                            _search_argv("web:deepseek", _QUERY)
+                            _search_argv("deepseek", _QUERY)
                             if stage == "search"
                             else ["fetch", _TARGET]
                         )

@@ -3,7 +3,6 @@ from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.config import resolve_oa_resolver_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.provider_options import prepare_options
@@ -11,6 +10,7 @@ from agent_search_gateway.providers.academic.defaults import build_default_oa_re
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.http import HttpStatusFailure
 from tests.support.http import RecordingJsonExecutor
+from tests.support.native_config import resolve_with_postprocessor
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "academic" / "unpaywall"
 
@@ -30,10 +30,12 @@ FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "academic" / "
     ids=["doi", "email", "contact", "auth", "callback", "list", "object", "null"],
 )
 def test_disabled_unpaywall_validates_resolve_defaults(key: str, value: object) -> None:
-    table = {"enabled": False, "extra_body": {"resolve": {key: value}}}
-    with pytest.raises(ConfigFailure, match=r"oa_resolvers\.unpaywall\.extra_body\.resolve") as exc:
-        resolve_oa_resolver_config(
-            {"oa_resolvers": {"unpaywall": table}}, build_default_oa_resolver_registry(), {}
+    table = {"resolve": {"enabled": False, "extra_body": {key: value}}}
+    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.resolve\.extra_body") as exc:
+        resolve_with_postprocessor(
+            {"providers": {"unpaywall": table}},
+            {},
+            oa_resolver_registry=build_default_oa_resolver_registry(),
         )
     assert exc.value.code is ErrorCode.CONFIG_ERROR
     assert "private-marker" not in repr(exc.value)
@@ -42,18 +44,17 @@ def test_disabled_unpaywall_validates_resolve_defaults(key: str, value: object) 
 @pytest.mark.parametrize("key", ["doi", "email", "contact_email", "tenant"])
 def test_enabled_resolve_options_cannot_override_member_identity_or_query(key: str) -> None:
     resolver = {
-        "enabled": True,
         "credentials": [
             {"contact_email_env": "FIRST"},
             {"contact_email_env": "SECOND", "api_url": "https://oa.test/v2?ten%61nt=bound"},
         ],
-        "extra_body": {"resolve": {key: "override"}},
+        "resolve": {"enabled": True, "extra_body": {key: "override"}},
     }
-    with pytest.raises(ConfigFailure, match=r"oa_resolvers\.unpaywall\.extra_body\.resolve"):
-        resolve_oa_resolver_config(
-            {"oa_resolvers": {"unpaywall": resolver}},
-            build_default_oa_resolver_registry(),
+    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.resolve\.extra_body"):
+        resolve_with_postprocessor(
+            {"providers": {"unpaywall": resolver}},
             {"FIRST": "first@example.test", "SECOND": "second@example.test"},
+            oa_resolver_registry=build_default_oa_resolver_registry(),
         )
 
 
@@ -67,21 +68,25 @@ def test_resolve_defaults_fit_each_credential_query(static_query: bool) -> None:
     prefix += "email=long%2Btag%40example.test&filter="
     fields = {"filter": "x" * (65_536 - len(prefix))}
     resolver = {
-        "enabled": True,
         "credentials": [
             {"contact_email_env": "SHORT"},
             {"contact_email_env": "LONG", "api_url": endpoint},
         ],
-        "extra_body": {"resolve": fields},
+        "resolve": {"enabled": True, "extra_body": fields},
     }
-    data = {"oa_resolvers": {"unpaywall": resolver}}
+    data = {"providers": {"unpaywall": resolver}}
     environ = {"SHORT": "a@example.test", "LONG": "long+tag@example.test"}
     registry = build_default_oa_resolver_registry()
-    assert resolve_oa_resolver_config(data, registry, environ) is not None
+    assert (
+        "resolve"
+        in resolve_with_postprocessor(data, environ, oa_resolver_registry=registry)
+        .providers[0]
+        .interfaces
+    )
 
     fields["filter"] += "y"
-    with pytest.raises(ConfigFailure, match=r"oa_resolvers\.unpaywall\.extra_body\.resolve") as exc:
-        resolve_oa_resolver_config(data, registry, environ)
+    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.resolve\.extra_body") as exc:
+        resolve_with_postprocessor(data, environ, oa_resolver_registry=registry)
     assert "long+tag" not in str(exc.value)
     assert "filter" not in str(exc.value)
 

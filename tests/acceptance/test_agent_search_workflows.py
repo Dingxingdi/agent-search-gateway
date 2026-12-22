@@ -76,7 +76,7 @@ def assert_fetch_calls(calls: list[httpx.Request], url: str, content: str) -> No
 
 async def build_agent_acceptance(
     directory: Path,
-    defaults: dict[str, str | None],
+    model: str | None = None,
     *,
     allow_pin: bool = True,
 ) -> tuple[RuntimePaths, Runtime, Path, list[httpx.Request]]:
@@ -84,61 +84,61 @@ async def build_agent_acceptance(
         directory / "config.toml", directory / "gateway.sock", directory / "results"
     )
     evidence = directory / "calls.jsonl"
-    provider_blocks: list[str] = []
-    for alias, model in defaults.items():
-        command = write_fake_cli(
-            directory,
-            f"""
-            argv = sys.argv[1:]
-            if not {allow_pin!r} and "--model" in argv:
-                sys.exit(12)
-            model = argv[argv.index("--model") + 1] if "--model" in argv else "harness-default"
-            paper = "## Paper" in argv[1]
-            query = argv[1].split("[USER]\\n", 1)[1]
-            with Path({str(evidence)!r}).open("a") as target:
-                target.write(json.dumps({{"alias": {alias!r}, "model": model, "pid": os.getpid(),
-                    "prompt_bytes": len(argv[1].encode()), "has_tail": query.endswith("END"),
-                    "clipped": "[... truncated ...]" in query,
-                    "dropped_middle": "DroppedMiddle" not in query,
-                    "branch": "paper" if paper else "web"}}) + "\\n")
-            if query == "failure":
-                sys.exit(3)
-            if query.startswith("EMPTY"):
-                response = {web_markdown(abstract="")!r}
-            else:
-                response = {web_markdown()!r}.replace("Agent result", model)
-            print(json.dumps({{"status": "SUCCESS", "response": response}}))
-        """,
-            name=f"agy-{alias}",
-        )
-        provider_blocks.append(
-            f'[agent_providers.{alias}]\nharness = "antigravity"\n'
-            f"command = {json.dumps(str(command))}\n"
-            "max_concurrency = 2\ntimeout_seconds = 5\n"
-            f"[agent_providers.{alias}.search]\n"
-            + ("" if model is None else "model = " + json.dumps(model) + "\n")
-        )
-    config = """
-[web_providers.jina]
-enable_search = false
-enable_fetch = true
-[[web_providers.jina.credentials]]
+    command = write_fake_cli(
+        directory,
+        f"""
+        argv = sys.argv[1:]
+        if not {allow_pin!r} and "--model" in argv:
+            sys.exit(12)
+        model = argv[argv.index("--model") + 1] if "--model" in argv else "harness-default"
+        paper = "## Paper" in argv[1]
+        query = argv[1].split("[USER]\\n", 1)[1]
+        with Path({str(evidence)!r}).open("a") as target:
+            target.write(json.dumps({{"alias": "antigravity", "model": model, "pid": os.getpid(),
+                "prompt_bytes": len(argv[1].encode()), "has_tail": query.endswith("END"),
+                "clipped": "[... truncated ...]" in query,
+                "dropped_middle": "DroppedMiddle" not in query,
+                "branch": "paper" if paper else "web"}}) + "\\n")
+        if query == "failure":
+            sys.exit(3)
+        if query.startswith("EMPTY"):
+            response = {web_markdown(abstract="")!r}
+        else:
+            response = {web_markdown()!r}.replace("Agent result", model)
+        print(json.dumps({{"status": "SUCCESS", "response": response}}))
+    """,
+        name="agy-antigravity",
+    )
+    agent_block = (
+        "[providers.antigravity]\n"
+        f"command = {json.dumps(str(command))}\n"
+        "max_concurrency = 2\ntimeout_seconds = 5\n"
+        "[providers.antigravity.web]\nenabled = true\n"
+        + ("" if model is None else "model = " + json.dumps(model) + "\n")
+    )
+    config = (
+        """
+[providers.jina]
+fetch.enabled = true
+[[providers.jina.credentials]]
 api_url = "https://fetch.example.test"
 
-[academic_providers.openalex]
-enabled = true
-[[academic_providers.openalex.credentials]]
+[providers.openalex]
+academic.enabled = true
+[[providers.openalex.credentials]]
 api_url = "https://academic.example.test"
 api_key_env = "ENV_A"
 
-[llm_providers.fetch]
+[providers.fetch]
+type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
-[[llm_providers.fetch.credentials]]
+[[providers.fetch.credentials]]
 api_url = "https://llm.example.test"
 api_key_env = "ENV_D"
 
-[llm_providers.fetch.search]
+[providers.fetch.web]
+enabled = true
 model = "lookup"
 
 [[fetch_llm.providers]]
@@ -147,7 +147,9 @@ model = "fetch-model"
 
 [retry]
 max_attempts = 1
-""" + "\n".join(provider_blocks)
+"""
+        + agent_block
+    )
     paths.config_file.write_text(config)
     calls: list[httpx.Request] = []
 
@@ -191,7 +193,7 @@ max_attempts = 1
         resolve_config(
             load_toml(paths.config_file),
             build_default_registry(),
-            {"ENV_D": "example", "ENV_A": "example"},
+            {"ENV_D": "offline-llm", "ENV_A": "offline-academic"},
             academic_registry=academic_registry,
         ),
         paths,
@@ -235,7 +237,7 @@ async def test_agent_cli_receives_response_after_old_socket_deadline(
 
     async def exercise() -> tuple[int, str, str]:
         outcome = await invoke(
-            paths, ["search", "--question", "q", "--providers", '{"agent:a":[{}]}']
+            paths, ["search", "--question", "q", "--providers", '{"a":[{"interface":"web"}]}']
         )
         await runner_done.wait()
         return outcome
@@ -275,17 +277,18 @@ async def test_agent_cli_receives_response_after_old_socket_deadline(
 @pytest.mark.parametrize(
     "providers",
     [
-        pytest.param({"agent:a": [{}]}, id="agent"),
-        pytest.param({"academic:openalex": [{}]}, id="academic"),
-        pytest.param({"agent:a": [{}], "academic:openalex": [{}]}, id="mixed"),
+        pytest.param({"antigravity": [{"interface": "web"}]}, id="agent"),
+        pytest.param({"openalex": [{"interface": "academic"}]}, id="academic"),
+        pytest.param(
+            {"antigravity": [{"interface": "web"}], "openalex": [{"interface": "academic"}]},
+            id="mixed",
+        ),
     ],
 )
 async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(
     tmp_path: Path, providers: dict[str, list[dict[str, str]]]
 ) -> None:
-    paths, runtime, evidence, http_calls = await build_agent_acceptance(
-        tmp_path, {"a": None}, allow_pin=False
-    )
+    paths, runtime, evidence, http_calls = await build_agent_acceptance(tmp_path, allow_pin=False)
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with _running_daemon(daemon):
         code, out, err = await invoke(
@@ -296,16 +299,18 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(
         assert path.is_absolute() and out == str(path) + "\n"
         assert path.parent == paths.results_dir
         expected: list[Mapping[str, object]] = []
-        if "agent:a" in providers:
+        if "antigravity" in providers:
             expected.append(
                 {"type": "web", "url": "https://example.test/web", "abstract": "harness-default"}
             )
             observation = json.loads(evidence.read_text())
-            assert observation["alias"] == "a" and observation["model"] == "harness-default"
+            assert (
+                observation["alias"] == "antigravity" and observation["model"] == "harness-default"
+            )
             assert observation["branch"] == "web"
         else:
             assert not evidence.exists()
-        if "academic:openalex" in providers:
+        if "openalex" in providers:
             expected.append(_OPENALEX_ROW)
             (academic,) = http_calls
             assert academic.url.host == "academic.example.test"
@@ -336,7 +341,7 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(
         (summary,) = http_calls[before:]
         assert summary.url.host == "llm.example.test"
         assert json.loads(summary.content)["model"] == "fetch-model"
-        if "academic:openalex" in providers:
+        if "openalex" in providers:
             pdf_url = rows[-1]["pdf_url"]
             before = len(http_calls)
             assert await invoke(paths, ["fetch", pdf_url]) == (
@@ -345,7 +350,7 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(
                 "",
             )
             assert_fetch_calls(http_calls[before:], pdf_url, "Readable body extracted from the PDF")
-        gate = runtime.quotas.get_agent("a")
+        gate = runtime.quotas.get_agent("antigravity")
         assert gate is not None and gate.in_use == 0
     assert not paths.socket_file.exists()
 
@@ -359,18 +364,16 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(
 async def test_large_search_preserves_selected_schema_and_empty_success(
     tmp_path: Path, kind: str, mixed: bool, empty: bool
 ) -> None:
-    paths, runtime, evidence, calls = await build_agent_acceptance(
-        tmp_path, {"a": "selected", "b": "unused"}
-    )
+    paths, runtime, evidence, calls = await build_agent_acceptance(tmp_path, "selected")
     cap, provider, model = (
-        (131072, "fetch", "lookup") if kind == "llm" else (98304, "a", "selected")
+        (131072, "fetch", "lookup") if kind == "llm" else (98304, "antigravity", "selected")
     )
     query = (
         ("EMPTY" if empty else "LOOKUP") + "x" * cap + "DroppedMiddle" + "y" * (cap // 3) + "END"
     )
-    providers = {f"{kind}:{provider}": [{"model": model}]}
+    providers = {provider: [{"interface": "web", "model": model}]}
     if mixed:
-        providers["academic:openalex"] = [{}]
+        providers["openalex"] = [{"interface": "academic"}]
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
         code, out, err = await invoke(
             paths,
@@ -423,13 +426,12 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     paths = RuntimePaths.from_home(tmp_path)
     write_valid_config(paths.config_file)
     raw = load_toml(paths.config_file)
-    raw["agent_providers"] = {
-        "primary": {
-            "harness": "antigravity",
-            "command": str(command),
-            "max_concurrency": 1,
-            "search": {},
-        }
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers["antigravity"] = {
+        "command": str(command),
+        "max_concurrency": 1,
+        "web": {"enabled": True},
     }
 
     def unexpected_http(request: httpx.Request) -> httpx.Response:
@@ -446,7 +448,9 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     state: dict[str, object] = {}
     task = asyncio.create_task(
         runtime.search_orchestrator.search(
-            SearchRequest(question="x" * 100000, providers={"agent:primary": (SearchEntry(),)}),
+            SearchRequest(
+                question="x" * 100000, providers={"antigravity": (SearchEntry(interface="web"),)}
+            ),
             request_id="abcd1234",
         )
     )
@@ -455,7 +459,7 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 2)
-        gate = runtime.quotas.get_agent("primary")
+        gate = runtime.quotas.get_agent("antigravity")
         assert gate is not None
         assert_clean(state, gate)
         assert not list(paths.results_dir.glob("*.jsonl"))
@@ -478,9 +482,7 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
 async def test_retired_agent_arguments_start_no_process(
     tmp_path: Path, argv: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    paths, runtime, evidence, calls = await build_agent_acceptance(
-        tmp_path, {"a": None}, allow_pin=False
-    )
+    paths, runtime, evidence, calls = await build_agent_acceptance(tmp_path, allow_pin=False)
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
         with pytest.raises(SystemExit) as caught:
             await invoke(paths, argv)
@@ -495,41 +497,51 @@ async def test_retired_agent_arguments_start_no_process(
 async def test_agent_pinned_selection_duplicate_entries_and_followup_are_independent(
     tmp_path: Path,
 ) -> None:
-    paths, runtime, evidence, calls = await build_agent_acceptance(tmp_path, {"a": None, "b": "m2"})
+    paths, runtime, evidence, calls = await build_agent_acceptance(tmp_path)
     base = ["search", "--question", "q", "--providers"]
-    repeated = [{}, {}, {"model": "m1"}]
+    repeated = [{"interface": "web"}, {"interface": "web"}, {"interface": "web", "model": "m1"}]
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
-        first = await invoke(paths, [*base, '{"agent:b":[{"model":"m2"}]}'])
+        first = await invoke(paths, [*base, '{"antigravity":[{"interface":"web","model":"m2"}]}'])
         assert first[0] == 0 and first[2] == ""
         observations = [json.loads(line) for line in evidence.read_text().splitlines()]
-        assert [(r["alias"], r["model"]) for r in observations] == [("b", "m2")]
+        assert [(r["alias"], r["model"]) for r in observations] == [("antigravity", "m2")]
         assert_results(
             Path(first[1].strip()),
             {"type": "web", "url": "https://example.test/web", "abstract": "m2"},
         )
         outcomes = await asyncio.gather(
-            invoke(paths, [*base, json.dumps({"agent:a": repeated})]),
-            invoke(paths, [*base, '{"agent:b":[{}]}']),
+            invoke(paths, [*base, json.dumps({"antigravity": repeated})]),
+            invoke(paths, [*base, '{"antigravity":[{"interface":"web","model":"m2"}]}']),
         )
         assert all(code == 0 and err == "" for code, _, err in outcomes)
-        both = json.dumps({"agent:a": repeated, "agent:b": [{}]})
+        both = json.dumps({"antigravity": [*repeated, {"interface": "web", "model": "m2"}]})
         assert (await invoke(paths, [*base, both]))[0] == 0
         observations = [json.loads(line) for line in evidence.read_text().splitlines()]
         assert len(observations) == len({r["pid"] for r in observations}) == 9
         assert Counter((r["alias"], r["model"]) for r in observations) == {
-            ("a", "harness-default"): 4,
-            ("a", "m1"): 2,
-            ("b", "m2"): 3,
+            ("antigravity", "harness-default"): 4,
+            ("antigravity", "m1"): 2,
+            ("antigravity", "m2"): 3,
         }
         assert all(r["branch"] == "web" for r in observations)
         assert not calls
 
-        code, _, err = await invoke(paths, ["search", "--question", "q"])
+        code, _, err = await invoke(
+            paths,
+            [
+                "search",
+                "--question",
+                "q",
+                "--include-others",
+                "--providers",
+                '{"antigravity":[{"interface":"web"},{"interface":"web","model":"m2"}]}',
+            ],
+        )
         assert code == 0 and err == "", err
         later = [json.loads(line) for line in evidence.read_text().splitlines()[9:]]
         assert sorted((r["alias"], r["model"]) for r in later) == [
-            ("a", "harness-default"),
-            ("b", "m2"),
+            ("antigravity", "harness-default"),
+            ("antigravity", "m2"),
         ]
         assert sorted(call.url.host for call in calls) == [
             "academic.example.test",
@@ -538,12 +550,25 @@ async def test_agent_pinned_selection_duplicate_entries_and_followup_are_indepen
         (llm,) = [call for call in calls if call.url.host == "llm.example.test"]
         assert json.loads(llm.content)["model"] == "lookup"
 
+        calls.clear()
+        code, _, err = await invoke(paths, ["search", "--question", "q"])
+        assert code == 0 and err == "", err
+        [default] = [json.loads(line) for line in evidence.read_text().splitlines()[11:]]
+        assert (default["alias"], default["model"]) == ("antigravity", "harness-default")
+        assert sorted(call.url.host for call in calls) == [
+            "academic.example.test",
+            "llm.example.test",
+        ]
+
 
 async def test_agent_partial_success_and_all_failure_write_only_valid_results(
     tmp_path: Path,
 ) -> None:
-    paths, runtime, evidence, calls = await build_agent_acceptance(tmp_path, {"a": None})
-    targets = ["--providers", '{"agent:a":[{}],"academic:openalex":[{}]}']
+    paths, runtime, evidence, calls = await build_agent_acceptance(tmp_path)
+    targets = [
+        "--providers",
+        '{"antigravity":[{"interface":"web"}],"openalex":[{"interface":"academic"}]}',
+    ]
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
         code, out, err = await invoke(paths, ["search", "--question", "partial", *targets])
         assert code == 0 and err == "", err

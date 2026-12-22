@@ -1,10 +1,11 @@
 """Business provider interfaces backed by logical credential pools."""
 
 import logging
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
-from typing import Generic, Protocol, TypeVar, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from ..credential_pool import CredentialPool, CredentialReservation
 from ..input_limits import PreparedInput
@@ -23,9 +24,10 @@ from ..url_normalization import NormalizedURL
 from .contracts import (
     AcademicSearchProvider,
     ChatMessage,
+    FetchReservation,
     KeywordSearchHit,
     KeywordSearchProvider,
-    OAResolverMember,
+    NativeAdapters,
     PaperSearchHit,
     PreparedLLMClient,
     URLFetchCandidate,
@@ -35,18 +37,16 @@ from .contracts import (
 from .http import seconds_to_ms
 from .search_inputs import BoundSearch, SearchBinder, SearchInputs, prefer_question
 
-_Adapter = TypeVar("_Adapter")
-
 
 @runtime_checkable
 class _QueryValidator(Protocol):
     def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None: ...
 
 
-class _PooledProvider(Generic[_Adapter]):
+class _PooledProvider(ABC):
     def __init__(
         self,
-        pool: CredentialPool[_Adapter],
+        pool: CredentialPool[NativeAdapters],
         *,
         policies: Mapping[str, OperationPolicy] | None = None,
         extra_body: Mapping[str, NativeOptions] | None = None,
@@ -86,14 +86,19 @@ class _PooledProvider(Generic[_Adapter]):
             return binding
         return BoundSearch(binding.query, primary)
 
+    @staticmethod
+    @abstractmethod
+    def _adapter(member: NativeAdapters, /) -> WebAdapter | AcademicSearchProvider: ...
+
     def _validate_target(
         self, operation: str, target: str, options: PreparedOptions, *, optional_goal: bool = False
     ) -> bool:
         """Only tolerate overflow after every member accepted the primary request."""
         fits = True
 
-        def validate(adapter: _Adapter) -> None:
+        def validate(member: NativeAdapters) -> None:
             nonlocal fits
+            adapter = self._adapter(member)
             if isinstance(adapter, _QueryValidator):
                 try:
                     adapter.validate_query(operation, target, deepcopy(options))
@@ -134,7 +139,9 @@ class _PooledProvider(Generic[_Adapter]):
         return deepcopy(supplied)
 
 
-class PooledWebProvider(_PooledProvider[WebAdapter]):
+class PooledWebProvider(_PooledProvider):
+    _adapter = staticmethod(NativeAdapters.require_web)
+
     def supports_url(self, url: NormalizedURL) -> bool:
         return self._supports_url is None or self._supports_url(url)
 
@@ -143,7 +150,8 @@ class PooledWebProvider(_PooledProvider[WebAdapter]):
     ) -> list[KeywordSearchHit]:
         options = self._snapshot("search", effective_options)
 
-        async def search_member(adapter: WebAdapter) -> list[KeywordSearchHit]:
+        async def search_member(member: NativeAdapters) -> list[KeywordSearchHit]:
+            adapter = self._adapter(member)
             if not isinstance(adapter, KeywordSearchProvider):
                 raise TypeError("Web adapter does not support search")
             if options is None:
@@ -156,9 +164,9 @@ class PooledWebProvider(_PooledProvider[WebAdapter]):
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
         options = self._snapshot("fetch", effective_options)
-        return await self._pool.invoke(lambda adapter: self._fetch(adapter, url, options))
+        return await self._pool.invoke(lambda member: self._fetch(member, url, options))
 
-    async def try_reserve_fetch(self) -> CredentialReservation[WebAdapter] | None:
+    async def try_reserve_fetch(self) -> CredentialReservation[NativeAdapters] | None:
         return await self._pool.try_reserve(set())
 
     async def wait_fetch_available(self, budget: SelectionBudget) -> None:
@@ -178,24 +186,27 @@ class PooledWebProvider(_PooledProvider[WebAdapter]):
     async def fetch_reserved(
         self,
         url: NormalizedURL,
-        first: CredentialReservation[WebAdapter],
+        first: FetchReservation,
         budget: SelectionBudget,
         *,
         effective_options: PreparedOptions | None = None,
     ) -> URLFetchCandidate:
+        reservation = self._pool.require_reservation(first)
         try:
             options = self._snapshot("fetch", effective_options)
         except Exception:
-            await first.release()
+            await reservation.release()
             raise
         return await self._pool.invoke(
-            lambda adapter: self._fetch(adapter, url, options), first=first, budget=budget
+            lambda member: self._fetch(member, url, options),
+            first=reservation,
+            budget=budget,
         )
 
-    @staticmethod
     async def _fetch(
-        adapter: WebAdapter, url: NormalizedURL, options: PreparedOptions | None
+        self, member: NativeAdapters, url: NormalizedURL, options: PreparedOptions | None
     ) -> URLFetchCandidate:
+        adapter = self._adapter(member)
         if not isinstance(adapter, URLFetchProvider):
             raise TypeError("Web adapter does not support fetch")
         if options is None:
@@ -203,22 +214,24 @@ class PooledWebProvider(_PooledProvider[WebAdapter]):
         return await adapter.fetch(url, effective_options=deepcopy(options))
 
 
-class PooledAcademicProvider(_PooledProvider[AcademicSearchProvider]):
+class PooledAcademicProvider(_PooledProvider):
+    _adapter = staticmethod(NativeAdapters.require_academic)
+
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[PaperSearchHit]:
         options = self._snapshot("search", effective_options)
         if options is None:
-            return await self._pool.invoke(lambda adapter: adapter.search(query))
+            return await self._pool.invoke(lambda member: self._adapter(member).search(query))
         return await self._pool.invoke(
-            lambda adapter: adapter.search(query, effective_options=deepcopy(options))
+            lambda member: self._adapter(member).search(query, effective_options=deepcopy(options))
         )
 
 
 class PooledOAResolver:
     def __init__(
         self,
-        pool: CredentialPool[OAResolverMember],
+        pool: CredentialPool[NativeAdapters],
         *,
         effective_options: PreparedOptions | None = None,
     ) -> None:
@@ -228,9 +241,11 @@ class PooledOAResolver:
 
     async def resolve(self, doi: str) -> OAResolution | None:
         if self._options is None:
-            return await self._pool.invoke(lambda adapter: adapter.resolve(doi))
+            return await self._pool.invoke(lambda member: member.require_resolver().resolve(doi))
         return await self._pool.invoke(
-            lambda adapter: adapter.resolve(doi, effective_options=deepcopy(self._options))
+            lambda member: member.require_resolver().resolve(
+                doi, effective_options=deepcopy(self._options)
+            )
         )
 
 
@@ -254,6 +269,11 @@ class PooledLLMClient:
         self, invocation: LLMInvocation, messages: Sequence[ChatMessage]
     ) -> PreparedInput:
         return self._prepare_request(invocation, messages)
+
+    def require_reservation(
+        self, first: FetchReservation
+    ) -> CredentialReservation[PreparedLLMClient]:
+        return self._pool.require_reservation(first)
 
     async def complete_text_reserved(
         self,

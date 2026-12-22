@@ -14,7 +14,7 @@ from ..credential_pool import CredentialReservation
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput
 from ..models import LLMInvocation, StageDecision
-from ..observability import credential_context, elapsed_ms, log_event
+from ..observability import credential_context, elapsed_ms, fetch_stage_context, log_event
 from ..providers.contracts import ChatMessage, PreparedLLMClient, ReservableLLMClient
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..rate_limit import SelectionBudget
@@ -110,6 +110,21 @@ class FetchLLMScheduler:
         *,
         input_chars: int,
         focus_chars: int = 0,
+    ) -> ResultT:
+        with fetch_stage_context(stage), credential_context(None):
+            return await self._run_stage(
+                stage, messages, execute, validate, input_chars=input_chars, focus_chars=focus_chars
+            )
+
+    async def _run_stage(
+        self,
+        stage: FetchLLMStage,
+        messages: Sequence[ChatMessage],
+        execute: Execute[RawT],
+        validate: Callable[[RawT], ResultT],
+        *,
+        input_chars: int,
+        focus_chars: int,
     ) -> ResultT:
         stage_pool = self._stage_pools.get(stage)
         stage_invocations = stage_pool.config.invocations if stage_pool else ()

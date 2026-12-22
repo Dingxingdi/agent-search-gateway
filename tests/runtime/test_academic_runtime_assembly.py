@@ -37,10 +37,8 @@ def _provider_example() -> dict[str, object]:
     from tests.runtime.test_new_web_runtime_assembly import _config as web_config
 
     template = tomllib.loads((Path(__file__).parents[2] / "config.example.toml").read_text())
-    web = template["web_providers"]
-    raw = web_config({name: web[name] for name in ("alphaxiv", "epochal")})
-    raw["academic_providers"] = {"alphaxiv": template["academic_providers"]["alphaxiv"]}
-    return raw
+    providers = template["providers"]
+    return web_config({name: providers[name] for name in ("alphaxiv", "epochal")})
 
 
 @pytest.mark.parametrize(
@@ -53,11 +51,12 @@ async def test_opt_in_service_switches(
     tmp_path: Path, academic: bool, fetch: bool, search: bool, read: bool
 ) -> None:
     raw = _provider_example()
-    sources, web = raw["academic_providers"], raw["web_providers"]
-    assert isinstance(sources, dict) and isinstance(web, dict)
-    sources["alphaxiv"]["enabled"] = academic
-    web["alphaxiv"]["enable_fetch"] = fetch
-    web["epochal"].update(enable_search=search, enable_fetch=read)
+    web = raw["providers"]
+    assert isinstance(web, dict)
+    web["alphaxiv"]["academic"]["enabled"] = academic
+    web["alphaxiv"]["fetch"]["enabled"] = fetch
+    web["epochal"]["web"]["enabled"] = search
+    web["epochal"]["fetch"]["enabled"] = read
     env = {"TEST_LLM": "fixture"}
     registry = build_default_registry()
     papers = build_default_academic_registry()
@@ -110,19 +109,19 @@ async def test_opt_in_service_switches(
 
 
 @pytest.mark.parametrize("separate", [False, True])
-async def test_alphaxiv_namespaces_reserve_independent_members(
+async def test_alphaxiv_interfaces_reserve_from_one_shared_pool(
     tmp_path: Path, separate: bool
 ) -> None:
     raw = _provider_example()
-    sources, web = raw["academic_providers"], raw["web_providers"]
-    assert isinstance(sources, dict) and isinstance(web, dict)
-    sources["alphaxiv"]["enabled"] = web["alphaxiv"]["enable_fetch"] = True
-    web["epochal"].update(enable_search=True, enable_fetch=True)
-    for table in (sources["alphaxiv"], web["alphaxiv"], web["epochal"]):
+    web = raw["providers"]
+    assert isinstance(web, dict)
+    web["alphaxiv"]["academic"]["enabled"] = web["alphaxiv"]["fetch"]["enabled"] = True
+    web["epochal"]["web"]["enabled"] = web["epochal"]["fetch"]["enabled"] = True
+    for table in (web["alphaxiv"], web["epochal"]):
         table["credentials"][0]["max_concurrency"] = 1
     if separate:
-        web["alphaxiv"]["credentials"][0].update(
-            api_key_env="PAPER", api_url="https://reader.test/mcp/v1", max_concurrency=2
+        web["alphaxiv"]["credentials"].append(
+            dict(api_key_env="PAPER", api_url="https://reader.test/mcp/v1", max_concurrency=2)
         )
     env = {
         "ALPHAXIV_API_KEY": "one",
@@ -165,7 +164,9 @@ async def test_alphaxiv_namespaces_reserve_independent_members(
         [search] = runtime.web_search_providers
         assert isinstance(paper, PooledAcademicProvider) and isinstance(reader, PooledWebProvider)
         assert isinstance(epochal, PooledWebProvider) and epochal is search
-        assert configured_capacity(reader).limit == (2 if separate else 1)
+        assert reader._pool is paper._pool
+        capacity = reader._pool._members[0].capacity
+        assert capacity is not None and capacity.limit == 1
         binding = paper.prepare_search(
             SearchInputs("graph", "Which graphs?", ("graph",)), SearchEntry()
         )
@@ -176,9 +177,13 @@ async def test_alphaxiv_namespaces_reserve_independent_members(
                 paper.search(binding.query, effective_options=binding.options)
             )
             await both.wait()
-            assert configured_capacity(paper).in_use == 1
+            assert capacity.in_use == 1
+            if not separate:
+                assert await reader.try_reserve_fetch() is None
+                release.set()
+                await result
             assert (await reader.fetch(url)).content == "Synthetic paper text."
-            assert not result.done()
+            assert result.done() is (not separate)
             [call] = recorder.by_tool["get_paper_content"]
             assert call.request.url.host == ("reader.test" if separate else "api.alphaxiv.org")
             assert call.request.headers["authorization"] == (
@@ -193,7 +198,8 @@ async def test_alphaxiv_namespaces_reserve_independent_members(
         assert len(result.result()) == 2
         assert (await epochal.fetch(url)).content == "page"
         assert epochal_paths == ["/v1/search", "/v1/fetch"]
-        assert all(configured_capacity(p).in_use == 0 for p in (paper, reader, epochal))
+        assert all(m.capacity is not None and m.capacity.in_use == 0 for m in paper._pool._members)
+        assert configured_capacity(epochal).in_use == 0
     finally:
         await runtime.aclose()
 
@@ -205,28 +211,33 @@ async def test_runtime_instantiates_only_enabled_academic_providers_in_configure
     academic_registry = build_default_academic_registry()
     resolver_registry = build_default_oa_resolver_registry()
     raw = _config()
-    raw["academic_providers"] = {
-        "core": {
-            "enabled": True,
-            "credentials": [{"api_key_env": "ENV_CORE", "max_concurrency": 4}],
-        },
-        "arxiv": {"enabled": False},
-        "openalex": {
-            "enabled": True,
-            "credentials": [{"api_key_env": "ENV_A", "max_concurrency": 2}],
-        },
-    }
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {
+            "core": {
+                "academic": {"enabled": True},
+                "credentials": [{"api_key_env": "ENV_CORE", "max_concurrency": 4}],
+            },
+            "arxiv": {"academic": {"enabled": False}},
+            "openalex": {
+                "academic": {"enabled": True},
+                "credentials": [{"api_key_env": "ENV_PAPER", "max_concurrency": 2}],
+            },
+        }
+    )
     resolved = resolve_config(
         raw,
         web_registry,
         {
-            "ENV_A": "x",
-            "ENV_B": "x",
-            "ENV_C": "x",
-            "ENV_D": "x",
-            "ENV_E": "x",
-            "ENV_F": "x",
-            "ENV_CORE": "x",
+            "ENV_A": "value-ENV_A",
+            "ENV_B": "value-ENV_B",
+            "ENV_C": "value-ENV_C",
+            "ENV_D": "value-ENV_D",
+            "ENV_E": "value-ENV_E",
+            "ENV_F": "value-ENV_F",
+            "ENV_CORE": "value-ENV_CORE",
+            "ENV_PAPER": "paper",
         },
         academic_registry=academic_registry,
         oa_resolver_registry=resolver_registry,
@@ -265,7 +276,7 @@ async def test_runtime_instantiates_only_enabled_academic_providers_in_configure
 
 
 @pytest.mark.parametrize("web, academic", [(True, False), (False, True), (True, True)])
-async def test_valyu_categories_select_independent_members(
+async def test_valyu_interfaces_select_members_of_one_pool(
     tmp_path: Path, web: bool, academic: bool
 ) -> None:
     from tests.runtime.test_new_web_runtime_assembly import _config as web_config
@@ -275,7 +286,7 @@ async def test_valyu_categories_select_independent_members(
     def members(category: str) -> list[dict[str, object]]:
         return [
             {
-                "api_key_env": ref,
+                "api_key_env": f"{ref}_{index}",
                 "api_url": f"https://{category}-{index}.test",
                 "max_concurrency": 1,
                 "rate_limits": [{"requests": 1, "period_seconds": 600}],
@@ -286,20 +297,14 @@ async def test_valyu_categories_select_independent_members(
     raw = web_config(
         {
             "valyu": {
-                "enable_search": web,
-                "enable_fetch": web,
+                "web": {"enabled": web},
+                "fetch": {"enabled": web},
                 "credentials": members("web"),
+                "academic": {"enabled": academic},
                 "credential_strategy": "fill_first",
             }
         }
     )
-    raw["academic_providers"] = {
-        "valyu": {
-            "enabled": academic,
-            "credentials": members("academic"),
-            "credential_strategy": "fill_first",
-        }
-    }
     calls: list[tuple[str, str]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -318,7 +323,7 @@ async def test_valyu_categories_select_independent_members(
         resolve_config(
             raw,
             build_default_registry(),
-            dict.fromkeys((ref, "TEST_LLM"), "fixture"),
+            {f"{ref}_0": "first", f"{ref}_1": "second", "TEST_LLM": "fixture"},
             academic_registry=build_default_academic_registry(),
         ),
         RuntimePaths.from_home(tmp_path),
@@ -342,28 +347,28 @@ async def test_valyu_categories_select_independent_members(
             if web:
                 [fetch] = runtime.web_fetch_providers
                 assert isinstance(fetch, PooledWebProvider)
-                w, a = fetch._pool._members[0], paper._pool._members[0]
+                assert fetch._pool is paper._pool
+                w, a = paper._pool._members
                 assert w.rate is not None and a.rate is not None and w.rate is not a.rate
                 assert w.capacity is not a.capacity
                 assert w.rate.next_available_in_seconds() > 0
                 assert a.rate.next_available_in_seconds() == 0
-                assert isinstance(a.adapter, ValyuProvider)
-                assert isinstance(a.adapter._executor, HttpExecutor)
-                assert a.adapter._executor._rate_gate is a.rate
+                assert isinstance(a.adapter.academic, ValyuProvider)
+                assert isinstance(a.adapter.academic._executor, HttpExecutor)
+                assert a.adapter.academic._executor._rate_gate is a.rate
                 reservation = await fetch.try_reserve_fetch()
                 assert reservation is not None
                 try:
                     assert reservation.index == 1
                     assert reservation.member.capacity is not None
                     assert reservation.member.capacity.in_use == 1
-                    async with asyncio.timeout(2):
-                        assert await paper.search("topic") == []
+                    assert await fetch.try_reserve_fetch() is None
                 finally:
                     await reservation.release()
-            else:
+            async with asyncio.timeout(2):
                 assert await paper.search("topic") == []
             assert calls == ([("web-0.test", "web")] if web else []) + [
-                ("academic-0.test", "proprietary")
+                ("web-1.test" if web else "web-0.test", "proprietary")
             ]
     finally:
         await runtime.aclose()
@@ -373,27 +378,34 @@ async def test_valyu_categories_select_independent_members(
 async def test_academic_and_oa_credential_endpoints_and_contacts(
     tmp_path: Path, configured: bool
 ) -> None:
-    raw = _config()
-    raw["web_providers"] = {}
-    raw["academic_providers"] = {
-        "crossref": {
-            "enabled": True,
-            "credentials": [
-                {"api_url": f"https://crossref-{i}.test", "contact_email_env": env}
-                for i, env in enumerate(("FIRST", "SECOND"))
-            ],
+    raw = _config({})
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {
+            "crossref": {
+                "academic": {"enabled": True},
+                "credentials": [
+                    {"api_url": f"https://crossref-{i}.test", "contact_email_env": env}
+                    for i, env in enumerate(("FIRST", "SECOND"))
+                ],
+            }
         }
-    }
-    raw["oa_resolvers"] = {
-        "unpaywall": {
-            "enabled": True,
-            "extra_body": {"resolve": {"filter": "图 +&"}} if configured else {},
-            "credentials": [
-                {"api_url": f"https://oa-{i}.test", "contact_email_env": env}
-                for i, env in enumerate(("FIRST", "SECOND"))
-            ],
+    )
+    providers.update(
+        {
+            "unpaywall": {
+                "resolve": {
+                    "enabled": True,
+                    "extra_body": {"filter": "图 +&"} if configured else {},
+                },
+                "credentials": [
+                    {"api_url": f"https://oa-{i}.test", "contact_email_env": env}
+                    for i, env in enumerate(("FIRST", "SECOND"))
+                ],
+            }
         }
-    }
+    )
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -406,7 +418,7 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(
         "FIRST": "first@example.test",
         "SECOND": "second@example.test",
         "ENV_D": "example",
-        "ENV_E": "example",
+        "ENV_E": "example-e",
     }
     config = resolve_config(
         raw,
@@ -538,25 +550,29 @@ async def build_oa_runtime(
     command: Path | None = None,
     resolve_defaults: dict[str, object] | None = None,
 ) -> Runtime:
-    raw = _config()
-    raw["web_providers"] = {}
-    raw["academic_providers"] = {
-        "openalex": {"enabled": True, "credentials": [{"api_key_env": "ENV_A"}]}
-    }
-    raw["oa_resolvers"] = {
-        "unpaywall": {
-            "enabled": True,
-            "extra_body": {"resolve": resolve_defaults} if resolve_defaults is not None else {},
-            "credentials": [
-                {"contact_email_env": "CONTACT", **credential} for credential in credentials
-            ],
+
+    raw = _config({})
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {"openalex": {"academic": {"enabled": True}, "credentials": [{"api_key_env": "ENV_A"}]}}
+    )
+    providers.update(
+        {
+            "unpaywall": {
+                "resolve": {
+                    "enabled": True,
+                    "extra_body": resolve_defaults if resolve_defaults is not None else {},
+                },
+                "credentials": [
+                    {"contact_email_env": "CONTACT", **credential} for credential in credentials
+                ],
+            }
         }
-    }
+    )
     raw["retry"] = {"max_attempts": 2, "request_timeout_seconds": 3}
     if command is not None:
-        raw["agent_providers"] = {
-            "local": {"harness": "antigravity", "command": str(command), "search": {}}
-        }
+        providers.update({"antigravity": {"command": str(command), "web": {"enabled": True}}})
     config = resolve_config(
         raw,
         build_default_registry(),
@@ -639,17 +655,17 @@ async def test_runtime_shares_oa_results_across_paper_llm_and_agent_search(tmp_p
         command=command,
     )
     try:
-        for index, kind in enumerate((None, "llm:secondary", "agent:local"), 1):
-            providers = {"academic:openalex": (SearchEntry(),)}
+        for index, kind in enumerate((None, "secondary", "antigravity"), 1):
+            providers = {"openalex": (SearchEntry(interface="academic"),)}
             if kind:
-                providers[kind] = (SearchEntry(),)
+                providers[kind] = (SearchEntry(interface="web"),)
             path = await runtime.search_orchestrator.search(
                 SearchRequest(keywords=("q",), question="q", providers=providers),
                 request_id=str(index) * 8,
             )
             rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
             if kind:
-                host = kind.split(":")[0]
+                host = "llm" if kind == "secondary" else "agent"
                 url = f"https://{host}.test/web"
                 assert rows.pop(0) == {
                     "type": "web",
@@ -822,7 +838,8 @@ async def test_oa_cache_bypasses_selection_and_rate_budget(
         resolver = runtime.oa_resolver
         assert resolver is not None
         member = only_member(resolver)
-        assert member.rate is not None and member.adapter._executor._rate_gate is member.rate
+        assert member.rate is not None
+        assert member.adapter.resolve._executor._rate_gate is member.rate
         async with asyncio.timeout(3):
             assert await resolver.resolve("10.1234/cached") is None
             assert member.rate.next_available_in_seconds() == period

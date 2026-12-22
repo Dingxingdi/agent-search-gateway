@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -7,16 +8,35 @@ import pytest
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import OAResolution, SearchRequest
+from agent_search_gateway.models import (
+    AgentInvocation,
+    LLMInvocation,
+    OAResolution,
+    SearchRequest,
+    URLStatus,
+)
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import PaperSearchHit
+from agent_search_gateway.providers.contracts import (
+    AcademicSearchProvider,
+    AgentTextRunner,
+    ChatMessage,
+    KeywordSearchHit,
+    OAResolver,
+    PaperSearchHit,
+)
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.orchestrators.test_keyword_search_pipeline import _stages
-from tests.support.fakes import FakeAcademicSearchProvider, FakeOAResolver
+from tests.support.fakes import (
+    FakeAcademicSearchProvider,
+    FakeKeywordSearchProvider,
+    FakeLLMClient,
+    FakeOAResolver,
+)
+from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
 PRIORITY = ("arxiv", "semantic_scholar", "openalex", "dblp", "crossref", "core")
@@ -227,6 +247,292 @@ class ControlledProvider:
         self.started.set()
         await self.release.wait()
         return [self.hit]
+
+
+_LANDING = "https://publisher.test/paper"
+_DOI = "10.1000/shared"
+_PDF = "https://publisher.test/paper.pdf"
+_QUERY = SearchRequest(keywords=("topic",), question="topic")
+
+
+def _generated(title: str = "Generated", doi: str = _DOI, url: str = _LANDING) -> str:
+    return (
+        f"## Paper\nTitle: {title}\nAuthors: Model\nAbstract: Summary\nDOI: {doi}\narXiv:\n"
+        f"Published:\nUpdated:\nURL: {url}\nPDF: {_PDF}\nVenue:\nTopics:\n"
+        "Citations:\nOpen Access: unknown\nOA Status:\nLicense:"
+    )
+
+
+def _generated_search(
+    tmp_path: Path,
+    store: URLStore,
+    *,
+    markdown: str = _generated(),
+    runner: AgentTextRunner | None = None,
+    native: Sequence[AcademicSearchProvider] = (),
+    web: Sequence[FakeKeywordSearchProvider] = (),
+    resolver: OAResolver | None = None,
+) -> SearchOrchestrator:
+    papers = LLMInvocation("custom", "papers")
+    agents = (AgentInvocation("antigravity", "papers"),) if runner else ()
+    stages = make_llm_stages(
+        {"custom": FakeLLMClient("custom", text_result=markdown)},
+        judge=papers,
+        safety=papers,
+        content_clean=papers,
+        focus_summary=papers,
+        agent_runners={"antigravity": runner} if runner else {},
+    )
+    return SearchOrchestrator(
+        keyword_providers=web,
+        academic_providers=native,
+        llm_invocations=(),
+        academic_llm_invocations=(papers,),
+        llm_protocols={"custom": ("openai", "chat_completions")},
+        academic_agent_invocations=agents,
+        provider_order=(
+            "custom",
+            *(agent.provider for agent in agents),
+            *(provider.name for provider in web),
+            *(provider.name for provider in native),
+        ),
+        stages=stages,
+        paper_resolver=resolver,
+        store=store,
+        result_writer=ResultWriter(tmp_path),
+    )
+
+
+async def test_generated_paper_cannot_displace_native_metadata_or_cached_web_body(
+    tmp_path: Path,
+) -> None:
+    store = URLStore()
+    native = ControlledProvider(
+        "openalex",
+        _hit("openalex", "W1", title="Native", abstract="Original", doi=_DOI, url=_LANDING),
+    )
+
+    async def run(model: str | None, messages: Sequence[ChatMessage]) -> str:
+        await native.started.wait()
+        native.release.set()
+        return _generated()
+
+    wrapper = "https://www.google.com/goto?url=https%3A%2F%2Fpublisher.test%2Fpaper"
+    web = FakeKeywordSearchProvider(
+        "web",
+        [
+            KeywordSearchHit(_LANDING, snippet="First"),
+            KeywordSearchHit(wrapper, snippet="Later", content="Full text"),
+            KeywordSearchHit("https://other.test/page", snippet="Independent"),
+        ],
+    )
+    search = _generated_search(tmp_path, store, runner=run, native=[native], web=[web])
+    async with asyncio.timeout(3):
+        path = await search.search(_QUERY, request_id="ac001001")
+    page, paper = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    assert page == {"type": "web", "url": "https://other.test/page", "abstract": "Independent"}
+    assert paper["type"] == "paper" and paper["url"] == _LANDING
+    assert paper["title"] == "Native" and paper["abstract"] == "Original"
+    assert paper["authors"] == ["A. Author"] and paper["identifiers"]["doi"] == _DOI
+    assert paper["sources"] == ["openalex", "agent:antigravity", "llm:custom"]
+    assert paper["pdf_url"] == _PDF
+    assert store.get(normalize_url(_PDF)) is None
+    assert store.get(normalize_url(wrapper)) is None
+    record = store.get(normalize_url(_LANDING))
+    assert record is not None and record.status is URLStatus.NEED_JUDGE
+    assert record.content == "Full text" and record.abstract == "First"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "process", "malformed"])
+async def test_generated_failure_spares_successful_paper(tmp_path: Path, failure: str) -> None:
+    from agent_search_gateway.providers.agent.antigravity_cli import run_antigravity
+    from tests.support.agent_cli import write_fake_cli
+
+    store = URLStore()
+    attempted = asyncio.Event()
+    marker = tmp_path / "started"
+
+    async def run(model: str | None, messages: Sequence[ChatMessage]) -> str:
+        attempted.set()
+        if failure == "timeout":
+            raise TimeoutError
+        if failure == "malformed":
+            return _generated("Discard", "10.1000/bad", "https://bad.test/page") + "\n## Paper"
+        cli = write_fake_cli(tmp_path, f"Path({str(marker)!r}).touch()\nsys.exit(2)")
+        return await run_antigravity(
+            model,
+            messages,
+            provider_name="antigravity",
+            command=str(cli),
+            timeout_seconds=3,
+            pass_env=(),
+            quota=None,
+        )
+
+    search = _generated_search(tmp_path, store, runner=run)
+    path = await search.search(_QUERY, request_id="ac001002")
+    assert attempted.is_set()
+    if failure == "process":
+        assert marker.exists()
+    assert json.loads(Path(path).read_text())["sources"] == ["llm:custom"]
+    assert store.get(normalize_url("https://bad.test/page")) is None
+
+
+async def test_generated_invalid_paper_needs_another_completed_batch(tmp_path: Path) -> None:
+    invalid = _generated() + "\n## Paper"
+    store = URLStore()
+    failed = _generated_search(tmp_path, store, markdown=invalid)
+    with pytest.raises(ExecutionFailure) as caught:
+        await failed.search(_QUERY, request_id="ac001003")
+    assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
+    assert not list(tmp_path.iterdir())
+
+    empty = FakeAcademicSearchProvider("openalex", [])
+    mixed = _generated_search(tmp_path, store, markdown=invalid, native=[empty])
+    path = await mixed.search(_QUERY, request_id="ac001004")
+    assert Path(path).read_bytes() == b""
+    assert store.get(normalize_url(_LANDING)) is None
+
+
+async def test_generated_conflict_does_not_bridge_strong_ids_or_reorder_hits(
+    tmp_path: Path,
+) -> None:
+    native = FakeAcademicSearchProvider("openalex", [_hit("openalex", "W1", doi=_DOI)])
+    markdown = "\n".join(
+        [
+            _generated("Zulu", "10.1000/z", "https://z.test/p").replace(
+                "arXiv:", "arXiv: 2401.00001"
+            ),
+            _generated("Bridge").replace("arXiv:", "arXiv: 2401.00001"),
+            _generated("Alpha", "10.1000/a", "https://a.test/p"),
+        ]
+    )
+    store = URLStore()
+    search = _generated_search(tmp_path, store, markdown=markdown, native=[native])
+    path = await search.search(_QUERY, request_id="ac001005")
+    rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    assert [(row["title"], row["identifiers"]["doi"], row["sources"]) for row in rows] == [
+        ("Paper", _DOI, ["openalex"]),
+        ("Zulu", "10.1000/z", ["llm:custom"]),
+        ("Alpha", "10.1000/a", ["llm:custom"]),
+    ]
+    assert store.get(normalize_url(_LANDING)) is None
+
+
+async def test_generated_waiter_cancellation_spares_shared_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.academic.test_cached_oa_resolver import _GatedResolver, _watch_followers
+
+    upstream = _GatedResolver()
+    gate = upstream.gates[_DOI]
+    cache = CachedOAResolver(upstream)
+    joined = _watch_followers(cache, monkeypatch)
+    search = _generated_search(tmp_path, URLStore(), resolver=cache)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        leader = group.create_task(search.search(_QUERY, request_id="ac001006"))
+        await gate.entered.wait()
+        waiter = group.create_task(search.search(_QUERY, request_id="ac001007"))
+        await joined.wait()
+        joined.clear()
+        survivor = group.create_task(search.search(_QUERY, request_id="ac001008"))
+        await joined.wait()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert gate.active == 1
+        gate.release.set()
+
+    assert gate.calls == 1
+    assert not (tmp_path / "search-ac001007.jsonl").exists()
+    for task in (leader, survivor):
+        assert json.loads(Path(task.result()).read_text())["is_open_access"] is True
+
+
+@pytest.mark.parametrize("failure", ["timeout", "rate_limit"])
+async def test_generated_oa_outage_is_retryable_and_recovery_is_cached(
+    tmp_path: Path, failure: str
+) -> None:
+    import httpx
+
+    from tests.academic.test_cached_oa_resolver import _pooled_unpaywall
+
+    calls = 0
+    recovered = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if recovered:
+            return httpx.Response(
+                200, json={"is_oa": True, "oa_status": "green", "oa_locations": []}
+            )
+        if failure == "timeout":
+            raise httpx.ReadTimeout("timeout", request=request)
+        return httpx.Response(429)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        cache = CachedOAResolver(_pooled_unpaywall(client))
+        search = _generated_search(tmp_path, URLStore(), resolver=cache)
+        first = await search.search(_QUERY, request_id="ac001009")
+        row = json.loads(Path(first).read_text())
+        assert row["identifiers"]["doi"] == _DOI and row["is_open_access"] is None
+        assert calls > 0
+        failed_calls = calls
+        recovered = True
+        second = await search.search(_QUERY, request_id="ac001010")
+        third = await search.search(_QUERY, request_id="ac001011")
+        assert json.loads(Path(second).read_text())["oa_status"] == "green"
+        assert Path(second).read_bytes() == Path(third).read_bytes()
+        assert calls == failed_calls + 1
+
+
+@pytest.mark.parametrize("failure", ["serialize", "write", "close", "collision"])
+async def test_generated_publication_failure_keeps_committed_url_and_doi(
+    tmp_path: Path, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = FakeOAResolver(None)
+    cache = CachedOAResolver(upstream)
+    store = URLStore()
+    page = normalize_url("https://other.test/page")
+    web = FakeKeywordSearchProvider("web", [KeywordSearchHit(page, snippet="Web", content="Body")])
+    markdown = _generated("Bad\ud800") if failure == "serialize" else _generated()
+    search = _generated_search(tmp_path, store, markdown=markdown, web=[web], resolver=cache)
+    target = tmp_path / "search-ac001012.jsonl"
+    if failure == "collision":
+        target.write_text("winner")
+    elif failure in {"write", "close"}:
+        handle = target.open("x", encoding="utf-8")
+        write, close = handle.write, handle.close
+
+        def fail_paper(line: str) -> int:
+            if '"type":"paper"' in line:
+                raise OSError("write")
+            return write(line)
+
+        def fail_close() -> None:
+            close()
+            raise OSError("close")
+
+        monkeypatch.setattr(Path, "open", lambda *a, **kw: handle)
+        if failure == "write":
+            monkeypatch.setattr(handle, "write", fail_paper)
+        else:
+            monkeypatch.setattr(handle, "close", fail_close)
+
+    errors = {"serialize": UnicodeEncodeError, "collision": FileExistsError}
+    with pytest.raises(errors.get(failure, OSError)):
+        await search.search(_QUERY, request_id="ac001012")
+    if failure == "collision":
+        assert target.read_text() == "winner"
+    else:
+        assert not list(tmp_path.iterdir())
+    record = store.get(page)
+    assert record is not None and record.content == "Body"
+    assert store.get(normalize_url(_LANDING)) is not None
+    assert upstream.calls == [_DOI]
+    assert await cache.resolve(_DOI) is None
+    assert upstream.calls == [_DOI]
 
 
 async def test_providers_run_concurrently_but_output_uses_configured_order(tmp_path: Path) -> None:

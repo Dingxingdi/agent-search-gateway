@@ -150,7 +150,10 @@ async def test_queued_invocation_gets_its_own_budget_after_old_deadline(
                 SearchRequest(
                     question="q",
                     providers={
-                        "agent:a": (SearchEntry(model="first"), SearchEntry(model="second"))
+                        "a": (
+                            SearchEntry(model="first", interface="web"),
+                            SearchEntry(model="second", interface="web"),
+                        )
                     },
                 ),
                 request_id="11111111",
@@ -272,7 +275,12 @@ async def test_external_cancellation_remains_cancellation_and_awaits_cleanup(
         search.search(
             SearchRequest(
                 question="q",
-                providers={"agent:a": (SearchEntry(model="first"), SearchEntry(model="second"))},
+                providers={
+                    "a": (
+                        SearchEntry(model="first", interface="web"),
+                        SearchEntry(model="second", interface="web"),
+                    )
+                },
             ),
             request_id="11111111",
         )
@@ -300,7 +308,10 @@ async def test_single_agent_timeout_keeps_partial_success_semantics(tmp_path: Pa
     path = Path(
         await search.search(
             SearchRequest(
-                question="q", providers={"agent:a": (SearchEntry(), SearchEntry(model="slow"))}
+                question="q",
+                providers={
+                    "a": (SearchEntry(interface="web"), SearchEntry(model="slow", interface="web"))
+                },
             ),
             request_id="11111111",
         )

@@ -1,5 +1,21 @@
 import pytest
 
+from agent_search_gateway.providers.academic.defaults import (
+    build_default_academic_registry,
+    build_default_oa_resolver_registry,
+)
+from agent_search_gateway.providers.academic.registry import (
+    AcademicProviderRegistration,
+    AcademicProviderRegistry,
+    OAResolverRegistration,
+    OAResolverRegistry,
+)
+from agent_search_gateway.providers.catalog import (
+    ANTIGRAVITY,
+    ProviderCatalog,
+    build_provider_catalog,
+    validate_custom_llm,
+)
 from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
     ProviderCapabilities,
@@ -342,3 +358,113 @@ def test_new_rest_providers_are_registered_in_approved_order() -> None:
         assert entry.capabilities == ProviderCapabilities(search=True, fetch=True)
         assert entry.requires_api_key
         assert entry.allowed_config_keys == entry.credential_option_keys == frozenset({"api_url"})
+
+
+@pytest.fixture
+def builtin_catalog() -> ProviderCatalog:
+    return build_provider_catalog(
+        build_default_registry(),
+        build_default_academic_registry(),
+        build_default_oa_resolver_registry(),
+    )
+
+
+def test_catalog_keeps_both_valyu_search_registrations() -> None:
+    from agent_search_gateway.providers.search_inputs import prefer_terms
+
+    web_registry = build_default_registry()
+    academic_registry = build_default_academic_registry()
+    catalog = build_provider_catalog(
+        web_registry, academic_registry, build_default_oa_resolver_registry()
+    )
+    assert list(catalog).count("valyu") == 1
+
+    capabilities = catalog["valyu"]
+    assert {interface: cap.operation for interface, cap in capabilities.items()} == {
+        "web": "search",
+        "academic": "search",
+        "fetch": "fetch",
+    }
+
+    web = web_registry.require("valyu")
+    academic = academic_registry.require("valyu")
+    assert capabilities["web"].registration is web
+    assert capabilities["academic"].registration is academic
+    assert capabilities["fetch"].registration is web
+    assert web.factory is ValyuAdapter
+    assert web.factory is not academic.factory
+    assert web.bind_search is academic.bind_search is prefer_terms
+    assert web.operation_policies["search"] is not academic.operation_policies["search"]
+
+
+@pytest.mark.parametrize(
+    ("name", "operations"),
+    [
+        ("alphaxiv", {"academic": "search", "fetch": "fetch"}),
+        ("epochal", {"web": "search", "fetch": "fetch"}),
+        ("unpaywall", {"resolve": "resolve"}),
+        ("antigravity", {"web": "search", "academic": "search", "fetch": "fetch"}),
+    ],
+)
+def test_catalog_exposes_exact_provider_operations(
+    builtin_catalog: ProviderCatalog, name: str, operations: dict[str, str]
+) -> None:
+    assert name in builtin_catalog
+    assert {
+        interface: cap.operation for interface, cap in builtin_catalog[name].items()
+    } == operations
+
+
+@pytest.mark.parametrize(
+    ("name", "provider_type", "error"),
+    [
+        ("", "llm", "provider name"),
+        ("  ", "llm", "provider name"),
+        ("llm:custom", "llm", "provider name"),
+        ("valyu", "llm", "reserved"),
+        ("arxiv", "llm", "reserved"),
+        ("unpaywall", "llm", "reserved"),
+        ("antigravity", "llm", "reserved"),
+        ("custom", None, r"providers\.custom\.type"),
+        ("custom", "LLM", r"providers\.custom\.type"),
+        ("custom", True, r"providers\.custom\.type"),
+        ("Valyu", "llm", None),
+        ("Antigravity", "llm", None),
+    ],
+)
+def test_catalog_validates_custom_llm_declarations(
+    builtin_catalog: ProviderCatalog, name: str, provider_type: object, error: str | None
+) -> None:
+    if error is None:
+        validate_custom_llm(name, provider_type, builtin_catalog)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_custom_llm(name, provider_type, builtin_catalog)
+
+
+def test_catalog_is_a_read_only_snapshot_of_injected_registries() -> None:
+    registry = ProviderRegistry()
+    academic_registry = AcademicProviderRegistry()
+    oa_resolver_registry = OAResolverRegistry()
+    web = WebProviderRegistration(
+        "shared", ProviderCapabilities(True, False), _factory, frozenset()
+    )
+    academic = AcademicProviderRegistration("shared", _factory)
+    resolver = OAResolverRegistration("resolver", _factory)
+    registry.register(web)
+    academic_registry.register(academic)
+    oa_resolver_registry.register(resolver)
+
+    catalog = build_provider_catalog(registry, academic_registry, oa_resolver_registry)
+    oa_resolver_registry.register(OAResolverRegistration("new", _factory))
+
+    assert list(catalog) == ["shared", "resolver", ANTIGRAVITY]
+    assert list(catalog["shared"]) == ["web", "academic"]
+    assert catalog["shared"]["web"].registration is web
+    assert catalog["shared"]["academic"].registration is academic
+    assert catalog["resolver"]["resolve"].registration is resolver
+    assert all(cap.registration is None for cap in catalog[ANTIGRAVITY].values())
+    with pytest.raises(TypeError):
+        catalog["replacement"] = catalog["shared"]  # type: ignore[index]
+    with pytest.raises(TypeError):
+        catalog["shared"]["web"] = catalog["resolver"]["resolve"]  # type: ignore[index]

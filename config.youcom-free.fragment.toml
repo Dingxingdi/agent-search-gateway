@@ -1,11 +1,12 @@
 # Replacement fragment, not a complete gateway configuration.
-# Replace the existing [web_providers.youcom] table; do not append a duplicate.
-# Remove its api_key_env line. An existing YDC_API_KEY environment value is ignored.
+# Replace the entire [providers.youcom] table, including any interface subtables
+# and every [[providers.youcom.credentials]] entry. Keep only the table below.
+# Omit api_key_env. An existing YDC_API_KEY environment value can stay.
 # Public free quota may change; local rate_limits do not track its remaining balance.
-[web_providers.youcom]
-enable_search = true
-enable_fetch = true
+[providers.youcom]
+web.enabled = true
+fetch.enabled = true
 
-[[web_providers.youcom.credentials]]
+[[providers.youcom.credentials]]
 api_url = "https://api.you.com/mcp/free"
-# No limits configured: no capacity or rate gate.
+# No static limits configured. Anonymous members share the service's 429 cooldown.

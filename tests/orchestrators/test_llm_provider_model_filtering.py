@@ -86,7 +86,7 @@ def _row(identity: str) -> dict[str, str]:
     return {"type": "web", "url": f"https://example.com/web/{identity}", "abstract": identity}
 
 
-MAIN = (SearchEntry(), SearchEntry(model="gpt-5-mini"))
+MAIN = (SearchEntry(interface="web"), SearchEntry(model="gpt-5-mini", interface="web"))
 DEFAULTS = ["openai_main/gpt-5", "deepseek_main/deepseek-v3", "azure_main/gpt-5"]
 
 
@@ -96,9 +96,9 @@ DEFAULTS = ["openai_main/gpt-5", "deepseek_main/deepseek-v3", "azure_main/gpt-5"
         (None, DEFAULTS),
         (
             {
-                "llm:openai_main": MAIN,
-                "llm:deepseek_main": (SearchEntry(),),
-                "llm:azure_main": (SearchEntry(),),
+                "openai_main": MAIN,
+                "deepseek_main": (SearchEntry(interface="web"),),
+                "azure_main": (SearchEntry(interface="web"),),
             },
             [
                 "openai_main/gpt-5",
@@ -107,15 +107,15 @@ DEFAULTS = ["openai_main/gpt-5", "deepseek_main/deepseek-v3", "azure_main/gpt-5"
                 "azure_main/gpt-5",
             ],
         ),
-        ({"llm:openai_main": MAIN}, ["openai_main/gpt-5", "openai_main/gpt-5-mini"]),
+        ({"openai_main": MAIN}, ["openai_main/gpt-5", "openai_main/gpt-5-mini"]),
         (
             {
-                "llm:azure_main": (SearchEntry(model="gpt-5"),),
-                "llm:openai_main": (SearchEntry(model="gpt-5"),),
+                "azure_main": (SearchEntry(model="gpt-5", interface="web"),),
+                "openai_main": (SearchEntry(model="gpt-5", interface="web"),),
             },
             ["openai_main/gpt-5", "azure_main/gpt-5"],
         ),
-        ({"llm:openai_main": (SearchEntry(model="gpt-5"),)}, ["openai_main/gpt-5"]),
+        ({"openai_main": (SearchEntry(model="gpt-5", interface="web"),)}, ["openai_main/gpt-5"]),
     ],
 )
 async def test_llm_search_uses_only_selected_invocations(
@@ -150,13 +150,13 @@ async def test_llm_search_uses_only_selected_invocations(
 @pytest.mark.parametrize(
     ("selector", "entry", "message"),
     [
-        ("llm:missing", {}, "Search selector has no enabled match"),
-        ("llm:missing", {"model": "missing-model"}, "Search selector has no enabled match"),
-        ("llm:missing", {"model": "gpt-5"}, "Search selector has no enabled match"),
-        ("llm:fetch_only", {"extra_body": {}}, "Search selector has no enabled match"),
-        ("llm:openai", {}, "Search selector has no enabled match"),
+        ("missing", {}, "Search selector has no enabled match"),
+        ("missing", {"model": "missing-model"}, "Search selector has no enabled match"),
+        ("missing", {"model": "gpt-5"}, "Search selector has no enabled match"),
+        ("fetch_only", {"extra_body": {}}, "Search selector has no enabled match"),
+        ("openai", {}, "Search selector has no enabled match"),
         ("", {}, "Invalid search providers"),
-        ("llm:openai_main", {"model": " \t "}, "Invalid search providers"),
+        ("openai_main", {"model": " \t "}, "Invalid search providers"),
     ],
 )
 async def test_llm_invalid_selection_never_starts_work(
@@ -166,7 +166,10 @@ async def test_llm_invalid_selection_never_starts_work(
     with pytest.raises(InputFailure) as error:
         await orchestrator.search(
             parse_search_request(
-                {"question": "prompt", "providers": {"llm:azure_main": [{}], selector: [entry]}}
+                {
+                    "question": "prompt",
+                    "providers": {"azure_main": [{"interface": "web"}], selector: [entry]},
+                }
             ),
             request_id="11111111",
         )
@@ -189,7 +192,7 @@ async def test_llm_model_override_never_expands_to_other_aliases(
 ) -> None:
     search, clients, _ = _build(tmp_path)
     request = parse_search_request(
-        {"question": "q", "providers": {"llm:openai_main": [{"model": model}]}}
+        {"question": "q", "providers": {"openai_main": [{"interface": "web", "model": model}]}}
     )
     await search.search(request, request_id="11111111")
     assert [item.model for item, _ in clients["openai_main"].text_calls] == [model]
@@ -202,14 +205,14 @@ async def test_llm_empty_runtime_and_empty_prompt_priority(tmp_path: Path) -> No
         await orchestrator.search(SearchRequest(question="prompt"), request_id="11111111")
     assert error.value.code is ErrorCode.NO_SEARCH_PROVIDERS
     with pytest.raises(InputFailure) as empty:
-        parse_search_request({"providers": {"llm:missing": [{}]}})
+        parse_search_request({"providers": {"missing": [{"interface": "web"}]}})
     assert empty.value.code is ErrorCode.EMPTY_QUERY
 
 
 def _request(
-    question: str = "prompt", entries: tuple[SearchEntry, ...] = (SearchEntry(),)
+    question: str = "prompt", entries: tuple[SearchEntry, ...] = (SearchEntry(interface="web"),)
 ) -> SearchRequest:
-    return SearchRequest(question=question, providers={"llm:openai_main": entries})
+    return SearchRequest(question=question, providers={"openai_main": entries})
 
 
 async def test_llm_selected_failure_does_not_fall_back(tmp_path: Path) -> None:
@@ -226,7 +229,7 @@ async def test_llm_selected_failure_does_not_fall_back(tmp_path: Path) -> None:
 
 
 async def test_llm_partial_selected_success_and_duplicate_execution(tmp_path: Path) -> None:
-    duplicate = SearchEntry(extra_body={"temperature": 0.9})
+    duplicate = SearchEntry(extra_body={"temperature": 0.9}, interface="web")
     orchestrator, clients, _ = _build(tmp_path)
     clients["openai_main"].fail_models.add("gpt-5-mini")
     path = Path(
@@ -268,8 +271,8 @@ async def test_llm_keeps_selected_other_family_success(tmp_path: Path, failed_fa
             SearchRequest(
                 question="prompt",
                 providers={
-                    "llm:openai_main": (SearchEntry(),),
-                    "academic:crossref": (SearchEntry(),),
+                    "openai_main": (SearchEntry(interface="web"),),
+                    "crossref": (SearchEntry(interface="academic"),),
                 },
             ),
             request_id="11111111",
@@ -294,7 +297,12 @@ async def test_llm_concurrent_selectors_and_next_default_request_are_isolated(
         orchestrator.search(
             SearchRequest(
                 question="second",
-                providers={"llm:azure_main": (SearchEntry(), SearchEntry(model="another"))},
+                providers={
+                    "azure_main": (
+                        SearchEntry(interface="web"),
+                        SearchEntry(model="another", interface="web"),
+                    )
+                },
             ),
             request_id="22222222",
         )
@@ -358,7 +366,13 @@ async def test_llm_debug_events_name_only_selected_search_invocation(tmp_path: P
     logger, stream = structured_test_logger("filtering-test")
     orchestrator, _, _ = _build(tmp_path, logger=logger)
     await orchestrator.search(
-        _request(entries=(SearchEntry(), SearchEntry(model="PRIVATE_MODEL"))), request_id="11111111"
+        _request(
+            entries=(
+                SearchEntry(interface="web"),
+                SearchEntry(model="PRIVATE_MODEL", interface="web"),
+            )
+        ),
+        request_id="11111111",
     )
     started = [line for line in stream.getvalue().splitlines() if "event=provider_started" in line]
     assert len(started) == 2

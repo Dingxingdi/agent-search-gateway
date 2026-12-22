@@ -524,7 +524,7 @@ async def test_distinct_url_fetches_share_quota_and_cursor_but_keep_request_stat
 
     logger, stream = structured_test_logger("tests.fetch.distinct-urls")
     waiting = _event_signal(logger, "quota_waiting")
-    gate = CapacityGate(1, provider="llm", quota_kind="llm", logger=logger)
+    gate = CapacityGate(1, logger=logger)
     client = FocusClient("llm")
     pool = ResolvedLLMInvocationPool(
         tuple(LLMInvocation("llm", model, {}) for model in ("a", "b")),

@@ -4,8 +4,10 @@ import asyncio
 import json
 import logging
 import shlex
+from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
@@ -16,6 +18,7 @@ from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, Erro
 from agent_search_gateway.input_limits import TRUNCATION_MARKER
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
+    fetch_content_messages,
     focus_summary_messages,
     judge_messages,
     safety_messages,
@@ -39,7 +42,10 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _metadata,
 )
 from tests.doctor._support import environment_name, write_valid_config
+from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
+from tests.support.controlled import ControlledProvider
+from tests.support.unified_quotas import QuotaClock, quota_runtime
 from tests.support.unified_search import (
     LATE_LAST,
     PAPER,
@@ -59,7 +65,11 @@ _RAW = "<article>Offline raw body sentinel</article>"
 _ACCEPT = '{"ok":true}'
 _CLEAN = "Clean article"
 _RETRY = {"max_attempts": 2, "base_delay_seconds": 0.001, "max_delay_seconds": 0.001}
-_ENV = {"MEMBER_1": "offline-key-first", "MEMBER_2": "offline-key-second"}
+_ENV = {
+    "MEMBER_1": "offline-key-first",
+    "MEMBER_2": "offline-key-second",
+    "BACKUP_KEY": "offline-backup",
+}
 
 
 @pytest.fixture
@@ -79,10 +89,15 @@ def _alias(
     name: str, members: int = 1, *, endpoint: str = "chat_completions", **limits: int
 ) -> dict[str, object]:
     return {
+        "type": "llm",
         "protocol": _ENDPOINTS[endpoint][0],
         "api_endpoint": endpoint,
         "credentials": [
-            {"api_url": f"https://{name}.test", "api_key_env": f"MEMBER_{n}", **limits}
+            {
+                "api_url": f"https://{name}.test",
+                "api_key_env": "BACKUP_KEY" if name == "backup" else f"MEMBER_{n}",
+                **limits,
+            }
             for n in range(1, members + 1)
         ],
     }
@@ -152,7 +167,7 @@ def _assert_wire(
     _, path, header = _ENDPOINTS[endpoint]
     assert request.method == "POST"
     assert str(request.url) == f"https://{host}.test{path}"
-    credential = _ENV[member]
+    credential = _ENV["BACKUP_KEY" if host == "backup" else member]
     assert request.headers[header] == ("Bearer " if header == "authorization" else "") + credential
     assert {"authorization", "x-api-key", "x-goog-api-key"}.intersection(request.headers) == {
         header
@@ -164,7 +179,7 @@ async def test_mixed_protocol_fetch_runs_four_stages(paths: RuntimePaths) -> Non
     endpoints = ("responses", "messages", "interactions", "chat_completions")
     pairs = list(zip(_STAGES, endpoints, strict=True))
     overrides = {
-        "llm_providers": {ep: _alias(ep, endpoint=ep) for ep in endpoints},
+        "providers": {ep: _alias(ep, endpoint=ep) for ep in endpoints},
         "fetch_llm": {
             stage: {"providers": [_invocation(ep, stage, endpoint=ep)]} for stage, ep in pairs
         },
@@ -250,7 +265,7 @@ async def test_native_nested_llm_provider_failover_refits_original_page(
         providers=[_invocation("public", "backup", endpoint="messages")],
     )
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": _alias("primary"),
             "preferred": preferred,
             "public": _alias("public", endpoint="messages"),
@@ -317,7 +332,7 @@ async def test_fresh_fetch_completes_after_nested_llm_provider_failover(
         providers=[_invocation("backup", "general", route="public")],
     )
     overrides = {
-        "llm_providers": {"primary": _alias("primary", 2), "backup": _alias("backup")},
+        "providers": {"primary": _alias("primary", 2), "backup": _alias("backup")},
         "fetch_llm": pools,
         "retry": _RETRY,
     }
@@ -362,7 +377,7 @@ async def test_fresh_fetch_completes_after_nested_llm_provider_failover(
             ("primary.test", "safety"),
         ]
         assert [r.headers["Authorization"] for r in chat[:4]] == [
-            f"Bearer {_ENV[name]}" for name in ("MEMBER_1", "MEMBER_1", "MEMBER_2", "MEMBER_1")
+            f"Bearer {_ENV[name]}" for name in ("MEMBER_1", "MEMBER_1", "MEMBER_2", "BACKUP_KEY")
         ]
         messages = payloads[0]["messages"]
         assert messages[-1] == {"role": "user", "content": f"Candidate content:\n{_RAW}"}
@@ -396,20 +411,18 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
     }
     default_options = {"max_tokens": 64} if endpoint == "messages" else {}
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": {
                 **_alias("primary", endpoint=endpoint),
-                "search": {"model": "plain", "extra_body": default_options},
+                "web": {"enabled": True, "model": "plain", "extra_body": default_options},
             },
-            "chat": {**_alias("chat"), "search": {"model": "lookup"}},
+            "chat": {**_alias("chat"), "web": {"enabled": True, "model": "lookup"}},
+            "unpaywall": {
+                "resolve": {"enabled": True},
+                "credentials": [{"api_url": "https://oa.test", "contact_email_env": "OA_EMAIL"}],
+            },
         },
         "fetch_llm": pools,
-        "oa_resolvers": {
-            "unpaywall": {
-                "enabled": True,
-                "credentials": [{"api_url": "https://oa.test", "contact_email_env": "OA_EMAIL"}],
-            }
-        },
     }
     calls: list[tuple[str, str]] = []
     resolved: list[str] = []
@@ -463,16 +476,19 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
         paths,
         httpx.MockTransport(respond),
         academic={
-            "crossref": {"enabled": True, "credentials": [{"api_url": "https://crossref.test"}]}
+            "crossref": {
+                "academic": {"enabled": True},
+                "credentials": [{"api_url": "https://crossref.test"}],
+            }
         },
         overrides=overrides,
         environ={**_ENV, "OA_EMAIL": "test@example.org"},
     ):
         lookup: dict[str, object] = {
-            "llm:primary": [{"model": "lookup", "extra_body": {"tools": tools}}],
-            "llm:chat": [{"model": "lookup"}],
+            "primary": [{"interface": "web", "model": "lookup", "extra_body": {"tools": tools}}],
+            "chat": [{"interface": "web", "model": "lookup"}],
         }
-        plain: dict[str, object] = {"llm:primary": [{"model": "plain"}]}
+        plain: dict[str, object] = {"primary": [{"interface": "web", "model": "plain"}]}
         for selection, expected, query, titles in [
             (lookup, [("primary", "lookup"), ("chat", "lookup")], "studies", ["beta", "alpha"]),
             (plain, [("primary", "plain")], "followup", ["gamma"]),
@@ -482,7 +498,7 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
             queries.clear()
             providers: dict[str, object] = dict(selection)
             if with_academic:
-                providers["academic:crossref"] = [{}]
+                providers["crossref"] = [{"interface": "academic"}]
             question = f"find {query}"
             argv = ["search", "--question", question]
             path = _successful_path(
@@ -528,14 +544,14 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
 ) -> None:
     # A fixed native option cannot fit even after truncating the user prompt.
     oversized = "private-preflight-value" * 400
-    search_default: dict[str, object] = {"model": native_model}
+    search_default: dict[str, object] = {"enabled": True, "model": native_model}
     if native_model == "oversized":
         search_default["extra_body"] = {"generation_config": {"padding": oversized}}
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     overrides = {
-        "llm_providers": {
-            "primary": {**_alias("primary", endpoint="interactions"), "search": search_default},
-            "chat": {**_alias("chat"), "search": {"model": "valid"}},
+        "providers": {
+            "primary": {**_alias("primary", endpoint="interactions"), "web": search_default},
+            "chat": {**_alias("chat"), "web": {"enabled": True, "model": "valid"}},
         },
         "fetch_llm": _stage_pools(),
         "retry": _RETRY,
@@ -643,10 +659,10 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
         return _wire_reply(request, _ACCEPT)
 
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": {
                 **_alias("primary", endpoint=endpoint, max_concurrency=1),
-                "search": {"model": "lookup"},
+                "web": {"enabled": True, "model": "lookup"},
             },
             "backup": _alias("backup"),
         },
@@ -662,7 +678,14 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
         _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
         search = asyncio.create_task(
             _filtering_cli(
-                paths, ["search", "--question", "find", "--providers", '{"llm:primary":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--question",
+                    "find",
+                    "--providers",
+                    '{"primary":[{"interface":"web"}]}',
+                ],
             )
         )
         try:
@@ -709,7 +732,7 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         ],
     )
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": {
                 **_alias("primary", 2, endpoint=preferred),
                 "credential_strategy": "fill_first",
@@ -750,7 +773,7 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         httpx.MockTransport(respond),
         web=("firecrawl", "jina"),
         web_options={
-            "jina": {"enable_search": False, "credentials": [{"api_url": "https://jina.test"}]}
+            "jina": {"web": {"enabled": False}, "credentials": [{"api_url": "https://jina.test"}]}
         },
         fetch_order=["firecrawl", "jina"],
         overrides=overrides,
@@ -782,7 +805,7 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
     pools = _stage_pools()
     pools["providers"] = [_invocation("backup", "alternate")]
     overrides = {
-        "llm_providers": {"primary": _alias("primary"), "backup": _alias("backup")},
+        "providers": {"primary": _alias("primary"), "backup": _alias("backup")},
         "fetch_llm": pools,
     }
     calls: list[str] = []
@@ -817,7 +840,7 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
 
     credential = {
         "api_url": "https://firecrawl.test",
-        "api_key_env": "TEST_KEY",
+        "api_key_env": "FIRECRAWL_KEY",
         "max_concurrency": 1,
     }
     async with _gateway(
@@ -827,7 +850,7 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
         web_options={"firecrawl": {"credentials": [credential]}},
         fetch_order=["firecrawl", "tavily"],
         overrides=overrides,
-        environ=_ENV,
+        environ={**_ENV, "FIRECRAWL_KEY": "offline-firecrawl"},
     ) as runtime:
         assert [p.name for p in runtime.web_fetch_providers] == ["firecrawl", "tavily"]
         if search_first:
@@ -914,7 +937,7 @@ async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
     pools = _stage_pools(primary)
     pools["providers"] = [_invocation("backup", "alternate", endpoint=backup)]
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": _alias("primary", endpoint=primary, max_concurrency=1),
             "backup": _alias("backup", endpoint=backup, max_concurrency=1),
         },
@@ -1024,21 +1047,31 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
     calls: list[tuple[str, str, str]] = []
     fetch_calls: list[str] = []
     primary_entries = [
-        {"model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
-        {"model": "lookup", "extra_body": {"metadata": {"variant": "two"}}},
-        {"model": "other", "extra_body": {"metadata": {"variant": "other"}}},
+        {"interface": "web", "model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
+        {"interface": "web", "model": "lookup", "extra_body": {"metadata": {"variant": "two"}}},
+        {"interface": "web", "model": "other", "extra_body": {"metadata": {"variant": "other"}}},
     ]
     providers = {
-        "llm:primary": primary_entries,
-        "llm:backup": [{"model": "lookup", "extra_body": {"metadata": {"variant": "failed"}}}],
+        "primary": primary_entries,
+        "backup": [
+            {
+                "interface": "web",
+                "model": "lookup",
+                "extra_body": {"metadata": {"variant": "failed"}},
+            }
+        ],
     }
     overrides = {
-        "llm_providers": {
+        "providers": {
             "primary": {
                 **_alias("primary", endpoint=endpoint),
-                "search": {"model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
+                "web": {
+                    "enabled": True,
+                    "model": "lookup",
+                    "extra_body": {"metadata": {"variant": "one"}},
+                },
             },
-            "backup": {**_alias("backup"), "search": {"model": "lookup"}},
+            "backup": {**_alias("backup"), "web": {"enabled": True, "model": "lookup"}},
             "fetchonly": _alias("fetchonly"),
         },
         "fetch_llm": {
@@ -1107,7 +1140,7 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
         assert await _filtering_cli(paths, ["fetch", urls[0]]) == (0, "Page\n", "")
         assert calls[4:] == [("primary", "lookup", "fetch"), ("fetchonly", "safety", "fetch")]
         filtered = _successful_path(
-            await _filtering_cli(paths, [*base, json.dumps({"llm:primary": primary_entries[:2]})])
+            await _filtering_cli(paths, [*base, json.dumps({"primary": primary_entries[:2]})])
         )
         assert sorted(calls[6:]) == [("primary", "lookup", "one"), ("primary", "lookup", "two")]
         assert [json.loads(line) for line in filtered.read_text().splitlines()] == rows[:2]
@@ -1154,7 +1187,7 @@ async def test_cancelled_fetch_joins_both_observers_and_releases_active_lease(
     pools = _stage_pools()
     pools["providers"] = [_invocation("backup", "alternate")]
     overrides = {
-        "llm_providers": {name: _alias(name, max_concurrency=1) for name in ("primary", "backup")},
+        "providers": {name: _alias(name, max_concurrency=1) for name in ("primary", "backup")},
         "fetch_llm": pools,
     }
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credential_pool")
@@ -1242,7 +1275,7 @@ async def test_interleaved_judge_logs_identify_each_request_and_hide_payloads(
         providers=[_invocation("backup", "last")],
     )
     overrides = {
-        "llm_providers": {name: _alias(name) for name in ("primary", "secondary", "backup")},
+        "providers": {name: _alias(name) for name in ("primary", "secondary", "backup")},
         "fetch_llm": pools,
     }
 
@@ -1411,24 +1444,26 @@ async def test_migrated_disk_config_runs_every_fetch_stage(
             for stage in _STAGES
         )
     document += """
-[[llm_providers.primary.credentials]]
+[[providers.primary.credentials]]
 api_url = "https://llm-two.test"
 api_key_env = "MEMBER_2"
 
-[llm_providers.searchonly]
+[providers.searchonly]
+type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
-[[llm_providers.searchonly.credentials]]
+[[providers.searchonly.credentials]]
 api_url = "https://searchonly.test"
 api_key_env = "MEMBER_1"
 
-[llm_providers.searchonly.search]
+[providers.searchonly.web]
+enabled = true
 model = "lookup"
 
-[web_providers.firecrawl]
-enable_search = true
-enable_fetch = true
-[[web_providers.firecrawl.credentials]]
+[providers.firecrawl]
+web.enabled = true
+fetch.enabled = true
+[[providers.firecrawl.credentials]]
 api_url = "https://firecrawl.test"
 api_key_env = "MEMBER_1"
 """
@@ -1439,7 +1474,7 @@ api_key_env = "MEMBER_1"
     code, stdout, stderr = await _filtering_cli(paths, ["doctor"])
     assert (code, stderr) == (0, "")
     for label in ("primary.credentials[0]", "primary.credentials[1]", "searchonly.credentials[0]"):
-        assert f"llm_providers.{label}: configuration valid" in stdout
+        assert f"providers.{label}: configuration valid" in stdout
     assert all(value not in stdout for value in env.values())
 
     calls: list[tuple[str, str]] = []
@@ -1475,7 +1510,14 @@ api_key_env = "MEMBER_1"
         assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
         lookup = _successful_path(
             await _filtering_cli(
-                paths, ["search", "--question", "find", "--providers", '{"llm:searchonly":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--question",
+                    "find",
+                    "--providers",
+                    '{"searchonly":[{"interface":"web"}]}',
+                ],
             )
         )
         assert json.loads(lookup.read_text()) == {
@@ -1493,7 +1535,7 @@ api_key_env = "MEMBER_1"
 async def test_two_invocations_share_one_member_and_wait_for_rejection(slots: int) -> None:
     async with unified_gateway(slots=slots) as scenario:
         search = frame(scenario.paths, "search", scenario.request)
-        order = ("core", "first", "helper", "small", "late", "openalex", "large")
+        order = ("core", "first", "antigravity", "small", "late", "openalex", "large")
         result = await scenario.collect(search, order)
         scenario.check_result(result, UNION)
         await scenario.check_fetch(lambda: cli(scenario.home, "asg", "fetch", PAPER))
@@ -1516,3 +1558,197 @@ async def test_explicit_models_without_other_families_call_only_the_two_entries(
         result = await scenario.collect(search, ("large", "small"))
         later_a = b'{"type":"web","url":"https://example.org/a","abstract":"Later A"}\n'
         scenario.check_result(result, C + later_a)
+
+
+_GENERATED = """
+[retry]
+max_attempts = 1
+
+[providers.primary]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+[[providers.primary.credentials]]
+api_url = "https://primary.test"
+api_key_env = "MEMBER_1"
+max_concurrency = 1
+"""
+_STAGE_MODELS = """
+[fetch_llm]
+content_clean.providers = [{ provider = "primary", model = "content_clean" }]
+judge.providers = [{ provider = "primary", model = "judge", extra_body = { route = "judge" } }]
+safety.providers = [{ provider = "primary", model = "safety" }]
+focus_summary.providers = [{ provider = "primary", model = "focus_summary" }]
+"""
+_BODY_MODEL = """
+[providers.primary.fetch]
+enabled = true
+model = "fetch"
+extra_body = { route = "body" }
+"""
+
+
+def _mock_client(transport: httpx.MockTransport) -> Callable[..., httpx.AsyncClient]:
+    def client(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    return client
+
+
+async def test_generated_fetch_releases_single_slot_before_same_key_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    window = "rate_limits = [{ requests = 1, period_seconds = 1 }]"
+    toml = _GENERATED + window + _STAGE_MODELS + _BODY_MODEL
+    url = normalize_url(_TARGET)
+    focus = "summary-only-topic"
+    expected = [
+        (fetch_content_messages(url), {"route": "body"}, URLStatus.NEED_FETCH),
+        (judge_messages(_CLEAN), {"route": "judge"}, URLStatus.NEED_FETCH),
+        (safety_messages(_CLEAN), {}, URLStatus.NEED_SAFETY),
+        (focus_summary_messages(_CLEAN, focus), {}, URLStatus.READY),
+    ]
+    replies = [f"## Content\n{_CLEAN}", _ACCEPT, _ACCEPT, "Focused summary"]
+    steps = [ControlledProvider() for _ in expected]
+    sends: list[tuple[float, dict[str, object]]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://primary.test/v1/chat/completions"
+        index = len(sends)
+        sends.append((clock.now, json.loads(request.content)))
+        return await steps[index].run(_completion(request, replies[index]))
+
+    client = _mock_client(httpx.MockTransport(respond))
+
+    async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(3):
+        llm = runtime.llm_clients["primary"]
+        assert isinstance(llm, PooledLLMClient)
+        gate = llm._pool._members[0].capacity
+        assert gate is not None
+        fetch = runtime.fetch_orchestrator.url_fetch
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(fetch(_TARGET, focus))
+            models = ("fetch", "judge", "safety", "focus_summary")
+            for i, (messages, options, status) in enumerate(expected):
+                if i:
+                    await clock.wait_until_sleeping(i)
+                    assert len(sends) == i
+                    await clock.advance_to(i)
+                await steps[i].entered.wait()
+                assert sends[i] == (i, {"model": models[i], "messages": list(messages), **options})
+                assert gate.in_use == 1
+                row = runtime.store.get(url)
+                body = "" if status == URLStatus.NEED_FETCH else _CLEAN
+                assert row is not None and (row.status, row.raw_content, row.content) == (
+                    status,
+                    body,
+                    body,
+                )
+                steps[i].release.set()
+        assert task.result() == "Focused summary"
+        assert await fetch(_TARGET) == _CLEAN
+        assert len(sends) == 4
+        assert (gate.max_observed_in_use, gate.in_use) == (1, 0)
+
+
+@pytest.mark.parametrize("failure", ["http", "invalid", "refusal"])
+@pytest.mark.parametrize("stage", ["judge", "safety"])
+async def test_generated_body_stage_failover_keeps_body_and_respects_refusal(
+    tmp_path: Path, stage: str, failure: str
+) -> None:
+    toml = (
+        _GENERATED
+        + _STAGE_MODELS
+        + f"""
+[[fetch_llm.providers]]
+provider = "primary"
+model = "{stage}"
+extra_body = {{ route = "shadowed" }}
+[[fetch_llm.providers]]
+provider = "primary"
+model = "alternate"
+"""
+        + _BODY_MODEL
+    )
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "fetch":
+            return _completion(request, f"## Content\n{_CLEAN}")
+        if model == stage:
+            if failure == "http":
+                return httpx.Response(503, json={})
+            reply = '{"ok":1}' if failure == "invalid" else '{"ok":false}'
+            return _completion(request, reply)
+        return _completion(request, _ACCEPT)
+
+    client = _mock_client(httpx.MockTransport(respond))
+
+    async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(3):
+        fetch = runtime.fetch_orchestrator.url_fetch
+        result = await fetch(_TARGET)
+        row = runtime.store.get(normalize_url(_TARGET))
+        assert row is not None
+        prefix = ["fetch", "judge"] + (["safety"] if stage == "safety" else [])
+        if failure == "refusal":
+            assert row.status == URLStatus.UNAVAILABLE
+            assert result == UNAVAILABLE_MESSAGE
+            expected = prefix
+        else:
+            assert (row.status, row.raw_content, row.content) == (URLStatus.READY, _CLEAN, _CLEAN)
+            assert result == _CLEAN
+            expected = prefix + ["alternate"] + (["safety"] if stage == "judge" else [])
+        assert await fetch(_TARGET) == result
+        assert calls == expected
+
+
+async def test_agent_generated_body_runs_one_process_then_three_http_stages(tmp_path: Path) -> None:
+    calls: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        return _completion(request)
+
+    client = _mock_client(httpx.MockTransport(respond))
+
+    focus = "summary-only-topic"
+    with TemporaryDirectory() as directory:
+        evidence = Path(directory) / "calls"
+        command = write_fake_cli(
+            Path(directory),
+            f"""
+            prompt = sys.argv[2]
+            with Path({str(evidence)!r}).open("a") as log:
+                print({str(normalize_url(_TARGET))!r} in prompt, {focus!r} in prompt, file=log)
+            print(json.dumps({{"status": "SUCCESS", "response": "## Content\\n{_CLEAN}"}}))
+            """,
+        )
+        toml = (
+            _GENERATED
+            + _STAGE_MODELS
+            + f"""
+[providers.antigravity]
+command = {json.dumps(str(command))}
+max_concurrency = 1
+fetch.enabled = true
+"""
+        )
+        async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(5):
+            fetch = runtime.fetch_orchestrator.url_fetch
+            assert await fetch(_TARGET, focus) == "Focused summary"
+            assert await fetch(_TARGET) == _CLEAN
+            row = runtime.store.get(normalize_url(_TARGET))
+            assert row is not None and (row.status, row.raw_content, row.content) == (
+                URLStatus.READY,
+                _CLEAN,
+                _CLEAN,
+            )
+        assert evidence.read_text().splitlines() == ["True False"]
+    assert calls == [
+        {"model": "judge", "messages": list(judge_messages(_CLEAN)), "route": "judge"},
+        {"model": "safety", "messages": list(safety_messages(_CLEAN))},
+        {"model": "focus_summary", "messages": list(focus_summary_messages(_CLEAN, focus))},
+    ]

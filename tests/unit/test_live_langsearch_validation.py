@@ -73,7 +73,7 @@ async def test_proves_retrieval_through_cli(
     assert (args.command, cli_paths) == ("search", paths)
     assert args.keywords == ["Python documentation asyncio"]
     assert args.question is args.include_others is None
-    assert json.loads(args.providers) == {"web:langsearch": [{}]}
+    assert json.loads(args.providers) == {"langsearch": [{"interface": "web"}]}
     assert [(r.method, str(r.url), json.loads(r.content)) for r in calls] == [
         (
             "POST",

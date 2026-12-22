@@ -38,11 +38,12 @@ def _output(*items: object, **fields: object) -> dict[str, object]:
 async def test_responses_sends_stateless_input_and_returns_final_text(tmp_path: Path) -> None:
     invocation = LLMInvocation("proxy", "m", {"temperature": 0.25})
     raw = {
-        "llm_providers": {
+        "providers": {
             "proxy": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "responses",
-                "search": {"model": "m"},
+                "web": {"enabled": True, "model": "m"},
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
             },
         },

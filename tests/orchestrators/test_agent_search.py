@@ -43,7 +43,7 @@ async def test_agent_web_search_writes_typed_web_schema(tmp_path: Path) -> None:
     assert store.get(normalize_url("https://example.test/web")) is not None
     explicit = Path(
         await search.search(
-            SearchRequest(question="query", providers={"agent:agent": (SearchEntry(),)}),
+            SearchRequest(question="query", providers={"agent": (SearchEntry(interface="web"),)}),
             request_id="22222222",
         )
     )
@@ -162,7 +162,9 @@ async def test_agent_and_academic_results_share_aggregation_and_admission(tmp_pa
     assert store.get(normalize_url("https://example.test/open")) is None
     assert first.calls == second.calls == broken.calls == ["papers"]
     again = await search.search(
-        SearchRequest(question="again", providers={"academic:openalex": (SearchEntry(),)}),
+        SearchRequest(
+            question="again", providers={"openalex": (SearchEntry(interface="academic"),)}
+        ),
         request_id="22222222",
     )
     assert json.loads(Path(again).read_text()) == {
@@ -282,7 +284,12 @@ async def test_agent_repeated_calls_share_the_provider_gate(tmp_path: Path, limi
     search = agent_orchestrator(tmp_path, [AgentInvocation("a")], {"a": runner})
     request = SearchRequest(
         question="q",
-        providers={"agent:a": (SearchEntry(model="first"), SearchEntry(model="second"))},
+        providers={
+            "a": (
+                SearchEntry(model="first", interface="web"),
+                SearchEntry(model="second", interface="web"),
+            )
+        },
     )
     task = asyncio.create_task(search.search(request, request_id="11111111"))
     try:

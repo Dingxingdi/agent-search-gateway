@@ -46,6 +46,7 @@ async def test_mcp_lists_only_search_and_fetch_with_nonnullable_search_fields(
         if tool.name == "fetch":
             assert "http(s) url directly" in description and "text" in description
             assert "cache" in description
+            assert "native or llm" in description and "provider name" in description
             assert schema["required"] == ["url"]
             assert set(properties) == {"url", "focus", "options"}
             assert properties["url"]["type"] == "string"
@@ -55,7 +56,10 @@ async def test_mcp_lists_only_search_and_fetch_with_nonnullable_search_fields(
             assert properties["options"]["additionalProperties"] is True
             continue
 
-        assert "jsonl" in description and "alias" in description
+        assert (
+            "jsonl" in description and "provider name" in description and "interface" in description
+        )
+        assert "omitting interface" in description and "costs" in description
         assert not schema.get("required")
         assert set(properties) == {"keywords", "question", "providers", "include_others"}
         terms = properties["keywords"]
@@ -70,7 +74,8 @@ async def test_mcp_lists_only_search_and_fetch_with_nonnullable_search_fields(
         entry = schema["$defs"][calls["items"]["$ref"].split("/")[-1]]
         assert entry["type"] == "object" and entry["additionalProperties"] is False
         assert not entry.get("required")
-        assert set(entry["properties"]) == {"model", "extra_body"}
+        assert set(entry["properties"]) == {"model", "extra_body", "interface"}
+        assert entry["properties"]["interface"]["enum"] == ["web", "academic"]
         assert entry["properties"]["model"]["type"] == "string"
         assert entry["properties"]["extra_body"]["type"] == "object"
 
@@ -82,6 +87,9 @@ _INVALID_CALLS: tuple[object, ...] = (
     [None],
     [True],
     [[], {}],
+    [{"interface": None}],
+    [{"interface": "fetch"}],
+    [{"interface": []}],
     [{"model": None}],
     [{"model": " "}],
     [{"model": 1}],
@@ -116,6 +124,7 @@ _INVALID_CALLS: tuple[object, ...] = (
         ("search", {"question": "q", "providers": {}}),
         ("search", {"question": "q", "providers": []}),
         ("search", {"question": "q", "providers": {" ": [{}]}}),
+        ("search", {"question": "q", "providers": {"llm:P": [{}]}}),
         *(("search", {"question": "q", "providers": {"P": calls}}) for calls in _INVALID_CALLS),
         ("fetch", {"url": "https://example.org/", "options": {"value": "private-marker"}}),
         ("fetch", {"url": "https://example.org/", "options": None}),
@@ -157,8 +166,10 @@ async def test_schema_rejects_invalid_calls_before_rpc(
         ),
         (
             "search",
-            {"question": " p ", "providers": {"llm:Alpha": [{"model": " [] "}]}},
-            SearchRequest(question="p", providers={"llm:Alpha": (SearchEntry(" [] "),)}),
+            {"question": " p ", "providers": {"Alpha": [{"interface": "web", "model": " [] "}]}},
+            SearchRequest(
+                question="p", providers={"Alpha": (SearchEntry(" [] ", interface="web"),)}
+            ),
         ),
         (
             "fetch",
@@ -193,19 +204,38 @@ async def test_literal_strings_and_exact_result_for_each_tool(
     ("providers", "expected"),
     [
         (
-            {"web:P": [{"extra_body": {"nested": {"flags": [False, 0, None]}}}]},
-            {"web:P": (SearchEntry(extra_body={"nested": {"flags": [False, 0, None]}}),)},
-        ),
-        (
-            {"academic:P": [{"extra_body": {"P": {"filter": "year"}}}], "academic:p": [{}]},
+            {"P": [{"interface": "web", "extra_body": {"nested": {"flags": [False, 0, None]}}}]},
             {
-                "academic:P": (SearchEntry(extra_body={"P": {"filter": "year"}}),),
-                "academic:p": (SearchEntry(),),
+                "P": (
+                    SearchEntry(
+                        extra_body={"nested": {"flags": [False, 0, None]}}, interface="web"
+                    ),
+                )
             },
         ),
         (
-            {"llm:P": [{"model": "m", "extra_body": {"temperature": 0}}, {"extra_body": {}}]},
-            {"llm:P": (SearchEntry("m", {"temperature": 0}), SearchEntry(extra_body={}))},
+            {
+                "P": [{"interface": "academic", "extra_body": {"P": {"filter": "year"}}}],
+                "p": [{"interface": "academic"}],
+            },
+            {
+                "P": (SearchEntry(extra_body={"P": {"filter": "year"}}, interface="academic"),),
+                "p": (SearchEntry(interface="academic"),),
+            },
+        ),
+        (
+            {
+                "P": [
+                    {"interface": "web", "model": "m", "extra_body": {"temperature": 0}},
+                    {"interface": "web", "extra_body": {}},
+                ]
+            },
+            {
+                "P": (
+                    SearchEntry("m", {"temperature": 0}, interface="web"),
+                    SearchEntry(extra_body={}, interface="web"),
+                )
+            },
         ),
     ],
 )

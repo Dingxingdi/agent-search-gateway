@@ -512,20 +512,24 @@ async def test_two_searches_wait_for_same_url_while_other_url_completes(tmp_path
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks, store.serialization(url):
         first = tasks.create_task(
             search.search(
-                SearchRequest(keywords=("a",), providers={"web:first": (SearchEntry(),)}),
+                SearchRequest(
+                    keywords=("a",), providers={"first": (SearchEntry(interface="web"),)}
+                ),
                 request_id="ac001802",
             )
         )
         await store.started["A"].wait()
         second = tasks.create_task(
             search.search(
-                SearchRequest(keywords=("b",), providers={"web:second": (SearchEntry(),)}),
+                SearchRequest(
+                    keywords=("b",), providers={"second": (SearchEntry(interface="web"),)}
+                ),
                 request_id="ac001803",
             )
         )
         await store.started["B"].wait()
         await search.search(
-            SearchRequest(keywords=("c",), providers={"web:other": (SearchEntry(),)}),
+            SearchRequest(keywords=("c",), providers={"other": (SearchEntry(interface="web"),)}),
             request_id="ac001804",
         )
         independent = store.get(other)

@@ -14,9 +14,7 @@ from agent_search_gateway import provider_options
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import (
     ResolvedRatePolicy,
-    resolve_academic_provider_config,
     resolve_config,
-    resolve_web_provider_config,
 )
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
@@ -28,14 +26,15 @@ from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     OAResolverRegistration,
 )
+from agent_search_gateway.providers.catalog import ProviderInterface
 from agent_search_gateway.providers.contracts import (
     AcademicSearchProvider,
     KeywordSearchHit,
     KeywordSearchProvider,
+    NativeAdapters,
     ProviderCapabilities,
     URLFetchCandidate,
     URLFetchProvider,
-    WebAdapter,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
@@ -56,6 +55,7 @@ from tests.support.http import (
     recording_response_transport,
 )
 from tests.support.logging import structured_test_logger
+from tests.support.native_config import resolve_with_postprocessor
 from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
 from tests.support.response_decoding import wire_decode_counts
 from tests.support.search_input_cases import FIXTURES as _FIXTURES
@@ -76,12 +76,13 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
     registration = registry.require("youcom")
     policy = registration.operation_policies[operation]
     marker = {"future": {"name": "ordinary sibling", "id": 2}}
-    table: dict[str, object] = {"extra_body": {operation: marker}}
-    raw = {"web_providers": {"youcom": table}}
-    [disabled] = resolve_web_provider_config(raw, registry, {}).providers
+    interface: ProviderInterface = "web" if operation == "search" else "fetch"
+    table: dict[str, object] = {interface: {"extra_body": marker}}
+    raw = {"providers": {"youcom": table}}
+    [disabled, _] = resolve_with_postprocessor(raw, {}, registry=registry).providers
     assert disabled.credentials == ()
     assert disabled.transport_kinds == ()
-    assert disabled.extra_body == {operation: marker}
+    assert not disabled.active and not disabled.interfaces
     for key in (
         "jsonrpc",
         "method",
@@ -98,23 +99,24 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         "X-API-Key",
     ):
         fields = {key: _REFLECTION}
-        table["extra_body"] = {operation: fields}
-        with pytest.raises(ConfigFailure, match=f"youcom.extra_body.{operation}") as config:
-            resolve_web_provider_config(raw, registry, {})
+        table[interface] = {"extra_body": fields}
+        with pytest.raises(ConfigFailure, match=f"youcom.{interface}.extra_body") as config:
+            resolve_with_postprocessor(raw, {}, registry=registry)
         with pytest.raises(provider_options.OptionError) as request:
             provider_options.prepare_options(policy, {}, fields)
         assert _REFLECTION not in str(config.value) + str(request.value)
 
     table.update(
-        enable_search=True,
-        enable_fetch=True,
+        web={"enabled": True},
+        fetch={"enabled": True},
         credentials=[{"api_key_env": "PAID"}, {"api_url": _YOU_FREE}],
-        extra_body={operation: marker},
     )
+    table[interface] = {"enabled": True, "extra_body": marker}
     env = {"PAID": "PRIVATE_AUTH"}
     with patch.object(youcom, "_use_free_mcp", wraps=youcom._use_free_mcp) as classify:
-        [mixed] = resolve_web_provider_config(raw, registry, env).providers
+        [mixed, _] = resolve_with_postprocessor(raw, env, registry=registry).providers
     assert classify.call_count == 2
+    assert mixed.interfaces[interface].extra_body == marker
     assert mixed.transport_kinds == ("rest", "free_mcp")
     for key in (
         "Accept",
@@ -128,9 +130,9 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         "io.modelcontextprotocol/clientInfo",
         "io.modelcontextprotocol/protocolVersion",
     ):
-        table["extra_body"] = {operation: {key: _REFLECTION}}
-        with pytest.raises(ConfigFailure, match=f"youcom.extra_body.{operation}") as config:
-            resolve_web_provider_config(raw, registry, env)
+        table[interface] = {"enabled": True, "extra_body": {key: _REFLECTION}}
+        with pytest.raises(ConfigFailure, match=f"youcom.{interface}.extra_body") as config:
+            resolve_with_postprocessor(raw, env, registry=registry)
         assert _REFLECTION not in str(config.value)
 
 
@@ -175,21 +177,22 @@ async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
     if free_first:
         credentials.reverse()
     raw = {
-        "web_providers": {
+        "providers": {
             "youcom": {
-                "enable_search": True,
-                "enable_fetch": True,
+                "web": {"enabled": True, "extra_body": configured if operation == "search" else {}},
+                "fetch": {
+                    "enabled": True,
+                    "extra_body": configured if operation == "fetch" else {},
+                },
                 "credential_strategy": "fill_first",
                 "credentials": credentials,
-                "extra_body": {operation: configured},
-            }
-        },
-        "llm_providers": {
+            },
             "llm": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM"}],
-            }
+            },
         },
         "fetch_llm": {"providers": [{"provider": "llm", "model": "test"}]},
         "retry": {"max_attempts": 2},
@@ -349,7 +352,7 @@ async def test_brightdata_options_cannot_enter_embedded_google_url(
         return httpx.Response(200, json={"organic": [{"link": "https://example.com/a"}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        members: list[CredentialMember[WebAdapter]] = []
+        members: list[CredentialMember[NativeAdapters]] = []
         for name in ("first", "second"):
             rate = RateGate(
                 ResolvedRatePolicy(min_interval_seconds=1), monotonic=clock.monotonic, sleep=advance
@@ -366,7 +369,7 @@ async def test_brightdata_options_cannot_enter_embedded_google_url(
                 http_executor=executor,
             )
             assert isinstance(adapter, KeywordSearchProvider)
-            members.append(CredentialMember(adapter, CapacityGate(1), rate))
+            members.append(CredentialMember(NativeAdapters(web=adapter), CapacityGate(1), rate))
         gateway = PooledWebProvider(
             CredentialPool("web", "brightdata", members),
             policies=registration.operation_policies,
@@ -560,7 +563,11 @@ async def test_private_academic_parser_failure(provider: str, pooled: bool) -> N
     with pytest.raises(ProtocolFailure) as caught:
         if pooled:
             source = PooledAcademicProvider(
-                CredentialPool("academic", provider, [CredentialMember(adapter, CapacityGate(1))]),
+                CredentialPool(
+                    "academic",
+                    provider,
+                    [CredentialMember(NativeAdapters(academic=adapter), CapacityGate(1))],
+                ),
                 policies=registration.operation_policies,
                 extra_body={"search": fields},
             )
@@ -620,7 +627,9 @@ def test_private_query_size_includes_encoded_target(provider: str, operation: st
         academic = build_default_academic_registry().require(provider)
         paper = _academic_adapter(academic, http, CASES["academic", provider, operation])
         gateway = PooledAcademicProvider(
-            CredentialPool("academic", provider, [CredentialMember(paper)]),
+            CredentialPool(
+                "academic", provider, [CredentialMember(NativeAdapters(academic=paper))]
+            ),
             policies=academic.operation_policies,
         )
     else:
@@ -628,7 +637,7 @@ def test_private_query_size_includes_encoded_target(provider: str, operation: st
         adapter = _web_adapter(web, http, CASES["web", provider, operation])
         assert isinstance(adapter, KeywordSearchProvider | URLFetchProvider)
         gateway = PooledWebProvider(
-            CredentialPool("web", provider, [CredentialMember(adapter)]),
+            CredentialPool("web", provider, [CredentialMember(NativeAdapters(web=adapter))]),
             policies=web.operation_policies,
         )
     # This scalar fits on its own. Encoding the target adds at least 240 bytes.
@@ -761,7 +770,11 @@ async def test_decodo_private_native_fetch_error_retains_classification(
         with wire_decode_counts(response) as counts, pytest.raises(ExecutionFailure) as caught:
             if pooled:
                 gateway = PooledWebProvider(
-                    CredentialPool("web", "decodo", [CredentialMember(adapter, CapacityGate(1))]),
+                    CredentialPool(
+                        "web",
+                        "decodo",
+                        [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                    ),
                     policies=registration.operation_policies,
                     extra_body={"fetch": fields},
                 )
@@ -798,7 +811,11 @@ async def test_private_jina_fetch_retains_json_looking_text(
         with wire_decode_counts(response) as counts:
             if pooled:
                 gateway = PooledWebProvider(
-                    CredentialPool("web", "jina", [CredentialMember(adapter, CapacityGate(1))]),
+                    CredentialPool(
+                        "web",
+                        "jina",
+                        [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                    ),
                     policies=registration.operation_policies,
                     extra_body={"fetch": case.configured.fields},
                 )
@@ -888,7 +905,11 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
     with pytest.raises(ExecutionFailure) as caught:
         if pooled:
             gateway = PooledWebProvider(
-                CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+                CredentialPool(
+                    "web",
+                    provider,
+                    [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                ),
                 policies=registration.operation_policies,
                 extra_body={operation: {**case.required_defaults, **fields}},
             )
@@ -970,9 +991,9 @@ def test_scrapingant_options_cannot_enable_search() -> None:
     registration = registry.require("scrapingant")
     assert set(registration.operation_policies) == {"fetch"}
     assert registration not in registry.for_stage("search")
-    data = {"web_providers": {"scrapingant": {"extra_body": {"search": {"country": "us"}}}}}
-    with pytest.raises(ConfigFailure, match="extra_body"):
-        resolve_web_provider_config(data, registry, {})
+    data = {"providers": {"scrapingant": {"web": {"extra_body": {"country": "us"}}}}}
+    with pytest.raises(ConfigFailure, match="scrapingant.web"):
+        resolve_with_postprocessor(data, {}, registry=registry)
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
@@ -1000,14 +1021,19 @@ def test_zenrows_manual_controls_conflict_by_presence(
         with pytest.raises(provider_options.OptionError):
             provider_options.prepare_options(policy, config, request)
 
-    other = "search" if operation == "fetch" else "fetch"
-    fields: provider_options.OptionsMap = {operation: auto, other: manual}
-    raw = {"web_providers": {"zenrows": {"extra_body": fields}}}
-    [provider] = resolve_web_provider_config(raw, registry, {}).providers
-    assert provider.extra_body == fields
-    fields[operation] = both
-    with pytest.raises(ConfigFailure, match=f"zenrows.extra_body.{operation}"):
-        resolve_web_provider_config(raw, registry, {})
+    interface = "web" if operation == "search" else "fetch"
+    interfaces: dict[str, dict[str, object]] = {
+        "web": {"enabled": True, "extra_body": auto if interface == "web" else manual},
+        "fetch": {"enabled": True, "extra_body": auto if interface == "fetch" else manual},
+    }
+    table = {**interfaces, "credentials": [{"api_key_env": "ZEN", "api_url": "https://zen.test"}]}
+    raw = {"providers": {"zenrows": table}}
+    provider, _ = resolve_with_postprocessor(raw, {"ZEN": "test"}, registry=registry).providers
+    assert provider.interfaces["web"].extra_body == interfaces["web"]["extra_body"]
+    assert provider.interfaces["fetch"].extra_body == interfaces["fetch"]["extra_body"]
+    interfaces[interface]["extra_body"] = both
+    with pytest.raises(ConfigFailure, match=f"zenrows.{interface}.extra_body"):
+        resolve_with_postprocessor(raw, {"ZEN": "test"}, registry=registry)
 
 
 @pytest.mark.parametrize(("provider", "operation"), _PROXY_OPERATIONS)
@@ -1129,7 +1155,9 @@ async def test_private_fetch_has_no_reflected_url_cause(
     assert isinstance(adapter, URLFetchProvider)
     if pooled:
         adapter = PooledWebProvider(
-            CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+            CredentialPool(
+                "web", provider, [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
+            ),
             policies=registration.operation_policies,
         )
     with pytest.raises(ExecutionFailure, match="result URL is invalid") as caught:
@@ -1177,7 +1205,11 @@ async def test_concurrent_web_fetch_preserves_nested_options(configured: dict[st
         )
         assert isinstance(adapter, URLFetchProvider)
         gateway = PooledWebProvider(
-            CredentialPool("web", "context_dev", [CredentialMember(adapter, CapacityGate(2))]),
+            CredentialPool(
+                "web",
+                "context_dev",
+                [CredentialMember(NativeAdapters(web=adapter), CapacityGate(2))],
+            ),
             policies=registration.operation_policies,
             extra_body={"fetch": configured},
         )
@@ -1229,7 +1261,9 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
     )
     assert isinstance(adapter, KeywordSearchProvider)
     gateway = PooledWebProvider(
-        CredentialPool("web", "valyu", [CredentialMember(adapter, CapacityGate(1))]),
+        CredentialPool(
+            "web", "valyu", [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
+        ),
         policies=web.operation_policies,
         extra_body={"search": search.configured.fields, "fetch": fetch.configured.fields},
     )
@@ -1237,7 +1271,12 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
         CredentialPool(
             "academic",
             "valyu",
-            [CredentialMember(_academic_adapter(academic, http, paper), CapacityGate(1))],
+            [
+                CredentialMember(
+                    NativeAdapters(academic=_academic_adapter(academic, http, paper)),
+                    CapacityGate(1),
+                )
+            ],
         ),
         policies=academic.operation_policies,
         extra_body={"search": paper.configured.fields},
@@ -1350,7 +1389,9 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
     adapter = _web_adapter(registration, http, CASES["web", provider, "search"])
     assert isinstance(adapter, KeywordSearchProvider)
     gateway = PooledWebProvider(
-        CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+        CredentialPool(
+            "web", provider, [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
+        ),
         policies=registration.operation_policies,
     )
     invalid: list[dict[str, object]] = [
@@ -1373,10 +1414,10 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
         fields: dict[str, object] = {first: {"future": True}, **bad}
         with pytest.raises(provider_options.OptionError):
             gateway.prepare_options("search", fields)
-        table = {"extra_body": {"search": fields}}
-        with pytest.raises(ConfigFailure, match="extra_body.search"):
-            resolve_web_provider_config(
-                {"web_providers": {provider: table}}, build_default_registry(), {}
+        table = {"web": {"extra_body": fields}}
+        with pytest.raises(ConfigFailure, match="web.extra_body"):
+            resolve_with_postprocessor(
+                {"providers": {provider: table}}, {}, registry=build_default_registry()
             )
     assert not http.requests
 
@@ -1421,7 +1462,11 @@ async def test_private_branch_failures_keep_only_safe_diagnostics(
         assert isinstance(adapter, KeywordSearchProvider)
         if pooled:
             gateway = PooledWebProvider(
-                CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+                CredentialPool(
+                    "web",
+                    provider,
+                    [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                ),
                 policies=registration.operation_policies,
                 extra_body={"search": fields},
             )
@@ -1561,9 +1606,10 @@ def test_operation_cases_equal_registered_capabilities() -> None:
         assert set(item.operation_policies) == supported
         expected.update(("web", item.name, operation) for operation in supported)
         for operation in {"search", "fetch", "resolve"} - supported:
-            table: dict[str, object] = {"extra_body": {operation: {}}}
-            with pytest.raises(ConfigFailure, match="unsupported operation"):
-                resolve_web_provider_config({"web_providers": {item.name: table}}, registry, {})
+            interface = "web" if operation == "search" else operation
+            table: dict[str, object] = {interface: {"extra_body": {}}}
+            with pytest.raises(ConfigFailure, match=f"{item.name}.{interface} is not supported"):
+                resolve_with_postprocessor({"providers": {item.name: table}}, {}, registry=registry)
         assert (item in registry.for_stage("search")) == item.capabilities.search
         assert (item in registry.for_stage("fetch")) == item.capabilities.fetch
 
@@ -1571,10 +1617,13 @@ def test_operation_cases_equal_registered_capabilities() -> None:
         assert set(source.operation_policies) == {"search"}
         expected.add(("academic", source.name, "search"))
         for operation in ("fetch", "resolve"):
-            table = {"extra_body": {operation: {}}}
-            with pytest.raises(ConfigFailure, match="unsupported operation"):
-                resolve_academic_provider_config(
-                    {"academic_providers": {source.name: table}}, academics, {}
+            table = {operation: {"extra_body": {}}}
+            with pytest.raises(ConfigFailure, match=f"{source.name}.{operation} is not supported"):
+                resolve_with_postprocessor(
+                    {"providers": {source.name: table}},
+                    {},
+                    registry=ProviderRegistry(),
+                    academic_registry=academics,
                 )
 
     assert len(expected) == 64

@@ -70,11 +70,11 @@ async def _gateway(
     web: dict[str, object],
     handler: Callable[[httpx.Request], httpx.Response],
     *,
-    academic: dict[str, object] | None = None,
+    fetch_order: tuple[str, ...] = (),
 ) -> AsyncIterator[tuple[RuntimePaths, Runtime, list[str]]]:
     paths = RuntimePaths.from_home(tmp_path)
     config = _config(web)
-    config["academic_providers"] = academic or {}
+    config["fetch"] = {"order": list(fetch_order)}
     config["fetch_llm"] = {
         stage: {"providers": [{"provider": "primary", "model": stage}]}
         for stage in ("judge", "safety", "content_clean", "focus_summary")
@@ -98,7 +98,7 @@ async def _gateway(
     resolved = resolve_config(
         config,
         build_default_registry(),
-        {"TEST_WEB": "fixture", "TEST_LLM": "fixture"},
+        {"TEST_WEB": "fixture", "TEST_LLM": "fixture-llm"},
         academic_registry=build_default_academic_registry(),
     )
     runtime = await Runtime.build(
@@ -126,11 +126,20 @@ async def test_doctor_checks_rest_credentials_without_network(
     paths = RuntimePaths.from_home(tmp_path)
     write_valid_config(paths.config_file)
     data = load_toml(paths.config_file)
-    data["web_providers"] = {
-        n: {"enable_search": True, "enable_fetch": True, "credentials": [_member(n)]}
-        for n in _NAMES
+    providers = data["providers"]
+    assert isinstance(providers, dict)
+    data["providers"] = {
+        **providers,
+        **{
+            n: {
+                "web": {"enabled": True},
+                "fetch": {"enabled": True},
+                **({"academic": {"enabled": True}} if n == "valyu" else {}),
+                "credentials": [_member(n)],
+            }
+            for n in _NAMES
+        },
     }
-    data["academic_providers"] = {"valyu": {"enabled": True, "credentials": [_member("valyu")]}}
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -148,8 +157,10 @@ async def test_doctor_checks_rest_credentials_without_network(
     assert value not in repr(report)
     if available:
         messages = [check.message for check in report.checks]
-        for category in ("web_providers", "academic_providers"):
-            assert f"{category}.valyu.credentials[0]: configuration valid" in messages
+        assert messages.count("providers.valyu.credentials[0]: configuration valid") == 1
+        assert any(
+            "providers.valyu: interfaces=web, academic, fetch" in message for message in messages
+        )
 
 
 def _search_result(name: str) -> dict[str, object]:
@@ -175,8 +186,8 @@ async def test_selected_keyword_search_and_explicit_fetch(
 ) -> None:
     web: dict[str, object] = {
         n: {
-            "enable_search": True,
-            "enable_fetch": n == name,
+            "web": {"enabled": True},
+            "fetch": {"enabled": n == name},
             "credentials": [_member(n)],
         }
         for n in _NAMES
@@ -207,7 +218,13 @@ async def test_selected_keyword_search_and_explicit_fetch(
         output = _successful_path(
             await _filtering_cli(
                 paths,
-                ["search", "--keywords", _QUERY, "--providers", json.dumps({f"web:{name}": [{}]})],
+                [
+                    "search",
+                    "--keywords",
+                    _QUERY,
+                    "--providers",
+                    json.dumps({name: [{"interface": "web"}]}),
+                ],
             )
         )
         assert [json.loads(line) for line in output.read_text().splitlines()] == [
@@ -241,7 +258,7 @@ async def test_invalid_extraction_preserves_admitted_metadata(
     tmp_path: Path, name: str, invalid: str
 ) -> None:
     web: dict[str, object] = {
-        name: {"enable_search": True, "enable_fetch": True, "credentials": [_member(name)]}
+        name: {"web": {"enabled": True}, "fetch": {"enabled": True}, "credentials": [_member(name)]}
     }
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -270,11 +287,12 @@ async def test_default_fanout_preserves_success_and_failure_contract(
     tmp_path: Path, family: str, outcome: str
 ) -> None:
     web: dict[str, object] = {
-        name: {"enable_search": True, "credentials": [_member(name)]}
+        name: {"web": {"enabled": True}, "credentials": [_member(name)]}
         for name in ("valyu", "nimble")
     }
     academic: dict[str, object] = {
-        name: {"enabled": True, "credentials": [_member(name)]} for name in ("valyu", "core")
+        name: {"academic": {"enabled": True}, "credentials": [_member(name)]}
+        for name in ("valyu", "core")
     }
     paper = family == "academic"
     calls: list[str] = []
@@ -289,9 +307,7 @@ async def test_default_fanout_preserves_success_and_failure_contract(
             200, json={"success": True, "results": [item] if outcome == "partial" else []}
         )
 
-    async with _gateway(
-        tmp_path, {} if paper else web, respond, academic=academic if paper else None
-    ) as (paths, _, stages):
+    async with _gateway(tmp_path, academic if paper else web, respond) as (paths, _, stages):
         result = await _filtering_cli(paths, ["search", "--keywords", _QUERY])
         assert sorted(calls) == sorted(["valyu.test", "core.test" if paper else "nimble.test"])
         assert not stages
@@ -315,9 +331,13 @@ async def test_default_fanout_preserves_success_and_failure_contract(
 
 
 async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) -> None:
-    web: dict[str, object] = {"valyu": {"enable_search": True, "credentials": [_member("web")]}}
-    academic: dict[str, object] = {
-        name: {"enabled": True, "credentials": [_member(name)]} for name in ("core", "valyu")
+    providers: dict[str, object] = {
+        "valyu": {
+            "web": {"enabled": True},
+            "academic": {"enabled": True},
+            "credentials": [_member("valyu")],
+        },
+        "core": {"academic": {"enabled": True}, "credentials": [_member("core")]},
     }
     requests: list[httpx.Request] = []
 
@@ -339,11 +359,18 @@ async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) ->
             },
         )
 
-    async with _gateway(tmp_path, web, respond, academic=academic) as (paths, runtime, stages):
+    async with _gateway(tmp_path, providers, respond) as (paths, runtime, stages):
         assert runtime.oa_resolver is None
         path = _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", _QUERY, "--providers", '{"academic:valyu":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    _QUERY,
+                    "--providers",
+                    '{"valyu":[{"interface":"academic"}]}',
+                ],
             )
         )
         [record] = [json.loads(line) for line in path.read_text().splitlines()]
@@ -362,9 +389,12 @@ async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) ->
 
 async def test_invalid_first_extraction_falls_back_and_cleans_raw_body(tmp_path: Path) -> None:
     web: dict[str, object] = {
-        "fetch_order": ["valyu", "tavily"],
-        "valyu": {"enable_search": True, "enable_fetch": True, "credentials": [_member("valyu")]},
-        "tavily": {"enable_fetch": True, "credentials": [_member("tavily")]},
+        "valyu": {
+            "web": {"enabled": True},
+            "fetch": {"enabled": True},
+            "credentials": [_member("valyu")],
+        },
+        "tavily": {"fetch": {"enabled": True}, "credentials": [_member("tavily")]},
     }
     calls: list[str] = []
 
@@ -378,10 +408,15 @@ async def test_invalid_first_extraction_falls_back_and_cleans_raw_body(tmp_path:
         assert request.url.host == "tavily.test" and path == "/extract"
         return httpx.Response(200, json={"results": [{"url": _URL, "raw_content": _BODY}]})
 
-    async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
+    async with _gateway(tmp_path, web, respond, fetch_order=("valyu", "tavily")) as (
+        paths,
+        runtime,
+        stages,
+    ):
         _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", _QUERY, "--providers", '{"web:valyu":[{}]}']
+                paths,
+                ["search", "--keywords", _QUERY, "--providers", '{"valyu":[{"interface":"web"}]}'],
             )
         )
         assert await _filtering_cli(paths, ["fetch", _URL]) == (0, "Clean article\n", "")

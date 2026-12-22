@@ -11,10 +11,20 @@ from urllib.parse import quote
 import httpx
 import pytest
 
+from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry, SearchRequest
+from agent_search_gateway.models import (
+    ErrorResponse,
+    LLMInvocation,
+    RetryPolicy,
+    SearchEntry,
+    SearchRequest,
+    URLFetchRequest,
+)
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.protocol import send_request
 from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
 from agent_search_gateway.providers.contracts import ChatMessage
@@ -30,6 +40,7 @@ from agent_search_gateway.providers.llm.options import (
 )
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore
 from tests.support.alphaxiv import AlphaXivRecorder, read_call, tool_response
 from tests.support.controlled import ManualClock
@@ -38,6 +49,7 @@ from tests.support.http import RecordingHttpExecutor
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 from tests.support.response_decoding import wire_decode_counts
+from tests.support.unified_quotas import QuotaClock, quota_runtime
 
 _MARK = "private/name + value"
 _URL = "https://service.test/private-path/" + quote(_MARK, safe="")
@@ -72,6 +84,218 @@ class _Events(logging.Handler):
 
     def fields(self, event: str) -> list[dict[str, object]]:
         return [fields for name, fields in self.events if name == event]
+
+
+_SHARED_TOML = """
+[retry]
+max_attempts = 1
+
+[providers.first]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+web = { enabled = true, model = "initial" }
+[[providers.first.credentials]]
+api_url = "https://first.test"
+api_key_env = "KEY_A"
+rate_limits = [{ requests = 1, period_seconds = 10 }]
+
+[providers.second]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+academic = { enabled = true, model = "paper", extra_body = { tag = "private-default" } }
+fetch = { enabled = true, model = "page" }
+[[providers.second.credentials]]
+api_url = "https://second.test"
+api_key_env = "KEY_B"
+rate_limits = [{ requests = 1, period_seconds = 10 }]
+
+[fetch]
+order = ["second"]
+
+[fetch_llm]
+providers = [{ provider = "second", model = "review", extra_body = { tag = "private-stage" } }]
+"""
+_SHARED_ENV = {"KEY_A": "private-key", "KEY_B": "private-key"}
+
+
+async def test_shared_key_logs_identify_the_waiting_interface_without_exposing_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append((clock.now, request.url.host, body.get("tag")))
+        reply = "ok" if body["model"] == "initial" else "private-malformed"
+        return httpx.Response(
+            200,
+            headers={"X-Auth": "private-header"},
+            json={"choices": [{"message": {"content": reply}}]},
+        )
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    async with (
+        asyncio.timeout(3),
+        quota_runtime(tmp_path, _SHARED_TOML, _SHARED_ENV, factory) as runtime,
+    ):
+        await runtime.llm_clients["first"].complete_text(
+            LLMInvocation("first", "initial"), [{"role": "user", "content": "hello"}]
+        )
+        request = SearchRequest(
+            question="private-question", providers={"second": (SearchEntry(interface="academic"),)}
+        )
+        search = asyncio.create_task(
+            runtime.search_orchestrator.search(request, request_id="11223344")
+        )
+        await clock.wait_until_sleeping(10)
+        await clock.advance_to(10)
+        with pytest.raises(ExecutionFailure) as search_error:
+            await search
+        assert search_error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        _assert_private_failure(search_error.value)
+        fetch = asyncio.create_task(
+            runtime.fetch_orchestrator.url_fetch(
+                "https://example.test/page", options={"second": {"tag": "private-override"}}
+            )
+        )
+        await clock.wait_until_sleeping(20)
+        await clock.advance_to(20)
+        with pytest.raises(ExecutionFailure) as fetch_error:
+            await fetch
+        assert fetch_error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        _assert_clean(repr(fetch_error.value.__cause__))
+
+    assert calls == [
+        (0, "first.test", None),
+        (10, "second.test", "private-default"),
+        (20, "second.test", "private-override"),
+    ]
+    events = _Events()
+    for record in caplog.records:
+        if hasattr(record, "gateway_event"):
+            events.emit(record)
+    _assert_clean(events.events)
+    _assert_clean(caplog.text)
+    paper, page = events.fields("credential_waiting")
+    for row in (paper, page):
+        assert row["provider"] == "second" and row["credential_index"] == 0
+        assert row["reason"] == "rate" and row["estimated_wait_ms"] == 10_000
+    assert (paper["interface"], paper["ordinal"]) == ("academic", 0)
+    assert page.get("stage") == "fetch" and "ordinal" not in page
+
+
+async def test_private_judge_waits_and_fails_under_its_own_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    logger, stream = structured_test_logger("tests.options.judge")
+    events = _Events()
+    gateway = logging.getLogger("agent_search_gateway")
+    caplog.set_level(logging.DEBUG, logger=gateway.name)
+    monkeypatch.setattr(gateway, "handlers", [*logger.handlers, events])
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append((body["model"], body["tag"]))
+        if body["model"] == "page":
+            reply = "## Content\nprivate-article"
+            return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+        return httpx.Response(503, json={"error": {"message": "private-response"}})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    async with (
+        asyncio.timeout(3),
+        quota_runtime(tmp_path, _SHARED_TOML, _SHARED_ENV, factory) as runtime,
+    ):
+        task = asyncio.create_task(
+            runtime.fetch_orchestrator.url_fetch(
+                "https://example.test/page", options={"second": {"tag": "private-page"}}
+            )
+        )
+        await clock.wait_until_sleeping(10)
+        await clock.advance_to(10)
+        with pytest.raises(ExecutionFailure) as error:
+            await task
+        # A newly fetched candidate preserves the Judge dependency's own error code.
+        assert error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        _assert_clean(repr(error.value.__cause__))
+
+    assert calls == [("page", "private-page"), ("review", "private-stage")]
+    [wait] = events.fields("credential_waiting")
+    [failure] = events.fields("http_failed")
+    for row in (wait, failure):
+        assert row.get("stage") == "judge" and row["provider"] == "second"
+        assert row["credential_index"] == 0
+    assert failure["attempt"] == 1 and failure["status"] == 503
+    [dependency] = events.fields("provider_failed")
+    assert dependency["stage"] == "fetch" and dependency["failed_stage"] == "judge"
+    assert not events.fields("provider_fallback")
+    _assert_clean(events.events)
+    _assert_clean(stream.getvalue())
+
+
+@pytest.mark.parametrize("debug", [False, True])
+async def test_private_stage_only_fault_is_safe_over_socket_without_fallback(
+    tmp_path: Path, debug: bool
+) -> None:
+    config = """
+    [providers.review]
+    type = "llm"
+    protocol = "openai"
+    api_endpoint = "chat_completions"
+    credentials = [
+        { api_url = "https://a.test", api_key_env = "KEY_A" },
+        { api_url = "https://b.test", api_key_env = "KEY_B" },
+    ]
+    [fetch_llm]
+    providers = [{ provider = "review", model = "backup" }]
+    [fetch_llm.judge]
+    providers = [{ provider = "review", model = "primary", extra_body = { tag = "private-tag" } }]
+    """
+    logger, stream = structured_test_logger("tests.options.stage-fault")
+    paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "d.sock", tmp_path / "results")
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append((request.url.host, body["model"], body.get("tag")))
+        raise RuntimeError("private-exception") from ValueError("private-chain")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    env = {"KEY_A": "private-first", "KEY_B": "private-next"}
+    async with quota_runtime(tmp_path, config, env, factory) as runtime:
+        target = normalize_url("https://example.test/cached")
+        before = await runtime.store.admit_candidate(target, "summary", content="private-body")
+        daemon = ForegroundDaemon(
+            paths, runtime_factory=lambda: runtime, logger=logger, debug=debug, environ={}
+        )
+        task = asyncio.create_task(daemon.start())
+        try:
+            async with asyncio.timeout(3):
+                await daemon.ready.wait()
+                response = await send_request(paths.socket_file, URLFetchRequest(str(target)))
+        finally:
+            await daemon.stop_for_test()
+            await task
+        assert response == ErrorResponse(ErrorCode.PROTOCOL_ERROR, "Internal daemon error")
+        assert runtime.store.get(target) is before
+        assert not list(paths.results_dir.iterdir())
+        _assert_clean(repr(runtime.option_privacy))
+
+    assert calls == [("a.test", "primary", "private-tag")]
+    _assert_clean(stream.getvalue())
+    assert "traceback=" not in stream.getvalue() and "RuntimeError" not in stream.getvalue()
 
 
 def _echo(response: ResponseContext[object]) -> dict[str, object]:
@@ -180,8 +404,8 @@ async def test_private_llm_stage_and_provider_failure_diagnostics(tmp_path: Path
         result_writer=ResultWriter(tmp_path),
         logger=logger,
     )
-    entry = SearchEntry(extra_body={"private-feature": _MARK})
-    request = SearchRequest(question="prompt", providers={"llm:main": (entry, entry)})
+    entry = SearchEntry(extra_body={"private-feature": _MARK}, interface="web")
+    request = SearchRequest(question="prompt", providers={"main": (entry, entry)})
     with pytest.raises(ExecutionFailure) as caught:
         await orchestrator.search(request, request_id="11223344")
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED

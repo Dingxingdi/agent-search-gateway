@@ -127,7 +127,8 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
     attempts: list[tuple[float, str, object]] = []
     native: dict[str, object] = {"nested": {_KEY: _VALUE, "items": [_ITEM, _QUERY]}}
     private = SearchRequest(
-        keywords=("initial",), providers={"web:tavily": (SearchEntry(extra_body=deepcopy(native)),)}
+        keywords=("initial",),
+        providers={"tavily": (SearchEntry(extra_body=deepcopy(native), interface="web"),)},
     )
     _assert_clean(repr(private))
 
@@ -190,7 +191,7 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
                 for gate in gates.values():
                     gate.release.set()
         last = await send_request(paths.socket_file, SearchRequest(keywords=("after",)))
-        assert private.providers == {"web:tavily": (SearchEntry(extra_body=native),)}
+        assert private.providers == {"tavily": (SearchEntry(extra_body=native, interface="web"),)}
         expected = {"query": "initial", **native}
         assert attempts == [
             (0, "Bearer synthetic-first", expected),
@@ -435,7 +436,7 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     queries: list[bytes] = []
-    defaults = {"search": {_KEY: _QUERY}}
+    defaults = {_KEY: _QUERY}
     before = deepcopy(defaults)
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -454,7 +455,9 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
         paths,
         httpx.MockTransport(respond),
         web=("brave",),
-        web_options={"brave": {"enable_fetch": False, "extra_body": defaults}},
+        web_options={
+            "brave": {"fetch": {"enabled": False}, "web": {"enabled": True, "extra_body": defaults}}
+        },
         environ={"TEST_KEY": _AUTH["FIRST"]},
     ) as runtime:
         request = SearchRequest(keywords=("topic",))
@@ -476,7 +479,7 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
         assert defaults == before
         [provider] = runtime.web_search_providers
         assert isinstance(provider, PooledWebProvider)
-        assert provider._configured == before
+        assert provider._configured == {"search": before}
 
     assert queries == [b"q=topic&hidden-feature=hidden%2Fname+%2B%25%26"] * 3
     assert len(records.fields("provider_failed")) == len(records.fields("workflow_failed")) == 2
@@ -500,18 +503,17 @@ async def test_shutdown_cancels_private_backoff_follower_and_capacity_waiter(
     monkeypatch.setattr(runtime_module, "HttpExecutor", partial(HttpExecutor, sleep=clock.sleep))
     config = resolve_config(
         {
-            "web_providers": {
+            "providers": {
                 "jina": {
-                    "enable_fetch": True,
+                    "fetch": {"enabled": True},
                     "credentials": [{"api_url": "https://jina.test", "max_concurrency": 1}],
-                }
-            },
-            "llm_providers": {
+                },
                 "chat": {
+                    "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "credentials": [{"api_url": "https://llm.test", "api_key_env": "FIRST"}],
-                }
+                },
             },
             "fetch_llm": {"providers": [{"provider": "chat", "model": "offline"}]},
             "retry": {"max_attempts": 2, "base_delay_seconds": 5, "max_delay_seconds": 5},

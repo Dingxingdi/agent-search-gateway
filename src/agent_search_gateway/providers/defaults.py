@@ -47,6 +47,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             TavilyAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": TavilyAdapter.search_policy,
                 "fetch": TavilyAdapter.fetch_policy,
@@ -57,6 +58,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             FirecrawlAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": FirecrawlAdapter.search_policy,
                 "fetch": FirecrawlAdapter.fetch_policy,
@@ -67,6 +69,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ExaAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": ExaAdapter.search_policy,
                 "fetch": ExaAdapter.fetch_policy,
@@ -77,6 +80,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             LinkupAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": LinkupAdapter.search_policy,
                 "fetch": LinkupAdapter.fetch_policy,
@@ -88,6 +92,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             BraveAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={"search": BraveAdapter.search_policy},
         ),
         WebProviderRegistration(
@@ -95,6 +100,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             AnySearchAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={"search": AnySearchAdapter.search_policy},
         ),
         WebProviderRegistration(
@@ -102,6 +108,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             TinyFishAdapter,
             frozenset({"search_api_url", "fetch_api_url"}),
+            required_config_keys=frozenset({"search_api_url", "fetch_api_url"}),
             operation_policies={
                 "search": TinyFishAdapter.search_policy,
                 "fetch": TinyFishAdapter.fetch_policy,
@@ -113,6 +120,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ParallelAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": ParallelAdapter.search_policy,
                 "fetch": ParallelAdapter.fetch_policy,
@@ -124,6 +132,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             BrightDataAdapter,
             frozenset({"api_url", "search_zone", "fetch_zone"}),
+            required_config_keys=frozenset({"api_url", "search_zone", "fetch_zone"}),
             credential_override_keys=frozenset({"search_zone", "fetch_zone"}),
             operation_policies={
                 "search": BrightDataAdapter.search_policy,
@@ -135,6 +144,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ScrapeDoAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": ScrapeDoAdapter.search_policy,
                 "fetch": ScrapeDoAdapter.fetch_policy,
@@ -145,6 +155,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ZenRowsAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             transport_kind=ZenRowsAdapter.transport_kind,
             operation_policies={
                 "search": ZenRowsAdapter.search_policy,
@@ -156,6 +167,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             DecodoAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": DecodoAdapter.search_policy,
                 "fetch": DecodoAdapter.fetch_policy,
@@ -166,6 +178,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ScrapingDogAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": ScrapingDogAdapter.search_policy,
                 "fetch": ScrapingDogAdapter.fetch_policy,
@@ -176,6 +189,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ScrapeGraphAIAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": ScrapeGraphAIAdapter.search_policy,
                 "fetch": ScrapeGraphAIAdapter.fetch_policy,
@@ -186,6 +200,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ScraperAPIAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": ScraperAPIAdapter.search_policy,
                 "fetch": ScraperAPIAdapter.fetch_policy,
@@ -196,6 +211,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=False, fetch=True),
             ScrapingAntAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={"fetch": ScrapingAntAdapter.fetch_policy},
         ),
         WebProviderRegistration(
@@ -203,6 +219,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             SerpApiAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={"search": SerpApiAdapter.search_policy},
         ),
         WebProviderRegistration(
@@ -210,6 +227,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=False, fetch=True),
             JinaReaderAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             requires_api_key=False,
             operation_policies={"fetch": JinaReaderAdapter.fetch_policy},
         ),
@@ -284,6 +302,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=False),
             LangSearchAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={"search": LangSearchAdapter.search_policy},
         ),
         WebProviderRegistration(
@@ -291,6 +310,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             NimbleAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": NimbleAdapter.search_policy,
                 "fetch": NimbleAdapter.fetch_policy,
@@ -301,6 +321,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ContextDevAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": ContextDevAdapter.search_policy,
                 "fetch": ContextDevAdapter.fetch_policy,
@@ -311,6 +332,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ValyuAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": ValyuAdapter.search_policy,
                 "fetch": ValyuAdapter.fetch_policy,
@@ -322,6 +344,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             ApifyAdapter,
             frozenset({"search_api_url", "fetch_api_url"}),
+            required_config_keys=frozenset({"search_api_url", "fetch_api_url"}),
             validate_config=ApifyAdapter.validate_config,
             operation_policies={
                 "search": ApifyAdapter.search_policy,
@@ -333,6 +356,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             DeepSeekAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={
                 "search": DeepSeekAdapter.search_policy,
                 "fetch": DeepSeekAdapter.fetch_policy,
@@ -344,6 +368,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=False, fetch=True),
             AlphaXivFetchAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             operation_policies={"fetch": AlphaXivFetchAdapter.fetch_policy},
             supports_url=AlphaXivFetchAdapter.supports_url,
             validate_config=validate_https_config,
@@ -353,6 +378,7 @@ def build_default_registry() -> ProviderRegistry:
             ProviderCapabilities(search=True, fetch=True),
             EpochalAdapter,
             frozenset({"api_url"}),
+            required_config_keys=frozenset({"api_url"}),
             validate_config=validate_https_config,
             operation_policies={
                 "search": EpochalAdapter.search_policy,

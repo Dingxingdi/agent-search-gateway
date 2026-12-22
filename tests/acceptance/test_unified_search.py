@@ -2,15 +2,21 @@
 
 import asyncio
 import json
+import sys
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
 
+from agent_search_gateway.errors import ErrorCode, GatewayError
 from agent_search_gateway.models import URLStatus
+from agent_search_gateway.orchestrators.search_plan import prepare_plan
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.search_request import parse_search_request
 from tests.support.alphaxiv import read_call
+from tests.support.unified_quotas import MIGRATION_CALLS, QuotaClock, migration_example
 from tests.support.unified_search import (
     ALPHAXIV_LANDING,
     ARXIV_LANDING,
@@ -27,12 +33,191 @@ from tests.support.unified_search import (
     B,
     C,
     D,
+    InterfaceTraffic,
     alphaxiv_gateway,
     cli,
     extension_gateway,
     frame,
+    gateway_events,
+    interface_gateway,
     unified_gateway,
 )
+
+_DEEPSEEK = ("deepseek", "web", 0)
+_LLM = (("deepseek_llm", "web", 0), ("deepseek_llm", "academic", 0))
+_AGENT = (("antigravity", "web", 0), ("antigravity", "academic", 0))
+_WEB = ("valyu", "web", 0)
+_PAPER = ("valyu", "academic", 0)
+_WEB_ONLY = {"valyu": [{"interface": "web"}]}
+_INVALID_INTERFACE = {"valyu": [{}, {"interface": "fetch"}]}
+
+
+@pytest.mark.parametrize(
+    ("selection", "keywords_only", "expected", "error"),
+    [
+        pytest.param(None, False, MIGRATION_CALLS, None, id="documented"),
+        pytest.param({}, False, (_DEEPSEEK, *_LLM, _WEB, _PAPER, *_AGENT), None, id="all"),
+        pytest.param({"providers": {"valyu": [{}]}}, False, (_WEB, _PAPER), None, id="expand"),
+        pytest.param(
+            {"providers": _WEB_ONLY, "include_others": False}, False, (_WEB,), None, id="one"
+        ),
+        pytest.param(
+            {"providers": _WEB_ONLY, "include_others": True},
+            False,
+            (_DEEPSEEK, *_LLM, _WEB, *_AGENT),
+            None,
+            id="include",
+        ),
+        pytest.param(
+            {"providers": {"valyu": [{}, {"interface": "web"}]}},
+            False,
+            (_WEB, _PAPER, ("valyu", "web", 1)),
+            None,
+            id="repeat",
+        ),
+        pytest.param(
+            {"providers": {"deepseek_llm": [{}]}},
+            True,
+            (),
+            ErrorCode.NO_SEARCH_PROVIDERS,
+            id="skip-all",
+        ),
+        pytest.param(
+            {"providers": {"deepseek_llm": [{"interface": "web"}]}, "include_others": True},
+            True,
+            (_DEEPSEEK, _WEB, _PAPER),
+            None,
+            id="skip-named",
+        ),
+        pytest.param(
+            {
+                "providers": {"valyu": [{}], "deepseek": [{}, {"interface": "academic"}]},
+                "include_others": True,
+            },
+            False,
+            (),
+            ErrorCode.BAD_REQUEST,
+            id="last-entry-disabled",
+        ),
+        pytest.param(
+            {"providers": {"valyu": [{"extra_body": {"format": "json"}}]}, "include_others": True},
+            False,
+            (),
+            ErrorCode.BAD_REQUEST,
+            id="override-web-only",
+        ),
+        pytest.param(
+            {"providers": _INVALID_INTERFACE, "include_others": True},
+            False,
+            (),
+            ErrorCode.BAD_REQUEST,
+            id="invalid-interface",
+        ),
+    ],
+)
+async def test_interface_matrix_matches_cli_and_mcp_for_the_same_toml(
+    selection: dict[str, object] | None,
+    keywords_only: bool,
+    expected: tuple[tuple[str, str, int], ...],
+    error: ErrorCode | None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("mcp")
+    from mcp import types
+    from mcp.client import Client
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+    from mcp.shared.exceptions import MCPError
+
+    from tests.mcp._support import http_frontend
+    from tests.mcp.test_stdio import _text
+
+    settings, fields = migration_example()
+    if selection is not None:
+        fields = {"keywords": fields["keywords"], "question": fields["question"], **selection}
+    argv = ["search", "--keywords", *fields["keywords"]]
+    if keywords_only:
+        del fields["question"]
+    else:
+        argv.extend(["--question", fields["question"]])
+    if "providers" in fields:
+        argv.extend(["--providers", json.dumps(fields["providers"])])
+    if fields.get("include_others"):
+        argv.append("--include-others")
+
+    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    clock = QuotaClock(monkeypatch)
+    with TemporaryDirectory(dir="/tmp") as directory:
+        home = Path(directory)
+        paths = RuntimePaths.from_home(home)
+        traffic = InterfaceTraffic(home, clock)
+        # Do not capture all child pipes: the CLI and the Agent run alongside stdio.
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-I", "-B", "-m", "agent_search_gateway.mcp"],
+            cwd=home,
+            env={"HOME": str(home)},
+        )
+        async with (
+            asyncio.timeout(25),
+            interface_gateway(home, settings, traffic) as runtime,
+            Client(stdio_client(params), cache=None) as stdio,
+            http_frontend(home) as http,
+        ):
+            catalog = runtime.search_orchestrator._catalog
+            if error:
+                with pytest.raises(GatewayError) as failed:
+                    prepare_plan(parse_search_request(fields), catalog).require_calls()
+                assert failed.value.code is error
+            else:
+                calls = prepare_plan(parse_search_request(fields), catalog).require_calls()
+                actual = tuple((c.key.provider, c.key.interface, c.ordinal) for c in calls)
+                assert actual == expected
+
+            previous: str | None = None
+            for frontend in ("cli", "socket", stdio, http):
+                await clock.advance_to(clock.now + 60)
+                before = set(paths.results_dir.glob("search-*.jsonl"))
+                with gateway_events() as events:
+                    if frontend == "cli":
+                        result = await cli(home, "asg", *argv, error=error is not None)
+                    elif frontend == "socket":
+                        result = await frame(paths, "search", fields, error=error)
+                    else:
+                        assert isinstance(frontend, Client)
+                        if fields.get("providers") == _INVALID_INTERFACE:
+                            with pytest.raises(MCPError) as invalid:
+                                await frontend.call_tool("search", fields)
+                            assert invalid.value.code == types.INVALID_PARAMS
+                            result = str(invalid.value)
+                        else:
+                            reply = await frontend.call_tool("search", fields)
+                            result = _text(reply, error=error is not None)
+                            if error:
+                                assert result.startswith(f"{error.value}:")
+                traffic.check(expected)
+                finished = [data for _, event, data in events if event == "search_call_finished"]
+                assert Counter(
+                    (d["provider"], d["interface"], d["ordinal"]) for d in finished
+                ) == Counter(expected)
+                assert [d for d in finished if d["outcome"] != "success"] == []
+                created = set(paths.results_dir.glob("search-*.jsonl")) - before
+                if error:
+                    assert result and not created
+                    continue
+                (path,) = created
+                data = path.read_text(encoding="utf-8")
+                if isinstance(frontend, str):
+                    assert result == str(path.resolve())
+                else:
+                    assert result == data
+                assert previous is None or data == previous
+                previous = data
+                rows = [json.loads(line) for line in data.splitlines()]
+                assert Counter(row["type"] for row in rows) == Counter(
+                    "web" if kind == "web" else "paper"
+                    for name, kind in {(name, kind) for name, kind, _ in expected}
+                )
 
 
 @pytest.mark.parametrize("client", ["agent-search-gateway", "asg", "socket"])
@@ -93,7 +278,7 @@ async def test_unfamiliar_registration_routes_without_shared_code_changes() -> N
         return httpx.Response(200, json=[row])
 
     fields = {"keywords": ["graph", "sampling"], "question": "Which graphs?"}
-    index = {"web:ochre": [{"extra_body": {"mode": "index"}}]}
+    index = {"ochre": [{"interface": "web", "extra_body": {"mode": "index"}}]}
     argv = ["search", "--keywords", "graph", "sampling", "--question", "Which graphs?"]
     with TemporaryDirectory(dir="/tmp") as directory:
         home = Path(directory)
@@ -104,8 +289,10 @@ async def test_unfamiliar_registration_routes_without_shared_code_changes() -> N
             http_frontend(home) as client,
         ):
             invalid = {
-                "web:first": [{}],
-                "web:ochre": [{"extra_body": {"mode": "index", "query": "private-marker"}}],
+                "first": [{"interface": "web"}],
+                "ochre": [
+                    {"interface": "web", "extra_body": {"mode": "index", "query": "private-marker"}}
+                ],
             }
             result = await client.call_tool("search", {"question": "q", "providers": invalid})
             assert _text(result, error=True) == (
@@ -174,9 +361,9 @@ async def _mixed_search(
 ) -> bytes:
     error = scenario.mode == "failure"
     providers: dict[str, object] = {
-        "web:epochal": [{}],
-        "academic:arxiv": [{}],
-        "academic:alphaxiv": [{}],
+        "epochal": [{"interface": "web"}],
+        "arxiv": [{"interface": "academic"}],
+        "alphaxiv": [{"interface": "academic"}],
     }
     keywords = ["graph", "search sampling"]
     before = set(scenario.paths.results_dir.glob("*"))

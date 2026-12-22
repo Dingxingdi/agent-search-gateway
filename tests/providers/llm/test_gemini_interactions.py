@@ -33,11 +33,12 @@ async def test_interactions_returns_last_contiguous_model_output(tmp_path: Path)
     provider = {"provider": "proxy", "model": "m", "extra_body": options}
     config = resolve_config(
         {
-            "llm_providers": {
+            "providers": {
                 "proxy": {
+                    "type": "llm",
                     "protocol": "gemini",
                     "api_endpoint": "interactions",
-                    "search": {"model": "m", "extra_body": options},
+                    "web": {"enabled": True, "model": "m", "extra_body": options},
                     "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
                 }
             },

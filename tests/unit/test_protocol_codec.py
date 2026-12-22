@@ -27,17 +27,20 @@ def test_search_frame_round_trips_entries_and_explicit_false() -> None:
     frame = (
         b'{"type":"search","keywords":["GRPO","DAPO"],'
         b'"question":"Compare the published evidence on GRPO and DAPO",'
-        b'"providers":{"web:tavily":[{"extra_body":{"max_results":8}}],'
-        b'"academic:arxiv":[{}],"llm:main":[{"model":"small"},{"model":"large"}]},'
+        b'"providers":{"tavily":[{"extra_body":{"max_results":8}}],'
+        b'"arxiv":[{"interface":"academic"}],"main":[{"model":"small","interface":"web"},{"model":"large","interface":"web"}]},'
         b'"include_others":false}\n'
     )
     request = SearchRequest(
         keywords=("GRPO", "DAPO"),
         question="Compare the published evidence on GRPO and DAPO",
         providers={
-            "web:tavily": (SearchEntry(extra_body={"max_results": 8}),),
-            "academic:arxiv": (SearchEntry(),),
-            "llm:main": (SearchEntry(model="small"), SearchEntry(model="large")),
+            "tavily": (SearchEntry(extra_body={"max_results": 8}),),
+            "arxiv": (SearchEntry(interface="academic"),),
+            "main": (
+                SearchEntry(model="small", interface="web"),
+                SearchEntry(model="large", interface="web"),
+            ),
         },
         include_others=False,
     )
@@ -138,14 +141,14 @@ def test_ndjson_codec_buffers_partial_bytes_and_splits_multiple_requests() -> No
     assert decoder.feed(b'{"type":"search","keywords":["hel') == []
     decoded = decoder.feed(
         b'lo"]}\n{"type":"search","question":"find"}\n'
-        b'{"type":"search","keywords":["papers"],"providers":{"academic:arxiv":[{}]}}\n'
+        b'{"type":"search","keywords":["papers"],"providers":{"arxiv":[{}]}}\n'
         b'{"type":"fetch","url":"https://example.com","focus":null}\n'
         b'{"type":"shutdown"}\n'
     )
     assert decoded == [
         SearchRequest(keywords=("hello",)),
         SearchRequest(question="find"),
-        SearchRequest(keywords=("papers",), providers={"academic:arxiv": (SearchEntry(),)}),
+        SearchRequest(keywords=("papers",), providers={"arxiv": (SearchEntry(),)}),
         URLFetchRequest("https://example.com", None),
         ShutdownRequest(),
     ]
@@ -174,7 +177,7 @@ def test_ndjson_codec_buffers_partial_bytes_and_splits_multiple_requests() -> No
     ("selector", "model", "options"),
     [
         (
-            "web:parallel",
+            "parallel",
             None,
             {
                 "objective": "Find benchmark reports",
@@ -183,8 +186,8 @@ def test_ndjson_codec_buffers_partial_bytes_and_splits_multiple_requests() -> No
                 },
             },
         ),
-        ("academic:arxiv", None, {"arxiv": {"field": "原文"}}),
-        ("llm:chat", "m", {"flags": [None, True, "é"]}),
+        ("arxiv", None, {"arxiv": {"field": "原文"}}),
+        ("chat", "m", {"flags": [None, True, "é"]}),
     ],
 )
 def test_canonical_options_round_trip_without_rewrapping(
@@ -208,7 +211,7 @@ def test_canonical_options_round_trip_without_rewrapping(
     assert decode_request_frame(frame) == request
 
 
-@pytest.mark.parametrize("selector", ["web:exa", "academic:arxiv", "llm:chat", "agent:main"])
+@pytest.mark.parametrize("selector", ["exa", "arxiv", "chat", "main"])
 @pytest.mark.parametrize("include_others", [None, True, False])
 def test_selector_codec_preserves_omitted_fields(
     selector: str, include_others: bool | None
@@ -223,7 +226,7 @@ def test_selector_codec_preserves_omitted_fields(
     assert decode_request_frame(frame) == request
 
 
-@pytest.mark.parametrize("selector", ["llm:chat", "agent:main"])
+@pytest.mark.parametrize("selector", ["chat", "main"])
 @pytest.mark.parametrize("model", [None, "pinned-model", "  active  "])
 def test_model_selector_codec(selector: str, model: str | None) -> None:
     request = SearchRequest(question="topic", providers={selector: (SearchEntry(model),)})
@@ -257,6 +260,10 @@ def test_model_selector_codec(selector: str, model: str | None) -> None:
         {"providers": {"p": {}}},
         {"providers": {"p": []}},
         {"providers": {"p": [None]}},
+        {"providers": {"web:p": [{}]}},
+        {"providers": {"p": [{"interface": None}]}},
+        {"providers": {"p": [{"interface": "fetch"}]}},
+        {"providers": {"p": [{"interface": []}]}},
         {"providers": {"p": [{"extra_body": None}]}},
         {"providers": {"p": [{"extra_body": 1}]}},
         {"providers": {"p": [{"extra_body": []}]}},
@@ -276,7 +283,7 @@ def test_invalid_search_fields_do_not_poison_next_request(fields: dict[str, obje
     assert request == SearchRequest(question="x")
 
 
-@pytest.mark.parametrize("selector", ["llm:chat", "agent:main"])
+@pytest.mark.parametrize("selector", ["chat", "main"])
 @pytest.mark.parametrize("value", [None, 1, True, [], {}, "", " \t "])
 def test_selector_codec_rejects_invalid_models(selector: str, value: object) -> None:
     payload = {"type": "search", "question": "x", "providers": {selector: [{"model": value}]}}
@@ -346,9 +353,9 @@ def test_ndjson_decoder_rejects_oversized_frame_and_resynchronizes() -> None:
 
 def test_selector_frames_split_mid_character_and_recover_after_oversized_line() -> None:
     requests = [
-        SearchRequest(keywords=("文",), providers={"web:exa": (SearchEntry(),)}),
-        SearchRequest(question="find", providers={"llm:openai_main": (SearchEntry("gpt-5"),)}),
-        SearchRequest(keywords=("papers",), providers={"academic:arxiv": (SearchEntry(),)}),
+        SearchRequest(keywords=("文",), providers={"exa": (SearchEntry(),)}),
+        SearchRequest(question="find", providers={"openai_main": (SearchEntry("gpt-5"),)}),
+        SearchRequest(keywords=("papers",), providers={"arxiv": (SearchEntry(),)}),
     ]
     wire = b"".join(encode_request(request) for request in requests)
     split = wire.index("文".encode()) + 1

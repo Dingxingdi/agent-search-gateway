@@ -10,7 +10,7 @@ from agent_search_gateway.credential_pool import CredentialMember, CredentialPoo
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import OAResolution, SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import PaperSearchHit
+from agent_search_gateway.providers.contracts import NativeAdapters, PaperSearchHit
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
@@ -51,7 +51,9 @@ def _build(
     gates = {p.name: CapacityGate(1) for p in providers}
     pooled = [
         PooledAcademicProvider(
-            CredentialPool("academic", p.name, [CredentialMember(p, gates[p.name])])
+            CredentialPool(
+                "academic", p.name, [CredentialMember(NativeAdapters(academic=p), gates[p.name])]
+            )
         )
         for p in providers
     ]
@@ -74,7 +76,9 @@ async def test_paper_filter_calls_only_selected_discovery_provider(tmp_path: Pat
     original = orchestrator._catalog.academic
     path = Path(
         await orchestrator.search(
-            SearchRequest(keywords=("query",), providers={"academic:openalex": (SearchEntry(),)}),
+            SearchRequest(
+                keywords=("query",), providers={"openalex": (SearchEntry(interface="academic"),)}
+            ),
             request_id="11111111",
         )
     )
@@ -161,7 +165,7 @@ async def test_paper_selected_failure_does_not_fall_back(tmp_path: Path, selecte
     with pytest.raises(ExecutionFailure) as error:
         await orchestrator.search(
             SearchRequest(
-                keywords=("query",), providers={f"academic:{selected}": (SearchEntry(),)}
+                keywords=("query",), providers={selected: (SearchEntry(interface="academic"),)}
             ),
             request_id="11111111",
         )
@@ -181,7 +185,7 @@ async def test_paper_empty_selected_success(tmp_path: Path, selected: str) -> No
     path = Path(
         await orchestrator.search(
             SearchRequest(
-                keywords=("query",), providers={f"academic:{selected}": (SearchEntry(),)}
+                keywords=("query",), providers={selected: (SearchEntry(interface="academic"),)}
             ),
             request_id="11111111",
         )
@@ -196,7 +200,9 @@ async def test_paper_filter_is_request_local(tmp_path: Path) -> None:
     orchestrator, _, _ = _build(tmp_path, providers)
     original = orchestrator._catalog.academic
     await orchestrator.search(
-        SearchRequest(keywords=("first",), providers={"academic:openalex": (SearchEntry(),)}),
+        SearchRequest(
+            keywords=("first",), providers={"openalex": (SearchEntry(interface="academic"),)}
+        ),
         request_id="11111111",
     )
     path = Path(
@@ -220,7 +226,9 @@ async def test_paper_valid_selection_keeps_oa_enrichment(tmp_path: Path) -> None
     )
     path = Path(
         await orchestrator.search(
-            SearchRequest(keywords=("query",), providers={"academic:openalex": (SearchEntry(),)}),
+            SearchRequest(
+                keywords=("query",), providers={"openalex": (SearchEntry(interface="academic"),)}
+            ),
             request_id="11111111",
         )
     )

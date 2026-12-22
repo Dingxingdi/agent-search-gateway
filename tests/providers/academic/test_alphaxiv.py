@@ -17,7 +17,10 @@ from agent_search_gateway.models import RetryPolicy, SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.provider_options import OptionError, PreparedOptions, resolve_options
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
-from agent_search_gateway.providers.contracts import AcademicSearchProvider, PaperSearchHit
+from agent_search_gateway.providers.contracts import (
+    NativeAdapters,
+    PaperSearchHit,
+)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from agent_search_gateway.providers.search_inputs import SearchInputs
@@ -166,9 +169,13 @@ def _pooled(
     gate: RateGate | None = None,
 ) -> PooledAcademicProvider:
     executor = executor or HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
-    members: list[CredentialMember[AcademicSearchProvider]] = [
+    members: list[CredentialMember[NativeAdapters]] = [
         CredentialMember(
-            AlphaXivProvider(executor, api_url=_ENDPOINT, api_key=SecretValue(f"key-{index}")),
+            NativeAdapters(
+                academic=AlphaXivProvider(
+                    executor, api_url=_ENDPOINT, api_key=SecretValue(f"key-{index}")
+                )
+            ),
             capacity,
             rate=gate,
         )
@@ -430,6 +437,68 @@ async def test_settled_branches_replay_only_on_complete_failure(
         )
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_parallel_permits_hold_one_slot_until_both_tools_settle(cancel: bool) -> None:
+    clock = ManualClock()
+    capacity = CapacityGate(1)
+    waiting = asyncio.Event()
+    lookup = asyncio.Event()
+    release = asyncio.Event()
+    settled = asyncio.Event()
+    sends: list[tuple[str, float]] = []
+
+    async def wait(delay: float) -> None:
+        waiting.set()
+        await clock.sleep(delay)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        name = read_call(request).name
+        sends.append((name, clock.now))
+        if name == "lookup_paper":
+            lookup.set()
+            return tool_response(request, _LOOKUP["success"])
+        try:
+            await release.wait()
+            return tool_response(request, _DISCOVERY["success"])
+        finally:
+            settled.set()
+
+    gate = RateGate(
+        ResolvedRatePolicy(min_interval_seconds=1), monotonic=clock.monotonic, sleep=wait
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv", rate_gate=gate
+        )
+        provider = _pooled(client, capacity, executor=executor, gate=gate)
+        task = asyncio.create_task(_search(provider, "Why?"))
+        try:
+            async with asyncio.timeout(2):
+                await waiting.wait()
+                assert sends == [("discover_papers", 0)]
+                await clock.advance_to(1)
+                await lookup.wait()
+                await clock.advance_to(2)
+                assert sends == [("discover_papers", 0), ("lookup_paper", 1)]
+                assert gate.next_available_in_seconds() == 0
+                assert capacity.in_use == 1
+                assert await provider._pool.try_reserve(set()) is None
+                if cancel:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    release.set()
+                    assert len(await task) == 2
+                assert settled.is_set()
+                assert len(await _search(provider)) == 1
+                assert sends[2:] == [("lookup_paper", 2)]
+                assert capacity.in_use == 0 and not clock.sleepers
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_only_retrying_branch_consumes_a_third_permit(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -457,6 +526,8 @@ async def test_only_retrying_branch_consumes_a_third_permit(
         if call.name == "lookup_paper":
             return tool_response(request, _LOOKUP["success"])
         if not delayed.is_set():
+            # Both branches have sent before discovery receives the cooldown.
+            await started.wait()
             return httpx.Response(429, headers={"Retry-After": "5"})
         return tool_response(request, _DISCOVERY["success"])
 

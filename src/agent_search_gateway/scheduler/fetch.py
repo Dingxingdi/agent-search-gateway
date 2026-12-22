@@ -7,13 +7,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..concurrency import join_cleanup
-from ..credential_pool import CredentialReservation
 from ..errors import ErrorCode, ExecutionFailure
+from ..fetch_content_parser import FetchUnavailable
 from ..llm.stages import LLMStages, cheap_check
 from ..models import FetchOutcome
-from ..observability import elapsed_ms, log_event, target_url_for_log
+from ..observability import elapsed_ms, fetch_stage_context, log_event, target_url_for_log
 from ..provider_options import OptionsMap, PreparedOptions, prepare_selected_options
-from ..providers.contracts import ReservableFetchProvider, URLFetchCandidate, WebAdapter
+from ..providers.contracts import FetchReservation, ReservableFetchProvider, URLFetchCandidate
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..providers.http import seconds_to_ms
 from ..rate_limit import SelectionBudget
@@ -54,8 +54,14 @@ class FetchScheduler:
     async def fetch_until_accepted(
         self, url: NormalizedURL, *, prepared: Mapping[str, PreparedOptions] | None = None
     ) -> FetchOutcome:
-        if prepared is None:
-            prepared = self.prepare_fetch_options(None, url=url)
+        with fetch_stage_context("fetch"):
+            if prepared is None:
+                prepared = self.prepare_fetch_options(None, url=url)
+            return await self._fetch(url, prepared)
+
+    async def _fetch(
+        self, url: NormalizedURL, prepared: Mapping[str, PreparedOptions]
+    ) -> FetchOutcome:
         semantic_failure_seen = False
         failures: list[ExecutionFailure] = []
         remaining = []
@@ -110,7 +116,7 @@ class FetchScheduler:
 
     async def _select_available_provider(
         self, remaining: list[_Candidate], failures: list[ExecutionFailure]
-    ) -> tuple[_Candidate, CredentialReservation[WebAdapter]] | None:
+    ) -> tuple[_Candidate, FetchReservation] | None:
         while remaining:
             for candidate in remaining:
                 first = await candidate.provider.try_reserve_fetch()
@@ -181,7 +187,7 @@ class FetchScheduler:
     async def _attempt(
         self,
         selected: _Candidate,
-        first: CredentialReservation[WebAdapter],
+        first: FetchReservation,
         url: NormalizedURL,
         effective_options: PreparedOptions | None,
     ) -> FetchOutcome:
@@ -203,6 +209,10 @@ class FetchScheduler:
                     url, first, selected.budget, effective_options=effective_options
                 )
             self._validate_candidate(candidate)
+        except FetchUnavailable:
+            self._log_body_rejected(provider.name, url, "unavailable")
+            self._log_provider_completed(provider.name, url, started, "semantic_failure")
+            return FetchOutcome("semantic_failure")
         except asyncio.CancelledError as exc:
             self._log_provider_failed(provider.name, url, started, exc)
             raise

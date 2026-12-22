@@ -118,8 +118,9 @@ async def check_example_request(
     """Check one operation on the full template, using only synthetic credentials."""
     family, name, operation = key
     data = deepcopy(raw)
-    table = data[f"{family}_providers"][name]
-    table["enabled" if family == "academic" else f"enable_{operation}"] = True
+    table = data["providers"][name]
+    interface = family if operation == "search" else operation
+    table[interface]["enabled"] = True
     [member] = table["credentials"]
     endpoint = httpx.URL(member["api_url"])
     origin = str(endpoint.copy_with(path=""))
@@ -145,7 +146,7 @@ async def check_example_request(
         request = SearchRequest(
             ("RAG", "open-domain QA"),
             question="Which RAG methods improve open-domain QA?",
-            providers={"academic:alphaxiv": (SearchEntry(extra_body=override),)},
+            providers={"alphaxiv": (SearchEntry(extra_body=override, interface="academic"),)},
         )
         try:
             await run_search_example(runtime, request)

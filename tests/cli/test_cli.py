@@ -4,7 +4,7 @@ import os
 from collections.abc import Iterator, Mapping
 from io import StringIO
 from pathlib import Path
-from typing import Never, TextIO, cast
+from typing import Literal, Never, TextIO, cast
 
 import httpx
 import pytest
@@ -140,17 +140,20 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
         "--question",
         " Compare their evidence ",
         "--providers",
-        '{"web:tavily":[{"extra_body":{"max_results":8}}],"academic:arxiv":[{}],'
-        '"llm:main":[{"model":"small"},{"model":"large"}]}',
+        '{"tavily":[{"interface":"web","extra_body":{"max_results":8}}],"arxiv":[{"interface":"academic"}],'
+        '"main":[{"interface":"web","model":"small"},{"interface":"web","model":"large"}]}',
         "--include-others",
     ]
     expected = SearchRequest(
         keywords=("GRPO", "DAPO"),
         question="Compare their evidence",
         providers={
-            "web:tavily": (SearchEntry(extra_body={"max_results": 8}),),
-            "academic:arxiv": (SearchEntry(),),
-            "llm:main": (SearchEntry(model="small"), SearchEntry(model="large")),
+            "tavily": (SearchEntry(extra_body={"max_results": 8}, interface="web"),),
+            "arxiv": (SearchEntry(interface="academic"),),
+            "main": (
+                SearchEntry(model="small", interface="web"),
+                SearchEntry(model="large", interface="web"),
+            ),
         },
         include_others=True,
     )
@@ -167,25 +170,34 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
         (
             [
                 "--providers",
-                '{"academic:semantic_scholar":[{"extra_body":{"limit":5}}]}',
+                '{"semantic_scholar":[{"interface":"academic","extra_body":{"limit":5}}]}',
                 "--keywords",
                 " topic ",
             ],
             SearchRequest(
                 keywords=("topic",),
-                providers={"academic:semantic_scholar": (SearchEntry(extra_body={"limit": 5}),)},
+                providers={
+                    "semantic_scholar": (
+                        SearchEntry(extra_body={"limit": 5}, interface="academic"),
+                    )
+                },
             ),
         ),
         (
             [
                 "--question",
                 " topic ",
-                '--providers={"llm:Main":[{"model":" Model ","extra_body":{"temperature":0.2}}]}',
+                '--providers={"Main":[{"interface":"web","model":" Model ",'
+                '"extra_body":{"temperature":0.2}}]}',
             ],
             SearchRequest(
                 question="topic",
                 providers={
-                    "llm:Main": (SearchEntry(model=" Model ", extra_body={"temperature": 0.2}),)
+                    "Main": (
+                        SearchEntry(
+                            model=" Model ", extra_body={"temperature": 0.2}, interface="web"
+                        ),
+                    )
                 },
             ),
         ),
@@ -193,33 +205,40 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
             [
                 "--question",
                 "topic",
-                '--providers={"llm:Main":[{"extra_body":{"Main":{"native":true}}}]}',
+                '--providers={"Main":[{"interface":"web","extra_body":{"Main":{"native":true}}}]}',
             ],
             SearchRequest(
                 question="topic",
-                providers={"llm:Main": (SearchEntry(extra_body={"Main": {"native": True}}),)},
-            ),
-        ),
-        (
-            [
-                "--keywords",
-                "topic",
-                "--providers",
-                '{"web:parallel":[{"extra_body":{"mode":"fast"}}],'
-                '"web:tavily":[{"extra_body":{"max_results":5}}]}',
-            ],
-            SearchRequest(
-                keywords=("topic",),
                 providers={
-                    "web:parallel": (SearchEntry(extra_body={"mode": "fast"}),),
-                    "web:tavily": (SearchEntry(extra_body={"max_results": 5}),),
+                    "Main": (SearchEntry(extra_body={"Main": {"native": True}}, interface="web"),)
                 },
             ),
         ),
         (
-            ["--keywords", "topic", '--providers={"web:parallel":[{"extra_body":{}}]}'],
+            [
+                "--keywords",
+                "topic",
+                "--providers",
+                '{"parallel":[{"interface":"web","extra_body":{"mode":"fast"}}],'
+                '"tavily":[{"interface":"web","extra_body":{"max_results":5}}]}',
+            ],
             SearchRequest(
-                keywords=("topic",), providers={"web:parallel": (SearchEntry(extra_body={}),)}
+                keywords=("topic",),
+                providers={
+                    "parallel": (SearchEntry(extra_body={"mode": "fast"}, interface="web"),),
+                    "tavily": (SearchEntry(extra_body={"max_results": 5}, interface="web"),),
+                },
+            ),
+        ),
+        (
+            [
+                "--keywords",
+                "topic",
+                '--providers={"parallel":[{"interface":"web","extra_body":{}}]}',
+            ],
+            SearchRequest(
+                keywords=("topic",),
+                providers={"parallel": (SearchEntry(extra_body={}, interface="web"),)},
             ),
         ),
         (
@@ -227,12 +246,14 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
                 "--keywords",
                 "topic",
                 "--providers",
-                '{"web:parallel":[{"extra_body":{"settings":{"native":true}}}]}',
+                '{"parallel":[{"interface":"web","extra_body":{"settings":{"native":true}}}]}',
             ],
             SearchRequest(
                 keywords=("topic",),
                 providers={
-                    "web:parallel": (SearchEntry(extra_body={"settings": {"native": True}}),)
+                    "parallel": (
+                        SearchEntry(extra_body={"settings": {"native": True}}, interface="web"),
+                    )
                 },
             ),
         ),
@@ -372,19 +393,22 @@ def test_options_usage_is_safe_from_sys_argv(
     "raw",
     [
         '{"private-marker":',
-        r'{"web:a":[{"extra_body":{"private-marker":0,"\u0070rivate-marker":1}}]}',
-        '{"web:a":[{"extra_body":{"private-marker":' + "[" * 32 + "]" * 32 + "}}]}",
-        r'{"academic:a":[{"extra_body":{"private-marker":"\ud800"}}]}',
+        r'{"a":[{"interface":"web","extra_body":{"private-marker":0,"\u0070rivate-marker":1}}]}',
+        '{"a":[{"extra_body":{"private-marker":' + "[" * 32 + "]" * 32 + "}}]}",
+        r'{"a":[{"interface":"academic","extra_body":{"private-marker":"\ud800"}}]}',
         "null",
         '["private-marker"]',
-        '{"llm:a":{"private-marker":1}}',
-        '{"llm:a":"private-marker"}',
-        '{"llm:a":[{}],"private-marker":{}}',
-        '{"web:a":[{"extra_body":{"private-marker":1e999}}]}',
-        '{"web:a":[{"private-marker":1}]}',
-        '{"web:a":[{"extra_body":null}]}',
-        '{"agent:a":[{"model":null}]}',
-        '{"web:a":[]}',
+        '{"a":{"private-marker":1}}',
+        '{"a":"private-marker"}',
+        '{"a":[{"interface":"web"}],"private-marker":{}}',
+        '{"a":[{"interface":"web","extra_body":{"private-marker":1e999}}]}',
+        '{"a":[{"interface":"web","private-marker":1}]}',
+        '{"a":[{"interface":"web","extra_body":null}]}',
+        '{"a":[{"interface":"web","model":null}]}',
+        '{"a":[]}',
+        '{"web:private-marker":[{}]}',
+        '{"a":[{"interface":"fetch"}]}',
+        '{"a":[{"interface":null}]}',
         "{}",
     ],
     ids=[
@@ -402,6 +426,9 @@ def test_options_usage_is_safe_from_sys_argv(
         "null-body",
         "null-model",
         "empty-array",
+        "old-prefix",
+        "non-search-interface",
+        "null-interface",
         "empty-map",
     ],
 )
@@ -443,7 +470,8 @@ def test_options_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert "secrets" in help_text
     if command == "fetch":
         assert "--options JSON" in help_text
-        assert '{"alias":{"field":1}}' in help_text
+        assert '{"name":{"field":1}}' in help_text
+        assert "native or LLM" in help_text and "provider name" in help_text
         assert "does not select providers" in help_text
         assert "map only" in help_text
         assert "--provider" not in help_text
@@ -451,32 +479,35 @@ def test_options_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
         for flag in ("--keywords", "--question", "--providers JSON", "--include-others"):
             assert flag in help_text
         assert "--options" not in help_text
-        assert '{"web:alias":[{}]}' in help_text
+        assert '{"name":[{"interface":"web"}]}' in help_text
+        assert "extra charges" in help_text
 
 
 @pytest.mark.parametrize(
-    ("selector", "model"),
+    ("selector", "interface", "model"),
     [
-        ("web:MixedCase", None),
-        ("academic:MixedCase", None),
-        ("llm:OpenAI_Main", None),
-        ("agent:AgY", None),
-        ("llm:OpenAI_Main", "  Model-Name  "),
-        ("agent:AgY", "  Pinned-Model  "),
-        ("llm:OpenAI_Main", "new-model"),
-        ("agent:AgY", "new-model"),
+        ("MixedCase", "web", None),
+        ("MixedCase", "academic", None),
+        ("OpenAI_Main", "web", None),
+        ("AgY", "web", None),
+        ("OpenAI_Main", "web", "  Model-Name  "),
+        ("AgY", "web", "  Pinned-Model  "),
+        ("OpenAI_Main", "web", "new-model"),
+        ("AgY", "web", "new-model"),
     ],
 )
-async def test_cli_selector_combinations(tmp_path: Path, selector: str, model: str | None) -> None:
-    selection = {selector: [{"model": model} if model else {}]}
-    entry = SearchEntry(model=model)
+async def test_cli_selector_combinations(
+    tmp_path: Path, selector: str, interface: Literal["web", "academic"], model: str | None
+) -> None:
+    selection = {selector: [{"interface": interface, **({"model": model} if model else {})}]}
+    entry = SearchEntry(model=model, interface=interface)
     argv = ["search", "--question", "  prompt  ", "--providers", json.dumps(selection)]
     code, stdout, stderr, calls = await _invoke_selector_cli(tmp_path, argv)
     assert (code, stdout, stderr) == (0, "/tmp/result.jsonl\n", "")
     assert calls == [SearchRequest(question="prompt", providers={selector: (entry,)})]
 
 
-@pytest.mark.parametrize("selector", [None, "llm:main", "agent:main"])
+@pytest.mark.parametrize("selector", [None, "main", "helper"])
 @pytest.mark.parametrize("blank", ["", "   ", "\t"])
 async def test_cli_rejects_blank_selector_before_socket(
     tmp_path: Path, selector: str | None, blank: str
@@ -620,14 +651,20 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
 
     response = SuccessResponse("/tmp/papers.jsonl")
     assert await invoke(
-        ["search", "--keywords", "  papers  ", "--providers", '{"academic:arxiv":[{}]}']
+        [
+            "search",
+            "--keywords",
+            "  papers  ",
+            "--providers",
+            '{"arxiv":[{"interface":"academic"}]}',
+        ]
     ) == (
         0,
         "/tmp/papers.jsonl\n",
         "",
     )
     assert calls[-1] == SearchRequest(
-        keywords=("papers",), providers={"academic:arxiv": (SearchEntry(),)}
+        keywords=("papers",), providers={"arxiv": (SearchEntry(interface="academic"),)}
     )
 
     response = SuccessResponse("/tmp/model.jsonl")

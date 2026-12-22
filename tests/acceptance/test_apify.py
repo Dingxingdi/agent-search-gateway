@@ -134,7 +134,7 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths) -> None:
     async with _gateway(
         paths, upstream, web=("firecrawl", "apify"), web_options=_OPTIONS, fetch_order=["apify"]
     ) as runtime:
-        results = await _search_rows(paths, "--providers", '{"web:apify":[{}]}')
+        results = await _search_rows(paths, "--providers", '{"apify":[{"interface":"web"}]}')
         assert results == [
             {"type": "web", "url": _TARGET, "abstract": "Article abstract"},
             {"type": "web", "url": "https://article.test/other", "abstract": "Fallback title"},
@@ -331,11 +331,11 @@ async def test_only_selected_search_runs(paths: RuntimePaths, enabled: bool) -> 
     upstream = _transport(
         calls, {_FIRECRAWL: httpx.Response(200, json={"success": True, "data": {"web": [item]}})}
     )
-    options = {"apify": {**_OPTIONS["apify"], "enable_search": enabled}}
+    options = {"apify": {**_OPTIONS["apify"], "web": {"enabled": enabled}}}
     async with _gateway(
         paths, upstream, web=("apify", "firecrawl"), web_options=options
     ) as runtime:
-        selector = ["--providers", '{"web:firecrawl":[{}]}'] if enabled else []
+        selector = ["--providers", '{"firecrawl":[{"interface":"web"}]}'] if enabled else []
         assert await _search_rows(paths, *selector) == [
             {"type": "web", "url": _TARGET, "abstract": "Firecrawl abstract"}
         ]
@@ -345,7 +345,7 @@ async def test_only_selected_search_runs(paths: RuntimePaths, enabled: bool) -> 
 
 async def test_disabled_fetch_makes_no_requests(paths: RuntimePaths) -> None:
     calls: list[httpx.Request] = []
-    options = {"apify": {**_OPTIONS["apify"], "enable_fetch": False}}
+    options = {"apify": {**_OPTIONS["apify"], "fetch": {"enabled": False}}}
     async with _gateway(
         paths, _transport(calls, {}), web=("apify",), web_options=options
     ) as runtime:

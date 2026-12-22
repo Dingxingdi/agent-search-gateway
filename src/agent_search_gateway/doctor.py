@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .config import ResolvedCredential, load_toml, resolve_config
+from .config import AgentProviderConfig, ResolvedCredential, load_toml, resolve_config
 from .errors import ConfigFailure
 from .observability import normalize_log_reason
 from .paths import RuntimePaths
@@ -160,7 +160,7 @@ async def run_doctor(
         checks.append(
             DoctorCheck(
                 health.status,
-                f"web_providers.open_websearch.credentials[{index}]: {health.message}",
+                f"providers.open_websearch.credentials[{index}]: {health.message}",
             )
         )
     return DoctorReport(tuple(checks))
@@ -212,7 +212,7 @@ def probe_directory_writable(path: Path) -> DoctorCheck:
     return probed
 
 
-def _credential_limits_summary(credential: ResolvedCredential) -> str:
+def _credential_limits_summary(credential: ResolvedCredential | AgentProviderConfig) -> str:
     capacity = (
         str(credential.max_concurrency) if credential.max_concurrency is not None else "unlimited"
     )
@@ -256,44 +256,40 @@ def _configuration_checks(
 
     checks: list[DoctorCheck] = [DoctorCheck(DoctorStatus.OK, "configuration valid")]
     env_names: set[str] = set()
-    provider_groups = (
-        ("web_providers", config.web.providers),
-        ("academic_providers", config.academic.providers),
-        ("llm_providers", config.llm.providers),
-        ("oa_resolvers", (config.oa_resolver,) if config.oa_resolver is not None else ()),
-    )
-    for namespace, providers in provider_groups:
-        for provider in providers:
-            for index, credential in enumerate(provider.credentials):
-                checks.append(
-                    DoctorCheck(
-                        DoctorStatus.OK,
-                        f"{namespace}.{provider.name}.credentials[{index}]: configuration valid",
-                    )
-                )
-                checks.append(
-                    DoctorCheck(
-                        DoctorStatus.INFO,
-                        f"{namespace}.{provider.name}.credentials[{index}]: "
-                        f"{_credential_limits_summary(credential)}",
-                    )
-                )
-                if credential.api_key_env is not None:
-                    env_names.add(credential.api_key_env)
-                if credential.contact_email_env is not None:
-                    env_names.add(credential.contact_email_env)
+    open_websearch: tuple[ResolvedCredential, ...] = ()
+    for provider in config.providers:
+        if not provider.active:
+            continue
+        label = f"providers.{provider.name}"
+        interfaces = ", ".join(provider.interfaces) or "fetch_llm"
+        if provider.agent is not None:
+            policy = _credential_limits_summary(provider.agent)
+            checks.append(
+                DoctorCheck(DoctorStatus.INFO, f"{label}: interfaces={interfaces}, {policy}")
+            )
+            continue
+        checks.append(
+            DoctorCheck(
+                DoctorStatus.INFO,
+                f"{label}: interfaces={interfaces}, "
+                f"credential_strategy={provider.credential_strategy}",
+            )
+        )
+        if provider.name == "open_websearch":
+            open_websearch = provider.credentials
+        for index, credential in enumerate(provider.credentials):
+            path = f"{label}.credentials[{index}]"
+            checks.append(DoctorCheck(DoctorStatus.OK, f"{path}: configuration valid"))
+            checks.append(
+                DoctorCheck(DoctorStatus.INFO, f"{path}: {_credential_limits_summary(credential)}")
+            )
+            if credential.api_key_env is not None:
+                env_names.add(credential.api_key_env)
+            if credential.contact_email_env is not None:
+                env_names.add(credential.contact_email_env)
     checks.extend(
         DoctorCheck(DoctorStatus.OK, f"environment variable {name} is set")
         for name in sorted(env_names)
-    )
-    open_websearch = next(
-        (
-            provider.credentials
-            for provider in config.web.providers
-            if provider.name == "open_websearch"
-            and (provider.enable_search or provider.enable_fetch)
-        ),
-        (),
     )
     return _DoctorConfiguration(tuple(checks), open_websearch)
 

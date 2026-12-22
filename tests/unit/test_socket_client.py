@@ -20,11 +20,11 @@ from agent_search_gateway.protocol import (
 )
 
 _BUSINESS_REQUESTS: tuple[Request, ...] = (
-    SearchRequest(keywords=("q",), providers={"web:main": (SearchEntry(),)}),
-    SearchRequest(keywords=("q",), providers={"academic:main": (SearchEntry(),)}),
+    SearchRequest(keywords=("q",), providers={"main": (SearchEntry(interface="web"),)}),
+    SearchRequest(keywords=("q",), providers={"main": (SearchEntry(interface="academic"),)}),
     URLFetchRequest("https://example.test"),
-    SearchRequest(question="q", providers={"llm:main": (SearchEntry(),)}),
-    SearchRequest(question="q", providers={"agent:main": (SearchEntry(),)}),
+    SearchRequest(question="q", providers={"main": (SearchEntry(interface="web"),)}),
+    SearchRequest(question="q", providers={"main": (SearchEntry(interface="web"),)}),
 )
 
 
@@ -175,10 +175,14 @@ async def test_socket_client_defaults_to_unbounded_wait_and_honors_override(
     from collections.abc import Awaitable
 
     requests: dict[str, Request] = {
-        "agent": SearchRequest(question="q", providers={"agent:main": (SearchEntry(),)}),
-        "llm": SearchRequest(question="q", providers={"llm:main": (SearchEntry(),)}),
-        "keyword": SearchRequest(keywords=("q",), providers={"web:main": (SearchEntry(),)}),
-        "paper": SearchRequest(keywords=("q",), providers={"academic:main": (SearchEntry(),)}),
+        "agent": SearchRequest(question="q", providers={"main": (SearchEntry(interface="web"),)}),
+        "llm": SearchRequest(question="q", providers={"main": (SearchEntry(interface="web"),)}),
+        "keyword": SearchRequest(
+            keywords=("q",), providers={"main": (SearchEntry(interface="web"),)}
+        ),
+        "paper": SearchRequest(
+            keywords=("q",), providers={"main": (SearchEntry(interface="academic"),)}
+        ),
         "fetch": URLFetchRequest("https://example.test"),
         "shutdown": ShutdownRequest(),
     }

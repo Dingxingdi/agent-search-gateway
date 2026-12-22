@@ -21,16 +21,14 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, InputFailure
 from agent_search_gateway.models import SearchRequest, StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_options import NativeOptions
 from agent_search_gateway.providers import _alphaxiv_mcp as mcp
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.contracts import PaperSearchHit
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search_result_urls import (
@@ -38,12 +36,12 @@ from agent_search_gateway.search_result_urls import (
     unwrap_search_result_url,
 )
 from agent_search_gateway.url_normalization import normalize_url
-from tests.runtime.test_new_web_runtime_assembly import _config
+from tests.support.live_config import build_live_config, key_env
 
 _ALPHA = "https://api.alphaxiv.org/mcp/v1"
 _EPOCH = "https://api.epochal.com"
 _PAPER = "https://arxiv.org/abs/1706.03762"
-_PAGE = "https://example.org/"
+_PAGE = "https://docs.python.org/3/library/asyncio.html"
 _METHOD = "DDPM"
 _QUESTION = "Which papers introduced DDPM for image generation?"
 _QUERY = "Python asyncio documentation"
@@ -259,7 +257,10 @@ class _Probe:
         if (
             not value.strip()
             or value.strip() == UNAVAILABLE_MESSAGE
-            or (name == "fetch" and "exampledomain" not in words)
+            or (
+                name == "fetch"
+                and (len(value) < 400 or "asyncio" not in words or "concurrent" not in words)
+            )
             or (
                 name == "get_paper_content"
                 and (
@@ -368,35 +369,18 @@ def _observe(stack: ExitStack, probe: _Probe) -> None:
 
 def _resolved(case: str, key: str) -> ResolvedConfig:
     provider, stage = case.split("_")
-    name = f"{provider.upper()}_API_KEY"
-    credentials = [{"api_key_env": name, "api_url": _ALPHA if provider == "alphaxiv" else _EPOCH}]
-    raw = _config({})
-    if case == "alphaxiv_search":
-        raw["academic_providers"] = {
-            provider: {
-                "enabled": True,
-                "credentials": credentials,
-                "extra_body": {"search": {"difficulty": 3}},
-            }
-        }
-    else:
-        raw["web_providers"] = {
-            provider: {
-                "enable_search": stage == "search",
-                "enable_fetch": stage == "fetch",
-                "credentials": credentials,
-                "extra_body": {"search": {"num_results": 3}} if stage == "search" else {},
-            }
-        }
-    llms = raw["llm_providers"]
-    if isinstance(llms, dict):
-        llms.pop("secondary")
-    raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": 90}
-    return resolve_config(
-        raw,
-        build_default_registry(),
-        {name: key, "TEST_LLM": "fixture"},
-        academic_registry=build_default_academic_registry(),
+    interface = (
+        "academic" if case == "alphaxiv_search" else ("web" if stage == "search" else "fetch")
+    )
+    # Keep the two small, bounded search requests checked by the wire observer.
+    options = {"difficulty": 3} if interface == "academic" else {"num_results": 3}
+    return build_live_config(
+        provider,
+        interface,
+        {key_env(provider): key},
+        attempts=1,
+        timeout=90,
+        extra_body=options if stage == "search" else None,
     )
 
 
@@ -470,7 +454,7 @@ async def _run(
     if transport is None and env.get("WEB_SEARCH_RUN_INTEGRATION") != "1":
         report.failure = "not_opted_in"
         return report
-    key = env.get(f"{case.split('_')[0].upper()}_API_KEY", "")
+    key = env.get(key_env(case.split("_")[0]), "")
     if not key.strip():
         report.failure = "missing_key"
         return report

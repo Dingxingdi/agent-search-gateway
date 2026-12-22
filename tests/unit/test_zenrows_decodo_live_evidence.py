@@ -47,10 +47,11 @@ def _request(provider: str, stage: str) -> httpx.Request:
                 if stage == "search"
                 else _TARGET
             ),
-            "extract" if stage == "search" else "response_type": "auto"
-            if stage == "search"
-            else "markdown",
         }
+        if stage == "search":
+            fields.update(extract="auto", mode="auto")
+        else:
+            fields["response_type"] = "markdown"
         return httpx.Request("GET", _BASE[provider] + "/v1/?" + urlencode(fields))
     return httpx.Request(
         "POST",
@@ -155,9 +156,12 @@ async def test_request_guard_rejects_wrong_dispatch() -> None:
 
 
 @pytest.mark.parametrize("stage", ["search", "fetch"])
-async def test_zenrows_guard_rejects_unsolicited_auto_mode(stage: str) -> None:
+async def test_zenrows_guard_requires_adaptive_mode_for_search_only(stage: str) -> None:
     request = _request("zenrows", stage)
-    request.url = request.url.copy_add_param("mode", "auto")
+    if stage == "search":
+        request.url = request.url.copy_remove_param("mode")
+    else:
+        request.url = request.url.copy_add_param("mode", "auto")
     with pytest.raises(ValueError, match="request_contract"):
         await _Probe("zenrows", stage).request(request, _SECRET)
 
@@ -1669,7 +1673,7 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     async def inspected(*args: Any, **kwargs: Any) -> Runtime:
         config = args[0]
         assert config.retry.max_attempts == 1
-        assert not config.llm.search_invocations and not config.agent.search_invocations
+        assert not any(p.interfaces for p in config.providers if p.kind in ("agent", "llm"))
         assert config.retry.request_timeout_seconds == (200 if provider == "zenrows" else 170)
         runtime = await original(*args, **kwargs)
         built.append(runtime)
@@ -1698,7 +1702,7 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {f"web:{provider}": [{}]}
+        assert json.loads(args.providers) == {provider: [{"interface": "web"}]}
         assert args.keywords == ["Python asyncio documentation"]
         assert args.question is args.include_others is None
 

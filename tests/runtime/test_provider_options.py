@@ -20,6 +20,7 @@ from agent_search_gateway.providers.academic.registry import (
 )
 from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
+    NativeAdapters,
     ProviderCapabilities,
     URLFetchCandidate,
     WebAdapter,
@@ -45,8 +46,9 @@ from tests.support.fakes import (
 
 def _config() -> dict[str, object]:
     return {
-        "llm_providers": {
+        "providers": {
             "llm": {
+                "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM"}],
@@ -60,24 +62,23 @@ def _config() -> dict[str, object]:
 async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Path) -> None:
     raw = _config()
     domains = ["search.test"]
-    raw["web_providers"] = {
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    raw["providers"] = {
         "tavily": {
-            "enable_search": True,
-            "enable_fetch": True,
+            "web": {"enabled": True, "extra_body": {"include_domains": domains}},
+            "fetch": {"enabled": True, "extra_body": {"extract_depth": "advanced"}},
             "credential_strategy": "fill_first",
             "credentials": [
                 {"api_url": "https://a.test", "api_key_env": "A"},
                 {"api_url": "https://b.test", "api_key_env": "B"},
             ],
-            "extra_body": {
-                "search": {"include_domains": domains},
-                "fetch": {"extract_depth": "advanced"},
-            },
-        }
+        },
+        **providers,
     }
     resolved = resolve_config(raw, build_default_registry(), {"A": "one", "B": "two", "LLM": "llm"})
-    provider = resolved.web.providers[0]
-    assert provider.options == {}
+    provider = resolved.providers[0]
+    assert set(provider.interfaces) == {"web", "fetch"}
     assert [member.options for member in provider.credentials] == [
         {"api_url": "https://a.test"},
         {"api_url": "https://b.test"},
@@ -106,7 +107,7 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
         fetch = runtime.web_fetch_providers[0]
         assert isinstance(search, PooledWebProvider)
         assert search is fetch
-        provider.extra_body["search"]["include_domains"] = ["resolved-mutated.test"]
+        provider.interfaces["web"].extra_body["include_domains"] = ["resolved-mutated.test"]
         assert await search.search("query") == []
         assert (await fetch.fetch(normalize_url("https://target.test/"))).raw_content == "body"
         assert [req.url.host for req in requests] == ["a.test", "b.test"] * 2
@@ -124,9 +125,11 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
 
 async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_path: Path) -> None:
     raw = _config()
-    raw["web_providers"] = {
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    raw["providers"] = {
         "tinyfish": {
-            "enable_search": True,
+            "web": {"enabled": True},
             "credentials": [
                 {
                     "api_key_env": key,
@@ -137,9 +140,10 @@ async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_p
             ],
         },
         "deepseek": {
-            "enable_search": True,
+            "web": {"enabled": True},
             "credentials": [{"api_key_env": "d", "api_url": "https://d.test"}],
         },
+        **providers,
     }
     resolved = resolve_config(raw, build_default_registry(), dict(a="a", b="b", d="d", LLM="llm"))
     requests: list[httpx.Request] = []
@@ -185,27 +189,36 @@ async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_p
 
 async def test_preflight_checks_all_query_endpoints_before_reservation(tmp_path: Path) -> None:
     raw = _config()
-    raw["web_providers"] = {
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    raw["providers"] = {
         "tinyfish": {
-            "enable_search": True,
-            "enable_fetch": True,
+            "web": {"enabled": True},
+            "fetch": {"enabled": True, "extra_body": {"tenant": {"nested": True}}},
             "credentials": [
                 {
                     "api_key_env": key,
                     "search_api_url": f"https://{key}.test/search?{query}",
                     "fetch_api_url": f"https://{key}.test/fetch?region=west",
                 }
-                for key, query in (("a", "zone=a"), ("b", "ten%61nt=bound&flag&tag=a%2Bb&tag=b"))
+                for key, query in (
+                    ("a", "zone=a"),
+                    ("b", "ten%61nt=bound&flag&tag=a%2Bb&tag=b"),
+                )
             ],
-            "extra_body": {"fetch": {"tenant": {"nested": True}}},
-        }
+        },
+        **providers,
     }
-    raw["academic_providers"] = {
-        "semantic_scholar": {
-            "enabled": True,
-            "credentials": [{"api_url": "https://academic.test/root?group+name=alpha"}],
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers.update(
+        {
+            "semantic_scholar": {
+                "academic": {"enabled": True},
+                "credentials": [{"api_url": "https://academic.test/root?group+name=alpha"}],
+            }
         }
-    }
+    )
     resolved = resolve_config(
         raw,
         build_default_registry(),
@@ -267,10 +280,12 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
     ]
     if reverse:
         endpoints.reverse()
-    raw["web_providers"] = {
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    raw["providers"] = {
         "zenrows": {
-            "enable_search": True,
-            "enable_fetch": True,
+            "web": {"enabled": True},
+            "fetch": {"enabled": True},
             "credential_strategy": "fill_first",
             "credentials": [
                 {
@@ -279,11 +294,12 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
                 }
                 for key, query in endpoints
             ],
-        }
+        },
+        **providers,
     }
     environ = {"automatic": "one", "manual": "two", "LLM": "llm"}
     resolved = resolve_config(raw, build_default_registry(), environ)
-    assert resolved.web.providers[0].transport_kinds == tuple(key for key, _ in endpoints)
+    assert resolved.providers[0].transport_kinds == tuple(key for key, _ in endpoints)
     calls: list[tuple[str, bytes]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -325,8 +341,8 @@ async def test_unbound_omission_keeps_legacy_calls_but_rejects_even_empty_target
 
     raw = Legacy()
     # Exercise an external adapter predating the keyword-only contract.
-    member = CredentialMember(cast(WebAdapter, raw))
-    pool = CredentialPool[WebAdapter]("web", raw.name, [member])
+    member = CredentialMember(NativeAdapters(web=cast(WebAdapter, raw)))
+    pool = CredentialPool[NativeAdapters]("web", raw.name, [member])
     facade = PooledWebProvider(pool)
     for target in (raw, facade):
         assert provider_options.prepare_selected_options([target], "search", {}) == {}
@@ -355,8 +371,10 @@ async def test_reserved_fetch_gives_each_member_an_independent_snapshot() -> Non
 
     first = Mutating("custom")
     second = FakeURLFetchProvider("custom")
-    pool = CredentialPool[WebAdapter](
-        "web", "custom", [CredentialMember(first), CredentialMember(second)]
+    pool = CredentialPool[NativeAdapters](
+        "web",
+        "custom",
+        [CredentialMember(NativeAdapters(web=first)), CredentialMember(NativeAdapters(web=second))],
     )
     provider = PooledWebProvider(
         pool,
@@ -402,7 +420,7 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
 
     papers = FakeAcademicSearchProvider("custom")
 
-    def make_papers(*, executor: object) -> FakeAcademicSearchProvider:
+    def make_papers(*, executor: object, api_key: object = None) -> FakeAcademicSearchProvider:
         return papers
 
     web = ProviderRegistry()
@@ -425,24 +443,21 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
         AcademicProviderRegistration(
             "custom",
             make_papers,
+            authentication="optional",
             bind_search=require_terms,
             operation_policies={"search": OperationPolicy()},
         )
     )
     raw = _config()
-    raw["web_providers"] = {
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    raw["providers"] = {
         "custom": {
-            "enable_search": True,
+            "web": {"enabled": True, "extra_body": {"limit": 4}},
             "credentials": [{"api_key_env": "KEY"}, {}],
-            "extra_body": {"search": {"limit": 4}},
-        }
-    }
-    raw["academic_providers"] = {
-        "custom": {
-            "enabled": True,
-            "credentials": [{}],
-            "extra_body": {"search": {"limit": 5, "format": "text"}},
-        }
+            "academic": {"enabled": True, "extra_body": {"limit": 5, "format": "text"}},
+        },
+        **providers,
     }
     config = resolve_config(raw, web, {"KEY": "one", "LLM": "two"}, academic_registry=academic)
     runtime = await Runtime.build(

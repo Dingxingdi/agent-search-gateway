@@ -32,7 +32,7 @@ LLM_PROTOCOL_PAIRS = frozenset({_CHAT_PAIR, *_NATIVE_FORBIDDEN_FIELDS})
 
 
 def native_llm_option_error(
-    protocol: str, endpoint: str, extra_body: Mapping[str, object]
+    protocol: str, endpoint: str, extra_body: Mapping[str, object], *, require_defaults: bool = True
 ) -> str | None:
     """Return a safe field-specific diagnostic for a resolved protocol pair."""
     forbidden = _NATIVE_FORBIDDEN_FIELDS.get((protocol, endpoint))
@@ -45,7 +45,7 @@ def native_llm_option_error(
     for field_name in flags:
         if field_name in extra_body and extra_body[field_name] is not False:
             return f"{field_name} must be false"
-    if endpoint == "messages":
+    if endpoint == "messages" and (require_defaults or "max_tokens" in extra_body):
         budget = extra_body.get("max_tokens")
         if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
             return "max_tokens must be a positive integer"
@@ -53,26 +53,33 @@ def native_llm_option_error(
 
 
 def search_llm_option_error(
-    protocol: str, endpoint: str, extra_body: Mapping[str, object]
+    protocol: str, endpoint: str, extra_body: Mapping[str, object], *, require_defaults: bool = True
 ) -> str | None:
-    """Validate trusted Search defaults, including Chat's adapter-owned fields."""
+    """Check configured defaults, including Chat's adapter-owned fields."""
     if (protocol, endpoint) == _CHAT_PAIR:
         collisions = CHAT_RESERVED_FIELDS.intersection(extra_body)
         if collisions:
             return f"{min(collisions)} cannot be supplied"
         return None
-    return native_llm_option_error(protocol, endpoint, extra_body)
+    return native_llm_option_error(
+        protocol, endpoint, extra_body, require_defaults=require_defaults
+    )
 
 
 def prepare_llm_invocation(
-    invocation: LLMInvocation, protocol: str, endpoint: str, override: object
+    invocation: LLMInvocation,
+    protocol: str,
+    endpoint: str,
+    override: object,
+    *,
+    validate_defaults: bool = False,
 ) -> LLMInvocation:
-    """Own each invocation's defaults and merge a partial search override."""
+    """Own each invocation's defaults and merge a partial request override."""
     if not isinstance(override, dict):
         raise OptionError("Expected an object")
     body = deepcopy(dict(invocation.extra_body))
     pair = protocol, endpoint
-    if override or invocation.search_prepared:
+    if validate_defaults or override or invocation.search_prepared:
         if pair not in LLM_PROTOCOL_PAIRS:
             raise OptionError("Unsupported LLM protocol/endpoint")
         # A request cannot repair invalid protocol defaults.

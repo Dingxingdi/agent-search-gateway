@@ -20,12 +20,12 @@ def test_socket_request_types_and_public_fields() -> None:
         "providers",
         "include_others",
     ]
-    assert [field.name for field in fields(SearchEntry)] == ["model", "extra_body"]
+    assert [field.name for field in fields(SearchEntry)] == ["model", "extra_body", "interface"]
     assert [field.name for field in fields(URLFetchRequest)] == ["url", "focus", "options"]
     assert SearchRequest(keywords=("query",)).providers is None
 
 
-@pytest.mark.parametrize("selector", ["web:exa", "academic:arxiv", "llm:chat", "agent:main"])
+@pytest.mark.parametrize("selector", ["exa", "arxiv", "chat", "main"])
 def test_request_preserves_provider_selection(selector: str) -> None:
     providers = {selector: (SearchEntry(),)}
     request = SearchRequest(question="text", providers=providers)
@@ -43,8 +43,9 @@ def test_entry_fields_are_independent_and_unnormalized(
 
 
 def test_selectors_remain_frozen_and_slotted() -> None:
-    entry = SearchEntry("main")
-    request = SearchRequest(question="text", providers={"llm:main": (entry,)})
+    entry = SearchEntry("main", {}, "web")
+    assert entry.interface == "web" and entry.model == "main" and entry.extra_body == {}
+    request = SearchRequest(question="text", providers={"main": (entry,)})
     with pytest.raises(FrozenInstanceError):
         request.providers = None  # type: ignore[misc]  # Exercise frozen assignment at runtime.
     with pytest.raises(FrozenInstanceError):

@@ -2,6 +2,7 @@ import asyncio
 import io
 import logging
 import time
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -29,6 +30,192 @@ def _rate_gate(clock: ManualClock, period: float) -> RateGate:
         monotonic=clock.monotonic,
         sleep=clock.sleep,
     )
+
+
+class _BlockedBody(httpx.AsyncByteStream):
+    def __init__(self, *, fail: bool) -> None:
+        self.fail = fail
+        self.started = asyncio.Event()
+        self.resume = asyncio.Event()
+        self.reads = self.closes = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.reads += 1
+        self.started.set()
+        await self.resume.wait()
+        if self.fail:
+            raise httpx.ReadError("body interrupted")
+        yield b'{"limited":true}'
+
+    async def aclose(self) -> None:
+        self.closes += 1
+
+
+@pytest.mark.parametrize("outcome", ["last", "read_error", "cancel", "reject"])
+async def test_last_429_blocks_peer_before_body_is_read(outcome: str) -> None:
+    clock = ManualClock()
+    await clock.advance_to(100)
+    gate = _rate_gate(clock, 0.1)
+    body = _BlockedBody(fail=outcome == "read_error")
+    sends: list[tuple[str, float]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append((request.url.path, clock.now))
+        if request.url.path == "/a":
+            return httpx.Response(429, headers={"Retry-After": "20"}, stream=body)
+        return httpx.Response(200, text="ok")
+
+    def inspect(response: ResponseContext[object]) -> ProviderResponseFailure:
+        assert response.payload == {"limited": True}
+        return ProviderResponseFailure(
+            "a", "search", status_code=429, retryable=False, safe_reason="rejected", diagnostics={}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+
+        def executor(name: str, rate: RateGate) -> HttpExecutor:
+            return HttpExecutor(
+                client,
+                RetryPolicy(2 if outcome == "reject" else 1, 0, 0, 30),
+                provider_name=name,
+                rate_gate=rate,
+                monotonic=clock.monotonic,
+            )
+
+        a = executor("a", gate)
+        b = executor("b", gate)
+        c = executor("c", _rate_gate(clock, 0.1))
+        first = asyncio.create_task(
+            a.request_json(
+                "GET",
+                "https://example.test/a",
+                stage="search",
+                response_inspector=inspect if outcome == "reject" else None,
+            )
+        )
+        await body.started.wait()
+        await clock.advance_to(101)
+        peer = asyncio.create_task(b.request_text("GET", "https://example.test/b", stage="search"))
+        await asyncio.sleep(0)
+        await c.request_text("GET", "https://example.test/c", stage="search")
+        before_release = sends.copy()
+        deadlines = list(clock.sleepers.values())
+        if outcome == "cancel":
+            first.cancel()
+        body.resume.set()
+        error = {
+            "last": HttpStatusFailure,
+            "read_error": ExecutionFailure,
+            "cancel": asyncio.CancelledError,
+            "reject": ProviderResponseFailure,
+        }[outcome]
+        with json_decode_calls() as calls, pytest.raises(error):
+            await first
+        assert len(calls) == (1 if outcome == "reject" else 0)
+        await clock.advance_to(120)
+        await peer
+
+    assert before_release == [("/a", 100), ("/c", 101)]
+    assert deadlines == [120]
+    assert sends == [*before_release, ("/b", 120)]
+    assert (body.reads, body.closes) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("status", "header", "remaining"),
+    [
+        (429, "20", 19),
+        (429, "Tue, 14 Nov 2023 22:13:40 GMT", 19),
+        (429, "0", 0),
+        (429, "Tue, 14 Nov 2023 22:13:19 GMT", 0),
+        (429, None, 0),
+        (429, "invalid", 0),
+        (429, "9" * 400, 0),
+        (503, "20", 0),
+        (400, "20", 0),
+        (408, "20", 0),
+        (None, None, 0),
+    ],
+)
+async def test_only_valid_429_extends_cooldown(
+    monkeypatch: pytest.MonkeyPatch, status: int | None, header: str | None, remaining: int
+) -> None:
+    clock = ManualClock()
+    await clock.advance_to(100)
+    gate = _rate_gate(clock, 0.1)
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if status is None:
+            raise httpx.ConnectError("unavailable", request=request)
+        return httpx.Response(status, headers={"Retry-After": header} if header else {})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(
+            client,
+            RetryPolicy(1, 0, 0, 30),
+            provider_name="test",
+            rate_gate=gate,
+            monotonic=clock.monotonic,
+        )
+        with pytest.raises(ExecutionFailure):
+            await executor.request_text("GET", "https://example.test", stage="search")
+    monkeypatch.setattr(time, "time", lambda: 1_699_999_000.0)
+    await clock.advance_to(101)
+    assert gate.next_available_in_seconds() == remaining
+
+
+async def test_concurrent_429s_only_add_remaining_gate_wait_after_backoff() -> None:
+    clock = ManualClock()
+    gate = RateGate(
+        ResolvedRatePolicy(windows=(ResolvedRateWindow(10, 60),)),
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+    await clock.advance_to(100)
+    delays = {"/a": "20", "/b": "3", "/c": "25"}
+    arrivals = {path: asyncio.Event() for path in delays}
+    release = {path: asyncio.Event() for path in delays}
+    sends: list[tuple[str, float]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        sends.append((path, clock.now))
+        if arrivals[path].is_set():
+            return httpx.Response(200, text="ok")
+        arrivals[path].set()
+        await release[path].wait()
+        return httpx.Response(429, headers={"Retry-After": delays[path]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        tasks = {}
+        for path in delays:
+            executor = HttpExecutor(
+                client,
+                RetryPolicy(2 if path == "/a" else 1, 0, 0, 30),
+                provider_name=path,
+                rate_gate=gate,
+                monotonic=clock.monotonic,
+                sleep=clock.sleep,
+            )
+            tasks[path] = asyncio.create_task(
+                executor.request_text("GET", f"https://example.test{path}", stage="search")
+            )
+            await arrivals[path].wait()
+        release["/a"].set()
+        await asyncio.sleep(0)
+        assert list(clock.sleepers.values()) == [120]
+        for path, now, remaining in [("/b", 105, 15), ("/c", 110, 25)]:
+            await clock.advance_to(now)
+            release[path].set()
+            with pytest.raises(HttpStatusFailure):
+                await tasks[path]
+            assert gate.next_available_in_seconds() == remaining
+        await clock.advance_to(120)
+        assert list(clock.sleepers.values()) == [135]
+        await clock.advance_to(135)
+        await tasks["/a"]
+    assert sends == [("/a", 100), ("/b", 100), ("/c", 100), ("/a", 135)]
 
 
 async def test_client_redirect_setting_cannot_bypass_rate_gate_and_preview() -> None:
@@ -660,7 +847,12 @@ async def test_every_http_retry_reserves_a_rate_permit(failure: str) -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(
-            client, RetryPolicy(2, 0, 0, 5), provider_name="test", rate_gate=gate, sleep=clock.sleep
+            client,
+            RetryPolicy(2, 0, 0, 5),
+            provider_name="test",
+            rate_gate=gate,
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
         )
         task = asyncio.create_task(
             executor.request_json(

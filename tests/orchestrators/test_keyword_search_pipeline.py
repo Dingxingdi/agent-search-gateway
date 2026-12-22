@@ -112,8 +112,7 @@ async def test_invalid_google_goto_is_rejected_before_abstract(
     ]
     assert len(rejections) == 1
     assert getattr(rejections[0], "gateway_fields", None) == {
-        "family": "web",
-        "alias": "web",
+        "interface": "web",
         "ordinal": 0,
         "provider": "web",
         "reason": "recognized_invalid_redirect",
@@ -151,8 +150,7 @@ async def test_keyword_staging_reports_redirect_rewrites_and_rejections(
     ]
     assert summaries == [
         {
-            "family": "web",
-            "alias": "web",
+            "interface": "web",
             "ordinal": 0,
             "provider": "web",
             "phase": "staging",
@@ -279,7 +277,9 @@ async def test_keyword_search_uses_pipeline_completion_rules(
 
     with pytest.raises(ExecutionFailure) as selected_error:
         await orchestrator.search(
-            SearchRequest(keywords=("query",), providers={"web:failed": (SearchEntry(),)}),
+            SearchRequest(
+                keywords=("query",), providers={"failed": (SearchEntry(interface="web"),)}
+            ),
             request_id="00000006",
         )
     assert type(selected_error.value) is ExecutionFailure
@@ -324,8 +324,7 @@ async def test_keyword_staging_strict_abort_counts_only_processed_hits(
     ]
     assert len(summaries) == 1
     assert summaries[0] == {
-        "family": "web",
-        "alias": "web",
+        "interface": "web",
         "ordinal": 0,
         "provider": "web",
         "phase": "staging",

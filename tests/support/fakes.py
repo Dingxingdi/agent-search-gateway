@@ -13,6 +13,7 @@ from agent_search_gateway.provider_options import NativeOptions, OperationPolicy
 from agent_search_gateway.providers.contracts import (
     ChatMessage,
     KeywordSearchHit,
+    NativeAdapters,
     PaperSearchHit,
     URLFetchCandidate,
     WebAdapter,
@@ -165,7 +166,7 @@ def pooled_web(
         CredentialPool(
             "web",
             adapter.name,
-            [CredentialMember(adapter, capacity, rate)],
+            [CredentialMember(NativeAdapters(web=adapter), capacity, rate)],
             monotonic=monotonic,
             sleep=sleep,
         ),

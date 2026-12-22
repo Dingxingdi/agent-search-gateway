@@ -15,13 +15,15 @@ from agent_search_gateway.providers.defaults import build_default_registry
 
 
 def stub_environment(data: dict[str, object]) -> dict[str, str]:
-    names: set[str] = set()
+    environ: dict[str, str] = {}
 
     def collect(value: object) -> None:
         if isinstance(value, dict):
             for key, child in value.items():
                 if key.endswith("_env") and isinstance(child, str):
-                    names.add(child)
+                    environ[child] = (
+                        "docs@example.test" if key == "contact_email_env" else f"synthetic-{child}"
+                    )
                 else:
                     collect(child)
         elif isinstance(value, list):
@@ -29,7 +31,7 @@ def stub_environment(data: dict[str, object]) -> dict[str, str]:
                 collect(child)
 
     collect(data)
-    return {name: "docs@example.test" if "EMAIL" in name else "x" for name in names}
+    return environ
 
 
 # Order matters for default fan-out and Fetch fallback. Each row preserves both
@@ -82,32 +84,37 @@ _ACADEMIC = [
 
 def assert_fresh_template(path: Path) -> None:
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    providers = raw["providers"]
+    web = [row[0] for row in _WEB]
+    academic = [row[0] for row in _ACADEMIC]
+    assert list(providers) == [
+        *web,
+        *(name for name in academic if name not in web),
+        "unpaywall",
+        "openai_main",
+        "antigravity",
+    ]
     native = {
-        (family, name): table["extra_body"]
-        for family in ("web_providers", "academic_providers", "oa_resolvers")
-        for name, table in raw[family].items()
-        if "extra_body" in table
+        (interface, name): table[interface]["extra_body"]
+        for name, table in providers.items()
+        if table.get("type") != "llm"
+        for interface in ("web", "academic", "fetch", "resolve")
+        if "extra_body" in table.get(interface, {})
     }
     assert native == {
-        ("web_providers", "linkup"): {"search": {"depth": "standard"}},
-        ("academic_providers", "alphaxiv"): {"search": {"difficulty": 5}},
+        ("web", "linkup"): {"depth": "standard"},
+        ("academic", "alphaxiv"): {"difficulty": 5},
     }
-    assert raw["academic_providers"]["arxiv"]["query_fields"] == ["ti", "abs"]
-    web = raw["web_providers"]
-    academic = raw["academic_providers"]
-    oa = raw["oa_resolvers"]
-    assert list(web) == [row[0] for row in _WEB]
-    assert list(academic) == [row[0] for row in _ACADEMIC]
-    assert list(oa) == ["unpaywall"]
+    assert providers["arxiv"]["query_fields"] == ["ti", "abs"]
     registry = build_default_registry()
     fetch_endpoints = {
         "tinyfish": "https://api.fetch.tinyfish.ai",
         "apify": "https://web-fetch.apify.actor",
     }
-    operations = len(academic) + len(oa)
+    operations = len(academic) + 1  # Unpaywall
     for name, search, fetch, key, endpoint in _WEB:
-        table = web[name]
-        assert table["enable_search"] is search and table["enable_fetch"] is fetch, name
+        table = providers[name]
+        assert table["web"]["enabled"] is search and table["fetch"]["enabled"] is fetch, name
         capabilities = registry.require(name).capabilities
         operations += int(capabilities.search) + int(capabilities.fetch)
         [member] = table["credentials"]
@@ -119,16 +126,15 @@ def assert_fresh_template(path: Path) -> None:
             assert member["api_url"] == endpoint, name
     assert operations == 61
     for name, enabled, key, endpoint in _ACADEMIC:
-        assert academic[name]["enabled"] is enabled, name
-        [member] = academic[name]["credentials"]
+        assert providers[name]["academic"]["enabled"] is enabled, name
+        [member] = providers[name]["credentials"]
         assert member.get("api_key_env") == key and member["api_url"] == endpoint, name
         assert "contact_email_env" not in member
 
     assert {
         name: table["use_proxy"]
-        for group in (web, academic, oa)
-        for name, table in group.items()
-        if "use_proxy" in table
+        for name, table in providers.items()
+        if "use_proxy" in table and name != "openai_main"
     } == {"firecrawl": True, "zhihu": False, "arxiv": True, "unpaywall": True}
     assert raw["retry"] == {
         "max_attempts": 3,
@@ -136,39 +142,35 @@ def assert_fresh_template(path: Path) -> None:
         "max_delay_seconds": 2.0,
         "request_timeout_seconds": 180.0,
     }
-    assert raw["llm_providers"] == {
-        "openai_main": {
-            "use_proxy": True,
-            "protocol": "openai",
-            "api_endpoint": "chat_completions",
-            "credentials": [
-                {
-                    "api_url": "https://api.openai.com",
-                    "api_key_env": "OPENAI_API_KEY",
-                    "max_concurrency": 2,
-                }
-            ],
-            "search": {"model": "gpt-4o-mini", "extra_body": {}},
-        }
+    assert providers["openai_main"] == {
+        "type": "llm",
+        "use_proxy": True,
+        "protocol": "openai",
+        "api_endpoint": "chat_completions",
+        "credentials": [
+            {
+                "api_url": "https://api.openai.com",
+                "api_key_env": "OPENAI_API_KEY",
+                "max_concurrency": 2,
+            }
+        ],
+        "web": {"enabled": True, "model": "gpt-4o-mini", "extra_body": {}},
     }
     assert raw["fetch_llm"] == {
         "provider_strategy": "round_robin",
         "providers": [{"provider": "openai_main", "model": "gpt-4o-mini", "extra_body": {}}],
     }
-    assert raw["agent_providers"] == {
-        "antigravity_main": {
-            "harness": "antigravity",
-            "command": "agy",
-            "max_concurrency": 1,
-            "timeout_seconds": 300,
-            "pass_env": [],
-            "search": {},
-        }
+    assert providers["antigravity"] == {
+        "command": "agy",
+        "max_concurrency": 1,
+        "timeout_seconds": 300,
+        "pass_env": [],
+        "web": {"enabled": True},
     }
 
-    unpaywall = oa["unpaywall"]
+    unpaywall = providers["unpaywall"]
     contact = "UNPAYWALL_CONTACT_EMAIL"
-    assert unpaywall["enabled"] is False
+    assert unpaywall["resolve"]["enabled"] is False
     [member] = unpaywall["credentials"]
     assert member["api_url"] == "https://api.unpaywall.org/v2"
     assert member["contact_email_env"] == contact
@@ -179,12 +181,22 @@ def assert_fresh_template(path: Path) -> None:
     fresh = resolve_config(
         raw, registry, env, academic_registry=academic_registry, oa_resolver_registry=resolvers
     )
-    assert fresh.oa_resolver is None
+    assert not any("resolve" in p.interfaces for p in fresh.providers)
+    assert fresh.fetch_order == tuple(name for name, _, fetch, *_ in _WEB if fetch)
+    assert [p.name for p in fresh.providers if "web" in p.interfaces] == [
+        *(name for name, search, *_ in _WEB if search),
+        "openai_main",
+        "antigravity",
+    ]
+    assert [p.name for p in fresh.providers if "academic" in p.interfaces] == [
+        name for name, enabled, *_ in _ACADEMIC if enabled
+    ]
 
-    unpaywall["enabled"] = True
+    unpaywall["resolve"]["enabled"] = True
     with pytest.raises(ConfigFailure) as error:
         resolve_config(raw, registry, env, oa_resolver_registry=resolvers)
     assert error.value.code == "config_error"
     env[contact] = "docs@example.test"
-    resolver = resolve_config(raw, registry, env, oa_resolver_registry=resolvers).oa_resolver
-    assert resolver is not None and resolver.credentials[0].contact_email is not None
+    active = resolve_config(raw, registry, env, oa_resolver_registry=resolvers)
+    [resolver] = [p for p in active.providers if "resolve" in p.interfaces]
+    assert resolver.name == "unpaywall" and resolver.credentials[0].contact_email is not None

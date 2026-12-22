@@ -1,0 +1,328 @@
+import hashlib
+import json
+import socket
+import subprocess
+from collections.abc import Mapping
+
+import httpx
+import pytest
+
+from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.provider_config import ProviderSet, resolve_providers
+from agent_search_gateway.providers.academic.defaults import (
+    build_default_academic_registry,
+    build_default_oa_resolver_registry,
+)
+from agent_search_gateway.providers.defaults import build_default_registry
+
+_KEY = "Synthetic-Identity-Only"
+_URL = "https://first.example"
+
+
+def _resolve(
+    second: str = _KEY,
+    *,
+    first_policy: dict[str, object] | None = None,
+    second_policy: dict[str, object] | None = None,
+    endpoint: str = "https://second.example",
+    stage_only: bool = False,
+    duplicate: bool = False,
+) -> ProviderSet:
+    first = {"api_key_env": "KEY_A", "api_url": _URL, **(first_policy or {})}
+    other = {"api_key_env": "KEY_B", "api_url": endpoint, **(second_policy or {})}
+    return resolve_providers(
+        {
+            "providers": {
+                "deepseek": {
+                    "web": {"enabled": True},
+                    "use_proxy": False,
+                    "credentials": [first, other] if duplicate else [first],
+                },
+                "deepseek_llm": {
+                    "type": "llm",
+                    "protocol": "openai",
+                    "api_endpoint": "chat_completions",
+                    "use_proxy": True,
+                    "web": {"enabled": not stage_only, "model": "custom-model"},
+                    "credentials": [other],
+                },
+            },
+            "fetch_llm": {"providers": [{"provider": "deepseek_llm", "model": "judge"}]},
+        },
+        build_default_registry(),
+        {"KEY_A": _KEY, "KEY_B": second},
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+
+
+def test_matching_secret_values_share_one_reference_across_names() -> None:
+    native, custom = _resolve().providers
+    shared = native.credentials[0].quota_ref
+    assert shared is custom.credentials[0].quota_ref
+    native, custom = _resolve(_KEY.lower()).providers
+    assert native.credentials[0].quota_ref is not custom.credentials[0].quota_ref
+    assert native.credentials[0].quota_ref is not shared
+
+
+def test_duplicate_members_and_stage_only_credentials_keep_separate_authentication() -> None:
+    native, custom = _resolve(duplicate=True, stage_only=True).providers
+    first, second = native.credentials
+    assert not custom.interfaces
+    assert first.api_key is not second.api_key
+    assert first.quota_ref is second.quota_ref is custom.credentials[0].quota_ref
+
+
+@pytest.mark.parametrize("value", ["other", " " + _KEY, _KEY + " "])
+def test_same_endpoint_does_not_merge_distinct_values(value: str) -> None:
+    native, custom = _resolve(value, endpoint=_URL, first_policy={"max_concurrency": 1}).providers
+    assert native.credentials[0].quota_ref != custom.credentials[0].quota_ref
+
+
+_SHORT = {"requests": 1, "period_seconds": 1}
+_LONG = {"requests": 2, "period_seconds": 60}
+_POLICY = {"rate_limits": [_SHORT], "min_interval_seconds": 1, "max_concurrency": 2}
+
+
+def test_window_comparison_preserves_input_order_and_multiplicity() -> None:
+    native, custom = _resolve(
+        first_policy={"rate_limits": [_LONG, _SHORT, _SHORT]},
+        second_policy={"rate_limits": [_SHORT, _SHORT, {**_LONG, "period_seconds": 60.0}]},
+    ).providers
+    assert native.credentials[0].quota_ref is custom.credentials[0].quota_ref
+    assert [w.requests for w in native.credentials[0].rate_policy.windows] == [2, 1, 1]
+    native, custom = _resolve(first_policy={"rate_limits": []}).providers
+    assert native.credentials[0].quota_ref is custom.credentials[0].quota_ref
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"rate_limits": [_SHORT, _SHORT]},
+        {"min_interval_seconds": 2},
+        {"max_concurrency": 3},
+        {"rate_limits": [_LONG], "min_interval_seconds": 2, "max_concurrency": 3},
+    ],
+)
+@pytest.mark.parametrize("missing", [True, False])
+def test_policy_conflict_identifies_paths_and_only_differing_fields(
+    other: dict[str, object], missing: bool
+) -> None:
+    policy = {k: v for k, v in _POLICY.items() if k not in other} if missing else _POLICY | other
+    with pytest.raises(ConfigFailure) as exc:
+        _resolve(first_policy=_POLICY, second_policy=policy, stage_only=True)
+    assert exc.value.code == ErrorCode.CONFIG_ERROR
+    for name in ("deepseek", "deepseek_llm"):
+        assert f"providers.{name}.credentials[0]" in exc.value.message
+    for field in _POLICY:
+        assert (field in exc.value.message) == (field in other)
+
+
+def test_conflict_diagnostics_and_configuration_hide_matching_data() -> None:
+    config = _resolve()
+    ref = config.providers[0].credentials[0].quota_ref
+    assert "quota_ref" not in repr(config)
+    assert repr(ref) == "QuotaRef()"
+    with pytest.raises(ConfigFailure) as exc:
+        _resolve(first_policy=_POLICY, duplicate=True)
+    error = exc.value
+    assert "providers.deepseek.credentials[1]" in error.message
+    assert error.__cause__ is error.__context__ is None
+    diagnostic = repr(config) + repr(error) + json.dumps(vars(error))
+    for marker in (_KEY, hashlib.sha256(_KEY.encode()).hexdigest(), "QuotaIndex", ".example"):
+        assert marker not in diagnostic
+
+
+@pytest.mark.parametrize(
+    "field", ["requests", "max_concurrency", "period_seconds", "min_interval_seconds"]
+)
+@pytest.mark.parametrize("invalid", [True, 0, -1, float("nan"), float("inf"), -float("inf")])
+def test_invalid_limit_points_to_field(field: str, invalid: object) -> None:
+    _assert_invalid_limit(field, invalid)
+
+
+@pytest.mark.parametrize("field", ["requests", "max_concurrency"])
+def test_integer_limits_reject_fractional_values(field: str) -> None:
+    _assert_invalid_limit(field, 1.5)
+
+
+@pytest.mark.parametrize("field", ["period_seconds", "min_interval_seconds"])
+def test_seconds_reject_overflow(field: str) -> None:
+    _assert_invalid_limit(field, 10**400)
+
+
+def _assert_invalid_limit(field: str, invalid: object) -> None:
+    policy = {field: invalid}
+    if field in _SHORT:
+        policy = {"rate_limits": [{**_SHORT, field: invalid}]}
+    with pytest.raises(ConfigFailure) as exc:
+        _resolve(first_policy=policy)
+    assert field in exc.value.message
+    assert exc.value.__context__ is None
+
+
+def _native(**providers: object) -> ProviderSet:
+    return resolve_providers(
+        {
+            "providers": {
+                **providers,
+                "judge": {
+                    "type": "llm",
+                    "protocol": "openai",
+                    "api_endpoint": "chat_completions",
+                    "credentials": [{"api_key_env": "KEY", "api_url": _URL}],
+                },
+            },
+            "fetch_llm": {"providers": [{"provider": "judge", "model": "judge"}]},
+        },
+        build_default_registry(),
+        {"KEY": _KEY, "MAIL_A": "a@example.test", "MAIL_B": "b@example.test"},
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+
+
+def _web(*members: Mapping[str, object]) -> dict[str, object]:
+    return {"web": {"enabled": True}, "credentials": list(members)}
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "shared"),
+    [
+        ("example.test/base/./", "example.test/base", True),
+        ("bücher.test/base", "xn--bcher-kva.test/base", True),
+        ("example.test/é", "example.test/%C3%A9", True),
+        ("example.test/a%2Fb", "example.test/a/b", False),
+        ("example.test/a//b", "example.test/a/b", False),
+        ("example.test/a//.", "example.test/a", False),
+    ],
+)
+def test_instance_identity_uses_httpx_request_path(left: str, right: str, shared: bool) -> None:
+    first = {"api_url": f"https://{left}"}
+    provider, _ = _native(open_websearch=_web(first, {"api_url": f"https://{right}"})).providers
+    a, b = provider.credentials
+    assert (a.quota_ref is b.quota_ref) is shared
+    assert a.options == first
+
+
+def test_invalid_instance_idna_is_a_safe_field_error() -> None:
+    with pytest.raises(ConfigFailure) as exc:
+        _native(open_websearch=_web({"api_url": "https://private_名.test/hidden"}))
+    assert exc.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.open_websearch.credentials[0].api_url" in exc.value.message
+    assert exc.value.__context__ is None
+    assert "private" not in repr(exc.value)
+
+
+def test_instance_path_prefix_is_part_of_the_anonymous_quota() -> None:
+    first = {"api_url": "HTTP://EXAMPLE.TEST:80/a/"}
+    second = {"api_url": "http://example.test/a"}
+    third = {"api_url": "http://example.test/b"}
+    provider, _ = _native(open_websearch=_web(first, second, third)).providers
+    a, b, c = provider.credentials
+    assert a.quota_ref is b.quota_ref
+    assert c.quota_ref is not a.quota_ref
+    assert a.options == first
+    with pytest.raises(ConfigFailure) as exc:
+        _native(
+            open_websearch=_web(
+                {**first, "max_concurrency": 1}, {**second, "max_concurrency": 2}, third
+            )
+        )
+    assert exc.value.message == (
+        "providers.open_websearch.credentials[0] and "
+        "providers.open_websearch.credentials[1] disagree on max_concurrency"
+    )
+
+
+def test_public_quota_ignores_contact_email_and_separates_keyed_members() -> None:
+    free = {"api_url": "https://api.you.com/mcp/free"}
+    youcom, crossref, judge = _native(
+        youcom=_web(free, free, {"api_key_env": "KEY"}),
+        crossref={
+            "academic": {"enabled": True},
+            "credentials": [{"contact_email_env": "MAIL_A"}, {"contact_email_env": "MAIL_B"}],
+        },
+    ).providers
+    first, second, keyed = youcom.credentials
+    a, b = crossref.credentials
+    assert first.quota_ref is second.quota_ref
+    assert a.quota_ref is b.quota_ref
+    assert keyed.quota_ref is judge.credentials[0].quota_ref
+    assert len({a.quota_ref, first.quota_ref, keyed.quota_ref}) == 3
+
+
+def test_instance_identity_is_local_and_preserves_effective_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("quota resolution must not perform external I/O")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(httpx, "Client", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    provider, _ = _native(
+        open_websearch=_web(
+            {},
+            {"api_url": "http://127.0.0.1:3210/"},
+            {"api_url": "HTTPS://[2001:DB8::1]:443/A/"},
+            {"api_url": "https://[2001:db8::1]/A"},
+            {"api_url": "https://[2001:db8::1]/a"},
+            {"api_url": "https://[2001:db8::1]:444/A"},
+            {"api_url": "http://[2001:db8::1]/A"},
+        )
+    ).providers
+    default, explicit, upper, lower, path, port, scheme = (
+        c.quota_ref for c in provider.credentials
+    )
+    assert default is explicit
+    assert upper is lower
+    assert len({default, upper, path, port, scheme}) == 5
+    assert "2001:" not in repr(provider) + repr(upper)
+
+
+@pytest.mark.parametrize("port", ["bad", "65536", "0"])
+def test_invalid_instance_port_is_a_safe_field_error(port: str) -> None:
+    with pytest.raises(ConfigFailure) as exc:
+        _native(open_websearch=_web({"api_url": f"http://private.example:{port}/hidden"}))
+    assert exc.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.open_websearch.credentials[0].api_url" in exc.value.message
+    assert exc.value.__context__ is None
+    assert "private.example" not in repr(exc.value)
+
+
+@pytest.mark.parametrize("field", _POLICY)
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize("name", ["crossref", "open_websearch"])
+def test_anonymous_policy_conflicts(name: str, field: str, missing: bool) -> None:
+    other = dict(_POLICY)
+    if missing:
+        del other[field]
+    else:
+        other[field] = [_LONG] if field == "rate_limits" else 3
+    interface = "web" if name == "open_websearch" else "academic"
+    with pytest.raises(ConfigFailure) as exc:
+        _native(**{name: {interface: {"enabled": True}, "credentials": [_POLICY, other]}})
+    assert exc.value.message == (
+        f"providers.{name}.credentials[0] and providers.{name}.credentials[1] disagree on {field}"
+    )
+
+
+def test_agent_limits_belong_to_one_process_provider_outside_http_credentials() -> None:
+    agent, judge = _native(
+        antigravity={
+            **_POLICY,
+            "web": {"enabled": True},
+            "academic": {"enabled": True},
+            "fetch": {"enabled": True},
+        }
+    ).providers
+    assert set(agent.interfaces) == {"web", "academic", "fetch"}
+    assert not agent.credentials
+    assert agent.agent is not None
+    assert agent.agent.name == "antigravity"
+    assert agent.agent.max_concurrency == 2
+    assert agent.agent.rate_policy.min_interval_seconds == 1
+    assert judge.credentials[0].max_concurrency is None

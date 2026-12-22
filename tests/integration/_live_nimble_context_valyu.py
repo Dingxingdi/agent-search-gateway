@@ -15,14 +15,12 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
-from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import ErrorResponse, Request, Response, StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
@@ -31,7 +29,7 @@ from agent_search_gateway.search_result_urls import (
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_nimble_context_valyu import _FETCH, _SEARCH
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
-from tests.runtime.test_new_web_runtime_assembly import _config
+from tests.support.live_config import build_live_config, key_env
 
 opt_in = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1", reason="live provider tests are opt-in"
@@ -79,35 +77,15 @@ def _contract(case: Case, query: str) -> tuple[str, dict[str, object]]:
     return endpoint, body
 
 
-def _resolved(case: Case, base: str, ref: str, key: str) -> ResolvedConfig:
-    provider, operation = case.provider, case.operation
-    members = [{"api_key_env": ref, "api_url": base}]
-    raw = _config({})
-    # The config resolves one inert LLM for the required Fetch stages.
-    llms = raw["llm_providers"]
-    if isinstance(llms, dict):
-        llms.pop("secondary")
-    if case.family == "academic":
-        raw["academic_providers"] = {provider: {"enabled": True, "credentials": members}}
-    else:
-        raw["web_providers"] = {
-            provider: {
-                "enable_fetch": operation == "fetch",
-                "enable_search": operation == "search",
-                "credentials": members,
-            }
-        }
-    raw["retry"] = {
-        "max_attempts": 2,
-        "base_delay_seconds": 0.25,
-        "max_delay_seconds": 2,
-        "request_timeout_seconds": 15,
-    }
-    return resolve_config(
-        raw,
-        build_default_registry(),
-        {ref: key, "TEST_LLM": "fixture"},
-        academic_registry=build_default_academic_registry(),
+def _resolved(case: Case, base: str | None, ref: str, key: str) -> ResolvedConfig:
+    interface = "web" if case.operation == "search" else "fetch"
+    return build_live_config(
+        case.provider,
+        "academic" if case.family == "academic" else interface,
+        {ref: key},
+        attempts=2,
+        timeout=15,
+        credential={"api_url": base} if base else None,
     )
 
 
@@ -266,9 +244,7 @@ async def _command(paths: RuntimePaths, e: Evidence, arg: str) -> tuple[int, str
             e.control_error = response.error.value
         return response
 
-    argv = (
-        ["fetch", arg] if e.operation == "fetch" else _search_argv(f"{e.family}:{e.provider}", arg)
-    )
+    argv = ["fetch", arg] if e.operation == "fetch" else _search_argv(e.provider, arg, e.family)
     output = io.StringIO()
     e.commands += 1
     e.control_error = None
@@ -397,12 +373,12 @@ async def _run(
     base: str | None = None,
 ) -> None:
     label, provider, operation = case.label, case.provider, case.operation
-    ref = provider.upper() + "_API_KEY"
-    base = base or _BASE[provider]
+    ref = key_env(provider)
+    expected_base = base or _BASE[provider]
     e = Evidence(label, provider, operation, case.family, _contract(case, "")[0])
     if not env.get(ref, "").strip():
         pytest.skip(f"{label} missing_key {ref} (0 attempts)")
-    probe = Probe(case, e, base, env[ref])
+    probe = Probe(case, e, expected_base, env[ref])
     clients: list[httpx.AsyncClient] = []
     close_overdue = False
 
@@ -462,8 +438,8 @@ async def _run(
         and all(client.is_closed for client in clients)
     )
     report = {**asdict(e), "attempt_count": len(e.attempts)}
-    if base == _BASE[provider]:
-        report["endpoint"] = base + e.endpoint
+    if expected_base == _BASE[provider]:
+        report["endpoint"] = expected_base + e.endpoint
     print(json.dumps(report, sort_keys=True))
     if e.category != "verified" or not e.cleanup:
         pytest.fail(f"{label} {e.category} cleanup={e.cleanup}", pytrace=False)

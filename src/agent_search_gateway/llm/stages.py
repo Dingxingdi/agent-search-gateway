@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Literal
 
 from ..credential_pool import CredentialReservation
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
@@ -24,6 +25,7 @@ from .prompts import (
     content_clean_messages,
     focus_summary_messages,
     judge_messages,
+    llm_paper_search_messages,
     llm_search_messages,
     safety_messages,
 )
@@ -57,6 +59,12 @@ async def _execute_text(
 
 def cheap_check(candidate: str) -> bool:
     return bool(candidate.strip())
+
+
+def _search_messages(prompt: str, interface: Literal["web", "academic"]) -> tuple[ChatMessage, ...]:
+    if interface == "academic":
+        return llm_paper_search_messages(prompt)
+    return llm_search_messages(prompt)
 
 
 class LLMStages:
@@ -115,19 +123,29 @@ class LLMStages:
             focus_chars=len(normalized_focus),
         )
 
-    async def llm_search_markdown(self, invocation: LLMInvocation, prompt: str) -> str:
+    async def llm_search_markdown(
+        self,
+        invocation: LLMInvocation,
+        prompt: str,
+        interface: Literal["web", "academic"] = "web",
+    ) -> str:
         return await self._run_text_stage(
             invocation,
             "llm_search",
             input_chars=len(prompt),
             operation=lambda: self._client(invocation.provider).complete_text(
                 invocation,
-                llm_search_messages(prompt),
+                _search_messages(prompt, interface),
             ),
         )
 
-    async def agent_search_markdown(self, invocation: AgentInvocation, prompt: str) -> str:
-        return await self._agent_markdown(invocation, llm_search_messages(prompt))
+    async def agent_search_markdown(
+        self,
+        invocation: AgentInvocation,
+        prompt: str,
+        interface: Literal["web", "academic"] = "web",
+    ) -> str:
+        return await self._agent_markdown(invocation, _search_messages(prompt, interface))
 
     async def _agent_markdown(
         self, invocation: AgentInvocation, messages: Sequence[ChatMessage]

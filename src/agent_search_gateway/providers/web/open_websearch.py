@@ -33,6 +33,8 @@ from .common import (
     require_string,
 )
 
+DEFAULT_API_URL = "http://127.0.0.1:3210"
+
 _KNOWN_ERROR_CODES = frozenset(
     {"invalid_request", "engine_error", "browser_unavailable", "validation_failed", "fetch_failed"}
 )
@@ -102,7 +104,7 @@ class OpenWebSearchAdapter:
         self,
         *,
         name: str,
-        api_url: str = "http://127.0.0.1:3210",
+        api_url: str = DEFAULT_API_URL,
         http_executor: JsonRequester,
     ) -> None:
         self.name = name

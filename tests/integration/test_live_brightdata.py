@@ -18,13 +18,12 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
-from agent_search_gateway.config import ResolvedConfig, load_toml, resolve_config
+from agent_search_gateway.config import ResolvedConfig, load_toml
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.response import ResponseHeaders
 from agent_search_gateway.providers.web.brightdata import (
     _RECOVERABLE_SEARCH_CODES,
@@ -51,7 +50,7 @@ from tests.integration.test_live_deepseek import (
 from tests.integration.test_live_langsearch import _search_argv
 from tests.integration.test_live_zenrows_decodo import _private_daemon, _timed_out
 from tests.runtime.conftest import only_member
-from tests.runtime.test_new_web_runtime_assembly import _config
+from tests.support.live_config import build_live_config
 
 _BASE = "https://ub.api.brightdata.com"
 _ENDPOINT = _BASE + "/request"
@@ -206,7 +205,7 @@ class _Probe:
     def observe_adapter(self, runtime: Runtime, stack: ExitStack) -> None:
         """Observe the real member's return before the gateway processes or rejects it."""
         (provider,) = runtime.web_search_providers or runtime.web_fetch_providers
-        adapter = only_member(provider).adapter
+        adapter = only_member(provider).adapter.web
         if not isinstance(adapter, BrightDataAdapter):
             raise _Rejected("wrong_adapter")
         search, fetch = adapter.search, adapter.fetch
@@ -303,7 +302,7 @@ class _Probe:
 
 def _resolved(stage: str, source: Mapping[str, object], env: Mapping[str, str]) -> ResolvedConfig:
     """Copy only one member. Normal resolution merges shared zones and its overrides."""
-    web = source.get("web_providers")
+    web = source.get("providers")
     provider = web.get("brightdata") if isinstance(web, dict) else None
     if not isinstance(provider, dict) or not isinstance(provider.get("credentials"), list):
         raise _Rejected("missing_configuration")
@@ -325,18 +324,29 @@ def _resolved(stage: str, source: Mapping[str, object], env: Mapping[str, str]) 
     else:
         raise _Rejected("missing_key_or_zones")
 
-    selected = {
-        **provider,
-        "credentials": [{**member, "api_url": _BASE}],
-        "enable_search": stage == "search",
-        "enable_fetch": stage == "fetch",
+    # Only account-specific settings come from the selected user member.
+    # Never forward this credential to an arbitrary endpoint from a local file.
+    settings = {
+        field: effective[field]
+        for field in (
+            "api_key_env",
+            "search_zone",
+            "fetch_zone",
+            "max_concurrency",
+            "rate_limits",
+            "min_interval_seconds",
+        )
+        if field in effective
     }
-    raw = _config({"brightdata": selected, "fetch_order": ["brightdata"]})
-    llms = raw["llm_providers"]
-    if isinstance(llms, dict):
-        llms.pop("secondary")
-    raw["retry"] = {"max_attempts": 1, "request_timeout_seconds": 30.0}
-    return resolve_config(raw, build_default_registry(), {"TEST_LLM": "fixture", ref: env[ref]})
+    return build_live_config(
+        "brightdata",
+        "web" if stage == "search" else "fetch",
+        {ref: env[ref]},
+        attempts=1,
+        timeout=30,
+        credential=settings,
+        use_proxy=provider.get("use_proxy"),
+    )
 
 
 class _ObservedClient(httpx.AsyncClient):
@@ -357,7 +367,7 @@ async def _run_case(
     transport: httpx.MockTransport | None = None,
 ) -> dict[str, Any]:
     probe = _Probe(stage)
-    (provider,) = config.web.providers
+    (provider,) = (p for p in config.providers if p.kind == "native")
     (member,) = provider.credentials
     secret, zone = member.api_key, member.options[stage + "_zone"]
     if secret is None or not isinstance(zone, str):
@@ -404,7 +414,7 @@ async def _run_case(
             async with asyncio.timeout_at(deadline - 5):
                 with ExitStack() as observers:
                     probe.observe_adapter(runtime, observers)
-                    argv = _search_argv("web:brightdata", _QUERY)
+                    argv = _search_argv("brightdata", _QUERY)
                     if stage == "fetch":
                         argv = ["fetch", _TARGET]
                         for name in ("judge", "safety"):

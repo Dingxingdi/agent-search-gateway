@@ -86,7 +86,7 @@ async def test_shutdown_rejects_new_work_waits_or_cancels_active_requests_and_cl
 
     rejected = await send_request(
         paths.socket_file,
-        SearchRequest(question="new", providers={"llm:unknown": (SearchEntry(),)}),
+        SearchRequest(question="new", providers={"unknown": (SearchEntry(interface="web"),)}),
     )
     assert rejected == ErrorResponse(
         ErrorCode.DAEMON_SHUTTING_DOWN,
@@ -197,7 +197,9 @@ async def test_shutdown_timeout_cancels_active_requests_and_cleans_up(
     cancelled_client = asyncio.create_task(
         send_request(
             timeout_paths.socket_file,
-            SearchRequest(("slow",), providers={"web:p": (SearchEntry(extra_body={}),)}),
+            SearchRequest(
+                ("slow",), providers={"p": (SearchEntry(extra_body={}, interface="web"),)}
+            ),
         )
     )
     await timeout_runtime.search_orchestrator.entered.wait()
@@ -280,7 +282,9 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
         search = asyncio.create_task(
             send_request(
                 paths.socket_file,
-                SearchRequest(("papers",), providers={"academic:openalex": (SearchEntry(),)}),
+                SearchRequest(
+                    ("papers",), providers={"openalex": (SearchEntry(interface="academic"),)}
+                ),
             )
         )
         try:

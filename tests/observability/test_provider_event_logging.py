@@ -37,7 +37,12 @@ from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import ChatMessage, KeywordSearchHit, PaperSearchHit
+from agent_search_gateway.providers.contracts import (
+    ChatMessage,
+    KeywordSearchHit,
+    NativeAdapters,
+    PaperSearchHit,
+)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
@@ -391,13 +396,13 @@ async def test_repeated_text_invocations_own_each_terminal(
         safety=invocation,
         content_clean=invocation,
         focus_summary=invocation,
-        agent_runners={"same": runner},
+        agent_runners={"helper": runner},
     )
     search = SearchOrchestrator(
         keyword_providers=(),
         llm_invocations=(invocation,),
         llm_protocols={"same": ("openai", "chat_completions")},
-        agent_invocations=(AgentInvocation("same", "model"),),
+        agent_invocations=(AgentInvocation("helper", "model"),),
         stages=stages,
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
@@ -405,8 +410,12 @@ async def test_repeated_text_invocations_own_each_terminal(
     stderr = io.StringIO()
     session = configure_debug_logging(tmp_path / "text.log", stderr=stderr)
     try:
-        entries = (SearchEntry(), SearchEntry(model="OVERRIDE_SENTINEL")) * 2
-        request = SearchRequest(question="PROMPT_SENTINEL", providers={f"{kind}:same": entries})
+        entries = (
+            SearchEntry(interface="web"),
+            SearchEntry(model="OVERRIDE_SENTINEL", interface="web"),
+        ) * 2
+        provider = "same" if kind == "llm" else "helper"
+        request = SearchRequest(question="PROMPT_SENTINEL", providers={provider: entries})
         for request_id in ("12345678", "87654321"):
             result = Path(await search.search(request, request_id=request_id))
             records = [json.loads(line) for line in result.read_text().splitlines()]
@@ -485,35 +494,43 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
         safety=invocation,
         content_clean=invocation,
         focus_summary=invocation,
-        agent_runners={"owner": runner},
+        agent_runners={"local": runner},
     )
     search = SearchOrchestrator(
         keyword_providers=[
             PooledWebProvider(
-                CredentialPool("web", "owner", [CredentialMember(Keyword("owner"), web_gate)])
+                CredentialPool(
+                    "web",
+                    "native",
+                    [CredentialMember(NativeAdapters(web=Keyword("native")), web_gate)],
+                )
             )
         ],
         academic_providers=[
             PooledAcademicProvider(
                 CredentialPool(
-                    "academic", "owner", [CredentialMember(Academic("owner"), academic_gate)]
+                    "academic",
+                    "native",
+                    [CredentialMember(NativeAdapters(academic=Academic("native")), academic_gate)],
                 )
             )
         ],
         llm_invocations=[invocation],
         llm_protocols={"owner": ("openai", "chat_completions")},
-        agent_invocations=[AgentInvocation("owner", "model")],
+        agent_invocations=[AgentInvocation("local", "model")],
         stages=stages,
         store=store,
         result_writer=ResultWriter(tmp_path),
     )
     stderr = io.StringIO()
     url = normalize_url("https://example.test")
-    family = "web" if phase == "fetch_judge" else phase
+    provider = {"llm": "owner", "agent": "local"}.get(phase, "native")
     request = SearchRequest(
         keywords=("prompt",),
         question="prompt",
-        providers={f"{family}:owner": (SearchEntry(),)},
+        providers={
+            provider: (SearchEntry(interface="academic" if phase == "academic" else "web"),)
+        },
     )
     if phase == "fetch_judge":
         async with asyncio.timeout(1):
@@ -687,12 +704,7 @@ async def test_credential_sink_failure_preserves_result_error_and_cleanup(
         raise OSError("sink unavailable")
 
     monkeypatch.setattr(caplog.handler, "emit", broken_sink)
-    gate = CapacityGate(
-        1,
-        provider="logical",
-        quota_kind="web",
-        logger=logging.getLogger("agent_search_gateway.test"),
-    )
+    gate = CapacityGate(1, logger=logging.getLogger("agent_search_gateway.test"))
     pool = CredentialPool("web", "logical", [CredentialMember(1, gate)])
     failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "operation failed")
 

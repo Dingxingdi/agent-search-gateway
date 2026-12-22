@@ -36,22 +36,33 @@ def configured(
     return agent_orchestrator(directory, invocations, runners), calls
 
 
-A_ENTRIES = (SearchEntry(), SearchEntry(model="m1"), SearchEntry())
+A_ENTRIES = (
+    SearchEntry(interface="web"),
+    SearchEntry(model="m1", interface="web"),
+    SearchEntry(interface="web"),
+)
 
 
 @pytest.mark.parametrize(
     ("providers", "expected"),
     [
         (
-            {"agent:c": (SearchEntry(),), "agent:b": (SearchEntry(),), "agent:a": A_ENTRIES},
+            {
+                "c": (SearchEntry(interface="web"),),
+                "b": (SearchEntry(interface="web"),),
+                "a": A_ENTRIES,
+            },
             [("a", None), ("a", "m1"), ("a", None), ("b", "m2"), ("c", "m1")],
         ),
-        ({"agent:a": A_ENTRIES}, [("a", None), ("a", "m1"), ("a", None)]),
+        ({"a": A_ENTRIES}, [("a", None), ("a", "m1"), ("a", None)]),
         (
-            {"agent:a": (SearchEntry(model="m1"),), "agent:c": (SearchEntry(model="m1"),)},
+            {
+                "a": (SearchEntry(model="m1", interface="web"),),
+                "c": (SearchEntry(model="m1", interface="web"),),
+            },
             [("a", "m1"), ("c", "m1")],
         ),
-        ({"agent:a": (SearchEntry(model="m1"),)}, [("a", "m1")]),
+        ({"a": (SearchEntry(model="m1", interface="web"),)}, [("a", "m1")]),
     ],
 )
 async def test_agent_selection_executes_only_requested_entries(
@@ -75,14 +86,14 @@ async def test_agent_selection_executes_only_requested_entries(
 @pytest.mark.parametrize(
     ("selector", "entry", "message"),
     [
-        ("agent:missing", {}, "Search selector has no enabled match"),
-        ("agent:missing", {"model": "absent"}, "Search selector has no enabled match"),
-        ("agent:missing", {"model": "m1"}, "Search selector has no enabled match"),
-        ("agent:A", {}, "Search selector has no enabled match"),
-        ("agent: a ", {}, "Search selector has no enabled match"),
-        ("agent:llm-only", {}, "Search selector has no enabled match"),
+        ("missing", {}, "Search selector has no enabled match"),
+        ("missing", {"model": "absent"}, "Search selector has no enabled match"),
+        ("missing", {"model": "m1"}, "Search selector has no enabled match"),
+        ("A", {}, "Search selector has no enabled match"),
+        (" a ", {}, "Search selector has no enabled match"),
+        ("llm-only", {}, "Search selector has no enabled match"),
         ("", {}, "Invalid search providers"),
-        ("agent:a", {"model": " "}, "Invalid search providers"),
+        ("a", {"model": " "}, "Invalid search providers"),
     ],
 )
 async def test_agent_selectors_fail_before_any_generation(
@@ -103,11 +114,12 @@ async def test_agent_selectors_fail_before_any_generation(
 async def test_agent_model_override_preserves_unpinned_default(tmp_path: Path, model: str) -> None:
     search, calls = configured(tmp_path)
     await search.search(
-        SearchRequest(question="q", providers={"agent:a": (SearchEntry(model=model),)}),
+        SearchRequest(question="q", providers={"a": (SearchEntry(model=model, interface="web"),)}),
         request_id="11111111",
     )
     await search.search(
-        SearchRequest(question="q", providers={"agent:a": (SearchEntry(),)}), request_id="22222222"
+        SearchRequest(question="q", providers={"a": (SearchEntry(interface="web"),)}),
+        request_id="22222222",
     )
     assert calls == [("a", model), ("a", None)]
 
@@ -136,10 +148,12 @@ async def test_concurrent_agent_selectors_do_not_change_configuration(tmp_path: 
     search, calls = configured(tmp_path)
     await asyncio.gather(
         search.search(
-            SearchRequest(question="q", providers={"agent:a": A_ENTRIES}), request_id="11111111"
+            SearchRequest(question="q", providers={"a": A_ENTRIES}), request_id="11111111"
         ),
         search.search(
-            SearchRequest(question="q", providers={"agent:b": (SearchEntry(model="m2"),)}),
+            SearchRequest(
+                question="q", providers={"b": (SearchEntry(model="m2", interface="web"),)}
+            ),
             request_id="22222222",
         ),
     )

@@ -15,10 +15,10 @@ async def test_doctor_reports_configured_and_unlimited_credential_limits(
     paths = RuntimePaths.from_home(tmp_path)
     write_valid_config(paths.config_file)
     data = load_toml(paths.config_file)
-    providers = data["llm_providers"]
+    providers = data["providers"]
     assert isinstance(providers, dict)
     members = providers["primary"]["credentials"]
-    members.append(dict(members[0]))
+    members.append(dict(members[0], api_key_env="OTHER"))
     members[0].update(
         {
             "max_concurrency": 2,
@@ -31,15 +31,17 @@ async def test_doctor_reports_configured_and_unlimited_credential_limits(
     )
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
 
-    report = await run_doctor(paths, environ={environment_name(): "present"})
+    report = await run_doctor(
+        paths, environ={environment_name(): "present", "OTHER": "independent"}
+    )
 
     assert report.exit_code == 0
     details = [check.message for check in report.checks if check.status is DoctorStatus.INFO]
     assert (
-        "llm_providers.primary.credentials[0]: max_concurrency=2, "
+        "providers.primary.credentials[0]: max_concurrency=2, "
         "rate_limits=[3 requests/2.0s, 10 requests/60.0s], min_interval_seconds=0.5"
     ) in details
     assert (
-        "llm_providers.primary.credentials[1]: max_concurrency=unlimited, "
+        "providers.primary.credentials[1]: max_concurrency=unlimited, "
         "rate_limits=none, min_interval_seconds=none"
     ) in details
