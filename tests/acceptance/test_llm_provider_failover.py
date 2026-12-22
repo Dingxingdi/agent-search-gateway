@@ -4,8 +4,10 @@ import asyncio
 import json
 import logging
 import shlex
+from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
@@ -16,6 +18,7 @@ from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, Erro
 from agent_search_gateway.input_limits import TRUNCATION_MARKER
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
+    fetch_content_messages,
     focus_summary_messages,
     judge_messages,
     safety_messages,
@@ -39,7 +42,10 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _metadata,
 )
 from tests.doctor._support import environment_name, write_valid_config
+from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
+from tests.support.controlled import ControlledProvider
+from tests.support.unified_quotas import QuotaClock, quota_runtime
 from tests.support.unified_search import (
     LATE_LAST,
     PAPER,
@@ -1552,3 +1558,197 @@ async def test_explicit_models_without_other_families_call_only_the_two_entries(
         result = await scenario.collect(search, ("large", "small"))
         later_a = b'{"type":"web","url":"https://example.org/a","abstract":"Later A"}\n'
         scenario.check_result(result, C + later_a)
+
+
+_GENERATED = """
+[retry]
+max_attempts = 1
+
+[providers.primary]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+[[providers.primary.credentials]]
+api_url = "https://primary.test"
+api_key_env = "MEMBER_1"
+max_concurrency = 1
+"""
+_STAGE_MODELS = """
+[fetch_llm]
+content_clean.providers = [{ provider = "primary", model = "content_clean" }]
+judge.providers = [{ provider = "primary", model = "judge", extra_body = { route = "judge" } }]
+safety.providers = [{ provider = "primary", model = "safety" }]
+focus_summary.providers = [{ provider = "primary", model = "focus_summary" }]
+"""
+_BODY_MODEL = """
+[providers.primary.fetch]
+enabled = true
+model = "fetch"
+extra_body = { route = "body" }
+"""
+
+
+def _mock_client(transport: httpx.MockTransport) -> Callable[..., httpx.AsyncClient]:
+    def client(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    return client
+
+
+async def test_generated_fetch_releases_single_slot_before_same_key_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    window = "rate_limits = [{ requests = 1, period_seconds = 1 }]"
+    toml = _GENERATED + window + _STAGE_MODELS + _BODY_MODEL
+    url = normalize_url(_TARGET)
+    focus = "summary-only-topic"
+    expected = [
+        (fetch_content_messages(url), {"route": "body"}, URLStatus.NEED_FETCH),
+        (judge_messages(_CLEAN), {"route": "judge"}, URLStatus.NEED_FETCH),
+        (safety_messages(_CLEAN), {}, URLStatus.NEED_SAFETY),
+        (focus_summary_messages(_CLEAN, focus), {}, URLStatus.READY),
+    ]
+    replies = [f"## Content\n{_CLEAN}", _ACCEPT, _ACCEPT, "Focused summary"]
+    steps = [ControlledProvider() for _ in expected]
+    sends: list[tuple[float, dict[str, object]]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://primary.test/v1/chat/completions"
+        index = len(sends)
+        sends.append((clock.now, json.loads(request.content)))
+        return await steps[index].run(_completion(request, replies[index]))
+
+    client = _mock_client(httpx.MockTransport(respond))
+
+    async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(3):
+        llm = runtime.llm_clients["primary"]
+        assert isinstance(llm, PooledLLMClient)
+        gate = llm._pool._members[0].capacity
+        assert gate is not None
+        fetch = runtime.fetch_orchestrator.url_fetch
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(fetch(_TARGET, focus))
+            models = ("fetch", "judge", "safety", "focus_summary")
+            for i, (messages, options, status) in enumerate(expected):
+                if i:
+                    await clock.wait_until_sleeping(i)
+                    assert len(sends) == i
+                    await clock.advance_to(i)
+                await steps[i].entered.wait()
+                assert sends[i] == (i, {"model": models[i], "messages": list(messages), **options})
+                assert gate.in_use == 1
+                row = runtime.store.get(url)
+                body = "" if status == URLStatus.NEED_FETCH else _CLEAN
+                assert row is not None and (row.status, row.raw_content, row.content) == (
+                    status,
+                    body,
+                    body,
+                )
+                steps[i].release.set()
+        assert task.result() == "Focused summary"
+        assert await fetch(_TARGET) == _CLEAN
+        assert len(sends) == 4
+        assert (gate.max_observed_in_use, gate.in_use) == (1, 0)
+
+
+@pytest.mark.parametrize("failure", ["http", "invalid", "refusal"])
+@pytest.mark.parametrize("stage", ["judge", "safety"])
+async def test_generated_body_stage_failover_keeps_body_and_respects_refusal(
+    tmp_path: Path, stage: str, failure: str
+) -> None:
+    toml = (
+        _GENERATED
+        + _STAGE_MODELS
+        + f"""
+[[fetch_llm.providers]]
+provider = "primary"
+model = "{stage}"
+extra_body = {{ route = "shadowed" }}
+[[fetch_llm.providers]]
+provider = "primary"
+model = "alternate"
+"""
+        + _BODY_MODEL
+    )
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "fetch":
+            return _completion(request, f"## Content\n{_CLEAN}")
+        if model == stage:
+            if failure == "http":
+                return httpx.Response(503, json={})
+            reply = '{"ok":1}' if failure == "invalid" else '{"ok":false}'
+            return _completion(request, reply)
+        return _completion(request, _ACCEPT)
+
+    client = _mock_client(httpx.MockTransport(respond))
+
+    async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(3):
+        fetch = runtime.fetch_orchestrator.url_fetch
+        result = await fetch(_TARGET)
+        row = runtime.store.get(normalize_url(_TARGET))
+        assert row is not None
+        prefix = ["fetch", "judge"] + (["safety"] if stage == "safety" else [])
+        if failure == "refusal":
+            assert row.status == URLStatus.UNAVAILABLE
+            assert result == UNAVAILABLE_MESSAGE
+            expected = prefix
+        else:
+            assert (row.status, row.raw_content, row.content) == (URLStatus.READY, _CLEAN, _CLEAN)
+            assert result == _CLEAN
+            expected = prefix + ["alternate"] + (["safety"] if stage == "judge" else [])
+        assert await fetch(_TARGET) == result
+        assert calls == expected
+
+
+async def test_agent_generated_body_runs_one_process_then_three_http_stages(tmp_path: Path) -> None:
+    calls: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content))
+        return _completion(request)
+
+    client = _mock_client(httpx.MockTransport(respond))
+
+    focus = "summary-only-topic"
+    with TemporaryDirectory() as directory:
+        evidence = Path(directory) / "calls"
+        command = write_fake_cli(
+            Path(directory),
+            f"""
+            prompt = sys.argv[2]
+            with Path({str(evidence)!r}).open("a") as log:
+                print({str(normalize_url(_TARGET))!r} in prompt, {focus!r} in prompt, file=log)
+            print(json.dumps({{"status": "SUCCESS", "response": "## Content\\n{_CLEAN}"}}))
+            """,
+        )
+        toml = (
+            _GENERATED
+            + _STAGE_MODELS
+            + f"""
+[providers.antigravity]
+command = {json.dumps(str(command))}
+max_concurrency = 1
+fetch.enabled = true
+"""
+        )
+        async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(5):
+            fetch = runtime.fetch_orchestrator.url_fetch
+            assert await fetch(_TARGET, focus) == "Focused summary"
+            assert await fetch(_TARGET) == _CLEAN
+            row = runtime.store.get(normalize_url(_TARGET))
+            assert row is not None and (row.status, row.raw_content, row.content) == (
+                URLStatus.READY,
+                _CLEAN,
+                _CLEAN,
+            )
+        assert evidence.read_text().splitlines() == ["True False"]
+    assert calls == [
+        {"model": "judge", "messages": list(judge_messages(_CLEAN)), "route": "judge"},
+        {"model": "safety", "messages": list(safety_messages(_CLEAN))},
+        {"model": "focus_summary", "messages": list(focus_summary_messages(_CLEAN, focus))},
+    ]
