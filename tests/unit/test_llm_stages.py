@@ -17,6 +17,33 @@ from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 from tests.support.logging import structured_test_logger
 
 
+def test_paper_search_prompt_uses_ordered_paper_fields() -> None:
+    from agent_search_gateway.llm.prompts import llm_paper_search_messages
+
+    system, user = llm_paper_search_messages("  USER_PAPER_PROMPT_SENTINEL  ")
+    assert user["content"] == "USER_PAPER_PROMPT_SENTINEL"
+    assert "## Result" not in system["content"]
+    lines = system["content"].splitlines()[-16:]
+    assert [line.partition(":")[0] for line in lines] == [
+        "## Paper",
+        "Title",
+        "Authors",
+        "Abstract",
+        "DOI",
+        "arXiv",
+        "Published",
+        "Updated",
+        "URL",
+        "PDF",
+        "Venue",
+        "Topics",
+        "Citations",
+        "Open Access",
+        "OA Status",
+        "License",
+    ]
+
+
 class _CancelledTextClient(FakeLLMClient):
     async def complete_text(
         self,
