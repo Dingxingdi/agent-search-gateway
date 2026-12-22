@@ -38,6 +38,7 @@ from .providers.catalog import (
 )
 from .providers.llm.options import LLM_PROTOCOL_PAIRS, search_llm_option_error
 from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry, WebProviderRegistration
+from .quota import QuotaIndex, QuotaRef
 
 ProviderKind = Literal["native", "llm", "agent"]
 CredentialStrategy = Literal["round_robin", "fill_first"]
@@ -65,6 +66,7 @@ class ResolvedCredential:
     contact_email: SecretValue | None = None
     max_concurrency: int | None = None
     rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
+    quota_ref: QuotaRef = field(default_factory=QuotaRef, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
@@ -739,11 +741,26 @@ def _bind_interfaces(
     return MappingProxyType(interfaces)
 
 
+def _bind_quota(
+    credential: ResolvedCredential, quotas: QuotaIndex, path: str
+) -> ResolvedCredential:
+    if credential.api_key is None:
+        return credential
+    rate = credential.rate_policy
+    windows = tuple(sorted((w.requests, w.period_seconds) for w in rate.windows))
+    policy = (windows, rate.min_interval_seconds, credential.max_concurrency)
+    ref = quotas.match(("key", credential.api_key.reveal()), policy, path)
+    if isinstance(ref, str):
+        raise _config_error(ref)
+    return replace(credential, quota_ref=ref)
+
+
 def _resolve_credentials(
     provider: ResolvedProvider,
     table: Mapping[str, object],
     capabilities: Mapping[ProviderInterface, ProviderCapability],
     environ: Mapping[str, str],
+    quotas: QuotaIndex,
 ) -> ResolvedProvider:
     if provider.kind == "agent":
         return provider
@@ -813,7 +830,7 @@ def _resolve_credentials(
             if kind is not None:
                 kinds.append(kind)
         if provider.active:
-            credentials.append(credential)
+            credentials.append(_bind_quota(credential, quotas, path))
     if not provider.active:
         return provider
     resolved = tuple(credentials)
@@ -854,13 +871,18 @@ def resolve_providers(
             raise _config_error(f"{path}.extra_body.{error}")
         referenced.add(item.provider)
     providers = tuple(replace(p, active=True) if p.name in referenced else p for p in providers)
-    resolved = tuple(
-        _resolve_credentials(
-            provider,
-            _require_mapping(declarations[provider.name], f"providers.{provider.name}"),
-            catalog.get(provider.name, {}),
-            environ,
+    quotas = QuotaIndex()
+    try:
+        resolved = tuple(
+            _resolve_credentials(
+                provider,
+                _require_mapping(declarations[provider.name], f"providers.{provider.name}"),
+                catalog.get(provider.name, {}),
+                environ,
+                quotas,
+            )
+            for provider in providers
         )
-        for provider in providers
-    )
+    finally:
+        quotas.clear()
     return ProviderSet(resolved, order, pools)
