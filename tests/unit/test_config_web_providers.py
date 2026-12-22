@@ -81,7 +81,7 @@ def test_credential_limits_are_independently_optional(
     raw_windows: list[dict[str, object]] | None,
     interval: float | None,
 ) -> None:
-    from agent_search_gateway.config import _resolve_credential_limits
+    from agent_search_gateway.provider_config import _resolve_credential_limits
 
     table: dict[str, object] = {}
     if capacity is not None:
@@ -128,7 +128,7 @@ def test_credential_limits_are_independently_optional(
 def test_invalid_explicit_limits_report_field_path(
     field: str, value: object, error_field: str
 ) -> None:
-    from agent_search_gateway.config import _resolve_credential_limits
+    from agent_search_gateway.provider_config import _resolve_credential_limits
 
     label = "web_providers.dual.credentials[1]"
     with pytest.raises(ConfigFailure) as caught:
@@ -157,7 +157,7 @@ def test_invalid_explicit_limits_report_field_path(
 def test_credential_strategy_defaults_and_rejects_invalid_values(
     table: dict[str, object], expected: str | None
 ) -> None:
-    from agent_search_gateway.config import _resolve_credential_strategy
+    from agent_search_gateway.provider_config import _resolve_credential_strategy
 
     label = "web_providers.dual"
     if expected is None:

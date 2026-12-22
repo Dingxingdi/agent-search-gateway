@@ -147,6 +147,7 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
     runtime = await _build_runtime(tmp_path, {name: config}, client_factory)
     try:
         provider = runtime.web_fetch_providers[0]
+        assert isinstance(provider, PooledWebProvider)
         first = await provider.try_reserve_fetch()
         second = await provider.try_reserve_fetch()
         assert first is not None and second is not None

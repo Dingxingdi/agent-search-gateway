@@ -18,7 +18,7 @@ from mcp.client import Client
 from agent_search_gateway import runtime as runtime_module
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.credential_pool import CredentialPool
+from agent_search_gateway.credential_pool import CredentialPool, CredentialReservation
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from agent_search_gateway.mcp.adapter import GatewayAdapter
@@ -912,7 +912,7 @@ async def test_shared_limits_gate_cli_stdio_and_http(
     ):
         # Get the actual gates from a reservation and release it before the first search.
         reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
-        assert reservation is not None
+        assert isinstance(reservation, CredentialReservation)
         capacity, rate = reservation.member.capacity, reservation.member.rate
         await reservation.release()
         assert capacity is not None and rate is not None

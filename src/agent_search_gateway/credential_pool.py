@@ -200,6 +200,14 @@ class CredentialPool(Generic[A]):
         if delay > 0:
             await self._sleep(delay)
 
+    def require_reservation(self, first: object) -> CredentialReservation[A]:
+        """Check ownership before a caller can prepare, consume or release a ticket."""
+        if not isinstance(first, CredentialReservation):
+            raise TypeError("expected a credential reservation")
+        if first._pool is not self:
+            raise ValueError("reservation belongs to another pool")
+        return first
+
     async def invoke(
         self,
         operation: Callable[[A], Awaitable[T]],
@@ -207,8 +215,8 @@ class CredentialPool(Generic[A]):
         first: CredentialReservation[A] | None = None,
         budget: SelectionBudget | None = None,
     ) -> T:
-        if first is not None and first._pool is not self:
-            raise ValueError("reservation belongs to another pool")
+        if first is not None:
+            self.require_reservation(first)
         if budget is None:
             budget = SelectionBudget(self._request_timeout_seconds)
         attempted: set[int] = set()

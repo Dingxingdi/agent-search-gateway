@@ -2,6 +2,7 @@ import asyncio
 import io
 import logging
 import time
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -38,7 +39,7 @@ class _BlockedBody(httpx.AsyncByteStream):
         self.resume = asyncio.Event()
         self.reads = self.closes = 0
 
-    async def __aiter__(self):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
         self.reads += 1
         self.started.set()
         await self.resume.wait()

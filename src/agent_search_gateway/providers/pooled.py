@@ -24,6 +24,7 @@ from ..url_normalization import NormalizedURL
 from .contracts import (
     AcademicSearchProvider,
     ChatMessage,
+    FetchReservation,
     KeywordSearchHit,
     KeywordSearchProvider,
     NativeAdapters,
@@ -185,19 +186,20 @@ class PooledWebProvider(_PooledProvider):
     async def fetch_reserved(
         self,
         url: NormalizedURL,
-        first: CredentialReservation[NativeAdapters],
+        first: FetchReservation,
         budget: SelectionBudget,
         *,
         effective_options: PreparedOptions | None = None,
     ) -> URLFetchCandidate:
+        reservation = self._pool.require_reservation(first)
         try:
             options = self._snapshot("fetch", effective_options)
         except Exception:
-            await first.release()
+            await reservation.release()
             raise
         return await self._pool.invoke(
             lambda member: self._fetch(member, url, options),
-            first=first,
+            first=reservation,
             budget=budget,
         )
 

@@ -83,15 +83,21 @@ class URLFetchProvider(Protocol):
 WebAdapter = KeywordSearchProvider | URLFetchProvider
 
 
+class FetchReservation(Protocol):
+    """A provider-owned ticket. Releasing it after handoff must be safe."""
+
+    async def release(self) -> None: ...
+
+
 class ReservableFetchProvider(URLFetchProvider, Protocol):
-    async def try_reserve_fetch(self) -> CredentialReservation[NativeAdapters] | None: ...
+    async def try_reserve_fetch(self) -> FetchReservation | None: ...
 
     async def wait_fetch_available(self, budget: SelectionBudget) -> None: ...
 
     async def fetch_reserved(
         self,
         url: NormalizedURL,
-        first: CredentialReservation[NativeAdapters],
+        first: FetchReservation,
         budget: SelectionBudget,
         *,
         effective_options: PreparedOptions | None = None,
