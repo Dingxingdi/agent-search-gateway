@@ -1,9 +1,21 @@
-"""Bind search overrides without changing the configured Agent command."""
+"""Validate Agent arguments and bind search overrides."""
 
 import re
 
 from ...models import AgentInvocation, SearchEntry
 from ...provider_options import OptionError
+
+
+def is_safe_agent_command(command: str) -> bool:
+    """Accept one executable name or path, without shell syntax or flags."""
+    return not (
+        not command
+        or command != command.strip()
+        or any(ord(character) < 32 or ord(character) == 127 for character in command)
+        or any(character in command for character in "|&;<>`$()")
+        or re.search(r"(?:^|\s)-", command)
+        or ("/" not in command and any(character.isspace() for character in command))
+    )
 
 
 def is_safe_agent_model(model: str) -> bool:

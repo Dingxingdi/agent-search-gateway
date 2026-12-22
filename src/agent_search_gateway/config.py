@@ -1,27 +1,38 @@
 """TOML and environment configuration resolution."""
 
-import copy
-import math
-import re
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from .errors import ConfigFailure
 from .models import AgentInvocation, LLMInvocation, RetryPolicy
 from .observability import SecretValue
+from .provider_config import AgentProviderConfig as AgentProviderConfig
 from .provider_config import CredentialStrategy as CredentialStrategy
+from .provider_config import FetchLLMStage as FetchLLMStage
+from .provider_config import ResolvedLLMInvocationPool as ResolvedLLMInvocationPool
+from .provider_config import ResolvedRatePolicy as ResolvedRatePolicy
+from .provider_config import ResolvedRateWindow as ResolvedRateWindow
 from .provider_config import (
+    _agent_model,
+    _agent_provider,
     _config_error,
     _config_policy,
     _enabled,
+    _fetch_pools,
+    _llm_invocation,
+    _llm_protocol_pair,
     _native_defaults,
+    _positive_float,
+    _positive_int,
+    _reject_removed_default_limit,
     _require_defaults,
     _require_mapping,
+    _required_string,
+    _resolve_credential_limits,
     _resolve_credential_strategy,
     _resolve_use_proxy,
 )
@@ -38,9 +49,8 @@ from .providers.academic.registry import (
     OAResolverRegistry,
     Requirement,
 )
-from .providers.agent.options import is_safe_agent_model
-from .providers.llm.options import LLM_PROTOCOL_PAIRS, search_llm_option_error
 from .providers.llm.options import native_llm_option_error as native_llm_option_error
+from .providers.llm.options import search_llm_option_error
 from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry, WebProviderRegistration
 
 _WEB_PROVIDER_KEYS = frozenset(
@@ -65,18 +75,6 @@ _ACADEMIC_RESERVED_OPTIONS = frozenset({"executor", "api_key", "contact_email", 
 
 
 @dataclass(frozen=True, slots=True)
-class ResolvedRateWindow:
-    requests: int
-    period_seconds: float
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedRatePolicy:
-    windows: tuple[ResolvedRateWindow, ...] = ()
-    min_interval_seconds: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class ResolvedCredential:
     options: Mapping[str, object] = field(repr=False)
     api_key_env: str | None = None
@@ -88,51 +86,6 @@ class ResolvedCredential:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
-
-
-def _resolve_credential_limits(
-    table: Mapping[str, object], label: str
-) -> tuple[int | None, ResolvedRatePolicy]:
-    capacity = (
-        _positive_int(table["max_concurrency"], f"{label}.max_concurrency")
-        if "max_concurrency" in table
-        else None
-    )
-    return capacity, _resolve_rate_policy(table, label)
-
-
-def _positive_rate_seconds(value: object, label: str) -> float:
-    try:
-        return _positive_float(value, label)
-    except OverflowError:
-        raise _config_error(f"{label} must be a positive number") from None
-
-
-def _resolve_rate_policy(table: Mapping[str, object], label: str) -> ResolvedRatePolicy:
-    raw_windows = table.get("rate_limits", [])
-    if not isinstance(raw_windows, list):
-        raise _config_error(f"{label}.rate_limits must be an array of tables")
-    windows: list[ResolvedRateWindow] = []
-    for index, raw_window in enumerate(raw_windows):
-        window_label = f"{label}.rate_limits[{index}]"
-        window = _require_mapping(raw_window, window_label)
-        if set(window) - {"requests", "period_seconds"}:
-            raise _config_error(f"{window_label} only accepts requests and period_seconds")
-        for key in ("requests", "period_seconds"):
-            if key not in window:
-                raise _config_error(f"{window_label}.{key} is required")
-        windows.append(
-            ResolvedRateWindow(
-                _positive_int(window["requests"], f"{window_label}.requests"),
-                _positive_rate_seconds(window["period_seconds"], f"{window_label}.period_seconds"),
-            )
-        )
-    interval = (
-        _positive_rate_seconds(table["min_interval_seconds"], f"{label}.min_interval_seconds")
-        if "min_interval_seconds" in table
-        else None
-    )
-    return ResolvedRatePolicy(tuple(windows), interval)
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,12 +105,6 @@ class ResolvedWebProviderConfig:
 class ResolvedWebProviderGroup:
     providers: tuple[ResolvedWebProviderConfig, ...]
     fetch_order: tuple[str, ...] = ()
-
-
-def _positive_int(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise _config_error(f"{label} must be a positive integer")
-    return value
 
 
 def _optional_bool(table: Mapping[str, object], key: str) -> bool:
@@ -687,15 +634,6 @@ class LLMProviderConfig:
     use_proxy: bool = True
 
 
-FetchLLMStage = Literal["judge", "safety", "content_clean", "focus_summary"]
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedLLMInvocationPool:
-    invocations: tuple[LLMInvocation, ...] = ()
-    provider_strategy: Literal["round_robin", "fill_first"] = "round_robin"
-
-
 @dataclass(frozen=True, slots=True)
 class ResolvedLLMConfig:
     providers: tuple[LLMProviderConfig, ...]
@@ -705,17 +643,6 @@ class ResolvedLLMConfig:
     safety: ResolvedLLMInvocationPool
     content_clean: ResolvedLLMInvocationPool
     focus_summary: ResolvedLLMInvocationPool
-
-
-@dataclass(frozen=True, slots=True)
-class AgentProviderConfig:
-    name: str
-    harness: str
-    command: str
-    max_concurrency: int | None
-    timeout_seconds: float
-    pass_env: tuple[str, ...]
-    rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
 
 
 @dataclass(frozen=True, slots=True)
@@ -741,20 +668,6 @@ class ResolvedConfig:
     input_limits: ResolvedInputLimits = ResolvedInputLimits()
 
 
-def _reject_removed_default_limit(table: Mapping[str, object], label: str) -> None:
-    if "default_max_concurrency" in table:
-        raise _config_error(
-            f"{label}.default_max_concurrency was removed; configure explicit max_concurrency"
-        )
-
-
-def _required_string(table: Mapping[str, object], key: str, label: str) -> str:
-    value = table.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise _config_error(f"{label}.{key} must be a non-empty string")
-    return value
-
-
 def _search_aliases(
     data: Mapping[str, object], group: str
 ) -> Iterator[tuple[str, Mapping[str, object]]]:
@@ -765,20 +678,6 @@ def _search_aliases(
             if not isinstance(name, str) or not name.strip():
                 raise _config_error(f"{group} requires a non-empty provider name")
             yield name, table
-
-
-def _llm_protocol_pair(table: Mapping[str, object], label: str) -> tuple[str, str]:
-    protocol = _required_string(table, "protocol", label)
-    endpoint = _required_string(table, "api_endpoint", label)
-    if (protocol, endpoint) not in LLM_PROTOCOL_PAIRS:
-        raise _config_error(f"{label}: unsupported LLM provider protocol/endpoint")
-    return protocol, endpoint
-
-
-def _llm_invocation(provider: str, entry: Mapping[str, object], path: str) -> LLMInvocation:
-    model = _required_string(entry, "model", path)
-    extra_body = _require_mapping(entry.get("extra_body", {}), f"{path}.extra_body")
-    return LLMInvocation(provider, model, copy.deepcopy(dict(extra_body)))
 
 
 def _llm_search_invocations(data: Mapping[str, object]) -> tuple[LLMInvocation, ...]:
@@ -806,15 +705,6 @@ def _agent_harness(table: Mapping[str, object], label: str) -> str:
     return harness
 
 
-def _agent_search_model(entry: Mapping[str, object], path: str) -> str | None:
-    if "model" not in entry:
-        return None
-    model = _required_string(entry, "model", path)
-    if not is_safe_agent_model(model):
-        raise _config_error(f"{path}.model must be a safe model argument")
-    return model
-
-
 def _agent_search_invocations(data: Mapping[str, object]) -> tuple[AgentInvocation, ...]:
     invocations: list[AgentInvocation] = []
     for name, table in _search_aliases(data, "agent_providers"):
@@ -825,51 +715,8 @@ def _agent_search_invocations(data: Mapping[str, object]) -> tuple[AgentInvocati
         if set(entry) - {"model"}:
             raise _config_error(f"{path} contains unsupported fields")
         _agent_harness(table, label)
-        invocations.append(AgentInvocation(name, _agent_search_model(entry, path)))
+        invocations.append(AgentInvocation(name, _agent_model(entry, path)))
     return tuple(invocations)
-
-
-def _llm_invocations(table: Mapping[str, object], label: str) -> tuple[LLMInvocation, ...]:
-    _reject_removed_default_limit(table, label)
-    entries = table.get("providers", [])
-    if not isinstance(entries, list):
-        raise _config_error(f"{label}.providers must be an array of tables")
-
-    invocations: list[LLMInvocation] = []
-    for index, raw in enumerate(entries):
-        path = f"{label}.providers[{index}]"
-        entry = _require_mapping(raw, path)
-        _reject_removed_default_limit(entry, path)
-        provider = _required_string(entry, "provider", path)
-        invocations.append(_llm_invocation(provider, entry, path))
-    return tuple(invocations)
-
-
-def _fetch_table(raw: object, label: str) -> Mapping[str, object]:
-    table = _require_mapping(raw, label)
-    for key in ("provider", "model", "extra_body"):
-        if key in table:
-            raise _config_error(
-                f"{label}.{key} was removed; configure {label}.providers instead. "
-                "See README.md#fetch-llm-configuration-migration"
-            )
-    return table
-
-
-def _fetch_pool(table: Mapping[str, object], label: str) -> ResolvedLLMInvocationPool:
-    strategy = table.get("provider_strategy", "round_robin")
-    if not isinstance(strategy, str) or strategy not in ("round_robin", "fill_first"):
-        raise _config_error(f"{label}.provider_strategy must be round_robin or fill_first")
-    invocations = _llm_invocations(table, label)
-    seen: set[tuple[str, str]] = set()
-    for index, item in enumerate(invocations):
-        identity = (item.provider, item.model)
-        if identity in seen:
-            raise _config_error(f"{label}.providers[{index}] duplicates a provider/model pair")
-        seen.add(identity)
-    return ResolvedLLMInvocationPool(
-        invocations, cast(Literal["round_robin", "fill_first"], strategy)
-    )
 
 
 def _resolve_referenced_llm_providers(
@@ -966,63 +813,27 @@ def resolve_llm_config(
         raise _config_error(
             "llm_providers.default_max_concurrency was removed; set max_concurrency in credentials"
         )
-    fetch_table = _fetch_table(data.get("fetch_llm", {}), "fetch_llm")
-    stage_tables = {
-        name: _fetch_table(fetch_table.get(name, {}), f"fetch_llm.{name}")
-        for name in ("judge", "safety", "content_clean", "focus_summary")
-    }
     search_invocations = _llm_search_invocations(data)
-    public_pool = _fetch_pool(fetch_table, "fetch_llm")
-    stages = {}
-    for name, stage in stage_tables.items():
-        path = f"fetch_llm.{name}"
-        pool = _fetch_pool(stage, path)
-        if not pool.invocations and not public_pool.invocations:
-            raise _config_error(
-                f"{path} requires entries in {path}.providers or fetch_llm.providers"
-            )
-        stages[name] = pool
-    invocations_by_path = {
-        "fetch_llm": public_pool.invocations,
-        **{f"fetch_llm.{name}": pool.invocations for name, pool in stages.items()},
-    }
-    referenced = {
-        item.provider: f"{path}.providers[{index}].provider"
-        for path, entries in invocations_by_path.items()
-        for index, item in enumerate(entries)
-    }
+    pools = _fetch_pools(data)
+    referenced = {item.provider: f"{path}.provider" for path, item in pools.entries()}
     for item in search_invocations:
         referenced[item.provider] = f"llm_providers.{item.provider}.search"
     providers = _resolve_referenced_llm_providers(llm_table, referenced, environ)
     by_name = {provider.name: provider for provider in providers}
-    for path, entries in invocations_by_path.items():
-        for index, item in enumerate(entries):
-            provider = by_name[item.provider]
-            error = native_llm_option_error(
-                provider.protocol, provider.api_endpoint, item.extra_body
-            )
-            if error is not None:
-                raise _config_error(f"{path}.providers[{index}].extra_body.{error}")
+    for path, item in pools.entries():
+        provider = by_name[item.provider]
+        error = native_llm_option_error(provider.protocol, provider.api_endpoint, item.extra_body)
+        if error is not None:
+            raise _config_error(f"{path}.extra_body.{error}")
     return ResolvedLLMConfig(
         providers=providers,
         search_invocations=search_invocations,
-        public_pool=public_pool,
-        judge=stages["judge"],
-        safety=stages["safety"],
-        content_clean=stages["content_clean"],
-        focus_summary=stages["focus_summary"],
+        public_pool=pools.public_pool,
+        judge=pools.judge,
+        safety=pools.safety,
+        content_clean=pools.content_clean,
+        focus_summary=pools.focus_summary,
     )
-
-
-def _positive_float(value: object, label: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value <= 0
-    ):
-        raise _config_error(f"{label} must be a positive number")
-    return float(value)
 
 
 def resolve_agent_config(data: Mapping[str, object]) -> ResolvedAgentConfig:
@@ -1068,38 +879,8 @@ def resolve_agent_config(data: Mapping[str, object]) -> ResolvedAgentConfig:
             "pass_env",
         }:
             raise _config_error(f"{label} contains unsupported fields")
-        harness = _agent_harness(table, label)
-        command = _required_string(table, "command", label) if "command" in table else "agy"
-        if (
-            command != command.strip()
-            or any(ord(character) < 32 or ord(character) == 127 for character in command)
-            or any(character in command for character in "|&;<>`$()")
-            or re.search(r"(?:^|\s)-", command)
-            or ("/" not in command and any(character.isspace() for character in command))
-        ):
-            raise _config_error(
-                f"{label}.command must be one executable name or path without flags"
-            )
-        timeout_value = table.get("timeout_seconds", 300)
-        timeout = _positive_float(timeout_value, f"{label}.timeout_seconds")
-        pass_env = table.get("pass_env", [])
-        if not isinstance(pass_env, list) or not all(
-            isinstance(item, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item)
-            for item in pass_env
-        ):
-            raise _config_error(f"{label}.pass_env must be an array of environment variable names")
-        capacity, rate_policy = _resolve_credential_limits(table, label)
-        providers.append(
-            AgentProviderConfig(
-                name=name,
-                harness=harness,
-                command=command,
-                max_concurrency=capacity,
-                rate_policy=rate_policy,
-                timeout_seconds=timeout,
-                pass_env=tuple(pass_env),
-            )
-        )
+        _agent_harness(table, label)
+        providers.append(_agent_provider(name, table, label))
     return ResolvedAgentConfig(tuple(providers), invocations)
 
 
