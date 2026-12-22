@@ -17,7 +17,10 @@ from agent_search_gateway.models import RetryPolicy, SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.provider_options import OptionError, PreparedOptions, resolve_options
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
-from agent_search_gateway.providers.contracts import AcademicSearchProvider, PaperSearchHit
+from agent_search_gateway.providers.contracts import (
+    NativeAdapters,
+    PaperSearchHit,
+)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from agent_search_gateway.providers.search_inputs import SearchInputs
@@ -166,9 +169,13 @@ def _pooled(
     gate: RateGate | None = None,
 ) -> PooledAcademicProvider:
     executor = executor or HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
-    members: list[CredentialMember[AcademicSearchProvider]] = [
+    members: list[CredentialMember[NativeAdapters]] = [
         CredentialMember(
-            AlphaXivProvider(executor, api_url=_ENDPOINT, api_key=SecretValue(f"key-{index}")),
+            NativeAdapters(
+                academic=AlphaXivProvider(
+                    executor, api_url=_ENDPOINT, api_key=SecretValue(f"key-{index}")
+                )
+            ),
             capacity,
             rate=gate,
         )

@@ -483,7 +483,7 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
     assert id(runtime.web_search_providers[0]) == id(runtime.web_fetch_providers[0])
     parallel_search = runtime.web_search_providers[-1]
     parallel_fetch = runtime.web_fetch_providers[-1]
-    assert isinstance(only_member(parallel_search).adapter, ParallelAdapter)
+    assert isinstance(only_member(parallel_search).adapter.web, ParallelAdapter)
     assert id(parallel_search) == id(parallel_fetch)
     assert set(runtime.llm_clients) == {"primary", "secondary"}
     assert [configured_capacity(p).limit for p in runtime.web_fetch_providers] == [3, 4, 6]
@@ -561,12 +561,12 @@ async def test_runtime_assembles_service_key_search_provider_with_owned_resource
     try:
         [provider] = runtime.web_search_providers
         member = only_member(provider)
-        assert isinstance(member.adapter, adapter_type)
+        assert isinstance(member.adapter.web, adapter_type)
         assert provider.name == provider_name
-        assert member.adapter._api_url == (default_api_url if api_url is None else api_url)
+        assert member.adapter.web._api_url == (default_api_url if api_url is None else api_url)
         assert runtime.web_fetch_providers == ()
-        assert isinstance(member.adapter._http, HttpExecutor)
-        assert member.adapter._http._client is clients[0]
+        assert isinstance(member.adapter.web._http, HttpExecutor)
+        assert member.adapter.web._http._client is clients[0]
         assert member.capacity is not None and member.capacity.limit == 7
         assert set(runtime.llm_clients) == {"primary", "secondary"}
         assert len(clients) == 1 + len(runtime.llm_clients)
@@ -611,12 +611,12 @@ async def test_runtime_assembles_credentialless_jina_fetch_provider(
     assert runtime.web_search_providers == ()
     [provider] = runtime.web_fetch_providers
     member = only_member(provider)
-    assert isinstance(member.adapter, JinaReaderAdapter)
+    assert isinstance(member.adapter.web, JinaReaderAdapter)
     assert provider.name == "jina"
-    assert member.adapter._api_url == "https://reader.example.test"
+    assert member.adapter.web._api_url == "https://reader.example.test"
     assert member.capacity is not None and member.capacity.limit == 5
-    assert isinstance(member.adapter._http, HttpExecutor)
-    assert member.adapter._http._client is clients[0]
+    assert isinstance(member.adapter.web._http, HttpExecutor)
+    assert member.adapter.web._http._client is clients[0]
 
     await runtime.aclose()
     assert len(clients) == 3
@@ -664,14 +664,14 @@ async def test_runtime_assembles_brightdata_with_one_shared_dual_adapter(
     [search_provider] = runtime.web_search_providers
     [fetch_provider] = runtime.web_fetch_providers
     member = only_member(search_provider)
-    assert isinstance(member.adapter, BrightDataAdapter)
+    assert isinstance(member.adapter.web, BrightDataAdapter)
     assert id(search_provider) == id(fetch_provider)
     assert member.capacity is not None and member.capacity.limit == 7
-    assert member.adapter._api_url == "https://bright.example.test"
-    assert member.adapter._search_zone == "search-zone"
-    assert member.adapter._fetch_zone == "fetch-zone"
-    assert isinstance(member.adapter._http, HttpExecutor)
-    assert member.adapter._http._client is clients[0]
+    assert member.adapter.web._api_url == "https://bright.example.test"
+    assert member.adapter.web._search_zone == "search-zone"
+    assert member.adapter.web._fetch_zone == "fetch-zone"
+    assert isinstance(member.adapter.web._http, HttpExecutor)
+    assert member.adapter.web._http._client is clients[0]
     assert "BRIGHT_CREDENTIAL_SENTINEL" not in repr(runtime)
 
     logged = stream.getvalue()
@@ -924,7 +924,10 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
     for provider in (*runtime.academic_search_providers, runtime.oa_resolver):
         member = only_member(provider)
         assert member.rate is not None and member.rate.next_available_in_seconds() == 0
-        assert member.adapter._executor._rate_gate is member.rate
+        adapter = (
+            member.adapter.resolve if provider is runtime.oa_resolver else member.adapter.academic
+        )
+        assert adapter._executor._rate_gate is member.rate
     assert only_member(runtime.academic_search_providers[0]).capacity is None
     assert configured_capacity(runtime.academic_search_providers[-1]).limit == 4
     assert "tester@example.test" not in repr(runtime)
@@ -1492,7 +1495,7 @@ async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_
                 ("first-fixture", "second-fixture"),
                 strict=True,
             ):
-                adapter = member.adapter
+                adapter = member.adapter.web
                 assert isinstance(adapter, adapter_type)
                 assert adapter._api_url == origin
                 assert adapter._secret.reveal() == key

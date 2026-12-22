@@ -13,6 +13,7 @@ from agent_search_gateway.models import RetryPolicy, SearchEntry
 from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
+from agent_search_gateway.providers.contracts import NativeAdapters
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from agent_search_gateway.providers.search_inputs import SearchInputs
@@ -34,7 +35,7 @@ _GRAPH_TRANSFORMERS = "(ti:graph OR abs:graph) AND (ti:transformers OR abs:trans
 def _registered_arxiv(adapter: ArxivProvider) -> PooledAcademicProvider:
     registration = build_default_academic_registry().require("arxiv")
     return PooledAcademicProvider(
-        CredentialPool("academic", "arxiv", [CredentialMember(adapter)]),
+        CredentialPool("academic", "arxiv", [CredentialMember(NativeAdapters(academic=adapter))]),
         policies=registration.operation_policies,
         bind_search=registration.bind_search,
     )
@@ -495,7 +496,11 @@ async def test_arxiv_private_parser_error_does_not_retain_reflected_detail(poole
     with pytest.raises(ProtocolFailure) as caught:
         if pooled:
             source = PooledAcademicProvider(
-                CredentialPool("academic", "arxiv", [CredentialMember(adapter, CapacityGate(1))]),
+                CredentialPool(
+                    "academic",
+                    "arxiv",
+                    [CredentialMember(NativeAdapters(academic=adapter), CapacityGate(1))],
+                ),
                 policies={"search": adapter.search_policy},
                 extra_body={"search": fields},
             )

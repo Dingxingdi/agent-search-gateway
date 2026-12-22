@@ -224,7 +224,7 @@ async def test_new_web_provider_shares_adapter_and_closes_client_once(
         [search] = runtime.web_search_providers
         [fetch] = runtime.web_fetch_providers
         assert search is cast(object, fetch)
-        assert isinstance(only_member(search).adapter, _ADAPTERS[name])
+        assert isinstance(only_member(search).adapter.web, _ADAPTERS[name])
         assert configured_capacity(runtime.web_search_providers[0]).limit == 7
         assert len(client_factory.clients) == 3
         assert not any(client.close_calls for client in client_factory.clients)
@@ -522,11 +522,11 @@ async def test_new_web_provider_builds_with_shared_rate_fields(
         [search] = runtime.web_search_providers
         [fetch] = runtime.web_fetch_providers
         assert search is cast(object, fetch)
-        assert isinstance(only_member(search).adapter, _ADAPTERS[name])
+        assert isinstance(only_member(search).adapter.web, _ADAPTERS[name])
         assert configured_capacity(runtime.web_search_providers[0]).limit == 7
         gate = only_member(search).rate
         assert gate is not None
-        assert only_member(search).adapter._http._rate_gate is gate
+        assert only_member(search).adapter.web._http._rate_gate is gate
     finally:
         await runtime.aclose()
 
@@ -562,7 +562,7 @@ async def test_baiduqianfan_runtime_owns_one_executor_and_gate(
         [search] = runtime.web_search_providers
         assert search.name == "baiduqianfan"
         assert runtime.web_fetch_providers == ()
-        executor = only_member(search).adapter._http
+        executor = only_member(search).adapter.web._http
         gate = only_member(search).rate
         assert gate is not None
         assert executor._rate_gate is gate
@@ -701,10 +701,10 @@ async def test_apify_members_share_search_and_fetch(
             for member, limit in ((first, 1), (second, 2)):
                 assert member.capacity is not None and member.capacity.limit == limit
                 assert member.rate is not None
-                assert isinstance(member.adapter, ApifyAdapter)
-                assert isinstance(member.adapter._http, HttpExecutor)
-                assert member.adapter._http._rate_gate is member.rate
-                assert member.adapter._http._client in client_factory.clients
+                assert isinstance(member.adapter.web, ApifyAdapter)
+                assert isinstance(member.adapter.web._http, HttpExecutor)
+                assert member.adapter.web._http._rate_gate is member.rate
+                assert member.adapter.web._http._client in client_factory.clients
         if enable_search and enable_fetch:
             assert searches[-1] is cast(object, fetches[0])
         actions = ["search", "fetch", "fetch", "search"]
@@ -794,18 +794,18 @@ async def test_deepseek_members_share_search_and_fetch(
             first, second = facade._pool._members
             assert first.capacity is not second.capacity
             assert first.rate is not second.rate
-            assert isinstance(first.adapter, DeepSeekAdapter)
-            assert isinstance(second.adapter, DeepSeekAdapter)
-            assert isinstance(first.adapter._http, HttpExecutor)
-            assert isinstance(second.adapter._http, HttpExecutor)
-            assert first.adapter._http is not second.adapter._http
-            assert first.adapter._http._client is not second.adapter._http._client
+            assert isinstance(first.adapter.web, DeepSeekAdapter)
+            assert isinstance(second.adapter.web, DeepSeekAdapter)
+            assert isinstance(first.adapter.web._http, HttpExecutor)
+            assert isinstance(second.adapter.web._http, HttpExecutor)
+            assert first.adapter.web._http is not second.adapter.web._http
+            assert first.adapter.web._http._client is not second.adapter.web._http._client
             for member, api_url, value, limit in zip(
                 (first, second), endpoints, values, (1, 2), strict=True
             ):
                 assert member.capacity is not None and member.capacity.limit == limit
                 assert member.rate is not None
-                adapter = member.adapter
+                adapter = member.adapter.web
                 assert isinstance(adapter, DeepSeekAdapter)
                 assert adapter.name == "deepseek"
                 assert adapter._api_url == api_url
@@ -885,7 +885,7 @@ async def test_rest_web_members_share_each_facade_and_respect_fetch_order(
             assert second.capacity is not None and second.capacity.limit == 2
             assert second.rate is not None
             for member, prefix in ((first, "first"), (second, "next")):
-                adapter = member.adapter
+                adapter = member.adapter.web
                 assert isinstance(adapter, (NimbleAdapter, ContextDevAdapter, ValyuAdapter))
                 assert adapter._api_url == f"https://{prefix}-{provider.name}.test"
                 assert isinstance(adapter._http, HttpExecutor)
@@ -916,7 +916,7 @@ async def test_langsearch_runtime_injects_the_member_executor_and_rate_gate(
         assert search.name == "langsearch"
         assert runtime.web_fetch_providers == ()
         member = only_member(search)
-        adapter = member.adapter
+        adapter = member.adapter.web
         assert isinstance(adapter, LangSearchAdapter)
         assert adapter._api_url == endpoint
         assert adapter._secret.reveal() == "x"
@@ -1024,7 +1024,7 @@ async def test_youcom_mcp_runtime_builds_without_secret(
         http_client_factory=client_factory,
     )
     try:
-        assert isinstance(only_member(runtime.web_search_providers[0]).adapter, YouComAdapter)
+        assert isinstance(only_member(runtime.web_search_providers[0]).adapter.web, YouComAdapter)
         assert len(client_factory.clients) == 3
         assert requests == []
         assert await runtime.web_search_providers[0].search("runtime query") == []
@@ -1054,10 +1054,10 @@ async def test_youcom_mcp_runtime_shares_adapter_executor_and_rate_gate(
         [search] = runtime.web_search_providers
         [fetch] = runtime.web_fetch_providers
         assert search is cast(object, fetch)
-        assert isinstance(only_member(search).adapter, YouComAdapter)
-        assert only_member(search).adapter._secret is None
-        executor = only_member(search).adapter._http
-        assert only_member(search).adapter._http is executor
+        assert isinstance(only_member(search).adapter.web, YouComAdapter)
+        assert only_member(search).adapter.web._secret is None
+        executor = only_member(search).adapter.web._http
+        assert only_member(search).adapter.web._http is executor
         assert len(client_factory.clients) == 3
         assert configured_capacity(runtime.web_search_providers[0]).limit == 7
         gate = only_member(search).rate

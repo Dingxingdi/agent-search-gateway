@@ -32,10 +32,10 @@ from agent_search_gateway.providers.contracts import (
     AcademicSearchProvider,
     KeywordSearchHit,
     KeywordSearchProvider,
+    NativeAdapters,
     ProviderCapabilities,
     URLFetchCandidate,
     URLFetchProvider,
-    WebAdapter,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
@@ -349,7 +349,7 @@ async def test_brightdata_options_cannot_enter_embedded_google_url(
         return httpx.Response(200, json={"organic": [{"link": "https://example.com/a"}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        members: list[CredentialMember[WebAdapter]] = []
+        members: list[CredentialMember[NativeAdapters]] = []
         for name in ("first", "second"):
             rate = RateGate(
                 ResolvedRatePolicy(min_interval_seconds=1), monotonic=clock.monotonic, sleep=advance
@@ -366,7 +366,7 @@ async def test_brightdata_options_cannot_enter_embedded_google_url(
                 http_executor=executor,
             )
             assert isinstance(adapter, KeywordSearchProvider)
-            members.append(CredentialMember(adapter, CapacityGate(1), rate))
+            members.append(CredentialMember(NativeAdapters(web=adapter), CapacityGate(1), rate))
         gateway = PooledWebProvider(
             CredentialPool("web", "brightdata", members),
             policies=registration.operation_policies,
@@ -560,7 +560,11 @@ async def test_private_academic_parser_failure(provider: str, pooled: bool) -> N
     with pytest.raises(ProtocolFailure) as caught:
         if pooled:
             source = PooledAcademicProvider(
-                CredentialPool("academic", provider, [CredentialMember(adapter, CapacityGate(1))]),
+                CredentialPool(
+                    "academic",
+                    provider,
+                    [CredentialMember(NativeAdapters(academic=adapter), CapacityGate(1))],
+                ),
                 policies=registration.operation_policies,
                 extra_body={"search": fields},
             )
@@ -620,7 +624,9 @@ def test_private_query_size_includes_encoded_target(provider: str, operation: st
         academic = build_default_academic_registry().require(provider)
         paper = _academic_adapter(academic, http, CASES["academic", provider, operation])
         gateway = PooledAcademicProvider(
-            CredentialPool("academic", provider, [CredentialMember(paper)]),
+            CredentialPool(
+                "academic", provider, [CredentialMember(NativeAdapters(academic=paper))]
+            ),
             policies=academic.operation_policies,
         )
     else:
@@ -628,7 +634,7 @@ def test_private_query_size_includes_encoded_target(provider: str, operation: st
         adapter = _web_adapter(web, http, CASES["web", provider, operation])
         assert isinstance(adapter, KeywordSearchProvider | URLFetchProvider)
         gateway = PooledWebProvider(
-            CredentialPool("web", provider, [CredentialMember(adapter)]),
+            CredentialPool("web", provider, [CredentialMember(NativeAdapters(web=adapter))]),
             policies=web.operation_policies,
         )
     # This scalar fits on its own. Encoding the target adds at least 240 bytes.
@@ -761,7 +767,11 @@ async def test_decodo_private_native_fetch_error_retains_classification(
         with wire_decode_counts(response) as counts, pytest.raises(ExecutionFailure) as caught:
             if pooled:
                 gateway = PooledWebProvider(
-                    CredentialPool("web", "decodo", [CredentialMember(adapter, CapacityGate(1))]),
+                    CredentialPool(
+                        "web",
+                        "decodo",
+                        [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                    ),
                     policies=registration.operation_policies,
                     extra_body={"fetch": fields},
                 )
@@ -798,7 +808,11 @@ async def test_private_jina_fetch_retains_json_looking_text(
         with wire_decode_counts(response) as counts:
             if pooled:
                 gateway = PooledWebProvider(
-                    CredentialPool("web", "jina", [CredentialMember(adapter, CapacityGate(1))]),
+                    CredentialPool(
+                        "web",
+                        "jina",
+                        [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                    ),
                     policies=registration.operation_policies,
                     extra_body={"fetch": case.configured.fields},
                 )
@@ -888,7 +902,11 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
     with pytest.raises(ExecutionFailure) as caught:
         if pooled:
             gateway = PooledWebProvider(
-                CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+                CredentialPool(
+                    "web",
+                    provider,
+                    [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                ),
                 policies=registration.operation_policies,
                 extra_body={operation: {**case.required_defaults, **fields}},
             )
@@ -1129,7 +1147,9 @@ async def test_private_fetch_has_no_reflected_url_cause(
     assert isinstance(adapter, URLFetchProvider)
     if pooled:
         adapter = PooledWebProvider(
-            CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+            CredentialPool(
+                "web", provider, [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
+            ),
             policies=registration.operation_policies,
         )
     with pytest.raises(ExecutionFailure, match="result URL is invalid") as caught:
@@ -1177,7 +1197,11 @@ async def test_concurrent_web_fetch_preserves_nested_options(configured: dict[st
         )
         assert isinstance(adapter, URLFetchProvider)
         gateway = PooledWebProvider(
-            CredentialPool("web", "context_dev", [CredentialMember(adapter, CapacityGate(2))]),
+            CredentialPool(
+                "web",
+                "context_dev",
+                [CredentialMember(NativeAdapters(web=adapter), CapacityGate(2))],
+            ),
             policies=registration.operation_policies,
             extra_body={"fetch": configured},
         )
@@ -1229,7 +1253,9 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
     )
     assert isinstance(adapter, KeywordSearchProvider)
     gateway = PooledWebProvider(
-        CredentialPool("web", "valyu", [CredentialMember(adapter, CapacityGate(1))]),
+        CredentialPool(
+            "web", "valyu", [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
+        ),
         policies=web.operation_policies,
         extra_body={"search": search.configured.fields, "fetch": fetch.configured.fields},
     )
@@ -1237,7 +1263,12 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
         CredentialPool(
             "academic",
             "valyu",
-            [CredentialMember(_academic_adapter(academic, http, paper), CapacityGate(1))],
+            [
+                CredentialMember(
+                    NativeAdapters(academic=_academic_adapter(academic, http, paper)),
+                    CapacityGate(1),
+                )
+            ],
         ),
         policies=academic.operation_policies,
         extra_body={"search": paper.configured.fields},
@@ -1350,7 +1381,9 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
     adapter = _web_adapter(registration, http, CASES["web", provider, "search"])
     assert isinstance(adapter, KeywordSearchProvider)
     gateway = PooledWebProvider(
-        CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+        CredentialPool(
+            "web", provider, [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
+        ),
         policies=registration.operation_policies,
     )
     invalid: list[dict[str, object]] = [
@@ -1421,7 +1454,11 @@ async def test_private_branch_failures_keep_only_safe_diagnostics(
         assert isinstance(adapter, KeywordSearchProvider)
         if pooled:
             gateway = PooledWebProvider(
-                CredentialPool("web", provider, [CredentialMember(adapter, CapacityGate(1))]),
+                CredentialPool(
+                    "web",
+                    provider,
+                    [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                ),
                 policies=registration.operation_policies,
                 extra_body={"search": fields},
             )

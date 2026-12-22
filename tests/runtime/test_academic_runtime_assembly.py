@@ -347,9 +347,9 @@ async def test_valyu_categories_select_independent_members(
                 assert w.capacity is not a.capacity
                 assert w.rate.next_available_in_seconds() > 0
                 assert a.rate.next_available_in_seconds() == 0
-                assert isinstance(a.adapter, ValyuProvider)
-                assert isinstance(a.adapter._executor, HttpExecutor)
-                assert a.adapter._executor._rate_gate is a.rate
+                assert isinstance(a.adapter.academic, ValyuProvider)
+                assert isinstance(a.adapter.academic._executor, HttpExecutor)
+                assert a.adapter.academic._executor._rate_gate is a.rate
                 reservation = await fetch.try_reserve_fetch()
                 assert reservation is not None
                 try:
@@ -822,7 +822,8 @@ async def test_oa_cache_bypasses_selection_and_rate_budget(
         resolver = runtime.oa_resolver
         assert resolver is not None
         member = only_member(resolver)
-        assert member.rate is not None and member.adapter._executor._rate_gate is member.rate
+        assert member.rate is not None
+        assert member.adapter.resolve._executor._rate_gate is member.rate
         async with asyncio.timeout(3):
             assert await resolver.resolve("10.1234/cached") is None
             assert member.rate.next_available_in_seconds() == period

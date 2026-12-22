@@ -10,7 +10,11 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailur
 from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import KeywordSearchHit, KeywordSearchProvider
+from agent_search_gateway.providers.contracts import (
+    KeywordSearchHit,
+    KeywordSearchProvider,
+    NativeAdapters,
+)
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.result_writer import ResultWriter
@@ -33,7 +37,9 @@ def _build(
     )
     gates = {p.name: CapacityGate(1) for p in providers}
     pooled = [
-        PooledWebProvider(CredentialPool("web", p.name, [CredentialMember(p, gates[p.name])]))
+        PooledWebProvider(
+            CredentialPool("web", p.name, [CredentialMember(NativeAdapters(web=p), gates[p.name])])
+        )
         for p in providers
     ]
     orchestrator = SearchOrchestrator(

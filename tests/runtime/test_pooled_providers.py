@@ -45,12 +45,12 @@ from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
     KeywordSearchProvider,
     LLMClient,
+    NativeAdapters,
     OAResolver,
     PaperSearchHit,
     PreparedLLMClient,
     ReservableLLMClient,
     URLFetchCandidate,
-    WebAdapter,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
@@ -110,12 +110,14 @@ async def test_web_search_and_fetch_share_one_pool(limit: str) -> None:
             return URLFetchCandidate(self.account)
 
     first, second = Web("A"), Web("B")
-    pool = CredentialPool[WebAdapter](
+    pool = CredentialPool[NativeAdapters](
         "web",
         "web",
         [
-            CredentialMember(first, CapacityGate(1) if limit == "capacity" else None, rate),
-            CredentialMember(second),
+            CredentialMember(
+                NativeAdapters(web=first), CapacityGate(1) if limit == "capacity" else None, rate
+            ),
+            CredentialMember(NativeAdapters(web=second)),
         ],
         strategy="fill_first",
     )
@@ -147,8 +149,13 @@ async def test_web_fetch_consumes_first_reservation_and_budget() -> None:
             return URLFetchCandidate(self.account)
 
     gate = CapacityGate(1)
-    pool = CredentialPool[WebAdapter](
-        "web", "web", [CredentialMember(Fetcher("A"), gate, rate), CredentialMember(Fetcher("B"))]
+    pool = CredentialPool[NativeAdapters](
+        "web",
+        "web",
+        [
+            CredentialMember(NativeAdapters(web=Fetcher("A")), gate, rate),
+            CredentialMember(NativeAdapters(web=Fetcher("B"))),
+        ],
     )
     provider = PooledWebProvider(pool)
     await provider.wait_fetch_available(budget)
@@ -279,9 +286,6 @@ async def test_typed_facades_preserve_success_and_failure_contracts(
     code = ErrorCode.LLM_STAGE_FAILED if kind == "llm" else ErrorCode.ALL_PROVIDERS_FAILED
     failures = [ExecutionFailure(code, message) for message in ("first", "last")]
     physical = [create_autospec(contract, instance=True) for _ in range(2)]
-    pool = CredentialPool(
-        kind, "logical", [CredentialMember(member) for member in physical], error_code=code
-    )
     prepared = PreparedInput(b"{}", 2, False)
     prepare = Mock(return_value=prepared)
     args = (LLMInvocation("logical", "model"), ()) if kind == "llm" else ("query",)
@@ -293,9 +297,18 @@ async def test_typed_facades_preserve_success_and_failure_contracts(
         if outcome == "failure" or (outcome == "fallback" and index == 0):
             call.side_effect = failures[index]
     if kind == "llm":
-        provider = PooledLLMClient(pool, prepare)
+        llm_pool = CredentialPool[PreparedLLMClient](
+            kind, "logical", [CredentialMember(member) for member in physical], error_code=code
+        )
+        provider = PooledLLMClient(llm_pool, prepare)
         assert isinstance(provider, LLMClient)
     else:
+        adapters = [
+            NativeAdapters(**{"resolve" if kind == "oa" else kind: member}) for member in physical
+        ]
+        pool = CredentialPool(
+            kind, "logical", [CredentialMember(member) for member in adapters], error_code=code
+        )
         provider = {
             "web": PooledWebProvider,
             "academic": PooledAcademicProvider,
@@ -386,7 +399,7 @@ async def test_apify_pool_fallback(
         return httpx.Response(200, json={"results": [{"url": _APIFY_PAGE}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        members: list[CredentialMember[WebAdapter]] = []
+        members: list[CredentialMember[NativeAdapters]] = []
         for host in hosts:
             executor = HttpExecutor(
                 http, RetryPolicy(2, 0, 0, 1), provider_name="apify", rate_gate=rates[host]
@@ -398,7 +411,9 @@ async def test_apify_pool_fallback(
                 secret=SecretValue(f"fixture-{host}"),
                 http_executor=executor,
             )
-            members.append(CredentialMember(adapter, capacities[host], rates[host]))
+            members.append(
+                CredentialMember(NativeAdapters(web=adapter), capacities[host], rates[host])
+            )
         pool = CredentialPool("web", "apify", members, strategy="fill_first")
         provider = PooledWebProvider(pool)
         if stage == "search":
@@ -427,7 +442,7 @@ def _deepseek_pool(
     capacities: Mapping[str, CapacityGate],
     rates: Mapping[str, RateGate],
 ) -> PooledWebProvider:
-    members: list[CredentialMember[WebAdapter]] = []
+    members: list[CredentialMember[NativeAdapters]] = []
     for host in capacities:
         executor = HttpExecutor(
             http, RetryPolicy(2, 0, 0, 1), provider_name="deepseek", rate_gate=rates[host]
@@ -438,7 +453,7 @@ def _deepseek_pool(
             secret=SecretValue(f"fixture-{host}"),
             http_executor=executor,
         )
-        members.append(CredentialMember(adapter, capacities[host], rates[host]))
+        members.append(CredentialMember(NativeAdapters(web=adapter), capacities[host], rates[host]))
     return PooledWebProvider(CredentialPool("web", "deepseek", members, strategy="fill_first"))
 
 
@@ -741,18 +756,20 @@ async def test_langsearch_pool_falls_back_only_after_member_failure(
 
     retry = RetryPolicy(2, 0.01, 0.02, 1.0)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        members: list[CredentialMember[WebAdapter]] = [
+        members: list[CredentialMember[NativeAdapters]] = [
             CredentialMember(
-                LangSearchAdapter(
-                    name="langsearch",
-                    api_url=f"https://{host}",
-                    secret=SecretValue("fixture"),
-                    http_executor=HttpExecutor(http, retry, provider_name="langsearch"),
+                NativeAdapters(
+                    web=LangSearchAdapter(
+                        name="langsearch",
+                        api_url=f"https://{host}",
+                        secret=SecretValue("fixture"),
+                        http_executor=HttpExecutor(http, retry, provider_name="langsearch"),
+                    )
                 )
             )
             for host in ("a.test", "b.test")
         ]
-        pool = CredentialPool[WebAdapter]("web", "langsearch", members, strategy="fill_first")
+        pool = CredentialPool[NativeAdapters]("web", "langsearch", members, strategy="fill_first")
         assert await PooledWebProvider(pool).search("fixture query") == expected_hits
     assert hosts == expected_hosts
 
@@ -797,7 +814,7 @@ async def test_valyu_member_fallback_and_physical_retry(
         return httpx.Response(200, json={"success": True, "results": [valid]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        members: list[CredentialMember[WebAdapter]] = []
+        members: list[CredentialMember[NativeAdapters]] = []
         for host, gate in zip(("first.test", "second.test"), gates, strict=True):
             executor = HttpExecutor(
                 client, RetryPolicy(2, 0.01, 0.02, 1.0), provider_name="valyu", rate_gate=gate
@@ -808,7 +825,7 @@ async def test_valyu_member_fallback_and_physical_retry(
                 secret=SecretValue("fixture"),
                 http_executor=executor,
             )
-            members.append(CredentialMember(adapter, rate=gate))
+            members.append(CredentialMember(NativeAdapters(web=adapter), rate=gate))
         pool = CredentialPool("web", "valyu", members, strategy="fill_first")
         hits = await PooledWebProvider(pool).search("topic")
         assert hits == [KeywordSearchHit(valid["url"], title="Article")] * count

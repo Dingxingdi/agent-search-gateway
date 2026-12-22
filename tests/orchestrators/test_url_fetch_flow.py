@@ -26,8 +26,8 @@ from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.contracts import (
     ChatMessage,
     LLMClient,
+    NativeAdapters,
     URLFetchCandidate,
-    WebAdapter,
 )
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
@@ -1123,7 +1123,7 @@ class _PaperFlow:
     def build(
         self, *, alpha_only: bool = False, epochal_first: bool = False, keys: int = 1
     ) -> FetchOrchestrator:
-        members: list[CredentialMember[WebAdapter]] = []
+        members: list[CredentialMember[NativeAdapters]] = []
         for index in range(keys):
             adapter = AlphaXivFetchAdapter(
                 name="alphaxiv",
@@ -1133,7 +1133,11 @@ class _PaperFlow:
                     self.http, RetryPolicy(2, 0, 0, 5), provider_name="alphaxiv"
                 ),
             )
-            members.append(CredentialMember(adapter, self.gate if not index else CapacityGate(1)))
+            members.append(
+                CredentialMember(
+                    NativeAdapters(web=adapter), self.gate if not index else CapacityGate(1)
+                )
+            )
         alpha = PooledWebProvider(
             CredentialPool("web", "alphaxiv", members),
             policies={"fetch": AlphaXivFetchAdapter.fetch_policy},

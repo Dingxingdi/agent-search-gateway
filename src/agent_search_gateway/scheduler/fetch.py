@@ -13,7 +13,7 @@ from ..llm.stages import LLMStages, cheap_check
 from ..models import FetchOutcome
 from ..observability import elapsed_ms, log_event, target_url_for_log
 from ..provider_options import OptionsMap, PreparedOptions, prepare_selected_options
-from ..providers.contracts import ReservableFetchProvider, URLFetchCandidate, WebAdapter
+from ..providers.contracts import NativeAdapters, ReservableFetchProvider, URLFetchCandidate
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..providers.http import seconds_to_ms
 from ..rate_limit import SelectionBudget
@@ -110,7 +110,7 @@ class FetchScheduler:
 
     async def _select_available_provider(
         self, remaining: list[_Candidate], failures: list[ExecutionFailure]
-    ) -> tuple[_Candidate, CredentialReservation[WebAdapter]] | None:
+    ) -> tuple[_Candidate, CredentialReservation[NativeAdapters]] | None:
         while remaining:
             for candidate in remaining:
                 first = await candidate.provider.try_reserve_fetch()
@@ -181,7 +181,7 @@ class FetchScheduler:
     async def _attempt(
         self,
         selected: _Candidate,
-        first: CredentialReservation[WebAdapter],
+        first: CredentialReservation[NativeAdapters],
         url: NormalizedURL,
         effective_options: PreparedOptions | None,
     ) -> FetchOutcome:

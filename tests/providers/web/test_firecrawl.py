@@ -18,7 +18,11 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.provider_options import prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate, WebAdapter
+from agent_search_gateway.providers.contracts import (
+    KeywordSearchHit,
+    NativeAdapters,
+    URLFetchCandidate,
+)
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.pooled import PooledWebProvider
@@ -240,7 +244,9 @@ async def test_firecrawl_private_failure_hides_reflected_fields(
         native: dict[str, object] = {"future": marker}
         provider: FirecrawlAdapter | PooledWebProvider = adapter
         if pooled:
-            pool = CredentialPool[WebAdapter]("web", "firecrawl", [CredentialMember(adapter)])
+            pool = CredentialPool[NativeAdapters](
+                "web", "firecrawl", [CredentialMember(NativeAdapters(web=adapter))]
+            )
             provider = PooledWebProvider(pool, policies=policies, extra_body={stage: native})
         options = None if pooled else prepare_options(policies[stage], {}, native)
         with pytest.raises(ExecutionFailure) as caught:

@@ -11,7 +11,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.observability import DiagnosticText
 from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
-from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
+from agent_search_gateway.providers.contracts import ChatMessage, NativeAdapters, URLFetchCandidate
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.request_ids import bind_request_id
@@ -652,8 +652,8 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
             "web",
             "a",
             [
-                CredentialMember(first, CapacityGate(1)),
-                CredentialMember(second, CapacityGate(1)),
+                CredentialMember(NativeAdapters(web=first), CapacityGate(1)),
+                CredentialMember(NativeAdapters(web=second), CapacityGate(1)),
             ],
         ),
         policies={"fetch": OperationPolicy()},
@@ -690,7 +690,7 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
     if first_result == "accepted":
         next_reservation = await pool.try_reserve_fetch()
         assert next_reservation is not None
-        assert next_reservation.member.adapter is second
+        assert next_reservation.member.adapter.web is second
         await next_reservation.release()
         assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
         assert first.options_calls[-1] == PreparedOptions({"nested": {"bound": 1}}, private=True)

@@ -10,7 +10,7 @@ from agent_search_gateway.credential_pool import CredentialMember, CredentialPoo
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import OAResolution, SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import PaperSearchHit
+from agent_search_gateway.providers.contracts import NativeAdapters, PaperSearchHit
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
@@ -51,7 +51,9 @@ def _build(
     gates = {p.name: CapacityGate(1) for p in providers}
     pooled = [
         PooledAcademicProvider(
-            CredentialPool("academic", p.name, [CredentialMember(p, gates[p.name])])
+            CredentialPool(
+                "academic", p.name, [CredentialMember(NativeAdapters(academic=p), gates[p.name])]
+            )
         )
         for p in providers
     ]

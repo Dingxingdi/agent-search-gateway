@@ -206,7 +206,7 @@ class _Probe:
     def observe_adapter(self, runtime: Runtime, stack: ExitStack) -> None:
         """Observe the real member's return before the gateway processes or rejects it."""
         (provider,) = runtime.web_search_providers or runtime.web_fetch_providers
-        adapter = only_member(provider).adapter
+        adapter = only_member(provider).adapter.web
         if not isinstance(adapter, BrightDataAdapter):
             raise _Rejected("wrong_adapter")
         search, fetch = adapter.search, adapter.fetch

@@ -4,9 +4,9 @@ import asyncio
 import logging
 import os
 import ssl
-from collections.abc import Callable, Mapping
-from contextlib import suppress
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TypeVar, cast
 
@@ -14,7 +14,7 @@ import httpx
 
 from .academic.aggregator import PaperAggregator
 from .academic.cached_resolver import CachedOAResolver
-from .concurrency import ProviderQuotaManager, join_cleanup, make_capacity_gate
+from .concurrency import CapacityGate, ProviderQuotaManager, join_cleanup, make_capacity_gate
 from .config import (
     LLMProviderConfig,
     ResolvedAcademicProviderConfig,
@@ -33,18 +33,25 @@ from .orchestrators.fetch import FetchOrchestrator
 from .orchestrators.search import SearchOrchestrator
 from .orchestrators.search_plan import SearchKey
 from .paths import RuntimePaths
+from .provider_config import ResolvedProvider
 from .provider_options import prepare_options
 from .providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
-from .providers.academic.registry import AcademicProviderRegistry, OAResolverRegistry
+from .providers.academic.registry import (
+    AcademicProviderRegistration,
+    AcademicProviderRegistry,
+    OAResolverRegistration,
+    OAResolverRegistry,
+)
 from .providers.agent.antigravity_cli import run_antigravity
 from .providers.contracts import (
     AcademicSearchProvider,
     AgentTextRunner,
     KeywordSearchProvider,
     LLMClient,
+    NativeAdapters,
     OAResolver,
     OAResolverMember,
     PreparedLLMClient,
@@ -66,7 +73,8 @@ from .providers.pooled import (
     PooledWebProvider,
 )
 from .providers.registry import ProviderRegistry, WebProviderRegistration
-from .rate_limit import make_rate_gate
+from .quota import QuotaRef
+from .rate_limit import RateGate, make_rate_gate
 from .result_writer import ResultWriter
 from .scheduler.fetch import FetchScheduler
 from .scheduler.llm import FetchLLMScheduler
@@ -139,6 +147,16 @@ class _RuntimeResources:
         self._clients[id(client)] = client
         return client
 
+    @asynccontextmanager
+    async def close_on_error(self) -> AsyncIterator[None]:
+        """Finish cleanup before propagating the original startup failure."""
+        try:
+            yield
+        except BaseException:
+            with suppress(asyncio.CancelledError):
+                await self.aclose()
+            raise
+
     async def aclose(self) -> None:
         if self._closing is None or (self._closing.done() and self._clients):
             self._closing = asyncio.create_task(self._close_clients())
@@ -160,8 +178,24 @@ ProviderConfig = (
     | ResolvedAcademicProviderConfig
     | ResolvedOAResolverConfig
     | LLMProviderConfig
+    | ResolvedProvider
 )
 Adapter = TypeVar("Adapter")
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaState:
+    rate: RateGate
+    capacity: CapacityGate | None
+
+
+@dataclass
+class _HTTPViews:
+    web: dict[str, PooledWebProvider] = field(default_factory=dict)
+    fetch: dict[str, PooledWebProvider] = field(default_factory=dict)
+    academic: dict[str, PooledAcademicProvider] = field(default_factory=dict)
+    resolve: OAResolver | None = None
+    llm: dict[str, ReservableLLMClient] = field(default_factory=dict)
 
 
 @dataclass
@@ -170,6 +204,41 @@ class _HTTPAssembly:
     factory: HttpClientFactory
     direct_ssl_context: ssl.SSLContext | None
     retry: RetryPolicy
+
+    _quotas: dict[QuotaRef, QuotaState] = field(default_factory=dict, init=False, repr=False)
+
+    def _quota(self, credential: ResolvedCredential) -> QuotaState:
+        state = self._quotas.get(credential.quota_ref)
+        if state is None:
+            state = QuotaState(
+                make_rate_gate(credential.rate_policy),
+                make_capacity_gate(credential.max_concurrency, logger=logging.getLogger(__name__)),
+            )
+            self._quotas[credential.quota_ref] = state
+        return state
+
+    async def build_views(
+        self, providers: tuple[ResolvedProvider, ...], *, request_body_bytes: int
+    ) -> _HTTPViews:
+        async with self.resources.close_on_error():
+            views = _HTTPViews()
+            for provider in providers:
+                if not provider.active or provider.kind == "agent":
+                    continue
+                if provider.kind == "llm":
+                    views.llm[provider.name] = await self.build_llm(provider, request_body_bytes)
+                else:
+                    factories = _NativeFactories.from_provider(provider)
+                    pool, _ = await self.build_pool("native", provider, factories.create)
+                    factories.bind(provider, pool, views)
+            return views
+
+    async def build_llm(
+        self, provider: LLMProviderConfig | ResolvedProvider, request_body_bytes: int
+    ) -> PooledLLMClient:
+        create = _llm_adapter(provider, self.retry, request_body_bytes)
+        pool, first = await self.build_pool("llm", provider, create)
+        return PooledLLMClient(pool, first.prepare_request)
 
     async def build_pool(
         self,
@@ -182,10 +251,7 @@ class _HTTPAssembly:
         )
         members: list[CredentialMember[Adapter]] = []
         for credential in provider.credentials:
-            capacity = make_capacity_gate(
-                credential.max_concurrency, logger=logging.getLogger(__name__)
-            )
-            rate = make_rate_gate(credential.rate_policy)
+            state = self._quota(credential)
             client = self.resources.register(
                 _create_http_client(
                     self.factory,
@@ -198,11 +264,11 @@ class _HTTPAssembly:
                 client,
                 self.retry,
                 provider_name=provider.name,
-                rate_gate=rate,
+                rate_gate=state.rate,
                 rate_limit_error_code=error_code,
             )
             adapter = create_adapter(credential, executor)
-            members.append(CredentialMember(adapter, capacity, rate))
+            members.append(CredentialMember(adapter, state.capacity, state.rate))
             # Startup can be cancelled between physical allocations.
             await asyncio.sleep(0)
         if not members:
@@ -259,7 +325,7 @@ def _web_adapter(
         _vendor_adapter(
             registration.factory,
             f"web provider {registration.name}",
-            credential.options,
+            credential.options_for(registration),
             _RESERVED_WEB_ADAPTER_KWARGS,
             **kwargs,
         ),
@@ -267,7 +333,7 @@ def _web_adapter(
 
 
 def _llm_adapter(
-    provider: LLMProviderConfig, config: ResolvedConfig
+    provider: LLMProviderConfig | ResolvedProvider, retry: RetryPolicy, request_body_bytes: int
 ) -> Callable[[ResolvedCredential, HttpExecutor], PreparedLLMClient]:
     factories: dict[tuple[str, str], type[ProtocolLLMClient]] = {
         ("anthropic", "messages"): AnthropicMessagesClient,
@@ -275,6 +341,8 @@ def _llm_adapter(
         ("openai", "chat_completions"): OpenAIChatCompletionsClient,
         ("openai", "responses"): OpenAIResponsesClient,
     }
+    if provider.protocol is None or provider.api_endpoint is None:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Missing LLM protocol or endpoint")
     factory = factories.get((provider.protocol, provider.api_endpoint))
     if factory is None:
         raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported LLM protocol and endpoint")
@@ -290,15 +358,15 @@ def _llm_adapter(
             api_url=api_url,
             secret=credential.api_key,
             executor=executor,
-            request_body_bytes=config.input_limits.llm_request_body_bytes,
-            retry_policy=config.retry,
+            request_body_bytes=request_body_bytes,
+            retry_policy=retry,
         )
 
     return create
 
 
 def _academic_adapter(
-    factory: Callable[..., object],
+    registration: AcademicProviderRegistration | OAResolverRegistration,
     label: str,
     credential: ResolvedCredential,
     executor: HttpExecutor,
@@ -309,8 +377,94 @@ def _academic_adapter(
     if credential.contact_email is not None:
         kwargs["contact_email"] = credential.contact_email
     return _vendor_adapter(
-        factory, label, credential.options, _RESERVED_ACADEMIC_ADAPTER_KWARGS, **kwargs
+        registration.factory,
+        label,
+        credential.options_for(registration),
+        _RESERVED_ACADEMIC_ADAPTER_KWARGS,
+        **kwargs,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeFactories:
+    web: WebProviderRegistration | None = None
+    academic: AcademicProviderRegistration | None = None
+    resolve: OAResolverRegistration | None = None
+
+    @classmethod
+    def from_provider(cls, provider: ResolvedProvider) -> "_NativeFactories":
+        web = academic = resolve = None
+        for interface in provider.interfaces.values():
+            capability = interface.capability
+            registration = capability.registration if capability else None
+            if isinstance(registration, WebProviderRegistration):
+                web = registration
+            elif isinstance(registration, AcademicProviderRegistration):
+                academic = registration
+            elif isinstance(registration, OAResolverRegistration):
+                resolve = registration
+            else:
+                raise ConfigFailure(
+                    ErrorCode.CONFIG_ERROR, f"Missing registration for {provider.name}"
+                )
+        return cls(web, academic, resolve)
+
+    def create(self, credential: ResolvedCredential, executor: HttpExecutor) -> NativeAdapters:
+        web = _web_adapter(self.web, credential, executor) if self.web else None
+        academic = None
+        if self.academic:
+            academic = cast(
+                AcademicSearchProvider,
+                _academic_adapter(
+                    self.academic, f"academic provider {self.academic.name}", credential, executor
+                ),
+            )
+        resolver = None
+        if self.resolve:
+            resolver = cast(
+                OAResolverMember,
+                _academic_adapter(
+                    self.resolve, f"OA resolver {self.resolve.name}", credential, executor
+                ),
+            )
+        return NativeAdapters(web, academic, resolver)
+
+    def bind(
+        self, provider: ResolvedProvider, pool: CredentialPool[NativeAdapters], views: _HTTPViews
+    ) -> None:
+        interfaces = provider.interfaces
+        if self.web:
+            operations = {"search": interfaces.get("web"), "fetch": interfaces.get("fetch")}
+            facade = PooledWebProvider(
+                pool,
+                policies={
+                    op: item.policy for op, item in operations.items() if item and item.policy
+                },
+                extra_body={op: item.extra_body for op, item in operations.items() if item},
+                bind_search=self.web.bind_search,
+                supports_url=self.web.supports_url,
+                transport_kinds=provider.transport_kinds,
+            )
+            if "web" in interfaces:
+                views.web[provider.name] = facade
+            if "fetch" in interfaces:
+                views.fetch[provider.name] = facade
+        if self.academic:
+            search = interfaces["academic"]
+            views.academic[provider.name] = PooledAcademicProvider(
+                pool,
+                policies={"search": search.policy} if search.policy else {},
+                extra_body={"search": search.extra_body},
+                bind_search=self.academic.bind_search,
+            )
+        if self.resolve:
+            resolver = interfaces["resolve"]
+            options = (
+                prepare_options(resolver.policy, resolver.extra_body, {})
+                if resolver.policy
+                else None
+            )
+            views.resolve = CachedOAResolver(PooledOAResolver(pool, effective_options=options))
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -403,7 +557,7 @@ class Runtime:
         )
         resources = _RuntimeResources()
         assembly = _HTTPAssembly(resources, http_client_factory, direct_ssl_context, config.retry)
-        try:
+        async with resources.close_on_error():
             agent_runners = cls._build_agent_runners(config, quotas)
             web_search, web_fetch = await cls._build_web_providers(
                 enabled_web, provider_registry, config.web.fetch_order, assembly
@@ -499,11 +653,6 @@ class Runtime:
                 oa_resolver=config.oa_resolver.name if config.oa_resolver is not None else "-",
             )
             return runtime
-        except BaseException:
-            # Finish cleanup before propagating the original startup exception.
-            with suppress(asyncio.CancelledError):
-                await resources.aclose()
-            raise
 
     @staticmethod
     async def _build_web_providers(
@@ -521,8 +670,9 @@ class Runtime:
                     ErrorCode.CONFIG_ERROR, f"Invalid enabled web provider: {provider.name}"
                 )
 
-            create = partial(_web_adapter, registration)
-            pool, _ = await assembly.build_pool("web", provider, create)
+            pool, _ = await assembly.build_pool(
+                "web", provider, _NativeFactories(web=registration).create
+            )
             facade = PooledWebProvider(
                 pool,
                 policies=bind_endpoint_queries(registration, provider.credentials),
@@ -551,13 +701,8 @@ class Runtime:
                 raise ConfigFailure(
                     ErrorCode.CONFIG_ERROR, f"Invalid enabled academic provider: {provider.name}"
                 )
-            create = partial(
-                _academic_adapter, registration.factory, f"academic provider {provider.name}"
-            )
             pool, _ = await assembly.build_pool(
-                "academic",
-                provider,
-                cast(Callable[[ResolvedCredential, HttpExecutor], AcademicSearchProvider], create),
+                "academic", provider, _NativeFactories(academic=registration).create
             )
             search.append(
                 PooledAcademicProvider(
@@ -582,11 +727,8 @@ class Runtime:
             raise ConfigFailure(
                 ErrorCode.CONFIG_ERROR, f"Invalid enabled OA resolver: {provider.name}"
             )
-        create = partial(_academic_adapter, registration.factory, f"OA resolver {provider.name}")
         pool, _ = await assembly.build_pool(
-            "oa",
-            provider,
-            cast(Callable[[ResolvedCredential, HttpExecutor], OAResolverMember], create),
+            "oa", provider, _NativeFactories(resolve=registration).create
         )
         policy = bind_endpoint_queries(registration, provider.credentials).get("resolve")
         options = (
@@ -631,10 +773,9 @@ class Runtime:
     ) -> dict[str, ReservableLLMClient]:
         clients: dict[str, ReservableLLMClient] = {}
         for provider in config.llm.providers:
-            create = _llm_adapter(provider, config)
-            pool, first = await assembly.build_pool("llm", provider, create)
-            # All physical clients use the alias protocol and input budget.
-            clients[provider.name] = PooledLLMClient(pool, first.prepare_request)
+            clients[provider.name] = await assembly.build_llm(
+                provider, config.input_limits.llm_request_body_bytes
+            )
         return clients
 
     async def aclose(self) -> None:

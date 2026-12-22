@@ -20,8 +20,8 @@ from agent_search_gateway.provider_options import (
 from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
     KeywordSearchProvider,
+    NativeAdapters,
     ProviderCapabilities,
-    WebAdapter,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
@@ -77,8 +77,10 @@ async def test_registration_binds_effective_settings_once_without_reserving() ->
         operation_policies={"search": policy},
         bind_search=binder,
     )
-    pool = CredentialPool[WebAdapter](
-        "web", registration.name, [CredentialMember(Member(i)) for i in range(2)]
+    pool = CredentialPool[NativeAdapters](
+        "web",
+        registration.name,
+        [CredentialMember(NativeAdapters(web=Member(i))) for i in range(2)],
     )
     provider = PooledWebProvider(
         pool,
@@ -104,7 +106,7 @@ async def test_registration_binds_effective_settings_once_without_reserving() ->
 def _linkup_provider(defaults: dict[str, object]) -> PooledWebProvider:
     registration = build_default_registry().require("linkup")
     return PooledWebProvider(
-        CredentialPool[WebAdapter]("web", "linkup", []),
+        CredentialPool[NativeAdapters]("web", "linkup", []),
         policies=registration.operation_policies,
         extra_body={"search": defaults},
         bind_search=registration.bind_search,
@@ -174,8 +176,8 @@ def test_preflight_validates_final_binding_on_all_members() -> None:
             if self.index == 1:
                 raise OptionError("invalid target")
 
-    pool = CredentialPool[WebAdapter](
-        "web", "custom", [CredentialMember(Member(i)) for i in range(2)]
+    pool = CredentialPool[NativeAdapters](
+        "web", "custom", [CredentialMember(NativeAdapters(web=Member(i))) for i in range(2)]
     )
     provider = PooledWebProvider(pool, policies={"search": OperationPolicy(query_paths=((),))})
     with pytest.raises(OptionError, match="invalid target"):
@@ -187,7 +189,7 @@ def test_preflight_validates_final_binding_on_all_members() -> None:
 
 
 def test_native_entries_validate_before_skipping_incompatible_inputs() -> None:
-    pool = CredentialPool[WebAdapter]("web", "custom", [])
+    pool = CredentialPool[NativeAdapters]("web", "custom", [])
     policy = OperationPolicy(protected=(("q",),))
     provider = PooledWebProvider(pool, policies={"search": policy}, bind_search=lambda *_: None)
     question = SearchInputs(None, "question?")
@@ -230,7 +232,9 @@ async def test_parallel_uses_one_expression_and_distinct_objective() -> None:
         )
         assert isinstance(adapter, ParallelAdapter)
         provider = PooledWebProvider(
-            CredentialPool[WebAdapter]("web", "parallel", [CredentialMember(adapter)]),
+            CredentialPool[NativeAdapters](
+                "web", "parallel", [CredentialMember(NativeAdapters(web=adapter))]
+            ),
             policies=registration.operation_policies,
             bind_search=registration.bind_search,
         )
@@ -309,7 +313,9 @@ def test_derived_overflow_cannot_hide_another_members_option_error() -> None:
             raise AssertionError("preflight must not dispatch")
 
     provider = PooledWebProvider(
-        CredentialPool[WebAdapter]("web", "test", [CredentialMember(Member(i)) for i in range(2)]),
+        CredentialPool[NativeAdapters](
+            "web", "test", [CredentialMember(NativeAdapters(web=Member(i))) for i in range(2)]
+        ),
         policies=registration.operation_policies,
         bind_search=registration.bind_search,
     )
@@ -332,7 +338,7 @@ async def test_tinyfish_omits_only_the_derived_purpose_that_overflows_one_member
     endpoints = ["https://a.test/search?tenant=a", second]
     registration = build_default_registry().require("tinyfish")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        members: list[CredentialMember[WebAdapter]] = []
+        members: list[CredentialMember[NativeAdapters]] = []
         for url in endpoints:
             adapter = registration.factory(
                 name="tinyfish",
@@ -344,7 +350,7 @@ async def test_tinyfish_omits_only_the_derived_purpose_that_overflows_one_member
                 ),
             )
             assert isinstance(adapter, KeywordSearchProvider)
-            members.append(CredentialMember(adapter))
+            members.append(CredentialMember(NativeAdapters(web=adapter)))
         provider = PooledWebProvider(
             CredentialPool("web", "tinyfish", members),
             policies=registration.operation_policies,
@@ -383,13 +389,15 @@ async def test_tinyfish_omits_only_the_derived_purpose_that_overflows_one_member
 
 def _branch_provider(
     name: str, http: JsonRequester
-) -> tuple[PooledWebProvider, CredentialPool[WebAdapter]]:
+) -> tuple[PooledWebProvider, CredentialPool[NativeAdapters]]:
     registration = build_default_registry().require(name)
     adapter = registration.factory(
         name=name, secret=SecretValue("x"), http_executor=http, api_url="https://search.test"
     )
     assert isinstance(adapter, KeywordSearchProvider)
-    pool = CredentialPool[WebAdapter]("web", name, [CredentialMember(adapter)])
+    pool = CredentialPool[NativeAdapters](
+        "web", name, [CredentialMember(NativeAdapters(web=adapter))]
+    )
     provider = PooledWebProvider(
         pool, policies=registration.operation_policies, bind_search=registration.bind_search
     )

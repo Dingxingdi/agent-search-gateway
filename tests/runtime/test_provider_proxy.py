@@ -301,9 +301,9 @@ def _mixed_config() -> ResolvedConfig:
 def _mixed_executors(runtime: Runtime) -> dict[str, HttpExecutor]:
     zhihu, firecrawl = runtime.web_search_providers
     (arxiv,) = runtime.academic_search_providers
-    zhihu, firecrawl = only_member(zhihu).adapter, only_member(firecrawl).adapter
-    arxiv = only_member(arxiv).adapter
-    resolver = only_member(runtime.oa_resolver).adapter
+    zhihu, firecrawl = only_member(zhihu).adapter.web, only_member(firecrawl).adapter.web
+    arxiv = only_member(arxiv).adapter.academic
+    resolver = only_member(runtime.oa_resolver).adapter.resolve
     assert isinstance(zhihu, ZhihuAdapter)
     assert isinstance(firecrawl, FirecrawlAdapter)
     assert isinstance(arxiv, ArxivProvider)
@@ -393,7 +393,8 @@ async def test_families_mixed_modes_bind_each_client_to_its_provider(tmp_path: P
         assert len(runtime.web_fetch_providers) == 1
         assert cast(object, runtime.web_fetch_providers[0]) is runtime.web_search_providers[1]
         assert (
-            executors["web:firecrawl"] is only_member(runtime.web_fetch_providers[0]).adapter._http
+            executors["web:firecrawl"]
+            is only_member(runtime.web_fetch_providers[0]).adapter.web._http
         )
     finally:
         await runtime.aclose()
@@ -719,7 +720,7 @@ async def test_provider_http_routing_uses_environment_or_direct_connection(
             config = resolve_config(raw, build_default_registry(), _environment())
             runtime = await Runtime.build(config, RuntimePaths.from_home(tmp_path))
             try:
-                executor = only_member(runtime.web_search_providers[0]).adapter._http
+                executor = only_member(runtime.web_search_providers[0]).adapter.web._http
                 url = f"{target_url}/routing?source=provider"
                 async with asyncio.timeout(3):
                     response = await executor._client.get(url)

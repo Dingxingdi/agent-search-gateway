@@ -16,7 +16,7 @@ from agent_search_gateway.models import FetchOutcome, LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
+from agent_search_gateway.providers.contracts import ChatMessage, NativeAdapters, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
@@ -632,8 +632,8 @@ async def test_fetch_uses_first_logical_provider_with_ready_credential(both_bloc
             "web",
             "a",
             [
-                CredentialMember(first, one),
-                CredentialMember(second, two),
+                CredentialMember(NativeAdapters(web=first), one),
+                CredentialMember(NativeAdapters(web=second), two),
             ],
         )
     )
@@ -702,8 +702,8 @@ async def test_late_pool_timeout_survives_cancellation_during_waiter_cleanup() -
             "web",
             "a",
             [
-                CredentialMember(first, capacity),
-                CredentialMember(second, rate=rates["a2"]),
+                CredentialMember(NativeAdapters(web=first), capacity),
+                CredentialMember(NativeAdapters(web=second), rate=rates["a2"]),
             ],
             monotonic=clock.monotonic,
             sleep=clock.sleep,

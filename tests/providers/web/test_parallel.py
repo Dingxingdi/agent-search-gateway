@@ -11,7 +11,11 @@ from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
 from agent_search_gateway.models import RetryPolicy, SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.provider_options import OptionError, prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate, WebAdapter
+from agent_search_gateway.providers.contracts import (
+    KeywordSearchHit,
+    NativeAdapters,
+    URLFetchCandidate,
+)
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
@@ -30,7 +34,7 @@ def _fixture(name: str) -> object:
 def test_parallel_requires_terms_after_option_validation() -> None:
     registration = build_default_registry().require("parallel")
     provider = PooledWebProvider(
-        CredentialPool[WebAdapter]("web", "parallel", []),
+        CredentialPool[NativeAdapters]("web", "parallel", []),
         policies=registration.operation_policies,
         bind_search=registration.bind_search,
     )
@@ -75,7 +79,9 @@ async def test_parallel_preserves_primary_and_explicit_objective(
         http_executor=executor,
     )
     provider = PooledWebProvider(
-        CredentialPool[WebAdapter]("web", "parallel", [CredentialMember(adapter)]),
+        CredentialPool[NativeAdapters](
+            "web", "parallel", [CredentialMember(NativeAdapters(web=adapter))]
+        ),
         policies=registration.operation_policies,
         extra_body={"search": {"mode": "fast", **configured}},
         bind_search=registration.bind_search,
@@ -707,7 +713,9 @@ async def test_parallel_private_extract_error_never_exposes_echoes(
         native: dict[str, object] = {"future": marker}
         with pytest.raises(ExecutionFailure) as caught:
             if pooled:
-                pool = CredentialPool[WebAdapter]("web", "parallel", [CredentialMember(adapter)])
+                pool = CredentialPool[NativeAdapters](
+                    "web", "parallel", [CredentialMember(NativeAdapters(web=adapter))]
+                )
                 provider = PooledWebProvider(
                     pool,
                     policies={"fetch": adapter.fetch_policy},

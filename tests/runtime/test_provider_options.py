@@ -20,6 +20,7 @@ from agent_search_gateway.providers.academic.registry import (
 )
 from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
+    NativeAdapters,
     ProviderCapabilities,
     URLFetchCandidate,
     WebAdapter,
@@ -325,8 +326,8 @@ async def test_unbound_omission_keeps_legacy_calls_but_rejects_even_empty_target
 
     raw = Legacy()
     # Exercise an external adapter predating the keyword-only contract.
-    member = CredentialMember(cast(WebAdapter, raw))
-    pool = CredentialPool[WebAdapter]("web", raw.name, [member])
+    member = CredentialMember(NativeAdapters(web=cast(WebAdapter, raw)))
+    pool = CredentialPool[NativeAdapters]("web", raw.name, [member])
     facade = PooledWebProvider(pool)
     for target in (raw, facade):
         assert provider_options.prepare_selected_options([target], "search", {}) == {}
@@ -355,8 +356,10 @@ async def test_reserved_fetch_gives_each_member_an_independent_snapshot() -> Non
 
     first = Mutating("custom")
     second = FakeURLFetchProvider("custom")
-    pool = CredentialPool[WebAdapter](
-        "web", "custom", [CredentialMember(first), CredentialMember(second)]
+    pool = CredentialPool[NativeAdapters](
+        "web",
+        "custom",
+        [CredentialMember(NativeAdapters(web=first)), CredentialMember(NativeAdapters(web=second))],
     )
     provider = PooledWebProvider(
         pool,

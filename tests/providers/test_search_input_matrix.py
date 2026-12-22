@@ -12,8 +12,8 @@ from agent_search_gateway.providers.academic.defaults import build_default_acade
 from agent_search_gateway.providers.contracts import (
     KeywordSearchHit,
     KeywordSearchProvider,
+    NativeAdapters,
     PaperSearchHit,
-    WebAdapter,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
@@ -70,7 +70,9 @@ async def _check_web(
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name)
         adapter = web_adapter(registration, executor, case)
         assert isinstance(adapter, KeywordSearchProvider)
-        pool = CredentialPool[WebAdapter]("web", name, [CredentialMember(adapter)])
+        pool = CredentialPool[NativeAdapters](
+            "web", name, [CredentialMember(NativeAdapters(web=adapter))]
+        )
         provider = PooledWebProvider(
             pool,
             policies=registration.operation_policies,
@@ -192,8 +194,14 @@ async def test_youcom_preserves_input_on_keyless_fallback(mode: str, query: str,
         rest = web_adapter(registration, executor, case)
         free = registration.factory(name="youcom", api_url=YOU_FREE, http_executor=executor)
         assert isinstance(rest, KeywordSearchProvider) and isinstance(free, KeywordSearchProvider)
-        pool = CredentialPool[WebAdapter](
-            "web", "youcom", [CredentialMember(rest), CredentialMember(free)], strategy="fill_first"
+        pool = CredentialPool[NativeAdapters](
+            "web",
+            "youcom",
+            [
+                CredentialMember(NativeAdapters(web=rest)),
+                CredentialMember(NativeAdapters(web=free)),
+            ],
+            strategy="fill_first",
         )
         provider = PooledWebProvider(
             pool,
@@ -243,7 +251,9 @@ async def _check_academic(
             case = replace(case, headers={"X-API-Key": academic_key})
         else:
             adapter = academic_adapter(registration, executor, case)
-        pool = CredentialPool("academic", name, [CredentialMember(adapter)])
+        pool = CredentialPool(
+            "academic", name, [CredentialMember(NativeAdapters(academic=adapter))]
+        )
         provider = PooledAcademicProvider(
             pool,
             policies=registration.operation_policies,

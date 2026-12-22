@@ -37,7 +37,12 @@ from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import ChatMessage, KeywordSearchHit, PaperSearchHit
+from agent_search_gateway.providers.contracts import (
+    ChatMessage,
+    KeywordSearchHit,
+    NativeAdapters,
+    PaperSearchHit,
+)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
@@ -490,13 +495,19 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
     search = SearchOrchestrator(
         keyword_providers=[
             PooledWebProvider(
-                CredentialPool("web", "owner", [CredentialMember(Keyword("owner"), web_gate)])
+                CredentialPool(
+                    "web",
+                    "owner",
+                    [CredentialMember(NativeAdapters(web=Keyword("owner")), web_gate)],
+                )
             )
         ],
         academic_providers=[
             PooledAcademicProvider(
                 CredentialPool(
-                    "academic", "owner", [CredentialMember(Academic("owner"), academic_gate)]
+                    "academic",
+                    "owner",
+                    [CredentialMember(NativeAdapters(academic=Academic("owner")), academic_gate)],
                 )
             )
         ],
