@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -23,7 +24,7 @@ from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
 from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.rate_limit import RateGate
-from tests.support.controlled import ControlledProvider
+from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.logging import structured_test_logger
 from tests.support.response_decoding import wire_decode_counts
 
@@ -53,6 +54,7 @@ class NativeContract:
         attempts: int = 1,
         rate: RateGate | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
         secret: SecretValue | None = None,
         logger: logging.Logger | None = None,
     ) -> AsyncIterator[ProtocolLLMClient]:
@@ -68,6 +70,7 @@ class NativeContract:
                     provider_name="proxy",
                     logger=logger,
                     rate_gate=rate,
+                    monotonic=monotonic,
                     sleep=sleep,
                 ),
                 retry_policy=policy,
@@ -140,9 +143,10 @@ class NativeContract:
             pairs.append((1, 2))
         if nested:
             pairs.append((2, 1))
+        clock = ManualClock()
         rate = RateGate(
             ResolvedRatePolicy((ResolvedRateWindow(len(pairs), 60),)),
-            monotonic=lambda: 0.0,
+            monotonic=clock.monotonic,
             sleep=_unexpected_rate_wait,
         )
         logger, stream = structured_test_logger("tests.native-retries")
@@ -153,6 +157,7 @@ class NativeContract:
 
         async def sleep(delay: float) -> None:
             delays.append(delay)
+            await clock.advance_to(clock.now + delay)
 
         def respond(request: httpx.Request) -> httpx.Response:
             requests.append(request)
@@ -166,7 +171,7 @@ class NativeContract:
         invocation = LLMInvocation("proxy", "m", self.options)
         messages = [{"role": "user", "content": "question"}]
         async with self.client(
-            respond, attempts=2, logger=logger, rate=rate, sleep=sleep
+            respond, attempts=2, logger=logger, rate=rate, sleep=sleep, monotonic=clock.monotonic
         ) as physical:
             pool = CredentialPool[PreparedLLMClient](
                 "llm", "proxy", [CredentialMember(physical, rate=rate)]
@@ -193,7 +198,8 @@ class NativeContract:
             for request in requests
             for key, value in self.headers.items()
         )
-        assert rate.next_available_in_seconds() == 60
+        assert clock.now == (2 if first_status == 429 else 0)
+        assert clock.now + rate.next_available_in_seconds() == 60
         for name in ("http_attempt_started", "http_attempt_completed", "upstream_body_preview"):
             assert [(e["protocol_attempt"], e["attempt"]) for e in events(name)] == pairs
         assert [e["attempt"] for e in events("llm_protocol_attempt_started")] == (

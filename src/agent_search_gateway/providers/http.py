@@ -533,6 +533,8 @@ class HttpExecutor:
 
         async def operation() -> tuple[httpx.Response, ResponseContext[object]]:
             nonlocal attempt_started, response_fields
+            response_fields = {}
+            retry_after_seconds = None
             timeout = self._retry_policy.request_timeout_seconds
             build_request = self._client.build_request if inherit_client_defaults else httpx.Request
             auth = httpx.USE_CLIENT_DEFAULT if inherit_client_defaults else None
@@ -574,7 +576,6 @@ class HttpExecutor:
                 start_attempt()
             else:
                 await self._wait_for_rate(self._rate_gate, stage, attempt, start_attempt)
-            response_fields = {}
             response = None
             bounded_response: httpx.Response | None = None
             read_failure: ProtocolFailure | None = None
@@ -583,8 +584,15 @@ class HttpExecutor:
             incomplete_category: str | None = None
             try:
                 if max_response_bytes is None:
-                    response = await self._client.send(request, auth=auth, follow_redirects=False)
-                    received_bytes = len(response.content)
+                    response = await self._client.send(
+                        request, auth=auth, follow_redirects=False, stream=True
+                    )
+                    try:
+                        retry_after_seconds = self._on_response_headers(response)
+                        received_bytes = len(await response.aread())
+                    except BaseException:
+                        await response.aclose()
+                        raise
                     body_complete = True
                 else:
                     try:
@@ -781,7 +789,9 @@ class HttpExecutor:
                 raise _RetryableStatus(
                     response.status_code,
                     response_fields,
-                    _parse_retry_after(response.headers.get("Retry-After"), now=time.time()),
+                    retry_after_seconds
+                    if max_response_bytes is None
+                    else _parse_retry_after(response.headers.get("Retry-After"), now=time.time()),
                 )
             return response, response_context
 
@@ -866,6 +876,16 @@ class HttpExecutor:
             )
             raise self._status_failure(stage, response.status_code, response_fields)
         return response, response_context, attempt, attempt_started, response_fields
+
+    def _on_response_headers(self, response: httpx.Response) -> float | None:
+        """Publish a 429 before body I/O and reuse the same delay for this attempt."""
+        if not is_retryable_http_status(response.status_code):
+            return None
+        received_at = self._monotonic()
+        delay = _parse_retry_after(response.headers.get("Retry-After"), now=time.time())
+        if response.status_code == 429 and delay is not None and self._rate_gate is not None:
+            self._rate_gate.defer_until(received_at + delay)
+        return delay
 
     def _private_inspection(
         self, stage: str, status: int, failure: ProviderResponseFailure

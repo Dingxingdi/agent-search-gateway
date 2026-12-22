@@ -173,21 +173,23 @@ async def test_baidu_smoke_restores_logger_after_branch_failures(
     assert (logger.level, tuple(logger.handlers), logger.propagate, logger.disabled) == before
 
 
+@pytest.mark.parametrize("status", [429, 503])
 async def test_baidu_smoke_bounds_long_retry_after(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    status: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr("tests.integration.test_live_baiduqianfan._BUDGET_SECONDS", 0.1)
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/web_search"):
-            return httpx.Response(429, headers={"Retry-After": "3600"}, json={})
+            return httpx.Response(status, headers={"Retry-After": "3600"}, json={})
         return httpx.Response(200, json=_valid("agentic_search", []))
 
     # A regression must also terminate the offline test promptly.
     with pytest.raises(pytest.fail.Exception, match="both Baidu search branches"):
         await asyncio.wait_for(_run(_ENV, _client(respond)), timeout=3)
     reports = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    # Only 429 blocks the other branch sharing this gate beyond the smoke budget.
     assert [(row["stage"], row["attempts"], row["http_status"]) for row in reports] == [
-        ("web_search", 1, 429),
-        ("agentic_search", 1, 200),
+        ("web_search", 1, status),
+        ("agentic_search", 0, None) if status == 429 else ("agentic_search", 1, 200),
     ]
