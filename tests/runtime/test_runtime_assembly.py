@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
@@ -10,7 +11,6 @@ import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.credential_pool import CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
@@ -33,6 +33,7 @@ from agent_search_gateway.providers.contracts import (
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import (
+    PooledAcademicProvider,
     PooledLLMClient,
     PooledOAResolver,
     PooledWebProvider,
@@ -46,15 +47,17 @@ from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.rate_limit import SelectionBudget, make_rate_gate
+from agent_search_gateway.rate_limit import SelectionBudget
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
+from tests.support.academic_diagnostics import event_fields
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
-from tests.support.controlled import ManualClock
+from tests.support.alphaxiv import read_call, tool_response
 from tests.support.logging import structured_test_logger
 from tests.support.provider_option_cases import CASES, PARALLEL_EXAMPLE_FETCH
+from tests.support.unified_quotas import QuotaClock, QuotaTraffic, quota_runtime
 
 
 class _CountingAsyncClient(httpx.AsyncClient):
@@ -318,15 +321,7 @@ async def test_url_fetch_judge_rate_timeout_on_retry_and_pool_selection(tmp_path
 async def test_runtime_search_and_fetch_share_one_rate_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clock = ManualClock()
-    monkeypatch.setattr(
-        "agent_search_gateway.runtime.CredentialPool",
-        partial(CredentialPool, monotonic=clock.monotonic, sleep=clock.sleep),
-    )
-    monkeypatch.setattr(
-        "agent_search_gateway.runtime.make_rate_gate",
-        partial(make_rate_gate, monotonic=clock.monotonic, sleep=clock.sleep),
-    )
+    clock = QuotaClock(monkeypatch)
     raw = _config()
     web = raw["providers"]
     assert isinstance(web, dict)
@@ -355,7 +350,7 @@ async def test_runtime_search_and_fetch_share_one_rate_gate(
         assert await tavily.search("query") == []
         fetch = asyncio.create_task(runtime.web_fetch_providers[0].fetch(target))
         try:
-            await asyncio.sleep(0)
+            await asyncio.wait_for(clock.wait_until_sleeping(1), 1)
             assert await brave.search("query") == []
             assert sends == [("/search", 0), ("/res/v1/web/search", 0)]
             await clock.advance_to(1)
@@ -366,6 +361,248 @@ async def test_runtime_search_and_fetch_share_one_rate_gate(
             await asyncio.gather(fetch, return_exceptions=True)
     finally:
         await runtime.aclose()
+
+
+@pytest.mark.parametrize(
+    ("second_key", "b_time"),
+    [
+        pytest.param("shared", 10, id="equal"),
+        pytest.param("other", 2, id="different"),
+        pytest.param("Shared", 2, id="case-sensitive"),
+    ],
+)
+async def test_separate_env_names_with_equal_keys_share_physical_sends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    second_key: str,
+    b_time: int,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credential_pool")
+    clock = QuotaClock(monkeypatch)
+    env = {"KEY_A": "shared", "KEY_B": second_key, "KEY_C": "independent"}
+    traffic = QuotaTraffic(clock)
+    async with (
+        traffic.runtime(tmp_path, env) as runtime,
+        asyncio.timeout(3),
+        asyncio.TaskGroup() as tasks,
+    ):
+        a, c = runtime.web_search_providers
+        b = runtime.llm_clients["deepseek_llm"]
+        assert traffic.proxy == [True, False, True]
+        search = tasks.create_task(a.search("topic"))
+        await clock.wait_until_sleeping(1)
+        assert configured_capacity(a).in_use == 1
+        assert configured_capacity(b).in_use == (1 if b_time == 10 else 0)
+        await clock.advance_to(1)
+        assert await search == []
+
+        await clock.advance_to(2)
+        completion = tasks.create_task(b.complete_text(LLMInvocation("deepseek_llm", "model"), []))
+        assert await c.search("topic") == []
+        if b_time == 10:
+            await clock.wait_until_sleeping(10)
+            await clock.advance_to(9)
+            assert not completion.done() and not traffic.times["B"]
+            await clock.advance_to(10)
+        assert await completion == "ok"
+
+        selected = event_fields(caplog.records, "credential_selected")
+        assert sorted(str(call["provider"]) for call in selected) == [
+            "deepseek",
+            "deepseek_llm",
+            "valyu",
+        ]
+        assert traffic.times == {"A": [0, 1], "B": [b_time], "C": [2]}
+        await clock.advance_to(11)
+        assert await a.search("next") == []
+        assert traffic.times["A"] == [0, 1, 11]
+
+
+async def test_rebuilt_runtime_with_new_key_leaves_old_shared_cooldown_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    env = {"KEY_A": "shared", "KEY_B": "shared", "KEY_C": "independent"}
+    original = QuotaTraffic(clock, cooldown=True)
+    invocation = LLMInvocation("deepseek_llm", "model")
+    async with (
+        original.runtime(tmp_path, env) as old,
+        asyncio.timeout(3),
+        asyncio.TaskGroup() as tasks,
+    ):
+        await clock.advance_to(99)
+
+        async def exhaust() -> None:
+            with pytest.raises(ExecutionFailure):
+                await old.web_search_providers[0].search("topic")
+
+        search = tasks.create_task(exhaust())
+        await clock.wait_until_sleeping(100)
+        await clock.advance_to(100)
+        await search
+        assert original.times["A"] == [99, 100]
+
+        await clock.advance_to(101)
+        env["KEY_B"] = "replacement"
+        rebuilt = QuotaTraffic(clock)
+        async with rebuilt.runtime(tmp_path, env) as new:
+            assert await new.llm_clients["deepseek_llm"].complete_text(invocation, []) == "ok"
+            assert rebuilt.times["B"] == [101]
+        pending = tasks.create_task(old.llm_clients["deepseek_llm"].complete_text(invocation, []))
+        await clock.wait_until_sleeping(120)
+        assert await old.web_search_providers[1].search("other") == []
+        await clock.advance_to(119)
+        assert not original.times["B"]
+        await clock.advance_to(120)
+        assert await pending == "ok"
+        assert original.times == {"A": [99, 100], "B": [120], "C": [101]}
+
+
+async def test_duplicate_members_rotate_without_resetting_search_fetch_or_stage_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    toml = """
+    [providers.chat]
+    type = "llm"
+    protocol = "openai"
+    api_endpoint = "chat_completions"
+    credential_strategy = "round_robin"
+    web = { enabled = true, model = "search" }
+    fetch = { enabled = true, model = "fetch" }
+    [[providers.chat.credentials]]
+    api_url = "https://first.test"
+    api_key_env = "ONE"
+    rate_limits = [{ requests = 1, period_seconds = 1 }]
+    [[providers.chat.credentials]]
+    api_url = "https://second.test"
+    api_key_env = "TWO"
+    rate_limits = [{ requests = 1, period_seconds = 1 }]
+
+    [fetch_llm]
+    providers = [{ provider = "chat", model = "clean" }]
+    """
+    env = {"ONE": "shared", "TWO": "shared"}
+    clock = QuotaClock(monkeypatch)
+    sends: list[tuple[str, str, float]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization") != "Bearer shared":
+            raise AssertionError("Unexpected chat authentication")
+        model = json.loads(request.content)["model"]
+        sends.append((request.url.host, model, clock.now))
+        if len(sends) == 1:
+            return httpx.Response(401, json={})
+        content = {"search": web_markdown(), "fetch": "## Content\nbody", "clean": "done"}[model]
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    def factory(**_: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    async def roles(runtime: Runtime) -> None:
+        result = await runtime.search_orchestrator.search(
+            SearchRequest(question="topic"), request_id="11223344"
+        )
+        assert Path(result).is_file()
+        url = normalize_url("https://example.test/article")
+        assert (await runtime.web_fetch_providers[0].fetch(url)).raw_content == "body"
+        assert await runtime.fetch_orchestrator._stages.content_clean("body") == "done"
+        assert await runtime.fetch_orchestrator._stages.content_clean("again") == "done"
+
+    async with asyncio.timeout(3):
+        async with (
+            quota_runtime(tmp_path, toml, env, factory) as runtime,
+            asyncio.TaskGroup() as tg,
+        ):
+            tg.create_task(roles(runtime))
+            for deadline in (1, 2, 3, 4):
+                await clock.wait_until_sleeping(deadline)
+                await clock.advance_to(deadline)
+        async with quota_runtime(tmp_path, toml, env, factory) as rebuilt:
+            assert await rebuilt.fetch_orchestrator._stages.content_clean("fresh") == "done"
+    assert sends == [
+        ("first.test", "search", 0),
+        ("second.test", "search", 1),
+        ("first.test", "fetch", 2),
+        ("second.test", "clean", 3),
+        ("first.test", "clean", 4),
+        ("first.test", "clean", 4),
+    ]
+
+
+async def test_alphaxiv_two_tools_spend_two_permits_under_one_runtime_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    toml = """
+    [providers.alphaxiv]
+    academic.enabled = true
+    academic.extra_body.difficulty = 5
+    fetch.enabled = true
+    [[providers.alphaxiv.credentials]]
+    api_url = "https://paper.test/mcp"
+    api_key_env = "PAPER"
+    max_concurrency = 1
+    rate_limits = [{ requests = 1, period_seconds = 1 }]
+
+    [providers.chat]
+    type = "llm"
+    protocol = "openai"
+    api_endpoint = "chat_completions"
+    credentials = [{ api_url = "https://chat.test", api_key_env = "CHAT" }]
+    [fetch_llm]
+    providers = [{ provider = "chat", model = "model" }]
+    """
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credential_pool")
+    clock = QuotaClock(monkeypatch)
+    env = {"PAPER": "academic", "CHAT": "independent"}
+    sends: list[tuple[str, float]] = []
+    lookup = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization") != "Bearer academic":
+            raise AssertionError("Unexpected alphaXiv authentication")
+        name = read_call(request).name
+        sends.append((name, clock.now))
+        if name == "lookup_paper":
+            lookup.set()
+            return httpx.Response(400, json={})
+        await release.wait()
+        return tool_response(
+            request,
+            "[ID=1] **Paper** (https://www.alphaxiv.org/abs/2401.12345). Published 2024-01-01",
+        )
+
+    def factory(**_: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    async with (
+        quota_runtime(tmp_path, toml, env, factory) as runtime,
+        asyncio.timeout(3),
+        asyncio.TaskGroup() as tasks,
+    ):
+        (academic,) = runtime.academic_search_providers
+        assert isinstance(academic, PooledAcademicProvider)
+        binding = academic.prepare_search(SearchInputs("topic", "why?", ("topic",)), SearchEntry())
+        assert binding is not None
+        search = tasks.create_task(
+            academic.search(binding.query, effective_options=binding.options)
+        )
+        await clock.wait_until_sleeping(1)
+        assert configured_capacity(academic).in_use == 1
+        await clock.advance_to(1)
+        await lookup.wait()
+        await clock.advance_to(2)
+        assert len(event_fields(caplog.records, "credential_selected")) == 1
+        assert configured_capacity(academic).in_use == 1
+        assert await runtime.web_fetch_providers[0].try_reserve_fetch() is None
+        release.set()
+        assert [paper.title for paper in await search] == ["Paper"]
+        assert sends == [("discover_papers", 0), ("lookup_paper", 1)]
+        assert configured_capacity(academic).in_use == 0
+        reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+        assert reservation is not None
+        await reservation.release()
 
 
 async def test_runtime_exhausted_web_rate_allows_separate_llm_and_agent(tmp_path: Path) -> None:
