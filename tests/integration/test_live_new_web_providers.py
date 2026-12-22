@@ -169,7 +169,8 @@ async def _run(provider: str, stage: str) -> None:
             adapters, options = direct_adapters(config, client)
             adapter = adapters.require_web()
             if stage == "search":
-                assert isinstance(adapter, KeywordSearchProvider)
+                if not isinstance(adapter, KeywordSearchProvider):
+                    raise TypeError("Expected a search adapter")
                 query = "Python programming language official documentation"
                 hits = await adapter.search(query, effective_options=options)
                 metrics["hits"] = len(hits)
@@ -183,7 +184,8 @@ async def _run(provider: str, stage: str) -> None:
                 if provider == "open_websearch":
                     valid = valid and observed.effective_list_matches
             else:
-                assert isinstance(adapter, URLFetchProvider)
+                if not isinstance(adapter, URLFetchProvider):
+                    raise TypeError("Expected a fetch adapter")
                 candidate = await adapter.fetch(
                     normalize_url("https://www.python.org/about/"), effective_options=options
                 )
