@@ -5,8 +5,10 @@ import io
 import json
 import logging
 import re
+import signal
+import socket
 from collections import Counter
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -20,7 +22,12 @@ from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.credential_pool import CredentialPool, CredentialReservation
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
+from agent_search_gateway.errors import (
+    UNAVAILABLE_MESSAGE,
+    ErrorCode,
+    ExecutionFailure,
+    ProtocolFailure,
+)
 from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.mcp.server import create_http_app, create_server
 from agent_search_gateway.models import (
@@ -70,6 +77,7 @@ from tests.support.agent_search import agent_orchestrator, web_markdown
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient
 from tests.support.llm_stages import make_llm_stages
+from tests.support.unified_quotas import QuotaClock, QuotaTraffic
 from tests.support.unified_search import (
     LATE_LAST,
     PAPER,
@@ -982,6 +990,316 @@ async def test_shared_limits_gate_cli_stdio_and_http(
         await pending[third]
         assert upstream.sends[2:] == [(third, "member.test")]
         assert capacity.in_use == 0 and capacity.max_observed_in_use == 1
+
+
+class _QuotaBarrier:
+    """Hold each same-key send separately, including the first terminal failure."""
+
+    def __init__(self, clock: QuotaClock) -> None:
+        self.clock = clock
+        self.release = {name: asyncio.Event() for name in ("cli", "stdio", "http")}
+        self.arrivals: asyncio.Queue[str] = asyncio.Queue()
+        self.sends: list[tuple[str, float]] = []
+        self.paper_hosts: list[str] = []
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.host in {"papers.test", "alternate.test"}:
+            self.paper_hosts.append(request.url.host)
+            assert body["model"] == "papers"
+            system, user = body["messages"]
+            assert "## Paper" in system["content"]
+            assert user == {"role": "user", "content": "stdio"}
+            query = "stdio"
+        else:
+            query = body["query"]
+            target = "tavily.test" if query == "independent" else "firecrawl.test"
+            assert request.url.host == target
+        self.sends.append((query, self.clock.now))
+        self.arrivals.put_nowait(query)
+        if query == "independent":
+            hit = {"url": "https://article.test/independent", "content": "Independent"}
+            return httpx.Response(200, json={"results": [hit]})
+        await asyncio.wait_for(self.release[query].wait(), timeout=10)
+        if query == "cli":
+            return httpx.Response(429, headers={"Retry-After": "20"}, json={})
+        if query == "stdio":
+            return _completion(
+                request,
+                "## Paper\nTitle: Study\nAuthors: A\nAbstract: Research\nDOI:\narXiv:\n"
+                "Published:\nUpdated:\nURL: https://article.test/stdio\nPDF:\nVenue:\nTopics:\n"
+                "Citations:\nOpen Access: unknown\nOA Status:\nLicense:",
+            )
+        return _metadata(url="https://article.test/http")
+
+
+@asynccontextmanager
+async def _quota_gateway(paths: RuntimePaths, upstream: _QuotaBarrier) -> AsyncIterator[Runtime]:
+    def member(name: str) -> dict[str, object]:
+        return {
+            "api_url": f"https://{name}.test",
+            "api_key_env": name.upper(),
+            "max_concurrency": 1,
+        }
+
+    chat = {
+        "type": "llm",
+        "protocol": "openai",
+        "api_endpoint": "chat_completions",
+        "academic": {"enabled": True, "model": "papers"},
+        "credential_strategy": "round_robin",
+        "credentials": [member("papers"), member("alternate")],
+    }
+    async with _gateway(
+        paths,
+        httpx.MockTransport(upstream.respond),
+        web=("firecrawl", "tavily"),
+        web_options={"firecrawl": {"credentials": [member("firecrawl")]}},
+        overrides={"providers": {"chat": chat}},
+        environ={
+            "FIRECRAWL": "shared",
+            "PAPERS": "shared",
+            "ALTERNATE": "shared",
+            "TEST_KEY": "independent",
+        },
+    ) as runtime:
+        try:
+            yield runtime
+        finally:
+            for release in upstream.release.values():
+                release.set()
+
+
+async def test_cli_terminal_429_holds_stdio_and_http_until_the_shared_deadline(
+    mcp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    clock = QuotaClock(monkeypatch)
+    await clock.advance_to(100)
+    upstream = _QuotaBarrier(clock)
+    web = {"firecrawl": [{"interface": "web"}]}
+    academic = {"chat": [{"interface": "academic"}]}
+    with captured_stdio(mcp_home) as capture:
+        async with (
+            asyncio.timeout(25),
+            _quota_gateway(paths, upstream) as runtime,
+            capture.client as stdio,
+            http_frontend(mcp_home) as http,
+            asyncio.TaskGroup() as tasks,
+        ):
+            reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+            assert isinstance(reservation, CredentialReservation)
+            capacity, rate = reservation.member.capacity, reservation.member.rate
+            await reservation.release()
+            assert capacity is not None and rate is not None
+
+            args = ["search", "--keywords", "cli", "--providers", json.dumps(web)]
+            terminal = tasks.create_task(_filtering_cli(paths, args))
+            assert await upstream.arrivals.get() == "cli"
+            waiting = tasks.create_task(
+                stdio.call_tool("search", {"question": "stdio", "providers": academic})
+            )
+            await clock.wait_until_sleeping(130)
+            independent = await _search_file_text(
+                http, paths, keywords=["independent"], providers={"tavily": [{"interface": "web"}]}
+            )
+            assert json.loads(independent)["url"] == "https://article.test/independent"
+            assert await upstream.arrivals.get() == "independent"
+            assert capacity.in_use == 1 and not terminal.done()
+            upstream.release["cli"].set()
+            assert await terminal == (1, "", "All search providers failed\n")
+            await clock.wait_until_sleeping(120)
+            pending = {
+                "stdio": waiting,
+                "http": tasks.create_task(
+                    http.call_tool("search", {"keywords": ["http"], "providers": web})
+                ),
+            }
+            await clock.wait_until_sleeping(120)
+            await clock.advance_to(119)
+            assert rate.next_available_in_seconds() == 1 and capacity.in_use == 0
+            assert upstream.sends == [("cli", 100), ("independent", 100)]
+            assert not any(task.done() for task in pending.values())
+
+            await clock.advance_to(120)
+            first = await upstream.arrivals.get()
+            await clock.wait_until_sleeping(130)
+            assert capacity.in_use == 1 and upstream.arrivals.empty()
+            upstream.release[first].set()
+            second = await upstream.arrivals.get()
+            assert {first, second} == set(pending)
+            upstream.release[second].set()
+            results = {name: _text(await task) for name, task in pending.items()}
+            paper = json.loads(results["stdio"])
+            assert paper["type"] == "paper" and paper["sources"] == ["llm:chat"]
+            assert paper["url"] == "https://article.test/stdio"
+            assert json.loads(results["http"]) == {
+                "type": "web",
+                "url": "https://article.test/http",
+                "abstract": "Abstract",
+            }
+            files = [path.read_text() for path in paths.results_dir.glob("search-*.jsonl")]
+            assert sorted(files) == sorted([independent, *results.values()])
+            assert upstream.sends[2:] == [(first, 120), (second, 120)]
+            assert capacity.max_observed_in_use == 1 and capacity.in_use == 0
+            assert not clock.sleepers
+
+
+async def test_restart_resets_shared_cooldown_cursor_and_url_store(
+    mcp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    clock = QuotaClock(monkeypatch)
+    upstream = _QuotaBarrier(clock)
+    upstream.release["cli"].set()
+    upstream.release["stdio"].set()
+    url = normalize_url("https://article.test/stdio")
+    args = ["search", "--keywords", "cli", "--providers", '{"firecrawl":[{"interface":"web"}]}']
+    async with asyncio.timeout(15), http_frontend(mcp_home) as http:
+        for _ in range(2):
+            async with _quota_gateway(paths, upstream) as runtime:
+                assert runtime.store.get(url) is None
+                reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+                assert isinstance(reservation, CredentialReservation)
+                rate = reservation.member.rate
+                await reservation.release()
+                assert rate is not None and rate.next_available_in_seconds() == 0
+                await _search_file_text(
+                    http, paths, question="stdio", providers={"chat": [{"interface": "academic"}]}
+                )
+                assert runtime.store.get(url) is not None
+                assert await _filtering_cli(paths, args) == (1, "", "All search providers failed\n")
+                assert rate.next_available_in_seconds() == 20
+                assert await _filtering_cli(paths, ["stop"]) == (0, "Daemon stopped.\n", "")
+            assert not paths.socket_file.exists()
+    assert upstream.sends == [("stdio", 0), ("cli", 0)] * 2
+    assert upstream.paper_hosts == ["papers.test", "papers.test"]
+    assert not clock.sleepers
+
+
+async def test_status_and_stop_with_missing_socket_never_build_a_runtime(
+    mcp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("No replacement Runtime should be created")
+
+    monkeypatch.setattr(Runtime, "build", unexpected)
+    assert await _filtering_cli(paths, ["status"]) == (1, "[info] daemon not running\n", "")
+    assert await _filtering_cli(paths, ["stop"]) == (0, "Daemon is not running.\n", "")
+    assert not paths.socket_file.exists()
+
+
+def _quota_request(provider: str) -> SearchRequest:
+    return SearchRequest(
+        keywords=(provider,),
+        question=provider,
+        providers={provider: (SearchEntry(interface="web"),)},
+    )
+
+
+async def test_cancelled_quota_waiter_leaves_the_retry_owner_running(
+    mcp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    clock = QuotaClock(monkeypatch)
+    traffic = QuotaTraffic(clock)
+    env = {"KEY_A": "shared", "KEY_B": "shared", "KEY_C": "independent"}
+    async with asyncio.timeout(8), traffic.runtime(mcp_home, env) as runtime:
+        daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+        async with _running_daemon(daemon), asyncio.TaskGroup() as tasks:
+            owner = tasks.create_task(send_request(paths.socket_file, _quota_request("deepseek")))
+            await clock.wait_until_sleeping(1)
+            active = daemon._active_workflows.copy()
+            waiting = tasks.create_task(daemon._dispatch(_quota_request("deepseek_llm")))
+            await clock.wait_until_sleeping(30)
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            assert daemon._active_workflows == active and not owner.done()
+            assert list(clock.sleepers.values()) == [1]
+            await clock.advance_to(1)
+            response = await owner
+            assert isinstance(response, SuccessResponse)
+            assert Path(response.text).read_bytes() == b""
+    assert traffic.times == {"A": [0, 1], "B": [], "C": []}
+    assert not clock.sleepers and not paths.socket_file.exists()
+
+
+async def test_sigterm_joins_retry_and_same_key_waiter_before_shutdown(
+    mcp_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    clock = QuotaClock(monkeypatch)
+    traffic = QuotaTraffic(clock)
+    env = {"KEY_A": "shared", "KEY_B": "shared", "KEY_C": "independent"}
+    draining = asyncio.Event()
+    expire = asyncio.Event()
+
+    async def grace_period(active: tuple[asyncio.Task[object], ...], timeout: float) -> None:
+        assert len(active) == 2
+        draining.set()
+        await expire.wait()
+        raise TimeoutError
+
+    async def search(provider: str) -> None:
+        with pytest.raises(ProtocolFailure, match="ended before newline"):
+            await send_request(paths.socket_file, _quota_request(provider))
+
+    # Drive the CLI's own handler without installing or sending a process signal.
+    loop = asyncio.get_running_loop()
+    handlers: dict[int, Callable[[], None]] = {}
+    monkeypatch.setattr(loop, "add_signal_handler", handlers.__setitem__)
+    monkeypatch.setattr(loop, "remove_signal_handler", handlers.pop)
+    async with (
+        asyncio.timeout(8),
+        traffic.runtime(mcp_home, env) as runtime,
+        asyncio.TaskGroup() as tasks,
+    ):
+        daemon = ForegroundDaemon(
+            paths, runtime_factory=lambda: runtime, shutdown_waiter=grace_period
+        )
+        start = tasks.create_task(
+            run_command(
+                build_parser().parse_args(["start"]),
+                paths,
+                daemon_factory=lambda *_args, **_kwargs: daemon,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+        )
+        try:
+            await daemon.ready.wait()
+            tasks.create_task(search("deepseek"))
+            await clock.wait_until_sleeping(1)
+            tasks.create_task(search("deepseek_llm"))
+            await clock.wait_until_sleeping(30)
+            handlers[signal.SIGTERM]()
+            await draining.wait()
+            assert daemon.shutting_down and not start.done()
+            rejected = await send_request(paths.socket_file, SearchRequest(keywords=("new",)))
+            assert rejected == ErrorResponse(
+                ErrorCode.DAEMON_SHUTTING_DOWN, "Daemon is shutting down"
+            )
+        finally:
+            expire.set()
+        assert await start == 128 + signal.SIGTERM
+        assert not daemon._active_workflows and not daemon._request_ids._active
+        assert not clock.sleepers
+        assert not paths.socket_file.exists() and not handlers
+    assert traffic.times == {"A": [0], "B": [], "C": []}
+    assert not list(paths.results_dir.glob("search-*.jsonl"))
+
+
+async def test_shutdown_preserves_a_replacement_socket(mcp_home: Path) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as replacement:
+        async with asyncio.timeout(5), _web_daemon(paths):
+            paths.socket_file.rename(mcp_home / "original.sock")
+            replacement.bind(str(paths.socket_file))
+            identity = paths.socket_file.stat()
+        assert paths.socket_file.stat().st_ino == identity.st_ino
 
 
 async def test_omitted_limits_admit_all_three_entrypoints_before_release(mcp_home: Path) -> None:
