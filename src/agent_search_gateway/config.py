@@ -11,16 +11,25 @@ from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import parse_qsl, urlsplit
 
-from .errors import ConfigFailure, ErrorCode
+from .errors import ConfigFailure
 from .models import AgentInvocation, LLMInvocation, RetryPolicy
 from .observability import SecretValue
+from .provider_config import CredentialStrategy as CredentialStrategy
+from .provider_config import (
+    _config_error,
+    _config_policy,
+    _enabled,
+    _native_defaults,
+    _require_defaults,
+    _require_mapping,
+    _resolve_credential_strategy,
+    _resolve_use_proxy,
+)
 from .provider_options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
     prepare_options,
-    resolve_options,
-    validate_native,
 )
 from .providers.academic.registry import (
     AcademicProviderRegistration,
@@ -67,9 +76,6 @@ class ResolvedRatePolicy:
     min_interval_seconds: float | None = None
 
 
-CredentialStrategy = Literal["round_robin", "fill_first"]
-
-
 @dataclass(frozen=True, slots=True)
 class ResolvedCredential:
     options: Mapping[str, object] = field(repr=False)
@@ -82,13 +88,6 @@ class ResolvedCredential:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
-
-
-def _resolve_credential_strategy(table: Mapping[str, object], label: str) -> CredentialStrategy:
-    value = table.get("credential_strategy", "round_robin")
-    if isinstance(value, str) and value in ("round_robin", "fill_first"):
-        return cast(CredentialStrategy, value)
-    raise _config_error(f"{label}.credential_strategy must be round_robin or fill_first")
 
 
 def _resolve_credential_limits(
@@ -155,16 +154,6 @@ class ResolvedWebProviderGroup:
     fetch_order: tuple[str, ...] = ()
 
 
-def _config_error(message: str) -> ConfigFailure:
-    return ConfigFailure(ErrorCode.CONFIG_ERROR, message)
-
-
-def _require_mapping(value: object, label: str) -> Mapping[str, object]:
-    if not isinstance(value, dict):
-        raise _config_error(f"{label} must be a table")
-    return value
-
-
 def _positive_int(value: object, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise _config_error(f"{label} must be a positive integer")
@@ -175,13 +164,6 @@ def _optional_bool(table: Mapping[str, object], key: str) -> bool:
     value = table.get(key, False)
     if not isinstance(value, bool):
         raise _config_error(f"{key} must be a boolean")
-    return value
-
-
-def _resolve_use_proxy(table: Mapping[str, object], label: str) -> bool:
-    value = table.get("use_proxy", True)
-    if type(value) is not bool:
-        raise _config_error(f"{label}.use_proxy must be a boolean")
     return value
 
 
@@ -274,11 +256,6 @@ def _resolve_web_credentials(
     return tuple(credentials), tuple(transport_kinds)
 
 
-def _config_policy(policy: OperationPolicy) -> OperationPolicy:
-    """Validate supplied fields even on disabled operations. Check required keys at activation."""
-    return replace(policy, required_defaults=()) if policy.required_defaults else policy
-
-
 def _resolve_extra_body(
     table: Mapping[str, object],
     label: str,
@@ -311,21 +288,14 @@ def _resolve_extra_body(
         raise _config_error(f"{path} contains an unsupported operation")
     configured = {}
     for operation, fields in raw.items():
-        try:
-            configured[operation] = validate_native(fields)
-            resolve_options(_config_policy(policies[operation]), configured[operation], {})
-        except OptionError:
-            raise _config_error(f"Invalid provider options at {path}.{operation}") from None
+        configured[operation] = _native_defaults(fields, policies[operation], f"{path}.{operation}")
     return MappingProxyType(configured)
 
 
 def _require_search_defaults(
     label: str, policy: OperationPolicy | None, extra_body: Mapping[str, NativeOptions]
 ) -> None:
-    if policy is not None:
-        missing = policy.missing_default(extra_body.get("search", {}))
-        if missing is not None:
-            raise _config_error(f"{label}.extra_body.search.{missing} is required")
+    _require_defaults(policy, extra_body.get("search", {}), f"{label}.extra_body.search")
 
 
 def bind_endpoint_queries(
@@ -470,13 +440,6 @@ class ResolvedOAResolverConfig:
     credential_strategy: CredentialStrategy = "round_robin"
     use_proxy: bool = True
     extra_body: Mapping[str, NativeOptions] = field(default_factory=dict, repr=False)
-
-
-def _enabled(table: Mapping[str, object], label: str) -> bool:
-    value = table.get("enabled", False)
-    if not isinstance(value, bool):
-        raise _config_error(f"{label}.enabled must be a boolean")
-    return value
 
 
 def _validate_http_url(value: object, label: str) -> None:
