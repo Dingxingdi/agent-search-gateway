@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import ssl
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -7,16 +8,19 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 
+from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.provider_config import ProviderSet, resolve_providers
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
+from agent_search_gateway.providers.contracts import NativeAdapters
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import _HTTPAssembly, _HTTPViews, _RuntimeResources
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.alphaxiv import read_call, tool_response
+from tests.support.controlled import ManualClock
 
 
 def _providers(**declarations: object) -> ProviderSet:
@@ -51,16 +55,136 @@ def _credentials() -> list[dict[str, object]]:
 async def _views(
     providers: ProviderSet,
     respond: Callable[[httpx.Request], httpx.Response],
+    *,
+    timeout: float = 1,
 ) -> AsyncIterator[_HTTPViews]:
     def factory(**kwargs: object) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(respond))
 
     resources = _RuntimeResources()
-    assembly = _HTTPAssembly(resources, factory, None, RetryPolicy(1, 0, 0, 1))
+    assembly = _HTTPAssembly(resources, factory, None, RetryPolicy(1, 0, 0, timeout))
     try:
         yield await assembly.build_views(providers.providers, request_body_bytes=131072)
     finally:
         await resources.aclose()
+
+
+@pytest.mark.parametrize("prior_failure", [False, True])
+async def test_shared_quota_race_spends_only_the_remaining_selection_budget(
+    prior_failure: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    shared = {
+        "api_key_env": "FIRST",
+        "max_concurrency": 2,
+        "rate_limits": [{"requests": 1, "period_seconds": 4}],
+    }
+    credentials = [{**shared, "api_url": "https://native.test"}]
+    if prior_failure:
+        credentials.insert(0, _credentials()[1])
+    providers = _providers(
+        model={
+            "type": "llm",
+            "protocol": "openai",
+            "api_endpoint": "chat_completions",
+            "credentials": [{**shared, "api_url": "https://model.test"}],
+        },
+        valyu={
+            "credentials": credentials,
+            "academic": {"enabled": True},
+        },
+    )
+    clock = ManualClock()
+    sleeping = asyncio.Event()
+    selected = asyncio.Event()
+    resume = asyncio.Event()
+    sent: list[tuple[str, float]] = []
+
+    async def sleep(delay: float) -> None:
+        sleeping.set()
+        await clock.sleep(delay)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.host, clock.now))
+        if request.url.host == "m1.test":
+            return httpx.Response(400, json={})
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "done"}, "finish_reason": "stop"}]}
+        )
+
+    async def search(member: NativeAdapters) -> None:
+        if not prior_failure or sent:
+            selected.set()
+            await resume.wait()
+        await member.require_academic().search("topic")
+
+    async with _views(providers, respond, timeout=5) as views, asyncio.timeout(2):
+        llm = views.llm["model"]
+        one, two = await llm.try_reserve(), await llm.try_reserve()
+        assert one is not None and two is not None
+        gate = one.member.rate
+        assert gate is not None
+        pool = views.academic["valyu"]._pool
+        pool._monotonic = gate._monotonic = clock.monotonic
+        pool._sleep = gate._sleep = sleep
+        caplog.set_level(logging.DEBUG, logger="agent_search_gateway.providers.http")
+        task = asyncio.create_task(pool.invoke(search))
+        try:
+            await sleeping.wait()
+            sleeping.clear()
+            await clock.advance_to(3)
+            await asyncio.gather(one.release(), two.release())
+            await selected.wait()
+            await llm.complete_text(
+                LLMInvocation("model", "fixture"), [{"role": "user", "content": "q"}]
+            )
+            resume.set()
+            await sleeping.wait()
+            assert list(clock.sleepers.values()) == [5]
+            await clock.advance_to(5)
+            with pytest.raises(ExecutionFailure) as failure:
+                await task
+            if prior_failure:
+                assert "HTTP status 400" in str(failure.value)
+            else:
+                assert failure.value.reason == "rate_limit_wait_timeout"
+            waits = [
+                vars(record)["gateway_fields"]
+                for record in caplog.records
+                if getattr(record, "gateway_event", None) == "rate_limit_wait_timeout"
+            ]
+            assert [wait["elapsed_ms"] for wait in waits] == [5000]
+            assert gate.next_available_in_seconds() == 2
+            expected = [("m1.test", 0)] if prior_failure else []
+            assert sent == [*expected, ("model.test", 3)]
+            assert one.member.capacity is not None and one.member.capacity.in_use == 0
+            assert not clock.sleepers
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.gather(one.release(), two.release())
+
+
+async def test_duplicate_key_cannot_bypass_cooldown_but_another_key_can_send() -> None:
+    first, other = _credentials()
+    providers = _providers(
+        valyu={
+            "credentials": [first, {**first, "api_url": "https://alias.test"}, other],
+            "web": {"enabled": True},
+        }
+    )
+    hosts: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if len(hosts) == 1:
+            return httpx.Response(429, headers={"Retry-After": "60"})
+        return httpx.Response(200, json={"success": True, "results": []})
+
+    async with _views(providers, respond) as views, asyncio.timeout(2):
+        provider = views.web["valyu"]
+        await provider.search("fallback")
+        await provider.search("next")
+    assert hosts == ["m0.test", "m1.test", "m1.test"]
 
 
 async def test_valyu_rotates_web_academic_and_fetch_on_one_cursor() -> None:

@@ -243,7 +243,9 @@ class CredentialPool(Generic[A]):
                         with initial_rate_budget(member.rate, budget):
                             result = await operation(member.adapter)
                     except ExecutionFailure as exc:
-                        last_failure = exc
+                        # A lost permit race must not hide a previous member's failure.
+                        if last_failure is None or exc.reason != "rate_limit_wait_timeout":
+                            last_failure = exc
                         self._log(
                             "credential_exhausted"
                             if len(attempted) == len(self._members)
