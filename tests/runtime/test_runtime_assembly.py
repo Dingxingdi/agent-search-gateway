@@ -362,20 +362,20 @@ async def test_runtime_search_and_fetch_share_one_rate_gate(
         await runtime.aclose()
 
 
-async def test_runtime_exhausted_web_rate_allows_same_named_llm_and_agent(tmp_path: Path) -> None:
+async def test_runtime_exhausted_web_rate_allows_separate_llm_and_agent(tmp_path: Path) -> None:
     raw = _config()
     web = raw["web_providers"]
     llm = raw["llm_providers"]
     assert isinstance(web, dict) and isinstance(llm, dict)
     web["tavily"]["credentials"][0]["min_interval_seconds"] = 3600
-    llm["tavily"] = llm.pop("primary")
-    raw["fetch_llm"] = {"providers": [{"provider": "tavily", "model": "global"}]}
+    llm["tavily_llm"] = llm.pop("primary")
+    raw["fetch_llm"] = {"providers": [{"provider": "tavily_llm", "model": "global"}]}
     command = write_fake_cli(
         tmp_path,
         f'print(json.dumps({{"status": "SUCCESS", "response": {web_markdown()!r}}}))',
     )
     raw["agent_providers"] = {
-        "tavily": {"harness": "antigravity", "command": str(command), "search": {}}
+        "antigravity": {"harness": "antigravity", "command": str(command), "search": {}}
     }
     registry = build_default_registry()
 
@@ -395,11 +395,15 @@ async def test_runtime_exhausted_web_rate_allows_same_named_llm_and_agent(tmp_pa
         await runtime.web_search_providers[0].search("query")
         async with asyncio.timeout(3):
             assert (
-                await runtime.llm_clients["tavily"].complete_text(LLMInvocation("tavily", "m"), [])
+                await runtime.llm_clients["tavily_llm"].complete_text(
+                    LLMInvocation("tavily_llm", "m"), []
+                )
                 == "ok"
             )
             result = await runtime.search_orchestrator.search(
-                SearchRequest(question="q", providers={"agent:tavily": (SearchEntry(),)}),
+                SearchRequest(
+                    question="q", providers={"antigravity": (SearchEntry(interface="web"),)}
+                ),
                 request_id="11111111",
             )
             assert Path(result).is_file()
@@ -1226,14 +1230,19 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
         assert gate is not None and gate.max_observed_in_use == 1
         with pytest.raises(InputFailure) as caught:
             await search.search(
-                SearchRequest(question="q", providers={"llm:primary": (SearchEntry(),)}),
+                SearchRequest(question="q", providers={"primary": (SearchEntry(interface="web"),)}),
                 request_id="22222222",
             )
         assert caught.value.code is ErrorCode.BAD_REQUEST
         capacity = configured_capacity(runtime.llm_clients["secondary"])
         request = SearchRequest(
             question="q",
-            providers={"llm:secondary": (SearchEntry(model="override"), SearchEntry())},
+            providers={
+                "secondary": (
+                    SearchEntry(model="override", interface="web"),
+                    SearchEntry(interface="web"),
+                )
+            },
         )
         pending = asyncio.create_task(search.search(request, request_id="33333333"))
         try:

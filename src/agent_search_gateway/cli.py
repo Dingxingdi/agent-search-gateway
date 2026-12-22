@@ -103,7 +103,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="JSON",
         action=_JSONOnce,
         help=(
-            """Map each family:alias to an array of calls, e.g. '{"web:alias":[{}]}'. """
+            """Map each exact provider name to entries, e.g. '{"name":[{"interface":"web"}]}'. """
+            "Omit interface to try all enabled search interfaces (web, academic). "
+            "Multiple calls may incur extra charges. "
             "Each call can specify extra_body or a model where supported. " + warning
         ),
     )
@@ -111,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-others",
         action="store_true",
         default=None,
-        help="Also run other eligible providers with their defaults",
+        help="Also run eligible providers whose names were omitted",
     )
 
     fetch = subparsers.add_parser("fetch", allow_abbrev=False)

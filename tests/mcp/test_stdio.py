@@ -40,7 +40,11 @@ async def test_stdio_lifecycle(mcp_home: Path, args: tuple[str, ...]) -> None:
         with captured_stdio(mcp_home, *args) as capture:
             async with capture.client as client:
                 result = await client.call_tool(
-                    "search", {"keywords": ["find article"], "providers": {"web:keyword": [{}]}}
+                    "search",
+                    {
+                        "keywords": ["find article"],
+                        "providers": {"keyword": [{"interface": "web"}]},
+                    },
                 )
                 assert "Keyword abstract" in _text(result)
 
@@ -54,7 +58,14 @@ async def test_stdio_lifecycle(mcp_home: Path, args: tuple[str, ...]) -> None:
 
         assert not running.done()
         code, output, errors = await _filtering_cli(
-            paths, ["search", "--keywords", "still running", "--providers", '{"web:keyword":[{}]}']
+            paths,
+            [
+                "search",
+                "--keywords",
+                "still running",
+                "--providers",
+                '{"keyword":[{"interface":"web"}]}',
+            ],
         )
         assert code == 0 and errors == ""
         assert "Keyword abstract" in Path(output.strip()).read_text(encoding="utf-8")
@@ -102,7 +113,7 @@ async def test_transport_recovery_and_handshake(
     frontend: Frontend, mcp_home: Path, mode: ClientMode
 ) -> None:
     paths = RuntimePaths.from_home(mcp_home)
-    arguments = {"keywords": ["find article"], "providers": {"web:keyword": [{}]}}
+    arguments = {"keywords": ["find article"], "providers": {"keyword": [{"interface": "web"}]}}
     async with asyncio.timeout(25), frontend(mode) as client:
         if mode == "legacy":
             assert client.protocol_version == "2025-11-25"
@@ -139,9 +150,12 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         "keywords": ["GRPO", "DAPO"],
         "question": "Compare the published evidence on GRPO and DAPO",
         "providers": {
-            "web:tavily": [{"extra_body": {"max_results": 8}}],
-            "academic:arxiv": [{}],
-            "llm:main": [{"model": "small"}, {"model": "large"}],
+            "tavily": [{"interface": "web", "extra_body": {"max_results": 8}}],
+            "arxiv": [{"interface": "academic"}],
+            "main": [
+                {"interface": "web", "model": "small"},
+                {"interface": "web", "model": "large"},
+            ],
         },
         "include_others": False,
     }
@@ -153,9 +167,12 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
                 ("GRPO", "DAPO"),
                 "Compare the published evidence on GRPO and DAPO",
                 {
-                    "web:tavily": (SearchEntry(extra_body={"max_results": 8}),),
-                    "academic:arxiv": (SearchEntry(),),
-                    "llm:main": (SearchEntry("small"), SearchEntry("large")),
+                    "tavily": (SearchEntry(extra_body={"max_results": 8}, interface="web"),),
+                    "arxiv": (SearchEntry(interface="academic"),),
+                    "main": (
+                        SearchEntry("small", interface="web"),
+                        SearchEntry("large", interface="web"),
+                    ),
                 },
                 False,
             ),
@@ -163,20 +180,25 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         ),
         (
             "search",
-            {"keywords": [" papers "], "providers": {"academic:core": [{}]}},
-            SearchRequest(("papers",), providers={"academic:core": (SearchEntry(),)}),
+            {"keywords": [" papers "], "providers": {"core": [{"interface": "academic"}]}},
+            SearchRequest(("papers",), providers={"core": (SearchEntry(interface="academic"),)}),
             "",
         ),
         (
             "search",
-            {"question": " p ", "providers": {"llm:llm": [{"model": "m", "extra_body": {}}]}},
-            SearchRequest(question="p", providers={"llm:llm": (SearchEntry("m", {}),)}),
+            {
+                "question": " p ",
+                "providers": {"llm": [{"interface": "web", "model": "m", "extra_body": {}}]},
+            },
+            SearchRequest(
+                question="p", providers={"llm": (SearchEntry("m", {}, interface="web"),)}
+            ),
             ' {"abstract":"雪"}\r\n',
         ),
         (
             "search",
-            {"question": " a ", "providers": {"agent:agent": [{"model": "m2"}]}},
-            SearchRequest(question="a", providers={"agent:agent": (SearchEntry("m2"),)}),
+            {"question": " a ", "providers": {"agent": [{"interface": "web", "model": "m2"}]}},
+            SearchRequest(question="a", providers={"agent": (SearchEntry("m2", interface="web"),)}),
             '{"type":"paper"}\n{"type":"web"}\n',
         ),
         (

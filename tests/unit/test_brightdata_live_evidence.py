@@ -183,7 +183,7 @@ async def test_isolated_simulation_is_safe_and_disclosed(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {"web:brightdata": [{}]}
+        assert json.loads(args.providers) == {"brightdata": [{"interface": "web"}]}
         assert args.keywords == ["Python asyncio documentation"]
         assert args.question is args.include_others is None
     assert report["simulated"] is True and report["cleanup"] is True

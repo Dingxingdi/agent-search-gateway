@@ -85,13 +85,15 @@ def _private_workflow(request: SearchRequest | URLFetchRequest, defaults: Option
     # Inspect the decoded request before binding. A failed plan cannot tell us
     # which defaults or overrides the failing code may already have seen.
     if defaults.search:
-        if request.providers is None or request.include_others:
+        if request.providers is None:
             return True
-        if any(
-            key.alias in request.providers or f"{key.family}:{key.alias}" in request.providers
-            for key in defaults.search
-        ):
-            return True
+        for key in defaults.search:
+            entries = request.providers.get(key.provider)
+            if entries is None:
+                if request.include_others:
+                    return True
+            elif any(entry.interface in (None, key.interface) for entry in entries):
+                return True
     return any(
         entry.extra_body is not None or entry.model is not None
         for entries in (request.providers or {}).values()

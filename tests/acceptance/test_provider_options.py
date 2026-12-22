@@ -127,7 +127,8 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
     attempts: list[tuple[float, str, object]] = []
     native: dict[str, object] = {"nested": {_KEY: _VALUE, "items": [_ITEM, _QUERY]}}
     private = SearchRequest(
-        keywords=("initial",), providers={"web:tavily": (SearchEntry(extra_body=deepcopy(native)),)}
+        keywords=("initial",),
+        providers={"tavily": (SearchEntry(extra_body=deepcopy(native), interface="web"),)},
     )
     _assert_clean(repr(private))
 
@@ -190,7 +191,7 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
                 for gate in gates.values():
                     gate.release.set()
         last = await send_request(paths.socket_file, SearchRequest(keywords=("after",)))
-        assert private.providers == {"web:tavily": (SearchEntry(extra_body=native),)}
+        assert private.providers == {"tavily": (SearchEntry(extra_body=native, interface="web"),)}
         expected = {"query": "initial", **native}
         assert attempts == [
             (0, "Bearer synthetic-first", expected),

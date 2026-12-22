@@ -170,7 +170,7 @@ async def _keyword(paths: RuntimePaths, provider: str) -> None:
                 "--keywords",
                 "article",
                 "--providers",
-                json.dumps({f"web:{provider}": [{}]}),
+                json.dumps({provider: [{"interface": "web"}]}),
             ],
         )
     )
@@ -221,9 +221,9 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
         paths, upstream, web=("parallel",), web_options={"parallel": {"extra_body": defaults}}
     ):
         for raw, message in (
-            ('{"web:Parallel":[{}]}', "Search selector has no enabled match"),
+            ('{"Parallel":[{"interface":"web"}]}', "Search selector has no enabled match"),
             (
-                '{"web:parallel":[{"extra_body":{"search_queries":["private-marker"]}}]}',
+                '{"parallel":[{"extra_body":{"search_queries":["private-marker"]}}]}',
                 "Invalid provider options",
             ),
         ):
@@ -235,7 +235,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
         assert calls == []
 
         raw = (
-            '{"web:parallel":[{"extra_body":{"objective":"Find benchmark reports",'
+            '{"parallel":[{"extra_body":{"objective":"Find benchmark reports",'
             '"advanced_settings":{"fetch_policy":{"timeout_seconds":8,'
             '"disable_cache_fallback":false}}}}]}'
         )
@@ -260,7 +260,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
             },
         }
 
-        selected = [*query, "--providers", '{"web:parallel":[{}]}']
+        selected = [*query, "--providers", '{"parallel":[{"interface":"web"}]}']
         _successful_path(await _filtering_cli(paths, selected))
         assert len(calls) == 2
         assert json.loads(calls[1].content) == {
@@ -511,7 +511,14 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
     async with _gateway(paths, upstream, academic=_academic(options)):
         output = _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", query, "--providers", '{"academic:arxiv":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    query,
+                    "--providers",
+                    '{"arxiv":[{"interface":"academic"}]}',
+                ],
             )
         )
     [request] = calls
@@ -606,7 +613,8 @@ async def test_client_disconnect_does_not_cancel_running_workflow(
             writer.write(
                 encode_request(
                     SearchRequest(
-                        keywords=("article",), providers={"web:firecrawl": (SearchEntry(),)}
+                        keywords=("article",),
+                        providers={"firecrawl": (SearchEntry(interface="web"),)},
                     )
                 )
             )

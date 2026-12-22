@@ -103,7 +103,9 @@ def test_rejects_omission_of_both_search_inputs() -> None:
 def test_repeated_entries_preserve_absence_and_native_depth() -> None:
     from agent_search_gateway.search_request import parse_search_request
 
-    providers = strict_json_loads('{"llm:main":[{},{"extra_body":{}},{"model":"x"},{"model":"x"}]}')
+    providers = strict_json_loads(
+        '{"main":[{},{"extra_body":{},"interface":"academic"},{"model":"x"},{"model":"x"}]}'
+    )
 
     request = parse_search_request(
         {"question": "Q", "providers": providers, "include_others": False}
@@ -111,11 +113,11 @@ def test_repeated_entries_preserve_absence_and_native_depth() -> None:
 
     assert hasattr(models, "SearchEntry")
     assert request.providers is not None
-    assert list(request.providers) == ["llm:main"]
-    entries = request.providers["llm:main"]
+    assert list(request.providers) == ["main"]
+    entries = request.providers["main"]
     assert entries == (
         models.SearchEntry(),
-        models.SearchEntry(extra_body={}),
+        models.SearchEntry(extra_body={}, interface="academic"),
         models.SearchEntry(model="x"),
         models.SearchEntry(model="x"),
     )
@@ -123,9 +125,32 @@ def test_repeated_entries_preserve_absence_and_native_depth() -> None:
     assert request.include_others is False
 
 
+_INVALID_INTERFACES: tuple[object, ...] = (
+    None,
+    False,
+    1,
+    [],
+    {},
+    "Web",
+    " web ",
+    "fetch",
+    "resolve",
+)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
+        *[
+            pytest.param("providers", {name: [{}]}, id=f"invalid-name-{i}")
+            for i, name in enumerate(
+                ["", "web:exa", "academic:arxiv", "llm:chat", "agent:main", "a:b:c", ":x", "x:"]
+            )
+        ],
+        *[
+            pytest.param("providers", {"name": [{"interface": value}]}, id=f"interface-{i}")
+            for i, value in enumerate(_INVALID_INTERFACES)
+        ],
         pytest.param("providers", None, id="null-providers"),
         pytest.param("providers", {}, id="empty-providers"),
         pytest.param("providers", [], id="providers-array"),
@@ -183,7 +208,7 @@ def test_omitted_wrappers_remain_absent() -> None:
 def test_preserves_exact_wrapper_text_and_native_null() -> None:
     from agent_search_gateway.search_request import parse_search_request
 
-    selector = " lLm:雪 "
+    selector = " lLm 雪 "
     model = " private-model "
     native = {"x": None, "private-value": [True, 0]}
     request = parse_search_request(

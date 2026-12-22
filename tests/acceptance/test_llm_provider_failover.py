@@ -469,10 +469,10 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
         environ={**_ENV, "OA_EMAIL": "test@example.org"},
     ):
         lookup: dict[str, object] = {
-            "llm:primary": [{"model": "lookup", "extra_body": {"tools": tools}}],
-            "llm:chat": [{"model": "lookup"}],
+            "primary": [{"interface": "web", "model": "lookup", "extra_body": {"tools": tools}}],
+            "chat": [{"interface": "web", "model": "lookup"}],
         }
-        plain: dict[str, object] = {"llm:primary": [{"model": "plain"}]}
+        plain: dict[str, object] = {"primary": [{"interface": "web", "model": "plain"}]}
         for selection, expected, query, titles in [
             (lookup, [("primary", "lookup"), ("chat", "lookup")], "studies", ["beta", "alpha"]),
             (plain, [("primary", "plain")], "followup", ["gamma"]),
@@ -482,7 +482,7 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
             queries.clear()
             providers: dict[str, object] = dict(selection)
             if with_academic:
-                providers["academic:crossref"] = [{}]
+                providers["crossref"] = [{"interface": "academic"}]
             question = f"find {query}"
             argv = ["search", "--question", question]
             path = _successful_path(
@@ -662,7 +662,14 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
         _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
         search = asyncio.create_task(
             _filtering_cli(
-                paths, ["search", "--question", "find", "--providers", '{"llm:primary":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--question",
+                    "find",
+                    "--providers",
+                    '{"primary":[{"interface":"web"}]}',
+                ],
             )
         )
         try:
@@ -1024,13 +1031,19 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
     calls: list[tuple[str, str, str]] = []
     fetch_calls: list[str] = []
     primary_entries = [
-        {"model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
-        {"model": "lookup", "extra_body": {"metadata": {"variant": "two"}}},
-        {"model": "other", "extra_body": {"metadata": {"variant": "other"}}},
+        {"interface": "web", "model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
+        {"interface": "web", "model": "lookup", "extra_body": {"metadata": {"variant": "two"}}},
+        {"interface": "web", "model": "other", "extra_body": {"metadata": {"variant": "other"}}},
     ]
     providers = {
-        "llm:primary": primary_entries,
-        "llm:backup": [{"model": "lookup", "extra_body": {"metadata": {"variant": "failed"}}}],
+        "primary": primary_entries,
+        "backup": [
+            {
+                "interface": "web",
+                "model": "lookup",
+                "extra_body": {"metadata": {"variant": "failed"}},
+            }
+        ],
     }
     overrides = {
         "llm_providers": {
@@ -1107,7 +1120,7 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
         assert await _filtering_cli(paths, ["fetch", urls[0]]) == (0, "Page\n", "")
         assert calls[4:] == [("primary", "lookup", "fetch"), ("fetchonly", "safety", "fetch")]
         filtered = _successful_path(
-            await _filtering_cli(paths, [*base, json.dumps({"llm:primary": primary_entries[:2]})])
+            await _filtering_cli(paths, [*base, json.dumps({"primary": primary_entries[:2]})])
         )
         assert sorted(calls[6:]) == [("primary", "lookup", "one"), ("primary", "lookup", "two")]
         assert [json.loads(line) for line in filtered.read_text().splitlines()] == rows[:2]
@@ -1475,7 +1488,14 @@ api_key_env = "MEMBER_1"
         assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
         lookup = _successful_path(
             await _filtering_cli(
-                paths, ["search", "--question", "find", "--providers", '{"llm:searchonly":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--question",
+                    "find",
+                    "--providers",
+                    '{"searchonly":[{"interface":"web"}]}',
+                ],
             )
         )
         assert json.loads(lookup.read_text()) == {

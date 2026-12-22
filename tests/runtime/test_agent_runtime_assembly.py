@@ -11,6 +11,7 @@ import pytest
 from agent_search_gateway.concurrency import CapacityGate, ProviderQuotaManager
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
 from agent_search_gateway.models import AgentInvocation, RetryPolicy, SearchEntry, SearchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_options import (
@@ -211,14 +212,17 @@ async def test_runtime_binds_each_alias_and_does_not_retry_or_invoke_unselected_
     try:
         with pytest.raises(InputFailure):
             await runtime.search_orchestrator.search(
-                SearchRequest(question="q", providers={"agent:absent": (SearchEntry(),)}),
+                SearchRequest(question="q", providers={"absent": (SearchEntry(interface="web"),)}),
                 request_id="11111111",
             )
         assert not evidence.exists()
         with pytest.raises(ExecutionFailure):
             await runtime.search_orchestrator.search(
                 SearchRequest(
-                    question="q", providers={"agent:primary": (SearchEntry(), SearchEntry())}
+                    question="q",
+                    providers={
+                        "primary": (SearchEntry(interface="web"), SearchEntry(interface="web"))
+                    },
                 ),
                 request_id="11111111",
             )
@@ -229,7 +233,7 @@ async def test_runtime_binds_each_alias_and_does_not_retry_or_invoke_unselected_
         assert all(row["argv"][5] == "7s" and "--model" not in row["argv"] for row in first)
         with pytest.raises(ExecutionFailure):
             await runtime.search_orchestrator.search(
-                SearchRequest(question="q", providers={"agent:second": (SearchEntry(),)}),
+                SearchRequest(question="q", providers={"second": (SearchEntry(interface="web"),)}),
                 request_id="22222222",
             )
         last = json.loads(evidence.read_text().splitlines()[-1])
@@ -330,8 +334,8 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
                 keywords=("shared",),
                 question="Find shared",
                 providers={
-                    "academic:crossref": (SearchEntry(),),
-                    "academic:openalex": (SearchEntry(),),
+                    "crossref": (SearchEntry(interface="academic"),),
+                    "openalex": (SearchEntry(interface="academic"),),
                 },
             ),
             request_id="11111111",
@@ -394,9 +398,9 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
     ).providers[-1]
     config = declaration.agent
     assert config is not None
-    web, academic, fetch = (
-        declaration.interfaces[key].invocation for key in ("web", "academic", "fetch")
-    )
+    web = declaration.interfaces["web"].invocation
+    academic = declaration.interfaces["academic"].invocation
+    fetch = declaration.interfaces["fetch"].invocation
     assert isinstance(web, AgentInvocation)
     assert isinstance(academic, AgentInvocation)
     assert isinstance(fetch, AgentInvocation)
@@ -522,7 +526,13 @@ async def test_agent_rejects_all_fetch_overrides_and_foreign_reservations(tmp_pa
     other = _agent_fetch(tmp_path / "missing", gate)
     url = normalize_url("https://example.test")
     assert prepare_selected_options([provider], "fetch", None) == {}
-    for override in ({}, {"model": "other"}, {"command": "other"}, {"extra_body": {}}):
+    overrides: tuple[dict[str, object], ...] = (
+        {},
+        {"model": "other"},
+        {"command": "other"},
+        {"extra_body": {}},
+    )
+    for override in overrides:
         with pytest.raises(OptionError):
             prepare_selected_options([provider], "fetch", {provider.name: override})
     ticket = await provider.try_reserve_fetch()
@@ -597,11 +607,10 @@ async def test_agent_fetch_validates_url_prompt_before_charging_and_releases_bef
     assert failure.value.reason == "input_budget_unfit"
     assert gate.in_use == 0
     observed = []
-    parse = generated_fetch.parse_fetch_markdown
 
     def observe(text: str) -> URLFetchCandidate:
         observed.append(gate.in_use)
-        return parse(text)
+        return parse_fetch_markdown(text)
 
     monkeypatch.setattr(generated_fetch, "parse_fetch_markdown", observe)
     url = normalize_url("https://example.test/page?x=1")

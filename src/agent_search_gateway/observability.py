@@ -394,9 +394,9 @@ _search_invocation: ContextVar[tuple[str, str, int] | None] = ContextVar(
 
 
 @contextmanager
-def search_invocation_context(family: str, alias: str, ordinal: int) -> Iterator[None]:
+def search_invocation_context(provider: str, interface: str, ordinal: int) -> Iterator[None]:
     """Bind the planner's identity to a scheduled task and its descendants."""
-    previous = _search_invocation.set((family, alias, ordinal))
+    previous = _search_invocation.set((provider, interface, ordinal))
     try:
         yield
     finally:
@@ -420,7 +420,7 @@ def log_event(
         invocation = _search_invocation.get()
         if invocation is not None:
             # Never let fields originating downstream override the configured identity.
-            fields["family"], fields["alias"], fields["ordinal"] = invocation
+            fields["provider"], fields["interface"], fields["ordinal"] = invocation
         identity = _credential_identity.get()
         if (
             identity is not None

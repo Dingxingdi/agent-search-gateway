@@ -202,7 +202,7 @@ async def _check_daemon_commands(cli: Path, alias: Path, home: Path) -> None:
                     "--keywords",
                     query,
                     "--providers",
-                    '{"web:langsearch":[{}]}',
+                    '{"langsearch":[{"interface":"web"}]}',
                 )
                 assert result.returncode == 0 and not result.stderr, result.stderr
                 assert events == ["search"]

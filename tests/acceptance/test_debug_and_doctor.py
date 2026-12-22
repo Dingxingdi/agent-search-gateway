@@ -1245,11 +1245,18 @@ async def test_private_search_failures_across_cli_and_daemon(
         return httpx.Response(200, json={"error": {"type": "private-type", "message": message}})
 
     providers = {
-        "llm:main": [
-            {"model": "private-model"},
-            {"model": "configured-default", "extra_body": {"private-feature": ["private-value"]}},
+        "main": [
+            {"interface": "web", "model": "private-model"},
+            {
+                "interface": "web",
+                "model": "configured-default",
+                "extra_body": {"private-feature": ["private-value"]},
+            },
         ],
-        "agent:helper": [{"model": "assistant"}, {"model": "private-agent"}],
+        "helper": [
+            {"interface": "web", "model": "assistant"},
+            {"interface": "web", "model": "private-agent"},
+        ],
     }
     with TemporaryDirectory(dir="/tmp") as directory, gateway_events() as events:
         home = Path(directory)
@@ -1306,11 +1313,13 @@ async def test_private_search_failures_across_cli_and_daemon(
             terminal = [(rid, f) for rid, name, f in events if name == "search_call_finished"]
             assert len(terminal) == 4
             assert len({rid for rid, _ in terminal}) == 1 and terminal[0][0] is not None
-            assert {(f["family"], f["alias"], f["ordinal"], f["outcome"]) for _, f in terminal} == {
-                ("llm", "main", 0, "failure"),
-                ("llm", "main", 1, "failure"),
-                ("agent", "helper", 0, "failure"),
-                ("agent", "helper", 1, "failure"),
+            assert {
+                (f["interface"], f["provider"], f["ordinal"], f["outcome"]) for _, f in terminal
+            } == {
+                ("web", "main", 0, "failure"),
+                ("web", "main", 1, "failure"),
+                ("web", "helper", 0, "failure"),
+                ("web", "helper", 1, "failure"),
             }
             processes = [f for _, name, f in events if name == "agent_process_diagnostic"]
             assert sorted(f["exit_code"] for f in processes) == [0, 7]
@@ -1320,7 +1329,7 @@ async def test_private_search_failures_across_cli_and_daemon(
             previews = [f for _, name, f in events if name == "upstream_body_preview"]
             assert len(previews) == 4
             for fields in previews:
-                assert fields["family"] == "llm"
+                assert fields["interface"] == "web" and fields["provider"] == "main"
                 assert fields["request_body_preview"] is fields["response_body_preview"] is None
         else:
             assert not paths.debug_log_file.exists()

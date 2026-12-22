@@ -790,9 +790,9 @@ def test_agent_example_config_matches_documented_command() -> None:
     assert parsed == [
         SearchRequest(
             question="Find sources about agent evaluation",
-            providers={"agent:antigravity_main": (entry,)},
+            providers={"antigravity_main": (entry,)},
         )
-        for entry in (SearchEntry(), SearchEntry(model="MODEL"))
+        for entry in (SearchEntry(interface="web"), SearchEntry(model="MODEL", interface="web"))
     ]
 
 
@@ -845,16 +845,18 @@ async def test_alphaxiv_and_epochal_examples_reach_the_documented_operations(
     paper = "https://arxiv.org/abs/1706.03762"
     page = "https://example.org/"
     assert requests == [
-        SearchRequest(("DDPM",), providers={"academic:alphaxiv": (SearchEntry(),)}),
+        SearchRequest(("DDPM",), providers={"alphaxiv": (SearchEntry(interface="academic"),)}),
         SearchRequest(
             ("RAG", "open-domain QA"),
             question=question,
-            providers={"academic:alphaxiv": (SearchEntry(extra_body={"difficulty": 5}),)},
+            providers={
+                "alphaxiv": (SearchEntry(extra_body={"difficulty": 5}, interface="academic"),)
+            },
         ),
         URLFetchRequest(paper),
         SearchRequest(
             question=topic,
-            providers={"web:epochal": (SearchEntry(extra_body={"num_results": 10}),)},
+            providers={"epochal": (SearchEntry(extra_body={"num_results": 10}, interface="web"),)},
         ),
         URLFetchRequest(page, options={"epochal": {"max_characters": 100000}}),
     ]
@@ -949,13 +951,17 @@ async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_
         ("GRPO", "DAPO"), question="Compare the published evidence on GRPO and DAPO"
     )
     assert requests[1] == SearchRequest(
-        ('"retrieval evaluation"',), providers={"academic:arxiv": (SearchEntry(),)}
+        ('"retrieval evaluation"',), providers={"arxiv": (SearchEntry(interface="academic"),)}
     )
-    assert requests[2] == SearchRequest(("-literal",), providers={"web:brave": (SearchEntry(),)})
+    assert requests[2] == SearchRequest(
+        ("-literal",), providers={"brave": (SearchEntry(interface="web"),)}
+    )
     assert requests[3] == SearchRequest(
         ("graph", "sampling"),
         providers={
-            "web:parallel": (SearchEntry(extra_body={"objective": "Find benchmark reports"}),)
+            "parallel": (
+                SearchEntry(extra_body={"objective": "Find benchmark reports"}, interface="web"),
+            )
         },
         include_others=True,
     )
@@ -965,8 +971,8 @@ async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_
     (mcp,) = re.findall(r"```json\n(.*?)```", contract, re.S)
     mixed = parse_search_request(json.loads(mcp))
     assert mixed.include_others is False
-    assert mixed.providers and mixed.providers["web:tavily"] == (
-        SearchEntry(extra_body={"max_results": 8}),
+    assert mixed.providers and mixed.providers["tavily"] == (
+        SearchEntry(extra_body={"max_results": 8}, interface="web"),
     )
     requests.append(mixed)
 
@@ -1022,7 +1028,8 @@ async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_
             targets.append(
                 [
                     (
-                        f"{c.key.family}:{c.key.alias}",
+                        c.key.provider,
+                        c.key.interface,
                         c.invocation.model if isinstance(c, LLMCall) else None,
                     )
                     for c in calls
@@ -1031,17 +1038,17 @@ async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_
     finally:
         await runtime.aclose()
     assert config.llm.public_pool.invocations == fetch_defaults
-    native = [(f"web:{name}", None) for name in ("brave", "parallel", "tavily", "linkup")]
-    academic = [("academic:arxiv", None)]
-    models = [("llm:main", "small"), ("llm:main", "large")]
+    native = [(name, "web", None) for name in ("brave", "parallel", "tavily", "linkup")]
+    academic = [("arxiv", "academic", None)]
+    models = [("main", "web", "small"), ("main", "web", "large")]
     assert targets == [
-        native + academic + [("llm:main", "small"), ("agent:helper", None)],
+        native + academic + [("main", "web", "small"), ("helper", "web", None)],
         academic,
-        [("web:brave", None)],
+        [("brave", "web", None)],
         native + academic,
         models,
-        [("web:parallel", None)],
-        [("web:tavily", None)] + academic + models,
+        [("parallel", "web", None)],
+        [("tavily", "web", None)] + academic + models,
     ]
 
 
@@ -1083,17 +1090,19 @@ def test_readme_documents_request_scoped_provider_and_model_selection() -> None:
     parser = build_parser()
     requests = [_request_from_args(parser.parse_args(shlex.split(line))) for line in examples]
     assert requests == [
-        SearchRequest(("query",), providers={key: (SearchEntry(),)})
-        for key in (
-            "web:tavily",
-            "web:nimble",
-            "web:context_dev",
-            "web:valyu",
-            "academic:arxiv",
-            "academic:valyu",
+        SearchRequest(("query",), providers={key: (entry,)})
+        for key, entry in (
+            ("tavily", SearchEntry(interface="web")),
+            ("nimble", SearchEntry(interface="web")),
+            ("context_dev", SearchEntry(interface="web")),
+            ("valyu", SearchEntry(interface="web")),
+            ("arxiv", SearchEntry(interface="academic")),
+            ("valyu", SearchEntry(interface="academic")),
         )
     ] + [
-        SearchRequest(question="prompt", providers={"llm:openai_main": (SearchEntry(model),)})
+        SearchRequest(
+            question="prompt", providers={"openai_main": (SearchEntry(model, interface="web"),)}
+        )
         for model in (None, "gpt-5")
     ]
 
@@ -1191,10 +1200,11 @@ async def test_provider_default_migration_reproduces_v9_requests(tmp_path: Path)
     (command,) = re.findall(r"^asg (.+)$", section, re.M)
     request = _request_from_args(build_parser().parse_args(shlex.split(command)))
     assert request == SearchRequest(
-        ("retrieval",), providers={"web:open_websearch": (SearchEntry(extra_body={"limit": 7}),)}
+        ("retrieval",),
+        providers={"open_websearch": (SearchEntry(extra_body={"limit": 7}, interface="web"),)},
     )
     assert isinstance(request, SearchRequest) and request.providers
-    (entry,) = request.providers["web:open_websearch"]
+    (entry,) = request.providers["open_websearch"]
     assert entry.extra_body is not None
     await check_example_request(
         tmp_path,
@@ -1217,12 +1227,13 @@ def test_provider_option_migration_and_examples_match_runtime() -> None:
         SearchRequest(
             ("retrieval",),
             providers={
-                "web:parallel": (
+                "parallel": (
                     SearchEntry(
                         extra_body={
                             "objective": "Find benchmark reports",
                             "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
-                        }
+                        },
+                        interface="web",
                     ),
                 )
             },
@@ -1230,22 +1241,24 @@ def test_provider_option_migration_and_examples_match_runtime() -> None:
         SearchRequest(
             ("retrieval",),
             providers={
-                "web:parallel": (SearchEntry(extra_body={"mode": "fast"}),),
-                "web:tavily": (SearchEntry(extra_body={"max_results": 5}),),
+                "parallel": (SearchEntry(extra_body={"mode": "fast"}, interface="web"),),
+                "tavily": (SearchEntry(extra_body={"max_results": 5}, interface="web"),),
             },
             include_others=True,
         ),
         SearchRequest(
             ("retrieval",),
             providers={
-                "academic:semantic_scholar": (
-                    SearchEntry(extra_body={"year": "2024-2025", "limit": 5}),
+                "semantic_scholar": (
+                    SearchEntry(extra_body={"year": "2024-2025", "limit": 5}, interface="academic"),
                 )
             },
         ),
         SearchRequest(
             question="retrieval",
-            providers={"llm:openai_main": (SearchEntry("gpt-4o-mini", {"temperature": 0.2}),)},
+            providers={
+                "openai_main": (SearchEntry("gpt-4o-mini", {"temperature": 0.2}, interface="web"),)
+            },
         ),
         URLFetchRequest("https://example.org/", options={"firecrawl": {"parsers": ["pdf"]}}),
     ]
@@ -1824,7 +1837,8 @@ def test_deepseek_usage_documents_configuration_and_native_contract(
     parser = build_parser()
     parsed = [_request_from_args(parser.parse_args(shlex.split(command))) for command in commands]
     assert any(
-        isinstance(req, SearchRequest) and req.providers == {"web:deepseek": (SearchEntry(),)}
+        isinstance(req, SearchRequest)
+        and req.providers == {"deepseek": (SearchEntry(interface="web"),)}
         for req in parsed
     )
     assert URLFetchRequest("https://example.org/") in parsed

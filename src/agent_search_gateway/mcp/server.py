@@ -4,7 +4,7 @@ import asyncio
 import sys
 from collections.abc import Mapping
 from ipaddress import ip_address
-from typing import Annotated
+from typing import Annotated, Literal
 
 from mcp import types
 from mcp.server import Server
@@ -26,6 +26,7 @@ from .adapter import AdapterFailure, GatewayAdapter
 class _SearchEntry(TypedDict, total=False):
     model: str
     extra_body: dict[str, object]
+    interface: Literal["web", "academic"]
 
 
 @with_config(strict=True, extra="forbid")
@@ -50,9 +51,11 @@ class _FetchArgs(BaseModel, strict=True, extra="forbid"):
 _TOOLS = {
     "search": (
         _SEARCH_ARGS.json_schema(),
-        "Search with keywords, a question, or both. Return JSONL text. Map each exact provider "
-        "alias (e.g. web:alias) to an array of calls. Each call can set a model or native options "
-        "in extra_body where supported. Set include_others to also run other eligible providers. "
+        "Search with keywords, a question, or both. Return JSONL text. "
+        "Map each exact provider name to an array of entries. Set interface to web or academic. "
+        "Omitting interface tries all enabled search interfaces and can increase costs. "
+        "Set model at the entry root and native options in extra_body where supported. "
+        "Set include_others to run eligible providers whose names were omitted. "
         "Never include secrets.",
     ),
     "fetch": (

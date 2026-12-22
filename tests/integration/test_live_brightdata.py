@@ -404,7 +404,7 @@ async def _run_case(
             async with asyncio.timeout_at(deadline - 5):
                 with ExitStack() as observers:
                     probe.observe_adapter(runtime, observers)
-                    argv = _search_argv("web:brightdata", _QUERY)
+                    argv = _search_argv("brightdata", _QUERY)
                     if stage == "fetch":
                         argv = ["fetch", _TARGET]
                         for name in ("judge", "safety"):

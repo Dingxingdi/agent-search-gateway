@@ -62,7 +62,7 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
         active = asyncio.create_task(
             send_request(
                 paths.socket_file,
-                SearchRequest(question="q", providers={"agent:primary": (SearchEntry(),)}),
+                SearchRequest(question="q", providers={"primary": (SearchEntry(interface="web"),)}),
             )
         )
         try:

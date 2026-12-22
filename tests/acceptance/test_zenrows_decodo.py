@@ -428,7 +428,9 @@ async def test_explicit_search_admits_only_metadata(paths: RuntimePaths, provide
     async with _gateway(paths, _transport(calls, responses), web=_PROVIDERS) as runtime:
         assert {p.name for p in runtime.web_search_providers} == set(_PROVIDERS)
         assert {p.name for p in runtime.web_fetch_providers} == set(_PROVIDERS)
-        results = await _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
+        results = await _search_rows(
+            paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+        )
         assert results == [
             {"type": "web", "url": _TARGET, "abstract": "Article abstract"},
             {"type": "web", "url": "https://article.test/other", "abstract": "Fallback title"},
@@ -571,7 +573,7 @@ async def test_stage_enablement(
 
         if enable_search:
             results = await _search_rows(
-                paths, "--providers", json.dumps({f"web:{provider}": [{}]})
+                paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
             )
             assert results == [{"type": "web", "url": _TARGET, "abstract": "Article abstract"}]
             _assert_metadata(runtime, results)
@@ -586,14 +588,14 @@ async def test_stage_enablement(
                     "--keywords",
                     _QUERY,
                     "--providers",
-                    json.dumps({f"web:{provider}": [{}]}),
+                    json.dumps({provider: [{"interface": "web"}]}),
                 ],
             ) == (1, "", f"{search_error.message}\n")
             assert (
                 await send_request(
                     paths.socket_file,
                     SearchRequest(
-                        keywords=(_QUERY,), providers={f"web:{provider}": (SearchEntry(),)}
+                        keywords=(_QUERY,), providers={provider: (SearchEntry(interface="web"),)}
                     ),
                 )
                 == search_error
@@ -649,7 +651,13 @@ async def test_disabled_search_selection_does_not_dispatch_active_peer(
         assert [p.name for p in runtime.web_fetch_providers] == [provider]
         assert await _filtering_cli(
             paths,
-            ["search", "--keywords", _QUERY, "--providers", json.dumps({f"web:{provider}": [{}]})],
+            [
+                "search",
+                "--keywords",
+                _QUERY,
+                "--providers",
+                json.dumps({provider: [{"interface": "web"}]}),
+            ],
         ) == (
             1,
             "",
@@ -658,7 +666,9 @@ async def test_disabled_search_selection_does_not_dispatch_active_peer(
         assert (
             await send_request(
                 paths.socket_file,
-                SearchRequest(keywords=(_QUERY,), providers={f"web:{provider}": (SearchEntry(),)}),
+                SearchRequest(
+                    keywords=(_QUERY,), providers={provider: (SearchEntry(interface="web"),)}
+                ),
             )
             == error
         )
@@ -703,7 +713,9 @@ async def test_successful_search_does_not_switch_members(
         web_options=_member_options(provider),
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
-        results = await _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
+        results = await _search_rows(
+            paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+        )
         expected = (
             [{"type": "web", "url": _TARGET, "abstract": "Partial survivor"}]
             if outcome == "partial"
@@ -738,7 +750,9 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths, provider: str) ->
     ) as runtime:
         assert {p.name for p in runtime.web_search_providers} == set(_PROVIDERS)
         assert [p.name for p in runtime.web_fetch_providers] == [provider]
-        results = await _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
+        results = await _search_rows(
+            paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+        )
         assert results == [{"type": "web", "url": _TARGET, "abstract": "Article abstract"}]
         _assert_metadata(runtime, results)
         assert len(calls) == 1 and _assert_web_request(calls[0], provider) == "search"
@@ -827,7 +841,9 @@ async def test_search_member_fallback(paths: RuntimePaths, provider: str, failur
         web_options=_member_options(provider),
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
-        results = await _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
+        results = await _search_rows(
+            paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+        )
         assert results == [{"type": "web", "url": _TARGET, "abstract": "Backup abstract"}]
         _assert_metadata(runtime, results)
         assert runtime.store.get(normalize_url(failed_url)) is None
@@ -1046,7 +1062,7 @@ async def test_shared_member_gate(paths: RuntimePaths, provider: str) -> None:
         gates = (first_gate, second_gate)
 
         search = asyncio.create_task(
-            _search_rows(paths, "--providers", json.dumps({f"web:{provider}": [{}]}))
+            _search_rows(paths, "--providers", json.dumps({provider: [{"interface": "web"}]}))
         )
         try:
             await asyncio.wait_for(search_entered.wait(), timeout=1)

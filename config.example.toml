@@ -9,8 +9,8 @@
 # Both modes keep SSL_CERT_FILE (preferred) / SSL_CERT_DIR CA settings. Restart after edits.
 #
 # See README.md#unified-search-migration and README.md#provider-options-migration.
-# Without --providers, Search can call all eligible aliases. Repeated entries cost extra.
-# Use --providers '{"web:parallel":[{}]}' for one Search target. Fetch keeps its --options map.
+# Omitting interface tries all enabled Search interfaces. Each call can incur charges.
+# Use --providers '{"parallel":[{"interface":"web"}]}' for one Search target. Fetch keeps its --options map.
 # Put native defaults in extra_body.search or extra_body.fetch on the Web provider,
 # extra_body.search on academic providers, or extra_body.resolve on an OA resolver.
 # Put LLM Search defaults under llm_providers.<alias>.search and keep Fetch invocations separate.
@@ -607,7 +607,7 @@ api_key_env = "OPENAI_API_KEY"
 max_concurrency = 2
 
 # Set one complete default per searchable alias. Omit this table for Fetch-only aliases.
-# For multiple calls, send an explicit array of entries for llm:openai_main in the request.
+# For multiple calls, send an explicit array of entries for openai_main with interface set to web.
 [llm_providers.openai_main.search]
 model = "gpt-4o-mini"
 extra_body = {}

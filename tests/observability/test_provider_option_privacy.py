@@ -180,8 +180,8 @@ async def test_private_llm_stage_and_provider_failure_diagnostics(tmp_path: Path
         result_writer=ResultWriter(tmp_path),
         logger=logger,
     )
-    entry = SearchEntry(extra_body={"private-feature": _MARK})
-    request = SearchRequest(question="prompt", providers={"llm:main": (entry, entry)})
+    entry = SearchEntry(extra_body={"private-feature": _MARK}, interface="web")
+    request = SearchRequest(question="prompt", providers={"main": (entry, entry)})
     with pytest.raises(ExecutionFailure) as caught:
         await orchestrator.search(request, request_id="11223344")
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED

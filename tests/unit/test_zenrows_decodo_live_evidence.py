@@ -1698,7 +1698,7 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {f"web:{provider}": [{}]}
+        assert json.loads(args.providers) == {provider: [{"interface": "web"}]}
         assert args.keywords == ["Python asyncio documentation"]
         assert args.question is args.include_others is None
 

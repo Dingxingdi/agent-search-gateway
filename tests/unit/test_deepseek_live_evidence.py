@@ -688,7 +688,7 @@ async def test_real_pipeline_with_simulated_transport_is_disclosed(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {"web:deepseek": [{}]}
+        assert json.loads(args.providers) == {"deepseek": [{"interface": "web"}]}
         assert args.keywords == [_QUERY] and args.question is args.include_others is None
     assert report["category"] == "verified" and report["accepted"] == calls == 1
     assert report["simulated"] is True and report["cleanup"] is True

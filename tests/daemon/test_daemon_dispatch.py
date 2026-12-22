@@ -70,8 +70,10 @@ async def test_daemon_dispatches_agent_request_with_selectors_and_reserved_id(
     try:
         async with asyncio.timeout(2):
             await daemon.ready.wait()
-            one = SearchRequest(question="one", providers={"agent:a": (SearchEntry("m"),)})
-            two = SearchRequest(question="two", providers={"agent:b": (SearchEntry(),)})
+            one = SearchRequest(
+                question="one", providers={"a": (SearchEntry("m", interface="web"),)}
+            )
+            two = SearchRequest(question="two", providers={"b": (SearchEntry(interface="web"),)})
             three = SearchRequest(question="three")
             results = await asyncio.gather(
                 send_request(paths.socket_file, one),
@@ -89,7 +91,9 @@ async def test_daemon_dispatches_agent_request_with_selectors_and_reserved_id(
             ) == ErrorResponse(ErrorCode.NO_SEARCH_PROVIDERS, "No enabled search providers")
             assert await send_request(
                 paths.socket_file,
-                SearchRequest(question="bad-filter", providers={"agent:missing": (SearchEntry(),)}),
+                SearchRequest(
+                    question="bad-filter", providers={"missing": (SearchEntry(interface="web"),)}
+                ),
             ) == ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
         assert runtime.search_orchestrator.calls[:3] == [
             (one, "22222222"),
@@ -138,8 +142,8 @@ async def test_one_search_frame_owns_one_id_and_one_workflow(tmp_path: Path) -> 
         keywords=("one", "two"),
         question="compare",
         providers={
-            "web:main": (SearchEntry(extra_body={"nested": [1]}),),
-            "llm:main": (SearchEntry("first"), SearchEntry("second")),
+            "web_main": (SearchEntry(extra_body={"nested": [1]}, interface="web"),),
+            "main": (SearchEntry("first", interface="web"), SearchEntry("second", interface="web")),
         },
         include_others=True,
     )
@@ -174,12 +178,19 @@ async def test_daemon_forwards_canonical_options_only_to_the_matching_workflow(
     task = asyncio.create_task(daemon.start())
     requests = (
         SearchRequest(
-            ("one",), providers={"web:p": (SearchEntry(extra_body={"objective": "find"}),)}
+            ("one",),
+            providers={"p": (SearchEntry(extra_body={"objective": "find"}, interface="web"),)},
         ),
         SearchRequest(
-            ("two",), providers={"academic:arxiv": (SearchEntry(extra_body={"order": "newest"}),)}
+            ("two",),
+            providers={
+                "arxiv": (SearchEntry(extra_body={"order": "newest"}, interface="academic"),)
+            },
         ),
-        SearchRequest(question="three", providers={"llm:llm": (SearchEntry("m", {"top_p": 0.8}),)}),
+        SearchRequest(
+            question="three",
+            providers={"llm": (SearchEntry("m", {"top_p": 0.8}, interface="web"),)},
+        ),
         SearchRequest(("default",)),
     )
     fetch = URLFetchRequest("https://example.com", options={"p": {"p": {"list": [True]}}})
@@ -204,13 +215,17 @@ async def test_daemon_forwards_selectors_and_defaults_over_socket(tmp_path: Path
     )
     task = asyncio.create_task(daemon.start())
     requests = [
-        SearchRequest(("query",), providers={"web:exa": (SearchEntry(),)}),
+        SearchRequest(("query",), providers={"exa": (SearchEntry(interface="web"),)}),
         SearchRequest(("query",)),
-        SearchRequest(("query",), providers={"academic:arxiv": (SearchEntry(),)}),
+        SearchRequest(("query",), providers={"arxiv": (SearchEntry(interface="academic"),)}),
         SearchRequest(("query",), include_others=False),
-        SearchRequest(question="prompt", providers={"llm:openai_main": (SearchEntry(),)}),
+        SearchRequest(
+            question="prompt", providers={"openai_main": (SearchEntry(interface="web"),)}
+        ),
         SearchRequest(question="prompt", providers={"openai_main": (SearchEntry("gpt-5"),)}),
-        SearchRequest(question="prompt", providers={"llm:openai_main": (SearchEntry("gpt-5"),)}),
+        SearchRequest(
+            question="prompt", providers={"openai_main": (SearchEntry("gpt-5", interface="web"),)}
+        ),
         SearchRequest(question="prompt"),
     ]
     try:
@@ -236,9 +251,15 @@ async def test_daemon_concurrent_llm_selectors_keep_request_identity(tmp_path: P
     )
     task = asyncio.create_task(daemon.start())
     requests = [
-        SearchRequest(question="provider-only", providers={"llm:openai_main": (SearchEntry(),)}),
-        SearchRequest(question="model", providers={"llm:openai_main": (SearchEntry("gpt-5"),)}),
-        SearchRequest(question="both", providers={"llm:azure_main": (SearchEntry("gpt-5"),)}),
+        SearchRequest(
+            question="provider-only", providers={"openai_main": (SearchEntry(interface="web"),)}
+        ),
+        SearchRequest(
+            question="model", providers={"openai_main": (SearchEntry("gpt-5", interface="web"),)}
+        ),
+        SearchRequest(
+            question="both", providers={"azure_main": (SearchEntry("gpt-5", interface="web"),)}
+        ),
         SearchRequest(question="default"),
     ]
     try:
@@ -276,7 +297,7 @@ async def test_daemon_loads_runtime_binds_socket_and_dispatches_typed_requests(
     for request in (
         SearchRequest(("hello",)),
         SearchRequest(question="find"),
-        SearchRequest(("papers",), providers={"academic:arxiv": (SearchEntry(),)}),
+        SearchRequest(("papers",), providers={"arxiv": (SearchEntry(interface="academic"),)}),
     ):
         response = await send_request(paths.socket_file, request)
         assert isinstance(response, SuccessResponse)
@@ -349,7 +370,12 @@ async def test_restart_discards_mixed_search_admissions_and_keeps_results(tmp_pa
             assert fresh.store.get(url) is None
             repeated = SearchRequest(
                 question="compare",
-                providers={"llm:openai_main": (SearchEntry(), SearchEntry("gpt-5-mini"))},
+                providers={
+                    "openai_main": (
+                        SearchEntry(interface="web"),
+                        SearchEntry("gpt-5-mini", interface="web"),
+                    )
+                },
             )
             assert await send_request(paths.socket_file, repeated) == SuccessResponse(
                 str(paths.results_dir / "search-22222222.jsonl")

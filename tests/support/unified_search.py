@@ -195,7 +195,7 @@ class _Events(logging.Handler):
         event = getattr(record, "gateway_event", None)
         fields = getattr(record, "gateway_fields", {})
         if event == "search_call_finished":
-            name = fields["alias"]
+            name = fields["provider"]
             if name == "main":
                 name = ("small", "large")[fields["ordinal"]]
             self.finished.append((name, fields["outcome"]))
@@ -204,8 +204,8 @@ class _Events(logging.Handler):
             self.counts[event][fields["provider"]] += 1
         elif event == "quota_waiting" and fields["provider"] == "main":
             self.waiting.set()
-        elif event == "provider_started" and "family" in fields:
-            self.branches[(fields["family"], fields["alias"], fields["ordinal"])] += 1
+        elif event == "provider_started" and "interface" in fields:
+            self.branches[(fields["interface"], fields["provider"], fields["ordinal"])] += 1
 
 
 class Scenario:
@@ -218,7 +218,9 @@ class Scenario:
         self.home = home
         self.paths = RuntimePaths.from_home(home)
         self.runtime: Runtime
-        providers = {"llm:main": [{"model": "small"}, {"model": "large"}]}
+        providers = {
+            "main": [{"interface": "web", "model": "small"}, {"interface": "web", "model": "large"}]
+        }
         self.request: dict[str, object] = {
             "keywords": ["graph", "sampling"],
             "question": QUESTION,
@@ -388,7 +390,7 @@ class Scenario:
 
     def check_attempts(self, selected: tuple[str, ...]) -> None:
         assert Counter(self.attempts) == Counter(n for n in selected if n != "helper")
-        branches = [("llm", "main", 0), ("llm", "main", 1)]
+        branches = [("web", "main", 0), ("web", "main", 1)]
         if "helper" in selected:
             branches.extend(
                 [
@@ -396,7 +398,7 @@ class Scenario:
                     ("web", "late", 0),
                     ("academic", "openalex", 0),
                     ("academic", "core", 0),
-                    ("agent", "helper", 0),
+                    ("web", "helper", 0),
                 ]
             )
         assert self.events.branches == Counter(branches)

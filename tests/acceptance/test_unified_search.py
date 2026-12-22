@@ -93,7 +93,7 @@ async def test_unfamiliar_registration_routes_without_shared_code_changes() -> N
         return httpx.Response(200, json=[row])
 
     fields = {"keywords": ["graph", "sampling"], "question": "Which graphs?"}
-    index = {"web:ochre": [{"extra_body": {"mode": "index"}}]}
+    index = {"ochre": [{"interface": "web", "extra_body": {"mode": "index"}}]}
     argv = ["search", "--keywords", "graph", "sampling", "--question", "Which graphs?"]
     with TemporaryDirectory(dir="/tmp") as directory:
         home = Path(directory)
@@ -104,8 +104,10 @@ async def test_unfamiliar_registration_routes_without_shared_code_changes() -> N
             http_frontend(home) as client,
         ):
             invalid = {
-                "web:first": [{}],
-                "web:ochre": [{"extra_body": {"mode": "index", "query": "private-marker"}}],
+                "first": [{"interface": "web"}],
+                "ochre": [
+                    {"interface": "web", "extra_body": {"mode": "index", "query": "private-marker"}}
+                ],
             }
             result = await client.call_tool("search", {"question": "q", "providers": invalid})
             assert _text(result, error=True) == (
@@ -174,9 +176,9 @@ async def _mixed_search(
 ) -> bytes:
     error = scenario.mode == "failure"
     providers: dict[str, object] = {
-        "web:epochal": [{}],
-        "academic:arxiv": [{}],
-        "academic:alphaxiv": [{}],
+        "epochal": [{"interface": "web"}],
+        "arxiv": [{"interface": "academic"}],
+        "alphaxiv": [{"interface": "academic"}],
     }
     keywords = ["graph", "search sampling"]
     before = set(scenario.paths.results_dir.glob("*"))

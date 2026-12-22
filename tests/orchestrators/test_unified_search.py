@@ -69,8 +69,8 @@ async def test_invalid_web_batch_cannot_admit_an_earlier_valid_body(
     broken = FakeKeywordSearchProvider("a", [first, cast(KeywordSearchHit, object()), second])
     healthy = FakeKeywordSearchProvider("b", [second])
     binding = BoundSearch("query", None)
-    bad = WebCall(SearchKey("web", "a"), 3, broken, binding)
-    good = WebCall(SearchKey("web", "b"), 0, healthy, binding)
+    bad = WebCall(SearchKey("a", "web"), 3, broken, binding)
+    good = WebCall(SearchKey("b", "web"), 0, healthy, binding)
 
     assert callable(getattr(orchestrator, "_run_call", None))
     failed = await orchestrator._run_call(bad)
@@ -99,7 +99,7 @@ async def test_academic_batch_preserves_paper_fields_and_prepared_binding(
     paper = PaperSearchHit("db", "id", "private title", doi="10.1234/id", url="https://a.test/")
     provider = FakeAcademicSearchProvider("db", [paper])
     options = PreparedOptions({"size": 3}, private=True)
-    call = AcademicCall(SearchKey("academic", "db"), 2, provider, BoundSearch("terms", options))
+    call = AcademicCall(SearchKey("db", "academic"), 2, provider, BoundSearch("terms", options))
     batch = await orchestrator._run_call(call)
     assert batch == search.PaperBatch(call.key, 2, (paper,))
     assert "private title" not in repr(batch)
@@ -139,7 +139,7 @@ async def test_academic_rejects_invalid_results(
 ) -> None:
     provider = Mock(search=AsyncMock(return_value=result))
     provider.name = "db"
-    call = AcademicCall(SearchKey("academic", "db"), 0, provider, BoundSearch("q", None))
+    call = AcademicCall(SearchKey("db", "academic"), 0, provider, BoundSearch("q", None))
     failed = await orchestrator._run_call(call)
     assert failed == search.CallFailure(call.key, 0, "execution_failure")
 
@@ -191,13 +191,11 @@ async def test_provider_failure_is_local_but_staging_defects_and_cancellation_pr
 
 
 _MODELS: list[LLMCall | AgentCall] = [
-    LLMCall(
-        SearchKey("llm", "shared"), 4, LLMInvocation("shared", "secret", model_supplied=True), "q"
-    ),
+    LLMCall(SearchKey("llm", "web"), 4, LLMInvocation("llm", "secret", model_supplied=True), "q"),
     AgentCall(
-        SearchKey("agent", "shared"),
+        SearchKey("agent", "web"),
         4,
-        AgentInvocation("shared", "secret", model_supplied=True),
+        AgentInvocation("agent", "secret", model_supplied=True),
         "q",
     ),
 ]
@@ -214,7 +212,9 @@ async def test_model_results_are_bodyless_web_hits_without_api_redirect_rewritin
     caplog.set_level("DEBUG", logger=search.__name__)
     doi = "https://doi.org/10.1234/id"
     wrapper = "https://google.com/goto?url=https%3A%2F%2Fa.test%2F"
-    generate = getattr(stages, f"{call.key.family}_search_markdown")
+    generate = (
+        stages.llm_search_markdown if isinstance(call, LLMCall) else stages.agent_search_markdown
+    )
     generate.return_value = (
         f"## Result\nURL: {doi}\nAbstract: A\n## Result\nURL: {wrapper}\nAbstract: B"
     )
@@ -235,7 +235,9 @@ async def test_model_results_are_bodyless_web_hits_without_api_redirect_rewritin
 async def test_model_empty_success_and_malformed_batches_are_distinct(
     orchestrator: search.SearchOrchestrator, stages: Mock, call: LLMCall | AgentCall
 ) -> None:
-    generate = getattr(stages, f"{call.key.family}_search_markdown")
+    generate = (
+        stages.llm_search_markdown if isinstance(call, LLMCall) else stages.agent_search_markdown
+    )
     generate.return_value = "## Result\nURL: https://a.test/\nAbstract: "
     assert await orchestrator._run_call(call) == search.WebBatch(call.key, 4, ())
     invalid = search.CallFailure(call.key, 4, "invalid_markdown")
@@ -253,7 +255,9 @@ async def test_model_failure_only_retains_safe_reason_and_diagnostics(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("DEBUG", logger=search.__name__)
-    generate = getattr(stages, f"{call.key.family}_search_markdown")
+    generate = (
+        stages.llm_search_markdown if isinstance(call, LLMCall) else stages.agent_search_markdown
+    )
     generate.side_effect = ExecutionFailure(
         ErrorCode.LLM_STAGE_FAILED,
         "secret",
@@ -316,8 +320,8 @@ async def test_late_unique_source_blocks_publication_until_settled(
     native.name = papers.name = "shared"
     binding = BoundSearch("q", None)
     calls = (
-        WebCall(SearchKey("web", "shared"), 0, native, binding),
-        AcademicCall(SearchKey("academic", "shared"), 1, papers, binding),
+        WebCall(SearchKey("shared", "web"), 0, native, binding),
+        AcademicCall(SearchKey("shared", "academic"), 1, papers, binding),
         *_MODELS,
     )
     async with asyncio.timeout(3):
@@ -333,10 +337,10 @@ async def test_late_unique_source_blocks_publication_until_settled(
         slow.release.set()
         batches = await pending
 
-    assert [(batch.key.family, batch.ordinal) for batch in batches] == [
-        ("web", 0),
-        ("academic", 1),
-        ("agent", 4),
+    assert [(batch.key.provider, batch.key.interface, batch.ordinal) for batch in batches] == [
+        ("shared", "web", 0),
+        ("shared", "academic", 1),
+        ("agent", "web", 4),
     ]
     assert [[hit.url for hit in batch.hits] for batch in batches] == [
         [late.url],
@@ -344,13 +348,19 @@ async def test_late_unique_source_blocks_publication_until_settled(
         ["https://fast.test/"],
     ]
     assert [
-        (event["family"], event["alias"], event["ordinal"], event["outcome"], event.get("reason"))
+        (
+            event["provider"],
+            event["interface"],
+            event["ordinal"],
+            event["outcome"],
+            event.get("reason"),
+        )
         for event in _terminal_events(caplog)
     ] == [
-        ("agent", "shared", 4, "success", None),
-        ("academic", "shared", 1, "empty", None),
-        ("llm", "shared", 4, "failure", "timeout"),
-        ("web", "shared", 0, "success", None),
+        ("agent", "web", 4, "success", None),
+        ("shared", "academic", 1, "empty", None),
+        ("llm", "web", 4, "failure", "timeout"),
+        ("shared", "web", 0, "success", None),
     ]
     assert "secret" not in repr([vars(record) for record in caplog.records])
 
@@ -373,7 +383,7 @@ async def test_only_eligible_batches_count_as_completed(
     assert not stages.mock_calls
 
     empty = FakeKeywordSearchProvider("empty", [])
-    key = SearchKey("web", "empty")
+    key = SearchKey("empty", "web")
     batches = await orchestrator._collect_calls(
         (WebCall(key, 0, empty, BoundSearch("q", None)), *calls)
     )
@@ -428,7 +438,7 @@ async def test_collector_drains_once_and_preserves_original_exit(
                 await owner
     assert cleaned.is_set()
     assert cleanup.calls == 1
-    assert [(event["family"], event["outcome"]) for event in _terminal_events(caplog)] == [
+    assert [(event["provider"], event["outcome"]) for event in _terminal_events(caplog)] == [
         ("llm", "failure" if defect else "success"),
         ("agent", "cancelled"),
     ]
@@ -483,7 +493,7 @@ async def test_partial_scheduling_failure_drains_even_unstarted_calls(
         await orchestrator._collect_calls(_MODELS)
     assert not stages.mock_calls
     (event,) = _terminal_events(caplog)
-    assert (event["family"], event["ordinal"], event["outcome"]) == ("llm", 4, "cancelled")
+    assert (event["provider"], event["ordinal"], event["outcome"]) == ("llm", 4, "cancelled")
 
 
 async def test_invocation_identity_overrides_nested_fields_and_resets(
@@ -497,8 +507,8 @@ async def test_invocation_identity_overrides_nested_fields_and_resets(
             logger,
             logging.DEBUG,
             "attempt",
-            family="spoof",
-            alias="secret",
+            interface="spoof",
+            provider="secret",
             ordinal=999,
             branch="web",
             attempt=2,
@@ -514,8 +524,8 @@ async def test_invocation_identity_overrides_nested_fields_and_resets(
     log_event(logger, logging.DEBUG, "followup")
     fields = [vars(record)["gateway_fields"] for record in caplog.records]
     assert fields.pop() == {}
-    assert {entry["family"] for entry in fields} == {"llm", "agent"}
-    assert all((entry["alias"], entry["ordinal"]) == ("shared", 4) for entry in fields)
+    assert {entry["provider"] for entry in fields} == {"llm", "agent"}
+    assert all((entry["interface"], entry["ordinal"]) == ("web", 4) for entry in fields)
     attempts = [entry for entry in fields if "attempt" in entry]
     assert [(entry["branch"], entry["attempt"]) for entry in attempts] == [
         ("web", 2),
@@ -608,16 +618,22 @@ async def test_input_incompatible_calls_have_private_safe_diagnostics(
     web = FakeKeywordSearchProvider("eligible", [])
     coordinator = search.SearchOrchestrator(
         keyword_providers=(web,),
-        llm_invocations=(LLMInvocation("shared", "default"),),
-        llm_protocols={"shared": ("openai", "responses")},
-        agent_invocations=(AgentInvocation("shared", "default"),),
+        llm_invocations=(LLMInvocation("llm", "default"),),
+        llm_protocols={"llm": ("openai", "responses")},
+        agent_invocations=(AgentInvocation("agent", "default"),),
         stages=stages,
         store=store,
         result_writer=writer,
     )
     request = SearchRequest(
         keywords=("private-term",),
-        providers={"shared": (SearchEntry(), SearchEntry(model="private-model"))},
+        providers={
+            name: (
+                SearchEntry(interface="web"),
+                SearchEntry(model="private-model", interface="web"),
+            )
+            for name in ("llm", "agent")
+        },
         include_others=not all_skipped,
     )
 
@@ -638,8 +654,8 @@ async def test_input_incompatible_calls_have_private_safe_diagnostics(
         if getattr(record, "gateway_event", None) == "search_call_skipped"
     ]
     assert skipped == [
-        {"family": family, "alias": "shared", "ordinal": index, "reason": "input_incompatible"}
-        for family in ("llm", "agent")
+        {"provider": provider, "interface": "web", "ordinal": index, "reason": "input_incompatible"}
+        for provider in ("llm", "agent")
         for index in (0, 1)
     ]
     assert not stages.mock_calls

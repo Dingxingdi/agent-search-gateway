@@ -266,9 +266,7 @@ async def _command(paths: RuntimePaths, e: Evidence, arg: str) -> tuple[int, str
             e.control_error = response.error.value
         return response
 
-    argv = (
-        ["fetch", arg] if e.operation == "fetch" else _search_argv(f"{e.family}:{e.provider}", arg)
-    )
+    argv = ["fetch", arg] if e.operation == "fetch" else _search_argv(e.provider, arg, e.family)
     output = io.StringIO()
     e.commands += 1
     e.control_error = None

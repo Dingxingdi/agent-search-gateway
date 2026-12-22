@@ -37,17 +37,25 @@ def _plan(request: SearchRequest, invocations: tuple[LLMInvocation, ...]) -> lis
             ],
         ),
         (
-            {"llm:openai_main": (SearchEntry(), SearchEntry(model="gpt-5-mini"))},
+            {
+                "openai_main": (
+                    SearchEntry(interface="web"),
+                    SearchEntry(model="gpt-5-mini", interface="web"),
+                )
+            },
             [("openai_main", "gpt-5", 0), ("openai_main", "gpt-5-mini", 1)],
         ),
         (
             {
-                "llm:azure_main": (SearchEntry(model="gpt-5"),),
-                "llm:openai_main": (SearchEntry(model="gpt-5"),),
+                "azure_main": (SearchEntry(model="gpt-5", interface="web"),),
+                "openai_main": (SearchEntry(model="gpt-5", interface="web"),),
             },
             [("openai_main", "gpt-5", 0), ("azure_main", "gpt-5", 0)],
         ),
-        ({"llm:openai_main": (SearchEntry(model="gpt-5"),)}, [("openai_main", "gpt-5", 0)]),
+        (
+            {"openai_main": (SearchEntry(model="gpt-5", interface="web"),)},
+            [("openai_main", "gpt-5", 0)],
+        ),
     ],
 )
 def test_llm_selection_matrix_preserves_alias_and_entry_order(
@@ -55,16 +63,18 @@ def test_llm_selection_matrix_preserves_alias_and_entry_order(
 ) -> None:
     defaults = _invocations()
     selected = _plan(SearchRequest(question="q", providers=providers), defaults)
-    assert [(call.key.alias, call.invocation.model, call.ordinal) for call in selected] == expected
+    assert [
+        (call.key.provider, call.invocation.model, call.ordinal) for call in selected
+    ] == expected
     assert all(call.invocation is not default for call in selected for default in defaults)
     assert defaults == _invocations()
 
 
 def test_duplicate_pair_retains_distinct_extra_body_and_identity() -> None:
     defaults = _invocations()
-    first = SearchEntry()
-    second = SearchEntry(extra_body={"temperature": 0.9})
-    request = SearchRequest(question="q", providers={"llm:openai_main": (first, second, first)})
+    first = SearchEntry(interface="web")
+    second = SearchEntry(extra_body={"temperature": 0.9}, interface="web")
+    request = SearchRequest(question="q", providers={"openai_main": (first, second, first)})
     calls = _plan(request, defaults)
     assert [call.ordinal for call in calls] == [0, 1, 2]
     assert [call.invocation.model for call in calls] == ["gpt-5"] * 3
@@ -82,12 +92,12 @@ def test_duplicate_pair_retains_distinct_extra_body_and_identity() -> None:
 @pytest.mark.parametrize(
     ("selector", "entry", "message"),
     [
-        ("llm:OPENAI_MAIN", {}, "Search selector has no enabled match"),
-        ("llm: openai_main ", {}, "Search selector has no enabled match"),
+        ("OPENAI_MAIN", {}, "Search selector has no enabled match"),
+        (" openai_main ", {}, "Search selector has no enabled match"),
         ("", {}, "Invalid search providers"),
         (" \t ", {"model": "gpt-5"}, "Invalid search providers"),
         ("openai_main", {"model": ""}, "Invalid search providers"),
-        ("llm:openai_main", {"model": " \t "}, "Invalid search providers"),
+        ("openai_main", {"model": " \t "}, "Invalid search providers"),
     ],
 )
 def test_llm_selector_exactness_and_blank_values(
@@ -111,19 +121,20 @@ def test_llm_empty_runtime_distinguishes_invalid_and_unavailable_selection() -> 
     with pytest.raises(InputFailure, match="Search selector has no enabled match"):
         _plan(
             SearchRequest(
-                question="q", providers={"llm:missing": (SearchEntry(model="missing-model"),)}
+                question="q",
+                providers={"missing": (SearchEntry(model="missing-model", interface="web"),)},
             ),
             (),
         )
 
 
-@pytest.mark.parametrize("selector", ["llm:azure_main", "llm:openai_main", "llm:fetch_only"])
+@pytest.mark.parametrize("selector", ["azure_main", "openai_main", "fetch_only"])
 def test_llm_options_cannot_target_a_separate_alias(selector: str) -> None:
     with pytest.raises(InputFailure) as error:
         parse_search_request(
             {
                 "question": "prompt",
-                "providers": {"llm:deepseek_main": [{}]},
+                "providers": {"deepseek_main": [{"interface": "web"}]},
                 "options": {selector: {}},
             }
         )

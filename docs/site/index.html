@@ -177,7 +177,7 @@ uv tool install .
         Follow the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#unified-search-migration">unified search migration</a>
         and run <code>asg doctor</code> before restarting. Search can reach every eligible source.
         This example sets an <code>objective</code> for a single call to Parallel.</p>
-      <pre><code>asg search --keywords retrieval --providers &#39;{&quot;web:parallel&quot;:[{&quot;extra_body&quot;:{&quot;objective&quot;:&quot;Find benchmark reports&quot;}}]}&#39;</code></pre>
+      <pre><code>asg search --keywords retrieval --providers &#39;{&quot;parallel&quot;:[{&quot;interface&quot;:&quot;web&quot;,&quot;extra_body&quot;:{&quot;objective&quot;:&quot;Find benchmark reports&quot;}}]}&#39;</code></pre>
     </section>
 
     <div class="grid">

@@ -249,9 +249,11 @@ async def _check_search_results(
     native: dict[str, object],
 ) -> dict[str, object]:
     before = set(paths.results_dir.resolve().glob("search-*.jsonl"))
-    entry: dict[str, object] = {"extra_body": native}
-    selector = f"{kind}:{provider}"
-    providers = {selector: [entry]}
+    entry: dict[str, object] = {
+        "interface": "academic" if kind == "academic" else "web",
+        "extra_body": native,
+    }
+    providers = {provider: [entry]}
     arguments: dict[str, object] = {"providers": providers}
     if kind == "llm":
         entry["model"] = "lookup"
@@ -408,7 +410,7 @@ async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> No
                 invalid_entry = {"extra_body": {"search_queries": ["private-marker"]}}
                 for invalid in (
                     {"keywords": ["q"], "providers": {"private-marker": [{}]}},
-                    {"keywords": ["q"], "providers": {"web:parallel": [invalid_entry]}},
+                    {"keywords": ["q"], "providers": {"parallel": [invalid_entry]}},
                 ):
                     rejected = _text(await client.call_tool("search", invalid), error=True)
                     assert rejected == (
@@ -416,7 +418,10 @@ async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> No
                     )
                     assert not calls
                 await _search_file_text(
-                    client, paths, keywords=["retrieval"], providers={"web:parallel": [{}]}
+                    client,
+                    paths,
+                    keywords=["retrieval"],
+                    providers={"parallel": [{"interface": "web"}]},
                 )
                 (request,) = calls
                 assert json.loads(request.content) == {
@@ -621,7 +626,11 @@ async def test_paper_admission_includes_landing_url_and_excludes_pdf(mcp_home: P
             client,
             paths,
             keywords=["academic topic"],
-            providers={"academic:openalex": [{}], "academic:core": [{}], "academic:crossref": [{}]},
+            providers={
+                "openalex": [{"interface": "academic"}],
+                "core": [{"interface": "academic"}],
+                "crossref": [{"interface": "academic"}],
+            },
         )
         first = json.loads(text.splitlines()[0])
         assert first["type"] == "paper"
@@ -688,27 +697,35 @@ async def test_explicit_entries_reach_selected_model_invocations(
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with asyncio.timeout(25), _running_daemon(daemon), frontend("auto") as client:
         unmatched = await client.call_tool(
-            "search", {"question": "unmatched", "providers": {f"{kind}:OpenAI_main": [{}]}}
+            "search",
+            {"question": "unmatched", "providers": {"OpenAI_main": [{"interface": "web"}]}},
         )
         assert ErrorCode.BAD_REQUEST.value in _text(unmatched, error=True)
         assert all(not recorder.text_calls for recorder in recorders.values())
         assert not list(paths.results_dir.glob("*.jsonl"))
 
         primary = ("openai_main", "gpt-5")
-        key = f"{kind}:openai_main"
+        key = "openai_main"
         cases: list[tuple[str, dict[str, object], list[tuple[str, str]]]] = [
             (
                 "two models",
-                {key: [{}, {"model": "gpt-5-mini"}]},
+                {key: [{"interface": "web"}, {"interface": "web", "model": "gpt-5-mini"}]},
                 [primary, ("openai_main", "gpt-5-mini")],
             ),
             (
                 "two aliases",
-                {key: [{"model": "gpt-5"}], f"{kind}:azure_main": [{"model": "gpt-5"}]},
+                {
+                    key: [{"interface": "web", "model": "gpt-5"}],
+                    "azure_main": [{"interface": "web", "model": "gpt-5"}],
+                },
                 [primary, ("azure_main", "gpt-5")],
             ),
-            ("one model", {key: [{"model": "gpt-5"}]}, [primary]),
-            ("new model", {key: [{"model": "unknown"}]}, [("openai_main", "unknown")]),
+            ("one model", {key: [{"interface": "web", "model": "gpt-5"}]}, [primary]),
+            (
+                "new model",
+                {key: [{"interface": "web", "model": "unknown"}]},
+                [("openai_main", "unknown")],
+            ),
         ]
         expected_calls: Counter[tuple[str, str, str]] = Counter()
         for prompt, providers, selected in cases:
@@ -755,7 +772,7 @@ async def test_provider_selector_reaches_only_the_requested_search_provider(
     async with asyncio.timeout(25), frontend("auto") as client:
         family = "web" if kind == "keyword" else "academic"
         text = await _search_file_text(
-            client, paths, keywords=["selected"], providers={f"{family}:{alias}": [{}]}
+            client, paths, keywords=["selected"], providers={alias: [{"interface": family}]}
         )
         assert json.loads(text)["url"] == f"https://example.com/{kind}/{alias}"
         for keyword in runtime.keyword_providers:
@@ -772,7 +789,10 @@ async def test_keyword_partial_success_and_all_failed_selection(
     alpha.failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "offline provider failed")
     async with asyncio.timeout(25), frontend("auto") as client:
         text = await _search_file_text(
-            client, paths, keywords=["partial"], providers={"web:alpha": [{}], "web:beta": [{}]}
+            client,
+            paths,
+            keywords=["partial"],
+            providers={"alpha": [{"interface": "web"}], "beta": [{"interface": "web"}]},
         )
         assert json.loads(text) == {
             "type": "web",
@@ -782,7 +802,7 @@ async def test_keyword_partial_success_and_all_failed_selection(
         assert alpha.calls == beta.calls == ["partial"]
         files = set(paths.results_dir.glob("*.jsonl"))
         failed = await client.call_tool(
-            "search", {"keywords": ["failed"], "providers": {"web:alpha": [{}]}}
+            "search", {"keywords": ["failed"], "providers": {"alpha": [{"interface": "web"}]}}
         )
         assert ErrorCode.ALL_PROVIDERS_FAILED.value in _text(failed, error=True)
         assert alpha.calls == ["partial", "failed"]
@@ -1018,7 +1038,10 @@ async def test_independent_lifecycle_keeps_other_frontend_and_cli_live(
             async with survivor as live:
                 async with closing as client:
                     text = await _search_file_text(
-                        client, paths, keywords=[close_first], providers={"web:keyword": [{}]}
+                        client,
+                        paths,
+                        keywords=[close_first],
+                        providers={"keyword": [{"interface": "web"}]},
                     )
                     url = json.loads(text)["url"]
                 if close_first == "stdio":
@@ -1037,7 +1060,7 @@ async def test_independent_lifecycle_keeps_other_frontend_and_cli_live(
                     "--keywords",
                     "after both closed",
                     "--providers",
-                    '{"web:keyword":[{}]}',
+                    '{"keyword":[{"interface":"web"}]}',
                 ],
             )
         )
@@ -1208,11 +1231,16 @@ async def test_overlapping_cli_and_mcp_preserve_native_entries_across_retries(
 
     first = {"mode": "index", "filters": {"region": "private-cli"}}
     sibling = {"filters": {"region": "private-sibling"}}
-    providers = {"web:ochre": [{"extra_body": first}, {"extra_body": sibling}]}
+    providers = {
+        "ochre": [
+            {"interface": "web", "extra_body": first},
+            {"interface": "web", "extra_body": sibling},
+        ]
+    }
     concurrent = {"filters": {"region": "private-mcp"}}
     request = {
         "question": "concurrent",
-        "providers": {"web:ochre": [{"extra_body": concurrent}]},
+        "providers": {"ochre": [{"interface": "web", "extra_body": concurrent}]},
     }
     with gateway_events() as trace:
         async with (
@@ -1251,7 +1279,7 @@ async def test_overlapping_cli_and_mcp_preserve_native_entries_across_retries(
             assert _text(await client.call_tool("fetch", {"url": PAPER})) == "Body"
             assert [body["model"] for body in stages] == ["judge", "safety"]
             assert "private-" not in repr(stages) and all("filters" not in body for body in stages)
-            plain = {"question": "later", "providers": {"web:ochre": [{}]}}
+            plain = {"question": "later", "providers": {"ochre": [{"interface": "web"}]}}
             assert _text(await client.call_tool("search", plain)) == ""
 
     cli_id = path.stem.removeprefix("search-")
@@ -1270,7 +1298,7 @@ async def test_overlapping_cli_and_mcp_preserve_native_entries_across_retries(
 
     assert "private-" not in repr(trace)
     assert Counter(
-        (rid, fields["family"], fields["alias"], fields["ordinal"], fields["outcome"])
+        (rid, fields["interface"], fields["provider"], fields["ordinal"], fields["outcome"])
         for rid, name, fields in trace
         if name == "search_call_finished"
     ) == Counter(
@@ -1281,7 +1309,7 @@ async def test_overlapping_cli_and_mcp_preserve_native_entries_across_retries(
             (later_id, "web", "ochre", 0, "empty"),
         ]
     )
-    events = [(name, fields) for _, name, fields in trace if fields.get("alias") == "ochre"]
+    events = [(name, fields) for _, name, fields in trace if fields.get("provider") == "ochre"]
     counts = Counter(name for name, _ in events)
     assert counts["provider_started"] == counts["search_call_finished"] == 4
     assert counts["http_attempt_started"] == counts["rate_gate_acquired"] == 6
@@ -1310,7 +1338,10 @@ async def test_configured_extension_keeps_only_its_own_search_previews_private(
     with gateway_events() as trace:
         async with extension_gateway(mcp_home, respond), http_frontend(mcp_home) as client:
             for alias in ("ochre", "first"):
-                request = {"question": "visible-follow-up", "providers": {f"web:{alias}": [{}]}}
+                request = {
+                    "question": "visible-follow-up",
+                    "providers": {alias: [{"interface": "web"}]},
+                }
                 assert _text(await client.call_tool("search", request)) == ""
 
     private, public = [fields for _, name, fields in trace if name == "upstream_body_preview"]
@@ -1332,13 +1363,13 @@ async def test_private_reflection_stays_out_of_socket_and_mcp_errors(mcp_home: P
         return httpx.Response(400, json={"message": request.content.decode()})
 
     options: dict[str, object] = {"private-feature": "private-value"}
-    providers = {"web:ochre": [{"extra_body": options}]}
+    providers = {"ochre": [{"interface": "web", "extra_body": options}]}
     async with extension_gateway(mcp_home, respond), http_frontend(mcp_home) as client:
         response = await send_request(
             paths.socket_file,
             SearchRequest(
                 question="private-input",
-                providers={"web:ochre": (SearchEntry(extra_body=options),)},
+                providers={"ochre": (SearchEntry(extra_body=options, interface="web"),)},
             ),
         )
         assert response == ErrorResponse(

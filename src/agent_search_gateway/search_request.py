@@ -7,7 +7,7 @@ from .models import SearchEntry, SearchRequest
 from .provider_options import OptionError, validate_native
 
 _SEARCH_FIELDS = frozenset({"keywords", "question", "providers", "include_others"})
-_ENTRY_FIELDS = frozenset({"model", "extra_body"})
+_ENTRY_FIELDS = frozenset({"model", "extra_body", "interface"})
 _INVALID_PROVIDERS = "Invalid search providers"
 
 
@@ -35,13 +35,16 @@ def _normalize_keywords(value: object) -> tuple[str, ...]:
 def _parse_entry(value: object) -> SearchEntry:
     if not isinstance(value, dict) or value.keys() - _ENTRY_FIELDS:
         raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_PROVIDERS)
+    interface = value.get("interface")
+    if "interface" in value and interface not in ("web", "academic"):
+        raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_PROVIDERS)
     model = _require_text(value["model"], _INVALID_PROVIDERS) if "model" in value else None
     try:
         extra_body = validate_native(value["extra_body"]) if "extra_body" in value else None
     except OptionError:
         pass
     else:
-        return SearchEntry(model=model, extra_body=extra_body)
+        return SearchEntry(model=model, extra_body=extra_body, interface=interface)
     raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_PROVIDERS)
 
 
@@ -52,7 +55,7 @@ def _parse_providers(value: object) -> dict[str, tuple[SearchEntry, ...]]:
     providers: dict[str, tuple[SearchEntry, ...]] = {}
     for key, entries in value.items():
         selector = _require_text(key, _INVALID_PROVIDERS)
-        if not isinstance(entries, list) or not entries:
+        if ":" in selector or not isinstance(entries, list) or not entries:
             raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_PROVIDERS)
         providers[selector] = tuple(_parse_entry(entry) for entry in entries)
     return providers

@@ -129,6 +129,7 @@ class StageDecision:
 class SearchEntry:
     model: str | None = field(default=None, repr=False)
     extra_body: NativeOptions | None = field(default=None, repr=False)
+    interface: Literal["web", "academic"] | None = None
 
 
 @dataclass(frozen=True, slots=True)

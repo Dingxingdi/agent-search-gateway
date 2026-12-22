@@ -114,7 +114,7 @@ async def test_live_valyu_drivers_target_disjoint_search_namespaces(
     assert command.await_args is not None
     args = command.await_args.args[0]
     assert args.command == "search" and args.keywords == [query]
-    assert json.loads(args.providers) == {f"{family}:valyu": [{}]}
+    assert json.loads(args.providers) == {"valyu": [{"interface": family}]}
     assert args.question is args.include_others is None
     _, body = _SEARCH["valyu"]
     assert isinstance(body, dict)
@@ -172,7 +172,7 @@ async def test_verified_contract_through_private_cli(
         else:
             family = "academic" if label == "L7" else "web"
             assert args.command == "search" and args.include_others is None
-            assert json.loads(args.providers) == {f"{family}:{provider}": [{}]}
+            assert json.loads(args.providers) == {provider: [{"interface": family}]}
             assert args.question is None and len(args.keywords) == 1
             route, expected = _SEARCH[provider]
             assert isinstance(expected, dict)

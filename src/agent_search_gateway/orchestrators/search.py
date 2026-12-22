@@ -125,7 +125,7 @@ class SearchOrchestrator:
         self._stages = stages
         self._store = store
         self._result_writer = result_writer
-        academic_names = tuple(key.alias for key in self._catalog.academic)
+        academic_names = tuple(key.provider for key in self._catalog.academic)
         self._paper_aggregator = paper_aggregator or PaperAggregator(academic_names)
         self._paper_resolver = paper_resolver
         self._logger = logger or logging.getLogger(__name__)
@@ -136,7 +136,7 @@ class SearchOrchestrator:
         validate_request_id(request_id)
         plan = prepare_plan(request, self._catalog)
         for key, ordinal in plan.skipped:
-            with search_invocation_context(key.family, key.alias, ordinal):
+            with search_invocation_context(key.provider, key.interface, ordinal):
                 log_event(
                     self._logger,
                     logging.DEBUG,
@@ -227,7 +227,7 @@ class SearchOrchestrator:
 
     def _schedule_call(self, call: SearchCall) -> asyncio.Task[_CallOutcome]:
         # Task creation and callback registration each capture the current context.
-        with search_invocation_context(call.key.family, call.key.alias, call.ordinal):
+        with search_invocation_context(call.key.provider, call.key.interface, call.ordinal):
             work = self._run_call(call)
             try:
                 task = asyncio.create_task(work)
@@ -300,7 +300,7 @@ class SearchOrchestrator:
         return WebBatch(
             call.key,
             call.ordinal,
-            tuple(_StagedKeyword(row.url, row.abstract, call.key.alias) for row in records),
+            tuple(_StagedKeyword(row.url, row.abstract, call.key.provider) for row in records),
         )
 
     async def _run_text_web_pipeline(

@@ -67,7 +67,7 @@ async def test_keyword_filter_calls_only_selected_provider(tmp_path: Path) -> No
     original = orchestrator._catalog.web
     path = Path(
         await orchestrator.search(
-            SearchRequest(keywords=("query",), providers={"web:exa": (SearchEntry(),)}),
+            SearchRequest(keywords=("query",), providers={"exa": (SearchEntry(interface="web"),)}),
             request_id="11111111",
         )
     )
@@ -141,7 +141,7 @@ async def test_keyword_selected_failure_does_not_fall_back(tmp_path: Path) -> No
     orchestrator, _, _, _ = _build(tmp_path, providers)
     with pytest.raises(ExecutionFailure) as error:
         await orchestrator.search(
-            SearchRequest(keywords=("query",), providers={"web:exa": (SearchEntry(),)}),
+            SearchRequest(keywords=("query",), providers={"exa": (SearchEntry(interface="web"),)}),
             request_id="11111111",
         )
     assert error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
@@ -156,7 +156,7 @@ async def test_keyword_selected_empty_success_writes_empty_file(tmp_path: Path) 
     orchestrator, _, _, _ = _build(tmp_path, providers)
     path = Path(
         await orchestrator.search(
-            SearchRequest(keywords=("query",), providers={"web:exa": (SearchEntry(),)}),
+            SearchRequest(keywords=("query",), providers={"exa": (SearchEntry(interface="web"),)}),
             request_id="11111111",
         )
     )
@@ -169,7 +169,7 @@ async def test_keyword_next_request_without_filter_runs_all_providers(tmp_path: 
     orchestrator, _, _, _ = _build(tmp_path, providers)
     original = orchestrator._catalog.web
     await orchestrator.search(
-        SearchRequest(keywords=("first",), providers={"web:exa": (SearchEntry(),)}),
+        SearchRequest(keywords=("first",), providers={"exa": (SearchEntry(interface="web"),)}),
         request_id="11111111",
     )
     path = Path(
@@ -190,7 +190,7 @@ async def test_keyword_filter_defers_selected_provider_body_to_fetch(tmp_path: P
     ]
     orchestrator, store, client, _ = _build(tmp_path, providers)
     await orchestrator.search(
-        SearchRequest(keywords=("query",), providers={"web:exa": (SearchEntry(),)}),
+        SearchRequest(keywords=("query",), providers={"exa": (SearchEntry(interface="web"),)}),
         request_id="11111111",
     )
     assert [p.calls for p in providers] == [[], ["query"], []]
@@ -221,7 +221,9 @@ async def test_baiduqianfan_selection_calls_only_one_logical_provider(tmp_path: 
 
     path = Path(
         await orchestrator.search(
-            SearchRequest(keywords=("query",), providers={"web:baiduqianfan": (SearchEntry(),)}),
+            SearchRequest(
+                keywords=("query",), providers={"baiduqianfan": (SearchEntry(interface="web"),)}
+            ),
             request_id="12121212",
         )
     )

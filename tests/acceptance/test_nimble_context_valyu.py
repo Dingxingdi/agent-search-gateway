@@ -207,7 +207,13 @@ async def test_selected_keyword_search_and_explicit_fetch(
         output = _successful_path(
             await _filtering_cli(
                 paths,
-                ["search", "--keywords", _QUERY, "--providers", json.dumps({f"web:{name}": [{}]})],
+                [
+                    "search",
+                    "--keywords",
+                    _QUERY,
+                    "--providers",
+                    json.dumps({name: [{"interface": "web"}]}),
+                ],
             )
         )
         assert [json.loads(line) for line in output.read_text().splitlines()] == [
@@ -343,7 +349,14 @@ async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) ->
         assert runtime.oa_resolver is None
         path = _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", _QUERY, "--providers", '{"academic:valyu":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    _QUERY,
+                    "--providers",
+                    '{"valyu":[{"interface":"academic"}]}',
+                ],
             )
         )
         [record] = [json.loads(line) for line in path.read_text().splitlines()]
@@ -381,7 +394,8 @@ async def test_invalid_first_extraction_falls_back_and_cleans_raw_body(tmp_path:
     async with _gateway(tmp_path, web, respond) as (paths, runtime, stages):
         _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", _QUERY, "--providers", '{"web:valyu":[{}]}']
+                paths,
+                ["search", "--keywords", _QUERY, "--providers", '{"valyu":[{"interface":"web"}]}'],
             )
         )
         assert await _filtering_cli(paths, ["fetch", _URL]) == (0, "Clean article\n", "")

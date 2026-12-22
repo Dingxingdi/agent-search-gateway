@@ -104,15 +104,17 @@ async def _send(runtime: Runtime, key: CaseKey, supplied: NativeOptions) -> obje
         [web] = runtime.web_search_providers
         assert isinstance(web, PooledWebProvider)
         search = web
-    selector = f"{family}:{name}"
+    fields: dict[str, object] = {"interface": family}
+    if supplied:
+        fields["extra_body"] = supplied
     request = parse_search_request(
         {
             "keywords": [target],
-            "providers": {selector: [{"extra_body": supplied} if supplied else {}]},
+            "providers": {name: [fields]},
         }
     )
     assert request.providers is not None
-    [entry] = request.providers[selector]
+    [entry] = request.providers[name]
     binding = search.prepare_search(SearchInputs(target, None), entry)
     assert binding is not None and binding.options is not None
     with _check_snapshot(binding.options, supplied, entry.extra_body, search._configured):

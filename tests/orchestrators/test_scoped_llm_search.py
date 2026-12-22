@@ -67,12 +67,15 @@ async def test_one_invalid_invocation_prevents_all_selected_work(tmp_path: Path)
     search = make_orchestrator(
         tmp_path, {"first": first, "last": last}, academic=[paper], resolver=resolver
     )
-    valid = SearchEntry(extra_body={"temperature": 0.5})
+    valid = SearchEntry(extra_body={"temperature": 0.5}, interface="web")
     request = SearchRequest(
         question="prompt",
         providers={
-            "llm:first": (valid,),
-            "llm:last": (SearchEntry(), SearchEntry(extra_body={"messages": []})),
+            "first": (valid,),
+            "last": (
+                SearchEntry(interface="web"),
+                SearchEntry(extra_body={"messages": []}, interface="web"),
+            ),
         },
         include_others=True,
     )
@@ -84,7 +87,7 @@ async def test_one_invalid_invocation_prevents_all_selected_work(tmp_path: Path)
     assert not list(tmp_path.iterdir())
 
     path = await search.search(
-        SearchRequest(question="prompt", providers={"llm:first": (valid,)}, include_others=True),
+        SearchRequest(question="prompt", providers={"first": (valid,)}, include_others=True),
         request_id="43214321",
     )
     assert len(first.text_calls) == len(last.text_calls) == 1
@@ -122,13 +125,16 @@ async def test_llm_options_preserve_each_selected_invocation(
     )
     configured = deepcopy(original)
     entries = [
-        SearchEntry(extra_body={"nested": {"c": [5]}}),
-        SearchEntry(extra_body={"nested": {"a": 3, "c": [5]}}),
+        SearchEntry(extra_body={"nested": {"c": [5]}}, interface="web"),
+        SearchEntry(extra_body={"nested": {"a": 3, "c": [5]}}, interface="web"),
     ]
     if include_large:
-        entries.append(SearchEntry(model="large", extra_body={"nested": {"a": 4, "c": [5]}}))
+        entries.append(
+            SearchEntry(model="large", extra_body={"nested": {"a": 4, "c": [5]}}, interface="web")
+        )
     request = SearchRequest(
-        question="prompt", providers={"llm:main": tuple(entries), "llm:other": (SearchEntry(),)}
+        question="prompt",
+        providers={"main": tuple(entries), "other": (SearchEntry(interface="web"),)},
     )
     before = deepcopy(request)
     search = make_orchestrator(tmp_path, clients, invocations=configured)
@@ -193,7 +199,10 @@ async def test_unlimited_search_invocations_reach_barrier_concurrently(
     search = make_orchestrator(tmp_path, clients)
     request = SearchRequest(
         question="prompt",
-        providers={"llm:first": (SearchEntry(),) * count, "llm:second": (SearchEntry(),) * count},
+        providers={
+            "first": (SearchEntry(interface="web"),) * count,
+            "second": (SearchEntry(interface="web"),) * count,
+        },
     )
     async with asyncio.timeout(1):
         path = await search.search(request, request_id="10101010")
@@ -209,7 +218,7 @@ async def test_llm_implicit_and_explicit_entries_each_write_one_typed_web_row(
     default = Path(await search.search(SearchRequest(question="prompt"), request_id="11111111"))
     explicit = Path(
         await search.search(
-            SearchRequest(question="prompt", providers={"llm:one": (SearchEntry(),)}),
+            SearchRequest(question="prompt", providers={"one": (SearchEntry(interface="web"),)}),
             request_id="22222222",
         )
     )
@@ -277,7 +286,9 @@ async def test_llm_and_academic_calls_overlap_and_write_web_then_paper(tmp_path:
     ]
     assert len(client.text_calls) == 1 and paper.calls == ["prompt"]
     again = await search.search(
-        SearchRequest(question="again", providers={"academic:crossref": (SearchEntry(),)}),
+        SearchRequest(
+            question="again", providers={"crossref": (SearchEntry(interface="academic"),)}
+        ),
         request_id="66666666",
     )
     assert json.loads(Path(again).read_text()) == SHARED_PAPER_ROW
@@ -317,7 +328,7 @@ async def test_llm_and_academic_partial_success_matrix(
     search = make_orchestrator(tmp_path, {"one": client}, academic=[paper])
     request = SearchRequest(
         question="prompt",
-        providers={"llm:one": (SearchEntry(extra_body={"temperature": 0.5}),)},
+        providers={"one": (SearchEntry(extra_body={"temperature": 0.5}, interface="web"),)},
         include_others=True,
     )
     if expected is None:

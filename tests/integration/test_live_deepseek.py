@@ -589,7 +589,7 @@ async def _run_case(
                                     )
                                 )
                         argv = (
-                            _search_argv("web:deepseek", _QUERY)
+                            _search_argv("deepseek", _QUERY)
                             if stage == "search"
                             else ["fetch", _TARGET]
                         )

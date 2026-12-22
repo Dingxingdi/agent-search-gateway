@@ -189,8 +189,11 @@ async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -
     request = SearchRequest(
         question="find",
         providers={
-            "llm:a": (SearchEntry(), SearchEntry(extra_body={"temperature": 0.9})),
-            "llm:b": (SearchEntry(),),
+            "a": (
+                SearchEntry(interface="web"),
+                SearchEntry(extra_body={"temperature": 0.9}, interface="web"),
+            ),
+            "b": (SearchEntry(interface="web"),),
         },
     )
     path = Path(await orchestrator.search(request, request_id="10101010"))

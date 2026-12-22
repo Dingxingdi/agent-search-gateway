@@ -48,7 +48,9 @@ def paths(tmp_path: Path) -> RuntimePaths:
 _RETRY = {"max_attempts": 2, "base_delay_seconds": 0.001, "max_delay_seconds": 0.001}
 
 
-@pytest.mark.parametrize("provider_args", [[], ["--providers", '{"web:langsearch":[{}]}']])
+@pytest.mark.parametrize(
+    "provider_args", [[], ["--providers", '{"langsearch":[{"interface":"web"}]}']]
+)
 async def test_langsearch_search_requires_explicit_fetch(
     paths: RuntimePaths, provider_args: list[str]
 ) -> None:
@@ -585,7 +587,13 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
             path = _successful_path(
                 await _filtering_cli(
                     paths,
-                    ["search", "--keywords", "papers", "--providers", '{"academic:crossref":[{}]}'],
+                    [
+                        "search",
+                        "--keywords",
+                        "papers",
+                        "--providers",
+                        '{"crossref":[{"interface":"academic"}]}',
+                    ],
                 )
             )
             paper = json.loads(path.read_text())
@@ -600,7 +608,7 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
                     "--question",
                     "find",
                     "--providers",
-                    '{"llm:chat":[{"model":"lookup"}]}',
+                    '{"chat":[{"interface":"web","model":"lookup"}]}',
                 ],
             )
         )

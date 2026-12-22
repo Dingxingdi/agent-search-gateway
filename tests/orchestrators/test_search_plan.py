@@ -33,15 +33,44 @@ from tests.support.fakes import FakeKeywordSearchProvider, pooled_web
 from tests.support.search_input_cases import YOU_FREE
 
 
-def test_bare_alias_expands_in_config_order_before_include_others() -> None:
-    first = SearchKey("web", "first")
-    web_valyu = SearchKey("web", "valyu")
-    academic_valyu = SearchKey("academic", "valyu")
-    main = SearchKey("llm", "main")
+def test_explicit_valyu_web_claims_the_entire_name() -> None:
+    web = SearchKey("valyu", "web")
+    academic = SearchKey("valyu", "academic")
+    other = SearchKey("other", "web")
+    keys = (web, academic, other)
+    request = parse_search_request(
+        {
+            "keywords": ["terms"],
+            "providers": {"valyu": [{"interface": "web"}]},
+            "include_others": True,
+        }
+    )
+    assert [(s.key, s.ordinal) for s in resolve_selection(keys, request)] == [
+        (web, 0),
+        (other, 0),
+    ]
+
+    expanded = parse_search_request(
+        {"keywords": ["terms"], "providers": {"valyu": [{}, {"interface": "web"}]}}
+    )
+    assert [(s.key, s.ordinal) for s in resolve_selection(keys, expanded)] == [
+        (web, 0),
+        (academic, 0),
+        (web, 1),
+    ]
+
+
+@pytest.mark.parametrize("academic_first", [False, True])
+def test_name_expands_in_config_order_before_include_others(academic_first: bool) -> None:
+    first = SearchKey("first", "web")
+    web_valyu = SearchKey("valyu", "web")
+    academic_valyu = SearchKey("valyu", "academic")
+    main = SearchKey("main", "web")
     entry = SearchEntry()
 
+    valyu = (academic_valyu, web_valyu) if academic_first else (web_valyu, academic_valyu)
     assert resolve_selection(
-        (first, web_valyu, academic_valyu, main),
+        (first, *valyu, main),
         SearchRequest(
             question="Question",
             providers={"valyu": (entry, entry)},
@@ -50,42 +79,52 @@ def test_bare_alias_expands_in_config_order_before_include_others() -> None:
     ) == (
         Selected(first, 0, entry),
         Selected(web_valyu, 0, entry),
-        Selected(web_valyu, 1, entry),
         Selected(academic_valyu, 0, entry),
+        Selected(web_valyu, 1, entry),
         Selected(academic_valyu, 1, entry),
         Selected(main, 0, entry),
     )
 
 
 @pytest.mark.parametrize("reverse_selectors", [False, True], ids=["config-order", "reverse-order"])
-def test_disjoint_qualified_selectors_keep_config_and_array_order(
+def test_explicit_interfaces_keep_config_and_array_order(
     reverse_selectors: bool,
 ) -> None:
-    first = SearchKey("web", "first")
-    web_valyu = SearchKey("web", "valyu")
-    academic_valyu = SearchKey("academic", "valyu")
+    first = SearchKey("first", "web")
+    web_valyu = SearchKey("valyu", "web")
+    academic_valyu = SearchKey("valyu", "academic")
     selectors = [
-        ("web:valyu", [{"extra_body": {"depth": "deep"}}, {}]),
-        ("academic:valyu", [{"extra_body": {"max_num_results": 5}}]),
+        ("first", [{}]),
+        (
+            "valyu",
+            [
+                {"interface": "web", "extra_body": {"depth": "deep"}},
+                {"interface": "web"},
+                {"interface": "academic", "extra_body": {"max_num_results": 5}},
+            ],
+        ),
     ]
     if reverse_selectors:
         selectors.reverse()
     request = parse_search_request({"keywords": ["terms"], "providers": dict(selectors)})
 
     assert resolve_selection((first, web_valyu, academic_valyu), request) == (
-        Selected(web_valyu, 0, SearchEntry(extra_body={"depth": "deep"})),
-        Selected(web_valyu, 1, SearchEntry()),
-        Selected(academic_valyu, 0, SearchEntry(extra_body={"max_num_results": 5})),
+        Selected(first, 0, SearchEntry()),
+        Selected(web_valyu, 0, SearchEntry(extra_body={"depth": "deep"}, interface="web")),
+        Selected(web_valyu, 1, SearchEntry(interface="web")),
+        Selected(
+            academic_valyu, 2, SearchEntry(extra_body={"max_num_results": 5}, interface="academic")
+        ),
     )
 
 
 @pytest.mark.parametrize("include_others", [None, False, True])
 def test_absent_provider_map_selects_all_enabled_keys(include_others: bool | None) -> None:
     keys = (
-        SearchKey("web", "first"),
-        SearchKey("academic", "valyu"),
-        SearchKey("llm", "main"),
-        SearchKey("agent", "main"),
+        SearchKey("first", "web"),
+        SearchKey("valyu", "academic"),
+        SearchKey("main", "web"),
+        SearchKey("helper", "web"),
     )
     request = SearchRequest(question="Question", include_others=include_others)
 
@@ -101,21 +140,21 @@ def test_no_enabled_search_keys_leaves_an_empty_selection() -> None:
     assert resolve_selection((), SearchRequest(question="Question")) == ()
 
 
-def test_bare_alias_selects_only_enabled_peer() -> None:
-    academic_valyu = SearchKey("academic", "valyu")
+def test_name_selects_only_enabled_peer() -> None:
+    academic_valyu = SearchKey("valyu", "academic")
     entry = SearchEntry()
     assert resolve_selection(
-        (SearchKey("web", "first"), academic_valyu),
+        (SearchKey("first", "web"), academic_valyu),
         SearchRequest(keywords=("terms",), providers={"valyu": (entry,)}, include_others=False),
     ) == (Selected(academic_valyu, 0, entry),)
 
 
 @pytest.mark.parametrize(
     "selector",
-    ["unknown", "Valyu", "Web:valyu", "academic:valyu", "tinyfish", "unpaywall", "web:"],
+    ["unknown", "Valyu", "tinyfish", "unpaywall"],
 )
 def test_selector_without_enabled_match_is_rejected(selector: str) -> None:
-    keys = (SearchKey("web", "valyu"), SearchKey("llm", "main"))
+    keys = (SearchKey("valyu", "web"), SearchKey("main", "web"))
     request = parse_search_request(
         {"question": "Question", "providers": {selector: [{}]}, "include_others": True}
     )
@@ -128,42 +167,35 @@ def test_selector_without_enabled_match_is_rejected(selector: str) -> None:
 
 
 @pytest.mark.parametrize("include_others", [False, True])
-@pytest.mark.parametrize("reverse_selectors", [False, True], ids=["bare-first", "qualified-first"])
-def test_bare_and_qualified_overlap_is_rejected(
-    include_others: bool, reverse_selectors: bool
+@pytest.mark.parametrize("reverse_entries", [False, True])
+def test_disabled_interface_rejects_entire_name(
+    include_others: bool, reverse_entries: bool
 ) -> None:
-    keys = (SearchKey("web", "valyu"), SearchKey("academic", "valyu"))
-    selectors = [("valyu", [{}]), ("academic:valyu", [{"extra_body": {"depth": "deep"}}])]
-    if reverse_selectors:
-        selectors.reverse()
+    keys = (SearchKey("valyu", "web"), SearchKey("other", "web"))
+    entries = [{}, {"interface": "academic"}]
+    if reverse_entries:
+        entries.reverse()
     request = parse_search_request(
         {
             "question": "Question",
-            "providers": dict(selectors),
+            "providers": {"valyu": entries},
             "include_others": include_others,
         }
     )
-
     with pytest.raises(InputFailure) as error:
         resolve_selection(keys, request)
-
     assert error.value.code is ErrorCode.BAD_REQUEST
-    assert error.value.message == "Search selectors overlap"
+    assert error.value.message == "Search selector has no enabled match"
 
 
 @pytest.mark.parametrize(
-    "selector",
-    ["vendor:lab:main", "agent:vendor:lab:main", "llm:web:main"],
+    "name", ["vendor:lab:main", "agent:vendor:lab:main", "llm:web:main", "Web:valyu"]
 )
-def test_selector_preserves_colons_in_alias(selector: str) -> None:
-    agent_main = SearchKey("agent", "vendor:lab:main")
-    llm_main = SearchKey("llm", "web:main")
-    keys = (SearchKey("web", "main"), llm_main, agent_main)
-    entry = SearchEntry(model="selected-model")
-    request = SearchRequest(question="Question", providers={selector: (entry,)})
-
-    expected = llm_main if selector == "llm:web:main" else agent_main
-    assert resolve_selection(keys, request) == (Selected(expected, 0, entry),)
+def test_colons_in_provider_names_are_rejected(name: str) -> None:
+    with pytest.raises(InputFailure) as error:
+        parse_search_request({"question": "Question", "providers": {name: [{}]}})
+    assert error.value.code is ErrorCode.BAD_REQUEST
+    assert error.value.message == "Invalid search providers"
 
 
 @pytest.fixture
@@ -271,7 +303,12 @@ def test_invalid_last_incompatible_entry_blocks_all_cost(idle_runtime: Runtime) 
         {
             "keywords": ["terms"],
             "include_others": True,
-            "providers": {"llm:main": [{}, {"extra_body": {"model": "PRIVATE"}}]},
+            "providers": {
+                "main": [
+                    {"interface": "web"},
+                    {"interface": "web", "extra_body": {"model": "PRIVATE"}},
+                ]
+            },
         }
     )
     with pytest.raises(InputFailure) as caught:
@@ -295,32 +332,60 @@ def _prepare(runtime: Runtime, request: SearchRequest) -> tuple[search_plan.Sear
 @pytest.mark.parametrize(
     ("selector", "entry"),
     [
-        pytest.param("web:epochal", {"extra_body": {"include_text": False}}, id="epochal-body"),
+        pytest.param(
+            "epochal",
+            {"interface": "web", "extra_body": {"include_text": False}},
+            id="epochal-body",
+        ),
         pytest.param("epochal", {"extra_body": {"num_results": 21}}, id="epochal-limit"),
         pytest.param("alphaxiv", {"extra_body": {"difficulty": True}}, id="alpha-effort"),
-        pytest.param("academic:alphaxiv", {"extra_body": {"_meta": {}}}, id="alpha-control"),
         pytest.param(
-            "academic:alphaxiv",
-            {"extra_body": {"published_before": "2019-01-01"}},
+            "alphaxiv", {"interface": "academic", "extra_body": {"_meta": {}}}, id="alpha-control"
+        ),
+        pytest.param(
+            "alphaxiv",
+            {"interface": "academic", "extra_body": {"published_before": "2019-01-01"}},
             id="alpha-merged",
         ),
-        pytest.param("web:valyu", {"model": "PRIVATE"}, id="web-model"),
-        pytest.param("web:valyu", {"extra_body": {"model": "PRIVATE"}}, id="native-model"),
-        pytest.param("academic:arxiv", {"model": "PRIVATE"}, id="academic-model"),
-        pytest.param("academic:arxiv", {"extra_body": {"query": "PRIVATE"}}, id="arxiv-skip"),
-        pytest.param("academic:arxiv", {"extra_body": {"max_results": True}}, id="arxiv-count"),
-        pytest.param("academic:arxiv", {"extra_body": {"sortBy": "PRIVATE"}}, id="arxiv-sort"),
-        pytest.param("academic:arxiv", {"extra_body": {"sortOrder": "PRIVATE"}}, id="arxiv-order"),
-        pytest.param("agent:local", {"extra_body": {}}, id="last-agent-body"),
-        pytest.param("agent:local", {"model": "--PRIVATE"}, id="agent-flag"),
-        pytest.param("llm:main", {"extra_body": {"input": "PRIVATE"}}, id="llm-input"),
-        pytest.param("llm:main", {"extra_body": {"store": True}}, id="llm-control"),
+        pytest.param("valyu", {"interface": "web", "model": "PRIVATE"}, id="web-model"),
+        pytest.param(
+            "valyu", {"interface": "web", "extra_body": {"model": "PRIVATE"}}, id="native-model"
+        ),
+        pytest.param("arxiv", {"interface": "academic", "model": "PRIVATE"}, id="academic-model"),
+        pytest.param(
+            "arxiv", {"interface": "academic", "extra_body": {"query": "PRIVATE"}}, id="arxiv-skip"
+        ),
+        pytest.param(
+            "arxiv",
+            {"interface": "academic", "extra_body": {"max_results": True}},
+            id="arxiv-count",
+        ),
+        pytest.param(
+            "arxiv", {"interface": "academic", "extra_body": {"sortBy": "PRIVATE"}}, id="arxiv-sort"
+        ),
+        pytest.param(
+            "arxiv",
+            {"interface": "academic", "extra_body": {"sortOrder": "PRIVATE"}},
+            id="arxiv-order",
+        ),
+        pytest.param("local", {"interface": "web", "extra_body": {}}, id="last-agent-body"),
+        pytest.param("local", {"interface": "web", "model": "--PRIVATE"}, id="agent-flag"),
+        pytest.param(
+            "main", {"interface": "web", "extra_body": {"input": "PRIVATE"}}, id="llm-input"
+        ),
+        pytest.param("main", {"interface": "web", "extra_body": {"store": True}}, id="llm-control"),
         pytest.param("valyu", {"extra_body": {"format": "PRIVATE"}}, id="shared-alias"),
         pytest.param("youcom", {"extra_body": {"MCP-Session-Id": "PRIVATE"}}, id="fallback"),
-        pytest.param("web:valyu", {"extra_body": {"api_url": "PRIVATE"}}, id="endpoint"),
-        pytest.param("web:valyu", {"extra_body": {"x": {"proxy": "PRIVATE"}}}, id="proxy"),
-        pytest.param("web:valyu", {"extra_body": {"api_key": "PRIVATE"}}, id="credential"),
-        pytest.param("web:valyu", {"extra_body": {"rate_limits": []}}, id="limits"),
+        pytest.param(
+            "valyu", {"interface": "web", "extra_body": {"api_url": "PRIVATE"}}, id="endpoint"
+        ),
+        pytest.param(
+            "valyu", {"interface": "web", "extra_body": {"x": {"proxy": "PRIVATE"}}}, id="proxy"
+        ),
+        pytest.param(
+            "valyu", {"interface": "web", "extra_body": {"api_key": "PRIVATE"}}, id="credential"
+        ),
+        pytest.param("valyu", {"interface": "web", "extra_body": {"rate_limits": []}}, id="limits"),
     ],
 )
 def test_invalid_entry_cannot_leave_a_partial_plan(
@@ -354,7 +419,7 @@ def test_selection_errors_precede_any_binding(idle_runtime: Runtime) -> None:
         {
             "keywords": ["K"],
             "include_others": True,
-            "providers": {"valyu": [{"model": "PRIVATE"}], "web:main": [{}]},
+            "providers": {"valyu": [{"model": "PRIVATE"}], "main": [{"interface": "academic"}]},
         }
     )
     with pytest.raises(InputFailure) as caught:
@@ -363,14 +428,16 @@ def test_selection_errors_precede_any_binding(idle_runtime: Runtime) -> None:
     assert caught.value.message == "Search selector has no enabled match"
 
 
-@pytest.mark.parametrize("selector", [None, "academic:arxiv", "llm:main", "agent:local"])
+@pytest.mark.parametrize("selector", [None, "arxiv", "main", "local"])
 def test_valid_selection_with_no_usable_input_does_not_expand(
     idle_runtime: Runtime, selector: str | None
 ) -> None:
     request = SearchRequest(
-        keywords=None if selector == "academic:arxiv" else ("K",),
-        question="Q" if selector == "academic:arxiv" else None,
-        providers={selector: (SearchEntry(),)} if selector else None,
+        keywords=None if selector == "arxiv" else ("K",),
+        question="Q" if selector == "arxiv" else None,
+        providers={selector: (SearchEntry(interface="academic" if selector == "arxiv" else "web"),)}
+        if selector
+        else None,
     )
     with pytest.raises(ExecutionFailure) as caught:
         if selector is None:
@@ -392,10 +459,13 @@ def test_compatible_entries_preserve_provider_order_and_duplicate_ordinals(
             "keywords": [" a b ", "c "],
             "question": " PRIVATE ",
             "providers": {
-                "agent:local": [{"model": "PRIVATE"}],
-                "llm:main": [{"extra_body": {"meta": [1]}}, {"extra_body": {"meta": [1]}}],
-                "academic:arxiv": [{}],
-                "web:valyu": [{"extra_body": {"format": "json"}}],
+                "local": [{"interface": "web", "model": "PRIVATE"}],
+                "main": [
+                    {"interface": "web", "extra_body": {"meta": [1]}},
+                    {"interface": "web", "extra_body": {"meta": [1]}},
+                ],
+                "arxiv": [{"interface": "academic"}],
+                "valyu": [{"interface": "web", "extra_body": {"format": "json"}}],
             },
         }
     )
@@ -418,9 +488,11 @@ def test_compatible_entries_preserve_provider_order_and_duplicate_ordinals(
     assert "PRIVATE" not in repr(calls)
 
 
-@pytest.mark.parametrize("selector", ["alphaxiv", "academic:alphaxiv"])
-def test_alphaxiv_selection_ignores_fetch_namespace(idle_runtime: Runtime, selector: str) -> None:
-    entries = [{"extra_body": {"difficulty": 3}}, {}]
+@pytest.mark.parametrize("explicit", [False, True])
+def test_alphaxiv_selection_ignores_fetch_namespace(idle_runtime: Runtime, explicit: bool) -> None:
+    selector = "alphaxiv"
+    fields = {"interface": "academic"} if explicit else {}
+    entries = [{**fields, "extra_body": {"difficulty": 3}}, fields]
     calls = _prepare(
         idle_runtime,
         parse_search_request(
@@ -433,19 +505,19 @@ def test_alphaxiv_selection_ignores_fetch_namespace(idle_runtime: Runtime, selec
         ),
     )
     papers = [
-        c for c in calls if isinstance(c, search_plan.AcademicCall) and c.key.alias == "alphaxiv"
+        c for c in calls if isinstance(c, search_plan.AcademicCall) and c.key.provider == "alphaxiv"
     ]
     assert [c.ordinal for c in papers] == [0, 1]
     assert [c.binding.options.values["difficulty"] for c in papers if c.binding.options] == [3, 5]
-    assert [c.ordinal for c in calls if c.key.alias == "epochal"] == [0]
+    assert [c.ordinal for c in calls if c.key.provider == "epochal"] == [0]
     with pytest.raises(ExecutionFailure) as skipped:
         _prepare(
             idle_runtime, parse_search_request({"question": "Q", "providers": {selector: entries}})
         )
     assert skipped.value.code is ErrorCode.NO_SEARCH_PROVIDERS
     invalid_maps: tuple[dict[str, object], ...] = (
-        {"web:alphaxiv": [{}]},
-        {"alphaxiv": [{}], "academic:alphaxiv": [{}]},
+        {"alphaxiv": [{"interface": "web"}]},
+        {"alphaxiv": [{}, {"interface": "web"}]},
     )
     for invalid in invalid_maps:
         with pytest.raises(InputFailure) as bad:
@@ -458,22 +530,21 @@ def test_include_others_cannot_restore_an_incompatible_default(idle_runtime: Run
         {
             "question": "Q",
             "providers": {
-                "academic:arxiv": [{}],
+                "arxiv": [{"interface": "academic"}],
                 "linkup": [{"extra_body": {"depth": "fast"}}],
-                "web:valyu": [{}, {}],
+                "valyu": [{"interface": "web"}, {"interface": "web"}],
             },
             "include_others": True,
         }
     )
     calls = _prepare(idle_runtime, request)
-    assert [(call.key.family, call.key.alias, call.ordinal) for call in calls] == [
+    assert [(call.key.interface, call.key.provider, call.ordinal) for call in calls] == [
         ("web", "valyu", 0),
         ("web", "valyu", 1),
         ("web", "epochal", 0),
         ("web", "youcom", 0),
-        ("academic", "valyu", 0),
-        ("llm", "main", 0),
-        ("agent", "local", 0),
+        ("web", "main", 0),
+        ("web", "local", 0),
     ]
 
 
@@ -486,14 +557,14 @@ def test_preflight_checks_complete_compiled_query_and_static_pairs(idle_runtime:
     def request(pad: str) -> SearchRequest:
         return SearchRequest(
             keywords=("é",),
-            providers={"academic:arxiv": (SearchEntry(extra_body={"pad": pad}),)},
+            providers={"arxiv": (SearchEntry(extra_body={"pad": pad}, interface="academic"),)},
             include_others=True,
         )
 
     calls = _prepare(idle_runtime, request(padding))
     assert [call.key for call in calls[-2:]] == [
-        SearchKey("academic", "arxiv"),
-        SearchKey("academic", "alphaxiv"),
+        SearchKey("arxiv", "academic"),
+        SearchKey("alphaxiv", "academic"),
     ]
     with pytest.raises(InputFailure) as caught:
         _prepare(idle_runtime, request(padding + "x"))
@@ -522,7 +593,12 @@ def test_depth_starts_at_native_root(idle_runtime: Runtime) -> None:
 
     def request(fields: dict[str, object]) -> SearchRequest:
         return parse_search_request(
-            {"question": "Q", "providers": {"web:valyu": [{}, {"extra_body": fields}]}}
+            {
+                "question": "Q",
+                "providers": {
+                    "valyu": [{"interface": "web"}, {"interface": "web", "extra_body": fields}]
+                },
+            }
         )
 
     first, second = _prepare(idle_runtime, request(body))
@@ -636,7 +712,7 @@ def test_linkup_skips_only_the_ineligible_ordinal(idle_runtime: Runtime) -> None
             include_others=True,
         ),
     )
-    [linkup] = [call for call in calls if call.key == SearchKey("web", "linkup")]
+    [linkup] = [call for call in calls if call.key == SearchKey("linkup", "web")]
     assert isinstance(linkup, search_plan.WebCall)
     assert linkup.ordinal == 1 and linkup.binding.query == "Q"
     assert linkup.binding.options and linkup.binding.options.values["depth"] == "deep"
@@ -649,9 +725,9 @@ async def test_budget_and_compiler_failures_remain_per_invocation(idle_runtime: 
             keywords=('""',),
             question="Q",
             providers={
-                "web:valyu": (SearchEntry(),),
+                "valyu": (SearchEntry(interface="web"),),
                 "arxiv": (SearchEntry(extra_body={"max_results": 2}),),
-                "llm:main": (SearchEntry(model="x" * 131_073),),
+                "main": (SearchEntry(model="x" * 131_073, interface="web"),),
             },
         ),
     )

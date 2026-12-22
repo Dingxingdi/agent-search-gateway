@@ -733,7 +733,7 @@ async def _run_case(
                                     )
                         if category != "preexisting_record":
                             argv = (
-                                _search_argv(f"web:{provider}", _QUERY)
+                                _search_argv(provider, _QUERY)
                                 if stage == "search"
                                 else ["fetch", _TARGET]
                             )

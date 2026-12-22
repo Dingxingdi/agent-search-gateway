@@ -28,12 +28,12 @@ Both executables provide `search [--keywords TERM ...] [--question TEXT] [--prov
 |---|---|
 | `keywords` | A nonempty list of nonblank strings. Trim each and join with one space to form one expression. alphaXiv discovery also receives the trimmed list in order. Preserve inner whitespace, case, operator text and literal quotes. Use `--keywords=-literal` for a leading dash. |
 | `question` | One trimmed, nonblank information need. Supply this, keywords, or both. |
-| `providers` | A nonempty map of selectors to nonempty arrays of invocation objects. Omit it to run each eligible, enabled provider once. |
-| `include_others` | Boolean. With explicit selectors the default is false. Set true to add one default call for each other eligible source. |
+| `providers` | A nonempty map of exact provider names to nonempty arrays of entries. Omit it to run each eligible, enabled search interface once. |
+| `include_others` | Boolean. With explicit names the default is false. Set true to run eligible interfaces of providers whose names were omitted. |
 
-Select exact case-sensitive aliases with `web:`, `academic:`, `llm:` and `agent:`. Only the first recognized prefix is split off. A bare name selects **every** enabled Search alias with that name, including both Valyu registrations when enabled. Unknown, disabled and overlapping selections fail before dispatch. Fetch-only providers and OA resolvers are outside this set.
+Provider names match exactly, including case. Names containing a colon are invalid. Each entry supports `interface` (`"web"` or `"academic"`), `model` and `extra_body` where applicable. Omit `interface` to try every enabled search interface for that provider. Unknown names, disabled interfaces, Fetch-only providers, OA resolvers and invalid entries fail the entire request before scheduling. Overrides must be valid for all selected interfaces, even when the input would skip a call.
 
-Each array replaces that target’s implicit call. Use `[{}]` for one default call. Each entry gets a separate copy of the same default. Repeated entries incur repeated work and may incur repeated charges. Results follow configured order within each family, then array, branch and source order, regardless of completion order or JSON key order. Local validation precedes scheduling. Incompatible inputs skip the affected calls. A single supplied form works for flexible adapters. Given both, adapters choose according to their endpoint and mode. For example, arXiv requires terms, LLMs and Agents require a question, and Parallel can use terms plus a distinct question as its objective unless configured or explicitly supplied. The gateway does no translation or rewriting.
+Selection follows provider declaration order, then array order, then Web before Academic. JSON key order does not change it. Each entry starts from a separate copy of each selected interface’s defaults. With both interfaces enabled, `{"valyu":[{},{"interface":"web"}]}` requests Web, Academic and Web, which can incur three charges. `{"valyu":[{"interface":"web"}]}` excludes Valyu Academic even with `include_others` true. Incompatible inputs skip the affected calls. A single supplied form works for flexible adapters. Given both, adapters choose according to their endpoint and mode. For example, arXiv requires terms, LLMs and Agents require a question, and Parallel can use terms plus a distinct question as its objective unless configured or explicitly supplied. The gateway does no translation or rewriting.
 
 Enabled Linkup Search requires `web_providers.linkup.extra_body.search.depth` at startup, for example `"standard"`. Enabled academic alphaXiv requires `academic_providers.alphaxiv.extra_body.search.difficulty` at startup. Output type remains adapter-controlled. LLMs require one complete `[llm_providers.<alias>.search]` table with a nonblank `model` and optional `extra_body`. Agents use `[agent_providers.<alias>.search]` with an optional model only. Omit the table to opt out. An entry’s top-level `model` overrides the LLM or Agent model for that invocation. It can name a model absent from configuration. The provider may reject it. The gateway never discovers models or retries with a substitute.
 
@@ -61,9 +61,9 @@ This Search example requests four calls if the named sources are enabled. The tw
   "keywords": ["GRPO", "DAPO"],
   "question": "Compare the published evidence on GRPO and DAPO",
   "providers": {
-    "web:tavily": [{"extra_body": {"max_results": 8}}],
-    "academic:arxiv": [{}],
-    "llm:main": [{"model": "small"}, {"model": "large"}]
+    "tavily": [{"interface": "web", "extra_body": {"max_results": 8}}],
+    "arxiv": [{"interface": "academic"}],
+    "main": [{"interface": "web", "model": "small"}, {"interface": "web", "model": "large"}]
   },
   "include_others": false
 }
@@ -139,7 +139,7 @@ arXiv keeps its compiler setting `query_fields` (nonempty ordered unique list of
 
 Nimble (`nimble`), Context.dev (`context_dev`) and Valyu (`valyu`) each support independently enabled Web Search and Fetch. Web Search retains metadata only. To retrieve a body, call `fetch` explicitly. Select an enabled Search provider with `--providers`; configure Fetch enablement and `fetch_order` to select or prioritize Fetch providers. Leaving Nimble `search_depth` to the service can cost more than explicitly selecting `lite`.
 
-Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"web:context_dev":[{}]}'`, shorten an overlong query or select another enabled Search provider.
+Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"context_dev":[{"interface":"web"}]}'`, shorten an overlong query or select another enabled Search provider.
 
 Academic Valyu uses the separate `academic_providers.valyu` table. Paper search records can have sparse metadata. The actual Valyu result ID is retained internally as `source_id`, without a new public identifier; `sources` lists provider names. Whole-paper ID granularity and cross-query stability are not required. Missing DOI/arXiv identifiers and insufficient bibliographic evidence may leave duplicate papers. Only an explicitly supplied abstract populates `abstract`. The gateway discards descriptions and content excerpts. Web and Academic Valyu use independent credential pools even when configured with the same key. Standard Valyu Search can retrieve and charge for upstream content discarded by the gateway. Optional settings `response_length` and `max_num_results` do not enforce a shared billing cap. [Shared quota coordination (#119)](https://github.com/Dingxingdi/agent-search-gateway/issues/119) Larger academic pages can increase the number of uncached DOIs sent to an enabled OA resolver.
 
@@ -156,7 +156,7 @@ Set each credential’s `api_url` to an origin without an API suffix. The adapte
 
 ZenRows Search uses `extract=auto` to parse results. Neither this setting nor Markdown Fetch selects adaptive access. To opt in, set `mode=auto` per operation. It conflicts with any manual `js_render` or `premium_proxy` setting, even `false` or a flag in a credential endpoint query.
 
-Search returns URL/title/snippet metadata only. An explicit `fetch` requests native Markdown and follows the existing Fetch pipeline. Use `--providers '{"web:zenrows":[{}]}'` or `--providers '{"web:decodo":[{}]}'` to select an enabled Search provider. Fetch has no `--providers` selector: set `enable_fetch` only for the intended provider to isolate it, or use `fetch_order` to prioritize multiple enabled providers. Native upstream contracts are documented by [ZenRows Search Extract](https://www.zenrows.com/scrape/google-search), [ZenRows Markdown](https://docs.zenrows.com/fetch/features/markdown.md), [Decodo Search](https://help.decodo.com/docs/web-data-api-search-parameters) and [Decodo Markdown](https://help.decodo.com/docs/web-data-api-markdown-response).
+Search returns URL/title/snippet metadata only. An explicit `fetch` requests native Markdown and follows the existing Fetch pipeline. Use `--providers '{"zenrows":[{"interface":"web"}]}'` or `--providers '{"decodo":[{"interface":"web"}]}'` to select an enabled Search provider. Fetch has no `--providers` selector: set `enable_fetch` only for the intended provider to isolate it, or use `fetch_order` to prioritize multiple enabled providers. Native upstream contracts are documented by [ZenRows Search Extract](https://www.zenrows.com/scrape/google-search), [ZenRows Markdown](https://docs.zenrows.com/fetch/features/markdown.md), [Decodo Search](https://help.decodo.com/docs/web-data-api-search-parameters) and [Decodo Markdown](https://help.decodo.com/docs/web-data-api-markdown-response).
 
 #### Decodo Fetch response reconciliation (2026-12-10)
 
@@ -189,11 +189,11 @@ Other Actors can reuse an adapter when their method, URL construction, authentic
 The official base is `https://api.deepseek.com`. Search posts to `/v1/tools/search` and Fetch to `/v1/tools/fetch`, using the same member's Bearer key. Endpoint joining preserves a configured path prefix and handles the boundary slash; configure the base without either operation suffix. Optional DeepSeek fields follow the [provider options](#provider-options) contract. The existing `credential_strategy` and `use_proxy` controls retain their meaning. See the official [Search](https://api-docs.deepseek.com/api/search/) and [Fetch](https://api-docs.deepseek.com/api/fetch/) contracts, reviewed 2026-12-13.
 
 ```bash
-agent-search-gateway search --keywords "retrieval evaluation" --providers '{"web:deepseek":[{}]}'
+agent-search-gateway search --keywords "retrieval evaluation" --providers '{"deepseek":[{"interface":"web"}]}'
 agent-search-gateway fetch https://example.org/
 ```
 
-`--providers '{"web:deepseek":[{}]}'` selects enabled Search. `fetch` has no `--providers` flag: enabled Fetch providers and `web_providers.fetch_order` determine selection. To isolate DeepSeek Fetch, use a temporary configuration that enables Fetch only for DeepSeek. An order entry alone still allows other enabled Fetch providers.
+`--providers '{"deepseek":[{"interface":"web"}]}'` selects enabled Search. `fetch` has no `--providers` flag: enabled Fetch providers and `web_providers.fetch_order` determine selection. To isolate DeepSeek Fetch, use a temporary configuration that enables Fetch only for DeepSeek. An order entry alone still allows other enabled Fetch providers.
 
 Search accepts nonblank queries of 1–128 characters after the normal outer-whitespace trim. It preserves the remaining text, including operators and internal whitespace, with no rewriting or truncation. By default it sends only `query`. The gateway reserves `query`, `ori_question` and `need_content`. A native override can change `count`. A nonblank `summary` supplies the abstract before `snippet`; neither becomes a body. The documented Search default `need_content=false` leaves `content` empty. If an actual body arrives, defensive parsing passes it only through the existing deferred cache pipeline; this is not a guarantee that Search returns page content.
 
@@ -211,7 +211,7 @@ To roll back, restore the previous configuration or remove the academic alphaXiv
 
 [Both registrations](../README.md#alphaxiv-paper-search-and-fetch) start disabled. Each uses its own ordered credentials array with the full `api_url` of `https://api.alphaxiv.org/mcp/v1` and a Bearer key resolved through `api_key_env` (sample name `ALPHAXIV_API_KEY`). The pools are independent even when the account allowance is shared. Supply the key to the daemon and restart after edits.
 
-**Search.** Set `enabled = true` under `[academic_providers.alphaxiv]`. Both `academic:alphaxiv` and the bare `alphaxiv` select the academic Search registration. Web alphaXiv supports Fetch only.
+**Search.** Set `enabled = true` under `[academic_providers.alphaxiv]`. Select `alphaxiv` with `"interface":"academic"` or omit the interface. Web alphaXiv supports Fetch only.
 
 | Search input per entry | First attempt |
 |---|---|
@@ -231,7 +231,7 @@ A selected read sends the paper URL, preserving any version, and `fullText=true`
 
 [Epochal Live](../README.md#epochal-live-search-and-fetch) uses `[web_providers.epochal]`. Enable `enable_search` and `enable_fetch` independently. Both start false. Each member uses the origin `https://api.epochal.com` and an `api_key_env` such as `EPOCHAL_API_KEY`. Both operations share one local pool and POST JSON with `x-api-key`. Restart with a key or set the variable explicitly to `keyless` for limited service. Missing credentials fail activation.
 
-- `web:epochal` posts to `/v1/search` with the question if present, otherwise the joined keywords. The query must contain 1–1,000 characters. The adapter never truncates it. Optional integer fields are `num_results` (1–20) and `max_snippet_characters` (1–10,000). The gateway protects `query` and `include_text`. Ranked URL, title and snippet data supply Web metadata only.
+- The `epochal` Web interface posts to `/v1/search` with the question if present, otherwise the joined keywords. The query must contain 1–1,000 characters. The adapter never truncates it. Optional integer fields are `num_results` (1–20) and `max_snippet_characters` (1–10,000). The gateway protects `query` and `include_text`. Ranked URL, title and snippet data supply Web metadata only.
 - A selected Fetch posts one normalized `url` to `/v1/fetch`. The optional integer `max_characters` (1–1,000,000) can truncate Markdown. Only `status=success` with a nonblank body yields a candidate. A page error inside HTTP 200 permits fallback.
 
 Both providers use the standard Judge and Safety checks for readable text. CLI `--options` and MCP `options` leave `fetch_order` and cache reuse unchanged. See [quota, pricing and page retention](provider-rate-limits.md#alphaxiv-and-epochal-usage).
@@ -316,7 +316,7 @@ preserve all four old resolved stage invocations without any public pool.
 
 ### Agent search contract
 
-Select Agent calls by configured alias, for example `"agent:helper":[{}]` inside
+Select Agent calls by configured name, for example `"helper":[{"interface":"web"}]` inside
 the `providers` map. In the `agent_providers` namespace,
 `harness = "antigravity"`, `command`, `max_concurrency`, `timeout_seconds`, and
 `pass_env` follow the documented types, defaults, and bounds in the README.

@@ -152,7 +152,7 @@ async def test_selected_search_only_dispatches_deepseek(paths: RuntimePaths) -> 
     )
     async with _gateway(paths, upstream, web=("firecrawl", "deepseek")) as runtime:
         results = await _search_rows(
-            paths, "--providers", '{"web:deepseek":[{}]}', query=f"  {_QUERY} \t"
+            paths, "--providers", '{"deepseek":[{"interface":"web"}]}', query=f"  {_QUERY} \t"
         )
         assert results == [
             {"type": "web", "url": _TARGET, "abstract": _ABSTRACT},
@@ -697,7 +697,7 @@ async def test_selection_search_only_does_not_enable_native_fetch(paths: Runtime
         web=("deepseek",),
         web_options={"deepseek": {"enable_fetch": False}},
     ) as runtime:
-        assert await _search_rows(paths, "--providers", '{"web:deepseek":[{}]}') == [
+        assert await _search_rows(paths, "--providers", '{"deepseek":[{"interface":"web"}]}') == [
             {"type": "web", "url": _TARGET, "abstract": _ABSTRACT}
         ]
         error = ErrorResponse(
@@ -720,12 +720,15 @@ async def test_selection_fetch_only_does_not_enable_search(paths: RuntimePaths) 
     ) as runtime:
         error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
         assert await _filtering_cli(
-            paths, ["search", "--keywords", _QUERY, "--providers", '{"web:deepseek":[{}]}']
+            paths,
+            ["search", "--keywords", _QUERY, "--providers", '{"deepseek":[{"interface":"web"}]}'],
         ) == (1, "", f"{error.message}\n")
         assert (
             await send_request(
                 paths.socket_file,
-                SearchRequest(keywords=(_QUERY,), providers={"web:deepseek": (SearchEntry(),)}),
+                SearchRequest(
+                    keywords=(_QUERY,), providers={"deepseek": (SearchEntry(interface="web"),)}
+                ),
             )
             == error
         )
@@ -782,12 +785,15 @@ async def test_selection_explicit_disabled_deepseek_does_not_query_enabled_peer(
     ) as runtime:
         error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
         assert await _filtering_cli(
-            paths, ["search", "--keywords", _QUERY, "--providers", '{"web:deepseek":[{}]}']
+            paths,
+            ["search", "--keywords", _QUERY, "--providers", '{"deepseek":[{"interface":"web"}]}'],
         ) == (1, "", f"{error.message}\n")
         assert (
             await send_request(
                 paths.socket_file,
-                SearchRequest(keywords=(_QUERY,), providers={"web:deepseek": (SearchEntry(),)}),
+                SearchRequest(
+                    keywords=(_QUERY,), providers={"deepseek": (SearchEntry(interface="web"),)}
+                ),
             )
             == error
         )
@@ -813,7 +819,8 @@ async def test_selection_blank_search_input_never_dispatches(
     ) as runtime:
         error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search text must be a nonblank UTF-8 string")
         assert await _filtering_cli(
-            paths, ["search", "--keywords", query, "--providers", '{"web:deepseek":[{}]}']
+            paths,
+            ["search", "--keywords", query, "--providers", '{"deepseek":[{"interface":"web"}]}'],
         ) == (
             1,
             "",
@@ -822,7 +829,9 @@ async def test_selection_blank_search_input_never_dispatches(
         assert (
             await send_request(
                 paths.socket_file,
-                SearchRequest(keywords=(query,), providers={"web:deepseek": (SearchEntry(),)}),
+                SearchRequest(
+                    keywords=(query,), providers={"deepseek": (SearchEntry(interface="web"),)}
+                ),
             )
             == error
         )
@@ -857,7 +866,7 @@ async def test_selection_overlong_deepseek_only_query_fails_before_http(
     async with _gateway(paths, _transport(calls, {}), web=("deepseek",)) as runtime:
         args = ["search", "--keywords", query]
         if selected:
-            args.extend(["--providers", '{"web:deepseek":[{}]}'])
+            args.extend(["--providers", '{"deepseek":[{"interface":"web"}]}'])
         error = ErrorResponse(ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed")
         assert await _filtering_cli(paths, args) == (1, "", f"{error.message}\n")
         assert (
@@ -865,7 +874,7 @@ async def test_selection_overlong_deepseek_only_query_fails_before_http(
                 paths.socket_file,
                 SearchRequest(
                     keywords=(query,),
-                    providers={"web:deepseek": (SearchEntry(),)} if selected else None,
+                    providers={"deepseek": (SearchEntry(interface="web"),)} if selected else None,
                 ),
             )
             == error
@@ -887,7 +896,7 @@ async def test_selection_overlong_query_leaves_enabled_peer_usable(
         {_PEER_SEARCH: _peer_response({"url": _TARGET, "description": "Peer abstract"})},
     )
     async with _gateway(paths, upstream, web=("deepseek", "firecrawl")) as runtime:
-        options = ["--providers", '{"web:firecrawl":[{}]}'] if selected_peer else []
+        options = ["--providers", '{"firecrawl":[{"interface":"web"}]}'] if selected_peer else []
         assert await _search_rows(paths, *options, query=query) == [
             {"type": "web", "url": _TARGET, "abstract": "Peer abstract"}
         ]
@@ -925,7 +934,7 @@ async def test_search_member_fallback_admits_only_successful_data(
     async with _gateway(
         paths, upstream, web=("deepseek",), web_options=_member_options()
     ) as runtime:
-        assert await _search_rows(paths, "--providers", '{"web:deepseek":[{}]}') == [
+        assert await _search_rows(paths, "--providers", '{"deepseek":[{"interface":"web"}]}') == [
             {"type": "web", "url": _TARGET, "abstract": _ABSTRACT}
         ]
         assert _routes(calls) == [("POST", _SEARCH), ("POST", _BACKUP_SEARCH)]
@@ -1023,7 +1032,10 @@ async def test_successful_search_does_not_rotate_members(paths: RuntimePaths, ou
             if outcome == "partial"
             else []
         )
-        assert await _search_rows(paths, "--providers", '{"web:deepseek":[{}]}') == expected
+        assert (
+            await _search_rows(paths, "--providers", '{"deepseek":[{"interface":"web"}]}')
+            == expected
+        )
         assert _routes(calls) == [("POST", _SEARCH)]
         assert json.loads(calls[0].content) == {"query": _QUERY}
         assert calls[0].headers["authorization"] == "Bearer x"

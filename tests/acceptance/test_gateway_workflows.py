@@ -119,7 +119,9 @@ async def test_real_socket_workflows_match_public_contract_without_network(
     async with _running_daemon(daemon) as daemon_task:
         keyword = await send_request(
             paths.socket_file,
-            SearchRequest(keywords=("find article",), providers={"web:keyword": (SearchEntry(),)}),
+            SearchRequest(
+                keywords=("find article",), providers={"keyword": (SearchEntry(interface="web"),)}
+            ),
         )
         assert isinstance(keyword, SuccessResponse)
         keyword_path = Path(keyword.text)
@@ -146,7 +148,9 @@ async def test_real_socket_workflows_match_public_contract_without_network(
 
         llm = await send_request(
             paths.socket_file,
-            SearchRequest(question="find llm result", providers={"llm:llm": (SearchEntry(),)}),
+            SearchRequest(
+                question="find llm result", providers={"llm": (SearchEntry(interface="web"),)}
+            ),
         )
         assert isinstance(llm, SuccessResponse)
         llm_lines = Path(llm.text).read_text(encoding="utf-8").splitlines()
@@ -162,7 +166,7 @@ async def test_real_socket_workflows_match_public_contract_without_network(
                 "--keywords",
                 "academic topic",
                 "--providers",
-                '{"academic:openalex":[{}],"academic:crossref":[{}],"academic:core":[{}]}',
+                '{"openalex":[{"interface":"academic"}],"crossref":[{"interface":"academic"}],"core":[{"interface":"academic"}]}',
             ]
         )
         assert (
@@ -221,7 +225,7 @@ async def test_real_socket_workflows_match_public_contract_without_network(
                 "--question",
                 "find web and papers",
                 "--providers",
-                '{"academic:openalex":[{}],"llm:llm":[{}]}',
+                '{"openalex":[{"interface":"academic"}],"llm":[{"interface":"web"}]}',
             ]
         )
         assert (
@@ -597,7 +601,7 @@ async def test_cli_waits_for_example_http_retry_budget(
                             "--keywords",
                             "find article",
                             "--providers",
-                            '{"web:keyword":[{}]}',
+                            '{"keyword":[{"interface":"web"}]}',
                         ]
                     ),
                     paths,
@@ -663,7 +667,14 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
     async with _running_daemon(daemon):
         first = _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", "selected", "--providers", '{"web:beta":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    "selected",
+                    "--providers",
+                    '{"beta":[{"interface":"web"}]}',
+                ],
             )
         )
         assert [p.calls for p in runtime.keyword_providers] == [[], ["selected"]]
@@ -679,7 +690,7 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
                     "--keywords",
                     "all",
                     "--providers",
-                    '{"web:alpha":[{}],"web:beta":[{}]}',
+                    '{"alpha":[{"interface":"web"}],"beta":[{"interface":"web"}]}',
                 ],
             )
         )
@@ -690,7 +701,14 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
         ]
         paper = _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", "papers", "--providers", '{"academic:arxiv":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    "papers",
+                    "--providers",
+                    '{"arxiv":[{"interface":"academic"}]}',
+                ],
             )
         )
         assert [p.calls for p in runtime.academic_providers] == [["papers"], []]
@@ -704,16 +722,22 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
     ("providers", "expected"),
     [
         (
-            '{"llm:openai_main":[{},{"model":"gpt-5-mini"}]}',
+            '{"openai_main":[{"interface":"web"},{"interface":"web","model":"gpt-5-mini"}]}',
             {"openai_main": ["gpt-5", "gpt-5-mini"]},
         ),
         (
-            '{"llm:openai_main":[{"model":"gpt-5"}],"llm:azure_main":[{"model":"gpt-5"}]}',
+            '{"openai_main":[{"interface":"web","model":"gpt-5"}],"azure_main":[{"interface":"web","model":"gpt-5"}]}',
             {"openai_main": ["gpt-5"], "azure_main": ["gpt-5"]},
         ),
-        ('{"llm:openai_main":[{"model":"gpt-5"}]}', {"openai_main": ["gpt-5"]}),
-        ('{"llm:openai_main":[{"model":"deepseek-v3"}]}', {"openai_main": ["deepseek-v3"]}),
-        ('{"llm:openai_main":[{"model":"new-model"}]}', {"openai_main": ["new-model"]}),
+        ('{"openai_main":[{"interface":"web","model":"gpt-5"}]}', {"openai_main": ["gpt-5"]}),
+        (
+            '{"openai_main":[{"interface":"web","model":"deepseek-v3"}]}',
+            {"openai_main": ["deepseek-v3"]},
+        ),
+        (
+            '{"openai_main":[{"interface":"web","model":"new-model"}]}',
+            {"openai_main": ["new-model"]},
+        ),
     ],
 )
 async def test_cli_llm_selectors_reach_real_search_pipeline(
@@ -751,7 +775,7 @@ async def test_cli_llm_selectors_reach_real_search_pipeline(
                     "--question",
                     "unfiltered",
                     "--providers",
-                    '{"llm:openai_main":[{},{"model":"gpt-5-mini"}]}',
+                    '{"openai_main":[{"interface":"web"},{"interface":"web","model":"gpt-5-mini"}]}',
                     "--include-others",
                 ],
             )
@@ -776,12 +800,12 @@ async def test_cli_llm_selectors_reach_real_search_pipeline(
 @pytest.mark.parametrize(
     "providers",
     [
-        '{"web:unknown":[{}]}',
-        '{"academic:unknown":[{}]}',
-        '{"llm:missing":[{"model":"missing-model"}]}',
-        '{"llm:missing":[{"model":"gpt-5"}]}',
-        '{"web:beta":[{}],"llm:missing":[{}]}',
-        '{"llm:fetch_only":[{}]}',
+        '{"unknown":[{"interface":"web"}]}',
+        '{"unknown":[{"interface":"academic"}]}',
+        '{"missing":[{"interface":"web","model":"missing-model"}]}',
+        '{"missing":[{"interface":"web","model":"gpt-5"}]}',
+        '{"beta":[{"interface":"web"}],"missing":[{"interface":"web"}]}',
+        '{"fetch_only":[{"interface":"web"}]}',
     ],
 )
 async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
@@ -797,7 +821,14 @@ async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
     async with _running_daemon(daemon):
         _successful_path(
             await _filtering_cli(
-                paths, ["search", "--keywords", "baseline", "--providers", '{"web:beta":[{}]}']
+                paths,
+                [
+                    "search",
+                    "--keywords",
+                    "baseline",
+                    "--providers",
+                    '{"beta":[{"interface":"web"}]}',
+                ],
             )
         )
         before = _filtering_snapshot(runtime, paths)
@@ -827,12 +858,15 @@ async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
         ),
         (
             SearchRequest(
-                question="prompt", providers={"llm:openai_main": (SearchEntry(model=" "),)}
+                question="prompt",
+                providers={"openai_main": (SearchEntry(model=" ", interface="web"),)},
             ),
             "Invalid search providers",
         ),
         (
-            SearchRequest(keywords=("query",), providers={"web: beta ": (SearchEntry(),)}),
+            SearchRequest(
+                keywords=("query",), providers={" beta ": (SearchEntry(interface="web"),)}
+            ),
             "Search selector has no enabled match",
         ),
     ],
@@ -882,7 +916,7 @@ async def test_raw_invalid_selector_schema_never_dispatches(
             {
                 "type": "search",
                 "question": "prompt",
-                "providers": {"llm:openai_main": [{"model": False}]},
+                "providers": {"openai_main": [{"interface": "web", "model": False}]},
             },
             ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid search providers"),
         ),
@@ -891,7 +925,7 @@ async def test_raw_invalid_selector_schema_never_dispatches(
             ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown search request field"),
         ),
         (
-            {"type": "search", "providers": {"llm:openai_main": [{}]}},
+            {"type": "search", "providers": {"openai_main": [{"interface": "web"}]}},
             ErrorResponse(ErrorCode.EMPTY_QUERY, "Provide keywords or a question"),
         ),
         (
@@ -939,7 +973,10 @@ async def test_retired_scope_cannot_start_model_paper_work(
     monkeypatch.setattr(daemon, "_dispatch", dispatch)
     unknown = ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown request type")
     question = "Find evidence"
-    providers = {"academic:openalex": [{}], "llm:openai_main": [{"model": "gpt-5"}]}
+    providers = {
+        "openalex": [{"interface": "academic"}],
+        "openai_main": [{"interface": "web", "model": "gpt-5"}],
+    }
     payloads: list[tuple[dict[str, object], ErrorResponse]] = [
         ({"type": "keyword_search", "query": question}, unknown),
         ({"type": "paper_search", "query": question}, unknown),
@@ -1007,7 +1044,8 @@ async def test_failing_direct_paper_search_writes_no_result_file(tmp_path: Path)
         response = await send_request(
             paths.socket_file,
             SearchRequest(
-                keywords=("failing topic",), providers={"academic:crossref": (SearchEntry(),)}
+                keywords=("failing topic",),
+                providers={"crossref": (SearchEntry(interface="academic"),)},
             ),
         )
         assert response == ErrorResponse(
@@ -1239,7 +1277,7 @@ async def test_zhihu_cli_selection_deduplicates_both_branch_urls(
                             "--keywords",
                             "selected query",
                             "--providers",
-                            '{"web:zhihu":[{}]}',
+                            '{"zhihu":[{"interface":"web"}]}',
                         ],
                     )
                 )
@@ -1335,7 +1373,8 @@ async def test_zhihu_terminal_event_matches_branch_outcomes(
                 response = await send_request(
                     paths.socket_file,
                     SearchRequest(
-                        keywords=("branch outcomes",), providers={"web:zhihu": (SearchEntry(),)}
+                        keywords=("branch outcomes",),
+                        providers={"zhihu": (SearchEntry(interface="web"),)},
                     ),
                 )
                 if global_outcome == "failure":
@@ -1482,7 +1521,7 @@ async def test_yuanbao_summary_does_not_skip_url_fetch(tmp_path: Path) -> None:
     assert len(requests) == 1
 
 
-@pytest.mark.parametrize("kind", ["llm:llm", "agent:agent", "academic:openalex"])
+@pytest.mark.parametrize("kind", ["llm", "agent", "openalex"])
 async def test_google_goto_is_unchanged_outside_keyword_ingestion(
     tmp_path: Path, kind: str
 ) -> None:
@@ -1524,11 +1563,14 @@ async def test_google_goto_is_unchanged_outside_keyword_ingestion(
         store=store,
         result_writer=writer,
     )
-    request = SearchRequest(question="query", providers={kind: (SearchEntry(),)})
+    request = SearchRequest(
+        question="query",
+        providers={kind: (SearchEntry(interface="academic" if kind == "openalex" else "web"),)},
+    )
     path = Path(await search.search(request, request_id="ab000002"))
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(records) == 1 and records[0]["url"] == wrapper
-    assert records[0]["type"] == ("paper" if kind == "academic:openalex" else "web")
+    assert records[0]["type"] == ("paper" if kind == "openalex" else "web")
     assert store.get(normalize_url(wrapper)) is not None
     assert store.get(normalize_url(target)) is None
 
@@ -1617,7 +1659,7 @@ class _NewWebWorkflow:
             await self.search_orchestrator.search(
                 SearchRequest(
                     keywords=("article query",),
-                    providers={f"web:{provider}": (SearchEntry(),)}
+                    providers={provider: (SearchEntry(interface="web"),)}
                     if provider is not None
                     else None,
                 ),

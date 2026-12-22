@@ -37,7 +37,9 @@ async def test_web_selector_excludes_fetch_only_and_disabled_providers(
     try:
         with pytest.raises(InputFailure) as error:
             await runtime.search_orchestrator.search(
-                SearchRequest(keywords=("query",), providers={f"web:{provider}": (SearchEntry(),)}),
+                SearchRequest(
+                    keywords=("query",), providers={provider: (SearchEntry(interface="web"),)}
+                ),
                 request_id="11111111",
             )
         assert error.value.code is ErrorCode.BAD_REQUEST
@@ -80,7 +82,8 @@ async def test_llm_selectors_do_not_match_client_protocol_or_fetch_namespace(
         with pytest.raises(InputFailure) as error:
             await runtime.search_orchestrator.search(
                 SearchRequest(
-                    question="prompt", providers={f"llm:{provider}": (SearchEntry(model=model),)}
+                    question="prompt",
+                    providers={provider: (SearchEntry(model=model, interface="web"),)},
                 ),
                 request_id="11111111",
             )
@@ -133,7 +136,8 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
         path = Path(
             await search.search(
                 SearchRequest(
-                    question="prompt", providers={"llm:secondary": (SearchEntry(model="search"),)}
+                    question="prompt",
+                    providers={"secondary": (SearchEntry(model="search", interface="web"),)},
                 ),
                 request_id="11111111",
             )
@@ -159,12 +163,13 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
         assert [item.provider for item in public_pool.config.invocations] == ["primary"]
         await search.search(
             SearchRequest(
-                question="again", providers={"llm:secondary": (SearchEntry(model="new"),)}
+                question="again",
+                providers={"secondary": (SearchEntry(model="new", interface="web"),)},
             ),
             request_id="22222222",
         )
         assert len(calls) == 2
         assert json.loads(calls[1].content)["model"] == "new"
-        assert invocations[SearchKey("llm", "secondary")].model == "search"
+        assert invocations[SearchKey("secondary", "web")].model == "search"
     finally:
         await runtime.aclose()

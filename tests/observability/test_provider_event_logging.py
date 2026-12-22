@@ -396,13 +396,13 @@ async def test_repeated_text_invocations_own_each_terminal(
         safety=invocation,
         content_clean=invocation,
         focus_summary=invocation,
-        agent_runners={"same": runner},
+        agent_runners={"helper": runner},
     )
     search = SearchOrchestrator(
         keyword_providers=(),
         llm_invocations=(invocation,),
         llm_protocols={"same": ("openai", "chat_completions")},
-        agent_invocations=(AgentInvocation("same", "model"),),
+        agent_invocations=(AgentInvocation("helper", "model"),),
         stages=stages,
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
@@ -410,8 +410,12 @@ async def test_repeated_text_invocations_own_each_terminal(
     stderr = io.StringIO()
     session = configure_debug_logging(tmp_path / "text.log", stderr=stderr)
     try:
-        entries = (SearchEntry(), SearchEntry(model="OVERRIDE_SENTINEL")) * 2
-        request = SearchRequest(question="PROMPT_SENTINEL", providers={f"{kind}:same": entries})
+        entries = (
+            SearchEntry(interface="web"),
+            SearchEntry(model="OVERRIDE_SENTINEL", interface="web"),
+        ) * 2
+        provider = "same" if kind == "llm" else "helper"
+        request = SearchRequest(question="PROMPT_SENTINEL", providers={provider: entries})
         for request_id in ("12345678", "87654321"):
             result = Path(await search.search(request, request_id=request_id))
             records = [json.loads(line) for line in result.read_text().splitlines()]
@@ -490,15 +494,15 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
         safety=invocation,
         content_clean=invocation,
         focus_summary=invocation,
-        agent_runners={"owner": runner},
+        agent_runners={"local": runner},
     )
     search = SearchOrchestrator(
         keyword_providers=[
             PooledWebProvider(
                 CredentialPool(
                     "web",
-                    "owner",
-                    [CredentialMember(NativeAdapters(web=Keyword("owner")), web_gate)],
+                    "native",
+                    [CredentialMember(NativeAdapters(web=Keyword("native")), web_gate)],
                 )
             )
         ],
@@ -506,25 +510,27 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
             PooledAcademicProvider(
                 CredentialPool(
                     "academic",
-                    "owner",
-                    [CredentialMember(NativeAdapters(academic=Academic("owner")), academic_gate)],
+                    "native",
+                    [CredentialMember(NativeAdapters(academic=Academic("native")), academic_gate)],
                 )
             )
         ],
         llm_invocations=[invocation],
         llm_protocols={"owner": ("openai", "chat_completions")},
-        agent_invocations=[AgentInvocation("owner", "model")],
+        agent_invocations=[AgentInvocation("local", "model")],
         stages=stages,
         store=store,
         result_writer=ResultWriter(tmp_path),
     )
     stderr = io.StringIO()
     url = normalize_url("https://example.test")
-    family = "web" if phase == "fetch_judge" else phase
+    provider = {"llm": "owner", "agent": "local"}.get(phase, "native")
     request = SearchRequest(
         keywords=("prompt",),
         question="prompt",
-        providers={f"{family}:owner": (SearchEntry(),)},
+        providers={
+            provider: (SearchEntry(interface="academic" if phase == "academic" else "web"),)
+        },
     )
     if phase == "fetch_judge":
         async with asyncio.timeout(1):

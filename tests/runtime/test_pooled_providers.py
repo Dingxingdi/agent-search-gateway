@@ -1594,8 +1594,8 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
                 SearchRequest(
                     question="prompt",
                     providers={
-                        "llm:main": (SearchEntry(extra_body={"temperature": 0.5}),),
-                        "llm:last": (SearchEntry(extra_body={"system": "forbidden"}),),
+                        "main": (SearchEntry(extra_body={"temperature": 0.5}, interface="web"),),
+                        "last": (SearchEntry(extra_body={"system": "forbidden"}, interface="web"),),
                     },
                 ),
                 request_id="00000000",
@@ -1614,9 +1614,11 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
                         SearchRequest(
                             question="prompt",
                             providers={
-                                "llm:main": (
+                                "main": (
                                     SearchEntry(
-                                        model="search", extra_body={"vendor": {"name": name}}
+                                        model="search",
+                                        extra_body={"vendor": {"name": name}},
+                                        interface="web",
                                     ),
                                 ),
                             },
@@ -1637,7 +1639,7 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
                 for event in release.values():
                     event.set()
         await search(
-            SearchRequest(question="plain", providers={"llm:main": (SearchEntry(),)}),
+            SearchRequest(question="plain", providers={"main": (SearchEntry(interface="web"),)}),
             request_id="33333333",
         )
     finally:
@@ -1782,8 +1784,11 @@ async def test_collector_shares_alias_capacity_without_blocking_other_aliases(
             SearchRequest(
                 question="q",
                 providers={
-                    "A": (SearchEntry("first"), SearchEntry("second")),
-                    "B": (SearchEntry("other"),),
+                    "A": (
+                        SearchEntry("first", interface="web"),
+                        SearchEntry("second", interface="web"),
+                    ),
+                    "B": (SearchEntry("other", interface="web"),),
                 },
             ),
             llm_invocations=(LLMInvocation("A", "default"), LLMInvocation("B", "default")),
@@ -1803,7 +1808,7 @@ async def test_collector_shares_alias_capacity_without_blocking_other_aliases(
             first.release.set()
     assert gate.max_observed_in_use == slots and gate.in_use == 0
     assert [hold.calls for hold in holds.values()] == [1, 1, 1]
-    assert [(batch.key.alias, batch.ordinal, batch.hits[0].url) for batch in owner.result()] == [
+    assert [(batch.key.provider, batch.ordinal, batch.hits[0].url) for batch in owner.result()] == [
         ("A", 0, "https://first.test/"),
         ("A", 1, "https://second.test/"),
         ("B", 0, "https://other.test/"),
@@ -1845,7 +1850,13 @@ async def test_collector_cancel_during_stream_drains_waiter_and_preserves_spend(
         )
         calls = prepare_calls(
             SearchRequest(
-                question="q", providers={"A": (SearchEntry("first"), SearchEntry("second"))}
+                question="q",
+                providers={
+                    "A": (
+                        SearchEntry("first", interface="web"),
+                        SearchEntry("second", interface="web"),
+                    )
+                },
             ),
             llm_invocations=(LLMInvocation("A", "default"),),
             llm_protocols={"A": ("openai", "chat_completions")},

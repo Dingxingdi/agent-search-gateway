@@ -125,22 +125,18 @@ async def test_invalid_last_target_prevents_first_provider_from_starting(tmp_pat
     async with _runtime(tmp_path, respond, web=_web()) as runtime:
         search = runtime.search_orchestrator.search
         cases = [
-            ("web:parallel", SearchEntry(extra_body={"query": "PRIVATE"})),
-            ("web:parallel", SearchEntry(extra_body={"mode": "PRIVATE"})),
-            ("web:firecrawl", SearchEntry(extra_body={})),
-            ("web:PRIVATE", SearchEntry(extra_body={})),
-            ("web:Parallel", SearchEntry(extra_body={})),
-            ("tavily", SearchEntry(extra_body={})),  # Overlaps the qualified selector.
+            ("parallel", SearchEntry(extra_body={"query": "PRIVATE"}, interface="web")),
+            ("parallel", SearchEntry(extra_body={"mode": "PRIVATE"}, interface="web")),
+            ("firecrawl", SearchEntry(extra_body={}, interface="web")),
+            ("PRIVATE", SearchEntry(extra_body={}, interface="web")),
+            ("Parallel", SearchEntry(extra_body={}, interface="web")),
+            ("tavily", SearchEntry(extra_body={}, interface="academic")),
         ]
         for selector, entry in cases:
-            request = SearchRequest(
-                keywords=("query",),
-                providers={
-                    "web:tavily": (SearchEntry(extra_body={"max_results": 3}),),
-                    selector: (entry,),
-                },
-                include_others=True,
-            )
+            valid = SearchEntry(extra_body={"max_results": 3}, interface="web")
+            providers: dict[str, tuple[SearchEntry, ...]] = {"tavily": (valid,)}
+            providers[selector] = (*providers.get(selector, ()), entry)
+            request = SearchRequest(keywords=("query",), providers=providers, include_others=True)
             with pytest.raises(InputFailure) as caught:
                 await search(request, request_id="22222222")
             assert caught.value.code is ErrorCode.BAD_REQUEST
@@ -152,7 +148,9 @@ async def test_invalid_last_target_prevents_first_provider_from_starting(tmp_pat
             parse_search_request(
                 {
                     "keywords": ["query"],
-                    "providers": {"web:tavily": [{"extra_body": {"max_results": 3}}]},
+                    "providers": {
+                        "tavily": [{"interface": "web", "extra_body": {"max_results": 3}}]
+                    },
                     "options": {"parallel": {}},
                 }
             )
@@ -260,7 +258,7 @@ async def test_web_query_size_includes_every_member_endpoint_before_fanout(tmp_p
                 SearchRequest(
                     keywords=("é",),
                     providers={
-                        "web:brave": (SearchEntry(extra_body={"foo": fits + "x"}),),
+                        "brave": (SearchEntry(extra_body={"foo": fits + "x"}, interface="web"),),
                     },
                     include_others=True,
                 ),
@@ -273,7 +271,7 @@ async def test_web_query_size_includes_every_member_endpoint_before_fanout(tmp_p
             parse_search_request(
                 {
                     "keywords": [" é "],
-                    "providers": {"web:brave": [{"extra_body": {"foo": fits}}]},
+                    "providers": {"brave": [{"interface": "web", "extra_body": {"foo": fits}}]},
                     "include_others": True,
                 }
             ),
@@ -284,7 +282,7 @@ async def test_web_query_size_includes_every_member_endpoint_before_fanout(tmp_p
             SearchRequest(
                 keywords=("é",),
                 providers={
-                    "web:brave": (SearchEntry(extra_body={"foo": fits}),),
+                    "brave": (SearchEntry(extra_body={"foo": fits}, interface="web"),),
                 },
             ),
             request_id="33333333",
@@ -346,7 +344,9 @@ async def test_paper_query_size_tracks_httpx_params_and_static_endpoints(
                 SearchRequest(
                     keywords=("test",),
                     providers={
-                        "academic:crossref": (SearchEntry(extra_body={"foo": fits + "x"}),),
+                        "crossref": (
+                            SearchEntry(extra_body={"foo": fits + "x"}, interface="academic"),
+                        ),
                     },
                     include_others=True,
                 ),
@@ -359,7 +359,7 @@ async def test_paper_query_size_tracks_httpx_params_and_static_endpoints(
             SearchRequest(
                 keywords=("test",),
                 providers={
-                    "academic:crossref": (SearchEntry(extra_body={"foo": fits}),),
+                    "crossref": (SearchEntry(extra_body={"foo": fits}, interface="academic"),),
                 },
             ),
             request_id="22222222",
@@ -387,7 +387,7 @@ async def test_arxiv_checks_compiled_size_and_preserves_compiler_failures(tmp_pa
             await search(
                 SearchRequest(
                     keywords=("test",),
-                    providers={"academic:arxiv": (SearchEntry(extra_body=fields),)},
+                    providers={"arxiv": (SearchEntry(extra_body=fields, interface="academic"),)},
                     include_others=True,
                 ),
                 request_id="11111111",
@@ -400,7 +400,7 @@ async def test_arxiv_checks_compiled_size_and_preserves_compiler_failures(tmp_pa
                 SearchRequest(
                     keywords=('""',),
                     providers={
-                        "academic:arxiv": (SearchEntry(extra_body={"foo": 1}),),
+                        "arxiv": (SearchEntry(extra_body={"foo": 1}, interface="academic"),),
                     },
                 ),
                 request_id="22222222",
@@ -411,9 +411,7 @@ async def test_arxiv_checks_compiled_size_and_preserves_compiler_failures(tmp_pa
             SearchRequest(
                 keywords=("test",),
                 providers={
-                    "academic:arxiv": (
-                        SearchEntry(extra_body={"foo": "x" * (65_536 - len(params))}),
-                    ),
+                    "arxiv": (SearchEntry(extra_body={"foo": "x" * (65_536 - len(params))}),),
                 },
             ),
             request_id="33333333",
@@ -446,7 +444,11 @@ async def test_web_options_preserve_selection_dedup_and_body(tmp_path: Path) -> 
             parse_search_request(
                 {
                     "keywords": [" query "],
-                    "providers": {"web:parallel": [{"extra_body": {"objective": "find paper"}}]},
+                    "providers": {
+                        "parallel": [
+                            {"interface": "web", "extra_body": {"objective": "find paper"}}
+                        ]
+                    },
                     "include_others": True,
                 }
             ),
@@ -463,7 +465,9 @@ async def test_web_options_preserve_selection_dedup_and_body(tmp_path: Path) -> 
         record = runtime.store.get(normalize_url("https://hit.test/"))
         assert record is not None and record.raw_content == "body"
         await search(
-            SearchRequest(keywords=("query",), providers={"web:parallel": (SearchEntry(),)}),
+            SearchRequest(
+                keywords=("query",), providers={"parallel": (SearchEntry(interface="web"),)}
+            ),
             request_id="22222222",
         )
         assert calls[2:] == [("parallel-1.test", {"search_queries": ["query"]})]
@@ -513,17 +517,22 @@ async def test_paper_rejection_precedes_all_pool_and_oa_work(tmp_path: Path) -> 
     async with _runtime(tmp_path, respond, papers=_papers()) as runtime:
         search = runtime.search_orchestrator.search
         cases = [
-            ("academic:crossref", SearchEntry(extra_body={"query": "PRIVATE"})),
-            ("academic:crossref", SearchEntry(extra_body={"filter": {"PRIVATE": True}})),
-            ("academic:unpaywall", SearchEntry(extra_body={})),
-            ("academic:arxiv", SearchEntry(extra_body={})),
-            ("academic:tavily", SearchEntry(extra_body={})),
+            ("crossref", SearchEntry(extra_body={"query": "PRIVATE"}, interface="academic")),
+            (
+                "crossref",
+                SearchEntry(extra_body={"filter": {"PRIVATE": True}}, interface="academic"),
+            ),
+            ("unpaywall", SearchEntry(extra_body={}, interface="academic")),
+            ("arxiv", SearchEntry(extra_body={}, interface="academic")),
+            ("tavily", SearchEntry(extra_body={}, interface="academic")),
         ]
         for selector, entry in cases:
             request = SearchRequest(
                 keywords=("query",),
                 providers={
-                    "academic:semantic_scholar": (SearchEntry(extra_body={"limit": 5}),),
+                    "semantic_scholar": (
+                        SearchEntry(extra_body={"limit": 5}, interface="academic"),
+                    ),
                     selector: (entry,),
                 },
                 include_others=True,
@@ -551,7 +560,9 @@ async def test_paper_options_apply_only_to_the_selected_source(tmp_path: Path) -
         request = parse_search_request(
             {
                 "keywords": [" topic "],
-                "providers": {"academic:semantic_scholar": [{"extra_body": options}]},
+                "providers": {
+                    "semantic_scholar": [{"interface": "academic", "extra_body": options}]
+                },
                 "include_others": True,
             }
         )
@@ -614,8 +625,8 @@ async def test_provider_failures_filter_reflected_diagnostics_per_call(
                 SearchRequest(
                     keywords=("query",),
                     providers={
-                        "web:tavily": (SearchEntry(extra_body={"field": "PRIVATE"}),),
-                        "web:parallel": (SearchEntry(),),
+                        "tavily": (SearchEntry(extra_body={"field": "PRIVATE"}, interface="web"),),
+                        "parallel": (SearchEntry(interface="web"),),
                     },
                 ),
                 request_id="11111111",
@@ -625,8 +636,8 @@ async def test_provider_failures_filter_reflected_diagnostics_per_call(
                 SearchRequest(
                     keywords=("query",),
                     providers={
-                        "academic:semantic_scholar": (SearchEntry(),),
-                        "academic:crossref": (SearchEntry(),),
+                        "semantic_scholar": (SearchEntry(interface="academic"),),
+                        "crossref": (SearchEntry(interface="academic"),),
                     },
                 ),
                 request_id="22222222",
@@ -664,7 +675,7 @@ async def test_bad_status_keeps_options_and_only_falls_back_to_other_members(
             SearchRequest(
                 keywords=("query",),
                 providers={
-                    "web:tavily": (SearchEntry(extra_body={"custom": "PRIVATE"}),),
+                    "tavily": (SearchEntry(extra_body={"custom": "PRIVATE"}, interface="web"),),
                 },
                 include_others=True,
             ),
@@ -695,7 +706,9 @@ async def test_paper_search_retains_successful_sibling_on_rejection(
 
     async with _runtime(tmp_path, respond, papers=_papers()) as runtime:
         search = runtime.search_orchestrator.search
-        providers = {"academic:crossref": (SearchEntry(extra_body={"custom": "PRIVATE"}),)}
+        providers = {
+            "crossref": (SearchEntry(extra_body={"custom": "PRIVATE"}, interface="academic"),)
+        }
         path = await search(
             SearchRequest(keywords=("query",), providers=providers, include_others=True),
             request_id="11111111",
@@ -745,8 +758,8 @@ async def test_valyu_overrides_do_not_cross_categories(tmp_path: Path, reverse: 
         return httpx.Response(200, json={"success": True, "results": []})
 
     selectors = [
-        ("web:valyu", (SearchEntry(extra_body={"max_num_results": 5}),)),
-        ("academic:valyu", (SearchEntry(extra_body={"response_length": 200}),)),
+        SearchEntry(extra_body={"max_num_results": 5}, interface="web"),
+        SearchEntry(extra_body={"response_length": 200}, interface="academic"),
     ]
     expected = [
         ("web-0.test", {"query": "query", "search_type": "web", "max_num_results": 5}),
@@ -764,9 +777,9 @@ async def test_valyu_overrides_do_not_cross_categories(tmp_path: Path, reverse: 
         selectors.reverse()
         expected.reverse()
     async with _valyu_runtime(tmp_path, respond) as runtime:
-        for index, (name, entries) in enumerate(selectors):
+        for index, entry in enumerate(selectors):
             await runtime.search_orchestrator.search(
-                SearchRequest(keywords=("query",), providers={name: entries}),
+                SearchRequest(keywords=("query",), providers={"valyu": (entry,)}),
                 request_id=f"{index + 1:08d}",
             )
         assert calls == expected
@@ -817,8 +830,8 @@ async def test_concurrent_valyu_search_and_fetch(tmp_path: Path, reverse: bool) 
         return httpx.Response(200, json={"success": True, "results": results})
 
     selectors = [
-        ("web:valyu", (SearchEntry(extra_body={"response_length": 800}),)),
-        ("academic:valyu", (SearchEntry(extra_body={"max_num_results": 7}),)),
+        SearchEntry(extra_body={"response_length": 800}, interface="web"),
+        SearchEntry(extra_body={"max_num_results": 7}, interface="academic"),
     ]
     if reverse:
         selectors.reverse()
@@ -829,7 +842,7 @@ async def test_concurrent_valyu_search_and_fetch(tmp_path: Path, reverse: bool) 
         async with asyncio.timeout(5):
             _, result = await asyncio.gather(
                 runtime.search_orchestrator.search(
-                    SearchRequest(keywords=("terms",), providers=dict(selectors)),
+                    SearchRequest(keywords=("terms",), providers={"valyu": tuple(selectors)}),
                     request_id="11111111",
                 ),
                 fetch.fetch(normalize_url(target), effective_options=options),
@@ -897,8 +910,10 @@ async def test_concurrent_overrides_are_isolated_across_credential_fallback(tmp_
                         SearchRequest(
                             keywords=(query,),
                             providers={
-                                "web:tavily": (
-                                    SearchEntry(extra_body={"nested": {"items": [index]}}),
+                                "tavily": (
+                                    SearchEntry(
+                                        extra_body={"nested": {"items": [index]}}, interface="web"
+                                    ),
                                 )
                             },
                         ),

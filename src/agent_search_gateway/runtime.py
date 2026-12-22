@@ -475,20 +475,18 @@ class OptionPrivacy:
     @classmethod
     def from_config(cls, config: ResolvedConfig) -> "OptionPrivacy":
         private = {
-            SearchKey("web", item.name)
+            SearchKey(item.name, "web")
             for item in config.web.providers
             if item.enable_search and item.extra_body.get("search")
         }
         resolve = config.oa_resolver and config.oa_resolver.extra_body.get("resolve")
         private.update(
-            SearchKey("academic", item.name)
+            SearchKey(item.name, "academic")
             for item in config.academic.providers
             if item.enabled and (resolve or item.extra_body.get("search"))
         )
-        private.update(SearchKey("llm", item.provider) for item in config.llm.search_invocations)
-        private.update(
-            SearchKey("agent", item.provider) for item in config.agent.search_invocations
-        )
+        private.update(SearchKey(item.provider, "web") for item in config.llm.search_invocations)
+        private.update(SearchKey(item.provider, "web") for item in config.agent.search_invocations)
         return cls(
             search=frozenset(private),
             fetch=any(p.enable_fetch and p.extra_body.get("fetch") for p in config.web.providers),

@@ -303,7 +303,7 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
                         )
                     argv = ["fetch", _TARGET]
                 else:
-                    argv = _search_argv("web:apify", _QUERY)
+                    argv = _search_argv("apify", _QUERY)
                 stdout, stderr = io.StringIO(), io.StringIO()
                 commands += 1
                 code = await cli.run_command(
@@ -370,5 +370,5 @@ async def test_private_workflow_evidence(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {"web:apify": [{}]}
+        assert json.loads(args.providers) == {"apify": [{"interface": "web"}]}
         assert args.keywords == [_QUERY] and args.question is args.include_others is None

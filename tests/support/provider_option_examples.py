@@ -145,7 +145,7 @@ async def check_example_request(
         request = SearchRequest(
             ("RAG", "open-domain QA"),
             question="Which RAG methods improve open-domain QA?",
-            providers={"academic:alphaxiv": (SearchEntry(extra_body=override),)},
+            providers={"alphaxiv": (SearchEntry(extra_body=override, interface="academic"),)},
         )
         try:
             await run_search_example(runtime, request)

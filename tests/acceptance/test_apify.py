@@ -134,7 +134,7 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths) -> None:
     async with _gateway(
         paths, upstream, web=("firecrawl", "apify"), web_options=_OPTIONS, fetch_order=["apify"]
     ) as runtime:
-        results = await _search_rows(paths, "--providers", '{"web:apify":[{}]}')
+        results = await _search_rows(paths, "--providers", '{"apify":[{"interface":"web"}]}')
         assert results == [
             {"type": "web", "url": _TARGET, "abstract": "Article abstract"},
             {"type": "web", "url": "https://article.test/other", "abstract": "Fallback title"},
@@ -335,7 +335,7 @@ async def test_only_selected_search_runs(paths: RuntimePaths, enabled: bool) -> 
     async with _gateway(
         paths, upstream, web=("apify", "firecrawl"), web_options=options
     ) as runtime:
-        selector = ["--providers", '{"web:firecrawl":[{}]}'] if enabled else []
+        selector = ["--providers", '{"firecrawl":[{"interface":"web"}]}'] if enabled else []
         assert await _search_rows(paths, *selector) == [
             {"type": "web", "url": _TARGET, "abstract": "Firecrawl abstract"}
         ]

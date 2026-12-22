@@ -639,17 +639,17 @@ async def test_runtime_shares_oa_results_across_paper_llm_and_agent_search(tmp_p
         command=command,
     )
     try:
-        for index, kind in enumerate((None, "llm:secondary", "agent:local"), 1):
-            providers = {"academic:openalex": (SearchEntry(),)}
+        for index, kind in enumerate((None, "secondary", "local"), 1):
+            providers = {"openalex": (SearchEntry(interface="academic"),)}
             if kind:
-                providers[kind] = (SearchEntry(),)
+                providers[kind] = (SearchEntry(interface="web"),)
             path = await runtime.search_orchestrator.search(
                 SearchRequest(keywords=("q",), question="q", providers=providers),
                 request_id=str(index) * 8,
             )
             rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
             if kind:
-                host = kind.split(":")[0]
+                host = "llm" if kind == "secondary" else "agent"
                 url = f"https://{host}.test/web"
                 assert rows.pop(0) == {
                     "type": "web",

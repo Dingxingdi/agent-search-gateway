@@ -129,6 +129,8 @@ def _entry_payload(entry: SearchEntry) -> dict[str, object]:
         payload["model"] = entry.model
     if entry.extra_body is not None:
         payload["extra_body"] = entry.extra_body
+    if entry.interface is not None:
+        payload["interface"] = entry.interface
     return payload
 
 

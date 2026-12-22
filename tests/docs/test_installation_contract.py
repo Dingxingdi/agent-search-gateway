@@ -96,7 +96,9 @@ def test_site_options_example_builds_a_canonical_request() -> None:
     assert request == SearchRequest(
         ("retrieval",),
         providers={
-            "web:parallel": (SearchEntry(extra_body={"objective": "Find benchmark reports"}),)
+            "parallel": (
+                SearchEntry(extra_body={"objective": "Find benchmark reports"}, interface="web"),
+            )
         },
     )
 
@@ -227,12 +229,13 @@ async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> N
         SearchRequest(
             ("retrieval",),
             providers={
-                "web:parallel": (
+                "parallel": (
                     SearchEntry(
                         extra_body={
                             "objective": "Find benchmark reports",
                             "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
-                        }
+                        },
+                        interface="web",
                     ),
                 )
             },
