@@ -3,10 +3,10 @@
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Literal, TypeAlias, TypeVar
+from typing import Literal, TypeAlias
 
 from ..academic.aggregator import PaperAggregator
 from ..errors import ErrorCode, ExecutionFailure, InputFailure, ParserFailure
@@ -14,6 +14,7 @@ from ..llm.stages import LLMStages
 from ..llm_search_parser import parse_search_markdown
 from ..models import AgentInvocation, LLMInvocation, SearchRecord, SearchRequest
 from ..observability import elapsed_ms, log_event, search_invocation_context, target_url_for_log
+from ..paper_search_parser import parse_paper_markdown
 from ..provider_options import PreparedOptions
 from ..providers.contracts import (
     AcademicSearchProvider,
@@ -35,6 +36,7 @@ from ..url_store import URLStore
 from .paper import finalize_paper_hits, run_academic_provider
 from .search_plan import (
     AcademicCall,
+    AgentCall,
     LLMCall,
     SearchCall,
     SearchKey,
@@ -42,8 +44,6 @@ from .search_plan import (
     build_catalog,
     prepare_plan,
 )
-
-TInvocation = TypeVar("TInvocation", LLMInvocation, AgentInvocation)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -98,6 +98,24 @@ def _usable_keyword_body(text: str) -> str:
     return text
 
 
+def _parse_text_batch(
+    call: LLMCall | AgentCall, markdown: str, kind: Literal["llm", "agent"]
+) -> WebBatch | PaperBatch:
+    if not isinstance(markdown, str):
+        raise ParserFailure("Search response must be text")
+    if call.key.interface == "academic":
+        papers = parse_paper_markdown(markdown, provider=call.key.provider, source_kind=kind)
+        return PaperBatch(call.key, call.ordinal, tuple(papers))
+
+    # Model URLs are normalized by the parser. Only API hits use redirect rules.
+    records = parse_search_markdown(markdown)
+    return WebBatch(
+        call.key,
+        call.ordinal,
+        tuple(_StagedKeyword(row.url, row.abstract, call.key.provider) for row in records),
+    )
+
+
 class SearchOrchestrator:
     def __init__(
         self,
@@ -110,6 +128,9 @@ class SearchOrchestrator:
         academic_providers: Sequence[AcademicSearchProvider] = (),
         llm_protocols: Mapping[str, tuple[str, str]] | None = None,
         agent_invocations: Sequence[AgentInvocation] = (),
+        academic_llm_invocations: Sequence[LLMInvocation] = (),
+        academic_agent_invocations: Sequence[AgentInvocation] = (),
+        provider_order: Sequence[str] = (),
         paper_aggregator: PaperAggregator | None = None,
         paper_resolver: OAResolver | None = None,
         logger: logging.Logger | None = None,
@@ -120,6 +141,9 @@ class SearchOrchestrator:
             academic_providers=academic_providers,
             llm_invocations=llm_invocations,
             agent_invocations=agent_invocations,
+            academic_llm_invocations=academic_llm_invocations,
+            academic_agent_invocations=academic_agent_invocations,
+            provider_order=provider_order,
             llm_protocols=llm_protocols,
         )
         self._stages = stages
@@ -279,38 +303,13 @@ class SearchOrchestrator:
                     call.provider, call.binding.query, call.binding.options
                 )
                 return WebBatch(call.key, call.ordinal, tuple(hits))
-            if isinstance(call, LLMCall):
-                records = await self._run_text_web_pipeline(
-                    call.invocation,
-                    call.question,
-                    generate=self._stages.llm_search_markdown,
-                    kind="llm",
-                )
-            else:
-                records = await self._run_text_web_pipeline(
-                    call.invocation,
-                    call.question,
-                    generate=self._stages.agent_search_markdown,
-                    kind="agent",
-                )
+            return await self._run_text_pipeline(call)
         except ExecutionFailure as exc:
             return CallFailure(call.key, call.ordinal, _search_failure_reason(exc))
 
-        # The Web parser has already normalized model URLs. Only API hits use redirect rules.
-        return WebBatch(
-            call.key,
-            call.ordinal,
-            tuple(_StagedKeyword(row.url, row.abstract, call.key.provider) for row in records),
-        )
-
-    async def _run_text_web_pipeline(
-        self,
-        invocation: TInvocation,
-        prompt: str,
-        *,
-        generate: Callable[[TInvocation, str], Awaitable[str]],
-        kind: Literal["llm", "agent"],
-    ) -> list[SearchRecord]:
+    async def _run_text_pipeline(self, call: LLMCall | AgentCall) -> WebBatch | PaperBatch:
+        invocation = call.invocation
+        kind: Literal["llm", "agent"] = "llm" if isinstance(call, LLMCall) else "agent"
         started = self._monotonic()
         log_event(
             self._logger,
@@ -321,7 +320,14 @@ class SearchOrchestrator:
             model=invocation.diagnostic_model,
         )
         try:
-            markdown = await generate(invocation, prompt)
+            if isinstance(call, LLMCall):
+                markdown = await self._stages.llm_search_markdown(
+                    call.invocation, call.question, call.key.interface
+                )
+            else:
+                markdown = await self._stages.agent_search_markdown(
+                    call.invocation, call.question, call.key.interface
+                )
         except (asyncio.CancelledError, ExecutionFailure) as exc:
             self._log_text_provider_failure(invocation, f"{kind}_search", started, exc)
             raise
@@ -333,9 +339,7 @@ class SearchOrchestrator:
                 f"{invocation.provider} returned invalid data",
             ) from exc
         try:
-            if not isinstance(markdown, str):
-                raise ParserFailure("Search response must be text")
-            records = parse_search_markdown(markdown)
+            batch = _parse_text_batch(call, markdown, kind)
         except ParserFailure as exc:
             self._log_text_provider_failure(invocation, f"{kind}_search", started, exc)
             raise
@@ -347,10 +351,10 @@ class SearchOrchestrator:
             stage=f"{kind}_search",
             model=invocation.diagnostic_model,
             output_chars=len(markdown),
-            results=len(records),
+            results=len(batch.hits),
             elapsed_ms=elapsed_ms(self._monotonic, started),
         )
-        return records
+        return batch
 
     def _log_text_provider_failure(
         self,
