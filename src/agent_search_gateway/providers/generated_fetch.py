@@ -5,11 +5,12 @@ from dataclasses import replace
 
 from ..fetch_content_parser import parse_fetch_markdown
 from ..llm.prompts import fetch_content_messages
-from ..models import LLMInvocation
+from ..models import AgentInvocation, LLMInvocation
 from ..provider_options import NativeOptions, OptionError, PreparedOptions
 from ..rate_limit import SelectionBudget
 from ..url_normalization import NormalizedURL
-from .contracts import FetchReservation, ReservableLLMClient, URLFetchCandidate
+from .agent.runner import AntigravityRunner
+from .contracts import ChatMessage, FetchReservation, ReservableLLMClient, URLFetchCandidate
 from .llm.options import prepare_llm_invocation
 
 
@@ -84,4 +85,48 @@ class LLMFetchProvider:
         text = await self._client.complete_text_reserved(
             invocation, messages, prepared, first=reservation, budget=budget
         )
+        return parse_fetch_markdown(text)
+
+
+class AgentFetchProvider:
+    """Request raw Markdown through the same process runner as both search interfaces."""
+
+    def __init__(self, runner: AntigravityRunner, invocation: AgentInvocation) -> None:
+        self.name = invocation.provider
+        self._runner = runner
+        self._model = invocation.model
+
+    @staticmethod
+    def _messages(url: NormalizedURL, options: PreparedOptions | None) -> tuple[ChatMessage, ...]:
+        if options is not None:
+            raise OptionError("Agent Fetch does not accept options")
+        return fetch_content_messages(url)
+
+    async def fetch(
+        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+    ) -> URLFetchCandidate:
+        text = await self._runner(self._model, self._messages(url, effective_options))
+        return parse_fetch_markdown(text)
+
+    async def try_reserve_fetch(self) -> FetchReservation | None:
+        return await self._runner.try_reserve()
+
+    async def wait_fetch_available(self, budget: SelectionBudget) -> None:
+        await self._runner.wait_available(budget)
+
+    async def fetch_reserved(
+        self,
+        url: NormalizedURL,
+        first: FetchReservation,
+        budget: SelectionBudget,
+        *,
+        effective_options: PreparedOptions | None = None,
+    ) -> URLFetchCandidate:
+        ticket = self._runner.require_reservation(first)
+        try:
+            messages = self._messages(url, effective_options)
+        except BaseException:
+            await ticket.release()
+            raise
+        text = await self._runner.run_reserved(self._model, messages, ticket, budget)
         return parse_fetch_markdown(text)

@@ -7,7 +7,6 @@ import ssl
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from functools import partial
 from typing import TypeVar, cast
 
 import httpx
@@ -45,10 +44,9 @@ from .providers.academic.registry import (
     OAResolverRegistration,
     OAResolverRegistry,
 )
-from .providers.agent.antigravity_cli import run_antigravity
+from .providers.agent.runner import AntigravityRunner
 from .providers.contracts import (
     AcademicSearchProvider,
-    AgentTextRunner,
     KeywordSearchProvider,
     LLMClient,
     NativeAdapters,
@@ -742,27 +740,15 @@ class Runtime:
     def _build_agent_runners(
         config: ResolvedConfig,
         quotas: ProviderQuotaManager,
-    ) -> dict[str, AgentTextRunner]:
-        runners: dict[str, AgentTextRunner] = {}
+    ) -> dict[str, AntigravityRunner]:
+        runners: dict[str, AntigravityRunner] = {}
         for provider in config.agent.providers:
             if provider.harness != "antigravity":
                 raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported Agent harness")
-            command = provider.command
-            if "/" in command:
-                command = os.path.abspath(command)
-            rate = make_rate_gate(provider.rate_policy)
-            runners[provider.name] = partial(
-                run_antigravity,
-                provider_name=provider.name,
-                command=command,
-                timeout_seconds=provider.timeout_seconds,
-                pass_env=provider.pass_env,
-                quota=quotas.get_agent(provider.name),
-                acquire_rate_permit=(
-                    partial(rate.permit, timeout_seconds=config.retry.request_timeout_seconds)
-                    if rate is not None
-                    else None
-                ),
+            runners[provider.name] = AntigravityRunner(
+                provider,
+                quotas.get_agent(provider.name),
+                request_timeout_seconds=config.retry.request_timeout_seconds,
                 prompt_max_bytes=config.input_limits.agent_prompt_bytes,
             )
         return runners
