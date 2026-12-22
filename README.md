@@ -5,9 +5,9 @@
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
-**Breaking change in v10.0.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. For v9.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/README.md).
+**Breaking change in v11.0.0.** [Migrate provider tables and Search selectors](#provider-configuration-migration) before upgrading. Interfaces that use the same API key now share limits within a daemon. Omitting `interface` can trigger additional paid Search calls.
 
-If your installed version uses the unified `providers` table, see [provider configuration migration](#provider-configuration-migration) before reusing an older configuration.
+**Breaking change in v10.0.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. For v9.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/README.md).
 
 The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently.
 
@@ -19,10 +19,10 @@ Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/
 
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v10.1.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v10.1.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.0.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.0.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-10.1.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-10.1.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-10.1.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-10.1.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-11.0.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-11.0.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-11.0.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-11.0.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
