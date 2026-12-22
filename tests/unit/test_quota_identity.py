@@ -186,6 +186,34 @@ def _web(*members: Mapping[str, object]) -> dict[str, object]:
     return {"web": {"enabled": True}, "credentials": list(members)}
 
 
+@pytest.mark.parametrize(
+    ("left", "right", "shared"),
+    [
+        ("example.test/base/./", "example.test/base", True),
+        ("bücher.test/base", "xn--bcher-kva.test/base", True),
+        ("example.test/é", "example.test/%C3%A9", True),
+        ("example.test/a%2Fb", "example.test/a/b", False),
+        ("example.test/a//b", "example.test/a/b", False),
+        ("example.test/a//.", "example.test/a", False),
+    ],
+)
+def test_instance_identity_uses_httpx_request_path(left: str, right: str, shared: bool) -> None:
+    first = {"api_url": f"https://{left}"}
+    provider, _ = _native(open_websearch=_web(first, {"api_url": f"https://{right}"})).providers
+    a, b = provider.credentials
+    assert (a.quota_ref is b.quota_ref) is shared
+    assert a.options == first
+
+
+def test_invalid_instance_idna_is_a_safe_field_error() -> None:
+    with pytest.raises(ConfigFailure) as exc:
+        _native(open_websearch=_web({"api_url": "https://private_名.test/hidden"}))
+    assert exc.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.open_websearch.credentials[0].api_url" in exc.value.message
+    assert exc.value.__context__ is None
+    assert "private" not in repr(exc.value)
+
+
 def test_instance_path_prefix_is_part_of_the_anonymous_quota() -> None:
     first = {"api_url": "HTTP://EXAMPLE.TEST:80/a/"}
     second = {"api_url": "http://example.test/a"}

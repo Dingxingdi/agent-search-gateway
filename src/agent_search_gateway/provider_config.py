@@ -414,7 +414,6 @@ def _llm_invocation(provider: str, entry: Mapping[str, object], path: str) -> LL
 
 
 def _llm_invocations(table: Mapping[str, object], label: str) -> tuple[LLMInvocation, ...]:
-    _reject_removed_default_limit(table, label)
     entries = table.get("providers", [])
     if not isinstance(entries, list):
         raise _config_error(f"{label}.providers must be an array of tables")
@@ -423,7 +422,7 @@ def _llm_invocations(table: Mapping[str, object], label: str) -> tuple[LLMInvoca
     for index, raw in enumerate(entries):
         path = f"{label}.providers[{index}]"
         entry = _require_mapping(raw, path)
-        _reject_removed_default_limit(entry, path)
+        _check_keys(entry, {"provider", "model", "extra_body"}, path)
         provider = _required_string(entry, "provider", path)
         invocations.append(_llm_invocation(provider, entry, path))
     return tuple(invocations)
@@ -462,10 +461,12 @@ def _fetch_pools(data: Mapping[str, object]) -> ResolvedFetchLLM:
         name: _fetch_table(fetch_table.get(name, {}), f"fetch_llm.{name}")
         for name in ("judge", "safety", "content_clean", "focus_summary")
     }
+    _check_keys(fetch_table, {"provider_strategy", "providers", *stage_tables}, "fetch_llm")
     public_pool = _fetch_pool(fetch_table, "fetch_llm")
     stages = {}
     for name, stage in stage_tables.items():
         path = f"fetch_llm.{name}"
+        _check_keys(stage, {"provider_strategy", "providers"}, path)
         pool = _fetch_pool(stage, path)
         if not pool.invocations and not public_pool.invocations:
             raise _config_error(
@@ -832,7 +833,10 @@ def _bind_quota(
         from .providers.web.open_websearch import DEFAULT_API_URL
 
         url = cast(str, credential.options.get("api_url", DEFAULT_API_URL))
-        ref = quotas.match(("instance", instance_base(url)), policy, path)
+        base = instance_base(url)
+        if base is None:
+            raise _config_error(f"{path}.api_url must be a valid HTTP(S) URL")
+        ref = quotas.match(("instance", base), policy, path)
     else:
         ref = quotas.match(("public", name), policy, path)
     if isinstance(ref, str):

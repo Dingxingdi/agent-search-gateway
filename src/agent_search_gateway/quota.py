@@ -1,18 +1,25 @@
 """Opaque quota identities scoped to one configuration resolution."""
 
-from urllib.parse import urlsplit
+import httpx
 
 
-def instance_base(url: str) -> str:
-    """Normalize a validated service URL for local quota matching only."""
-    parsed = urlsplit(url)
-    host = (parsed.hostname or "").lower()
+def instance_base(url: str) -> str | None:
+    """Match HTTPX's encoded request prefix without changing the configured endpoint."""
+    # Like join_endpoint, strip trailing slashes before resolving dot segments.
+    # Appending the operation first preserves significant empty path segments.
+    base = url.partition("#")[0].partition("?")[0].rstrip("/")
+    try:
+        parsed = httpx.URL(f"{base}/search")
+    except (httpx.InvalidURL, ValueError):
+        return None
+    host = parsed.raw_host.decode("ascii").lower()
     if ":" in host:
         host = f"[{host}]"
     port = parsed.port
     if port is not None and port != {"http": 80, "https": 443}[parsed.scheme]:
         host += f":{port}"
-    return f"{parsed.scheme}://{host}{parsed.path.rstrip('/')}"
+    prefix = parsed.raw_path.removesuffix(b"/search").decode("ascii")
+    return f"{parsed.scheme}://{host}{prefix}"
 
 
 class QuotaRef:

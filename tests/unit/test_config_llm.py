@@ -311,6 +311,28 @@ def test_native_pair_resolves_for_referenced_alias(
         assert getattr(resolved.fetch_llm, stage).invocations == (first,)
 
 
+@pytest.mark.parametrize("stage", ["", "judge"])
+@pytest.mark.parametrize("invocation", [True, False])
+@pytest.mark.parametrize("field", ["max_concurrency", "api_key_env", "private-key"])
+def test_fetch_llm_rejects_unknown_fields(stage: str, invocation: bool, field: str) -> None:
+    data = _config(search=False)
+    table = data["fetch_llm"]
+    assert isinstance(table, dict)
+    path = "fetch_llm"
+    if stage:
+        table = table[stage]
+        path += f".{stage}"
+    if invocation:
+        table = table["providers"][0]
+        path += ".providers[0]"
+    table[field] = "private-value"
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, ProviderRegistry(), _environment())
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert path in caught.value.message
+    assert "private" not in caught.value.message
+
+
 def _assert_native_option_error(
     protocol: str, endpoint: str, options: dict[str, object], field: str
 ) -> None:
