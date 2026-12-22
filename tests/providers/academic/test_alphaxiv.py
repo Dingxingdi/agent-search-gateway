@@ -457,6 +457,8 @@ async def test_only_retrying_branch_consumes_a_third_permit(
         if call.name == "lookup_paper":
             return tool_response(request, _LOOKUP["success"])
         if not delayed.is_set():
+            # Both branches have sent before discovery receives the cooldown.
+            await started.wait()
             return httpx.Response(429, headers={"Retry-After": "5"})
         return tool_response(request, _DISCOVERY["success"])
 

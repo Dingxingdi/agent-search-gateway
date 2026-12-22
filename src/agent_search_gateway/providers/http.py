@@ -591,7 +591,9 @@ class HttpExecutor:
                         retry_after_seconds = self._on_response_headers(response)
                         received_bytes = len(await response.aread())
                     except BaseException:
-                        await response.aclose()
+                        if not response.is_closed:
+                            with suppress(Exception):
+                                await response.aclose()
                         raise
                     body_complete = True
                 else:
@@ -602,6 +604,7 @@ class HttpExecutor:
                             response = await self._client.send(
                                 request, auth=auth, follow_redirects=False, stream=True
                             )
+                        retry_after_seconds = self._on_response_headers(response)
                         bounded_response = await self._read_bounded_response(
                             response, max_response_bytes, stage, deadline
                         )
@@ -786,13 +789,7 @@ class HttpExecutor:
             if failure is not None:
                 raise failure
             if is_retryable_http_status(response.status_code):
-                raise _RetryableStatus(
-                    response.status_code,
-                    response_fields,
-                    retry_after_seconds
-                    if max_response_bytes is None
-                    else _parse_retry_after(response.headers.get("Retry-After"), now=time.time()),
-                )
+                raise _RetryableStatus(response.status_code, response_fields, retry_after_seconds)
             return response, response_context
 
         terminal_error: ExecutionFailure | None = None
@@ -956,10 +953,11 @@ class HttpExecutor:
             close_deadline = 0
             raise
         finally:
-            # Reuse the remaining attempt budget and preserve any original read failure.
-            with suppress(Exception):
-                async with asyncio.timeout_at(close_deadline):
-                    await response.aclose()
+            # HTTPX closes a fully consumed stream. Close the other paths within budget.
+            if not response.is_closed:
+                with suppress(Exception):
+                    async with asyncio.timeout_at(close_deadline):
+                        await response.aclose()
 
     async def _wait_for_rate(
         self, gate: RateGate, stage: str, attempt: int, start_attempt: Callable[[], None]

@@ -1,4 +1,5 @@
 import asyncio
+import time
 from collections.abc import AsyncIterator
 
 import httpx
@@ -12,6 +13,7 @@ from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
+from tests.support.controlled import ManualClock
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger
 from tests.support.response_decoding import json_decode_calls
@@ -50,8 +52,9 @@ class RecordingStream(httpx.AsyncByteStream):
 
 @pytest.mark.parametrize("headers", [{}, {"Content-Length": "1"}])
 @pytest.mark.parametrize("overflow", [False, True])
+@pytest.mark.parametrize("buffered", [False, True])
 async def test_bounded_response_enforces_actual_byte_limit(
-    headers: dict[str, str], overflow: bool
+    headers: dict[str, str], overflow: bool, buffered: bool
 ) -> None:
     stream = RecordingStream(b"12", *((b"3", b"unread") if overflow else ()))
     sends = 0
@@ -59,7 +62,12 @@ async def test_bounded_response_enforces_actual_byte_limit(
     def respond(request: httpx.Request) -> httpx.Response:
         nonlocal sends
         sends += 1
-        return httpx.Response(200, headers={**headers, "x-format": "raw"}, stream=stream)
+        response_headers = {**headers, "x-format": "raw"}
+        if buffered:
+            return httpx.Response(
+                200, headers=response_headers, content=b"123" if overflow else b"12"
+            )
+        return httpx.Response(200, headers=response_headers, stream=stream)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
@@ -71,12 +79,17 @@ async def test_bounded_response_enforces_actual_byte_limit(
             response_decoder=lambda r: (r.headers["x-format"], r.content),
         )
         if overflow:
-            with pytest.raises(ProtocolFailure):
+            with pytest.raises(ProtocolFailure) as caught:
                 await call
+            assert caught.value.diagnostics["response_bytes"] == 3
         else:
             assert await call == ("raw", b"12")
-    assert stream.reads == (2 if overflow else 1)
-    assert sends == stream.closed == 1
+    if buffered:
+        assert stream.reads == stream.closed == 0
+    else:
+        assert stream.reads == (2 if overflow else 1)
+        assert stream.closed == 1
+    assert sends == 1
 
 
 @pytest.mark.parametrize("failure_type", [httpx.ReadError, httpx.ReadTimeout])
@@ -364,15 +377,112 @@ async def test_bounded_response_requires_positive_limit(limit: int) -> None:
             )
 
 
-@pytest.mark.parametrize("status", [401, 402, 403, 429, 503])
-async def test_bounded_error_response_skips_body_and_preserves_status_policy(status: int) -> None:
-    class SlowBody(RecordingStream):
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            self.reads += 1
-            await asyncio.Event().wait()
-            yield b"unread"
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_bounded_429_defers_peer_before_stream_close(cancel: bool) -> None:
+    clock = ManualClock()
+    await clock.advance_to(100)
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    peer_ready = asyncio.Event()
+    sends: list[tuple[str, float]] = []
 
-    stream = SlowBody() if status == 429 else RecordingStream(b"too big for limit")
+    async def wait_for_rate(delay: float) -> None:
+        peer_ready.set()
+        await clock.sleep(delay)
+
+    gate = RateGate(ResolvedRatePolicy(), monotonic=clock.monotonic, sleep=wait_for_rate)
+
+    class ClosingStream(RecordingStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield pytest.fail("bounded 429 body was read")
+
+        async def aclose(self) -> None:
+            await super().aclose()
+            closing.set()
+            await release.wait()
+
+    stream = ClosingStream()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append((request.url.path, clock.now))
+        if request.url.path == "/limited":
+            return httpx.Response(429, headers={"Retry-After": "20"}, stream=stream)
+        if request.url.path == "/peer":
+            peer_ready.set()
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+
+        def executor(name: str, rate_gate: RateGate) -> HttpExecutor:
+            return HttpExecutor(
+                client,
+                RetryPolicy(1, 0, 0, 30),
+                provider_name=name,
+                rate_gate=rate_gate,
+                monotonic=clock.monotonic,
+            )
+
+        first = executor("first", gate)
+        peer = executor("peer", gate)
+        other = executor("other", RateGate(ResolvedRatePolicy(), monotonic=clock.monotonic))
+        first_task = asyncio.create_task(
+            first.request_json(
+                "GET", "https://example.test/limited", stage="search", max_response_bytes=1
+            )
+        )
+        peer_task = None
+        try:
+            async with asyncio.timeout(1):
+                await closing.wait()
+                await clock.advance_to(101)
+                peer_task = asyncio.create_task(
+                    peer.request_text("GET", "https://example.test/peer", stage="search")
+                )
+                await peer_ready.wait()
+                assert sends == [("/limited", 100)]
+                assert list(clock.sleepers.values()) == [120]
+                assert not first_task.done()
+                assert (
+                    await other.request_text("GET", "https://example.test/other", stage="search")
+                    == "ok"
+                )
+                if cancel:
+                    first_task.cancel("caller cancelled")
+                    with pytest.raises(asyncio.CancelledError, match="caller cancelled"):
+                        await first_task
+                await clock.advance_to(120)
+                assert await peer_task == "ok"
+                if not cancel:
+                    release.set()
+                    with pytest.raises(HttpStatusFailure) as caught:
+                        await first_task
+                    assert caught.value.status_code == 429
+        finally:
+            release.set()
+            tasks = [first_task] if peer_task is None else [first_task, peer_task]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert sends == [("/limited", 100), ("/other", 101), ("/peer", 120)]
+    assert stream.closed == 1
+
+
+@pytest.mark.parametrize("status", [401, 402, 403, 429, 503])
+async def test_bounded_error_response_skips_body_and_preserves_status_policy(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wall_time = 1_700_000_000.0
+    monkeypatch.setattr(time, "time", lambda: wall_time)
+
+    class ErrorStream(RecordingStream):
+        async def aclose(self) -> None:
+            nonlocal wall_time
+            await super().aclose()
+            wall_time += 8
+
+    stream = ErrorStream(b"too big for limit")
     delays: list[float] = []
     logger, log = structured_test_logger("tests.bounded.status")
     sends = 0
@@ -384,7 +494,9 @@ async def test_bounded_error_response_skips_body_and_preserves_status_policy(sta
         nonlocal sends
         sends += 1
         if sends == 1:
-            return httpx.Response(status, headers={"Retry-After": "7"}, stream=stream)
+            return httpx.Response(
+                status, headers={"Retry-After": "Tue, 14 Nov 2023 22:13:27 GMT"}, stream=stream
+            )
         return httpx.Response(200, content=b"1")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
@@ -641,10 +753,12 @@ async def test_bounded_response_deadline_covers_whole_attempt(phase: str) -> Non
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_bounded_response_preserves_read_failure_or_cancellation_during_close(
-    cancel: bool,
+@pytest.mark.parametrize("limit", [None, 8], ids=["ordinary", "bounded"])
+async def test_response_preserves_read_failure_or_cancellation_during_close(
+    cancel: bool, limit: int | None
 ) -> None:
     started = asyncio.Event()
+    read_error = httpx.ReadError("broken stream")
 
     class BrokenStream(RecordingStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -652,7 +766,7 @@ async def test_bounded_response_preserves_read_failure_or_cancellation_during_cl
             started.set()
             if cancel:
                 await asyncio.Event().wait()
-            raise httpx.ReadError("broken stream")
+            raise read_error
 
         async def aclose(self) -> None:
             await super().aclose()
@@ -665,7 +779,7 @@ async def test_bounded_response_preserves_read_failure_or_cancellation_during_cl
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="test")
         task = asyncio.create_task(
             executor.request_json(
-                "GET", "https://example.test", stage="search", max_response_bytes=8
+                "GET", "https://example.test", stage="search", max_response_bytes=limit
             )
         )
         if cancel:
@@ -677,7 +791,7 @@ async def test_bounded_response_preserves_read_failure_or_cancellation_during_cl
         else:
             with pytest.raises(ExecutionFailure) as caught:
                 await task
-            assert isinstance(caught.value.__cause__, httpx.ReadError)
+            assert caught.value.__cause__ is read_error
     assert stream.closed == 1
 
 
