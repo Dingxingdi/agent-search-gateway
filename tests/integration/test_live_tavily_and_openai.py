@@ -15,7 +15,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 _TAVILY_ENV = "TAVILY_" + "API_KEY"
-_OPENAI_ENV = "OPENAI_" + "API_KEY"
 _POLICY = RetryPolicy(3, 0.25, 2.0, 30.0)
 
 
@@ -46,30 +45,38 @@ async def test_live_tavily_search_response_shape() -> None:
 
 
 async def test_live_openai_chat_response_shape() -> None:
-    private_value = os.environ.get(_OPENAI_ENV)
-    if not private_value:
-        pytest.skip(f"{_OPENAI_ENV} is not set")
+    # Agents should skip this probe if a required variable is missing or blank.
+    # Report its name and ask the user whether they forgot to set it. Before retrying,
+    # confirm the API key variable name, model and base URL (or their variable names).
+    # Never request the key value or guess another provider. Update this test with
+    # the confirmed settings, then rerun only this probe.
+    key_env = "OPENROUTER_API_KEY"
+    model = "openrouter/free"
+    base_url = "https://openrouter.ai/api"
+
+    private_value = os.environ.get(key_env, "")
+    if not private_value.strip():
+        pytest.skip(
+            f"{key_env} is missing or blank. Was it left unset? "
+            "To retry, confirm the API key variable name, model and base URL."
+        )
 
     client = httpx.AsyncClient(limits=httpx.Limits(max_connections=None))
     executor = HttpExecutor(
         client,
         _POLICY,
-        provider_name="openai-live",
+        provider_name="openrouter-live",
     )
     llm = OpenAIChatCompletionsClient(
-        name="openai-live",
-        api_url="https://api.openai.com",
+        name="openrouter-live",
+        api_url=base_url,
         secret=SecretValue(private_value),
         executor=executor,
         retry_policy=_POLICY,
     )
     try:
         text = await llm.complete_text(
-            LLMInvocation(
-                provider="openai-live",
-                model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
-                extra_body={},
-            ),
+            LLMInvocation(provider=llm.name, model=model),
             ({"role": "user", "content": "Reply with the word OK."},),
         )
     finally:

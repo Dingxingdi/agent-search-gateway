@@ -1491,11 +1491,13 @@ Live connectivity tests are disabled by default. To opt in, set:
 ```text
 WEB_SEARCH_RUN_INTEGRATION=1
 TAVILY_API_KEY=...
-OPENAI_API_KEY=...
+OPENROUTER_API_KEY=...
 PARALLEL_API_KEY=...
 ```
 
-`OPENAI_MODEL` may optionally select the chat-completions model used by the OpenAI-compatible connectivity check. Parallel Search and Extract use `PARALLEL_API_KEY` when their opt-in live checks are enabled. These integration checks validate connectivity and basic response shape only; normal CI does not enable them.
+The OpenAI-compatible Chat Completions check uses the key variable, model and base URL selected together in `test_live_openai_chat_response_shape`. The example above uses OpenRouter. If the key is missing or blank, the test skips before sending a request. Use `pytest -rs` to see the missing variable name. When switching providers, confirm all three settings and keep the key value in the environment.
+
+Parallel Search and Extract use `PARALLEL_API_KEY` when their opt-in live checks are enabled. These checks cover connectivity and basic response shape. Normal CI leaves them disabled.
 
 The original REST adapter checks for Doubao, You.com, and Keenable use `DOUBAO_API_KEY`,
 `YDC_API_KEY`, and `KEENABLE_API_KEY`, respectively. The open-webSearch check
