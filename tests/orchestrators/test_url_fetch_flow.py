@@ -18,17 +18,26 @@ from agent_search_gateway.errors import (
     InputFailure,
 )
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchRequest, URLStatus
+from agent_search_gateway.models import (
+    AgentInvocation,
+    LLMInvocation,
+    RetryPolicy,
+    SearchRequest,
+    URLStatus,
+)
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators import fetch as fetch_module
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.provider_config import AgentProviderConfig
+from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.contracts import (
     ChatMessage,
     LLMClient,
     NativeAdapters,
     URLFetchCandidate,
 )
+from agent_search_gateway.providers.generated_fetch import AgentFetchProvider, LLMFetchProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.alphaxiv import AlphaXivFetchAdapter
@@ -867,6 +876,178 @@ async def test_cached_rejection_then_fetch_execution_failure_is_recoverable(
     await store.admit_candidate(url, "new abstract", content="new content")
     assert await fetch.url_fetch(str(url)) == "new content"
     assert [model for model, _ in client.calls[1:]] == ["judge-model", "safety-model"]
+
+
+_GeneratedSource = tuple[LLMFetchProvider | AgentFetchProvider, FakeLLMClient]
+
+
+def _body_llm(client: FakeLLMClient) -> LLMFetchProvider:
+    return LLMFetchProvider(
+        pooled_test_llm(client, CapacityGate(1)),
+        LLMInvocation(client.name, "body"),
+        protocol="openai",
+        api_endpoint="chat_completions",
+    )
+
+
+@pytest.fixture(params=["llm", "agent"])
+def generated_source(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> _GeneratedSource:
+    source = FakeLLMClient("first", text_result="## Unavailable")
+    if request.param == "llm":
+        return _body_llm(source), source
+
+    async def launch(model: str, messages: Sequence[ChatMessage], **kwargs: object) -> str:
+        return await source.complete_text(LLMInvocation(source.name, model), messages)
+
+    monkeypatch.setattr("agent_search_gateway.providers.agent.runner.run_antigravity", launch)
+    runner = AntigravityRunner(
+        AgentProviderConfig(source.name, "antigravity", "unused", 1, 1, ()),
+        CapacityGate(1),
+        request_timeout_seconds=1,
+        prompt_max_bytes=100_000,
+    )
+    return AgentFetchProvider(runner, AgentInvocation(source.name, "body")), source
+
+
+@pytest.mark.parametrize("code", [ErrorCode.PROTOCOL_ERROR, ErrorCode.ALL_PROVIDERS_FAILED])
+async def test_new_judge_failure_after_unavailable_leaves_need_fetch(
+    generated_source: _GeneratedSource,
+    code: ErrorCode,
+) -> None:
+    first, source = generated_source
+    second = FakeLLMClient("second", text_result="## Content\nunapproved")
+    third = FakeLLMClient("third", text_result="## Content\nunused")
+    store = URLStore()
+    url = normalize_url("https://example.com/new-judge")
+    client = _FlowClient()
+    client.fail_model = "judge-model"
+    failure = ExecutionFailure(
+        code, "decision failed", reason="upstream_protocol_error", diagnostics={"http_status": 502}
+    )
+    backup = FakeLLMClient("backup", failure=failure)
+    stages = _flow_stages(client, backup)
+    scheduler = FetchScheduler([first, _body_llm(second), _body_llm(third)], stages)
+    fetch = FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(str(url))
+    assert (caught.value.code, caught.value.reason) == (code, failure.reason)
+    assert caught.value.diagnostics == {"http_status": 502}
+    pending = store.get(url)
+    assert pending is not None
+    assert (pending.status, pending.raw_content, pending.content) == (URLStatus.NEED_FETCH, "", "")
+    assert len(source.text_calls) == len(second.text_calls) == len(backup.json_calls) == 1
+    assert not third.text_calls
+    assert [model for model, _ in client.calls] == ["judge-model"]
+    assert client.calls[0][1].endswith("unapproved")
+
+    second.text_result = "## Content\nreplacement"
+    client.fail_model = ""
+    assert await fetch.url_fetch(str(url)) == "replacement"
+    ready = store.get(url)
+    assert ready is not None
+    assert (ready.status, ready.raw_content, ready.content) == (
+        URLStatus.READY,
+        "replacement",
+        "replacement",
+    )
+    assert len(source.text_calls) == len(second.text_calls) == 2
+    assert not third.text_calls and len(backup.json_calls) == 1
+    assert [model for model, _ in client.calls] == ["judge-model", "judge-model", "safety-model"]
+
+
+async def test_generated_unavailable_falls_back_and_caches_only_approved_body(
+    generated_source: _GeneratedSource,
+) -> None:
+    first, source = generated_source
+    second = FakeLLMClient("second", text_result="## Content\naccepted")
+    store = URLStore()
+    url = normalize_url("https://example.com/replacement")
+    client = _FlowClient()
+    stages = _flow_stages(client)
+    scheduler = FetchScheduler([first, _body_llm(second)], stages)
+    fetch = FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
+
+    assert await fetch.url_fetch(str(url)) == "accepted"
+    ready = store.get(url)
+    assert ready is not None
+    assert (ready.status, ready.raw_content, ready.content) == (
+        URLStatus.READY,
+        "accepted",
+        "accepted",
+    )
+    assert await fetch.url_fetch(str(url)) == "accepted"
+    assert len(source.text_calls) == len(second.text_calls) == 1
+    assert [model for model, _ in client.calls] == ["judge-model", "safety-model"]
+    assert all(prompt.endswith("accepted") for _, prompt in client.calls)
+
+
+def _request_timeout() -> ExecutionFailure:
+    return ExecutionFailure(
+        ErrorCode.ALL_PROVIDERS_FAILED, "request timed out", reason="request_timeout"
+    )
+
+
+@pytest.mark.parametrize("rejection", ["unavailable", "cheap", "judge"])
+async def test_generated_rejection_and_timeout_stay_unavailable(
+    generated_source: _GeneratedSource,
+    rejection: str,
+) -> None:
+    first, source = generated_source
+    timeout = _request_timeout()
+    if rejection == "cheap":
+        # The Markdown parser rejects blank content before cheap_check. A native
+        # candidate can reach that check, followed by a generated request timeout.
+        native = FakeURLFetchProvider("web", URLFetchCandidate(raw_content="  "))
+        source.failure = timeout
+    else:
+        native = FakeURLFetchProvider("web", failure=timeout)
+        if rejection == "judge":
+            source.text_result = "## Content\nsemantic-reject"
+    web = pooled_web(native, CapacityGate(1))
+    store = URLStore()
+    url = normalize_url("https://example.com/rejected")
+    client = _FlowClient()
+    stages = _flow_stages(client)
+    scheduler = FetchScheduler([web, first] if rejection == "cheap" else [first, web], stages)
+    fetch = FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
+
+    assert await fetch.url_fetch(str(url)) == UNAVAILABLE_MESSAGE
+    record = store.get(url)
+    assert record is not None
+    assert (record.status, record.raw_content, record.content) == (URLStatus.UNAVAILABLE, "", "")
+    assert await fetch.url_fetch(str(url), "focus") == UNAVAILABLE_MESSAGE
+    assert len(source.text_calls) == 1 and native.calls == [url]
+    assert [model for model, _ in client.calls] == (["judge-model"] if rejection == "judge" else [])
+
+
+async def test_generated_format_error_and_timeout_allow_independent_retry(
+    generated_source: _GeneratedSource,
+) -> None:
+    first, source = generated_source
+    source.text_result = "## Content\n  "
+    native = FakeURLFetchProvider("web", failure=_request_timeout())
+    store = URLStore()
+    url = normalize_url("https://example.com/format-error")
+    client = _FlowClient()
+    stages = _flow_stages(client)
+    scheduler = FetchScheduler([first, pooled_web(native, CapacityGate(1))], stages)
+    fetch = FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(str(url))
+    assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+    pending = store.get(url)
+    assert pending is not None
+    assert (pending.status, pending.raw_content, pending.content) == (URLStatus.NEED_FETCH, "", "")
+    assert len(source.text_calls) == 1 and native.calls == [url] and not client.calls
+
+    source.text_result = "## Content\nrecovered"
+    assert await fetch.url_fetch(str(url)) == "recovered"
+    assert len(source.text_calls) == 2 and native.calls == [url]
+    assert [model for model, _ in client.calls] == ["judge-model", "safety-model"]
 
 
 @pytest.mark.parametrize("source", ["cheap", "fetch", "safety"])
