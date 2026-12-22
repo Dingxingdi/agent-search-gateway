@@ -43,6 +43,104 @@ Search waits for every scheduled invocation. One successful batch, even an empty
 
 Gateway errors include `empty_query` for missing search inputs, `bad_request` for invalid supplied fields or selections, `no_search_providers` for no runnable calls and `all_providers_failed` for complete execution failure. No file is published for those failures. Fetch can report `invalid_url`, `no_url_fetch_providers`, `all_providers_failed` or `llm_stage_failed`. CLI usage errors and MCP schema errors may be rejected earlier.
 
+### Unified provider migration example
+
+Use this complete configuration with the [migration steps](../README.md#provider-configuration-migration). Set `KEY_A`, `KEY_B` and `KEY_C` in the daemon environment and replace `example-model` everywhere with an available model. The example assumes `KEY_A` and `KEY_B` contain the same value and `KEY_C` contains a different one. This gives two HTTP quotas. Antigravity requires an installed, authenticated `agy` and uses a separate process limit.
+
+```toml
+[providers.deepseek]
+credential_strategy = "round_robin"
+web.enabled = true
+fetch.enabled = true
+
+[[providers.deepseek.credentials]]
+api_url = "https://api.deepseek.com"
+api_key_env = "KEY_A"
+max_concurrency = 1
+rate_limits = [{ requests = 10, period_seconds = 60 }]
+min_interval_seconds = 0.5
+
+[providers.deepseek_llm]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+
+[[providers.deepseek_llm.credentials]]
+api_url = "https://api.deepseek.com"
+api_key_env = "KEY_B"
+max_concurrency = 1
+rate_limits = [{ requests = 10, period_seconds = 60 }]
+min_interval_seconds = 0.5
+
+[providers.deepseek_llm.web]
+enabled = true
+model = "example-model"
+
+[providers.deepseek_llm.academic]
+enabled = true
+model = "example-model"
+
+[providers.deepseek_llm.fetch]
+enabled = true
+model = "example-model"
+
+[providers.valyu]
+credential_strategy = "fill_first"
+
+[[providers.valyu.credentials]]
+api_url = "https://api.valyu.ai"
+api_key_env = "KEY_C"
+
+[providers.valyu.web]
+enabled = true
+extra_body.max_num_results = 5
+
+[providers.valyu.academic]
+enabled = true
+extra_body.max_num_results = 10
+
+[providers.valyu.fetch]
+enabled = true
+extra_body.extract_effort = "normal"
+
+[providers.antigravity]
+command = "agy"
+timeout_seconds = 300
+pass_env = []
+max_concurrency = 1
+web.enabled = true
+academic.enabled = true
+fetch.enabled = true
+
+[fetch]
+order = ["valyu", "deepseek", "deepseek_llm", "antigravity"]
+
+[fetch_llm]
+provider_strategy = "round_robin"
+
+[[fetch_llm.providers]]
+provider = "deepseek_llm"
+model = "example-model"
+```
+
+The built-in DeepSeek and custom LLM share one quota across their HTTP attempts, including the model used by `fetch_llm`. Changing a key requires restarting the daemon. Valyu uses one credential list for all three enabled interfaces with separate request defaults. The Fetch list orders body providers. The `fetch_llm` entry supplies an explicit call for each post-processing stage.
+
+Pass the following object to MCP `search`. On the CLI, pass the value of `providers` to `--providers` and add `--include-others`. Supply the same keywords and question.
+
+```json
+{
+  "keywords": ["retrieval", "evaluation"],
+  "question": "最近有哪些检索评测方法？",
+  "providers": {
+    "valyu": [{"interface": "academic"}],
+    "deepseek_llm": [{}]
+  },
+  "include_others": true
+}
+```
+
+With these inputs and configuration, Search plans six logical calls ordered as DeepSeek Web, DeepSeek LLM Web, DeepSeek LLM Academic, Valyu Academic, Antigravity Web and Antigravity Academic. The Valyu entry explicitly selects Academic, so `include_others` leaves Valyu Web out. Omitting `interface` can lead to additional charges when a provider has multiple eligible interfaces. Retries, internal HTTP branches and optional OA lookups can increase the number of upstream attempts.
+
 ### MCP server
 
 The optional `agent-search-gateway-mcp` executable uses STDIO by default (`--transport stdio`). Its stdout carries only protocol messages, and diagnostics go to stderr. With `--transport streamable-http`, connect to `http://127.0.0.1:8765/mcp` by default. Only HTTP accepts `--host` and `--port` (1–65535). Start the daemon separately for business calls. Both transports expose the same two tools and no management tools.
@@ -203,7 +301,7 @@ Search accepts nonblank queries of 1–128 characters after the normal outer-whi
 
 Fetch sends the normalized `url` by default, limited to 8192 characters with no userinfo. A nonblank, UTF-8-encodable Markdown `content` becomes a candidate for the normal Judge and Safety stages. The native Fetch response documents no URL field: acceptance creates no returned-URL identity guarantee or redirect alias. The gateway's fixed safe errors do not forward arbitrary upstream text. Both request and response body previews are suppressed; HTTP status, safe error identifiers and existing candidate diagnostics remain available.
 
-The example uses the existing shared member gate at 25 requests/1 second, including Search, Fetch and retries. It adds no account-wide limiter. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for the separate upstream quotas, per-domain Fetch throttling, successful-result billing and 402/429 meanings.
+The example sets a local per-key limit of 25 requests per second for Search, Fetch and retries. Other configured services using the same key share this limit and must specify the same policy. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for the separate upstream quotas, per-domain Fetch throttling, successful-result billing and 402/429 meanings.
 
 ### Upgrading and rolling back alphaXiv and Epochal
 

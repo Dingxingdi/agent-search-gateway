@@ -1,10 +1,14 @@
 """Synthetic traffic for observing real Runtime assembly without upstream I/O."""
 
 import asyncio
+import json
+import re
+import tomllib
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -18,6 +22,29 @@ from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.support.controlled import ManualClock
+
+MIGRATION_ENV = {"KEY_A": "shared", "KEY_B": "shared", "KEY_C": "independent"}
+MIGRATION_CALLS = (
+    ("deepseek", "web", 0),
+    ("deepseek_llm", "web", 0),
+    ("deepseek_llm", "academic", 0),
+    ("valyu", "academic", 0),
+    ("antigravity", "web", 0),
+    ("antigravity", "academic", 0),
+)
+
+
+def migration_example() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Exercise the same operator-facing configuration through each frontend."""
+    policy = Path(__file__).parents[2] / "docs/public-interface.md"
+    text = policy.read_text(encoding="utf-8")
+    section = text.partition("### Unified provider migration example")[2]
+    assert section, "Missing unified provider migration example"
+    section = section.split("\n### ", 1)[0]
+    (toml,) = re.findall(r"```toml\n(.*?)```", section, re.S)
+    (request,) = re.findall(r"```json\n(.*?)```", section, re.S)
+    return tomllib.loads(toml), json.loads(request)
+
 
 _QUOTA_TOML = """
 [retry]

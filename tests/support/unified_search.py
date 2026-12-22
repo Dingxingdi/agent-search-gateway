@@ -17,8 +17,8 @@ import httpx
 
 from agent_search_gateway.config import ResolvedConfig, resolve_config
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import SuccessResponse, URLStatus
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.models import ErrorResponse, SuccessResponse, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import parse_response_frame
 from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
@@ -43,7 +43,8 @@ from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.alphaxiv import read_call, tool_response
-from tests.support.controlled import ControlledProvider
+from tests.support.controlled import ControlledProvider, ManualClock
+from tests.support.unified_quotas import MIGRATION_ENV
 
 QUESTION = "Which studies evaluate sampling methods for graphs?"
 PAPER = "https://example.org/paper"
@@ -88,7 +89,13 @@ async def cli(home: Path, executable: str, *args: str, error: bool = False) -> s
     return out[:-1].decode()
 
 
-async def frame(paths: RuntimePaths, command: str, fields: dict[str, object]) -> str:
+async def frame(
+    paths: RuntimePaths,
+    command: str,
+    fields: dict[str, object],
+    *,
+    error: ErrorCode | None = None,
+) -> str:
     reader, writer = await asyncio.open_unix_connection(paths.socket_file)
     try:
         writer.write(json.dumps({"type": command, **fields}).encode() + b"\n")
@@ -96,6 +103,9 @@ async def frame(paths: RuntimePaths, command: str, fields: dict[str, object]) ->
         line = await reader.readline()
         assert line.endswith(b"\n")
         response = parse_response_frame(line[:-1])
+        if error is not None:
+            assert isinstance(response, ErrorResponse) and response.error is error, response
+            return response.message
         assert isinstance(response, SuccessResponse), response
         return response.text
     finally:
@@ -659,11 +669,13 @@ async def _registered_gateway(
     registry: ProviderRegistry,
     upstream: Callable[[httpx.Request], httpx.Response]
     | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
+    *,
+    environment: dict[str, str] | None = None,
 ) -> AsyncIterator[Runtime]:
     paths = RuntimePaths.from_home(home)
     academic = build_default_academic_registry()
     resolvers = build_default_oa_resolver_registry()
-    environment = {
+    environment = environment or {
         "KEY": "private-credential",
         "CONTACT": "test@example.org",
         "ALPHAXIV": "offline-alphaxiv",
@@ -687,6 +699,91 @@ async def _registered_gateway(
         ),
     )
     async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
+        yield runtime
+
+
+class InterfaceTraffic:
+    """Record actual HTTP sends and process launches separately from logical calls."""
+
+    def __init__(self, home: Path, clock: ManualClock) -> None:
+        self.clock = clock
+        self.http: list[tuple[str, str]] = []
+        self.launches = home / "launches"
+        self.launches.touch()
+        self.command = write_fake_cli(
+            home,
+            f"""
+            prompt = sys.argv[2]
+            paper = "## Paper" in prompt
+            assert paper != ("## Result" in prompt)
+            with Path({str(self.launches)!r}).open("a") as log:
+                print("academic" if paper else "web", file=log)
+            response = {self._generated("agent", True)!r} if paper else (
+                {self._generated("agent", False)!r}
+            )
+            print(json.dumps({{"status": "SUCCESS", "response": response}}))
+            """,
+        )
+
+    @staticmethod
+    def _generated(name: str, academic: bool) -> str:
+        if not academic:
+            return web_markdown(f"https://{name}.test/web", name)
+        return (
+            f"## Paper\nTitle: {name} paper\nAuthors: A\nAbstract: Research\nDOI:\narXiv:\n"
+            f"Published:\nUpdated:\nURL: https://{name}.test/paper\nPDF:\nVenue:\nTopics:\n"
+            "Citations:\nOpen Access: unknown\nOA Status:\nLicense:"
+        )
+
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        # Each send takes a synthetic second, beyond the documented 0.5 s interval.
+        await self.clock.advance_to(self.clock.now + 1)
+        if request.url.path.endswith("/chat/completions"):
+            prompt = body["messages"][0]["content"]
+            academic = "## Paper" in prompt
+            assert academic != ("## Result" in prompt)
+            self.http.append(("deepseek_llm", "academic" if academic else "web"))
+            return _chat(self._generated("llm", academic))
+        if request.url.path == "/v1/tools/search":
+            self.http.append(("deepseek", "web"))
+            hit = {"url": "https://deepseek.test/web", "summary": "DeepSeek"}
+            return httpx.Response(200, json={"results": [hit]})
+        assert request.url.path == "/v1/search"
+        academic = body["search_type"] == "proprietary"
+        self.http.append(("valyu", "academic" if academic else "web"))
+        assert body["max_num_results"] == (10 if academic else 5)
+        item = (
+            {
+                "id": "v",
+                "title": "Valyu paper",
+                "url": "https://v.test/paper",
+                "source_type": "paper",
+            }
+            if academic
+            else {"url": "https://v.test/web", "description": "Valyu"}
+        )
+        return httpx.Response(200, json={"success": True, "results": [item]})
+
+    def check(self, expected: tuple[tuple[str, str, int], ...]) -> None:
+        assert Counter(self.http) == Counter(
+            (name, kind) for name, kind, _ in expected if name != "antigravity"
+        )
+        assert Counter(self.launches.read_text().splitlines()) == Counter(
+            kind for name, kind, _ in expected if name == "antigravity"
+        )
+        self.http.clear()
+        self.launches.write_text("")
+
+
+@asynccontextmanager
+async def interface_gateway(
+    home: Path, settings: dict[str, Any], traffic: InterfaceTraffic
+) -> AsyncIterator[Runtime]:
+    settings["providers"]["antigravity"]["command"] = str(traffic.command)
+    async with _registered_gateway(
+        home, settings, build_default_registry(), traffic.respond, environment=MIGRATION_ENV
+    ) as runtime:
         yield runtime
 
 
