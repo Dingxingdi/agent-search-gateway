@@ -28,7 +28,7 @@ from .credential_pool import CredentialMember, CredentialPool
 from .errors import ConfigFailure, ErrorCode
 from .llm.stages import LLMStages
 from .models import RetryPolicy
-from .observability import CredentialIdentity, log_event
+from .observability import log_event
 from .orchestrators.fetch import FetchOrchestrator
 from .orchestrators.search import SearchOrchestrator
 from .orchestrators.search_plan import SearchKey
@@ -181,16 +181,11 @@ class _HTTPAssembly:
             ErrorCode.LLM_STAGE_FAILED if namespace == "llm" else ErrorCode.ALL_PROVIDERS_FAILED
         )
         members: list[CredentialMember[Adapter]] = []
-        for index, credential in enumerate(provider.credentials):
-            identity = CredentialIdentity(namespace, provider.name, index)
+        for credential in provider.credentials:
             capacity = make_capacity_gate(
-                credential.max_concurrency,
-                provider=provider.name,
-                quota_kind=namespace,
-                logger=logging.getLogger(__name__),
-                identity=identity,
+                credential.max_concurrency, logger=logging.getLogger(__name__)
             )
-            rate = make_rate_gate(credential.rate_policy, identity=identity)
+            rate = make_rate_gate(credential.rate_policy)
             client = self.resources.register(
                 _create_http_client(
                     self.factory,

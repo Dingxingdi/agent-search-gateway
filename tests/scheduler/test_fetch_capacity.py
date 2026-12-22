@@ -521,7 +521,7 @@ async def test_rate_and_capacity_waits_spend_one_first_attempt_budget(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     clock = ManualClock()
-    capacities = {"a": CapacityGate(1, provider="a", quota_kind="web", logger=logging.getLogger())}
+    capacities = {"a": CapacityGate(1, logger=logging.getLogger())}
     rates: dict[str, RateGate] = {}
     gate = await _blocked_gate(rates, "a", clock, 0.1)
     provider = _BudgetProvider("a", gate)

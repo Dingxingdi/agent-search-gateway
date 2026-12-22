@@ -171,7 +171,7 @@ async def test_reserved_llm_call_consumes_first_reservation_and_same_budget(
 ) -> None:
     logger = logging.getLogger(__name__)
     caplog.set_level(logging.DEBUG, logger=logger.name)
-    gate = CapacityGate(1, provider="logical", quota_kind="llm", logger=logger)
+    gate = CapacityGate(1, logger=logger)
     rate = RateGate(ResolvedRatePolicy((), 1.0))
     budget = SelectionBudget(1.0)
     budget.charge_wait(0.75)

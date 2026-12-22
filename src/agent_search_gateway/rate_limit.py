@@ -10,8 +10,7 @@ from dataclasses import dataclass, field
 
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.observability import (
-    CredentialIdentity,
-    credential_context,
+    current_credential,
     log_event,
     seconds_to_ms,
 )
@@ -32,7 +31,6 @@ class RateGate:
         *,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-        identity: CredentialIdentity | None = None,
     ) -> None:
         self._windows: list[tuple[ResolvedRateWindow, deque[float]]] = [
             (window, deque()) for window in policy.windows
@@ -42,15 +40,11 @@ class RateGate:
         self._cooldown_deadline = -math.inf
         self._monotonic = monotonic
         self._sleep = sleep
-        self._identity = identity
         self._lock = asyncio.Lock()
 
     def _log(self, event: str, **fields: object) -> None:
-        if self._identity is not None:
-            with credential_context(self._identity):
-                log_event(
-                    logging.getLogger(__name__), logging.DEBUG, event, exc_info=False, **fields
-                )
+        if current_credential() is not None:
+            log_event(logging.getLogger(__name__), logging.DEBUG, event, exc_info=False, **fields)
 
     def next_available_in_seconds(self) -> float:
         """Estimate the current wait without reserving a permit or changing history."""
@@ -122,9 +116,8 @@ def make_rate_gate(
     *,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-    identity: CredentialIdentity | None = None,
 ) -> RateGate:
-    return RateGate(policy, monotonic=monotonic, sleep=sleep, identity=identity)
+    return RateGate(policy, monotonic=monotonic, sleep=sleep)
 
 
 @dataclass(slots=True)

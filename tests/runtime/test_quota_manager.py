@@ -3,6 +3,7 @@ import asyncio
 from agent_search_gateway.concurrency import CapacityGate, ProviderQuotaManager, make_capacity_gate
 from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.observability import CredentialIdentity, credential_context
 from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.request_ids import bind_request_id
 from tests.support.logging import structured_test_logger
@@ -80,24 +81,25 @@ async def test_web_search_and_fetch_share_capacity_while_llm_capacity_is_separat
 
 async def test_quota_debug_events_cover_acquire_wait_try_release_and_cancellation() -> None:
     logger, stream = structured_test_logger("tests.quota.events")
-    gate = CapacityGate(1, provider="shared", quota_kind="web", logger=logger)
+    gate = CapacityGate(1, logger=logger)
+    identity = CredentialIdentity("web", "shared", 0)
     entered = asyncio.Event()
     release = asyncio.Event()
 
     async def leader() -> None:
-        with bind_request_id("11111111"):
+        with credential_context(identity), bind_request_id("11111111"):
             async with gate.lease():
                 entered.set()
                 await release.wait()
 
     async def waiter() -> None:
-        with bind_request_id("22222222"):
+        with credential_context(identity), bind_request_id("22222222"):
             async with gate.lease():
                 return None
 
     first = asyncio.create_task(leader())
     await entered.wait()
-    with bind_request_id("33333333"):
+    with credential_context(identity), bind_request_id("33333333"):
         assert await gate.try_lease() is None
     second = asyncio.create_task(waiter())
     await asyncio.sleep(0)
@@ -128,7 +130,7 @@ async def test_quota_debug_events_cover_acquire_wait_try_release_and_cancellatio
     cancellation_entered = asyncio.Event()
 
     async def cancelled_user() -> None:
-        with bind_request_id("44444444"):
+        with credential_context(identity), bind_request_id("44444444"):
             async with gate.lease():
                 cancellation_entered.set()
                 await asyncio.Event().wait()
@@ -148,14 +150,30 @@ async def test_quota_debug_events_cover_acquire_wait_try_release_and_cancellatio
 
 async def test_academic_capacity_is_separate_and_logs_academic_quota_kind() -> None:
     logger, stream = structured_test_logger("tests.quota.academic")
-    academic_gate = CapacityGate(2, provider="shared", quota_kind="academic", logger=logger)
+    academic_gate = CapacityGate(2, logger=logger)
     web_gate, llm_gate = CapacityGate(1), CapacityGate(1)
     assert academic_gate.limit == 2
-    async with academic_gate.lease():
-        assert academic_gate.in_use == 1
-        assert web_gate.in_use == 0
-        assert llm_gate.in_use == 0
+    with credential_context(CredentialIdentity("academic", "shared", 0)):
+        async with academic_gate.lease():
+            assert academic_gate.in_use == 1
+            assert web_gate.in_use == 0
+            assert llm_gate.in_use == 0
     assert "quota_kind=academic" in stream.getvalue()
+
+
+async def test_agent_quota_ignores_outer_credential() -> None:
+    logger, stream = structured_test_logger("tests.quota.agent")
+    gate = ProviderQuotaManager(agent_limits={"shared": 1}, logger=logger).get_agent("shared")
+    assert gate is not None
+    with credential_context(CredentialIdentity("llm", "shared", 2)):
+        async with gate.lease():
+            assert gate.in_use == 1
+    logs = stream.getvalue().splitlines()
+    assert len(logs) == 2
+    for line in logs:
+        assert "provider=shared" in line
+        assert "quota_kind=agent" in line
+        assert "credential_index" not in line
 
 
 def test_omitted_credential_limit_has_no_member_gate() -> None:

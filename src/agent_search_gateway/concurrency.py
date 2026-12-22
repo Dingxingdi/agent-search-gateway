@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Hashable, Mapping
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from .observability import CredentialIdentity, credential_context, log_event
+from .observability import credential_context, current_credential, log_event
 
 T = TypeVar("T")
 K = TypeVar("K", bound=Hashable)
@@ -53,21 +53,17 @@ class CapacityGate:
         self,
         limit: int,
         *,
-        provider: str | None = None,
-        quota_kind: str | None = None,
+        agent_name: str | None = None,
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
-        identity: CredentialIdentity | None = None,
     ) -> None:
         if limit <= 0:
             raise ValueError("capacity limit must be positive")
         self.limit = limit
         self.in_use = 0
         self.max_observed_in_use = 0
-        self._provider = provider
-        self._quota_kind = quota_kind
-        self._logger = logger
-        self._identity = identity
+        self._agent_name = agent_name
+        self._logger = logger or logging.getLogger(__name__)
         self._monotonic = monotonic
         self._condition = asyncio.Condition()
 
@@ -112,15 +108,16 @@ class CapacityGate:
             self._condition.notify_all()
 
     def _log(self, event: str, *, waited_ms: int | None = None) -> None:
-        if self._logger is None or self._provider is None or self._quota_kind is None:
+        identity = current_credential() if self._agent_name is None else None
+        if identity is None and self._agent_name is None:
             return
-        with credential_context(self._identity):
+        with credential_context(identity):
             log_event(
                 self._logger,
                 logging.DEBUG,
                 event,
-                provider=self._provider,
-                quota_kind=self._quota_kind,
+                provider=identity.provider if identity is not None else self._agent_name,
+                quota_kind=identity.namespace if identity is not None else "agent",
                 in_use=self.in_use,
                 limit=self.limit,
                 exc_info=False,
@@ -131,22 +128,12 @@ class CapacityGate:
 def make_capacity_gate(
     limit: int | None,
     *,
-    provider: str | None = None,
-    quota_kind: str | None = None,
     logger: logging.Logger | None = None,
     monotonic: Callable[[], float] = time.monotonic,
-    identity: CredentialIdentity | None = None,
 ) -> CapacityGate | None:
     if limit is None:
         return None
-    return CapacityGate(
-        limit,
-        provider=provider,
-        quota_kind=quota_kind,
-        logger=logger,
-        monotonic=monotonic,
-        identity=identity,
-    )
+    return CapacityGate(limit, logger=logger, monotonic=monotonic)
 
 
 class ProviderQuotaManager:
@@ -157,15 +144,15 @@ class ProviderQuotaManager:
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        event_logger = logger or logging.getLogger(__name__)
         self._agent = {
-            name: make_capacity_gate(
+            name: CapacityGate(
                 limit,
-                provider=name,
-                quota_kind="agent",
-                logger=event_logger,
+                agent_name=name,
+                logger=logger,
                 monotonic=monotonic,
             )
+            if limit is not None
+            else None
             for name, limit in (agent_limits or {}).items()
         }
 

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 import pytest
 
@@ -6,8 +7,104 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.observability import CredentialIdentity, credential_context, log_event
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
-from tests.support.controlled import ManualClock
+from tests.support.controlled import ControlledProvider, ManualClock
+
+
+async def test_shared_capacity_release_is_attributed_to_the_reserving_member(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    logger = logging.getLogger("agent_search_gateway.test")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    clock = ManualClock()
+    capacity = CapacityGate(1, logger=logger)
+    rate = RateGate(ResolvedRatePolicy())
+    shared = CredentialMember("private-marker", capacity, rate)
+    first = CredentialPool("web", "first", [shared])
+    second = CredentialPool(
+        "llm",
+        "second",
+        [CredentialMember("unused"), shared],
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+    held = await first.try_reserve(set())
+    assert held is not None
+    operation = ControlledProvider()
+
+    async def send(adapter: str) -> None:
+        await rate.permit(timeout_seconds=0)
+        await operation.run(adapter)
+
+    with credential_context(CredentialIdentity("web", "outer", 2)):
+        async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+            assert await second.try_reserve({0}) is None
+            waiting = tasks.create_task(second.wait_available({0}, SelectionBudget(5)))
+            while not clock.sleepers:
+                await asyncio.sleep(0)
+            await held.release()
+            await waiting
+            selected = await second.try_reserve({0})
+            assert selected is not None
+            task = tasks.create_task(second.invoke(send, first=selected))
+            await operation.entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            unused = await second.try_reserve({0})
+            assert unused is not None
+            await unused.release()
+            await unused.release()
+        log_event(logger, logging.DEBUG, "outer_probe")
+
+    assert capacity.in_use == 0
+    events: dict[str, list[tuple[str, str, int]]] = {}
+    for record in caplog.records:
+        event = getattr(record, "gateway_event", None)
+        if event is None:
+            continue
+        fields = vars(record)["gateway_fields"]
+        assert "private-marker" not in repr(fields)
+        assert not {"quota_ref", "quota_id", "key_hash"} & fields.keys()
+        if event.startswith("quota_"):
+            assert fields["quota_kind"] == fields["namespace"]
+        events.setdefault(event, []).append(
+            (fields["namespace"], fields["provider"], fields["credential_index"])
+        )
+    owner = ("web", "first", 0)
+    caller = ("llm", "second", 1)
+    assert events.get("quota_waiting") == [caller, caller]
+    assert events["quota_acquired"] == events["quota_released"] == [owner, caller, caller]
+    for event in (
+        "credential_waiting",
+        "credential_selected",
+        "rate_gate_acquired",
+        "credential_cancelled",
+    ):
+        assert events[event] == [caller]
+    assert events["outer_probe"] == [("web", "outer", 2)]
+
+
+async def test_shared_member_does_not_transfer_reservation_ownership() -> None:
+    capacity = CapacityGate(1)
+    shared = CredentialMember("A", capacity, RateGate(ResolvedRatePolicy()))
+    owner = CredentialPool("web", "first", [shared])
+    other = CredentialPool("web", "second", [shared])
+    first = await owner.try_reserve(set())
+    assert first is not None
+
+    async def echo(value: str) -> str:
+        return value
+
+    with pytest.raises(ValueError, match="another pool"):
+        await other.invoke(echo, first=first)
+    assert capacity.in_use == 1
+    assert await owner.invoke(echo, first=first) == "A"
+    with pytest.raises(RuntimeError, match="no longer available"):
+        await owner.invoke(echo, first=first)
+    await first.release()
+    assert capacity.in_use == 0
 
 
 @pytest.mark.parametrize(

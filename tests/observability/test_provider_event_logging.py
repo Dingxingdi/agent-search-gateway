@@ -687,12 +687,7 @@ async def test_credential_sink_failure_preserves_result_error_and_cleanup(
         raise OSError("sink unavailable")
 
     monkeypatch.setattr(caplog.handler, "emit", broken_sink)
-    gate = CapacityGate(
-        1,
-        provider="logical",
-        quota_kind="web",
-        logger=logging.getLogger("agent_search_gateway.test"),
-    )
+    gate = CapacityGate(1, logger=logging.getLogger("agent_search_gateway.test"))
     pool = CredentialPool("web", "logical", [CredentialMember(1, gate)])
     failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "operation failed")
 

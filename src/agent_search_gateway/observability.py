@@ -358,6 +358,10 @@ _credential_identity: ContextVar[CredentialIdentity | None] = ContextVar(
 )
 
 
+def current_credential() -> CredentialIdentity | None:
+    return _credential_identity.get()
+
+
 @contextmanager
 def credential_context(identity: CredentialIdentity | None) -> Iterator[None]:
     token = _credential_identity.set(identity)

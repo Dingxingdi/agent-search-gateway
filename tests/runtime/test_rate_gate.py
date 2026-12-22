@@ -9,7 +9,7 @@ from agent_search_gateway.concurrency import CapacityGate, make_capacity_gate
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.observability import CredentialIdentity, SecretValue
+from agent_search_gateway.observability import CredentialIdentity, SecretValue, credential_context
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.rate_limit import (
@@ -276,7 +276,6 @@ async def test_slow_acquisition_logging_preserves_physical_request_spacing(
         policy,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
-        identity=CredentialIdentity("web", "test", 0),
     )
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -287,11 +286,14 @@ async def test_slow_acquisition_logging_preserves_physical_request_spacing(
         executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="test", rate_gate=gate
         )
-        await executor.request_text("GET", "https://example.test", stage="fetch")
-        async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(executor.request_text("GET", "https://example.test", stage="fetch"))
-            await clock.advance_to(0.75)
-            await clock.advance_to(1.25)
+        with credential_context(CredentialIdentity("web", "test", 0)):
+            await executor.request_text("GET", "https://example.test", stage="fetch")
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(
+                    executor.request_text("GET", "https://example.test", stage="fetch")
+                )
+                await clock.advance_to(0.75)
+                await clock.advance_to(1.25)
 
     assert sends == [0.75, 1.25]
 

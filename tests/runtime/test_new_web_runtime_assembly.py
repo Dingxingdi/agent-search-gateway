@@ -152,10 +152,11 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
         assert first is not None and second is not None
         assert await provider.try_reserve_fetch() is None
         for reserved in (second, first):
-            rate = reserved.member.rate
-            assert rate is not None
-            await rate.permit(timeout_seconds=1)
-            assert rate.next_available_in_seconds() > 0
+            async with reserved.consume() as member:
+                rate = member.rate
+                assert rate is not None
+                await rate.permit(timeout_seconds=1)
+                assert rate.next_available_in_seconds() > 0
             await reserved.release()
         blocked = asyncio.create_task(runtime.web_search_providers[0].search("query"))
         try:
