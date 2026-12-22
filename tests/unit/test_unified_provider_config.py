@@ -1,4 +1,7 @@
 import tomllib
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
@@ -9,14 +12,15 @@ from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
+from agent_search_gateway.providers.academic.registry import AcademicProviderRegistry
 from agent_search_gateway.providers.defaults import build_default_registry
 
 
-def _resolve(data: dict[str, object]) -> ProviderSet:
+def _resolve(data: dict[str, object], environ: Mapping[str, str] | None = None) -> ProviderSet:
     return resolve_providers(
         data,
         build_default_registry(),
-        {"KEY_C": "synthetic"},
+        {"KEY_C": "synthetic"} if environ is None else environ,
         academic_registry=build_default_academic_registry(),
         oa_resolver_registry=build_default_oa_resolver_registry(),
     )
@@ -32,7 +36,7 @@ def _llm(protocol: str, endpoint: str, **interfaces: object) -> dict[str, object
     }
 
 
-def _with_common_pool(name: str, table: dict[str, object]) -> dict[str, object]:
+def _with_common_pool(name: str, table: Mapping[str, object]) -> dict[str, object]:
     return {
         "providers": {
             name: table,
@@ -424,3 +428,270 @@ def test_disabled_anthropic_interface_may_omit_required_values() -> None:
     provider = _resolve(_with_common_pool("local", table)).providers[0]
     assert not provider.active
     assert not provider.interfaces
+
+
+class _OnlyCommonKey(Mapping[str, str]):
+    def __len__(self) -> int:
+        return 1
+
+    def __iter__(self) -> Iterator[str]:
+        yield "KEY_C"
+
+    def __getitem__(self, key: str) -> str:
+        assert key == "KEY_C", "disabled provider read the environment"
+        return "synthetic"
+
+
+def test_invalid_second_credential_fails_before_any_client_is_created(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    http = Mock()
+    process = Mock()
+    monkeypatch.setattr("httpx.AsyncClient", http)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", process)
+    first = {
+        "api_key_env": "KEY_A",
+        "search_api_url": "https://private.test/search",
+        "fetch_api_url": "https://private.test/fetch",
+    }
+    second = {**first, "api_key_env": "KEY_B"}
+    del second["fetch_api_url"]
+    table = {
+        "web": {"enabled": True},
+        "fetch": {"enabled": True},
+        "credentials": [first, second],
+    }
+    data = _with_common_pool("tinyfish", table)
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve(data, {"KEY_A": "first", "KEY_B": "second", "KEY_C": "common"})
+    assert "providers.tinyfish.credentials[1].fetch_api_url" in failure.value.message
+    assert "private.test" not in failure.value.message
+    table.pop("web")
+    table.pop("fetch")
+    assert not _resolve(data, _OnlyCommonKey()).providers[0].active
+    http.assert_not_called()
+    process.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["tinyfish", "apify"])
+@pytest.mark.parametrize("missing", ["search_api_url", "fetch_api_url"])
+def test_split_endpoint_factories_require_both_urls(name: str, missing: str) -> None:
+    member = {
+        "api_key_env": "KEY_C",
+        "search_api_url": "https://private.test/search",
+        "fetch_api_url": "https://private.test/fetch",
+    }
+    data = _with_common_pool(name, {"web": {"enabled": True}, "credentials": [member]})
+    _resolve(data)
+    del member[missing]
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve(data)
+    assert f"providers.{name}.credentials[0].{missing}" in failure.value.message
+
+
+def test_members_inherit_only_registered_settings_and_keep_order() -> None:
+    first = {"api_key_env": "KEY_A", "api_url": "https://one.test", "fetch_zone": "one"}
+    second = {"api_key_env": "KEY_B", "api_url": "https://two.test", "search_zone": "two"}
+    table = {
+        "use_proxy": False,
+        "credential_strategy": "fill_first",
+        "search_zone": "search",
+        "fetch_zone": "fetch",
+        "web": {"enabled": True},
+        "fetch": {"enabled": True},
+        "credentials": [first, second],
+    }
+    data = _with_common_pool("brightdata", table)
+    keys = {"KEY_A": "alpha", "KEY_B": "beta", "KEY_C": "common"}
+    provider = _resolve(data, keys).providers[0]
+    assert not provider.use_proxy and provider.credential_strategy == "fill_first"
+    first.clear()
+    second.clear()
+    assert [c.api_key_env for c in provider.credentials] == ["KEY_A", "KEY_B"]
+    assert [dict(c.options) for c in provider.credentials] == [
+        {"api_url": "https://one.test", "search_zone": "search", "fetch_zone": "one"},
+        {"api_url": "https://two.test", "search_zone": "two", "fetch_zone": "fetch"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "member", "field"),
+    [
+        ("arxiv", {"query_fields": ["abs"]}, "query_fields"),
+        ("arxiv", {"api_key_env": "KEY_A"}, "api_key_env"),
+        ("crossref", {"contact_email_env": 1}, "contact_email_env"),
+        ("brightdata", {"search_zone": ""}, "search_zone"),
+        ("valyu", {"extra_body": {}}, "extra_body"),
+        ("valyu", {"api_url": "https://[PRIVATE"}, "api_url"),
+        ("valyu", {"api_key_env": []}, "api_key_env"),
+        ("valyu", {"max_concurrency": True}, "max_concurrency"),
+        ("valyu", {"min_interval_seconds": float("inf")}, "min_interval_seconds"),
+        ("valyu", {"rate_limits": [False]}, "rate_limits[0]"),
+        ("valyu", {"contact_email_env": "KEY_A"}, "contact_email_env"),
+        ("valyu", {"credential_strategy": "round_robin"}, "credential_strategy"),
+    ],
+)
+def test_disabled_member_still_checks_explicit_fields(
+    name: str, member: dict[str, object], field: str
+) -> None:
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve(_with_common_pool(name, {"credentials": [member]}), _OnlyCommonKey())
+    assert f"providers.{name}.credentials[0].{field}" in failure.value.message
+    assert failure.value.__context__ is None
+    assert "PRIVATE" not in failure.value.message
+
+
+@pytest.mark.parametrize(
+    ("name", "interface", "member", "field"),
+    [
+        ("valyu", "web", {"api_url": "https://test.example"}, "api_key_env"),
+        ("valyu", "academic", {"api_key_env": "MISSING"}, "api_key_env"),
+        ("unpaywall", "resolve", {}, "contact_email_env"),
+        ("unpaywall", "resolve", {"contact_email_env": "MISSING"}, "contact_email_env"),
+        ("openalex", "academic", {}, "api_key_env"),
+        ("youcom", "web", {}, "api_key_env"),
+        (
+            "youcom",
+            "web",
+            {"api_url": "https://api.you.com/mcp/free", "api_key_env": "KEY_C"},
+            "api_key_env",
+        ),
+        ("epochal", "web", {"api_url": "http://PRIVATE", "api_key_env": "KEY_C"}, "api_url"),
+        ("alphaxiv", "fetch", {"api_url": "http://PRIVATE", "api_key_env": "KEY_C"}, "api_url"),
+        ("alphaxiv", "academic", {"api_url": "http://PRIVATE", "api_key_env": "KEY_C"}, "api_url"),
+    ],
+)
+def test_active_members_require_valid_authentication_and_transport(
+    name: str, interface: str, member: dict[str, object], field: str
+) -> None:
+    entry: dict[str, object] = {"enabled": True}
+    if name == "alphaxiv" and interface == "academic":
+        entry["extra_body"] = {"difficulty": 3}
+    table = {interface: entry, "credentials": [member]}
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve(_with_common_pool(name, table))
+    assert f"providers.{name}.credentials[0]" in failure.value.message
+    assert field in failure.value.message
+    assert failure.value.__context__ is None
+    assert "PRIVATE" not in failure.value.message
+
+
+@pytest.mark.parametrize(
+    ("member", "field"),
+    [
+        ({"api_key_env": "KEY_C"}, "api_url"),
+        ({"api_url": "https://test.example"}, "api_key_env"),
+        ({"api_url": "ftp://PRIVATE", "api_key_env": "KEY_C"}, "api_url"),
+    ],
+)
+def test_stage_only_llm_checks_every_connection(member: dict[str, object], field: str) -> None:
+    table = _llm("openai", "responses")
+    table["credentials"] = [member]
+    data = _with_common_pool("reviewer", table)
+    data["fetch_llm"] = {"providers": [{"provider": "reviewer", "model": "base"}]}
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve(data)
+    assert "providers.reviewer.credentials[0]" in failure.value.message
+    assert field in failure.value.message
+
+
+def test_public_service_defaults_and_optional_authentication_are_preserved() -> None:
+    table = {"academic": {"enabled": True}, "credentials": [{}, {"api_key_env": "KEY_A"}]}
+    keys = {"KEY_A": "academic", "KEY_C": "common"}
+    provider = _resolve(_with_common_pool("semantic_scholar", table), keys).providers[0]
+    anonymous, keyed = provider.credentials
+    assert anonymous.api_key is None
+    assert keyed.api_key is not None and keyed.api_key.reveal() == "academic"
+    assert not keyed.options
+    fields = ["abs", "ti"]
+    data = _with_common_pool(
+        "arxiv", {"academic": {"enabled": True}, "credentials": [{}], "query_fields": fields}
+    )
+    (credential,) = _resolve(data).providers[0].credentials
+    fields.clear()
+    assert credential.options["query_fields"] == ("abs", "ti")
+    with pytest.raises(ConfigFailure, match="query_fields"):
+        _resolve(data)
+
+
+def test_every_transport_checks_defaults_and_binds_endpoint_query_keys() -> None:
+    web: dict[str, object] = {"enabled": True}
+    members = [{"api_key_env": "KEY_C"}, {"api_url": "https://api.you.com/mcp/free"}]
+    table = {"web": web, "credentials": members}
+    data = _with_common_pool("youcom", table)
+    assert _resolve(data).providers[0].transport_kinds == ("rest", "free_mcp")
+    web["extra_body"] = {"mcp-method": "PRIVATE"}
+    with pytest.raises(ConfigFailure, match=r"providers.youcom.web.extra_body"):
+        _resolve(data)
+
+    first = {"api_key_env": "KEY_C", "fetch_api_url": "https://private.test/fetch"}
+    table["credentials"] = [
+        {**first, "search_api_url": "https://one.test"},
+        {**first, "search_api_url": "https://two.test?ten%61nt=PRIVATE"},
+    ]
+    web["extra_body"] = {"tenant": "PRIVATE"}
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve(_with_common_pool("tinyfish", table))
+    assert "providers.tinyfish.web.extra_body" in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+    web.pop("extra_body")
+    provider = _resolve(_with_common_pool("tinyfish", table)).providers[0]
+    policy = provider.interfaces["web"].policy
+    assert policy is not None and policy.endpoint_query_keys == {"tenant"}
+    assert "private.test" not in repr(provider) and "PRIVATE" not in repr(provider)
+
+
+def test_unpaywall_checks_defaults_with_each_resolved_contact() -> None:
+    table = {
+        "resolve": {"enabled": True, "extra_body": {"custom": "test"}},
+        "credentials": [{"contact_email_env": "FIRST"}, {"contact_email_env": "SECOND"}],
+    }
+    data = _with_common_pool("unpaywall", table)
+    env = {"KEY_C": "synthetic", "FIRST": "one@example.test", "SECOND": "two@example.test"}
+    first, second = _resolve(data, env).providers[0].credentials
+    assert first.contact_email is not None and first.contact_email.reveal() == env["FIRST"]
+    assert second.contact_email is not None and second.contact_email.reveal() == env["SECOND"]
+    env["SECOND"] = "PRIVATE" * 10_000
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve(data, env)
+    assert "providers.unpaywall.resolve.extra_body" in failure.value.message
+    assert "credentials[1]" in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+    assert failure.value.__context__ is None
+
+
+def test_disabled_youcom_does_not_require_a_transport() -> None:
+    data = _with_common_pool("youcom", {"credentials": [{}]})
+    provider = _resolve(data, _OnlyCommonKey()).providers[0]
+    assert not provider.active and not provider.credentials
+
+
+def test_registered_factories_receive_only_their_own_options() -> None:
+    web = build_default_registry()
+    academic = AcademicProviderRegistry()
+    validated = Mock()
+    registration = replace(
+        build_default_academic_registry().require("valyu"),
+        name="brightdata",
+        validate_config=validated,
+    )
+    academic.register(registration)
+    member = {"api_key_env": "KEY_C", "api_url": "https://private.test"}
+    table = {
+        "web": {"enabled": True},
+        "academic": {"enabled": True},
+        "search_zone": "search",
+        "fetch_zone": "fetch",
+        "credentials": [member],
+    }
+    resolved = resolve_providers(
+        _with_common_pool("brightdata", table),
+        web,
+        {"KEY_C": "synthetic"},
+        academic_registry=academic,
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
+    (credential,) = resolved.providers[0].credentials
+    validated.assert_called_once_with({"api_url": member["api_url"]}, True)
+    assert credential.options_for(registration) == {"api_url": member["api_url"]}
+    assert credential.options_for(web.require("brightdata")) == credential.options

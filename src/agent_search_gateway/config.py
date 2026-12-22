@@ -2,10 +2,9 @@
 
 import tomllib
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from urllib.parse import parse_qsl, urlsplit
 
 from .errors import ConfigFailure
 from .models import AgentInvocation, LLMInvocation, RetryPolicy
@@ -13,6 +12,7 @@ from .observability import SecretValue
 from .provider_config import AgentProviderConfig as AgentProviderConfig
 from .provider_config import CredentialStrategy as CredentialStrategy
 from .provider_config import FetchLLMStage as FetchLLMStage
+from .provider_config import ResolvedCredential as ResolvedCredential
 from .provider_config import ResolvedLLMInvocationPool as ResolvedLLMInvocationPool
 from .provider_config import ResolvedRatePolicy as ResolvedRatePolicy
 from .provider_config import ResolvedRateWindow as ResolvedRateWindow
@@ -34,8 +34,12 @@ from .provider_config import (
     _required_string,
     _resolve_credential_limits,
     _resolve_credential_strategy,
+    _resolve_environment_value,
     _resolve_use_proxy,
+    _validate_choice_list,
+    _validate_http_url,
 )
+from .provider_config import bind_endpoint_queries as bind_endpoint_queries
 from .provider_options import (
     NativeOptions,
     OperationPolicy,
@@ -75,20 +79,6 @@ _ACADEMIC_RESERVED_OPTIONS = frozenset({"executor", "api_key", "contact_email", 
 
 
 @dataclass(frozen=True, slots=True)
-class ResolvedCredential:
-    options: Mapping[str, object] = field(repr=False)
-    api_key_env: str | None = None
-    api_key: SecretValue | None = None
-    contact_email_env: str | None = None
-    contact_email: SecretValue | None = None
-    max_concurrency: int | None = None
-    rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
-
-
-@dataclass(frozen=True, slots=True)
 class ResolvedWebProviderConfig:
     name: str
     enable_search: bool
@@ -112,28 +102,6 @@ def _optional_bool(table: Mapping[str, object], key: str) -> bool:
     if not isinstance(value, bool):
         raise _config_error(f"{key} must be a boolean")
     return value
-
-
-def _validate_choice_list(
-    value: object,
-    label: str,
-    choices: frozenset[str],
-    *,
-    allow_empty: bool = False,
-) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        raise _config_error(f"{label} must be an array of strings")
-    if not value and not allow_empty:
-        raise _config_error(f"{label} must be a non-empty array")
-    seen: set[str] = set()
-    for index, item in enumerate(value):
-        if not isinstance(item, str) or item not in choices:
-            allowed = ", ".join(sorted(choices))
-            raise _config_error(f"{label}[{index}] must be one of: {allowed}")
-        if item in seen:
-            raise _config_error(f"{label} must not contain duplicate values")
-        seen.add(item)
-    return tuple(value)
 
 
 def _validate_options(
@@ -243,27 +211,6 @@ def _require_search_defaults(
     label: str, policy: OperationPolicy | None, extra_body: Mapping[str, NativeOptions]
 ) -> None:
     _require_defaults(policy, extra_body.get("search", {}), f"{label}.extra_body.search")
-
-
-def bind_endpoint_queries(
-    registration: WebProviderRegistration | AcademicProviderRegistration | OAResolverRegistration,
-    credentials: tuple[ResolvedCredential, ...],
-) -> dict[str, OperationPolicy]:
-    """Reserve decoded names from every eligible endpoint without retaining URLs or values."""
-    policies = dict(registration.operation_policies)
-    for operation, policy in policies.items():
-        if not policy.query_paths:
-            continue
-        names: set[str] = set()
-        for member in credentials:
-            settings = member.options
-            url = settings.get(f"{operation}_api_url", settings.get("api_url"))
-            if isinstance(url, str):
-                query = url.partition("#")[0].partition("?")[2]
-                names.update(key for key, _ in parse_qsl(query, keep_blank_values=True))
-        if names:
-            policies[operation] = replace(policy, endpoint_query_keys=frozenset(names))
-    return policies
 
 
 def _validate_transports(
@@ -389,17 +336,6 @@ class ResolvedOAResolverConfig:
     extra_body: Mapping[str, NativeOptions] = field(default_factory=dict, repr=False)
 
 
-def _validate_http_url(value: object, label: str) -> None:
-    if not isinstance(value, str) or not value.strip():
-        raise _config_error(f"{label} must be a non-empty HTTP(S) URL")
-    try:
-        parsed = urlsplit(value)
-    except ValueError as exc:
-        raise _config_error(f"{label} must be a non-empty HTTP(S) URL") from exc
-    if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
-        raise _config_error(f"{label} must be a non-empty HTTP(S) URL")
-
-
 def _validate_academic_options(
     name: str,
     registration: AcademicProviderRegistration | OAResolverRegistration,
@@ -426,31 +362,6 @@ def _validate_academic_options(
         options["query_fields"] = _validate_choice_list(
             options["query_fields"], f"{label}.query_fields", frozenset({"ti", "abs"})
         )
-
-
-def _resolve_environment_value(
-    table: Mapping[str, object],
-    *,
-    key: str,
-    requirement: Requirement,
-    label: str,
-    environ: Mapping[str, str],
-) -> tuple[str | None, SecretValue | None]:
-    if requirement == "none":
-        if key in table:
-            raise _config_error(f"{label} does not accept {key}")
-        return None, None
-    if key not in table:
-        if requirement == "required":
-            raise _config_error(f"{label} requires {key}")
-        return None, None
-    env_name = table[key]
-    if not isinstance(env_name, str) or not env_name.strip():
-        raise _config_error(f"{label}.{key} must be a non-empty string")
-    resolved_value = environ.get(env_name)
-    if not resolved_value:
-        raise _config_error(f"{label}.{key}: environment variable {env_name} is required")
-    return env_name, SecretValue(resolved_value)
 
 
 def _resolve_academic_credentials(

@@ -7,20 +7,29 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Literal, cast
+from urllib.parse import parse_qsl, urlsplit
 
 from .errors import ConfigFailure, ErrorCode
 from .models import AgentInvocation, LLMInvocation
+from .observability import SecretValue
 from .provider_options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
+    prepare_options,
     resolve_options,
     validate_native,
 )
-from .providers.academic.registry import AcademicProviderRegistry, OAResolverRegistry
+from .providers.academic.registry import (
+    AcademicProviderRegistry,
+    OAResolverRegistration,
+    OAResolverRegistry,
+    Requirement,
+)
 from .providers.agent.options import is_safe_agent_command, is_safe_agent_model
 from .providers.catalog import (
     ANTIGRAVITY,
+    NativeRegistration,
     ProviderCapability,
     ProviderCatalog,
     ProviderInterface,
@@ -28,7 +37,7 @@ from .providers.catalog import (
     validate_custom_llm,
 )
 from .providers.llm.options import LLM_PROTOCOL_PAIRS, search_llm_option_error
-from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry
+from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry, WebProviderRegistration
 
 ProviderKind = Literal["native", "llm", "agent"]
 CredentialStrategy = Literal["round_robin", "fill_first"]
@@ -45,6 +54,24 @@ class ResolvedRateWindow:
 class ResolvedRatePolicy:
     windows: tuple[ResolvedRateWindow, ...] = ()
     min_interval_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedCredential:
+    options: Mapping[str, object] = field(repr=False)
+    api_key_env: str | None = None
+    api_key: SecretValue | None = None
+    contact_email_env: str | None = None
+    contact_email: SecretValue | None = None
+    max_concurrency: int | None = None
+    rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
+
+    def options_for(self, registration: NativeRegistration) -> dict[str, object]:
+        """Only pass settings accepted by this specific adapter factory."""
+        return {k: v for k, v in self.options.items() if k in registration.allowed_config_keys}
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +116,7 @@ class ResolvedInterface:
     capability: ProviderCapability | None
     _defaults: NativeOptions = field(default_factory=dict, repr=False)
     invocation: LLMInvocation | AgentInvocation | None = None
+    policy: OperationPolicy | None = field(default=None, repr=False)
 
     @property
     def extra_body(self) -> NativeOptions:
@@ -107,6 +135,8 @@ class ResolvedProvider:
     protocol: str | None = None
     api_endpoint: str | None = None
     agent: AgentProviderConfig | None = None
+    credentials: tuple[ResolvedCredential, ...] = ()
+    transport_kinds: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +203,64 @@ def _required_string(table: Mapping[str, object], key: str, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise _config_error(f"{label}.{key} must be a non-empty string")
     return value
+
+
+def _validate_choice_list(
+    value: object,
+    label: str,
+    choices: frozenset[str],
+    *,
+    allow_empty: bool = False,
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise _config_error(f"{label} must be an array of strings")
+    if not value and not allow_empty:
+        raise _config_error(f"{label} must be a non-empty array")
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or item not in choices:
+            allowed = ", ".join(sorted(choices))
+            raise _config_error(f"{label}[{index}] must be one of: {allowed}")
+        if item in seen:
+            raise _config_error(f"{label} must not contain duplicate values")
+        seen.add(item)
+    return tuple(value)
+
+
+def _validate_http_url(value: object, label: str) -> None:
+    if isinstance(value, str) and value and not any(c.isspace() for c in value):
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme in {"http", "https"} and parsed.hostname and parsed.port != 0:
+                return
+        except ValueError:
+            pass
+    raise _config_error(f"{label} must be a non-empty HTTP(S) URL")
+
+
+def _resolve_environment_value(
+    table: Mapping[str, object],
+    *,
+    key: str,
+    requirement: Requirement,
+    label: str,
+    environ: Mapping[str, str] | None,
+) -> tuple[str | None, SecretValue | None]:
+    if requirement == "none":
+        if key in table:
+            raise _config_error(f"{label} does not accept {key}")
+        return None, None
+    if key not in table:
+        if requirement == "required" and environ is not None:
+            raise _config_error(f"{label} requires {key}")
+        return None, None
+    env_name = _required_string(table, key, label)
+    if environ is None:
+        return env_name, None
+    resolved_value = environ.get(env_name)
+    if not resolved_value:
+        raise _config_error(f"{label}.{key}: environment variable {env_name} is required")
+    return env_name, SecretValue(resolved_value)
 
 
 def _positive_int(value: object, label: str) -> int:
@@ -337,6 +425,27 @@ def _fetch_pools(data: Mapping[str, object]) -> ResolvedFetchLLM:
             )
         stages[name] = pool
     return ResolvedFetchLLM(public_pool, **stages)
+
+
+def bind_endpoint_queries(
+    registration: NativeRegistration,
+    credentials: tuple[ResolvedCredential, ...],
+) -> dict[str, OperationPolicy]:
+    """Reserve decoded names from every eligible endpoint without retaining URLs or values."""
+    policies = dict(registration.operation_policies)
+    for operation, policy in policies.items():
+        if not policy.query_paths:
+            continue
+        names: set[str] = set()
+        for member in credentials:
+            settings = member.options_for(registration)
+            url = settings.get(f"{operation}_api_url", settings.get("api_url"))
+            if isinstance(url, str):
+                query = url.partition("#")[0].partition("?")[2]
+                names.update(key for key, _ in parse_qsl(query, keep_blank_values=True))
+        if names:
+            policies[operation] = replace(policy, endpoint_query_keys=frozenset(names))
+    return policies
 
 
 def _native_defaults(fields: object, policy: OperationPolicy, path: str) -> NativeOptions:
@@ -505,6 +614,218 @@ def _fetch_order(
     return (*preferred, *remaining)
 
 
+_LIMIT_FIELDS = {"max_concurrency", "min_interval_seconds", "rate_limits"}
+
+
+def _requirements(
+    registrations: tuple[NativeRegistration, ...],
+) -> tuple[Requirement, Requirement]:
+    if not registrations:  # Custom LLM
+        return "required", "none"
+    auth: set[Requirement] = set()
+    contact: set[Requirement] = set()
+    for reg in registrations:
+        if isinstance(reg, WebProviderRegistration):
+            if reg.requires_api_key:
+                auth.add("required")
+            else:
+                auth.add("optional" if reg.supports_optional_api_key else "none")
+            contact.add("none")
+        else:
+            auth.add(reg.authentication)
+            contact.add(reg.contact)
+
+    def common(values: set[Requirement], field: str) -> Requirement:
+        if "none" in values:
+            if "required" in values:
+                raise _config_error(
+                    f"providers.{registrations[0].name} has conflicting requirements for {field}"
+                )
+            return "none"
+        return "required" if "required" in values else "optional"
+
+    return common(auth, "api_key_env"), common(contact, "contact_email_env")
+
+
+def _provider_options(
+    name: str, table: Mapping[str, object], registrations: tuple[NativeRegistration, ...]
+) -> dict[str, object]:
+    keys = {key for reg in registrations for key in reg.allowed_config_keys} - WEB_ENDPOINT_KEYS
+    options = {key: table[key] for key in keys if key in table}
+    label = f"providers.{name}"
+    if name == "arxiv" and "query_fields" in options:
+        options["query_fields"] = _validate_choice_list(
+            options["query_fields"], f"{label}.query_fields", frozenset({"ti", "abs"})
+        )
+    for reg in registrations:
+        for key in reg.credential_option_keys & options.keys():
+            _required_string(options, key, label)
+    return options
+
+
+def _validate_connection(
+    registration: NativeRegistration,
+    member: ResolvedCredential,
+    path: str,
+    active: bool,
+) -> str | None:
+    if isinstance(registration, OAResolverRegistration):
+        return None
+    options = member.options_for(registration)
+    authenticated = member.api_key_env is not None
+    if not active and not registration.required_config_keys.issubset(options):
+        return None
+    try:
+        if registration.validate_config is not None:
+            registration.validate_config(options, authenticated)
+        if (
+            active
+            and isinstance(registration, WebProviderRegistration)
+            and registration.transport_kind
+        ):
+            return registration.transport_kind(options, authenticated)
+        return None
+    except (ConfigFailure, ValueError):
+        # Callback errors can carry a parser exception with the original address.
+        pass
+    fields = sorted(registration.credential_option_keys & WEB_ENDPOINT_KEYS)
+    fields.append("api_key_env")
+    raise _config_error(f"{path} has incompatible settings for {', '.join(fields)}")
+
+
+def _bind_interfaces(
+    provider: ResolvedProvider,
+    credentials: tuple[ResolvedCredential, ...],
+    kinds: tuple[str, ...],
+) -> Mapping[ProviderInterface, ResolvedInterface]:
+    interfaces = dict(provider.interfaces)
+    for key, interface in interfaces.items():
+        capability = interface.capability
+        if capability is None or capability.registration is None:
+            continue
+        registration = capability.registration
+        defaults = interface.extra_body
+        policy = registration.operation_policies.get(capability.operation)
+        names: set[str] = set()
+        for index, member in enumerate(credentials):
+            bound = bind_endpoint_queries(registration, (member,)).get(capability.operation)
+            try:
+                if bound is not None:
+                    transports: tuple[str, ...] = ()
+                    if kinds and isinstance(registration, WebProviderRegistration):
+                        transports = (kinds[index],)
+                    prepare_options(bound, defaults, {}, transport_kinds=transports)
+                    names.update(bound.endpoint_query_keys)
+                if (
+                    isinstance(registration, OAResolverRegistration)
+                    and registration.validate_defaults
+                    and defaults
+                ):
+                    registration.validate_defaults(
+                        member.options_for(registration), member.contact_email, defaults
+                    )
+            except OptionError:
+                pass
+            else:
+                continue
+            label = f"providers.{provider.name}"
+            raise _config_error(
+                f"Invalid provider options at {label}.{key}.extra_body "
+                f"for {label}.credentials[{index}]"
+            )
+        if names and policy is not None:
+            policy = replace(policy, endpoint_query_keys=frozenset(names))
+        interfaces[key] = replace(interface, policy=policy)
+    return MappingProxyType(interfaces)
+
+
+def _resolve_credentials(
+    provider: ResolvedProvider,
+    table: Mapping[str, object],
+    capabilities: Mapping[ProviderInterface, ProviderCapability],
+    environ: Mapping[str, str],
+) -> ResolvedProvider:
+    if provider.kind == "agent":
+        return provider
+    label = f"providers.{provider.name}.credentials"
+    members = table.get("credentials", [])
+    if not isinstance(members, list) or (provider.active and not members):
+        raise _config_error(f"{label} must be a non-empty array of tables when active")
+
+    # Web and Fetch can reference one factory. Validate that factory once per member.
+    registrations = tuple(
+        {
+            id(cap.registration): cap.registration
+            for key, cap in capabilities.items()
+            if cap.registration is not None and (not provider.active or key in provider.interfaces)
+        }.values()
+    )
+    options = _provider_options(provider.name, table, registrations)
+    allowed = {key for reg in registrations for key in reg.credential_option_keys}
+    required = {
+        key
+        for reg in registrations
+        if not isinstance(reg, OAResolverRegistration)
+        for key in reg.required_config_keys
+    }
+    if provider.kind == "llm":
+        allowed.add("api_url")
+        required.add("api_url")
+    authentication, contact = _requirements(registrations)
+    fields = allowed | _LIMIT_FIELDS
+    if authentication != "none":
+        fields.add("api_key_env")
+    if contact != "none":
+        fields.add("contact_email_env")
+    environment = environ if provider.active else None
+    credentials: list[ResolvedCredential] = []
+    kinds: list[str] = []
+    for index, raw in enumerate(members):
+        path = f"{label}[{index}]"
+        member = _require_mapping(raw, path)
+        _check_keys(member, fields, path)
+        capacity, rate_policy = _resolve_credential_limits(member, path)
+        effective = options.copy()
+        for key in allowed & member.keys():
+            effective[key] = _required_string(member, key, path)
+            if key in WEB_ENDPOINT_KEYS:
+                _validate_http_url(effective[key], f"{path}.{key}")
+        if provider.active:
+            for key in sorted(required):
+                _required_string(effective, key, path)
+        auth_env, auth = _resolve_environment_value(
+            member, key="api_key_env", requirement=authentication, label=path, environ=environment
+        )
+        contact_env, email = _resolve_environment_value(
+            member, key="contact_email_env", requirement=contact, label=path, environ=environment
+        )
+        credential = ResolvedCredential(
+            options=effective,
+            api_key_env=auth_env,
+            api_key=auth,
+            contact_email_env=contact_env,
+            contact_email=email,
+            max_concurrency=capacity,
+            rate_policy=rate_policy,
+        )
+        for reg in registrations:
+            kind = _validate_connection(reg, credential, path, provider.active)
+            if kind is not None:
+                kinds.append(kind)
+        if provider.active:
+            credentials.append(credential)
+    if not provider.active:
+        return provider
+    resolved = tuple(credentials)
+    transports = tuple(kinds)
+    return replace(
+        provider,
+        credentials=resolved,
+        transport_kinds=transports,
+        interfaces=_bind_interfaces(provider, resolved, transports),
+    )
+
+
 def resolve_providers(
     data: Mapping[str, object],
     registry: ProviderRegistry,
@@ -533,4 +854,13 @@ def resolve_providers(
             raise _config_error(f"{path}.extra_body.{error}")
         referenced.add(item.provider)
     providers = tuple(replace(p, active=True) if p.name in referenced else p for p in providers)
-    return ProviderSet(providers, order, pools)
+    resolved = tuple(
+        _resolve_credentials(
+            provider,
+            _require_mapping(declarations[provider.name], f"providers.{provider.name}"),
+            catalog.get(provider.name, {}),
+            environ,
+        )
+        for provider in providers
+    )
+    return ProviderSet(resolved, order, pools)

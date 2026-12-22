@@ -33,6 +33,8 @@ class WebProviderRegistration:
     bind_search: SearchBinder = prefer_question
     supports_url: Callable[[NormalizedURL], bool] | None = None
 
+    required_config_keys: frozenset[str] = frozenset()
+
     @property
     def credential_option_keys(self) -> frozenset[str]:
         return self.allowed_config_keys & (WEB_ENDPOINT_KEYS | self.credential_override_keys)

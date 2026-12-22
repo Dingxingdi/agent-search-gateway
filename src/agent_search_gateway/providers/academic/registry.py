@@ -25,6 +25,8 @@ class AcademicProviderRegistration:
     bind_search: SearchBinder = prefer_question
     validate_config: Callable[[Mapping[str, object], bool], None] | None = None
 
+    required_config_keys: frozenset[str] = frozenset()
+
     @property
     def credential_option_keys(self) -> frozenset[str]:
         return self.allowed_config_keys & {"api_url"}
