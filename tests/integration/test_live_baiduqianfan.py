@@ -107,7 +107,8 @@ async def _run(env: Mapping[str, str], client_factory: Callable[[], httpx.AsyncC
             client.event_hooks["response"].append(evidence.response)
             adapters, options = direct_adapters(config, client)
             adapter = adapters.require_web()
-            assert isinstance(adapter, BaiduQianfanAdapter)
+            if not isinstance(adapter, BaiduQianfanAdapter):
+                raise TypeError("Expected the Baidu Qianfan adapter")
             with _collect_evidence(evidence):
                 # Retry-After can exceed the local backoff limit.
                 async with asyncio.timeout(_BUDGET_SECONDS):
