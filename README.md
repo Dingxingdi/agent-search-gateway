@@ -19,10 +19,10 @@ Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/
 
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.1.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.1.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.2.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.2.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-11.1.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-11.1.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-11.1.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-11.1.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-11.2.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-11.2.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-11.2.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-11.2.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
@@ -1417,7 +1417,7 @@ api_url = "https://api.openalex.org"
 
 [providers.dblp]
 academic.enabled = true
-academic.extra_body.app = "agent-search-gateway_11.1.0"
+academic.extra_body.app = "agent-search-gateway_11.2.0"
 # academic.extra_body.h = 10
 
 [[providers.dblp.credentials]]
