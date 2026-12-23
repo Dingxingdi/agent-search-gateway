@@ -435,18 +435,29 @@ Apify can charge for converting a target error page or for running an Actor agai
 
 #### DeepSeek Search and Fetch
 
-In `[providers.deepseek]`, set `web.enabled`, `fetch.enabled`, or both to `true`. Both are false in the example. Each credential uses `api_url = "https://api.deepseek.com"` and an `api_key_env` environment reference (example: `DEEPSEEK_API_KEY`). Supply the configured environment variable to the daemon and restart it. Existing user configurations are not rewritten automatically.
+The [example](config.example.toml) uses native DeepSeek with both operations disabled. Each `[[providers.deepseek.credentials]]` member selects a route with two settings.
 
-Use the base URL without an operation suffix: the adapter appends `/v1/tools/search` or `/v1/tools/fetch`, preserving any configured path prefix and handling the boundary slash. Both POST requests use the same member's Bearer credential. The usual `credential_strategy` and `use_proxy` settings apply.
+| Route | `api_url` | `api_key_env` |
+|---|---|---|
+| Native (default) | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` |
+| Vercel AI Gateway (trial) | `https://ai-gateway.vercel.sh` | `AI_GATEWAY_API_KEY` |
+
+> **Use Vercel only for trials with public, non-sensitive data.** Vercel and its model providers may receive prompts, queries, URLs and tool output. NVIDIA logs inputs and outputs on fallback. Keep production and business-critical workloads off this route. Tools and model tokens can incur [separate charges](docs/provider-rate-limits.md#vercel-ai-gateway-trial).
+
+1. Upgrade the gateway before switching. To try Vercel, replace both settings in the existing member. Keep only one pair of values. A Vercel-only member needs no native DeepSeek key.
+2. In `[providers.deepseek]`, set `web.enabled`, `fetch.enabled`, or both to `true`. Keep [Fetch post-processing](#fetch-llm-configuration-migration) configured separately.
+3. Set the chosen environment variable for the daemon. Run `agent-search-gateway stop` and `agent-search-gateway start` to reload. To switch back, restore both native values, supply the native key and restart again.
 
 ```bash
-agent-search-gateway search --keywords "example" --providers '{"deepseek":[{"interface":"web"}]}'
+agent-search-gateway search --keywords example --providers '{"deepseek":[{"interface":"web"}]}'
 agent-search-gateway fetch https://example.org/
 ```
 
-DeepSeek Search accepts 1–128 characters after outer whitespace trimming. By default it sends only the query. The returned `summary` (or fallback snippet) is metadata, not a page body. Search does not explicitly request content; any actual returned body follows the existing deferred cache pipeline. Fetch uses enabled Fetch providers and `fetch.order`, not `--providers`; enable Fetch only for DeepSeek to isolate it. DeepSeek Fetch accepts normalized URLs of at most 8192 characters without userinfo. Its Markdown candidate still goes through the normal Judge and Safety stages, and the response adds no URL identity guarantee. Both response-body previews are suppressed; failures use fixed safe messages and existing diagnostics.
+Search accepts 1–128 characters after trimming. The `summary` or fallback snippet supplies metadata. Search never starts Fetch. Fetch follows `fetch.order` across enabled providers. Enable Fetch only for DeepSeek to isolate it. DeepSeek accepts normalized URLs of at most 8192 characters without userinfo. Markdown candidates still pass through Judge and Safety.
 
-The example applies a 25-requests-per-second window to Search, Fetch and retries using the same key. A custom LLM configured with that key shares the quota and must set the same limits. See [DeepSeek rate limits and billing](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and billing, and the [public interface](docs/public-interface.md#deepseek-search-and-fetch) for the request and response contracts.
+Native members append `/v1/tools/search` or `/v1/tools/fetch` to the base URL, preserving path prefixes. Use the exact HTTPS origin above for Vercel. Both routes retain `credential_strategy`, `use_proxy` and the [shared per-key limits](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing).
+
+For [Vercel diagnostics](docs/public-interface.md#deepseek-search-and-fetch), start the daemon with `agent-search-gateway start --debug`. A `vercel_model_failed` warning can accompany a successful fallback. Check `vercel_tool_failed` for unusable tool results.
 
 #### alphaXiv paper search and Fetch
 

@@ -20,6 +20,7 @@ from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..response import ResponseContext
 from ..search_inputs import BoundSearch, SearchInputs, distinct_goal, prefer_terms
+from . import _deepseek_vercel
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
@@ -152,6 +153,7 @@ class DeepSeekAdapter:
     ) -> None:
         self.name = name
         self._api_url = configured_string(api_url, "api_url")
+        self._use_vercel = _deepseek_vercel.uses_gateway(self._api_url)
         self._secret = secret
         self._http = http_executor
 
@@ -170,17 +172,32 @@ class DeepSeekAdapter:
         core = {"query": query}
         if options.goal is not None:
             core["ori_question"] = options.goal
-        payload = await self._http.request_json(
-            "POST",
-            endpoint(self._api_url, "/v1/tools/search"),
-            stage="search",
-            headers=self._headers,
-            json_body=compose_parameters(core, options.values),
-            private_options=options.private,
-            response_diagnostics=lambda response: _search_response_diagnostics(response, self.name),
-            preview_bodies=False,
-        )
-        with parser_diagnostics(private_options=options.private):
+        parameters = compose_parameters(core, options.values)
+        payload: object
+        if self._use_vercel:
+            payload = await _deepseek_vercel.request_tool(
+                self._http,
+                provider=self.name,
+                member_key=self._secret,
+                stage="search",
+                parameters=parameters,
+            )
+            diagnostics = _deepseek_vercel.payload_guard(provider=self.name, stage="search")
+        else:
+            payload = await self._http.request_json(
+                "POST",
+                endpoint(self._api_url, "/v1/tools/search"),
+                stage="search",
+                headers=self._headers,
+                json_body=parameters,
+                private_options=options.private,
+                response_diagnostics=lambda response: _search_response_diagnostics(
+                    response, self.name
+                ),
+                preview_bodies=False,
+            )
+            diagnostics = parser_diagnostics(private_options=options.private)
+        with diagnostics:
             results = _search_results(payload, self.name)
         hits: list[KeywordSearchHit] = []
         counts = CandidateCounts(len(results))
@@ -233,19 +250,32 @@ class DeepSeekAdapter:
             raise failure(self.name, "fetch", "URL must contain at most 8192 characters")
         if "@" in urlsplit(target).netloc:
             raise failure(self.name, "fetch", "URL must not contain userinfo")
-        payload = await self._http.request_json(
-            "POST",
-            endpoint(self._api_url, "/v1/tools/fetch"),
-            stage="fetch",
-            headers=self._headers,
-            json_body=compose_parameters({"url": target}, options.values),
-            private_options=options.private,
-            response_diagnostics=lambda response: _fetch_response_diagnostics(
-                response, self._parse_fetch
-            ),
-            preview_bodies=False,
-        )
-        with parser_diagnostics(private_options=options.private):
+        parameters = compose_parameters({"url": target}, options.values)
+        payload: object
+        if self._use_vercel:
+            payload = await _deepseek_vercel.request_tool(
+                self._http,
+                provider=self.name,
+                member_key=self._secret,
+                stage="fetch",
+                parameters=parameters,
+            )
+            diagnostics = _deepseek_vercel.payload_guard(provider=self.name, stage="fetch")
+        else:
+            payload = await self._http.request_json(
+                "POST",
+                endpoint(self._api_url, "/v1/tools/fetch"),
+                stage="fetch",
+                headers=self._headers,
+                json_body=parameters,
+                private_options=options.private,
+                response_diagnostics=lambda response: _fetch_response_diagnostics(
+                    response, self._parse_fetch
+                ),
+                preview_bodies=False,
+            )
+            diagnostics = parser_diagnostics(private_options=options.private)
+        with diagnostics:
             return parse_fetch_with_diagnostics(payload, self._parse_fetch)
 
     def _parse_fetch(self, payload: object) -> URLFetchCandidate:

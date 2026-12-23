@@ -460,6 +460,14 @@ fetch.enabled = false
 # web.extra_body.count = 5
 
 [[providers.deepseek.credentials]]
+# To try Vercel AI Gateway, replace the existing api_url and api_key_env lines below
+# with these two lines. Uncommenting both sets would create duplicate keys.
+# api_url = "https://ai-gateway.vercel.sh"
+# api_key_env = "AI_GATEWAY_API_KEY"
+# Tools and models are billed separately. NVIDIA logs inputs and outputs on fallback.
+# Use only public, non-sensitive data for trials. Never use this route for production
+# or business-critical workloads.
+#
 # Share this window across Search, Fetch and retries using this key, including a custom LLM
 # configured with the same key. Upstream account limits also apply.
 rate_limits = [{ requests = 25, period_seconds = 1 }]
