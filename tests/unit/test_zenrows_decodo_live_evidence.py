@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -498,7 +499,7 @@ async def test_decodo_deep_envelope_evidence_rejects_broken_adapter(
     assert report["category"] == "scrape_schema"
     assert report["cli_success"] is True and report["accepted"] == 0
     assert report["cleanup"] is True
-    assert report["attempts"][0]["body_digest"] is None
+    assert "body_digest" not in report["attempts"][0]
 
 
 @pytest.mark.parametrize("sign", ["", "-"], ids=["positive", "negative"])
@@ -659,8 +660,7 @@ async def test_decodo_long_integer_evidence_rejects_broken_adapter(
     report = json.loads(capsys.readouterr().out)
     assert report["category"] == category
     assert report["cli_success"] is True and report["accepted"] == 0 and report["cleanup"]
-    if category != "fetch_content_mismatch":
-        assert report["attempts"][0]["body_digest"] is None
+    assert "body_digest" not in report["attempts"][0]
 
 
 @pytest.mark.parametrize("body", _SCRAPE_BODIES)
@@ -825,6 +825,66 @@ async def test_first_usable_duplicate_owns_abstract(provider: str, tmp_path: Pat
     assert _verified_output(probe, paths, runtime, True, stdout) == ("admission_mismatch", 0)
 
 
+async def test_decodo_observer_rejects_description_only_output(tmp_path: Path) -> None:
+    row = {**_row("decodo", snippet="One"), "outline": ["One", "Two"]}
+    probe = await _observed("decodo", "search", httpx.Response(200, json=_payload("decodo", [row])))
+    paths = _paths(tmp_path)
+    runtime, stdout = _metadata(paths, [(_TARGET, "One")])
+    assert _verified_output(probe, paths, runtime, True, stdout) == ("admission_mismatch", 0)
+    runtime, stdout = _metadata(paths, [(_TARGET, "One Two")])
+    assert _verified_output(probe, paths, runtime, True, stdout) == ("verified", 1)
+
+
+async def test_decodo_observer_selects_each_response_independently(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    probe = _Probe("decodo", "search")
+    await probe.request(_request("decodo", "search"), _SECRET)
+    row = {**_row("decodo", snippet=" Legacy "), "outline": [" A ", "B", "A", "a"]}
+    for variant, expected, wrong in (
+        ("search_results", "A B a", "Legacy"),
+        ("organic", "Legacy", "A B a"),
+        ("search_results", "A B a", "A B"),
+    ):
+        await probe.response(httpx.Response(200, json={"status": "done", variant: [row]}))
+        assert probe.attempts[0].variant == variant
+        runtime, stdout = _metadata(paths, [(_TARGET, wrong)])
+        assert _verified_output(probe, paths, runtime, True, stdout) == ("admission_mismatch", 0)
+        runtime, stdout = _metadata(paths, [(_TARGET, expected)])
+        assert _verified_output(probe, paths, runtime, True, stdout) == ("verified", 1)
+
+    for preferred, outcome in (([], "empty_results"), (None, "search_schema")):
+        payload = {"status": "done", "search_results": preferred, "organic": [row]}
+        await probe.response(httpx.Response(200, json=payload))
+        assert probe.attempts[0].variant == "search_results"
+        assert probe.upstream_outcome() == outcome and not probe.search_pairs
+
+
+async def test_decodo_observer_filters_outline_before_row_admission(tmp_path: Path) -> None:
+    source = [
+        {**_row("decodo", title=5), "outline": ["Invalid title"]},
+        {**_row("decodo", snippet={}), "outline": ["", None]},
+        {**_row("decodo", snippet={}), "outline": ["\ud800", " A  B ", {}, 7, ["X"], "C"]},
+        {**_row("decodo", url=" https://EXAMPLE.org "), "outline": ["Duplicate"]},
+        {**_row("decodo", "https://two.test", snippet=" Fallback "), "outline": [" ", 7]},
+        {**_row("decodo", "https://three.test", " T ", None), "outline": []},
+        {**_row("decodo", "https://four.test", snippet="Description"), "outline": "Ignore"},
+    ]
+    # JSON escapes preserve unencodable strings for the observer.
+    response = httpx.Response(200, content=json.dumps(_payload("decodo", source)))
+    probe = await _observed("decodo", "search", response)
+    paths = _paths(tmp_path)
+    runtime, stdout = _metadata(
+        paths,
+        [
+            (_TARGET, "A  B C"),
+            ("https://two.test", "Fallback"),
+            ("https://three.test", "T"),
+            ("https://four.test", "Description"),
+        ],
+    )
+    assert _verified_output(probe, paths, runtime, True, stdout) == ("verified", 4)
+
+
 async def test_decodo_provenance_uses_preferred_array(tmp_path: Path) -> None:
     payload = {
         "status": "done",
@@ -933,7 +993,8 @@ async def test_decodo_envelope_private_workflow_persists_only_inner_markdown(
     assert attempt["shape"] == "scrape_markdown"
     assert attempt["received"] == 1 and attempt["vendor_status"] == 200
     assert attempt["body_chars"] == len(body)
-    assert attempt["body_digest"] == hashlib.sha256(body.encode()).hexdigest()
+    assert "body_digest" not in attempt
+    _assert_decodo_report(report, 1)
     assert len(built) == 1
     record = built[0].store.get(normalize_url(_TARGET))
     assert record is not None and record.status is URLStatus.READY
@@ -960,6 +1021,8 @@ async def test_missing_key_is_early_failure(
     assert clients == 0
     report = json.loads(capsys.readouterr().out)
     assert report["attempts"] == [] and report["commands"] == 0
+    if provider == "decodo":
+        _assert_decodo_report(report, 0)
 
 
 @pytest.mark.parametrize("provider", ["zenrows", "decodo"])
@@ -1212,6 +1275,184 @@ async def test_cached_fetch_blocks_command_and_transport(
     assert report["cleanup"]
 
 
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize(
+    "mutation",
+    ["method", "origin", "path", "host", "query", "duplicate", "extra", "second", "markdown"],
+)
+async def test_decodo_guard_blocks_unapproved_sends(stage: str, mutation: str) -> None:
+    probe = _Probe("decodo", stage)
+    calls = 0
+
+    async def guard(request: httpx.Request) -> None:
+        await probe.request(request, _SECRET)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200)
+
+    request = _request("decodo", stage)
+    if mutation == "method":
+        request.method = "GET"
+    elif mutation == "origin":
+        request.url = request.url.copy_with(host="unapproved.test")
+    elif mutation == "path":
+        request.url = request.url.copy_with(path="/v1/other")
+    elif mutation == "host":
+        request.headers["Host"] = "unapproved.test"
+    elif mutation == "query":
+        request.url = request.url.copy_add_param("extra", "1")
+    elif mutation != "second":
+        if mutation == "duplicate":
+            body = request.content[:-1] + b"," + request.content[1:]
+        else:
+            fields = json.loads(request.content)
+            fields["markdown" if mutation == "markdown" else "extra"] = 1
+            body = json.dumps(fields).encode()
+        request = httpx.Request("POST", request.url, content=body, headers=request.headers)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), event_hooks={"request": [guard]}
+    ) as client:
+        if mutation == "second":
+            await client.send(_request("decodo", stage))
+        with pytest.raises(
+            ValueError, match="request_count" if mutation == "second" else "request_contract"
+        ):
+            await client.send(request)
+    assert calls == (1 if mutation == "second" else 0)
+
+
+def _assert_decodo_report(report: dict[str, Any], sends: int) -> None:
+    assert report["provider"] == "decodo" and report["cleanup"]
+    assert "endpoint" not in report and "digest" not in json.dumps(report)
+    assert report["attempt_count"] == sends
+    assert date.fromisoformat(report["date"])
+
+
+@pytest.mark.parametrize(
+    ("status", "media", "retry", "expected_media", "seconds", "category"),
+    [
+        (200, "Application/JSON; private=header-marker", "3", "application/json", 3, "verified"),
+        (200, "text/plain", "NaN", "text/plain", None, "search_schema"),
+        (403, "text/html; private=header-marker", "invalid", "text/html", None, "access_or_quota"),
+        (429, "private/header-marker", "9" * 400, "other", None, "rate_limit"),
+        (429, "application/json", "60", "application/json", 60, "rate_limit"),
+    ],
+)
+async def test_decodo_evidence_is_safe(
+    status: int,
+    media: str,
+    retry: str,
+    expected_media: str,
+    seconds: int | None,
+    category: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    row = {**_row("decodo", url=_PRIVATE_URL), "outline": ["body-marker", "second-marker"]}
+    payload = _payload("decodo", [row]) if category == "verified" else {"error": "native-marker"}
+    calls = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            status,
+            headers={"Content-Type": media, "Retry-After": retry, "X-Fixture": "header-marker"},
+            json=payload,
+        )
+
+    case = _run_case(
+        "decodo",
+        "search",
+        {_KEYS["decodo"]: _SECRET},
+        _paths(tmp_path),
+        transport=httpx.MockTransport(respond),
+    )
+    if category == "verified":
+        report = await case
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == report
+        error = ""
+    else:
+        with pytest.raises(pytest.fail.Exception, match=category) as failure:
+            await case
+        error = str(failure.value)
+        captured = capsys.readouterr()
+        report = json.loads(captured.out)
+    public = captured.out + captured.err + caplog.text + error
+    for marker in (
+        _SECRET,
+        _QUERY,
+        _PRIVATE_URL,
+        _BASE["decodo"],
+        "body-marker",
+        "second-marker",
+        "native-marker",
+        "header-marker",
+        "body_digest",
+        "endpoint",
+    ):
+        assert marker not in public
+    assert calls == 1 and report["category"] == category
+    _assert_decodo_report(report, calls)
+    (attempt,) = report["attempts"]
+    assert attempt["status"] == status and attempt["media_type"] == expected_media
+    assert attempt["retry_after_seconds"] == seconds
+
+
+@pytest.mark.parametrize("broken", [False, True])
+async def test_decodo_fetch_keeps_content_private(
+    broken: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    body = "fetch-body-marker"
+    calls = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if broken:
+            raise httpx.ReadError("transport-marker " + _PRIVATE_URL)
+        return httpx.Response(200, json=_scrape(body, task_id="task-marker"))
+
+    case = _run_case(
+        "decodo",
+        "fetch",
+        {_KEYS["decodo"]: _SECRET},
+        _paths(tmp_path),
+        transport=httpx.MockTransport(respond),
+    )
+    if broken:
+        with pytest.raises(pytest.fail.Exception, match="no_http_response") as failure:
+            await case
+        error = str(failure.value)
+    else:
+        assert (await case)["category"] == "verified"
+        error = ""
+    captured = capsys.readouterr()
+    _assert_decodo_report(json.loads(captured.out), 1)
+    public = captured.out + captured.err + caplog.text + error
+    assert calls == 1
+    for marker in (
+        _SECRET,
+        _PRIVATE_URL,
+        _BASE["decodo"],
+        _TARGET,
+        body,
+        hashlib.sha256(body.encode()).hexdigest(),
+        "task-marker",
+        "transport-marker",
+    ):
+        assert marker not in public
+
+
 async def test_guard_rejects_before_transport(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1387,6 +1628,7 @@ async def test_request_deadline_cancels_only_owned_workflows(
         await other
     report = json.loads(capsys.readouterr().out)
     assert report["cleanup"] and len(report["attempts"]) == 1
+    _assert_decodo_report(report, 1)
 
 
 async def test_slow_workflow_unwind_records_deadline_before_joining_cleanup(
@@ -1661,6 +1903,7 @@ async def test_external_cancellation_propagates_and_releases_owned_resources(
     assert not [pending for pending in asyncio.all_tasks() - before if not pending.done()]
     report = json.loads(capsys.readouterr().out)
     assert report["category"] == "cancelled" and report["cleanup"]
+    _assert_decodo_report(report, 1)
 
 
 @pytest.mark.parametrize(("provider", "stage"), _CASES)

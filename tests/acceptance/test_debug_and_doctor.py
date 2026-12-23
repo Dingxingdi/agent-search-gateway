@@ -453,7 +453,7 @@ async def _close_diagnostic_listener(
     ("entry_type", "expected_code", "expected_output"),
     [
         ("missing", 1, "[info] daemon not running\n"),
-        ("live", 0, "[ok] daemon running\n"),
+        ("live", 0, "[ok] daemon running\n[info] provider list unavailable\n"),
         ("stale", 1, "[fail] daemon socket is stale or refusing connections: {path}\n"),
         ("regular", 1, "[fail] daemon socket path is not a Unix socket: {path}\n"),
         ("directory", 1, "[fail] daemon socket path is not a Unix socket: {path}\n"),
@@ -498,7 +498,9 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         try:
             if server is None or not server.is_serving():
                 return
-            received.append(await reader.read())
+            received.append(await reader.readline())
+            writer.write(b'{"ok":false,"error":"bad_request","message":"private"}\n')
+            await writer.drain()
         finally:
             writer.close()
             await writer.wait_closed()
@@ -572,7 +574,7 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         if entry_type == "live":
             await asyncio.wait_for(disconnected.wait(), timeout=1.0)
             assert connections == 1
-            assert received == [b""]
+            assert received == [b'{"type":"status"}\n']
         else:
             assert connections == 0
             assert received == []
@@ -665,7 +667,9 @@ async def test_status_is_independent_of_invalid_configuration(
         try:
             if server is None or not server.is_serving():
                 return
-            received.append(await reader.read())
+            received.append(await reader.readline())
+            writer.write(b'{"ok":false,"error":"daemon_shutting_down","message":"private"}\n')
+            await writer.drain()
         finally:
             writer.close()
             await writer.wait_closed()
@@ -728,12 +732,12 @@ async def test_status_is_independent_of_invalid_configuration(
 
         assert (status_code, status_stdout.getvalue(), status_stderr.getvalue()) == (
             0,
-            "[ok] daemon running\n",
+            "[ok] daemon running\n[info] provider list unavailable\n",
             "",
         )
         await asyncio.wait_for(disconnected.wait(), timeout=1.0)
         assert connections == 1
-        assert received == [b""]
+        assert received == [b'{"type":"status"}\n']
         assert server.is_serving()
         assert {
             path: _entry_identity(path) for path in paths.socket_file.parent.rglob("*")
@@ -793,7 +797,9 @@ async def test_status_is_independent_of_open_websearch_health_failure(
         try:
             if server is None or not server.is_serving():
                 return
-            received.append(await reader.read())
+            received.append(await reader.readline())
+            writer.write(b"invalid-private\n")
+            await writer.drain()
         finally:
             writer.close()
             await writer.wait_closed()
@@ -866,12 +872,12 @@ async def test_status_is_independent_of_open_websearch_health_failure(
 
         assert (status_code, status_stdout.getvalue(), status_stderr.getvalue()) == (
             0,
-            "[ok] daemon running\n",
+            "[ok] daemon running\n[info] provider list unavailable\n",
             "",
         )
         await asyncio.wait_for(disconnected.wait(), timeout=1.0)
         assert connections == 1
-        assert received == [b""]
+        assert received == [b'{"type":"status"}\n']
         assert len(requests) == 1
         assert server.is_serving()
         assert {

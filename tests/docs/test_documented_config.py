@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
+import agent_search_gateway
 from agent_search_gateway.cli import _request_from_args, build_parser
 from agent_search_gateway.config import (
     ResolvedConfig,
@@ -43,7 +44,7 @@ from tests.support.provider_option_examples import (
     check_example_request,
     run_search_example,
 )
-from tests.support.template_config import assert_fresh_template
+from tests.support.template_config import anonymous_dblp_rates, assert_fresh_template
 from tests.support.template_config import stub_environment as _stub_environment
 
 _ROOT = Path(__file__).parents[2]
@@ -86,6 +87,62 @@ def test_stub_environment_distinguishes_keys_and_contacts_by_field() -> None:
     )
     assert env[first] != env[second]
     assert env["CONTACT"] == "docs@example.test"
+
+
+def test_dblp_template_identifies_this_package() -> None:
+    raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    dblp = raw.get("providers", {}).get("dblp", {})
+    academic = dblp.get("academic", {})
+    assert academic.get("extra_body") == {
+        "app": "agent-search-gateway_" + agent_search_gateway.__version__
+    }
+    assert academic.get("enabled") is True
+    members = dblp.get("credentials", [])
+    assert len(members) == 1
+    assert members[0].get("api_url") == "https://api.dblp.org/v1/search/publ/api"
+
+
+@pytest.mark.parametrize("suffix", ["rc1", "a2"])
+def test_dblp_template_guard_requires_prerelease_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
+    current = "agent-search-gateway_" + agent_search_gateway.__version__
+    base = "agent-search-gateway_12.0.0"
+    monkeypatch.setattr(agent_search_gateway, "__version__", "12.0.0" + suffix)
+    copy = tmp_path / "config.toml"
+    copy.write_text(source.replace(current, base), encoding="utf-8")
+    with pytest.raises(AssertionError):
+        assert_fresh_template(copy)
+    copy.write_text(source.replace(current, base + suffix), encoding="utf-8")
+    assert_fresh_template(copy)
+
+
+@pytest.mark.parametrize("mutation", ["stale", "credential", "extra"])
+def test_dblp_template_guard_rejects_drift(tmp_path: Path, mutation: str) -> None:
+    source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
+    version = agent_search_gateway.__version__
+    line = f'academic.extra_body.app = "agent-search-gateway_{version}"'
+    assert source.count(line) == 1
+    copy = tmp_path / "config.toml"
+    if mutation == "credential":
+        header = "[[providers.dblp.credentials]]"
+        source = source.replace(line, "").replace(header, header + "\n" + line)
+    elif mutation == "extra":
+        source = source.replace(line, line + "\nacademic.extra_body.h = 9")
+    else:
+        source = source.replace(line, line.replace(version, "1.0.0"))
+        raw = tomllib.loads(source)
+        resolve_config(
+            raw,
+            build_default_registry(),
+            _stub_environment(raw),
+            academic_registry=build_default_academic_registry(),
+            oa_resolver_registry=build_default_oa_resolver_registry(),
+        )
+    copy.write_text(source, encoding="utf-8")
+    with pytest.raises(AssertionError):
+        assert_fresh_template(copy)
 
 
 def test_template_has_only_required_native_settings() -> None:
@@ -220,6 +277,8 @@ async def test_uncommented_option_reaches_only_its_operation(
     fields.update(delta)
     # Include all credential tables and sibling operations, distinguishing false from zero.
     assert json.dumps(raw, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    if key == ("academic", "dblp", "search"):
+        delta = {"app": "agent-search-gateway_" + agent_search_gateway.__version__, **delta}
     await check_example_request(tmp_path, raw, key, delta)
 
 
@@ -563,7 +622,8 @@ def test_documented_rate_reference_covers_registered_non_providers() -> None:
             "valyu": "2026-11-29",
             "apify": "2026-12-08",
             "zenrows": "2026-12-10",
-            "decodo": "2026-12-10",
+            "decodo": "2026-12-23",
+            "dblp": "2026-12-23",
             "deepseek": "2026-12-13",
             "alphaxiv": "2026-12-19",
             "epochal": "2026-12-19",
@@ -628,6 +688,19 @@ def test_native_option_review_covers_registered_operations() -> None:
         assert f"https://docs.epochal.com/docs/{operation.lower()}" in row
         assert "https://docs.epochal.com/docs/get-started/pricing" in row
         assert "2026-12-19" in row
+
+    dblp = rows["Academic", "dblp", "Search"]
+    assert "`GET /v1/search/publ/api`" in dblp and "`app`" in dblp
+    assert "https://blog.dblp.org/2026/12/16/" in dblp and "2026-12-23" in dblp
+    for operation, fields, page in (
+        ("Search", ("`limit`", "1–20", "updated", "legacy"), "search"),
+        ("Fetch", ("`main_content`", "real-time", "off"), "scrape"),
+    ):
+        row = rows["Web", "decodo", operation]
+        assert all(term in row for term in fields)
+        assert f"https://help.decodo.com/docs/web-data-api-{page}-parameters)" in row
+        assert "https://help.decodo.com/docs/web-data-api-billing)" in row
+        assert "2026-12-23" in row
 
     # Keep warnings tied to the affected operation without pinning vendor prices.
     for name in ("nimble", "parallel"):
@@ -714,6 +787,7 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
         "brightdata": [(1000, 60)],
         "core": [(1, 10)],
         "crossref": [(1, 1)],
+        "dblp": [(20, 10), (120, 60)],
         "decodo": [(10, 1)],
         "deepseek": [(25, 1)],
         "doubao": [(10, 1)],
@@ -732,7 +806,7 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
         "youcom": [(10, 1)],
         "yuanbao": [(5, 1)],
     }
-    intervals = {"arxiv": 3, "dblp": 2, "openalex": 0.5}
+    intervals = {"arxiv": 3, "dblp": 0.5, "openalex": 0.5}
     capacities = {
         "arxiv": 1,
         "crossref": 1,
@@ -2115,8 +2189,69 @@ def test_zenrows_decodo_usage_documents_opt_in_and_manual_migration(
         "restart",
         "Basic",
         "Web Data API",
+        "Bearer",
+        "search_results",
+        "organic",
+        "First. Second.",
+        "`First.`",
+        "web.extra_body.limit",
+        "fetch.extra_body.main_content",
+        "2026-12-23",
     ):
         assert token in section, (relative_path, token)
+
+
+@pytest.mark.parametrize("relative_path", ["README.md", "docs/public-interface.md"])
+def test_dblp_migration_and_disable_guidance(relative_path: str) -> None:
+    document = (_ROOT / relative_path).read_text(encoding="utf-8")
+    section = document.partition("### Migrating dblp to v1\n")[2].split("\n##", 1)[0]
+    for token in (
+        "https://api.dblp.org/v1/search/publ/api",
+        "existing",
+        "academic.extra_body.app",
+        "min_interval_seconds",
+        "rate_limits",
+        "anonymous",
+        "academic.enabled = false",
+        "restart",
+        "2026-12-23",
+    ):
+        assert token in section, (relative_path, token)
+
+
+def test_readme_dblp_policies_match_template() -> None:
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## Academic paper search\n", 1)[1].split("\n## ", 1)[0]
+    blocks = re.findall(r"^```toml\n(.*?)^```", section, re.S | re.M)
+    [anonymous, identified] = [
+        tomllib.loads(block)["providers"]["dblp"] for block in blocks if "[providers.dblp]" in block
+    ]
+    source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
+    assert identified == tomllib.loads(source)["providers"]["dblp"]
+    assert anonymous["academic"] == {"enabled": True}
+    [credential] = anonymous["credentials"]
+    assert credential == {
+        "api_url": identified["credentials"][0]["api_url"],
+        **anonymous_dblp_rates(source),
+    }
+
+
+def test_dblp_decodo_live_commands_select_only_requested_cases() -> None:
+    guide = (_ROOT / "tests/integration/README.md").read_text(encoding="utf-8")
+    section = guide.partition("## dblp and Decodo\n")[2].split("\n## ", 1)[0]
+    blocks = re.findall(r"^```bash\n(.*?)^```", section, re.S | re.M)
+    collect, dblp, decodo = [shlex.split(block.replace("\\\n", " ")) for block in blocks]
+    nodes = [
+        "tests/integration/test_live_dblp.py",
+        "tests/integration/test_live_zenrows_decodo.py::test_live_search[decodo]",
+        "tests/integration/test_live_zenrows_decodo.py::test_live_fetch[decodo]",
+    ]
+    assert collect[0] == "WEB_SEARCH_RUN_INTEGRATION=0"
+    assert collect[collect.index("--collect-only") + 1 :] == nodes
+    for command, selected in ((dblp, nodes[:1]), (decodo, nodes[1:])):
+        assert command[0] == "WEB_SEARCH_RUN_INTEGRATION=1"
+        assert [arg for arg in command if arg.startswith("-r")] == ["-rPs"]
+        assert command[command.index("-rPs") + 1 :] == selected
 
 
 def test_readme_documents_new_web_provider_configuration_contracts() -> None:

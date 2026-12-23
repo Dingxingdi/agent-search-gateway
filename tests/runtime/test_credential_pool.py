@@ -6,7 +6,13 @@ import pytest
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.errors import (
+    ConfigFailure,
+    ErrorCode,
+    ExecutionFailure,
+    InputFailure,
+    ProtocolFailure,
+)
 from agent_search_gateway.observability import CredentialIdentity, credential_context, log_event
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from tests.support.controlled import ControlledProvider, ManualClock
@@ -495,9 +501,19 @@ async def test_terminal_execution_failure_tries_each_member_once(exhaust: bool) 
     assert all(gate.in_use == 0 for gate in gates)
 
 
-async def test_waits_for_unattempted_ready_member() -> None:
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "synthetic failure"),
+        ProtocolFailure(ErrorCode.PROTOCOL_ERROR, "malformed response"),
+    ],
+)
+async def test_waits_for_unattempted_ready_member(failure: ExecutionFailure) -> None:
+    first_gate = CapacityGate(1)
     gate = CapacityGate(1)
-    pool = CredentialPool("web", "example", [CredentialMember("A"), CredentialMember("B", gate)])
+    pool = CredentialPool(
+        "web", "example", [CredentialMember("A", first_gate), CredentialMember("B", gate)]
+    )
     failed = asyncio.Event()
     calls: list[str] = []
 
@@ -505,7 +521,8 @@ async def test_waits_for_unattempted_ready_member() -> None:
         calls.append(label)
         if label == "A":
             failed.set()
-            raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "synthetic failure")
+            raise failure
+        assert first_gate.in_use == 0
         return label
 
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
@@ -514,7 +531,7 @@ async def test_waits_for_unattempted_ready_member() -> None:
             await failed.wait()
             assert not task.done()
         assert await task == "B"
-    assert gate.in_use == 0
+    assert first_gate.in_use == gate.in_use == 0
     assert calls == ["A", "B"]
 
 

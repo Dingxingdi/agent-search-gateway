@@ -9,6 +9,7 @@ from agent_search_gateway.models import (
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
+    StatusRequest,
     SuccessResponse,
     URLFetchRequest,
 )
@@ -75,6 +76,62 @@ def test_fetch_requires_nullable_focus_and_preserves_options() -> None:
     assert "options=" not in repr(request)
     assert decode_request_frame(focused) == request
     assert encode_request(request) == focused
+
+
+def test_status_round_trips_one_exact_control_frame() -> None:
+    frame = b'{"type":"status"}\n'
+    decoder = NDJSONDecoder()
+    assert decoder.feed(frame[:8]) == []
+    (request,) = decoder.feed(frame[8:])
+    assert isinstance(request, StatusRequest)
+    assert encode_request(request) == frame
+
+
+def test_status_request_is_an_empty_frozen_dataclass() -> None:
+    request = StatusRequest()
+    assert vars(StatusRequest)["__dataclass_params__"].frozen
+    assert StatusRequest.__slots__ == ()
+    assert not hasattr(request, "__dict__")
+
+
+@pytest.mark.parametrize("extra", [b'"extra":true', b'"extra":null'], ids=["true", "null"])
+def test_status_rejects_extra_fields(extra: bytes) -> None:
+    frame = b'{"type":"status",' + extra + b"}"
+    assert NDJSONDecoder().feed(frame + b'\n{"type":"status"}\n') == [
+        ErrorResponse(ErrorCode.BAD_REQUEST, "Request fields do not match schema"),
+        StatusRequest(),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("frame", "message"),
+    [
+        (rb'{"type":"status","ty\u0070e":"shutdown"}', "Request must be valid UTF-8 JSON"),
+        (b'{"type":null}', "Request type must be a string"),
+        (b'{"type":"statuz"}', "Unknown request type"),
+        (b'{"type":"status","extra":"\xff"}', "Request must be valid UTF-8 JSON"),
+        (rb'{"type":"status","extra":"\ud800"}', "Request must be valid UTF-8 JSON"),
+    ],
+    ids=["duplicate", "non-string-type", "unknown-type", "utf8", "surrogate"],
+)
+def test_invalid_status_frames_do_not_consume_the_next_frame(frame: bytes, message: str) -> None:
+    assert NDJSONDecoder().feed(frame + b'\n{"type":"status"}\n') == [
+        ErrorResponse(ErrorCode.BAD_REQUEST, message),
+        StatusRequest(),
+    ]
+
+
+def test_status_frame_accepts_limit_and_resumes_after_one_extra_byte() -> None:
+    frame = b'{"type":"status"}\n'
+    padded = frame[:-1].ljust(1 << 20, b" ")
+    decoder = NDJSONDecoder()
+    assert decoder.feed(padded) == []
+    assert decoder.feed(b"\n") == [StatusRequest()]
+    assert decoder.feed(padded) == []
+    assert decoder.feed(b" ") == [
+        ErrorResponse(ErrorCode.BAD_REQUEST, "Request frame is too large")
+    ]
+    assert decoder.feed(b"\n" + frame) == [StatusRequest()]
 
 
 def test_missing_inputs_return_empty_query() -> None:

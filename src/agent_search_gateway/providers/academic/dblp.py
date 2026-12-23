@@ -28,7 +28,7 @@ from .common import (
     reject_item,
 )
 
-_DEFAULT_API_URL = "https://dblp.org/search/publ/api"
+_DEFAULT_API_URL = "https://api.dblp.org/v1/search/publ/api"
 
 
 def _xml_decode_failure() -> ProtocolFailure:

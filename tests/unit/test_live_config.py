@@ -6,10 +6,12 @@ from pathlib import Path
 import httpx
 import pytest
 
+import agent_search_gateway
 from agent_search_gateway.config import load_toml, resolve_retry_policy
 from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.providers.contracts import KeywordSearchProvider
 from tests.integration import test_live_brightdata as brightdata
+from tests.integration import test_live_dblp as dblp
 from tests.integration import test_live_rate_limits_and_inputs as academic
 from tests.integration import test_live_zenrows_decodo as zenrows
 from tests.integration.test_live_deepseek import _Rejected
@@ -42,6 +44,36 @@ def test_uses_worktree_template_and_only_the_selected_member(
     assert member.rate_policy.windows[0].period_seconds == 9
     assert config.retry == resolve_retry_policy(load_toml(path))
     assert path.read_text(encoding="utf-8") == changed
+
+
+def test_anonymous_dblp_probe_removes_only_the_template_app() -> None:
+    source = live.TEMPLATE.read_bytes()
+    template = live.provider_template("dblp")
+    before = dblp._resolved(identified=True)
+    anonymous = dblp._resolved(identified=False)
+    after = dblp._resolved(identified=True)
+    assert live.provider_template("dblp") == template
+    assert live.TEMPLATE.read_bytes() == source
+    for config in (before, anonymous, after):
+        provider, post = config.providers
+        assert provider.name == "dblp" and set(provider.interfaces) == {"academic"}
+        assert not post.interfaces and not config.fetch_order
+        assert config.retry.max_attempts == 1
+        assert config.retry.request_timeout_seconds == 15
+        (member,) = provider.credentials
+        assert member.options["api_url"] == "https://api.dblp.org/v1/search/publ/api"
+        body = provider.interfaces["academic"].extra_body
+        policy = member.rate_policy
+        windows = [(w.requests, w.period_seconds) for w in policy.windows]
+        if config is anonymous:
+            assert body == {"h": 2}
+            assert policy.min_interval_seconds == 1
+            assert windows == [(10, 10), (60, 60), (600, 86400)]
+        else:
+            app = "agent-search-gateway_" + agent_search_gateway.__version__
+            assert body == {"app": app, "h": 2}
+            assert policy.min_interval_seconds == 0.5
+            assert windows == [(20, 10), (120, 60)]
 
 
 def test_one_probe_cannot_modify_the_next() -> None:

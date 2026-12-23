@@ -19,7 +19,7 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.rate_limit import make_rate_gate
@@ -31,6 +31,48 @@ from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.alphaxiv import AlphaXivRecorder, read_call
 from tests.support.controlled import ManualClock
+from tests.support.template_config import resolve_dblp_template
+from tests.support.unified_quotas import QuotaClock
+
+
+@pytest.mark.parametrize(("anonymous", "interval"), [(False, 0.5), (True, 1.0)])
+@pytest.mark.parametrize("override", [{"app": "alternate"}, {"h": 5}])
+async def test_dblp_overrides_share_credential_timing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    anonymous: bool,
+    interval: float,
+    override: dict[str, object],
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    sent: list[tuple[float, httpx.QueryParams]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((clock.now, request.url.params))
+        return httpx.Response(200, text="<result><hits /></result>")
+
+    runtime = await Runtime.build(
+        resolve_dblp_template(anonymous=anonymous),
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        [provider] = [p for p in runtime.academic_search_providers if p.name == "dblp"]
+        assert isinstance(provider, PooledAcademicProvider)
+        await provider.search("first", effective_options=provider.prepare_options("search", {}))
+        options = provider.prepare_options("search", override)
+        second = asyncio.create_task(provider.search("second", effective_options=options))
+        await asyncio.wait_for(clock.wait_until_sleeping(interval), timeout=2)
+        await clock.advance_to(interval - 0.125)
+        assert len(sent) == 1 and not second.done()
+        await clock.advance_to(interval)
+        await asyncio.wait_for(second, timeout=2)
+        assert [time for time, _ in sent] == [0, interval]
+        assert ("app" in sent[0][1]) is not anonymous
+        for key, value in override.items():
+            assert sent[1][1][key] == str(value)
+    finally:
+        await runtime.aclose()
 
 
 def _provider_example() -> dict[str, object]:
@@ -273,6 +315,113 @@ async def test_runtime_instantiates_only_enabled_academic_providers_in_configure
 
     await runtime.aclose()
     assert all(client.close_calls == 1 for client in clients)
+
+
+@pytest.mark.parametrize(
+    ("api_url", "expected_url", "terms", "question", "encoded_query", "status"),
+    [
+        pytest.param(
+            None,
+            "https://api.dblp.org/v1/search/publ/api",
+            "café & graphs",
+            None,
+            b"caf%C3%A9+%26+graphs",
+            200,
+            id="default-encoded-terms",
+        ),
+        pytest.param(
+            "https://dblp.org/search/publ/api",
+            "https://dblp.org/search/publ/api",
+            "graph methods",
+            "Which graphs?",
+            b"graph+methods",
+            200,
+            id="legacy-prefers-terms",
+        ),
+        pytest.param(
+            "https://papers.example.test/prefix/search/publ/api",
+            "https://papers.example.test/prefix/search/publ/api",
+            None,
+            "Which graphs?",
+            b"Which+graphs%3F",
+            200,
+            id="custom-question-only",
+        ),
+        pytest.param(
+            "https://dblp.org/search/publ/api",
+            "https://dblp.org/search/publ/api",
+            "graphs",
+            None,
+            b"graphs",
+            403,
+            id="legacy-rejected",
+        ),
+        pytest.param(
+            "https://papers.example.test/prefix/search/publ/api",
+            "https://papers.example.test/prefix/search/publ/api",
+            "graphs",
+            None,
+            b"graphs",
+            403,
+            id="custom-rejected",
+        ),
+    ],
+)
+async def test_dblp_runtime_preserves_selected_endpoint_and_query(
+    tmp_path: Path,
+    api_url: str | None,
+    expected_url: str,
+    terms: str | None,
+    question: str | None,
+    encoded_query: bytes,
+    status: int,
+) -> None:
+    from tests.runtime.test_new_web_runtime_assembly import _config as web_config
+
+    credential = {} if api_url is None else {"api_url": api_url}
+    raw = web_config({"dblp": {"academic": {"enabled": True}, "credentials": [credential]}})
+    raw["retry"] = {"max_attempts": 2}
+    registry = build_default_registry()
+    academic_registry = build_default_academic_registry()
+    resolved = resolve_config(
+        raw, registry, {"TEST_LLM": "fixture"}, academic_registry=academic_registry
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status == 403:
+            return httpx.Response(403, text="<html><body>Access denied</body></html>")
+        return httpx.Response(200, text="<result><hits /></result>")
+
+    runtime = await Runtime.build(
+        resolved,
+        RuntimePaths.from_home(tmp_path),
+        registry=registry,
+        academic_registry=academic_registry,
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        [provider] = runtime.academic_search_providers
+        assert isinstance(provider, PooledAcademicProvider)
+        assert provider.name == "dblp"
+        binding = provider.prepare_search(
+            SearchInputs(terms, question), SearchEntry(extra_body={"h": 5})
+        )
+        assert binding is not None
+        if status == 403:
+            with pytest.raises(HttpStatusFailure) as caught:
+                await provider.search(binding.query, effective_options=binding.options)
+            assert caught.value.status_code == 403
+        else:
+            assert await provider.search(binding.query, effective_options=binding.options) == []
+        [request] = requests
+        assert request.method == "GET"
+        assert str(request.url.copy_with(query=None)) == expected_url
+        assert request.url.query == b"q=" + encoded_query + b"&format=xml&h=5"
+        assert "authorization" not in request.headers
+    finally:
+        await runtime.aclose()
 
 
 @pytest.mark.parametrize("web, academic", [(True, False), (False, True), (True, True)])

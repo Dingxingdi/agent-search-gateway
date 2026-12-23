@@ -15,6 +15,7 @@ from agent_search_gateway.models import URLStatus
 from agent_search_gateway.orchestrators.search_plan import prepare_plan
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.search_request import parse_search_request
+from tests.docs.test_installation_contract import mcp_request_examples
 from tests.support.alphaxiv import read_call
 from tests.support.unified_quotas import MIGRATION_CALLS, QuotaClock, migration_example
 from tests.support.unified_search import (
@@ -218,6 +219,99 @@ async def test_interface_matrix_matches_cli_and_mcp_for_the_same_toml(
                     "web" if kind == "web" else "paper"
                     for name, kind in {(name, kind) for name, kind, _ in expected}
                 )
+
+
+class _DiscoveryTraffic(InterfaceTraffic):
+    async def respond(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "arxiv.test":
+            self.http.append(("arxiv", "academic"))
+            query = request.url.params["search_query"]
+            assert all(term in query for term in ("graph", "molecular"))
+            return httpx.Response(200, text='<feed xmlns="http://www.w3.org/2005/Atom"/>')
+        if request.url.host == "dblp.test":
+            self.http.append(("dblp", "academic"))
+            assert "graph neural networks" in request.url.params["q"]
+            if request.url.params["q"] == "graph neural networks":
+                assert request.url.params["h"] == "5"
+            return httpx.Response(200, text="<result><hits/></result>")
+        return await super().respond(request)
+
+
+async def test_mcp_discovery_examples_reach_eligible_interfaces(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pytest.importorskip("mcp")
+    from tests.mcp._support import http_frontend
+    from tests.mcp.test_stdio import _text
+
+    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    settings, _ = migration_example()
+    for name in ("arxiv", "dblp"):
+        settings["providers"][name] = {
+            "academic": {"enabled": True},
+            "credentials": [{"api_url": f"https://{name}.test/query"}],
+        }
+    clock = QuotaClock(monkeypatch)
+    examples = mcp_request_examples()
+    both = examples["broad"]
+    terms = {"keywords": both["keywords"]}
+    question = {"question": both["question"]}
+    assert terms["keywords"] == ["graph neural networks", "molecular properties"]
+    assert question["question"] == "How do graph neural networks predict molecular properties?"
+    academic = {"providers": {"valyu": [{"interface": "academic"}]}}
+    arxiv = ("arxiv", "academic", 0)
+    dblp = ("dblp", "academic", 0)
+    all_calls = (_DEEPSEEK, *_LLM, _WEB, _PAPER, *_AGENT, arxiv, dblp)
+    extra_calls = tuple(call for call in all_calls if call != _WEB)
+    with TemporaryDirectory(dir="/tmp") as directory:
+        home = Path(directory)
+        traffic = _DiscoveryTraffic(home, clock)
+        async with (
+            asyncio.timeout(25),
+            interface_gateway(home, settings, traffic),
+            http_frontend(home) as client,
+        ):
+            for fields, expected in (
+                (both, all_calls),
+                (terms, (_DEEPSEEK, _WEB, _PAPER, arxiv, dblp)),
+                (question, (_DEEPSEEK, *_LLM, _WEB, _PAPER, *_AGENT, dblp)),
+                ({**both, **academic}, (_PAPER,)),
+                ({**both, "providers": {"valyu": [{}]}}, (_WEB, _PAPER)),
+                ({**both, **academic, "include_others": True}, extra_calls),
+            ):
+                await clock.advance_to(clock.now + 60)
+                with gateway_events() as events:
+                    result = _text(await client.call_tool("search", fields))
+                assert result
+                traffic.check(expected)
+                finished = [data for _, event, data in events if event == "search_call_finished"]
+                assert Counter((d["provider"], d["outcome"]) for d in finished) == Counter(
+                    (name, "empty" if name in {"arxiv", "dblp"} else "success")
+                    for name, _, _ in expected
+                )
+
+            await clock.advance_to(clock.now + 60)
+            request = examples["dblp"]
+            assert request["keywords"] == ["graph neural networks"]
+            assert _text(await client.call_tool("search", request)) == ""
+            traffic.check((dblp,))
+
+            invalid_providers: list[dict[str, object]] = [
+                {"Valyu": [{}]},
+                {"valyu": [{"model": "private-marker"}]},
+                {"antigravity": [{"extra_body": {"private": "private-marker"}}]},
+                {"deepseek": [{"interface": "academic"}]},
+            ]
+            for invalid in invalid_providers:
+                args = {**terms, "providers": invalid}
+                error = _text(await client.call_tool("search", args), error=True)
+                assert error.startswith("bad_request:") and "private-marker" not in error
+                traffic.check(())
+            incompatible = {**question, "providers": {"arxiv": [{}]}}
+            error = _text(await client.call_tool("search", incompatible), error=True)
+            assert error.startswith("no_search_providers:")
+            traffic.check(())
 
 
 @pytest.mark.parametrize("client", ["agent-search-gateway", "asg", "socket"])

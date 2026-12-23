@@ -56,6 +56,10 @@ def _check_cli_parity(cli: Path, alias: Path, home: Path) -> None:
         (["--help"], 0, "search,fetch"),
         (["--version"], 0, f"{_CLI} {version(_CLI)}"),
         (["start", "--help"], 0, "--debug"),
+        (["stop", "--help"], 0, "already stopped"),
+        (["doctor", "--help"], 0, "open-webSearch"),
+        (["status", "--help"], 0, "remaining quota"),
+        (["status"], 1, "[info] daemon not running"),
         (["search", "--help"], 0, "--providers"),
         (["fetch", "--help"], 0, "--options"),
         (["search", "--keywords"], 2, "Invalid arguments"),
@@ -69,6 +73,9 @@ def _check_cli_parity(cli: Path, alias: Path, home: Path) -> None:
             canonical.stderr,
         ), flags
         assert canonical.returncode == status, canonical.stderr
+        if flags == ["status"]:
+            assert canonical.stdout == expected + "\n" and not canonical.stderr
+            continue
         output, empty = (
             (canonical.stdout, canonical.stderr)
             if status == 0
@@ -199,6 +206,14 @@ async def _check_daemon_commands(
         await asyncio.wait_for(daemon.ready.wait(), timeout=5)
         try:
             for executable in (cli, alias):
+                result = await asyncio.to_thread(_run, home, str(executable), "status")
+                assert (result.returncode, result.stderr) == (0, "")
+                assert result.stdout == (
+                    "[ok] daemon running\nEnabled providers:\n"
+                    "  langsearch  web\n  tavily  web, fetch\n"
+                )
+                assert not events
+            for executable in (cli, alias):
                 events.clear()
                 result = await asyncio.to_thread(
                     _run,
@@ -242,13 +257,21 @@ async def _check_mcp(executable: Path, home: Path, *, serving: bool = False) -> 
     async with asyncio.timeout(25), Client(params, cache=None) as client:
         assert client.protocol_version
         tools = (await client.list_tools()).tools
-        assert sorted(tool.name for tool in tools) == ["fetch", "search"]
+        assert sorted(tool.name for tool in tools) == ["fetch", "search", "status"]
         search = next(tool for tool in tools if tool.name == "search")
         assert "costs" in (search.description or "")
         schema = search.input_schema
         items = schema["properties"]["providers"]["additionalProperties"]["items"]
         entry = schema["$defs"][items["$ref"].split("/")[-1]]
         assert entry["properties"]["interface"]["enum"] == ["web", "academic"]
+        status = await client.call_tool("status", {})
+        assert not status.is_error and status.structured_content is None
+        (block,) = status.content
+        assert isinstance(block, types.TextContent)
+        observed = json.loads(block.text)
+        expected = {"langsearch": ["web"], "tavily": ["web", "fetch"]} if serving else {}
+        assert observed == {"running": serving, "providers": expected}
+        assert list(observed["providers"]) == list(expected)
         if serving:
             result = await client.call_tool(
                 "search",
@@ -287,7 +310,13 @@ def main() -> None:
 
     with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
         home = Path(directory)
-        _check_cli_parity(cli, alias, home)
+        from agent_search_gateway.paths import RuntimePaths
+
+        offline_home = home / "offline"
+        config = RuntimePaths.from_home(offline_home).config_file
+        config.parent.mkdir(parents=True)
+        config.write_text("invalid [", encoding="utf-8")
+        _check_cli_parity(cli, alias, offline_home)
         asyncio.run(_check_daemon_commands(cli, alias, home, mcp if args.mode == "mcp" else None))
 
         for flags in ([], ["--version"]):

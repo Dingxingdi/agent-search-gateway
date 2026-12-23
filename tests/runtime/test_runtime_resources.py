@@ -205,6 +205,11 @@ async def test_partial_build_and_startup_error_resources(
             )
             with pytest.raises(ConfigFailure, match="Failed to bind"):
                 await daemon.start()
+            assert not daemon.ready.is_set()
+            assert not paths.socket_file.exists()
+            assert daemon._runtime is None
+            for client in clients:
+                client.aclose.assert_awaited_once_with()
         await built.aclose()
         await built.aclose()
         assert len(clients) == 3

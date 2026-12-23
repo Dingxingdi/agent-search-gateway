@@ -3,8 +3,10 @@ from pathlib import Path
 
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.models import (
+    ProviderInventory,
     SearchRequest,
     ShutdownRequest,
+    StatusRequest,
     SuccessResponse,
     URLFetchRequest,
 )
@@ -36,6 +38,7 @@ class _RecordingFetch:
 
 
 class _Runtime:
+    public_providers: ProviderInventory = ()
     option_privacy = OptionPrivacy()
 
     def __init__(self) -> None:
@@ -64,6 +67,17 @@ async def test_daemon_allocates_one_id_per_business_request_and_binds_context(
 
     assert await send_request(paths.socket_file, SearchRequest(("one",))) == SuccessResponse(
         "search-11111111.jsonl"
+    )
+    # A legacy liveness probe disconnects without sending a frame.
+    reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+    try:
+        writer.write_eof()
+        assert await asyncio.wait_for(reader.read(), timeout=2) == b""
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    assert await send_request(paths.socket_file, StatusRequest()) == SuccessResponse(
+        '{"running":true,"providers":{}}'
     )
     assert await send_request(paths.socket_file, SearchRequest(question="two")) == SuccessResponse(
         "search-22222222.jsonl"

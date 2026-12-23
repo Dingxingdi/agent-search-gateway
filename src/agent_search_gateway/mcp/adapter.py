@@ -1,6 +1,7 @@
 """Typed adapter between MCP tools and the gateway socket client."""
 
 import asyncio
+import json
 import logging
 import os
 import stat
@@ -23,6 +24,8 @@ from ..protocol import send_request
 from ..provider_options import validate_options_map
 from ..request_ids import result_filename
 from ..search_request import parse_search_request
+from ..socket_probe import SocketState
+from ..status import read_status
 from ..url_normalization import normalize_url
 
 _LOGGER = logging.getLogger(__name__)
@@ -102,6 +105,23 @@ class GatewayAdapter:
     def __init__(self, paths: RuntimePaths, client: SocketClient = send_request) -> None:
         self._paths = paths
         self._client = client
+
+    async def status(self) -> str:
+        observation = await read_status(self._paths.socket_file)
+        if observation.probe.state is SocketState.MISSING:
+            return json.dumps({"running": False, "providers": {}})
+        if observation.probe.state is not SocketState.LIVE:
+            raise AdapterFailure(
+                None, "Unable to determine gateway status. Check the local daemon."
+            )
+        if observation.shutting_down:
+            raise _gateway_failure(ErrorCode.DAEMON_SHUTTING_DOWN)
+        if observation.providers is None:
+            raise AdapterFailure(
+                None,
+                "Provider list unavailable. Check that the daemon is running a compatible version.",
+            )
+        return json.dumps({"running": True, "providers": dict(observation.providers)})
 
     async def _execute(self, request: SearchRequest | URLFetchRequest) -> str:
         try:

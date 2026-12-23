@@ -31,7 +31,7 @@ Both executables provide `search [--keywords TERM ...] [--question TEXT] [--prov
 | `providers` | A nonempty map of exact provider names to nonempty arrays of entries. Omit it to run each eligible, enabled search interface once. |
 | `include_others` | Boolean. With explicit names the default is false. Set true to run eligible interfaces of providers whose names were omitted. |
 
-Provider names match exactly, including case. Names containing a colon are invalid. Each entry supports `interface` (`"web"` or `"academic"`), `model` and `extra_body` where applicable. Omit `interface` to try every enabled search interface for that provider. Unknown names, disabled interfaces, Fetch-only providers, OA resolvers and invalid entries fail the entire request before scheduling. Overrides must be valid for all selected interfaces, even when the input would skip a call.
+Use `asg status` to find enabled public interfaces. Provider names match exactly, including case. Names containing a colon are invalid. Each entry supports `interface` (`"web"` or `"academic"`), `model` and `extra_body` where applicable. Omit `interface` to try every enabled search interface for that provider. Unknown names, disabled interfaces, Fetch-only providers, OA resolvers and invalid entries fail the entire request before scheduling. Overrides must be valid for all selected interfaces, even when the input would skip a call.
 
 Selection follows provider declaration order, then array order, then Web before Academic. JSON key order does not change it. Each entry starts from a separate copy of each selected interface’s defaults. With both interfaces enabled, `{"valyu":[{},{"interface":"web"}]}` requests Web, Academic and Web, which can incur three charges. `{"valyu":[{"interface":"web"}]}` excludes Valyu Academic even with `include_others` true. Incompatible inputs skip the affected calls. A single supplied form works for flexible adapters. Given both, adapters choose according to their endpoint and mode. For example, arXiv requires terms, LLMs and Agents require a question, and Parallel can use terms plus a distinct question as its objective unless configured or explicitly supplied. The gateway does no translation or rewriting.
 
@@ -143,12 +143,17 @@ With these inputs and configuration, Search plans six logical calls ordered as D
 
 ### MCP server
 
-The optional `agent-search-gateway-mcp` executable uses STDIO by default (`--transport stdio`). Its stdout carries only protocol messages, and diagnostics go to stderr. With `--transport streamable-http`, connect to `http://127.0.0.1:8765/mcp` by default. Only HTTP accepts `--host` and `--port` (1–65535). Start the daemon separately for business calls. Both transports expose the same two tools and no management tools.
+The optional `agent-search-gateway-mcp` executable uses STDIO by default (`--transport stdio`). Its stdout carries only protocol messages, and diagnostics go to stderr. With `--transport streamable-http`, connect to `http://127.0.0.1:8765/mcp` by default. Only HTTP accepts `--host` and `--port` (1–65535). Both transports expose the same three tools. Help and tool discovery work offline. Search and Fetch require a separately started daemon. After upgrading from a two-tool server, restart the MCP server and refresh the client's tool list once. Later daemon restarts need no rediscovery. Call `status` again in the same session for the new provider list. There is no polling or automatic preflight.
 
 | Tool and arguments | Operation |
 |---|---|
 | `search(keywords?, question?, providers?, include_others?)` | Return typed `web` and `paper` results for the supplied inputs. |
 | `fetch(url, focus?, options?)` | Fetch an HTTP(S) URL directly, with an optional focus. |
+| `status()` | Return JSON text with `running` and a `providers` map of exact public names to enabled interface arrays. |
+
+For `status`, omit arguments or pass `{}`. A successful observation returns one `TextContent` with `isError=false`. The [CLI example](#gateway-status) corresponds to `{"running":true,"providers":{"dblp":["academic"],"decodo":["web","fetch"]}}`. The `fetch` label identifies capability only. Callers cannot select a Fetch provider. Use non-sensitive aliases because all callers in the trust domain can see them.
+
+A running daemon with no public interfaces returns `{"running":true,"providers":{}}`. A missing socket is a successful offline observation, `{"running":false,"providers":{}}`. Other connection failures and unavailable inventories return a safe tool error with `isError=true`. Confirmed shutdown reports `daemon_shutting_down`. See [complete tool inputs](../README.md#mcp-request-examples).
 
 Arguments are strictly typed named JSON fields. The question marks denote optional fields. Omit absent Search arguments. Explicit nulls are invalid, including inside invocation wrappers. Fetch requires a nonblank URL. A null or blank focus counts as absent and other focus text is trimmed. Fetch `options` is an optional object keyed by exact provider aliases. Null options are invalid. Omitting options preserves configured defaults.
 
@@ -245,6 +250,17 @@ Context.dev Search accepts queries of 1–500 characters. The adapter rejects qu
 
 Academic Valyu uses `providers.valyu.academic`. Paper search records can have sparse metadata. The actual Valyu result ID is retained internally as `source_id`, without a new public identifier; `sources` lists provider names. Whole-paper ID granularity and cross-query stability are not required. Missing DOI/arXiv identifiers and insufficient bibliographic evidence may leave duplicate papers. Only an explicitly supplied abstract populates `abstract`. The gateway discards descriptions and content excerpts. Valyu shares one credential pool across Web, Academic and Fetch. Standard Valyu Search can retrieve and charge for upstream content discarded by the gateway. Optional settings `response_length` and `max_num_results` do not enforce a shared billing cap.](https://github.com/Dingxingdi/agent-search-gateway/issues/119) Larger academic pages can increase the number of uncached DOIs sent to an enabled OA resolver.
 
+### Migrating dblp to v1
+
+When `api_url` is omitted, dblp sends publication searches to `https://api.dblp.org/v1/search/publ/api`. Explicit old and custom endpoints remain unchanged, with no host fallback. Result links still use `https://dblp.org/rec/…`. See the [official migration note](https://blog.dblp.org/2026/12/16/introducing-our-new-dedicated-home-for-automated-api-access-to-dblp/) and [both TOML examples](../README.md#migrating-dblp-to-v1).
+
+Upgrading leaves installed TOML intact. Edit the existing `[[providers.dblp.credentials]]` URL and replace both `min_interval_seconds` and `rate_limits`. Check custom endpoints before copying either policy. The 2026-12-23 checks observed the following windows.
+
+- For identified access, set `academic.extra_body.app` in `[providers.dblp]` to the [template identifier](../config.example.toml) for your release. Use 0.5 s between starts and both 20/10 s and 120/60 s. No daily window was advertised.
+- For anonymous access, remove the identifier. Use 1 s between starts and all three windows of 10/10 s, 60/60 s and 600/86400 s.
+
+After editing, restart the daemon. To disable dblp, set `academic.enabled = false` and restart. The adapter supplies no implicit `app`. Each HTTP attempt counts against the credential's rolling limits, even with an overridden `app`. A restart clears local history. Other clients can still consume the upstream quota. Valid empty XML hits succeed, HTML challenges fail protocol validation, and HTTP 429 follows shared retry and cooldown rules.
+
 ### ZenRows and Decodo
 
 Both `zenrows` and `decodo` support independent Search and Fetch stages. Their example tables set `web.enabled = false` and `fetch.enabled = false`; disabled entries do not require active secrets. Enable the desired stages, supply the selected environment variables to the daemon, and restart your daemon to apply changes.
@@ -260,6 +276,23 @@ ZenRows Search uses `extract=auto` to parse results. Neither this setting nor Ma
 
 Search returns URL/title/snippet metadata only. An explicit `fetch` requests native Markdown and follows the existing Fetch pipeline. Use `--providers '{"zenrows":[{"interface":"web"}]}'` or `--providers '{"decodo":[{"interface":"web"}]}'` to select an enabled Search provider. Fetch has no `--providers` selector: set `fetch.enabled` only for the intended provider to isolate it, or use `fetch.order` to prioritize multiple enabled providers. Native upstream contracts are documented by [ZenRows Search Extract](https://www.zenrows.com/scrape/google-search), [ZenRows Markdown](https://docs.zenrows.com/fetch/features/markdown.md), [Decodo Search](https://help.decodo.com/docs/web-data-api-search-parameters) and [Decodo Markdown](https://help.decodo.com/docs/web-data-api-markdown-response).
 
+Existing Decodo users must manually move from the legacy origin and Basic token to `https://data.decodo.com` and a new Web Data API key for Bearer authentication. The old token is not interchangeable; the gateway supplies no automatic migration or legacy fallback. See the [migration guide](https://help.decodo.com/docs/web-data-api-migration-guide).
+
+The template shares 10 requests/s per Decodo key across both operations and limits ZenRows to five concurrent operations per key. Check [rates reviewed on 2026-12-23](provider-rate-limits.md#native-request-options-and-costs) and [time budgets](provider-rate-limits.md#zenrows-and-decodo-costs-and-time-budgets) against your account. These gates cannot cap combined credits or throughput across keys or processes.
+
+#### Decodo Search and Fetch options (2026-12-23)
+
+For each `done` response, Search selects `search_results` if present, even when empty. Only its absence selects legacy `organic`. The selected value must be an array. Updated rows use the first occurrence of each exact, trimmed, nonblank string in the `outline` list, in order and joined with one space. Case, punctuation and internal whitespace survive. When no usable strings remain, Search uses `description`. Legacy rows always use `description`.
+
+For example, with `description` set to `First.` and `outline` set to `[" First. ", "", "First.", null, "Second."]`, the updated snippet is `First. Second.` and the legacy snippet is `First.`. Longer snippets can increase downstream token use. They remain search metadata and never populate the Fetch cache.
+
+The commented examples in `[providers.decodo]` leave both default requests unchanged.
+
+- [Updated Search](https://help.decodo.com/docs/web-data-api-search-introduction) accepts `web.extra_body.limit` from 1–20 (upstream default 10). [Search parameters](https://help.decodo.com/docs/web-data-api-search-parameters) give `geo` precedence over `gl` and ignore `page`, `locale`, `uule`, `url` and `input_encoding`. Gateway field protections still apply. The gateway does not simulate pagination.
+- `fetch.extra_body.main_content` defaults off for [real-time universal Fetch](https://help.decodo.com/docs/web-data-api-scrape-parameters). Enabling it can remove headers, footers, navigation, sidebars and useful links. The gateway still controls the URL and Markdown flag.
+
+On 2026-12-23 the tested key returned only eight `organic` rows and one native Fetch result with 156 characters of Markdown. Both calls returned HTTP 200. Updated Search coverage was offline only.
+
 #### Decodo Fetch response reconciliation (2026-12-10)
 
 An isolated live Markdown Fetch on 2026-12-10 returned HTTP 200 with the current native Decodo `results` envelope. That first observation established the envelope's presence; it did not establish its exact result count, inner status, or accepted inner body. This dated reconciliation replaces the earlier direct-response-only assumption. Historical design documents retain their original assumptions.
@@ -271,10 +304,6 @@ Recognition is deliberately narrow so ordinary JSON page content remains usable.
 If full JSON decoding reaches the parser's nesting limit, identified native envelopes and responses whose structure cannot be determined reliably fail through the existing fallback path. Valid unmarked deeply nested JSON page bodies remain unchanged. A shallow structural check may identify the task marker, but it never supplies accepted Markdown; a depth-limited native result is rejected even if its shallow status appears successful.
 
 Unrelated integer tokens beyond Python's conversion limit do not hide task metadata or cause unmarked JSON pages to be rejected. The required field types remain strict: numeric values cannot satisfy the string `task_id` or `content` requirements. Semantic response diagnostics come from the same functional decoding attempt; diagnostic extraction remains best effort.
-
-Existing Decodo users must manually move from the legacy origin and Basic token to `https://data.decodo.com` and a new Web Data API key for Bearer authentication. The old token is not interchangeable; the gateway supplies no automatic migration or legacy fallback. See the [migration guide](https://help.decodo.com/docs/web-data-api-migration-guide).
-
-The example's member gates are ZenRows concurrency 5 and Decodo 10 requests per second. They do not enforce combined account credits or throughput across keys or processes. See the [current rate, billing and time-budget reference](provider-rate-limits.md#zenrows-and-decodo-costs-and-time-budgets) for official sources and account-dependent limits.
 
 ### Apify Actor endpoints
 
@@ -529,22 +558,39 @@ Normal doctor reports go to stdout. Any `[fail]` check gives exit code 1; a repo
 
 ### Gateway status
 
-`agent-search-gateway status` invokes the local Unix-socket probe once at the normal runtime path, `~/.cache/agent-search-gateway-cli/daemon.sock`. The successful probe connects and closes the connection; it sends no business frame. Status does not read configuration or credentials, initialize providers or runtime resources, or contact open-webSearch. It works even if the current configuration is missing or invalid. It creates no directories and repairs nothing: missing, stale and invalid socket entries remain unchanged, and no process is started or stopped.
+`asg status` and `agent-search-gateway status` take no arguments. Each checks the normal runtime path, `~/.cache/agent-search-gateway-cli/daemon.sock`, once. On connection it sends one `{"type":"status"}` control frame followed by a newline and reads the reply on that connection. It sends no business frame and makes no upstream calls. The separate daemon startup probe writes no bytes.
 
-The result is a point-in-time check for an accepting listener. It does not establish Gateway identity, provider health, business readiness or future availability; another process listening at that path can also appear live. The existing two-second timeout bounds connection establishment only, not an end-to-end deadline for the command or connection close. No retry is made.
+Status does not read configuration or credentials, initialize providers or contact open-webSearch. It creates no directories, repairs nothing and never starts or stops a process. The list reflects the configuration loaded at startup. Editing, deleting or breaking the TOML file leaves it unchanged until the daemon restarts. Cooldowns, busy providers and incompatible search inputs do not remove enabled interfaces.
 
-| State | Meaning | stdout line | Exit code |
+The two-second limit for connection establishment is followed by a separate shared two-second budget for writing, draining and reading. Neither limit is an end-to-end deadline. There is no retry. An accepting listener gives a point-in-time liveness signal. Another process can accept the connection. Even a valid list cannot establish Gateway identity, provider health, business readiness, remaining quota, model availability or future availability.
+
+| State | Meaning | First stdout line | Exit code |
 |---|---|---|---:|
-| `LIVE` | The Unix socket accepts a connection and the probe completes | `[ok] daemon running` | 0 |
+| `LIVE` | The Unix socket accepts a connection | `[ok] daemon running` | 0 |
 | `MISSING` | The socket path is absent or disappears before connection | `[info] daemon not running` | 1 |
 | `REFUSED` | The socket refuses the connection | `[fail] daemon socket is stale or refusing connections: <path>` | 1 |
 | `NOT_SOCKET` | The path is a regular file, directory, symlink or other non-socket entry | `[fail] daemon socket path is not a Unix socket: <path>` | 1 |
 | `TIMEOUT` | Connection establishment times out | `[fail] daemon socket did not respond in time: <path>` | 1 |
 | `OS_ERROR` | Inspection or connection raises another OS error | `[fail] unable to inspect daemon socket: <reason>` | 1 |
 
-For a valid invocation, only `LIVE` exits 0; every other classified state exits 1. The informational `[info]` prefix for `MISSING` still exits 1. All classified outcomes write one line to stdout and leave stderr empty. Unexpected internal exceptions produce only `[fail] status internal error` followed by a newline to stderr and exit code 1, without a normal status line or traceback. Cancellation and interruption propagate. Ordinary argparse usage errors for invalid syntax retain exit code 2.
+This example shows a running daemon with two public providers.
 
-Automation should use exit codes rather than parse human-readable wording. A timeout or inspection error does not prove that the Gateway has stopped, and refusal does not prove that a socket entry can safely be removed. `stop` with an absent Gateway still exits 0.
+```text
+[ok] daemon running
+Enabled providers:
+  dblp  academic
+  decodo  web, fetch
+```
+
+Only enabled public names appear, once each, in declaration order. Internal-only stages, OA resolver interfaces, credentials, endpoints, models and private options stay out of the list. Labels appear in the order `web`, `academic`, `fetch`. The first two select Search interfaces. The `fetch` label means Fetch is enabled for that name. You cannot choose a Fetch provider. Names with characters outside `[A-Za-z0-9_.-]` appear as quoted JSON strings. Choose non-sensitive aliases because callers in the same trust domain can see them.
+
+- A valid empty list adds `Enabled providers: (none)` after the running line.
+- A missing socket produces only `[info] daemon not running`.
+- An older peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line. The CLI still exits 0. The enabled interfaces are unknown.
+
+For a valid invocation, only `LIVE` exits 0. Every other classified state exits 1. The informational `[info]` prefix for `MISSING` still exits 1. All classified outcomes write to stdout and leave stderr empty. Unexpected internal exceptions produce only `[fail] status internal error` followed by a newline to stderr and exit code 1, without a normal status line or traceback. Cancellation and interruption propagate. Ordinary argparse usage errors for invalid syntax retain exit code 2.
+
+Update scripts that match the entire output to handle multiple lines. For liveness, use exit codes instead of parsing human-readable wording. A timeout or inspection error does not prove that the Gateway has stopped, and refusal does not prove that a socket entry can safely be removed. `stop` with an absent Gateway still exits 0.
 
 Diagnostic normalization folds whitespace and truncates the OS reason to 300 characters and the message body to 1000 characters; an empty reason uses `OS error`. It does not perform general secret-pattern redaction.
 

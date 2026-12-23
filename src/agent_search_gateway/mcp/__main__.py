@@ -40,10 +40,18 @@ def _startup_failure() -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agent-search-gateway-mcp")
-    parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
-    parser.add_argument("--host", type=_host)
-    parser.add_argument("--port", type=int)
+    parser = argparse.ArgumentParser(
+        prog="agent-search-gateway-mcp",
+        epilog="--host and --port apply only to HTTP.",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http"),
+        default="stdio",
+        help="Use stdio (default) or streamable-http.",
+    )
+    parser.add_argument("--host", type=_host, help="HTTP bind address (default 127.0.0.1).")
+    parser.add_argument("--port", type=int, help="HTTP port from 1 to 65535 (default 8765).")
     options = parser.parse_args(argv)
     if options.transport == "stdio" and (options.host is not None or options.port is not None):
         parser.error("--host and --port require --transport streamable-http")

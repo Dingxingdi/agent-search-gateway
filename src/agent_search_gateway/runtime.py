@@ -18,7 +18,13 @@ from .config import ResolvedConfig, ResolvedCredential, ResolvedLLMInvocationPoo
 from .credential_pool import CredentialMember, CredentialPool
 from .errors import ConfigFailure, ErrorCode
 from .llm.stages import LLMStages
-from .models import AgentInvocation, LLMInvocation, RetryPolicy
+from .models import (
+    PUBLIC_INTERFACES,
+    AgentInvocation,
+    LLMInvocation,
+    ProviderInventory,
+    RetryPolicy,
+)
 from .observability import log_event
 from .orchestrators.fetch import FetchOrchestrator
 from .orchestrators.search import SearchOrchestrator
@@ -557,7 +563,9 @@ class Runtime:
         fetch_orchestrator: FetchOrchestrator,
         resources: _RuntimeResources,
         option_privacy: OptionPrivacy,
+        public_providers: ProviderInventory,
     ) -> None:
+        self._public_providers = public_providers
         self.option_privacy = option_privacy
         self.quotas = quotas
         self.web_search_providers = web_search_providers
@@ -569,6 +577,10 @@ class Runtime:
         self.search_orchestrator = search_orchestrator
         self.fetch_orchestrator = fetch_orchestrator
         self._resources = resources
+
+    @property
+    def public_providers(self) -> ProviderInventory:
+        return self._public_providers
 
     @classmethod
     async def build(
@@ -654,7 +666,13 @@ class Runtime:
                 ),
                 stages=stages,
             )
+            public_providers = []
+            for provider in config.providers:
+                labels = tuple(key for key in PUBLIC_INTERFACES if key in provider.interfaces)
+                if labels:
+                    public_providers.append((provider.name, labels))
             runtime = cls(
+                public_providers=tuple(public_providers),
                 quotas=quotas,
                 web_search_providers=web_search,
                 web_fetch_providers=web_fetch,

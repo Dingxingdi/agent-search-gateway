@@ -8,12 +8,19 @@ from agent_search_gateway.models import (
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
+    StatusRequest,
     URLFetchRequest,
 )
 
 
 def test_socket_request_types_and_public_fields() -> None:
-    assert set(get_args(Request)) == {SearchRequest, URLFetchRequest, ShutdownRequest}
+    assert set(get_args(Request)) == {
+        SearchRequest,
+        URLFetchRequest,
+        ShutdownRequest,
+        StatusRequest,
+    }
+    assert fields(StatusRequest) == ()
     assert [field.name for field in fields(SearchRequest)] == [
         "keywords",
         "question",

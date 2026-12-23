@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shlex
 from collections.abc import Iterator, Mapping
 from io import StringIO
 from pathlib import Path
@@ -10,7 +11,7 @@ import httpx
 import pytest
 
 from agent_search_gateway import __version__
-from agent_search_gateway.cli import build_parser, main, run_command
+from agent_search_gateway.cli import _request_from_args, build_parser, main, run_command
 from agent_search_gateway.doctor import DoctorCheck, DoctorReport, DoctorStatus
 from agent_search_gateway.errors import ConfigFailure, DaemonUnavailable, ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
@@ -90,6 +91,74 @@ def test_cli_version_does_not_change_required_command_or_child_flags(argv: list[
     with pytest.raises(SystemExit) as caught:
         build_parser().parse_args(argv)
     assert caught.value.code == 2
+
+
+def test_search_help_explains_absolute_jsonl_path(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        build_parser().parse_args(["search", "--help"])
+    assert caught.value.code == 0
+    assert "Print the absolute JSONL result file path." in " ".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize(
+    ("command", "detail"),
+    [
+        ("start", "Keep diagnostic output private."),
+        ("stop", "An already stopped daemon also counts as success."),
+        ("doctor", "An enabled open-webSearch dependency may receive a health check."),
+        ("status", "Takes no arguments. Makes no upstream calls."),
+        ("search", "An empty file means no results."),
+        ("fetch", "A URL can also return an unavailable message."),
+    ],
+)
+def test_command_help_before_runtime_access(
+    command: str, detail: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_runtime() -> RuntimePaths:
+        raise AssertionError("Help must not access runtime paths")
+
+    monkeypatch.setattr(RuntimePaths, "default", fail_runtime)
+    with pytest.raises(SystemExit) as caught:
+        main([command, "--help"])
+    assert caught.value.code == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert detail in " ".join(output.out.split())
+
+
+def test_help_examples_build_documented_requests(capsys: pytest.CaptureFixture[str]) -> None:
+    parser = build_parser()
+    requests = []
+    for command in ("search", "fetch"):
+        with pytest.raises(SystemExit) as caught:
+            parser.parse_args([command, "--help"])
+        assert caught.value.code == 0
+        for line in capsys.readouterr().out.splitlines():
+            if line.strip().startswith("asg "):
+                argv = shlex.split(line)
+                assert argv[:2] == ["asg", command]
+                requests.append(_request_from_args(parser.parse_args(argv[1:])))
+
+    url = "https://example.org/"
+    assert requests == [
+        SearchRequest(
+            keywords=("graph neural networks", "molecules"),
+            question="How do graph models predict molecular properties?",
+        ),
+        SearchRequest(
+            keywords=("databases",),
+            providers={"dblp": (SearchEntry(interface="academic", extra_body={"h": 5}),)},
+        ),
+        URLFetchRequest(url),
+        URLFetchRequest(url, "What is this domain used for?"),
+        URLFetchRequest(url, options={"decodo": {"main_content": True}}),
+    ]
+    search = requests[1]
+    assert isinstance(search, SearchRequest) and search.providers is not None
+    extra = search.providers["dblp"][0].extra_body
+    assert extra is not None and type(extra["h"]) is int
+    assert isinstance(requests[-1], URLFetchRequest)
+    assert requests[-1].options["decodo"]["main_content"] is True
 
 
 def test_status_parser_accepts_standalone_command() -> None:
@@ -379,14 +448,29 @@ def test_options_usage_is_safe(argv: list[str], capsys: pytest.CaptureFixture[st
     assert "private-marker" not in captured.err
 
 
-def test_options_usage_is_safe_from_sys_argv(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("program", ["asg", "agent-search-gateway"])
+@pytest.mark.parametrize(
+    "extra", [["--options", "private-marker"], ["--provider", "private-marker"], ["private-marker"]]
+)
+def test_status_usage_is_safe_before_runtime_access(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    program: str,
+    extra: list[str],
 ) -> None:
-    monkeypatch.setattr("sys.argv", ["asg", "status", "--options", "private-marker"])
+    def forbidden() -> None:
+        pytest.fail("invalid status arguments must fail before resolving the socket path")
+
+    monkeypatch.setattr(RuntimePaths, "default", forbidden)
+    monkeypatch.setattr("sys.argv", [program, "status", *extra])
     with pytest.raises(SystemExit) as caught:
         main()
+    captured = capsys.readouterr()
     assert caught.value.code == 2
-    assert "private-marker" not in capsys.readouterr().err
+    assert captured.out == ""
+    assert "usage:" in captured.err
+    assert "Invalid arguments. See --help for usage." in captured.err
+    assert "private-marker" not in captured.err
 
 
 @pytest.mark.parametrize(
@@ -979,17 +1063,17 @@ async def test_status_internal_failure_is_concise(tmp_path: Path) -> None:
 
 async def test_status_unsupported_probe_state_is_an_internal_failure(tmp_path: Path) -> None:
     from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
-    from agent_search_gateway.status import run_status
+    from agent_search_gateway.status import StatusObservation, run_status
 
     paths = RuntimePaths.from_home(tmp_path)
     calls: list[Path] = []
 
-    async def invalid_probe(socket_file: Path) -> SocketProbeResult:
+    async def invalid_reader(socket_file: Path) -> StatusObservation:
         calls.append(socket_file)
-        return SocketProbeResult(cast(SocketState, "unsupported"))
+        return StatusObservation(SocketProbeResult(cast(SocketState, "unsupported")), None)
 
     async def status_runner(socket_file: Path, *, stdout: TextIO) -> int:
-        return await run_status(socket_file, stdout=stdout, socket_probe=invalid_probe)
+        return await run_status(socket_file, stdout=stdout, status_reader=invalid_reader)
 
     stdout, stderr = StringIO(), StringIO()
     code = await run_command(

@@ -165,6 +165,67 @@ async def test_only_valid_429_extends_cooldown(
     assert gate.next_available_in_seconds() == remaining
 
 
+@pytest.mark.parametrize("remaining", [None, "0"])
+@pytest.mark.parametrize(
+    ("first_status", "retry_after", "last_status", "delay"),
+    [(200, None, 200, 0), (429, "3", 200, 3), (429, "invalid", 429, 0.25), (429, None, 200, 0.25)],
+)
+async def test_remaining_counter_does_not_change_request_timing(
+    remaining: str | None,
+    first_status: int,
+    retry_after: str | None,
+    last_status: int,
+    delay: float,
+) -> None:
+    clock = ManualClock()
+    sends: list[float] = []
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        await clock.advance_to(clock.now + seconds)
+
+    gate = RateGate(
+        ResolvedRatePolicy(windows=(ResolvedRateWindow(10, 60),)),
+        monotonic=clock.monotonic,
+        sleep=sleep,
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(clock.now)
+        headers = {} if remaining is None else {"RateLimit-Remaining": remaining}
+        if retry_after is not None:
+            headers["Retry-After"] = retry_after
+        status = first_status if len(sends) == 1 else last_status
+        return httpx.Response(status, headers=headers, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(
+            client,
+            RetryPolicy(2, 0.25, 2, 30),
+            provider_name="test",
+            rate_gate=gate,
+            monotonic=clock.monotonic,
+            sleep=sleep,
+        )
+
+        async def send() -> str:
+            return await executor.request_text("GET", "https://example.test", stage="search")
+
+        if first_status == 200:
+            assert await send() == "ok"
+        if last_status == 429:
+            with pytest.raises(HttpStatusFailure) as caught:
+                await send()
+            assert caught.value.status_code == 429
+        else:
+            assert await send() == "ok"
+
+    assert sends == [0, delay]
+    assert sleeps == ([delay] if delay else [])
+    assert gate.next_available_in_seconds() == 0
+
+
 async def test_concurrent_429s_only_add_remaining_gate_wait_after_backoff() -> None:
     clock = ManualClock()
     gate = RateGate(

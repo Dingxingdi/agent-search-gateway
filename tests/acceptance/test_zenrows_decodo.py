@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlencode
@@ -30,6 +31,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _completion,
     _gateway,
 )
+from tests.docs.test_installation_contract import mcp_request_examples
 
 _PROVIDERS = ("zenrows", "decodo")
 _TARGET = "https://article.test/page"
@@ -312,6 +314,41 @@ async def test_search_join_waits_for_cleanup_before_propagating_failure(failure:
         await asyncio.gather(caller, search, command_task, return_exceptions=True)
 
 
+async def test_documented_mcp_decodo_option_reaches_scrape_and_preserves_cache() -> None:
+    pytest.importorskip("mcp")
+    from tempfile import TemporaryDirectory
+
+    from tests.mcp._support import http_frontend
+    from tests.mcp.test_stdio import _text
+
+    args = mcp_request_examples()["decodo"]
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if request.url.host == "llm.test":
+            return _completion(request)
+        assert request.method == "POST" and str(request.url) == "https://decodo.test/v1/scrape"
+        assert json.loads(request.content) == {
+            "url": "https://example.org/",
+            "markdown": True,
+            "main_content": True,
+        }
+        return _decodo_native_response(_BODY)
+
+    with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
+        home = Path(directory)
+        paths = RuntimePaths.from_home(home)
+        async with (
+            asyncio.timeout(15),
+            _gateway(paths, httpx.MockTransport(respond), web=("decodo",)),
+            http_frontend(home) as client,
+        ):
+            assert _text(await client.call_tool("fetch", args)) == _BODY
+            assert _text(await client.call_tool("fetch", args)) == _BODY
+            assert len(calls) == 3 and _chat_models(calls) == ["judge", "safety"]
+
+
 async def test_decodo_native_envelope_reaches_ready_without_metadata(paths: RuntimePaths) -> None:
     body = " \n# Native article\n\nReadable Markdown with exact whitespace.\n\t "
     calls: list[httpx.Request] = []
@@ -441,6 +478,102 @@ async def test_explicit_search_admits_only_metadata(paths: RuntimePaths, provide
         assert calls[0].url.host == f"{provider}.test"
         assert _assert_web_request(calls[0], provider) == "search"
         assert _chat_models(calls) == []
+
+
+@pytest.mark.parametrize(
+    ("key", "fields", "abstract"),
+    [
+        (
+            "search_results",
+            {"outline": [" A ", None, "A", "B", "", "a"], "description": "A"},
+            "A B a",
+        ),
+        (
+            "search_results",
+            {"outline": ["A  B", {}, 7, ["X"], "C"], "description": "Different"},
+            "A  B C",
+        ),
+        ("search_results", {"outline": ["\ud800", "Good"], "description": {}}, "Good"),
+        ("search_results", {"description": " Fallback "}, "Fallback"),
+        ("search_results", {"outline": None, "description": " Fallback "}, "Fallback"),
+        ("search_results", {"outline": "scalar", "description": " Fallback "}, "Fallback"),
+        ("search_results", {"outline": [], "description": " Fallback "}, "Fallback"),
+        ("search_results", {"outline": [None, {}, " "], "description": " Fallback "}, "Fallback"),
+        ("search_results", {"outline": []}, "T"),
+        ("search_results", {"outline": [], "description": None}, "T"),
+        ("organic", {"outline": ["Ignore"], "description": "Legacy"}, "Legacy"),
+    ],
+)
+async def test_decodo_search_public_abstract(
+    paths: RuntimePaths, key: str, fields: dict[str, object], abstract: str
+) -> None:
+    payload = {"status": "done", key: [{"link": _TARGET, "title": "T", **fields}]}
+    response = httpx.Response(200, content=json.dumps(payload, ensure_ascii=True).encode("ascii"))
+    calls: list[httpx.Request] = []
+    transport = _transport(calls, {("decodo", "search"): response})
+    async with _gateway(paths, transport, web=("decodo",)) as runtime:
+        results = await _search_rows(paths)
+        assert results == [{"type": "web", "url": _TARGET, "abstract": abstract}]
+        _assert_metadata(runtime, results)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("invalid_url", [False, True])
+async def test_decodo_outline_admission_and_staging(
+    paths: RuntimePaths, invalid_url: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    other = "https://article.test/other"
+    rows: list[object] = [
+        None,
+        {"link": _TARGET, "title": {}, "outline": ["Bad title"]},
+        {"link": " ", "outline": ["Blank link"]},
+        {"link": _TARGET, "title": "T", "outline": [], "description": {}},
+        {"link": _TARGET, "outline": [" "]},
+        {"link": "https://www.google.com/goto?url=bad", "outline": ["Bad redirect"]},
+        {"link": _TARGET, "outline": ["First", "usable"]},
+        {"link": "https://ARTICLE.test/page", "outline": ["Duplicate"]},
+    ]
+    if invalid_url:
+        rows.append({"link": "not a URL", "outline": ["Has metadata"]})
+    rows.append({"link": other, "outline": ["First"]})
+    calls: list[httpx.Request] = []
+    transport = _transport(calls, {("decodo", "search"): _search_response("decodo", rows)})
+    async with _gateway(paths, transport, web=("decodo",)) as runtime:
+        if invalid_url:
+            response = await send_request(paths.socket_file, SearchRequest(keywords=(_QUERY,)))
+            assert response == ErrorResponse(
+                ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed"
+            )
+            assert runtime.store.get(normalize_url(_TARGET)) is None
+            assert runtime.store.get(normalize_url(other)) is None
+        else:
+            results = await _search_rows(paths)
+            assert results == [
+                {"type": "web", "url": _TARGET, "abstract": "First usable"},
+                {"type": "web", "url": other, "abstract": "First"},
+            ]
+            _assert_metadata(runtime, results)
+        assert len(calls) == 1
+
+    adapter, staging = [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == "provider_candidates_summary"
+    ]
+    assert adapter["phase"] == "adapter"
+    assert adapter["received"] == adapter["processed"] == len(rows)
+    assert adapter["accepted"] == len(rows) - 4
+    assert adapter["rejection_counts"] == {"invalid_record": 3, "missing_url": 1}
+    assert staging["phase"] == "staging"
+    assert staging["received"] == adapter["accepted"]
+    assert staging["processed"] == 5
+    assert staging["unprocessed"] == int(invalid_url)
+    assert staging["accepted"] == (2 if invalid_url else 3)
+    reasons = {"empty_abstract": 1, "recognized_invalid_redirect": 1}
+    if invalid_url:
+        reasons["invalid_url"] = 1
+    assert staging["rejection_counts"] == reasons
 
 
 async def test_default_search_and_central_urls(paths: RuntimePaths) -> None:

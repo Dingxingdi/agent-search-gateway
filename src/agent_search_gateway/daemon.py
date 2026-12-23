@@ -1,6 +1,7 @@
 """Foreground Unix-socket daemon and graceful shutdown lifecycle."""
 
 import asyncio
+import json
 import logging
 import os
 import stat
@@ -16,16 +17,18 @@ from .config import load_toml, resolve_config
 from .errors import ConfigFailure, ErrorCode, GatewayError
 from .models import (
     ErrorResponse,
+    ProviderInventory,
     Request,
     Response,
     SearchRequest,
     ShutdownRequest,
+    StatusRequest,
     SuccessResponse,
     URLFetchRequest,
 )
 from .observability import DebugLoggingSession, elapsed_ms, log_event
 from .paths import RuntimePaths
-from .protocol import NDJSONDecoder, encode_response
+from .protocol import NDJSONDecoder, encode_response, encode_status_response
 from .provider_options import OptionsMap
 from .providers.academic.defaults import (
     build_default_academic_registry,
@@ -51,6 +54,9 @@ class _FetchOrchestratorLike(Protocol):
 
 
 class RuntimeLike(Protocol):
+    @property
+    def public_providers(self) -> ProviderInventory: ...
+
     @property
     def option_privacy(self) -> OptionPrivacy: ...
 
@@ -295,7 +301,10 @@ class ForegroundDaemon:
                     else:
                         # Drain one request at shutdown, even if its socket stays open.
                         response = await asyncio.create_task(self._dispatch(decoded))
-                    writer.write(encode_response(response))
+                    if isinstance(decoded, StatusRequest):
+                        writer.write(encode_status_response(response))
+                    else:
+                        writer.write(encode_response(response))
                     await writer.drain()
         except (ConnectionError, BrokenPipeError):
             return
@@ -309,6 +318,17 @@ class ForegroundDaemon:
             await self._begin_shutdown()
             await self._shutdown_response_ready.wait()
             return SuccessResponse("Daemon stopped.")
+        if isinstance(request, StatusRequest):
+            async with self._state_lock:
+                if self._shutting_down:
+                    return ErrorResponse(ErrorCode.DAEMON_SHUTTING_DOWN, "Daemon is shutting down")
+                providers = self._require_runtime().public_providers
+            text = json.dumps(
+                {"running": True, "providers": dict(providers)},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            return SuccessResponse(text)
         if not isinstance(request, (SearchRequest, URLFetchRequest)):
             return ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown request type")
 

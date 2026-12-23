@@ -34,7 +34,7 @@ from .common import (
 _LOGGER = logging.getLogger(__name__)
 
 
-def _search_results(payload: object, provider: str) -> list[object]:
+def _search_results(payload: object, provider: str) -> tuple[str, list[object]]:
     fields: dict[str, object] = {"category": "invalid_envelope", "semantic_result": "unknown"}
     try:
         root = require_object(payload, provider, "search", "response")
@@ -54,10 +54,27 @@ def _search_results(payload: object, provider: str) -> list[object]:
                 "provider reported failure" if status == "failed" else "status must be done",
             )
         results_key = "search_results" if "search_results" in root else "organic"
-        return require_list(root.get(results_key), provider, "search", results_key)
+        return results_key, require_list(root.get(results_key), provider, "search", results_key)
     except ExecutionFailure as exc:
         exc.diagnostics = best_effort_diagnostics(lambda: fields)
         raise
+
+
+def _updated_snippet(row: Mapping[str, object]) -> object:
+    outline = row.get("outline")
+    if isinstance(outline, list):
+        parts: dict[str, None] = {}
+        for item in outline:
+            if not isinstance(item, str) or not (part := item.strip()):
+                continue
+            try:
+                part.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
+            parts[part] = None
+        if parts:
+            return " ".join(parts)
+    return row.get("description")
 
 
 def _fetch_content(text: str, provider: str) -> str:
@@ -182,12 +199,14 @@ class DecodoAdapter:
             json_body=compose_parameters({"query": query}, options.values),
         )
         with parser_diagnostics(private_options=options.private):
-            results = _search_results(payload, self.name)
+            key, results = _search_results(payload, self.name)
         projected = [
             {
                 "link": item.get("link"),
                 "title": item.get("title"),
-                "snippet": item.get("description"),
+                "snippet": (
+                    _updated_snippet(item) if key == "search_results" else item.get("description")
+                ),
             }
             if isinstance(item, dict)
             else item

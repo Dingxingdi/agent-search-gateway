@@ -402,6 +402,11 @@ def test_lazy_import_help_without_sdk_or_runtime_access(tmp_path: Path) -> None:
     assert "--transport" in result.stdout
     assert "--host" in result.stdout
     assert "--port" in result.stdout
+    help_text = " ".join(result.stdout.split())
+    assert "Use stdio (default) or streamable-http." in help_text
+    assert "HTTP bind address (default 127.0.0.1)." in help_text
+    assert "HTTP port from 1 to 65535 (default 8765)." in help_text
+    assert "--host and --port apply only to HTTP." in help_text
     assert result.stderr == ""
     assert list(tmp_path.iterdir()) == []
 

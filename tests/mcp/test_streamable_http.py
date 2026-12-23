@@ -35,18 +35,21 @@ async def test_http_endpoint_discovers_tools_and_calls_without_daemon_probe(
     ):
         transport = streamable_http_client(f"{url}/mcp", http_client=http)
         async with Client(transport, cache=None) as client:
-            assert {tool.name for tool in (await client.list_tools()).tools} == {
-                "search",
-                "fetch",
-            }
+            tools = (await client.list_tools()).tools
+            assert {tool.name for tool in tools} == {"search", "fetch", "status"}
+            assert all(tool.output_schema is None for tool in tools)
             assert not rpc.calls and not list(mcp_home.iterdir())
-            with pytest.raises(MCPError) as rejected:
-                await client.call_tool(
-                    "fetch", {"url": "https://example.test/item", "options": ["private-marker"]}
-                )
-            assert rejected.value.code == types.INVALID_PARAMS
-            assert rejected.value.message == "Invalid tool arguments."
-            assert rejected.value.data is None and not rpc.calls
+            for name, invalid in (
+                ("fetch", {"url": "https://example.test/item", "options": ["private-marker"]}),
+                ("fetch", {"url": "https://example.test/item", "options": {"decodo": [{}]}}),
+                ("search", {"keywords": ["q"], "providers": {"dblp": {"extra_body": {"h": 5}}}}),
+                ("search", {"keywords": ["q"], "providers": {"dblp": [{"h": 5}]}}),
+            ):
+                with pytest.raises(MCPError) as rejected:
+                    await client.call_tool(name, invalid)
+                assert rejected.value.code == types.INVALID_PARAMS
+                assert rejected.value.message == "Invalid tool arguments."
+                assert rejected.value.data is None and not rpc.calls
             result = await client.call_tool("fetch", {"url": "https://example.test/item"})
             assert not result.is_error
             assert result.content == [types.TextContent(type="text", text="hello\n")]

@@ -1,11 +1,52 @@
 # Live integration checks
 
-The default test run is offline. Run the following commands from the checkout.
-Live probes use provider quota. Select the cases you intend to exercise.
+The default test run is offline. Run the commands from the checkout. Live probes
+use quota. Select individual cases instead of running the whole directory.
+
+## dblp and Decodo
+
+Collect exactly three cases without sending any provider requests.
 
 ```bash
-WEB_SEARCH_RUN_INTEGRATION=1 uv run --extra mcp pytest tests/integration -k 'test_live_ and not open_websearch' -rs
+WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest -q --collect-only \
+  tests/integration/test_live_dblp.py \
+  'tests/integration/test_live_zenrows_decodo.py::test_live_search[decodo]' \
+  'tests/integration/test_live_zenrows_decodo.py::test_live_fetch[decodo]'
 ```
+
+First run the offline request and privacy checks in
+`tests/unit/test_dblp_live_evidence.py` and
+`tests/unit/test_zenrows_decodo_live_evidence.py`. If they pass and live evidence
+is needed, run only the chosen command once. Use `-rPs` to see the captured
+results and skip reasons without repeating requests.
+
+**dblp** sends at most three v1 GETs with `h=2` and no OA enrichment. It checks
+an identified and an anonymous positive query, then an anonymous unmatched
+query. Calls are at least three seconds apart. A challenge, HTTP 429 or cleanup
+failure stops the series. Never try to induce a 429.
+
+```bash
+WEB_SEARCH_RUN_INTEGRATION=1 uv run --locked --extra mcp pytest -q -rPs \
+  tests/integration/test_live_dblp.py
+```
+
+**Decodo** requires a Bearer Web Data API key in `DECODO_API_KEY`. Allow at most
+one Search and one cold-cache Fetch. Both can incur charges. Do not retry for
+more evidence. Fetch mocks the downstream LLM stages.
+
+```bash
+WEB_SEARCH_RUN_INTEGRATION=1 uv run --locked --extra mcp pytest -q -rPs \
+  'tests/integration/test_live_zenrows_decodo.py::test_live_search[decodo]' \
+  'tests/integration/test_live_zenrows_decodo.py::test_live_fetch[decodo]'
+```
+
+Report the date, operation, attempts, HTTP status, normalized media type, safe
+classification, observed shape, available numeric policy windows or retry delay,
+result counts and cleanup outcome. Omit credentials, raw headers, requests,
+responses, queries, URLs and page content. Distinguish valid empty XML hits
+from HTML, malformed XML and throttling. If only `organic` is observed, report
+updated `search_results` coverage as offline only. Skips, missing credentials
+and unavailable services cannot count as live passes.
 
 ## Provider selection
 
@@ -22,7 +63,7 @@ request structure, sample queries and result checks independent of the template.
 - The ZenRows search check requests adaptive access to Google, which can use
   extra credits. The Fetch check keeps the example settings.
 - The You.com free MCP check uses its dedicated keyless endpoint. The local
-  open-webSearch service needs an explicit endpoint and is excluded above.
+  open-webSearch service needs an explicit endpoint.
 - The Agent check needs an authenticated installation of the configured CLI.
 
 ## Chat Completions
