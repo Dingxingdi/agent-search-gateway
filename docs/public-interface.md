@@ -319,7 +319,9 @@ If the daemon is running, run `agent-search-gateway stop` in another terminal an
 - `vercel_model_failed` with `action=review_model_list` marks a reported model failure even if the backup succeeds. An observed `fallback` identifies the next attempt only. Check status and frequency before changing the list. An isolated failure cannot establish retirement.
 - `vercel_tool_failed` means a decoded HTTP success lacked a usable tool result. That member fails without a local model replay. Both warnings can occur on one request.
 
-Missing routing metadata can hide failures. A price change on a successful request can also pass silently. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and costs. The example shares 25 requests per second across all uses of a key. Configure matching limits for every service using that key.
+Missing routing metadata can hide failures. A price change on a successful request can also pass silently. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and costs.
+
+In the DeepSeek example, one gateway process allows a total of 25 HTTP requests per second for the same API key, including retries. Within that process, all active credentials using the key must specify matching limits. Separate processes maintain independent counters. If other processes or services use the same key, divide the upstream request budget among them or coordinate requests through a shared rate limiter.
 
 ### Upgrading and rolling back alphaXiv and Epochal
 
