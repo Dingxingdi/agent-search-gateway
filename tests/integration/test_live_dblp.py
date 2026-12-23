@@ -247,8 +247,7 @@ async def _run_case(
     try:
         async with asyncio.timeout(timeout):
             adapters, options = live.direct_adapters(config, client)
-            assert adapters.academic is not None
-            hits = await adapters.academic.search(query, effective_options=options)
+            hits = await adapters.require_academic().search(query, effective_options=options)
             report.verify(hits)
     except TimeoutError:
         if report.status in (None, 200):
