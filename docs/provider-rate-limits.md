@@ -170,6 +170,16 @@ DeepSeek bills HTTP 200 responses with nonempty Search results or a returned Fet
 
 Official sources: [Search API](https://api-docs.deepseek.com/api/search/), [Fetch API](https://api-docs.deepseek.com/api/fetch/), [Search & Fetch guide](https://api-docs.deepseek.com/guides/search/).
 
+### Vercel AI Gateway trial
+
+Reviewed 2026-12-22. The example shares a local window of 25 requests per second across Search, Fetch and retries on the same key. Each HTTP send takes one permit. Vercel can try both models within that request. Check your Vercel account limits separately.
+
+- **Tools.** [DeepSeek Search and Fetch](https://vercel.com/docs/ai-gateway/models-and-providers/web-search) each cost USD 0.75 per 1,000 billable calls. Nonempty Search results or a returned Fetch body can incur charges even if the gateway later rejects them.
+- **Models.** Vercel tries [`recursive/flint-v1.1`](https://vercel.com/ai-gateway/models/recursive/flint-v1.1) first, then [`nvidia/nemotron-3.5-lightning-free`](https://vercel.com/ai-gateway/models/nvidia/nemotron-3.5-lightning-free) on [model fallback](https://vercel.com/docs/ai-gateway/models-and-providers/model-fallbacks). Inference tokens, including tool context, are priced separately. The [USD 5 monthly free credit](https://vercel.com/docs/ai-gateway/pricing) covers eligible models only. The list has no automatic paid-model fallback. The 3,072-token output limit cannot guarantee free use.
+- **Retries.** Check usage before repeating a request with an unknown outcome. HTTP retries and fallback to a separately configured native member can add charges.
+
+**Trial only.** Vercel and model providers may receive prompts, queries, target URLs and tool output. NVIDIA records inputs and outputs. Use only public, non-sensitive data and exclude production and business-critical workloads. Endpoints, availability, prices and the internal [AI SDK HTTP protocol](https://github.com/vercel/ai/blob/main/packages/gateway/src/gateway-language-model.ts) can change. Check current prices even when no warning appears.
+
 ## alphaXiv and Epochal usage
 
 Reviewed 2026-12-19. The [operation rows](#native-request-options-and-costs) give current prices and omission behavior. The examples leave unknown frequency limits unset.

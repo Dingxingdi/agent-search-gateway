@@ -8,6 +8,10 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Try [DeepSeek Search and Fetch through Vercel AI Gateway](README.md#deepseek-search-and-fetch) by changing a credential’s endpoint and key reference. Native DeepSeek remains the default.
+
 ## [11.0.0] - 2026-12-22
 
 ### Changed

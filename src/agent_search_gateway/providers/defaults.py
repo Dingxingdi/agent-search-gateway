@@ -361,6 +361,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": DeepSeekAdapter.search_policy,
                 "fetch": DeepSeekAdapter.fetch_policy,
             },
+            transport_kind=DeepSeekAdapter.transport_kind,
             bind_search=DeepSeekAdapter.bind_search,
         ),
         WebProviderRegistration(

@@ -286,22 +286,42 @@ Other Actors can reuse an adapter when their method, URL construction, authentic
 
 ### DeepSeek Search and Fetch
 
-`[providers.deepseek]` supports independent `web.enabled` and `fetch.enabled` flags, both false in the example. Each member of `credentials` supplies `api_url` and an `api_key_env` environment reference. `DEEPSEEK_API_KEY` is the example name; the resolver accepts another configured environment name and resolves no key while both stages are disabled. Enable the needed stages, supply the configured variable to the daemon and restart it. Existing installed configurations are not rewritten automatically.
+`[providers.deepseek]` supports independent `web.enabled` and `fetch.enabled` flags, both false in the example. Each member of `credentials` has its own `api_url` and `api_key_env`. With both flags off, the daemon resolves no DeepSeek key. Upgrade first, then [choose a route](../README.md#deepseek-search-and-fetch), enable the operations you need, supply the configured environment variable and restart the daemon. Existing configurations stay unchanged.
 
-The official base is `https://api.deepseek.com`. Search posts to `/v1/tools/search` and Fetch to `/v1/tools/fetch`, using the same member's Bearer key. Endpoint joining preserves a configured path prefix and handles the boundary slash; configure the base without either operation suffix. Optional DeepSeek fields follow the [provider options](#provider-options) contract. The existing `credential_strategy` and `use_proxy` controls retain their meaning. See the official [Search](https://api-docs.deepseek.com/api/search/) and [Fetch](https://api-docs.deepseek.com/api/fetch/) contracts, reviewed 2026-12-13.
+- **Native (default).** Use `https://api.deepseek.com` and `DEEPSEEK_API_KEY` or another configured environment name. The adapter appends `/v1/tools/search` or `/v1/tools/fetch` to the base, preserving custom path prefixes and handling the boundary slash. See the official [Search](https://api-docs.deepseek.com/api/search/) and [Fetch](https://api-docs.deepseek.com/api/fetch/) contracts reviewed 2026-12-13.
+- **Vercel trial.** Replace both values on the same member with `https://ai-gateway.vercel.sh` and `AI_GATEWAY_API_KEY`. Use the HTTPS root on this exact host, optionally with port 443 and a trailing slash. HTTP, userinfo, any other port, paths such as `/v1`, queries and fragments cause `CONFIG_ERROR` before dispatch. Other valid hosts keep native URL handling. NVIDIA logs inputs and outputs on fallback. Review [trial restrictions and billing](provider-rate-limits.md#vercel-ai-gateway-trial) before opting in.
+
+Each POST uses its selected member's Bearer key. The existing `credential_strategy` and `use_proxy` controls apply. A separately configured native member can receive a request after a Vercel member fails.
 
 ```bash
 agent-search-gateway search --keywords "retrieval evaluation" --providers '{"deepseek":[{"interface":"web"}]}'
 agent-search-gateway fetch https://example.org/
 ```
 
-`--providers '{"deepseek":[{"interface":"web"}]}'` selects enabled Search. `fetch` has no `--providers` flag: enabled Fetch providers and `fetch.order` determine selection. To isolate DeepSeek Fetch, use a temporary configuration that enables Fetch only for DeepSeek. An order entry alone still allows other enabled Fetch providers.
+`--providers` selects enabled Search. Fetch uses enabled providers and `fetch.order`. To isolate DeepSeek Fetch, enable Fetch only for DeepSeek.
 
-Search accepts nonblank queries of 1–128 characters after the normal outer-whitespace trim. It preserves the remaining text, including operators and internal whitespace, with no rewriting or truncation. By default it sends only `query`. The gateway reserves `query`, `ori_question` and `need_content`. A native override can change `count`. A nonblank `summary` supplies the abstract before `snippet`; neither becomes a body. The documented Search default `need_content=false` leaves `content` empty. If an actual body arrives, defensive parsing passes it only through the existing deferred cache pipeline; this is not a guarantee that Search returns page content.
+#### Requests and results
 
-Fetch sends the normalized `url` by default, limited to 8192 characters with no userinfo. A nonblank, UTF-8-encodable Markdown `content` becomes a candidate for the normal Judge and Safety stages. The native Fetch response documents no URL field: acceptance creates no returned-URL identity guarantee or redirect alias. The gateway's fixed safe errors do not forward arbitrary upstream text. Both request and response body previews are suppressed; HTTP status, safe error identifiers and existing candidate diagnostics remain available.
+Search prefers joined keywords and otherwise uses the question. The trimmed query must contain 1–128 characters. Operators and internal whitespace are preserved. With keywords, a distinct question up to 128 characters supplies `ori_question`. Longer secondary questions are omitted. The gateway reserves `query`, `ori_question` and `need_content` under [provider options](#provider-options). Without extra context or options, native Search sends only `query`. It accepts a `count` override and leaves `need_content=false` at its documented default.
 
-The example sets a local per-key limit of 25 requests per second for Search, Fetch and retries. Other configured services using the same key share this limit and must specify the same policy. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for the separate upstream quotas, per-domain Fetch throttling, successful-result billing and 402/429 meanings.
+Vercel Search pins `query` and `needContent=false`, maps `ori_question` to `oriQuestion` and accepts optional `count` (integer 1–50) and `localization` (IPv4 or IPv6 address without a zone ID). Both routes limit the normalized Fetch `url` to 8192 characters without userinfo. Vercel Fetch accepts no other fields. Unsupported fields or values fail the Vercel member before dispatch. Other eligible credentials remain available.
+
+On Vercel, the adapter requires one server-executed call to the requested tool (`deepseek_search` or `deepseek_fetch`) and one successful result with the same tool name and nonblank call ID. The input must match the exact query or normalized URL sent. This verifies the tool input only. It cannot establish the final page identity or create a redirect alias. Only the paired result enters the native parser. CLI and MCP outputs retain their usual formats and exclude model text, reasoning and routing metadata.
+
+An empty `results` array is a successful batch. Valid rows survive malformed siblings. Search prefers `summary` over `snippet` for metadata and never triggers Fetch. Fetch can reuse a cached Search body that passes judgment. If judgment rejects it, normal retrieval can proceed. Nonblank UTF-8 Markdown from Fetch still goes through Judge and Safety.
+
+#### Diagnosing Vercel requests
+
+Run `agent-search-gateway doctor` before restarting. If it reports incompatible settings for a DeepSeek credential, check the indicated index. For Vercel, use `https://ai-gateway.vercel.sh` without a `/v1` suffix and set the corresponding key variable.
+
+If the daemon is running, run `agent-search-gateway stop` in another terminal and wait for the foreground process to exit. Then run `agent-search-gateway start --debug` to see warnings on stderr and in the rotating `~/.cache/agent-search-gateway-cli/logs/debug.log`. Ordinary startup neither creates nor appends to this file. Diagnostics suppress body previews and use fixed error messages.
+
+- `vercel_model_failed` with `action=review_model_list` marks a reported model failure even if the backup succeeds. An observed `fallback` identifies the next attempt only. Check status and frequency before changing the list. An isolated failure cannot establish retirement.
+- `vercel_tool_failed` means a decoded HTTP success lacked a usable tool result. That member fails without a local model replay. Both warnings can occur on one request.
+
+Missing routing metadata can hide failures. A price change on a successful request can also pass silently. See [DeepSeek rate limits and billing](provider-rate-limits.md#deepseek-rate-limits-and-billing) for upstream quotas and costs.
+
+In the DeepSeek example, one gateway process allows a total of 25 HTTP requests per second for the same API key, including retries. Within that process, all active credentials using the key must specify matching limits. Separate processes maintain independent counters. If other processes or services use the same key, divide the upstream request budget among them or coordinate requests through a shared rate limiter.
 
 ### Upgrading and rolling back alphaXiv and Epochal
 
