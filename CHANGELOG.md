@@ -8,6 +8,8 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [11.2.0] - 2026-12-24
+
 ### Added
 
 - Both MCP transports now offer [`status()`](docs/public-interface.md#mcp-server) for the daemon's enabled public interfaces. Restart the upgraded MCP server and refresh the tool list once. Later daemon restarts need only a new status call.

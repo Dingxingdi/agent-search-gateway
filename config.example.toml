@@ -554,7 +554,7 @@ api_url = "https://api.openalex.org"
 
 [providers.dblp]
 academic.enabled = true
-academic.extra_body.app = "agent-search-gateway_11.1.0"
+academic.extra_body.app = "agent-search-gateway_11.2.0"
 # academic.extra_body.h = 10
 
 [[providers.dblp.credentials]]

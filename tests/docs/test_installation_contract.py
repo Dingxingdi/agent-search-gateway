@@ -17,7 +17,7 @@ def test_installation_sources_and_extras() -> None:
     installation = _section((_ROOT / "README.md").read_text(encoding="utf-8"), "## Installation")
     assert "after verified publication" in installation.lower()
     assert "agent-search-gateway==7.1.0" not in installation
-    git = "git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.1.0"
+    git = "git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.2.0"
     for extra in ("", "[mcp]"):
         name = f"agent-search-gateway{extra}"
         assert f"uv tool install '{name} @ {git}'" in installation
@@ -25,7 +25,7 @@ def test_installation_sources_and_extras() -> None:
         requirement = f"'{name}'" if extra else name
         assert f"uv tool install {requirement}`" in installation
     for suffix in ("-py3-none-any.whl", ".tar.gz"):
-        filename = f"agent_search_gateway-11.1.0{suffix}"
+        filename = f"agent_search_gateway-11.2.0{suffix}"
         assert f"uv tool install ./{filename}" in installation
         requirement = f"agent-search-gateway[mcp] @ file://$PWD/{filename}"
         assert f'uv tool install "{requirement}"' in installation
@@ -63,7 +63,7 @@ def test_site_and_release_guides_link_to_tested_installation() -> None:
         document = (_ROOT / path).read_text(encoding="utf-8")
         assert "uv tool install ." in document
         assert "uv tool install '.[mcp]'" in document
-        assert "PyPI" in document and "v11.1.0" in document
+        assert "PyPI" in document and "v11.2.0" in document
     assert "README.md#version-matched-configuration" in (_ROOT / "RELEASING.md").read_text()
     settings = (_ROOT / "docs/maintainers/repository-settings.md").read_text()
     assert "../../RELEASING.md#after-publishing" in settings
