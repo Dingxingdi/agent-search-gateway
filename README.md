@@ -446,7 +446,7 @@ The [example](config.example.toml) uses native DeepSeek with both operations dis
 
 1. Upgrade the gateway before switching. To try Vercel, replace both settings in the existing member. Keep only one pair of values. A Vercel-only member needs no native DeepSeek key.
 2. In `[providers.deepseek]`, set `web.enabled`, `fetch.enabled`, or both to `true`. Keep [Fetch post-processing](#fetch-llm-configuration-migration) configured separately.
-3. Set the chosen environment variable for the daemon. Run `agent-search-gateway stop` and `agent-search-gateway start` to reload. To switch back, restore both native values, supply the native key and restart again.
+3. Set the chosen environment variable and run `agent-search-gateway doctor`. Fix any errors before restarting. If the daemon is running, run `agent-search-gateway stop` in another terminal and wait for the foreground process to exit. Then run `agent-search-gateway start`. To switch back, restore both native values, supply the native key and repeat this step.
 
 ```bash
 agent-search-gateway search --keywords example --providers '{"deepseek":[{"interface":"web"}]}'
@@ -457,7 +457,7 @@ Search accepts 1–128 characters after trimming. The `summary` or fallback snip
 
 Native members append `/v1/tools/search` or `/v1/tools/fetch` to the base URL, preserving path prefixes. Use the exact HTTPS origin above for Vercel. Both routes retain `credential_strategy`, `use_proxy` and the [shared per-key limits](docs/provider-rate-limits.md#deepseek-rate-limits-and-billing).
 
-For [Vercel diagnostics](docs/public-interface.md#deepseek-search-and-fetch), start the daemon with `agent-search-gateway start --debug`. A `vercel_model_failed` warning can accompany a successful fallback. Check `vercel_tool_failed` for unusable tool results.
+For [Vercel diagnostics](docs/public-interface.md#diagnosing-vercel-requests), use `agent-search-gateway start --debug` in step 3. If the daemon is running, stop it and wait for it to exit before starting it with `--debug`. A `vercel_model_failed` warning can accompany a successful fallback. Check `vercel_tool_failed` for unusable tool results.
 
 #### alphaXiv paper search and Fetch
 

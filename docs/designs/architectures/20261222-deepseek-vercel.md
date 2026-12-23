@@ -15,7 +15,7 @@ A user with Vercel credits can opt into DeepSeek web search and page retrieval b
 
 ### Boundaries
 
-The [native DeepSeek design](20261213-deepseek.md) and the current implementation remain the baseline for every other origin. Keep the current query bound, optional original-question binding, summary preference and deferred body handling. Search never adds a Fetch call. This supersedes the older issue's suggestion to request page bodies on every search.
+The [native DeepSeek design](20261213-deepseek.md) and the current implementation remain the baseline for every other origin. Keep the current query bound, optional original-question binding, summary preference and deferred body handling. Search never adds a Fetch call. The [maintainer clarification for #98](https://github.com/Dingxingdi/agent-search-gateway/pull/160#issuecomment-7978088476) supersedes the original request for page bodies on every search.
 
 No second provider ID, public model or backend setting, new CLI/MCP option, shared transport abstraction, SDK dependency, Node.js process, price lookup or local model retry loop. Keep the public provider contracts and the pure-Python installation unchanged.
 
@@ -31,12 +31,12 @@ The runtime continues to create a `DeepSeekAdapter` for each credential. On the 
 
 ### 3.1 Runtime and endpoint selection
 
-**Choose once per credential.** In `providers/web/deepseek.py`, keep the registration, factory signature, input policies and validation. Delegate endpoint classification to the private module during adapter construction. A private flag gates the two send sites. The helper imports only existing shared dependencies and never imports the adapter, runtime, CLI or scheduler. This leaves a small branch in each operation and avoids registering another provider or branching in shared configuration code.
+**Check active credentials before restart.** During review, the [preflight check](https://github.com/Dingxingdi/agent-search-gateway/pull/160#issuecomment-7978127335) exposed a gap between `doctor` and startup. The existing DeepSeek registration now uses `transport_kind` so both commands check each active member, leaving disabled members alone. The hook and adapter constructor use the same private classifier. The adapter stores the route once per member. A private flag gates the two send sites. The helper imports only existing shared dependencies and never imports the adapter, runtime, CLI or scheduler. This leaves a small branch in each operation and avoids registering another provider or branching in shared configuration code.
 
 | Configured base | Behavior |
 | --- | --- |
 | `https://ai-gateway.vercel.sh` | Select the Vercel route. Allow the root slash and explicit default port 443. |
-| Same host with HTTP, credentials in the authority, another port, a non-root path, query or fragment | Reject before network I/O. Give the user the supported origin. Never silently retry against a different origin. |
+| Same host with HTTP, credentials in the authority, another port, a non-root path, query or fragment | Reject before network I/O. Configuration errors identify the credential index and fields. Direct construction reports the supported origin. Never silently retry against a different origin. |
 | Any other valid host | Keep native DeepSeek URL joining, including custom path prefixes. A Vercel hostname in a path, query, subdomain or suffix cannot activate Vercel. |
 
 Parse the actual host using the HTTP client's URL semantics. Compare the complete host case-insensitively and use a fixed HTTPS destination for the selected route. A string search or suffix match could select the wrong protocol. Requiring the origin means users must remove endpoint suffixes such as `/v1` when copying a Chat Completions base.
@@ -74,7 +74,7 @@ Diagnostics remain best effort and independent of acceptance. Missing routing de
 
 ### 3.6 Removal
 
-Switch credentials away from the Vercel origin before removing support. Delete `_deepseek_vercel.py` and remove its import, classification and send branches from `deepseek.py`. Remove the three dedicated tests and the Vercel-specific configuration and usage guidance. Preserve historical changelog entries. Run the existing native and custom-origin tests. No dependency, registry, cache, config schema or wire-format migration is needed.
+Switch credentials away from the Vercel origin before removing support. Remove the DeepSeek `transport_kind` binding in `providers/defaults.py`. Delete `_deepseek_vercel.py` and remove its import, classification hook and send branches from `deepseek.py`. Remove the three dedicated tests and the Vercel-specific configuration and usage guidance. Preserve historical changelog entries. Run the existing native and custom-origin tests. No dependency, registry, cache, config schema or wire-format migration is needed.
 
 ## 4. Component catalog
 
@@ -97,6 +97,7 @@ The pseudocode shows existing public flows around the only new decision points. 
 ```text
 on daemon startup or restart:
     resolve the provider table, active environment references and key limits
+    check each active DeepSeek origin as in doctor
     if configuration or an active secret is invalid:
         return the existing sanitized configuration error
     if both DeepSeek interfaces are disabled:
@@ -237,7 +238,7 @@ Disclose the trial-only fallback and data exposure in the opt-in example and doc
 
 | Area | Expected files relative to the worktree |
 | --- | --- |
-| Production | Modify `src/agent_search_gateway/providers/web/deepseek.py`. Add `src/agent_search_gateway/providers/web/_deepseek_vercel.py`. |
+| Production | Modify `src/agent_search_gateway/providers/web/deepseek.py`. Add `src/agent_search_gateway/providers/web/_deepseek_vercel.py`. Bind the active-member hook in the existing `providers/defaults.py` entry. |
 | Dedicated tests | Add `tests/providers/web/test_deepseek_vercel.py`, `tests/acceptance/test_deepseek_vercel.py` and `tests/integration/test_live_deepseek_vercel.py`. |
 | Examples and guidance | Update `config.example.toml`, `README.md`, `docs/public-interface.md`, `docs/provider-rate-limits.md` and `CHANGELOG.md`. |
 

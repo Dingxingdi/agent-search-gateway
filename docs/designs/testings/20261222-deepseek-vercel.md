@@ -82,7 +82,7 @@ Reuse the private daemon and temporary `RuntimePaths` approach from `tests/accep
 2. **Search then Fetch.** A fallback success yields ordinary Search rows. Metadata alone never starts Fetch. An explicit Fetch goes through judgment and safety and a repeated ready URL reuses cached data. A genuine Search body accepted by the judge avoids retrieval. Rejecting it permits normal Fetch. Assert no envelope, model prose or warning in user results.
 3. **Fallback boundaries.** Give native and Vercel members distinct secrets. Exercise both orders with the first member failing. Check the exact destination and credential of every request. A valid empty Search stops rotation. Preserve a successful peer in plan order on exhaustion and return `ALL_PROVIDERS_FAILED` only when every call fails.
 4. **State and cleanup.** A mismatched Fetch result never enters the store as content. Execution exhaustion leaves the URL retryable. Verify a later success, semantic rejection and a post-processing failure without replaying the tool. Cancel an in-flight operation and prove a later request can acquire the same key and URL. Close the daemon and clients.
-5. **Removal.** Reconfigure the same provider for a custom native origin and rerun both operations with no Vercel requirements. Review the diff against architecture §6.5. The production change stays within the DeepSeek adapter and its private helper. Preserve shared configuration, registry, executor, logging, CLI, MCP, dependencies and lockfile. Leave the native suites independent of the private helper.
+5. **Removal.** Reconfigure the same provider for a custom native origin and rerun both operations with no Vercel requirements. Review the diff against architecture §6.5. The only production change outside the DeepSeek adapter and its private helper is the `transport_kind` binding in the existing DeepSeek registration. Verify `doctor` and startup reject an invalid second active member and skip the origin check when both interfaces are off. Preserve the shared resolver and registry APIs, executor, logging, CLI, MCP, dependencies and lockfile. Leave the native suites independent of the private helper.
 
 ## 6. Opt-in live checks
 
@@ -117,8 +117,19 @@ uv run --locked --group docs --extra mcp python scripts/build_docs.py
 For the two real operations, select just the dedicated file and the live test names.
 
 ```bash
-WEB_SEARCH_RUN_INTEGRATION=1 uv run --locked --extra mcp pytest -q -rs \
+WEB_SEARCH_RUN_INTEGRATION=1 uv run --locked --extra mcp pytest -q -rs -s \
   tests/integration/test_live_deepseek_vercel.py -k 'test_live_deepseek_vercel_search or test_live_deepseek_vercel_fetch'
 ```
 
-Check the example, README, public interface, rate limits and changelog for consistent opt-in, billing and fallback guidance. Record offline results, native regressions, documentation checks and each live outcome separately. Report skips and blockers explicitly. Neither a mock success nor a skipped real call establishes live compatibility. This document defines the acceptance criteria. It records no implementation test results.
+Check the example, README, public interface, rate limits and changelog for consistent opt-in, billing and fallback guidance. Record offline results, native regressions, documentation checks and each live outcome separately. Report skips and blockers explicitly. Neither a mock success nor a skipped real call establishes live compatibility.
+
+## 8. Implementation probe record
+
+The [contributor's report for PR #160](https://github.com/Dingxingdi/agent-search-gateway/pull/160) records the two opt-in adapter probes below. The maintainer did not repeat these billable calls during review.
+
+| Probe | POSTs | HTTP | Observed model | Match against the paired tool result |
+| --- | ---: | ---: | --- | --- |
+| Search | 1 | 200 | `recursive/flint-v1.1` | 5 hits matched returned rows |
+| Fetch | 1 | 200 | `recursive/flint-v1.1` | Both candidate fields matched the 1,300-byte UTF-8 body |
+
+The [probe code](../../../tests/integration/test_live_deepseek_vercel.py) verifies the tool name, execution flag, call ID and target independently of the adapter. The command in §7 prints the safe per-operation measurements when explicitly enabled. Counts and page length can change. The tests compare the current results with their own responses.

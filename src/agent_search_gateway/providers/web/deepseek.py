@@ -133,6 +133,12 @@ class DeepSeekAdapter:
     fetch_policy = OperationPolicy(protected=(("url",), ("urls",), *OUT_OF_BAND_ACTIONS))
 
     @staticmethod
+    def transport_kind(options: Mapping[str, object], has_api_key: bool) -> str:
+        # Only active members reach this hook during doctor and daemon startup.
+        api_url = configured_string(options.get("api_url"), "api_url")
+        return "vercel" if _deepseek_vercel.uses_gateway(api_url) else "native"
+
+    @staticmethod
     def bind_search(
         inputs: SearchInputs, options: PreparedOptions | None, policy: OperationPolicy | None
     ) -> BoundSearch | None:

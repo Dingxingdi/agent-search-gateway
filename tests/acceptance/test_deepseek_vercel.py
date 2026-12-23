@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
 from agent_search_gateway.models import (
     ErrorResponse,
@@ -30,6 +31,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _completion,
     _gateway,
 )
+from tests.doctor._support import environment_name, write_valid_config
 from tests.support.live_config import TEMPLATE, provider_template
 
 _ORIGIN = "https://ai-gateway.vercel.sh"
@@ -106,7 +108,7 @@ async def _startup_error(
             _no_network(calls),
             web=("deepseek",),
             web_options=options,
-            environ={_ENV_NAME: _KEY},
+            environ=_POOL_ENV,
         ):
             pytest.fail("Invalid credential reached daemon startup")
 
@@ -117,13 +119,52 @@ async def _startup_error(
     return caught.value
 
 
+@pytest.mark.parametrize(
+    ("web", "fetch", "suffix", "valid"),
+    [
+        (True, False, "/v1", False),
+        (False, True, "/private-path", False),
+        (True, True, ":443/", True),
+        (False, False, "/v1", True),
+    ],
+)
+async def test_doctor_checks_each_active_deepseek_origin(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    web: bool,
+    fetch: bool,
+    suffix: str,
+    valid: bool,
+) -> None:
+    write_valid_config(paths.config_file)
+    data = tomllib.loads(paths.config_file.read_text(encoding="utf-8"))
+    member = {**_CREDENTIAL, "api_url": f"{_ORIGIN}{suffix}"}
+    members = [_NATIVE_CREDENTIAL, member]
+    data["providers"].update(_options(web=web, fetch=fetch, credentials=members))
+    monkeypatch.setattr("agent_search_gateway.doctor.load_toml", lambda path: data)
+    environ = {environment_name(): "synthetic-llm"}
+    if web or fetch:
+        environ.update(_POOL_ENV)
+    report = await run_doctor(paths, environ=environ)
+    assert report.exit_code == (0 if valid else 1)
+    if not valid:
+        assert "providers.deepseek.credentials[1]" in report.checks[0].message
+        assert "api_url" in report.checks[0].message
+        assert suffix not in repr(report)
+    assert _KEY not in repr(report)
+    assert not paths.socket_file.exists()
+
+
 @pytest.mark.parametrize(("web", "fetch"), [(True, False), (False, True), (True, True)])
 async def test_active_gateway_rejects_invalid_origin_at_startup(
     paths: RuntimePaths, web: bool, fetch: bool
 ) -> None:
     invalid = {**_CREDENTIAL, "api_url": f"{_ORIGIN}/private-path"}
-    error = await _startup_error(paths, _options(web=web, fetch=fetch, credentials=[invalid]))
-    assert error.message == f"DeepSeek Vercel credentials require the origin {_ORIGIN}"
+    options = _options(web=web, fetch=fetch, credentials=[_NATIVE_CREDENTIAL, invalid])
+    error = await _startup_error(paths, options)
+    assert error.message == (
+        "providers.deepseek.credentials[1] has incompatible settings for api_url, api_key_env"
+    )
     assert error.__context__ is error.__cause__ is None
 
 
@@ -152,13 +193,15 @@ async def test_gateway_preserves_credential_validation(
     assert "private-invalid-url" not in failure.message
 
 
-async def test_disabled_gateway_needs_no_key_or_member(paths: RuntimePaths) -> None:
+@pytest.mark.parametrize("suffix", ["", "/v1"])
+async def test_disabled_gateway_needs_no_key_or_member(paths: RuntimePaths, suffix: str) -> None:
+    member = {**_CREDENTIAL, "api_url": f"{_ORIGIN}{suffix}"}
     calls: list[httpx.Request] = []
     async with _gateway(
         paths,
         _no_network(calls),
         web=("deepseek",),
-        web_options=_options(web=False, fetch=False, credentials=[_CREDENTIAL]),
+        web_options=_options(web=False, fetch=False, credentials=[member]),
     ) as runtime:
         assert runtime.web_search_providers == ()
         assert runtime.web_fetch_providers == ()

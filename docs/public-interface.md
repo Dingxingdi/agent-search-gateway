@@ -312,7 +312,9 @@ An empty `results` array is a successful batch. Valid rows survive malformed sib
 
 #### Diagnosing Vercel requests
 
-Run `agent-search-gateway start --debug` to see warnings on stderr and in the rotating `~/.cache/agent-search-gateway-cli/logs/debug.log`. Ordinary startup neither creates nor appends to this file. Diagnostics suppress body previews and use fixed error messages.
+Run `agent-search-gateway doctor` before restarting. If it reports incompatible settings for a DeepSeek credential, check the indicated index. For Vercel, use `https://ai-gateway.vercel.sh` without a `/v1` suffix and set the corresponding key variable.
+
+If the daemon is running, run `agent-search-gateway stop` in another terminal and wait for the foreground process to exit. Then run `agent-search-gateway start --debug` to see warnings on stderr and in the rotating `~/.cache/agent-search-gateway-cli/logs/debug.log`. Ordinary startup neither creates nor appends to this file. Diagnostics suppress body previews and use fixed error messages.
 
 - `vercel_model_failed` with `action=review_model_list` marks a reported model failure even if the backup succeeds. An observed `fallback` identifies the next attempt only. Check status and frequency before changing the list. An isolated failure cannot establish retirement.
 - `vercel_tool_failed` means a decoded HTTP success lacked a usable tool result. That member fails without a local model replay. Both warnings can occur on one request.

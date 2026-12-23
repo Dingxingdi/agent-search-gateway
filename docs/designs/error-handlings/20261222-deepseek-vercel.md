@@ -24,7 +24,7 @@ The configured order is `recursive/flint-v1.1` followed by `nvidia/nemotron-3.5-
 | --- | --- |
 | Disabled provider or disabled interface | Preserve existing eligibility and secret resolution. No startup probe. |
 | Missing active key, invalid configured credential or invalid quota policy | Keep the existing configuration failure. Never quote the key or a rejected endpoint. |
-| Exact Vercel host with an unsupported scheme, userinfo, nondefault port, path other than the root, query or fragment | Fail during active adapter construction with `CONFIG_ERROR` and a fixed description of the supported origin. Do not switch the member to native mode. |
+| Exact Vercel host with an unsupported scheme, userinfo, nondefault port, path other than the root, query or fragment | `doctor` and startup reject the active member at configuration resolution with the credential index and field names. Direct adapter construction still reports the required origin. Both paths use `CONFIG_ERROR` and never switch to native mode. |
 | Other valid host, including a Vercel substring in a different hostname or path | Retain existing native endpoint handling. Never attach Vercel model headers or tool instructions. |
 | Invalid public input, disabled selection or protected request field | Keep current request validation and option policy. No Vercel-specific public error. |
 | Blank query, query outside 1–128 characters, URL exceeding 8,192 characters or URL with userinfo | Keep the existing member-local validation before sending. No truncation, rewrite or silent stripping. |
