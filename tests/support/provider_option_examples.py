@@ -44,8 +44,10 @@ EXAMPLES: list[tuple[CaseKey, str, object]] = [
     (("web", "scrape_do", "fetch"), "render", True),
     (("web", "zenrows", "search"), "mode", "auto"),
     (("web", "zenrows", "fetch"), "mode", "auto"),
+    (("web", "decodo", "search"), "limit", 20),
     (("web", "decodo", "fetch"), "proxy_pool", "standard"),
     (("web", "decodo", "fetch"), "headless", "html"),
+    (("web", "decodo", "fetch"), "main_content", True),
     (("web", "scraperapi", "fetch"), "render", True),
     (("web", "scrapingant", "fetch"), "browser", False),
     (("web", "youcom", "search"), "count", 10),
@@ -167,6 +169,9 @@ async def check_example_request(
         return
 
     case = CASES[key]
+    if key == ("academic", "dblp", "search"):
+        assert origin == "https://api.dblp.org"
+        case = replace(case, path="/v1/search/publ/api")
     second = case.second_branch
     branches = (case,) if second is None else (case, second)
     directory = FIXTURES / "academic" if family == "academic" and name != "valyu" else FIXTURES

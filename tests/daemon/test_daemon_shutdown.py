@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -9,9 +10,11 @@ from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
     ErrorResponse,
+    ProviderInventory,
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
+    StatusRequest,
     SuccessResponse,
 )
 from agent_search_gateway.paths import RuntimePaths
@@ -50,6 +53,7 @@ class _Fetch:
 
 
 class _Runtime:
+    public_providers: ProviderInventory = ()
     option_privacy = OptionPrivacy()
 
     def __init__(self) -> None:
@@ -113,6 +117,78 @@ async def test_shutdown_rejects_new_work_waits_or_cancels_active_requests_and_cl
     assert not runtime.search_orchestrator.cancelled.is_set()
     assert runtime.close_calls == 1
     assert not paths.socket_file.exists()
+
+
+async def test_status_during_busy_workflow_and_shutdown_on_same_socket(tmp_path: Path) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _Runtime()
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    task = asyncio.create_task(daemon.start())
+    async with asyncio.timeout(3):
+        await daemon.ready.wait()
+        slow = asyncio.create_task(send_request(paths.socket_file, SearchRequest(("slow",))))
+        reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+        try:
+            await runtime.search_orchestrator.entered.wait()
+            active = daemon._active_workflows.copy()
+            assert len(active) == 1
+            writer.write(encode_request(StatusRequest()))
+            await writer.drain()
+            assert parse_response_frame(await reader.readline()) == SuccessResponse(
+                '{"running":true,"providers":{}}'
+            )
+            assert not daemon.shutting_down
+            stop = asyncio.create_task(send_request(paths.socket_file, ShutdownRequest()))
+            await _wait_until_shutting_down(daemon)
+            writer.write(encode_request(StatusRequest()))
+            await writer.drain()
+            assert parse_response_frame(await reader.readline()) == ErrorResponse(
+                ErrorCode.DAEMON_SHUTTING_DOWN, "Daemon is shutting down"
+            )
+            assert daemon._active_workflows == active
+            assert runtime.search_orchestrator.calls == 1
+            runtime.search_orchestrator.release.set()
+            assert await slow == SuccessResponse("done")
+            assert await stop == SuccessResponse("Daemon stopped.")
+        finally:
+            runtime.search_orchestrator.release.set()
+            writer.close()
+            await writer.wait_closed()
+            await daemon.stop_for_test()
+            await task
+
+
+async def test_status_blocked_drain_does_not_block_shutdown(tmp_path: Path) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    daemon = ForegroundDaemon(paths, runtime_factory=_Runtime)
+    task = asyncio.create_task(daemon.start())
+    draining = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_drain() -> None:
+        draining.set()
+        await release.wait()
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(encode_request(StatusRequest()))
+    reader.feed_eof()
+    writer = MagicMock(spec=asyncio.StreamWriter)
+    writer.drain.side_effect = blocked_drain
+    await daemon.ready.wait()
+    connection = asyncio.create_task(daemon._handle_connection(reader, writer))
+    try:
+        async with asyncio.timeout(2):
+            await draining.wait()
+            assert not daemon._active_workflows
+            assert await send_request(paths.socket_file, ShutdownRequest()) == SuccessResponse(
+                "Daemon stopped."
+            )
+            assert not connection.done()
+    finally:
+        release.set()
+        await connection
+        await daemon.stop_for_test()
+        await task
 
 
 async def test_shutdown_drains_request_without_waiting_for_persistent_socket(

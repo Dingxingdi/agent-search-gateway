@@ -92,6 +92,7 @@ async def test_native_redaction_with_registered_secret(
                         "link": "https://example.com/result",
                         "title": "Result",
                         "description": "PRIVATE_SNIPPET",
+                        "outline": ["PRIVATE_SNIPPET", "PRIVATE_OUTLINE"],
                     }
                 ],
             }
@@ -119,9 +120,10 @@ async def test_native_redaction_with_registered_secret(
         if outcome == "success":
             result = await invoke()
             if stage == "search":
-                assert result == [
-                    KeywordSearchHit("https://example.com/result", "Result", "PRIVATE_SNIPPET")
-                ]
+                snippet = "PRIVATE_SNIPPET"
+                if provider == "decodo":
+                    snippet += " PRIVATE_OUTLINE"
+                assert result == [KeywordSearchHit("https://example.com/result", "Result", snippet)]
             else:
                 assert result == URLFetchCandidate(response_bodies[0], response_bodies[0])
         else:
@@ -164,6 +166,7 @@ async def test_native_redaction_with_registered_secret(
         assert value not in surfaced
     assert "PRIVATE_QUERY" not in logged
     assert "PRIVATE_SNIPPET" not in logged
+    assert "PRIVATE_OUTLINE" not in logged + surfaced
     assert "PRIVATE_RESPONSE_BODY" not in without_debug_body_previews(logged)
     previews = [
         vars(record)["gateway_fields"]

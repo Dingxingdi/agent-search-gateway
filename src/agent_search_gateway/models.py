@@ -16,6 +16,11 @@ if TYPE_CHECKING:
     from .providers.contracts import URLFetchCandidate
 
 
+PublicInterface: TypeAlias = Literal["web", "academic", "fetch"]
+PUBLIC_INTERFACES: tuple[PublicInterface, ...] = ("web", "academic", "fetch")
+ProviderInventory: TypeAlias = tuple[tuple[str, tuple[PublicInterface, ...]], ...]
+
+
 class URLStatus(StrEnum):
     NEED_FETCH = "need_fetch"
     NEED_JUDGE = "need_judge"
@@ -152,7 +157,12 @@ class ShutdownRequest:
     pass
 
 
-Request: TypeAlias = SearchRequest | URLFetchRequest | ShutdownRequest
+@dataclass(frozen=True, slots=True)
+class StatusRequest:
+    pass
+
+
+Request: TypeAlias = SearchRequest | URLFetchRequest | ShutdownRequest | StatusRequest
 
 
 @dataclass(frozen=True, slots=True)

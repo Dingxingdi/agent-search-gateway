@@ -1,4 +1,4 @@
-"""MCP server for the gateway search and Fetch tools."""
+"""MCP server for the gateway tools."""
 
 import asyncio
 import sys
@@ -24,46 +24,136 @@ from .adapter import AdapterFailure, GatewayAdapter
 
 @with_config(strict=True, extra="forbid")
 class _SearchEntry(TypedDict, total=False):
-    model: str
-    extra_body: dict[str, object]
-    interface: Literal["web", "academic"]
+    model: Annotated[
+        str,
+        Field(
+            description=(
+                "Model override for this LLM or Agent call. Put it directly in the entry. Native "
+                "search providers reject model overrides."
+            )
+        ),
+    ]
+    extra_body: Annotated[
+        dict[str, object],
+        Field(
+            description=(
+                "Provider-specific options for this call, merged over its configured defaults. "
+                "Supported for native and LLM searches. Agent searches reject this field."
+            )
+        ),
+    ]
+    interface: Annotated[
+        Literal["web", "academic"],
+        Field(
+            description=(
+                "Select web or academic for this entry. Leave it out to try both where enabled. "
+                "Check that any overrides apply to every selected interface."
+            )
+        ),
+    ]
 
 
 @with_config(strict=True, extra="forbid")
 class _SearchArgs(TypedDict, total=False):
-    keywords: Annotated[list[str], Field(min_length=1)]
-    question: str
-    providers: Annotated[
-        dict[str, Annotated[list[_SearchEntry], Field(min_length=1)]], Field(min_length=1)
+    keywords: Annotated[
+        list[str],
+        Field(
+            min_length=1,
+            description=(
+                "Nonempty array of nonblank terms for one search expression. Use key concepts, "
+                "names and qualifiers. Terms are joined with spaces. Some sources, including "
+                "arXiv, require keywords."
+            ),
+        ),
     ]
-    include_others: bool
+    question: Annotated[
+        str,
+        Field(
+            description=(
+                "One nonblank natural-language question with the context and constraints for the "
+                "same search. LLM and Agent searches require it. Calls missing their required "
+                "input are skipped."
+            )
+        ),
+    ]
+    providers: Annotated[
+        dict[str, Annotated[list[_SearchEntry], Field(min_length=1)]],
+        Field(
+            min_length=1,
+            examples=[{"dblp": [{"interface": "academic", "extra_body": {"h": 5}}]}],
+            description=(
+                "Optional object mapping each exact, case-sensitive provider name to a nonempty "
+                "array of call entries. Each entry can make separate calls. By default only named "
+                "providers run when this object is supplied. Omit unused fields. If dblp is "
+                'enabled, {"dblp":[{"interface":"academic"}]} selects its academic interface.'
+            ),
+        ),
+    ]
+    include_others: Annotated[
+        bool,
+        Field(
+            description=(
+                "With providers set, pass true to also run eligible providers whose names you "
+                "omitted. Defaults to false for an explicit selection. This leaves the interfaces "
+                "selected for named providers unchanged."
+            )
+        ),
+    ]
 
 
 _SEARCH_ARGS = TypeAdapter(_SearchArgs)
 
 
 class _FetchArgs(BaseModel, strict=True, extra="forbid"):
-    url: str
-    focus: str | None = None
-    options: dict[str, object] = Field(default_factory=dict)
+    url: str = Field(
+        description="One absolute HTTP or HTTPS URL. You can supply it without a prior search."
+    )
+    focus: str | None = Field(
+        default=None,
+        description=(
+            "Topic or question for a focused summary. Omit it, pass null or leave it blank to "
+            "receive the accepted content without this summary step."
+        ),
+    )
+    options: dict[str, object] = Field(
+        default_factory=dict,
+        description=(
+            "Object mapping exact provider names to Fetch option objects. Values apply only if the "
+            "gateway tries that provider. Use objects directly, without Search entry arrays or an "
+            'extra_body wrapper. For enabled Decodo Fetch, use {"decodo":{"main_content":true}} to '
+            "request main content."
+        ),
+    )
 
 
 _TOOLS = {
     "search": (
         _SEARCH_ARGS.json_schema(),
-        "Search with keywords, a question, or both. Return JSONL text. "
-        "Map each exact provider name to an array of entries. Set interface to web or academic. "
-        "Omitting interface tries all enabled search interfaces and can increase costs. "
-        "Set model at the entry root and native options in extra_body where supported. "
-        "Set include_others to run eligible providers whose names were omitted. "
-        "Never include secrets.",
+        "Find web sources and academic papers for one information need. Supply keywords, a "
+        "question, or both. For broad coverage, supply both concise terms and a complete question. "
+        "Omit providers by default. This runs every enabled search interface that can use the "
+        "input. Use status for exact provider names and enabled interfaces. Omitting interface in "
+        "an entry tries all enabled search interfaces for that name, which can increase costs. "
+        "Return JSONL text with web and paper rows, or an empty string for no results. Snippets "
+        "can be incomplete and generated results may be unverified. Keep secrets out of queries "
+        "and options.",
     ),
     "fetch": (
         _FetchArgs.model_json_schema(),
-        "Fetch an HTTP(S) URL directly and return its final text, optionally focused on a topic. "
-        "Set native or LLM Fetch options in an object keyed by exact provider name. "
-        "Options do not select providers, change post-processing or bypass cached content. "
-        "Never include secrets.",
+        "Fetch an HTTP(S) URL directly, including a URL you already know. Omit focus for the "
+        "accepted page text. Supply focus for a model-generated summary about that topic. The "
+        "result is text and may report that the URL is unavailable. The gateway can reuse cached "
+        "content. Use status to find enabled Fetch providers. Native or LLM options are keyed by "
+        "exact provider name and cannot select a provider, change post-processing or bypass the "
+        "cache. Never include secrets.",
+    ),
+    "status": (
+        {"type": "object", "properties": {}, "additionalProperties": False},
+        "Check the local gateway and list enabled provider names and interfaces. Takes no "
+        "arguments. Returns JSON text with running and providers. Use web and academic for Search "
+        "selection. The fetch label indicates Fetch support. The list reflects the configuration "
+        "loaded by the daemon. This read-only check makes no upstream requests and cannot verify "
+        "provider health or remaining quota.",
     ),
 }
 
@@ -95,13 +185,23 @@ def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
     ) -> types.CallToolResult:
         if params.name not in tools:
             raise MCPError(types.INVALID_PARAMS, "Unknown gateway tool.")
+        if (
+            params.name == "status"
+            and "arguments" in params.model_fields_set
+            and params.arguments != {}
+        ):
+            raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments.")
         try:
             if params.name == "search":
                 fields = _SEARCH_ARGS.validate_python(params.arguments)
                 text = await adapter.search(fields)
-            else:
+            elif params.name == "status":
+                text = await adapter.status()
+            elif params.name == "fetch":
                 args = _FetchArgs.model_validate(params.arguments)
                 text = await adapter.fetch(args.url, args.focus, options=args.options)
+            else:
+                raise RuntimeError("Unimplemented gateway tool.")
         except (ValidationError, InputFailure, OptionError):
             pass
         except AdapterFailure as exc:

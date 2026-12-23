@@ -82,30 +82,122 @@ def _text(result: types.CallToolResult, *, error: bool = False) -> str:
     return item.text
 
 
+_DESCRIPTIONS = {
+    "search": (
+        "Find web sources and academic papers for one information need. Supply keywords, a "
+        "question, or both. For broad coverage, supply both concise terms and a complete question. "
+        "Omit providers by default. This runs every enabled search interface that can use the "
+        "input. Use status for exact provider names and enabled interfaces. Omitting interface in "
+        "an entry tries all enabled search interfaces for that name, which can increase costs. "
+        "Return JSONL text with web and paper rows, or an empty string for no results. Snippets "
+        "can be incomplete and generated results may be unverified. Keep secrets out of queries "
+        "and options."
+    ),
+    "fetch": (
+        "Fetch an HTTP(S) URL directly, including a URL you already know. Omit focus for the "
+        "accepted page text. Supply focus for a model-generated summary about that topic. The "
+        "result is text and may report that the URL is unavailable. The gateway can reuse cached "
+        "content. Use status to find enabled Fetch providers. Native or LLM options are keyed by "
+        "exact provider name and cannot select a provider, change post-processing or bypass the "
+        "cache. Never include secrets."
+    ),
+    "status": (
+        "Check the local gateway and list enabled provider names and interfaces. Takes no "
+        "arguments. Returns JSON text with running and providers. Use web and academic for Search "
+        "selection. The fetch label indicates Fetch support. The list reflects the configuration "
+        "loaded by the daemon. This read-only check makes no upstream requests and cannot verify "
+        "provider health or remaining quota."
+    ),
+}
+
+
 def _assert_schemas(tools: list[types.Tool]) -> None:
-    assert sorted(tool.name for tool in tools) == ["fetch", "search"]
+    assert sorted(tool.name for tool in tools) == ["fetch", "search", "status"]
     for tool in tools:
         schema = tool.input_schema
         properties = schema["properties"]
         assert schema["type"] == "object" and schema["additionalProperties"] is False
-        assert tool.output_schema is None
+        assert "outputSchema" not in tool.model_dump(by_alias=True, exclude_none=True)
+        assert tool.description == _DESCRIPTIONS[tool.name]
+        if tool.name == "status":
+            assert schema == {"type": "object", "properties": {}, "additionalProperties": False}
+            continue
         if tool.name == "fetch":
-            description = tool.description or ""
-            assert "HTTP(S) URL directly" in description
-            assert "optionally" in description and "focus" in description
+            assert {k: v.get("description") for k, v in properties.items()} == {
+                "url": (
+                    "One absolute HTTP or HTTPS URL. You can supply it without a prior search."
+                ),
+                "focus": (
+                    "Topic or question for a focused summary. Omit it, pass null or leave it blank "
+                    "to receive the accepted content without this summary step."
+                ),
+                "options": (
+                    "Object mapping exact provider names to Fetch option objects. Values apply "
+                    "only if the gateway tries that provider. Use objects directly, without Search "
+                    "entry arrays or an extra_body wrapper. For enabled Decodo Fetch, use "
+                    '{"decodo":{"main_content":true}} to request main content.'
+                ),
+            }
             assert schema["required"] == ["url"] and properties["url"]["type"] == "string"
             assert set(properties) == {"url", "focus", "options"}
             assert properties["options"]["type"] == "object"
             assert properties["focus"]["default"] is None
             assert {option["type"] for option in properties["focus"]["anyOf"]} == {"string", "null"}
         else:
-            assert set(properties) == {"keywords", "question", "providers", "include_others"}
+            assert {k: v.get("description") for k, v in properties.items()} == {
+                "keywords": (
+                    "Nonempty array of nonblank terms for one search expression. Use key concepts, "
+                    "names and qualifiers. Terms are joined with spaces. Some sources, including "
+                    "arXiv, require keywords."
+                ),
+                "question": (
+                    "One nonblank natural-language question with the context and constraints for "
+                    "the same search. LLM and Agent searches require it. Calls missing their "
+                    "required input are skipped."
+                ),
+                "providers": (
+                    "Optional object mapping each exact, case-sensitive provider name to a "
+                    "nonempty array of call entries. Each entry can make separate calls. By "
+                    "default only named providers run when this object is supplied. Omit unused "
+                    'fields. If dblp is enabled, {"dblp":[{"interface":"academic"}]} selects its '
+                    "academic interface."
+                ),
+                "include_others": (
+                    "With providers set, pass true to also run eligible providers whose names you "
+                    "omitted. Defaults to false for an explicit selection. This leaves the "
+                    "interfaces selected for named providers unchanged."
+                ),
+            }
+            assert "anyOf" not in schema
             assert not schema.get("required")
             assert properties["keywords"]["minItems"] == 1
             assert properties["providers"]["minProperties"] == 1
             assert properties["providers"]["additionalProperties"]["minItems"] == 1
             assert properties["question"]["type"] == "string"
             assert properties["include_others"]["type"] == "boolean"
+            providers = properties["providers"]
+            assert providers.get("examples") == [
+                {"dblp": [{"interface": "academic", "extra_body": {"h": 5}}]}
+            ]
+            assert "propertyNames" not in providers and "enum" not in providers
+            ref = providers["additionalProperties"]["items"]["$ref"]
+            assert ref.startswith("#/$defs/")
+            entry = schema["$defs"][ref.split("/")[-1]]
+            assert {k: v.get("description") for k, v in entry["properties"].items()} == {
+                "interface": (
+                    "Select web or academic for this entry. Leave it out to try both where "
+                    "enabled. Check that any overrides apply to every selected interface."
+                ),
+                "model": (
+                    "Model override for this LLM or Agent call. Put it directly in the entry. "
+                    "Native search providers reject model overrides."
+                ),
+                "extra_body": (
+                    "Provider-specific options for this call, merged over its configured defaults. "
+                    "Supported for native and LLM searches. Agent searches reject this field."
+                ),
+            }
+            assert entry["properties"]["interface"]["enum"] == ["web", "academic"]
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
@@ -118,6 +210,8 @@ async def test_transport_recovery_and_handshake(
         if mode == "legacy":
             assert client.protocol_version == "2025-11-25"
         _assert_schemas((await client.list_tools()).tools)
+        offline = await client.call_tool("status")
+        assert json.loads(_text(offline)) == {"running": False, "providers": {}}
         missing = await client.call_tool("search", arguments)
         assert "agent-search-gateway start" in _text(missing, error=True)
         assert list(mcp_home.iterdir()) == []
@@ -219,6 +313,24 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         socket_peer(paths.socket_file) as connections,
         frontend("auto") as client,
     ):
+        _assert_schemas((await client.list_tools()).tools)
+        assert connections.empty()
+        # Bypass the SDK's typed CallToolRequestParams to send malformed wire values.
+        for value in (None, False, 0, [], "", "private-marker", ["private-marker"]):
+            request = types.Request[dict[str, object], str](
+                method="tools/call", params={"name": "status", "arguments": value}
+            )
+            with pytest.raises(MCPError) as rejected:
+                await client.session.send_request(request, types.CallToolResult)
+            assert rejected.value.code == types.INVALID_PARAMS
+            assert "private-marker" not in str(rejected.value)
+            assert "private-marker" not in str(rejected.value.data)
+            assert connections.empty()
+        with pytest.raises(MCPError) as rejected:
+            await client.call_tool("status", {"private-marker": False})
+        assert rejected.value.code == types.INVALID_PARAMS
+        assert rejected.value.message == "Invalid tool arguments."
+        assert rejected.value.data is None and connections.empty()
         with pytest.raises(MCPError) as rejected:
             await client.call_tool("keyword_search", {"query": "q"})
         assert rejected.value.code == types.INVALID_PARAMS

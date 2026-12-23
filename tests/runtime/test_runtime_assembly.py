@@ -1936,6 +1936,58 @@ async def test_runtime_sorts_fetch_only_without_changing_search_order(tmp_path: 
         await runtime.aclose()
 
 
+@pytest.mark.parametrize("visible", [True, False])
+async def test_runtime_public_interfaces(tmp_path: Path, visible: bool) -> None:
+    raw = _config(
+        {
+            "alphaxiv": {
+                "fetch": {"enabled": visible},
+                "credentials": [{"api_key_env": "PAPER_KEY", "api_url": "https://paper.test/mcp"}],
+            },
+            "unpaywall": {
+                "resolve": {"enabled": True},
+                "credentials": [{"contact_email_env": "OA_CONTACT"}],
+            },
+            "firecrawl": {"web": {"enabled": False}},
+        }
+    )
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    model = providers.pop("secondary")
+    if visible:
+        model["credentials"].append({"api_url": "https://other.test", "api_key_env": "ENV_B"})
+        providers["MyModel"] = {
+            "fetch": {"enabled": True, "model": "read"},
+            "academic": {"enabled": True, "model": "paper"},
+            **model,
+        }
+        raw["fetch_llm"] = {
+            "providers": [
+                {"provider": "primary", "model": "global"},
+                {"provider": "MyModel", "model": "global"},
+            ]
+        }
+    config = resolve_config(
+        raw, build_default_registry(), {**_environment(), "OA_CONTACT": "tester@example.test"}
+    )
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: _CountingAsyncClient(),
+    )
+    try:
+        expected = (("alphaxiv", ("fetch",)), ("MyModel", ("web", "academic", "fetch")))
+        assert runtime.public_providers == (expected if visible else ())
+        assert "MyModel" not in repr(runtime)
+        if runtime.public_providers:
+            with pytest.raises(TypeError):
+                runtime.public_providers[0][1][0] = "web"  # type: ignore[index]
+        with pytest.raises(AttributeError):
+            runtime.public_providers = ()  # type: ignore[misc]
+    finally:
+        await runtime.aclose()
+
+
 async def test_runtime_assembles_architecture_example_in_declaration_order(tmp_path: Path) -> None:
     from agent_search_gateway.config import load_toml
     from agent_search_gateway.orchestrators.search_plan import SearchKey
@@ -1965,6 +2017,12 @@ async def test_runtime_assembles_architecture_example_in_declaration_order(tmp_p
     )
     try:
         assert len(clients) == 3
+        assert runtime.public_providers == (
+            ("deepseek", ("web", "fetch")),
+            ("deepseek_llm", ("web", "academic", "fetch")),
+            ("valyu", ("web", "academic", "fetch")),
+            ("antigravity", ("web", "academic", "fetch")),
+        )
         assert runtime.search_orchestrator._catalog.keys == (
             SearchKey("deepseek", "web"),
             SearchKey("deepseek_llm", "web"),

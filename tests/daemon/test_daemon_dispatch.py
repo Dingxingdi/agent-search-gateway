@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import socket
 from copy import deepcopy
@@ -11,13 +12,21 @@ from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import (
     ErrorResponse,
+    ProviderInventory,
     SearchEntry,
     SearchRequest,
+    StatusRequest,
     SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import send_request
+from agent_search_gateway.protocol import (
+    _MAX_RESPONSE_FRAME_BYTES,
+    encode_request,
+    encode_response,
+    parse_response_frame,
+    send_request,
+)
 from agent_search_gateway.provider_options import OptionsMap
 from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.runtime import OptionPrivacy
@@ -121,6 +130,7 @@ class _FakeFetch:
 
 
 class _FakeRuntime:
+    public_providers: ProviderInventory = ()
     option_privacy = OptionPrivacy()
 
     def __init__(self) -> None:
@@ -130,6 +140,83 @@ class _FakeRuntime:
 
     async def aclose(self) -> None:
         self.close_calls += 1
+
+
+async def test_status_returns_public_interfaces_without_a_request_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _FakeRuntime()
+
+    def read_snapshot(self: _FakeRuntime) -> ProviderInventory:
+        assert daemon._state_lock.locked()
+        return (("valyu", ("web", "academic")),)
+
+    def unexpected_id() -> str:
+        pytest.fail("status allocated a request ID")
+
+    daemon = ForegroundDaemon(
+        paths, runtime_factory=lambda: runtime, request_id_factory=unexpected_id
+    )
+    monkeypatch.setattr(_FakeRuntime, "public_providers", property(read_snapshot))
+    task = asyncio.create_task(daemon.start())
+    try:
+        async with asyncio.timeout(2):
+            await daemon.ready.wait()
+            response = await send_request(paths.socket_file, StatusRequest())
+            assert isinstance(response, SuccessResponse)
+            assert json.loads(response.text) == {
+                "running": True,
+                "providers": {"valyu": ["web", "academic"]},
+            }
+            assert not daemon.shutting_down
+            assert not daemon._active_workflows
+            assert not runtime.search_orchestrator.calls
+            assert not runtime.fetch_orchestrator.options
+            assert not list(paths.results_dir.iterdir())
+    finally:
+        await daemon.stop_for_test()
+        await task
+
+
+@pytest.mark.parametrize("excess", [0, 1])
+async def test_status_limits_the_twice_escaped_response(tmp_path: Path, excess: int) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _FakeRuntime()
+    prefix = "public-别名"
+    base = SuccessResponse('{"running":true,"providers":{"' + prefix + '":["web"]}}')
+    # Each backslash occupies four bytes after the inner and outer JSON encodings.
+    space = _MAX_RESPONSE_FRAME_BYTES - len(encode_response(base).removesuffix(b"\n"))
+    count, padding = divmod(space, 4)
+    alias = prefix + "\\" * count + "x" * (padding + excess)
+    runtime.public_providers = ((alias, ("web",)),)
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    task = asyncio.create_task(daemon.start())
+    try:
+        async with asyncio.timeout(5):
+            await daemon.ready.wait()
+            reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+            try:
+                writer.write(encode_request(StatusRequest()))
+                writer.write_eof()
+                frame = await reader.read()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            assert frame.endswith(b"\n") and frame.count(b"\n") == 1
+            if excess:
+                error = ErrorResponse(
+                    ErrorCode.PROTOCOL_ERROR, "Status response frame is too large"
+                )
+                assert frame == encode_response(error)
+            else:
+                assert len(frame) - 1 == _MAX_RESPONSE_FRAME_BYTES
+                response = parse_response_frame(frame[:-1])
+                assert isinstance(response, SuccessResponse)
+                assert json.loads(response.text) == {"running": True, "providers": {alias: ["web"]}}
+    finally:
+        await daemon.stop_for_test()
+        await task
 
 
 async def test_one_search_frame_owns_one_id_and_one_workflow(tmp_path: Path) -> None:

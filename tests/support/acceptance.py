@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import LLMInvocation, OAResolution
+from agent_search_gateway.models import LLMInvocation, OAResolution, ProviderInventory
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
@@ -61,6 +61,14 @@ class _AcceptanceLLMClient:
 
 
 class AcceptanceRuntime:
+    public_providers: ProviderInventory = (
+        ("keyword", ("web",)),
+        ("fetch", ("fetch",)),
+        ("openalex", ("academic",)),
+        ("crossref", ("academic",)),
+        ("core", ("academic",)),
+        ("llm", ("web",)),
+    )
     option_privacy = OptionPrivacy()
 
     def __init__(self, paths: RuntimePaths) -> None:
@@ -205,6 +213,7 @@ class _DebugAcceptanceLLMClient:
 
 
 class DebugAcceptanceRuntime:
+    public_providers: ProviderInventory = (("keyword", ("web",)),)
     option_privacy = OptionPrivacy()
 
     def __init__(self, paths: RuntimePaths) -> None:
@@ -261,6 +270,16 @@ def build_debug_acceptance_runtime(paths: RuntimePaths) -> DebugAcceptanceRuntim
 class FilteringAcceptanceRuntime:
     """A separate multi-provider runtime for request selector acceptance tests."""
 
+    public_providers: ProviderInventory = (
+        ("alpha", ("web",)),
+        ("beta", ("web",)),
+        ("arxiv", ("academic",)),
+        ("openalex", ("academic",)),
+        ("openai_main", ("web",)),
+        ("deepseek_main", ("web",)),
+        ("azure_main", ("web",)),
+        ("fetch", ("fetch",)),
+    )
     option_privacy = OptionPrivacy()
 
     def __init__(self, paths: RuntimePaths) -> None:

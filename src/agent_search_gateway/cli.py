@@ -78,55 +78,147 @@ class _JSONOnce(argparse.Action):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = _ArgumentParser(prog="agent-search-gateway", allow_abbrev=False)
+    parser = _ArgumentParser(
+        prog="agent-search-gateway",
+        allow_abbrev=False,
+        description=(
+            "Search the web and academic literature, fetch a URL, or inspect the local gateway."
+        ),
+        epilog=(
+            "Search and Fetch require a running daemon. "
+            "Use 'asg COMMAND --help' for examples and options."
+        ),
+    )
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    start = subparsers.add_parser("start", allow_abbrev=False)
-    start.add_argument("--debug", action="store_true")
-    subparsers.add_parser("stop", allow_abbrev=False)
-    subparsers.add_parser("doctor", allow_abbrev=False)
-    subparsers.add_parser("status", allow_abbrev=False)
+
+    def command(
+        name: str, summary: str, *, details: str = "", epilog: str | None = None
+    ) -> argparse.ArgumentParser:
+        return subparsers.add_parser(
+            name,
+            allow_abbrev=False,
+            help=summary,
+            description=f"{summary}\n\n{details}" if details else summary,
+            epilog=epilog,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+
+    start = command("start", "Run the gateway daemon in the foreground.")
+    start.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable debug logging for this daemon. Keep diagnostic output private.",
+    )
+    command(
+        "stop",
+        "Stop the local gateway daemon.",
+        epilog="An already stopped daemon also counts as success.",
+    )
+    command(
+        "doctor",
+        "Check configuration, required settings and local dependencies.",
+        epilog=(
+            "Checks the current configuration independently of daemon status.\n"
+            "An enabled open-webSearch dependency may receive a health check."
+        ),
+    )
+    command(
+        "status",
+        "Show daemon status and all enabled public provider interfaces.",
+        epilog=(
+            "Reads the running daemon's provider names and enabled web, academic and fetch\n"
+            "interfaces. Takes no arguments. Makes no upstream calls. The list does not\n"
+            "indicate provider health or remaining quota."
+        ),
+    )
 
     warning = "Never include secrets. Arguments may appear in shell history and process listings."
-    search = subparsers.add_parser(
-        "search", allow_abbrev=False, description="Supply keywords, a question, or both."
+    search = command(
+        "search",
+        "Find web sources and papers. Print the absolute JSONL result file path.",
+        details="""Supply --keywords, --question, or both. For broad coverage, provide both for the
+same information need and omit --providers. Each enabled search interface that
+can use the input runs once by default. Broader searches can incur extra charges.
+Read the file at the printed path for web and paper rows. An empty file means no
+results. Snippets may be incomplete and generated results may be unverified.""",
+        epilog=(
+            f"{warning}\n\nExamples\n"
+            '  asg search --keywords "graph neural networks" molecules '
+            '--question "How do graph models predict molecular properties?"\n'
+            "  asg search --keywords databases --providers "
+            """'{"dblp":[{"interface":"academic","extra_body":{"h":5}}]}'\n\n"""
+            "The second example requires an enabled dblp academic interface."
+        ),
     )
     search.add_argument(
         "--keywords",
         nargs="+",
         metavar="TERM",
-        help="Terms for one expression. Use --keywords=-literal for a leading dash.",
+        help=(
+            "Concise terms joined with spaces into one expression. Required by some "
+            "sources such as arXiv. Use --keywords=-literal for a leading dash."
+        ),
     )
-    search.add_argument("--question", help="Question to send to eligible providers")
+    search.add_argument(
+        "--question",
+        help=(
+            "A complete natural-language question with context and constraints. "
+            "Required by LLM and Agent searches. Incompatible calls are skipped."
+        ),
+    )
     search.add_argument(
         "--providers",
         metavar="JSON",
         action=_JSONOnce,
         help=(
-            """Map each exact provider name to entries, e.g. '{"name":[{"interface":"web"}]}'. """
-            "Omit interface to try all enabled search interfaces (web, academic). "
-            "Multiple calls may incur extra charges. "
-            "Each call can specify extra_body or a model where supported. " + warning
+            "Map each exact provider name to an array of entries, for example "
+            """'{"name":[{"interface":"web"}]}'. Use 'asg status' for actual names. """
+            "Only named providers run by default with this option. Choose web or academic. "
+            "Omit interface to try all enabled search interfaces for that name. "
+            "Multiple entries can trigger multiple calls. Set model on an LLM or Agent "
+            "entry and extra_body on a native or LLM entry where supported."
         ),
     )
     search.add_argument(
         "--include-others",
         action="store_true",
         default=None,
-        help="Also run eligible providers whose names were omitted",
+        help=(
+            "Also run eligible providers whose names were omitted. Keep named providers "
+            "limited to their selected interfaces."
+        ),
     )
 
-    fetch = subparsers.add_parser("fetch", allow_abbrev=False)
-    fetch.add_argument("url")
-    fetch.add_argument("focus", nargs="?")
+    fetch = command(
+        "fetch",
+        "Read an HTTP(S) URL directly. Print the accepted text or a focused summary.",
+        epilog=(
+            f"{warning}\n\nExamples\n"
+            "  asg fetch https://example.org/\n"
+            '  asg fetch https://example.org/ "What is this domain used for?"\n'
+            """  asg fetch https://example.org/ --options '{"decodo":{"main_content":true}}'\n\n"""
+            "The last example requires an enabled Decodo Fetch interface."
+        ),
+    )
+    fetch.add_argument("url", help="Absolute HTTP or HTTPS URL. A prior search is optional.")
+    fetch.add_argument(
+        "focus",
+        nargs="?",
+        help=(
+            "Optional topic or question for a model-generated summary. Omit it for the "
+            "accepted page text. A URL can also return an unavailable message."
+        ),
+    )
     fetch.add_argument(
         "--options",
         metavar="JSON",
         action=_JSONOnce,
         help=(
-            "Set options for a native or LLM Fetch interface by exact provider name. "
-            """Fetch accepts a map only, e.g. '{"name":{"field":1}}'. """
-            "The map does not select providers or change post-processing. " + warning
+            "Set native or LLM Fetch options by exact provider name. Use a map only, "
+            """for example '{"name":{"field":1}}'. See 'asg status' for enabled names. """
+            "The map does not select providers, change post-processing or bypass cached "
+            "content. Options apply only when that provider is tried."
         ),
     )
     return parser

@@ -8,6 +8,16 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Both MCP transports now offer [`status()`](docs/public-interface.md#mcp-server) for the daemon's enabled public interfaces. Restart the upgraded MCP server and refresh the tool list once. Later daemon restarts need only a new status call.
+
+### Changed
+
+- [`asg status` and `agent-search-gateway status`](README.md#gateway-status) retain the first line and exit codes and now print the provider list or its availability after a successful connection. Update whole-output checks for multiple lines and use non-sensitive aliases visible to trusted callers.
+- [dblp publication search](README.md#migrating-dblp-to-v1) defaults to the v1 API. Existing installations keep explicit endpoints. Edit the URL, choose the identified or anonymous limits and restart the daemon. Paper record links stay unchanged.
+- [Decodo Search](README.md#zenrows-and-decodo) combines distinct outline snippets on updated responses. Legacy results still use the description. Longer snippets can increase downstream token use. The optional Search limit and main-content Fetch examples leave default requests unchanged.
+
 ## [11.1.0] - 2026-12-23
 
 ### Added

@@ -15,6 +15,7 @@ from .models import (
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
+    StatusRequest,
     SuccessResponse,
     URLFetchRequest,
 )
@@ -74,10 +75,10 @@ def decode_request_frame(frame: bytes) -> DecodedRequest:
             return _parse_fetch(payload)
         except ValueError:
             return _bad_request("Request fields do not match schema")
-    if request_type == "shutdown":
+    if request_type in ("shutdown", "status"):
         if set(payload) != {"type"}:
             return _bad_request("Request fields do not match schema")
-        return ShutdownRequest()
+        return ShutdownRequest() if request_type == "shutdown" else StatusRequest()
     return _bad_request("Unknown request type")
 
 
@@ -137,6 +138,8 @@ def _entry_payload(entry: SearchEntry) -> dict[str, object]:
 def _request_payload(request: Request) -> dict[str, object]:
     if isinstance(request, ShutdownRequest):
         return {"type": "shutdown"}
+    if isinstance(request, StatusRequest):
+        return {"type": "status"}
     if isinstance(request, URLFetchRequest):
         payload: dict[str, object] = {"type": "fetch", "url": request.url, "focus": request.focus}
         if request.options:
@@ -179,6 +182,15 @@ def encode_response(response: Response) -> bytes:
     return _encode(_response_payload(response))
 
 
+def encode_status_response(response: Response) -> bytes:
+    frame = encode_response(response)
+    if len(frame) - 1 > _MAX_RESPONSE_FRAME_BYTES:
+        return encode_response(
+            ErrorResponse(ErrorCode.PROTOCOL_ERROR, "Status response frame is too large")
+        )
+    return frame
+
+
 def parse_response_frame(frame: bytes) -> Response:
     payload = _decode_json(frame, "Response")
     if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
@@ -206,6 +218,30 @@ def _protocol_error(message: str) -> ProtocolFailure:
     return ProtocolFailure(ErrorCode.PROTOCOL_ERROR, message)
 
 
+async def open_daemon_stream(*, path: Path) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    return await asyncio.open_unix_connection(path=path, limit=_MAX_RESPONSE_FRAME_BYTES)
+
+
+async def exchange_request(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    request: Request,
+    *,
+    response_timeout_seconds: float | None,
+) -> Response:
+    writer.write(encode_request(request))
+    await writer.drain()
+    try:
+        line = await asyncio.wait_for(reader.readline(), timeout=response_timeout_seconds)
+    except TimeoutError as exc:
+        raise _protocol_error("Timed out waiting for daemon response") from exc
+    except ValueError as exc:
+        raise _protocol_error("Daemon response frame is too large") from exc
+    if not line or not line.endswith(b"\n"):
+        raise _protocol_error("Daemon response ended before newline")
+    return parse_response_frame(line[:-1])
+
+
 async def send_request(
     socket_path: Path,
     request: Request,
@@ -213,25 +249,14 @@ async def send_request(
     response_timeout_seconds: float | None = None,
 ) -> Response:
     try:
-        reader, writer = await asyncio.open_unix_connection(
-            path=socket_path,
-            limit=_MAX_RESPONSE_FRAME_BYTES,
-        )
+        reader, writer = await open_daemon_stream(path=socket_path)
     except (FileNotFoundError, ConnectionRefusedError) as exc:
         raise DaemonUnavailable(str(socket_path)) from exc
 
     try:
-        writer.write(encode_request(request))
-        await writer.drain()
-        try:
-            line = await asyncio.wait_for(reader.readline(), timeout=response_timeout_seconds)
-        except TimeoutError as exc:
-            raise _protocol_error("Timed out waiting for daemon response") from exc
-        except ValueError as exc:
-            raise _protocol_error("Daemon response frame is too large") from exc
-        if not line or not line.endswith(b"\n"):
-            raise _protocol_error("Daemon response ended before newline")
-        return parse_response_frame(line[:-1])
+        return await exchange_request(
+            reader, writer, request, response_timeout_seconds=response_timeout_seconds
+        )
     finally:
         writer.close()
         with suppress(ConnectionError, BrokenPipeError):

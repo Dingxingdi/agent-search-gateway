@@ -20,6 +20,7 @@ from agent_search_gateway.models import (
     Response,
     SearchEntry,
     SearchRequest,
+    StatusRequest,
     SuccessResponse,
     URLFetchRequest,
 )
@@ -251,8 +252,10 @@ async def test_client_error_safe_failure(
 @pytest.mark.parametrize(
     "case", ["malformed", "unknown-code", "oversized", "missing-newline", "eof"]
 )
-async def test_protocol_error_from_unix_peer(paths: RuntimePaths, case: str) -> None:
-    expected = URLFetchRequest("https://example.test/")
+@pytest.mark.parametrize("expected", [URLFetchRequest("https://example.test/"), StatusRequest()])
+async def test_protocol_error_from_unix_peer(
+    paths: RuntimePaths, case: str, expected: URLFetchRequest | StatusRequest
+) -> None:
     async with asyncio.timeout(10), unix_peer(paths) as (isolated, connections):
 
         async def reply() -> None:
@@ -275,9 +278,16 @@ async def test_protocol_error_from_unix_peer(paths: RuntimePaths, case: str) -> 
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(reply())
             with pytest.raises(AdapterFailure) as caught:
-                await GatewayAdapter(isolated).fetch(expected.url)
+                if isinstance(expected, StatusRequest):
+                    await GatewayAdapter(isolated).status()
+                else:
+                    await GatewayAdapter(isolated).fetch(expected.url)
         assert caught.value.__cause__ is caught.value.__context__ is None
-        assert caught.value.code is ErrorCode.PROTOCOL_ERROR
+        if isinstance(expected, StatusRequest):
+            assert caught.value.code is None
+            assert caught.value.safe_message.startswith("Provider list unavailable.")
+        else:
+            assert caught.value.code is ErrorCode.PROTOCOL_ERROR
         assert "fixture-secret" not in caught.value.safe_message
         assert connections.empty()
 
@@ -306,16 +316,24 @@ async def test_concurrent_calls_enter_without_serializing(paths: RuntimePaths) -
         assert connections.empty()
 
 
-async def test_cancel_waiting_closes_socket_and_next_call_succeeds(paths: RuntimePaths) -> None:
+@pytest.mark.parametrize("request_type", ["search", "status"])
+async def test_cancel_waiting_closes_socket_and_next_call_succeeds(
+    paths: RuntimePaths, request_type: str
+) -> None:
     async with (
         asyncio.timeout(5),
         unix_peer(paths) as (isolated, connections),
         asyncio.TaskGroup() as tasks,
     ):
         adapter = GatewayAdapter(isolated)
-        pending = tasks.create_task(adapter.search({"question": "first"}))
+        if request_type == "status":
+            pending = tasks.create_task(adapter.status())
+            expected_request: Request = StatusRequest()
+        else:
+            pending = tasks.create_task(adapter.search({"question": "first"}))
+            expected_request = SearchRequest(question="first")
         reader, _ = await connections.get()
-        assert decode_request_frame(await reader.readline()) == SearchRequest(question="first")
+        assert decode_request_frame(await reader.readline()) == expected_request
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending

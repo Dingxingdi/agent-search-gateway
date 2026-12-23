@@ -21,6 +21,7 @@ from agent_search_gateway.rate_limit import (
     make_rate_gate,
 )
 from tests.support.controlled import ManualClock
+from tests.support.template_config import resolve_dblp_template
 
 
 def window_gate(clock: ManualClock, requests: int, period: float) -> RateGate:
@@ -154,6 +155,29 @@ async def test_two_ready_previews_compete_for_one_permit() -> None:
     assert permits == [0]
     assert sum(isinstance(result, RateLimitWaitTimeout) for result in results) == 1
     assert results.count(None) == 1
+
+
+@pytest.mark.parametrize(("anonymous", "interval"), [(False, 0.5), (True, 1.0)])
+async def test_dblp_template_rate_gate(anonymous: bool, interval: float) -> None:
+    config = resolve_dblp_template(anonymous=anonymous)
+    [provider] = [p for p in config.providers if p.name == "dblp"]
+    [member] = provider.credentials
+    policy = member.rate_policy
+    assert policy.min_interval_seconds == interval
+    expected = [(10, 10), (60, 60), (600, 86400)] if anonymous else [(20, 10), (120, 60)]
+    assert [(w.requests, w.period_seconds) for w in policy.windows] == expected
+
+    clock = ManualClock()
+    gate = RateGate(policy, monotonic=clock.monotonic, sleep=clock.sleep)
+    assert await gate.permit(timeout_seconds=0) == 0
+    for index in range(1, 601):
+        opening = 86400 if anonymous and index == 600 else interval * index
+        if opening in (interval, 10, 60) or index == 600:
+            await clock.advance_to(opening - 0.125)
+            with pytest.raises(RateLimitWaitTimeout):
+                await gate.permit(timeout_seconds=0)
+        await clock.advance_to(opening)
+        assert await gate.permit(timeout_seconds=0) == 0
 
 
 async def test_rate_gate_waits_for_oldest_request_in_sliding_window() -> None:

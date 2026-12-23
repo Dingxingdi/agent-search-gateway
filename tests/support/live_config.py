@@ -106,6 +106,7 @@ def build_live_config(
     attempts: int | None = None,
     timeout: float | None = None,
     extra_body: Mapping[str, object] | None = None,
+    omit_extra_body_keys: tuple[str, ...] = (),
     credential: Mapping[str, object] | None = None,
     use_proxy: bool | None = None,
 ) -> ResolvedConfig:
@@ -122,6 +123,8 @@ def build_live_config(
     for op in ("web", "academic", "fetch", "resolve"):
         if op in provider:
             provider[op]["enabled"] = op == interface
+    for key in omit_extra_body_keys:
+        provider[interface].get("extra_body", {}).pop(key, None)
     if extra_body:
         provider[interface].setdefault("extra_body", {}).update(extra_body)
     if use_proxy is not None:

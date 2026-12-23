@@ -210,6 +210,8 @@ max_concurrency = 5
 [providers.decodo]
 web.enabled = false
 fetch.enabled = false
+# Updated Search accepts 1–20 results, with an upstream default of 10.
+# web.extra_body.limit = 20
 # Fetch uses premium against blocking by default. standard suits simple sites.
 # Free and USD 19 plans per 1,000 successful requests cost USD 0.50 standard or
 # USD 1 premium. Larger tiers vary.
@@ -217,6 +219,8 @@ fetch.enabled = false
 # Omit for no explicit JS. html renders JavaScript for Markdown and raises the
 # above rates to USD 0.75 standard or USD 1.50 premium.
 # fetch.extra_body.headless = "html"
+# Real-time universal Fetch can omit navigation, headers, footers and sidebars.
+# fetch.extra_body.main_content = true
 
 [[providers.decodo.credentials]]
 # Current Web Data API, not the legacy interface. Free-plan starting rate.
@@ -550,14 +554,24 @@ api_url = "https://api.openalex.org"
 
 [providers.dblp]
 academic.enabled = true
-# Search requests 1–1,000 publications (default 30). Public API has no published
-# per-hit tariff. Space calls by 1–2 seconds.
+academic.extra_body.app = "agent-search-gateway_11.1.0"
 # academic.extra_body.h = 10
 
 [[providers.dblp.credentials]]
-# Courtesy interval. No published fixed window.
-min_interval_seconds = 2
-api_url = "https://dblp.org/search/publ/api"
+api_url = "https://api.dblp.org/v1/search/publ/api"
+min_interval_seconds = 0.5
+rate_limits = [
+  { requests = 20, period_seconds = 10 },
+  { requests = 120, period_seconds = 60 },
+]
+# For anonymous access, remove academic.extra_body.app above and replace
+# both active rate settings with the following settings.
+# min_interval_seconds = 1
+# rate_limits = [
+#   { requests = 10, period_seconds = 10 },
+#   { requests = 60, period_seconds = 60 },
+#   { requests = 600, period_seconds = 86400 },
+# ]
 
 [providers.crossref]
 academic.enabled = true

@@ -28,40 +28,55 @@ class SocketProbeResult:
     reason: str = ""
 
 
+async def connect_checked(
+    path: Path,
+    *,
+    timeout_seconds: float,
+    connector: SocketConnector,
+) -> tuple[SocketProbeResult, tuple[asyncio.StreamReader, asyncio.StreamWriter] | None]:
+    """Inspect and connect once. The caller owns the streams on success."""
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        return SocketProbeResult(SocketState.MISSING), None
+    except OSError as exc:
+        return SocketProbeResult(SocketState.OS_ERROR, reason=_safe_reason(exc)), None
+
+    if not stat.S_ISSOCK(existing.st_mode):
+        return SocketProbeResult(SocketState.NOT_SOCKET), None
+    identity = (existing.st_dev, existing.st_ino)
+
+    try:
+        streams = await asyncio.wait_for(
+            connector(path=path),
+            timeout=timeout_seconds,
+        )
+    except FileNotFoundError:
+        return SocketProbeResult(SocketState.MISSING), None
+    except ConnectionRefusedError as exc:
+        return SocketProbeResult(SocketState.REFUSED, identity, _safe_reason(exc)), None
+    except TimeoutError as exc:
+        return SocketProbeResult(SocketState.TIMEOUT, identity, _safe_reason(exc)), None
+    except OSError as exc:
+        return SocketProbeResult(SocketState.OS_ERROR, identity, _safe_reason(exc)), None
+
+    return SocketProbeResult(SocketState.LIVE, identity), streams
+
+
 async def probe_unix_socket(
     path: Path,
     timeout_seconds: float = SOCKET_PROBE_TIMEOUT_SECONDS,
     connector: SocketConnector = asyncio.open_unix_connection,
 ) -> SocketProbeResult:
-    try:
-        existing = path.lstat()
-    except FileNotFoundError:
-        return SocketProbeResult(SocketState.MISSING)
-    except OSError as exc:
-        return SocketProbeResult(SocketState.OS_ERROR, reason=_safe_reason(exc))
-
-    if not stat.S_ISSOCK(existing.st_mode):
-        return SocketProbeResult(SocketState.NOT_SOCKET)
-    identity = (existing.st_dev, existing.st_ino)
-
-    try:
-        _, writer = await asyncio.wait_for(
-            connector(path=path),
-            timeout=timeout_seconds,
-        )
-    except FileNotFoundError:
-        return SocketProbeResult(SocketState.MISSING)
-    except ConnectionRefusedError as exc:
-        return SocketProbeResult(SocketState.REFUSED, identity, _safe_reason(exc))
-    except TimeoutError as exc:
-        return SocketProbeResult(SocketState.TIMEOUT, identity, _safe_reason(exc))
-    except OSError as exc:
-        return SocketProbeResult(SocketState.OS_ERROR, identity, _safe_reason(exc))
-
-    writer.close()
-    with suppress(OSError):
-        await writer.wait_closed()
-    return SocketProbeResult(SocketState.LIVE, identity)
+    probe, streams = await connect_checked(
+        path, timeout_seconds=timeout_seconds, connector=connector
+    )
+    if streams is not None:
+        _, writer = streams
+        writer.close()
+        with suppress(OSError):
+            await writer.wait_closed()
+    return probe
 
 
 def _safe_reason(exc: OSError | TimeoutError) -> str:

@@ -12,17 +12,20 @@ from urllib.parse import quote
 import httpx
 import pytest
 
+from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
+from agent_search_gateway.provider_options import prepare_options
 from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import _json_projection, decodo
 from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
+from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.http import RecordingHttpExecutor
+from tests.support.http import RecordingHttpExecutor, recording_response_transport
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.response_decoding import json_decode_calls
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
@@ -35,6 +38,67 @@ def _search_adapter(executor: HttpRequester) -> DecodoAdapter:
         secret=SecretValue("PRIVATE_AUTH"),
         http_executor=executor,
     )
+
+
+@asynccontextmanager
+async def _search_payload(payload: object) -> AsyncIterator[DecodoAdapter]:
+    content = json.dumps(payload, ensure_ascii=True).encode("ascii")
+    transport, requests = recording_response_transport(200, content)
+    async with httpx.AsyncClient(transport=transport) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
+        yield _search_adapter(executor)
+    assert len(requests) == 1
+
+
+async def test_updated_outline_keeps_distinct_snippets_in_order() -> None:
+    url = "https://example.com/result"
+    row = {
+        "link": url,
+        "title": "T",
+        "description": "A",
+        "outline": [" A ", None, "A", "B", "", "a"],
+    }
+    payload = {"status": "done", "search_results": [row]}
+    original = deepcopy(payload)
+    executor = RecordingHttpExecutor(json_responses=[payload])
+    adapter = _search_adapter(executor)
+
+    assert await adapter.search("query") == [KeywordSearchHit(url, "T", "A B a")]
+    assert payload == original
+    assert len(executor.requests) == 1
+    assert executor.requests[0].preview_bodies is False
+
+
+@pytest.mark.parametrize(
+    ("fields", "snippet"),
+    [
+        ({"outline": ["A  B", {}, 7, ["X"], "C"], "description": "Different"}, "A  B C"),
+        ({"outline": ["A!", "A?", " A! "]}, "A! A?"),
+        ({"outline": ["\ud800", "Good"], "description": {}}, "Good"),
+        ({"outline": ["A", "B"], "description": 7}, "A B"),
+        ({"description": " Fallback "}, " Fallback "),
+        ({"outline": None, "description": " Fallback "}, " Fallback "),
+        ({"outline": "scalar", "description": " Fallback "}, " Fallback "),
+        ({"outline": 7, "description": " Fallback "}, " Fallback "),
+        ({"outline": {}, "description": " Fallback "}, " Fallback "),
+        ({"outline": [], "description": " Fallback "}, " Fallback "),
+        ({"outline": [None, 7, {}, "  ", "\ud800"], "description": " Fallback "}, " Fallback "),
+        ({"outline": []}, ""),
+        ({"outline": [], "description": None}, ""),
+        ({"outline": [], "description": {}}, None),
+    ],
+)
+async def test_decodo_updated_snippet_candidates(
+    fields: dict[str, object], snippet: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    url = "https://example.com/result"
+    row = {"link": url, "title": "T", **fields}
+    payload = {"status": "done", "search_results": [row]}
+    async with _search_payload(payload) as adapter:
+        hits = await adapter.search("query")
+    assert hits == ([] if snippet is None else [KeywordSearchHit(url, "T", snippet)])
+    assert_safe_response_diagnostic(caplog, "success")
 
 
 @pytest.mark.parametrize("results_key", ["search_results", "organic"])
@@ -59,39 +123,70 @@ async def test_decodo_search_accepts_current_array_variants(results_key: str) ->
 
 
 @pytest.mark.parametrize("preferred", [[{"link": "https://example.com/preferred"}], []])
-async def test_decodo_search_prefers_present_search_results(preferred: list[object]) -> None:
-    executor = RecordingHttpExecutor(
-        json_responses=[
-            {
-                "status": "done",
-                "search_results": preferred,
-                "organic": [{"link": "https://example.com/organic"}],
-            }
-        ]
-    )
-
+async def test_decodo_search_prefers_present_search_results(
+    preferred: list[object], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    payload = {
+        "status": "done",
+        "search_results": preferred,
+        "organic": [{"link": "https://example.com/organic"}],
+    }
     expected = [KeywordSearchHit("https://example.com/preferred")] if preferred else []
-    assert await _search_adapter(executor).search("query") == expected
-    assert len(executor.requests) == 1
+    async with _search_payload(payload) as adapter:
+        assert await adapter.search("query") == expected
+    assert_safe_response_diagnostic(caplog, "success")
 
 
 @pytest.mark.parametrize("preferred", [None, "invalid", 7, True, {}])
-async def test_decodo_search_rejects_malformed_preferred_array(preferred: object) -> None:
-    executor = RecordingHttpExecutor(
-        json_responses=[
-            {
-                "status": "done",
-                "search_results": preferred,
-                "organic": [{"link": "https://example.com/organic"}],
-            }
+async def test_decodo_search_rejects_malformed_preferred_array(
+    preferred: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    payload = {
+        "status": "done",
+        "search_results": preferred,
+        "organic": [{"link": "https://example.com/organic"}],
+    }
+    async with _search_payload(payload) as adapter:
+        with pytest.raises(ExecutionFailure, match="search_results must be an array") as caught:
+            await adapter.search("query")
+    diagnostic, _ = assert_safe_response_diagnostic(caplog, "unknown")
+    assert diagnostic["category"] == caught.value.diagnostics["category"] == "invalid_envelope"
+
+
+async def test_decodo_search_selects_format_per_response(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    url = "https://example.com/result"
+    row = {"link": url, "title": "T", "description": "Legacy", "outline": ["A", "B"]}
+    updated = {"status": "done", "search_results": [row], "organic": []}
+    legacy = {"status": "done", "organic": [row]}
+    payloads = iter([updated, legacy, updated])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(payloads))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
+        adapter = _search_adapter(executor)
+        for expected in ("A B", "Legacy", "A B"):
+            caplog.clear()
+            assert await adapter.search("query") == [KeywordSearchHit(url, "T", expected)]
+            assert_safe_response_diagnostic(caplog, "success")
+
+
+async def test_decodo_search_private_outline(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    url = "https://example.com/result"
+    row = {"link": url, "outline": ["PRIVATE_FIRST", "PRIVATE_SECOND"]}
+    payload = {"status": "done", "search_results": [row]}
+    async with _search_payload(payload) as adapter:
+        options = prepare_options(adapter.search_policy, {}, {"geo": "PRIVATE_OPTION"})
+        assert await adapter.search("PRIVATE_QUERY", effective_options=options) == [
+            KeywordSearchHit(url, "", "PRIVATE_FIRST PRIVATE_SECOND")
         ]
-    )
-
-    with pytest.raises(ExecutionFailure, match="search_results must be an array") as caught:
-        await _search_adapter(executor).search("query")
-
-    assert caught.value.diagnostics["category"] == "invalid_envelope"
-    assert len(executor.requests) == 1
+    diagnostic, _ = assert_safe_response_diagnostic(caplog, "success")
+    assert "upstream_status" not in diagnostic
 
 
 @pytest.mark.parametrize(
@@ -226,15 +321,28 @@ async def test_decodo_search_reports_only_safe_documented_failure_message(
         "object-organic",
     ],
 )
-async def test_decodo_search_requires_a_ranked_array(payload: object) -> None:
-    executor = RecordingHttpExecutor(json_responses=[payload])
-
-    with pytest.raises(ExecutionFailure) as caught:
-        await _search_adapter(executor).search("query")
-
-    assert caught.value.diagnostics["category"] == "invalid_envelope"
+async def test_decodo_search_requires_a_ranked_array(
+    payload: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with _search_payload(payload) as adapter:
+        with pytest.raises(ExecutionFailure) as caught:
+            await adapter.search("query")
+    diagnostic, _ = assert_safe_response_diagnostic(caplog, "unknown")
+    assert diagnostic["category"] == caught.value.diagnostics["category"] == "invalid_envelope"
     assert caught.value.diagnostics["semantic_result"] == "unknown"
-    assert len(executor.requests) == 1
+
+
+async def test_decodo_search_rejects_invalid_json(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    transport, requests = recording_response_transport(200, b"{")
+    async with httpx.AsyncClient(transport=transport) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="decodo")
+        with pytest.raises(ExecutionFailure) as caught:
+            await _search_adapter(executor).search("query")
+    diagnostic, _ = assert_safe_response_diagnostic(caplog, "unknown")
+    assert diagnostic["category"] == caught.value.diagnostics["category"] == "decode"
+    assert len(requests) == 1
 
 
 async def test_decodo_search_does_not_truncate_query() -> None:
@@ -300,7 +408,10 @@ async def test_decodo_search_validation_survives_diagnostic_callback_failure(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     payloads: dict[str, object] = {
-        "valid": {"status": "done", "search_results": [{"link": "https://example.com"}]},
+        "valid": {
+            "status": "done",
+            "search_results": [{"link": "https://example.com", "outline": ["A", "B"]}],
+        },
         "empty": {
             "status": "done",
             "search_results": [],
@@ -335,7 +446,9 @@ async def test_decodo_search_validation_survives_diagnostic_callback_failure(
         executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="decodo")
         adapter = _search_adapter(executor)
         if mode in ("valid", "empty"):
-            expected = [KeywordSearchHit("https://example.com")] if mode == "valid" else []
+            expected = (
+                [KeywordSearchHit("https://example.com", "", "A B")] if mode == "valid" else []
+            )
             assert await adapter.search("query") == expected
         else:
             with pytest.raises(ExecutionFailure) as caught:
@@ -848,6 +961,51 @@ async def test_decodo_fetch_rejects_identified_container_or_count(results: objec
     assert caught.value.diagnostics["category"] == "invalid_envelope"
     _assert_fetch_http_metadata(caught.value.diagnostics, body)
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize(("stage", "status"), [("search", 400), ("fetch", 400), ("fetch", 200)])
+async def test_decodo_rejection_preserves_options_without_retry_or_cooldown(
+    stage: str, status: int
+) -> None:
+    requests: list[httpx.Request] = []
+    gate = RateGate(ResolvedRatePolicy())
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status == 400:
+            return httpx.Response(400, text="Unsupported option")
+        return httpx.Response(
+            200, headers={"Retry-After": "60"}, json={"results": [_scrape_result(status_code=429)]}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(
+            client, RetryPolicy(3, 0, 0, 5), provider_name="decodo", rate_gate=gate
+        )
+        adapter = _native_adapter(executor)
+        target = normalize_url("https://example.com/article#section")
+        with pytest.raises(ExecutionFailure) as caught:
+            if stage == "search":
+                options = prepare_options(adapter.search_policy, {}, {"limit": 20})
+                await adapter.search("query", effective_options=options)
+            else:
+                options = prepare_options(adapter.fetch_policy, {}, {"main_content": True})
+                await adapter.fetch(target, effective_options=options)
+
+    [request] = requests
+    if stage == "search":
+        assert json.loads(request.content) == {"query": "query", "limit": 20}
+    else:
+        assert json.loads(request.content) == {
+            "url": str(target),
+            "markdown": True,
+            "main_content": True,
+        }
+    if status == 400:
+        assert isinstance(caught.value, HttpStatusFailure) and caught.value.status_code == 400
+    else:
+        assert caught.value.diagnostics["category"] == "provider_response"
+    assert gate.next_available_in_seconds() == 0
 
 
 @pytest.mark.parametrize("status", [0, 199, 202, 204, 300, 403, 500, 612])

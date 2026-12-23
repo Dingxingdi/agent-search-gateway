@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.config import resolve_config
+import agent_search_gateway
+from agent_search_gateway.config import ResolvedConfig, resolve_config
 from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -74,12 +75,39 @@ _ACADEMIC = [
     ("arxiv", True, None, "https://export.arxiv.org/api/query"),
     ("semantic_scholar", True, None, "https://api.semanticscholar.org/graph/v1"),
     ("openalex", True, "OPENALEX_API_KEY", "https://api.openalex.org"),
-    ("dblp", True, None, "https://dblp.org/search/publ/api"),
+    ("dblp", True, None, "https://api.dblp.org/v1/search/publ/api"),
     ("crossref", True, None, "https://api.crossref.org"),
     ("core", True, "CORE_API_KEY", "https://api.core.ac.uk/v3"),
     ("valyu", False, "VALYU_API_KEY", "https://api.valyu.ai"),
     ("alphaxiv", False, "ALPHAXIV_API_KEY", "https://api.alphaxiv.org/mcp/v1"),
 ]
+
+
+def anonymous_dblp_rates(source: str) -> dict[str, object]:
+    """Parse just the two commented settings, leaving the active endpoint alone."""
+    _, rest = source.split("[providers.dblp]\n")
+    block, _ = rest.split("\n[providers.", 1)
+    _, example = block.split("# min_interval_seconds = ")
+    rates = tomllib.loads("min_interval_seconds = " + example.replace("\n# ", "\n"))
+    assert rates.keys() == {"min_interval_seconds", "rate_limits"}
+    return rates
+
+
+def resolve_dblp_template(*, anonymous: bool) -> ResolvedConfig:
+    source = (Path(__file__).parents[2] / "config.example.toml").read_text(encoding="utf-8")
+    raw = tomllib.loads(source)
+    if anonymous:
+        provider = raw["providers"]["dblp"]
+        body = provider["academic"].pop("extra_body")
+        assert body.keys() == {"app"}
+        provider["credentials"][0].update(anonymous_dblp_rates(source))
+    return resolve_config(
+        raw,
+        build_default_registry(),
+        stub_environment(raw),
+        academic_registry=build_default_academic_registry(),
+        oa_resolver_registry=build_default_oa_resolver_registry(),
+    )
 
 
 def assert_fresh_template(path: Path) -> None:
@@ -104,6 +132,7 @@ def assert_fresh_template(path: Path) -> None:
     assert native == {
         ("web", "linkup"): {"depth": "standard"},
         ("academic", "alphaxiv"): {"difficulty": 5},
+        ("academic", "dblp"): {"app": "agent-search-gateway_" + agent_search_gateway.__version__},
     }
     assert providers["arxiv"]["query_fields"] == ["ti", "abs"]
     registry = build_default_registry()

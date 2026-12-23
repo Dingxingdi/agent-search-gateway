@@ -8,7 +8,9 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from agent_search_gateway.models import SuccessResponse
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.protocol import encode_response
 from agent_search_gateway.status import run_status
 
 
@@ -45,7 +47,9 @@ def _entry_identity(path: Path) -> tuple[int, int, int]:
     return entry.st_dev, entry.st_ino, stat.S_IFMT(entry.st_mode)
 
 
-async def test_status_live_sends_no_business_frame(socket_directory: Path) -> None:
+async def test_status_live_prints_all_public_rows(
+    socket_directory: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     socket_file = socket_directory / "s.sock"
     stdout = StringIO()
     connections = 0
@@ -60,7 +64,13 @@ async def test_status_live_sends_no_business_frame(socket_directory: Path) -> No
         assert task is not None
         handler_tasks.append(task)
         try:
-            received.append(await reader.read())
+            received.append(await reader.readline())
+            if received[-1]:
+                payload = (
+                    '{"running":true,"providers":{"tavily":["web","fetch"],"dblp":["academic"]}}'
+                )
+                writer.write(encode_response(SuccessResponse(payload)))
+                await writer.drain()
         finally:
             writer.close()
             await writer.wait_closed()
@@ -73,10 +83,13 @@ async def test_status_live_sends_no_business_frame(socket_directory: Path) -> No
         exit_code = await run_status(socket_file, stdout=stdout)
         await asyncio.wait_for(handled.wait(), timeout=1.0)
 
+        assert stdout.getvalue() == (
+            "[ok] daemon running\nEnabled providers:\n  tavily  web, fetch\n  dblp  academic\n"
+        )
         assert exit_code == 0
-        assert stdout.getvalue() == "[ok] daemon running\n"
+        assert capsys.readouterr().err == ""
         assert connections == 1
-        assert received == [b""]
+        assert received == [b'{"type":"status"}\n']
         assert identity[2] == stat.S_IFSOCK
         assert _entry_identity(socket_file) == identity
         assert server.is_serving()

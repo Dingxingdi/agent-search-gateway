@@ -151,8 +151,9 @@ async def test_installed_command_examples_match_unified_parser() -> None:
     with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
         home = Path(directory)
         _check_cli_parity(cli, alias, home)
-        await _check_daemon_commands(cli, alias, home)
-        await _check_mcp(scripts / "agent-search-gateway-mcp", home)
+        mcp = scripts / "agent-search-gateway-mcp"
+        await _check_daemon_commands(cli, alias, home, mcp)
+        await _check_mcp(mcp, home)
 
 
 def test_optional_mcp_install_and_client_setup() -> None:
@@ -183,6 +184,7 @@ def test_public_mcp_tool_signatures_and_result_contract() -> None:
     assert signatures == {
         "search(keywords?, question?, providers?, include_others?)",
         "fetch(url, focus?, options?)",
+        "status()",
     }
     for term in (
         "`web`",
@@ -190,6 +192,13 @@ def test_public_mcp_tool_signatures_and_result_contract() -> None:
         "include_others",
         "optional object",
         "complete JSONL text",
+        "JSON text",
+        '`{"running":false,"providers":{}}`',
+        "`isError=false`",
+        "daemon_shutting_down",
+        "cannot select a Fetch provider",
+        "refresh the client's tool list once",
+        "no rediscovery",
         "empty string",
         "literal text",
         "URL unavailable: it may have failed content validation or been flagged as unsafe.",
@@ -198,6 +207,17 @@ def test_public_mcp_tool_signatures_and_result_contract() -> None:
         "INVALID_PARAMS",
     ):
         assert term in contract
+
+
+def mcp_request_examples() -> dict[str, dict[str, object]]:
+    """Load complete tool inputs separately from option and migration examples."""
+    import json
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    section = _section(readme, "### MCP request examples")
+    blocks = re.findall(r"```json\n(.*?)```", section, re.S)
+    names = ("status", "broad", "dblp", "decodo")
+    return {name: json.loads(block) for name, block in zip(names, blocks, strict=True)}
 
 
 async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> None:
@@ -215,7 +235,7 @@ async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> N
     rpc = RecordingClient()
     async with gateway_client(paths, rpc) as client:
         tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
-        assert tools.keys() == {"search", "fetch"}
+        assert tools.keys() == {"search", "fetch", "status"}
         for name, example in zip(("search", "fetch"), examples, strict=True):
             arguments = json.loads(example)
             schema = tools[name]
@@ -367,7 +387,7 @@ def test_diagnostics_document_doctor_configuration_and_dependency_scope(path: st
 
 
 @pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))
-def test_diagnostics_document_status_connection_only_scope(path: str) -> None:
+def test_diagnostics_document_status_control_frame_scope(path: str) -> None:
     document = (_ROOT / path).read_text(encoding="utf-8")
     status = _prose(document, "### Gateway status")
 
@@ -375,7 +395,15 @@ def test_diagnostics_document_status_connection_only_scope(path: str) -> None:
         "normal runtime path",
         "~/.cache/agent-search-gateway-cli/daemon.sock",
         "once",
-        "connects and closes",
+        'one `{"type":"status"}` control frame',
+        "startup probe",
+        "writes no bytes",
+        "shared two-second budget",
+        "Enabled providers: (none)",
+        "non-sensitive aliases",
+        "multiple lines",
+        "[info] provider list unavailable",
+        "shutdown",
         "sends no business frame",
         "does not read",
         "configuration or credentials",

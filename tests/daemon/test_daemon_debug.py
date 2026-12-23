@@ -5,17 +5,21 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.credential_pool import CredentialPool
 from agent_search_gateway.daemon import ForegroundDaemon, _private_workflow
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.models import (
     ErrorResponse,
+    ProviderInventory,
     SearchEntry,
     SearchRequest,
+    StatusRequest,
     SuccessResponse,
     URLFetchRequest,
 )
@@ -26,7 +30,9 @@ from agent_search_gateway.protocol import encode_request, parse_response_frame, 
 from agent_search_gateway.provider_options import OptionsMap, PreparedOptions
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.runtime import OptionPrivacy, Runtime
+from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.test_academic_runtime_assembly import build_oa_runtime
 from tests.runtime.test_provider_options import _config
 
@@ -44,6 +50,7 @@ class _Fetch:
 
 
 class _Runtime:
+    public_providers: ProviderInventory = ()
     option_privacy = OptionPrivacy()
 
     def __init__(self) -> None:
@@ -248,6 +255,56 @@ async def _option_runtime(
         paths,
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
+
+
+async def test_status_never_touches_business_state_or_logs_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    calls: list[httpx.Request] = []
+    runtime = await _option_runtime(paths, {"tenant": "PRIVATE_OPTION"}, calls)
+    record = runtime.store.admit(normalize_url("https://page.test"), "PRIVATE_ABSTRACT")
+    reserve = Mock(side_effect=AssertionError("unexpected credential selection"))
+    permit = Mock(side_effect=AssertionError("unexpected rate permit"))
+    monkeypatch.setattr(CredentialPool, "try_reserve", reserve)
+    monkeypatch.setattr(RateGate, "permit", permit)
+    stderr = StringIO()
+    session = configure_debug_logging(paths.debug_log_file, stderr=stderr)
+    daemon = ForegroundDaemon(
+        paths, runtime_factory=lambda: runtime, debug=True, logging_session=session
+    )
+    task = asyncio.create_task(daemon.start())
+    try:
+        async with asyncio.timeout(3):
+            await daemon.ready.wait()
+            assert await send_request(paths.socket_file, StatusRequest()) == SuccessResponse(
+                '{"running":true,"providers":{"tavily":["web","fetch"]}}'
+            )
+            reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+            try:
+                writer.write(b'{"type":"status","extra":"PRIVATE_INPUT"}\n')
+                await writer.drain()
+                assert parse_response_frame(await reader.readline()) == ErrorResponse(
+                    ErrorCode.BAD_REQUEST, "Request fields do not match schema"
+                )
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            assert runtime.store._records == {record.url: record}
+            reserve.assert_not_called()
+            permit.assert_not_called()
+            assert not calls and not list(paths.results_dir.iterdir())
+            assert not daemon._active_workflows and not daemon._request_ids._active
+            assert not daemon.shutting_down
+    finally:
+        await daemon.stop_for_test()
+        await task
+        session.close()
+    log = paths.debug_log_file.read_text(encoding="utf-8") + stderr.getvalue()
+    assert "event=session_started" in log
+    assert "event=workflow_" not in log
+    assert "tavily" not in log
+    assert "PRIVATE_" not in log
 
 
 async def test_socket_policy_failures_keep_error_precedence_and_release_ids(

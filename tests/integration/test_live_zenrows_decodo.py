@@ -6,9 +6,11 @@ import io
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -24,6 +26,7 @@ from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import StageDecision, URLStatus
 from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.providers.http import _parse_retry_after
 from agent_search_gateway.providers.web._json_projection import (
     parse_json_integer,
     shallow_json_projection,
@@ -58,6 +61,32 @@ class _Attempt:
     body_digest: str | None = None
     vendor_status: int | None = None
     transport_failure: str | None = None
+    media_type: str | None = None
+    retry_after_seconds: float | None = None
+
+    def decodo_evidence(self) -> dict[str, object]:
+        # Keep all comparison digests and upstream text inside the observer.
+        return {
+            "contract": self.contract,
+            "status": self.status,
+            "outcome": self.outcome,
+            "shape": self.shape,
+            "variant": self.variant,
+            "received": self.received,
+            "admissible": self.admissible,
+            "body_chars": self.body_chars,
+            "vendor_status": self.vendor_status,
+            "transport_failure": self.transport_failure,
+            "media_type": self.media_type,
+            "retry_after_seconds": self.retry_after_seconds,
+        }
+
+
+def _media_type(headers: httpx.Headers) -> str:
+    media: str = headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media in {"application/json", "text/plain", "text/markdown", "text/html"}:
+        return media
+    return "other"
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -72,6 +101,22 @@ def _digest(value: str) -> str:
 
 def _pair_digest(url: str, abstract: str) -> str:
     return _digest(json.dumps([url, abstract], ensure_ascii=False, separators=(",", ":")))
+
+
+def _observed_outline(value: object) -> str:
+    """Build an independent reference for updated Search results."""
+    if not isinstance(value, list):
+        return ""
+    fragments: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            item.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
+        fragments.append(item.strip())
+    return " ".join(dict.fromkeys(fragments))
 
 
 class _Probe:
@@ -149,8 +194,8 @@ class _Probe:
                         and body["markdown"] is True
                     )
                 contract = (
-                    endpoint_ok
-                    and not address.query
+                    str(request.url) == self.endpoint
+                    and request.headers.get_list("host") == ["data.decodo.com"]
                     and request.method == "POST"
                     and request.headers.get_list("authorization") == [f"Bearer {key}"]
                     and body_ok
@@ -183,6 +228,11 @@ class _Probe:
             raise ValueError("response_without_request")
         attempt = self.attempts[-1]
         attempt.status = response.status_code
+        if self.provider == "decodo":
+            attempt.media_type = _media_type(response.headers)
+            attempt.retry_after_seconds = _parse_retry_after(
+                response.headers.get("retry-after"), now=time.time()
+            )
         attempt.shape = attempt.variant = attempt.body_digest = None
         attempt.received = attempt.admissible = attempt.body_chars = attempt.vendor_status = None
         attempt.outcome = "response_read"
@@ -282,6 +332,8 @@ class _Probe:
                 continue
             url = row.get(url_field)
             title, snippet = row.get("title"), row.get(snippet_field)
+            if self.provider == "decodo" and attempt.variant == "search_results":
+                snippet = _observed_outline(row.get("outline")) or snippet
             if (
                 not isinstance(url, str)
                 or not url.strip()
@@ -592,13 +644,11 @@ async def _run_case(
         clients_closed = all(
             id(client) in completed_closes and client.is_closed for client in clients
         )
-        return {
+        evidence: dict[str, Any] = {
             "provider": provider,
             "stage": stage,
-            "endpoint": probe.endpoint,
             "category": category,
             "commands": commands,
-            "attempts": [asdict(attempt) for attempt in probe.attempts],
             "accepted": accepted,
             "links": probe.links,
             "cli_success": cli_ok,
@@ -615,6 +665,14 @@ async def _run_case(
             "clients_closed": clients_closed,
             "socket_removed": not paths.socket_file.exists(),
         }
+        if provider == "decodo":
+            evidence["date"] = datetime.now(UTC).date().isoformat()
+            evidence["attempt_count"] = sum(a.contract for a in probe.attempts)
+            evidence["attempts"] = [a.decodo_evidence() for a in probe.attempts]
+        else:
+            evidence["endpoint"] = probe.endpoint
+            evidence["attempts"] = [asdict(a) for a in probe.attempts]
+        return evidence
 
     if not key.strip():
         category = "missing_key"
@@ -633,6 +691,9 @@ async def _run_case(
         close_failed = True
 
     with ExitStack() as patches:
+        if provider == "decodo":
+            # HTTPX logs the full endpoint even on a successful response.
+            patches.enter_context(patch.object(logging.getLogger("httpx"), "disabled", True))
 
         def factory(**kwargs: Any) -> httpx.AsyncClient:
             if transport is not None:

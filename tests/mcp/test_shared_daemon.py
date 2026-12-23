@@ -7,11 +7,13 @@ import logging
 import re
 import signal
 import socket
+import sys
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -19,7 +21,7 @@ from mcp.client import Client
 
 from agent_search_gateway import runtime as runtime_module
 from agent_search_gateway.cli import build_parser, run_command
-from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config import load_toml, resolve_config
 from agent_search_gateway.credential_pool import CredentialPool, CredentialReservation
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import (
@@ -47,7 +49,7 @@ from agent_search_gateway.protocol import parse_response_frame, send_request
 from agent_search_gateway.providers.contracts import AgentTextRunner, ChatMessage
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.rate_limit import make_rate_gate
+from agent_search_gateway.rate_limit import RateGate, make_rate_gate
 from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime
@@ -66,8 +68,10 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _gateway,
     _metadata,
 )
+from tests.docs.test_installation_contract import mcp_request_examples
 from tests.mcp._support import Frontend, captured_stdio, http_frontend, http_session, running_http
 from tests.mcp.test_stdio import _text
+from tests.mcp.wheel_smoke import _run
 from tests.support.acceptance import (
     FilteringAcceptanceRuntime,
     build_acceptance_runtime,
@@ -335,6 +339,60 @@ async def _check_fetch_results(
     for client in clients:
         assert _text(await client.call_tool("fetch", warm)) == text
         assert not calls
+
+
+async def test_fetch_options_do_not_force_decodo_or_bypass_cache(
+    mcp_home: Path, frontend: Frontend
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    calls: list[str] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "llm.test":
+            calls.append(json.loads(request.content)["model"])
+            return _completion(request)
+        calls.append(request.url.host)
+        assert request.url.host == "firecrawl.test"
+        return httpx.Response(200, json={"success": True, "data": {"markdown": _ARTICLE}})
+
+    async with (
+        asyncio.timeout(25),
+        _gateway(
+            paths,
+            httpx.MockTransport(upstream),
+            web=("firecrawl", "decodo"),
+            fetch_order=["firecrawl", "decodo"],
+        ),
+        frontend("auto") as client,
+    ):
+        url = "https://example.org/"
+        args = mcp_request_examples()["decodo"]
+        assert args["url"] == url
+        assert _text(await client.call_tool("fetch", args)) == _ARTICLE
+        prepared = ["firecrawl.test", "judge", "safety"]
+        assert calls == prepared
+        for focus in (None, "  "):
+            assert _text(await client.call_tool("fetch", {**args, "focus": focus})) == _ARTICLE
+        assert calls == prepared
+        summary = await client.call_tool("fetch", {**args, "focus": "topic"})
+        assert _text(summary) == "Focused summary"
+        assert _text(await client.call_tool("fetch", {"url": url})) == _ARTICLE
+        assert calls == [*prepared, "focus_summary"]
+
+
+async def test_static_catalog_across_daemon_inventories(mcp_home: Path) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    with captured_stdio(mcp_home) as capture:
+        async with asyncio.timeout(25), capture.client as stdio, http_frontend(mcp_home) as http:
+            offline = (await stdio.list_tools()).tools
+            assert (await http.list_tools()).tools == offline
+            for daemon, name in ((_web_daemon, "tavily"), (_options_daemon, "parallel")):
+                async with daemon(paths) as calls:
+                    for client in (stdio, http):
+                        inventory = json.loads(_text(await client.call_tool("status")))
+                        assert name in inventory["providers"]
+                        assert (await client.list_tools()).tools == offline
+                    assert not calls
 
 
 async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> None:
@@ -1177,6 +1235,244 @@ async def test_restart_resets_shared_cooldown_cursor_and_url_store(
     assert not clock.sleepers
 
 
+_STATUS_CONFIG = """
+[retry]
+max_attempts = 1
+
+[providers.tavily]
+web.enabled = true
+fetch.enabled = true
+[[providers.tavily.credentials]]
+api_key_env = "STATUS_TEST_ONLY"
+api_url = "https://endpoint-marker.test"
+max_concurrency = 1
+rate_limits = [{ requests = 10, period_seconds = 60 }]
+
+[providers.PaperAlias]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+academic = { enabled = true, model = "model-marker", extra_body = { user = "option-marker" } }
+[[providers.PaperAlias.credentials]]
+api_key_env = "STATUS_MODEL_ONLY"
+api_url = "https://model.test"
+
+[providers.internal_stage]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+[[providers.internal_stage.credentials]]
+api_key_env = "STATUS_MODEL_ONLY"
+api_url = "https://private.test"
+
+[fetch_llm]
+providers = [{ provider = "internal_stage", model = "stage-marker" }]
+"""
+_STATUS_PRIVATE = (
+    "STATUS_TEST_ONLY",
+    "credential-marker",
+    "STATUS_MODEL_ONLY",
+    "internal-key-marker",
+    "endpoint-marker",
+    "model-marker",
+    "option-marker",
+    "internal_stage",
+    "stage-marker",
+)
+
+
+class _StatusDaemon(ForegroundDaemon):
+    """Trace bytes by accepted connection, including empty probes and repeated frames."""
+
+    def __init__(self, paths: RuntimePaths, runtime: Runtime) -> None:
+        self.received: list[bytearray] = []
+        self.ids = 0
+
+        def next_id() -> str:
+            self.ids += 1
+            return f"{self.ids:08x}"
+
+        super().__init__(paths, runtime_factory=lambda: runtime, request_id_factory=next_id)
+
+    async def _handle_connection(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        data = bytearray()
+        self.received.append(data)
+        read = reader.read
+
+        async def observe(size: int) -> bytes:
+            chunk = await read(size)
+            data.extend(chunk)
+            return chunk
+
+        with patch.object(reader, "read", observe):
+            await super()._handle_connection(reader, writer)
+
+
+def _assert_public_only(text: str) -> None:
+    for marker in _STATUS_PRIVATE:
+        assert marker not in text
+
+
+async def _status_clients(
+    home: Path,
+    client: Client,
+    daemon: _StatusDaemon | None,
+    providers: dict[str, list[str]],
+) -> None:
+    # Account for each frontend separately so one extra probe cannot mask a cached reply.
+    start = len(daemon.received) if daemon else 0
+    control = b'{"type":"status"}\n'
+    reply = _text(await client.call_tool("status", mcp_request_examples()["status"]))
+    _assert_public_only(reply)
+    observed = json.loads(reply)
+    assert observed == {"running": daemon is not None, "providers": providers}
+    assert list(observed["providers"]) == list(providers)
+    if daemon:
+        assert daemon.received[start:] == [control]
+        output = "[ok] daemon running\nEnabled providers:\n" + "".join(
+            f"  {name}  {', '.join(labels)}\n" for name, labels in providers.items()
+        )
+    else:
+        output = "[info] daemon not running\n"
+
+    # The missing-socket diagnostic goes to stdout even though the command exits 1.
+    for count, name in enumerate(("agent-search-gateway", "asg"), start=2):
+        executable = Path(sys.executable).with_name(name)
+        result = await asyncio.to_thread(_run, home, str(executable), "status")
+        _assert_public_only(result.stdout + result.stderr)
+        expected_code = 0 if daemon else 1
+        assert (result.returncode, result.stdout, result.stderr) == (expected_code, output, "")
+        if daemon:
+            assert daemon.received[start:] == [control] * count
+
+
+async def test_status_follows_daemon_restart_in_one_session(
+    mcp_home: Path,
+    frontend: Frontend,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    paths.config_file.parent.mkdir(parents=True)
+    paths.config_file.write_text(_STATUS_CONFIG)
+    monkeypatch.delenv("STATUS_TEST_ONLY", raising=False)
+    clock = QuotaClock(monkeypatch)
+    sends: list[float] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(clock.now)
+        assert request.url.host == "endpoint-marker.test"
+        if len(sends) == 1:
+            return httpx.Response(429, headers={"Retry-After": "20"}, json={})
+        hit = {"url": "https://article.test/page", "content": "Abstract"}
+        return httpx.Response(200, json={"results": [hit]})
+
+    async def build() -> Runtime:
+        registry = build_default_registry()
+        config = resolve_config(
+            load_toml(paths.config_file),
+            registry,
+            {"STATUS_TEST_ONLY": "credential-marker", "STATUS_MODEL_ONLY": "internal-key-marker"},
+        )
+        return await Runtime.build(
+            config,
+            paths,
+            registry=registry,
+            http_client_factory=partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)),
+        )
+
+    async def check(daemon: _StatusDaemon, runtime: Runtime, alias: str) -> None:
+        def state() -> tuple[object, ...]:
+            return (
+                daemon.ids,
+                daemon.shutting_down,
+                daemon._active_workflows.copy(),
+                runtime.store._records.copy(),
+                {path: path.read_bytes() for path in paths.results_dir.iterdir()},
+                sends.copy(),
+                clock.sleepers.copy(),
+                permits.call_count,
+            )
+
+        before = state()
+        log_start = len(caplog.records)
+        expected = {"tavily": ["web", "fetch"], alias: ["academic"]}
+        with (
+            patch.object(daemon, "_dispatch_business", wraps=daemon._dispatch_business) as business,
+            caplog.at_level(logging.DEBUG, logger="agent_search_gateway"),
+        ):
+            await _status_clients(mcp_home, client, daemon, expected)
+            await asyncio.sleep(0.05)
+            business.assert_not_called()
+        for record in caplog.records[log_start:]:
+            _assert_public_only(str(vars(record)))
+        assert state() == before
+
+    a = await build()
+    first = _StatusDaemon(paths, a)
+    config_b = _STATUS_CONFIG.replace("PaperAlias", "NewAlias")
+    async with asyncio.timeout(35), _running_daemon(first), frontend("auto") as client:
+        session = client.session
+        with (
+            patch.object(session, "list_tools", wraps=session.list_tools) as listing,
+            patch.object(session, "_message_handler") as notifications,
+            patch.object(RateGate, "permit", autospec=True, side_effect=RateGate.permit) as permits,
+        ):
+            tools = (await client.list_tools()).tools
+            assert {tool.name for tool in tools} == {"search", "fetch", "status"}
+            _assert_public_only(str(tools))
+            assert "PaperAlias" not in str(tools)
+            assert not first.received and not sends
+            await check(first, a, "PaperAlias")
+            for text in (config_b, "invalid ["):
+                paths.config_file.write_text(text)
+                await check(first, a, "PaperAlias")
+
+            invalid = {"keywords": ["terms"], "providers": {"PaperAlias": [{}]}}
+            error = _text(await client.call_tool("search", invalid), error=True)
+            assert error.startswith("no_search_providers:") and not sends
+            await check(first, a, "PaperAlias")
+            request = _quota_request("tavily")
+            failed = await send_request(paths.socket_file, request)
+            assert isinstance(failed, ErrorResponse)
+            assert failed.error is ErrorCode.ALL_PROVIDERS_FAILED
+            assert sends == [0] and permits.call_count == 1
+            async with asyncio.TaskGroup() as tasks:
+                busy = tasks.create_task(send_request(paths.socket_file, request))
+                try:
+                    await clock.wait_until_sleeping(20)
+                    assert len(first._active_workflows) == 1
+                    await check(first, a, "PaperAlias")
+                    assert not busy.done()
+                finally:
+                    await clock.advance_to(20)
+            assert isinstance(busy.result(), SuccessResponse)
+            assert sends == [0, 20] and permits.call_count == 2
+            assert first.ids == 3 and a.store.get(normalize_url("https://article.test/page"))
+            await check(first, a, "PaperAlias")
+            # Three business requests, and six rounds of three explicit status calls.
+            assert len(first.received) == 3 + 6 * 3
+
+            await first.stop_for_test()
+            assert not paths.socket_file.exists()
+            await _status_clients(mcp_home, client, None, {})
+            assert not paths.socket_file.exists()
+            paths.config_file.write_text(config_b)
+            b = await build()
+            second = _StatusDaemon(paths, b)
+            async with _running_daemon(second):
+                assert not second.received
+                await check(second, b, "NewAlias")
+                assert len(second.received) == 3
+            assert client.session is session
+            listing.assert_called_once()
+            notifications.assert_not_called()
+            assert sends == [0, 20] and permits.call_count == 2
+    assert not clock.sleepers and not paths.socket_file.exists()
+
+
 async def test_status_and_stop_with_missing_socket_never_build_a_runtime(
     mcp_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1328,7 +1624,11 @@ async def test_daemon_restart_preserves_clients_and_fetches_again(
     prepared = ["fetch", "judge", "content_clean", "safety"]
     with captured_stdio(mcp_home) as capture:
         async with asyncio.timeout(25), capture.client as stdio, http_frontend(mcp_home) as http:
+            online = {"running": True, "providers": {"tavily": ["web", "fetch"]}}
             async with _web_daemon(paths) as first:
+                for client in (stdio, http):
+                    assert json.loads(_text(await client.call_tool("status"))) == online
+                assert first == []
                 text = await _search_file_text(stdio, paths, keywords=["article"])
                 assert json.loads(text)["url"] == fetch["url"]
                 assert _text(await http.call_tool("fetch", fetch)) == _ARTICLE
@@ -1336,11 +1636,15 @@ async def test_daemon_restart_preserves_clients_and_fetches_again(
             assert not paths.socket_file.exists()
 
             for client in (stdio, http):
+                offline = await client.call_tool("status", {})
+                assert json.loads(_text(offline)) == {"running": False, "providers": {}}
                 missing = _text(await client.call_tool("fetch", fetch), error=True)
                 assert "agent-search-gateway start" in missing and str(mcp_home) not in missing
             assert not paths.socket_file.exists()
 
             async with _web_daemon(paths) as second:
+                for client in (stdio, http):
+                    assert json.loads(_text(await client.call_tool("status"))) == online
                 assert second == []
                 for client in (stdio, http):
                     assert _text(await client.call_tool("fetch", fetch)) == _ARTICLE
