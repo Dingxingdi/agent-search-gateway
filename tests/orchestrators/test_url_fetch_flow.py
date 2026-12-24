@@ -17,6 +17,7 @@ from agent_search_gateway.contracts.execution import (
     LLMInvocation,
     NativeAdapters,
 )
+from agent_search_gateway.contracts.requests import URLFetchRequest
 from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.retry import RetryPolicy
@@ -28,6 +29,7 @@ from agent_search_gateway.errors import (
 )
 from agent_search_gateway.fetch import workflow as fetch_module
 from agent_search_gateway.fetch.generated import AgentFetchProvider, LLMFetchProvider
+from agent_search_gateway.fetch.sources import FetchScheduler as InstanceFetchScheduler
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.observability import SecretValue
@@ -634,6 +636,58 @@ async def test_focus_exhaustion_and_later_backup_success_leave_ready_body_unchan
     assert prompts == [messages[-1]["content"] for _, messages in backup.text_calls]
     assert all("pricing" in prompt and prompt.endswith("original ready body") for prompt in prompts)
     assert web.calls == [] and backup.json_calls == []
+
+
+@pytest.mark.parametrize(
+    ("model", "status", "retry"),
+    [
+        ("clean-model", URLStatus.NEED_CLEAN, ["clean-model", "safety-model", "focus-model"]),
+        ("safety-model", URLStatus.NEED_SAFETY, ["safety-model", "focus-model"]),
+        ("focus-model", URLStatus.READY, ["focus-model"]),
+    ],
+)
+async def test_unexpected_processing_error_resumes_at_failed_stage(
+    model: str, status: URLStatus, retry: list[str]
+) -> None:
+    class BrokenOnce(_FlowClient):
+        async def _record_call(self, current: str, text: str) -> None:
+            await super()._record_call(current, text)
+            if current == self.fail_model:
+                self.fail_model = ""
+                raise RuntimeError("private stage error")
+
+    store = URLStore()
+    url = normalize_url("https://example.com/processing-error")
+    await store.admit_candidate(url, "known", raw_content="original raw")
+    primary = BrokenOnce()
+    primary.fail_model = model
+    stages = _flow_stages(primary)
+    fetch = fetch_module.FetchWorkflow(
+        store=store,
+        scheduler=InstanceFetchScheduler({}, stages),
+        stages=stages,
+        fetch_view={},
+    )
+    request = URLFetchRequest(str(url), "pricing")
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await fetch.url_fetch(request)
+    assert caught.value.code is ErrorCode.LLM_STAGE_FAILED
+    assert "private" not in str(caught.value)
+    record = store.get(url)
+    assert record is not None
+    assert (record.status, record.raw_content, record.content) == (
+        status,
+        "original raw",
+        "" if status is URLStatus.NEED_CLEAN else "cleaned body",
+    )
+
+    primary.calls.clear()
+    assert await fetch.url_fetch(request) == "summary-1"
+    assert [stage for stage, _ in primary.calls] == retry
+    assert await fetch.url_fetch(URLFetchRequest(str(url))) == "cleaned body"
+    final = store.get(url)
+    assert final is not None and final.status is URLStatus.READY
 
 
 async def test_clean_programming_error_keeps_outer_wrapper_without_llm_fallback() -> None:

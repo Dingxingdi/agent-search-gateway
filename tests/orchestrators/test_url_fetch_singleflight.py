@@ -1,8 +1,9 @@
 import asyncio
 import json
 import logging
+import tomllib
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from inspect import signature
 
 import httpx
@@ -10,22 +11,30 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedLLMInvocationPool
+from agent_search_gateway.config.resolve import resolve_config
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import URLFetchRequest, parse_fetch_request
 from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.fetch.sources import FetchScheduler as InstanceFetchScheduler
+from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.observability.request_ids import bind_request_id, current_request_id
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
+from tests.support.controlled import ControlledProvider
 from tests.support.fakes import FakeLLMClient, pooled_web
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 from tests.support.logging import structured_test_logger
 
@@ -123,6 +132,17 @@ async def _await_focus(client: _SingleflightClient, focus: str) -> None:
     await asyncio.wait_for(client.entered_event(focus).wait(), timeout=_WAIT_TIMEOUT_SECONDS)
 
 
+def _stages(client: _SingleflightClient, logger: logging.Logger | None = None) -> LLMStages:
+    return make_llm_stages(
+        {"llm": client},
+        judge=LLMInvocation("llm", "judge-model", {}),
+        safety=LLMInvocation("llm", "safety-model", {}),
+        content_clean=LLMInvocation("llm", "clean-model", {}),
+        focus_summary=LLMInvocation("llm", "focus-model", {}),
+        logger=logger,
+    )
+
+
 def _build(
     store: URLStore,
     client: _SingleflightClient,
@@ -130,18 +150,7 @@ def _build(
     *,
     logger: logging.Logger | None = None,
 ) -> FetchOrchestrator:
-    judge = LLMInvocation("llm", "judge-model", {})
-    safety = LLMInvocation("llm", "safety-model", {})
-    clean = LLMInvocation("llm", "clean-model", {})
-    focus = LLMInvocation("llm", "focus-model", {})
-    stages = make_llm_stages(
-        {"llm": client},
-        judge=judge,
-        safety=safety,
-        content_clean=clean,
-        focus_summary=focus,
-        logger=logger,
-    )
+    stages = _stages(client, logger)
     scheduler = FetchScheduler(
         [pooled_web(provider, CapacityGate(2))],
         stages,
@@ -153,6 +162,73 @@ def _build(
         stages=stages,
         logger=logger,
     )
+
+
+async def test_different_valid_instance_options_share_the_first_fetch() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["tavily"] = {
+        "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
+        "extract": [{"name": "basic", "enabled": True}, {"name": "tail", "enabled": True}],
+    }
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})
+    logger, _ = structured_test_logger("tests.fetch.instance-options")
+    joined = _event_signal(logger, "singleflight_joined")
+    url = normalize_url("https://example.com/page")
+    source = ControlledProvider()
+    bodies: list[object] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return await source.run(
+            httpx.Response(200, json={"results": [{"url": url, "raw_content": "article"}]})
+        )
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    def request(address: str, focus: str, fmt: str) -> URLFetchRequest:
+        overrides = {"basic": {"extra_body": {"format": fmt}}}
+        return parse_fetch_request(
+            {"url": address, "focus": focus, "options": {"tavily": {"instances": overrides}}}
+        )
+
+    store = URLStore()
+    client = _SingleflightClient()
+    client.release_event("pricing").set()
+    stages = _stages(client)
+    first = request(" HTTPS://EXAMPLE.COM/page ", " pricing ", "text")
+    second = request(str(url), "pricing", "markdown")
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        flow = FetchWorkflow(
+            store=store,
+            scheduler=InstanceFetchScheduler(bindings.fetch_view, stages),
+            stages=stages,
+            fetch_view=bindings.fetch_view,
+            logger=logger,
+        )
+        async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            leader = tasks.create_task(flow.url_fetch(first))
+            await source.entered.wait()
+            follower = tasks.create_task(flow.url_fetch(second))
+            await joined.wait()
+            joined.clear()
+            cancelled = tasks.create_task(flow.url_fetch(second))
+            await joined.wait()
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert source.active == 1 and not leader.done() and not follower.done()
+            source.release.set()
+            assert await leader == await follower == "summary:pricing"
+
+        ready = store.get(url)
+        assert ready is not None and ready.status is URLStatus.READY
+        assert await flow.url_fetch(request(str(url), " ", "markdown")) == "cleaned"
+        assert store.get(url) is ready
+
+    assert bodies == [{"urls": [url], "format": "text"}]
+    assert client.judge_calls == client.safety_calls == 1
+    assert client.focus_calls == ["pricing"]
 
 
 async def test_invalid_override_cannot_join_a_valid_fetch_leader() -> None:

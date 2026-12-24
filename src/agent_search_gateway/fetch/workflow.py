@@ -189,7 +189,7 @@ class ContentWorkflow:
     async def _check_safety(self, snapshot: URLRecord) -> URLRecord:
         try:
             decision = await self._stages.safety(snapshot.content)
-        except ExecutionFailure as exc:
+        except Exception as exc:
             raise ExecutionFailure(
                 ErrorCode.LLM_STAGE_FAILED,
                 "Safety LLM stage failed",
@@ -203,7 +203,7 @@ class ContentWorkflow:
     async def _focus_summary(self, content: str, focus: str) -> str:
         try:
             return await self._stages.focus_summary(content, focus)
-        except ExecutionFailure as exc:
+        except Exception as exc:
             raise ExecutionFailure(
                 ErrorCode.LLM_STAGE_FAILED,
                 "Focus-summary LLM stage failed",
