@@ -10,8 +10,8 @@ from typing import cast
 
 import httpx
 
-from ...academic.normalization import normalize_arxiv_id, normalize_doi
-from ...contracts.options import (
+from ....academic.normalization import normalize_arxiv_id, normalize_doi
+from ....contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -19,18 +19,18 @@ from ...contracts.options import (
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import PaperSearchHit
-from ...errors import ProtocolFailure
-from ...observability import log_event
-from ...observability.diagnostics import CandidateCounts
-from ..http import validate_query_params
-from ..native.paper_common import (
+from ....contracts.results import PaperSearchHit
+from ....errors import ConfigFailure, ErrorCode, ProtocolFailure
+from ...http import validate_query_params
+from ...response import ResponseContext
+from ..paper_common import (
+    SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
+    map_paper_candidates,
     parse_iso_date,
     protocol_failure,
-    reject_item,
+    validate_paper_config,
 )
-from ..response import ResponseContext
 
 _ATOM = "http://www.w3.org/2005/Atom"
 _ARXIV = "http://arxiv.org/schemas/atom"
@@ -122,6 +122,22 @@ def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, obj
     return {"semantic_result": "success", "response_kind": "xml"}
 
 
+def validate_config(options: Mapping[str, object], has_api_key: bool) -> None:
+    validate_paper_config(options, has_api_key)
+    if "query_fields" not in options:
+        return
+    fields = options["query_fields"]
+    if (
+        not isinstance(fields, list | tuple)
+        or not fields
+        or any(field not in ("ti", "abs") for field in fields)
+        or len(set(fields)) != len(fields)
+    ):
+        raise ConfigFailure(
+            ErrorCode.CONFIG_ERROR, "query_fields must contain unique ti or abs fields"
+        )
+
+
 def _validate_search(fields: NativeOptions) -> None:
     if "max_results" in fields:
         limit = fields["max_results"]
@@ -145,18 +161,7 @@ class ArxivProvider:
             ("query_fields",),
             ("query",),
             ("id_list",),
-            ("format",),
-            ("response_mode",),
-            ("response_format",),
-            ("output",),
-            ("output_format",),
-            ("callback",),
-            ("callback_url",),
-            ("callbackUrl",),
-            ("webhook",),
-            ("webhook_url",),
-            ("webhookUrl",),
-            ("actions",),
+            *SEARCH_RESPONSE_CONTROLS,
         ),
         validate=_validate_search,
         query_paths=((),),
@@ -216,34 +221,16 @@ class ArxivProvider:
         root = await self._request_feed(query, options)
         _validate_response_root(root)
         entries = root.findall(f"{{{_ATOM}}}entry")
-        counts = CandidateCounts(len(entries))
-        hits: list[PaperSearchHit] = []
-        for entry in entries:
-            mapped = self._map_entry(entry)
-            if mapped is None:
-                reject_item(self.name, "missing_required_field")
-                counts.reject("missing_required_field")
-            else:
-                hits.append(mapped)
-                counts.accept()
-        log_event(
-            logging.getLogger(__name__),
-            logging.DEBUG,
-            "provider_candidates_summary",
-            provider=self.name,
-            stage="paper_search",
-            phase="adapter",
-            exc_info=False,
-            **counts.as_fields(),
+        return map_paper_candidates(
+            self.name, entries, self._map_entry, logger=logging.getLogger(__name__)
         )
-        return hits
 
-    def _map_entry(self, entry: ET.Element) -> PaperSearchHit | None:
+    def _map_entry(self, entry: ET.Element) -> tuple[PaperSearchHit | None, str]:
         raw_id = self._child_text(entry, _ATOM, "id")
         source_id = normalize_arxiv_id(raw_id)
         title = self._clean(self._child_text(entry, _ATOM, "title"))
         if source_id is None or not title:
-            return None
+            return None, "missing_required_field"
 
         landing_url = raw_id
         pdf_url = ""
@@ -256,7 +243,7 @@ class ArxivProvider:
             if link.get("title") == "pdf" or link.get("type") == "application/pdf":
                 pdf_url = href
         if not landing_url:
-            return None
+            return None, "missing_required_field"
 
         authors = tuple(
             name
@@ -281,7 +268,7 @@ class ArxivProvider:
             url=landing_url,
             pdf_url=pdf_url,
             topics=topics,
-        )
+        ), ""
 
     @staticmethod
     def _child_text(parent: ET.Element, namespace: str, name: str) -> str:

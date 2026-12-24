@@ -5,17 +5,18 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 
-from ...academic.normalization import normalize_openalex_id
-from ...contracts.options import (
+from ....academic.normalization import normalize_openalex_id
+from ....contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import PaperSearchHit
-from ...observability import SecretValue
-from ..http import validate_query_params
-from ..native.paper_common import (
+from ....contracts.results import PaperSearchHit
+from ....observability import SecretValue
+from ...http import validate_query_params
+from ...response import ResponseContext
+from ..paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
@@ -28,7 +29,6 @@ from ..native.paper_common import (
     protocol_failure,
     text,
 )
-from ..response import ResponseContext
 
 _DEFAULT_API_URL = "https://api.openalex.org"
 

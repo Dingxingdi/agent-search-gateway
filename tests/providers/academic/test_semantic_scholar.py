@@ -6,7 +6,9 @@ import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
+from agent_search_gateway.providers.native.semantic_scholar.paper_search import (
+    SemanticScholarProvider,
+)
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_json_candidates,

@@ -14,9 +14,9 @@ from agent_search_gateway.credentials.pool import CredentialMember, CredentialPo
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import SearchEntry
-from agent_search_gateway.providers.academic.arxiv import ArxivProvider
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from tests.support.academic_diagnostics import (
     academic_response,

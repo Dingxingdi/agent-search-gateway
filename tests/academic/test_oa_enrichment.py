@@ -17,8 +17,8 @@ from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePo
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 

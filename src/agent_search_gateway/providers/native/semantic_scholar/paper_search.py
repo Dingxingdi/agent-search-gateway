@@ -5,33 +5,32 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 
-from ...contracts.options import (
+from ....contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import PaperSearchHit
-from ...observability import SecretValue, log_event
-from ...observability.diagnostics import (
-    CandidateCounts,
+from ....contracts.results import PaperSearchHit
+from ....observability import SecretValue
+from ....observability.diagnostics import (
     best_effort_diagnostics,
     safe_diagnostic_fields,
 )
-from ..http import validate_query_params
-from ..native.paper_common import (
+from ...http import validate_query_params
+from ...response import ResponseContext
+from ..paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
     as_mapping,
     join_url,
+    map_paper_candidates,
     nonnegative_int,
     parse_iso_date,
     protocol_failure,
-    reject_item,
     text,
 )
-from ..response import ResponseContext
 
 _DEFAULT_API_URL = "https://api.semanticscholar.org/graph/v1"
 _FIELDS = (
@@ -121,27 +120,9 @@ class SemanticScholarProvider:
                     lambda: _payload_diagnostics(payload), private_options=options.private
                 ),
             )
-        counts = CandidateCounts(len(data))
-        hits: list[PaperSearchHit] = []
-        for item in data:
-            mapped, reason = self._map_item(item)
-            if mapped is None:
-                reject_item(self.name, reason)
-                counts.reject(reason)
-            else:
-                hits.append(mapped)
-                counts.accept()
-        log_event(
-            logging.getLogger(__name__),
-            logging.DEBUG,
-            "provider_candidates_summary",
-            provider=self.name,
-            stage="paper_search",
-            phase="adapter",
-            exc_info=False,
-            **counts.as_fields(),
+        return map_paper_candidates(
+            self.name, data, self._map_item, logger=logging.getLogger(__name__)
         )
-        return hits
 
     def _request_headers(self) -> dict[str, str] | None:
         if self._credential is None:

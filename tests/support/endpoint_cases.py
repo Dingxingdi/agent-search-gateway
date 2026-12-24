@@ -37,4 +37,11 @@ ENDPOINT_CASES = (
     EndpointCase("deepseek", "fetch", "fetch", ("fetch",)),
     EndpointCase("apify", "web_search", "web", ("web",)),
     EndpointCase("apify", "web_fetch", "fetch", ("fetch",)),
+    EndpointCase("arxiv", "query", "academic", ("academic",)),
+    EndpointCase("semantic_scholar", "paper_search", "academic", ("academic",)),
+    EndpointCase("openalex", "works", "academic", ("academic",)),
+    EndpointCase("dblp", "search_publ", "academic", ("academic",)),
+    EndpointCase("crossref", "works", "academic", ("academic",)),
+    EndpointCase("core", "search_works", "academic", ("academic",)),
+    EndpointCase("unpaywall", "doi", "resolve", ("resolve",)),
 )

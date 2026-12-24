@@ -113,8 +113,8 @@ def workloads() -> list[Workload]:
 
 def operation(case: Workload, executor: HttpExecutor) -> Operation:
     from agent_search_gateway.observability import SecretValue
-    from agent_search_gateway.providers.academic.arxiv import ArxivProvider
     from agent_search_gateway.providers.defaults import DeepSeekAdapter
+    from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
     from agent_search_gateway.providers.native.tavily.search import TavilySearch
     from agent_search_gateway.providers.web.keenable import KeenableAdapter
     from agent_search_gateway.url_normalization import normalize_url

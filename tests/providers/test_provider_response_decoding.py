@@ -22,13 +22,6 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.arxiv import ArxivProvider
-from agent_search_gateway.providers.academic.core import CoreProvider
-from agent_search_gateway.providers.academic.crossref import CrossrefProvider
-from agent_search_gateway.providers.academic.dblp import DblpProvider
-from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
-from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
-from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.defaults import (
     DeepSeekAdapter,
     YouComAdapter,
@@ -36,6 +29,15 @@ from agent_search_gateway.providers.defaults import (
 )
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
+from agent_search_gateway.providers.native.core.search_works import CoreProvider
+from agent_search_gateway.providers.native.crossref.works import CrossrefProvider
+from agent_search_gateway.providers.native.dblp.search_publ import DblpProvider
+from agent_search_gateway.providers.native.openalex.works import OpenAlexProvider
+from agent_search_gateway.providers.native.semantic_scholar.paper_search import (
+    SemanticScholarProvider,
+)
+from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
 from agent_search_gateway.providers.native.valyu.search import ValyuProvider
 from agent_search_gateway.providers.native.youcom import common as youcom
 from agent_search_gateway.providers.native.youcom.mcp import decode_tool_response
@@ -709,9 +711,9 @@ def test_standard_callbacks_do_not_parse_the_wire_body() -> None:
     # nested Yuanbao pages, model output, preview scanning and event observers
     # operate on other representations outside these functions.
     root = Path(__file__).parents[2] / "src" / "agent_search_gateway" / "providers"
-    for group in ("web", "academic", "llm"):
+    for group in ("web", "native", "llm"):
         checked = 0
-        for path in (root / group).glob("*.py"):
+        for path in (root / group).rglob("*.py"):
             module = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(module):
                 if isinstance(node, ast.FunctionDef):

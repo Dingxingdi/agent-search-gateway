@@ -1628,10 +1628,10 @@ async def test_http_status_exhaustion_carries_last_response_diagnostics() -> Non
 async def test_http_status_overrides_successful_content_diagnostics(
     caplog: pytest.LogCaptureFixture, provider: str, recovers: bool
 ) -> None:
-    from agent_search_gateway.providers.academic.arxiv import (
+    from agent_search_gateway.providers.native.arxiv.query import (
         _response_diagnostics as arxiv_diagnostics,
     )
-    from agent_search_gateway.providers.academic.dblp import (
+    from agent_search_gateway.providers.native.dblp.search_publ import (
         _response_diagnostics as dblp_diagnostics,
     )
 

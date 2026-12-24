@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from urllib.parse import quote
 
-from ...academic.normalization import normalize_doi
-from ...contracts.options import (
+from ....academic.normalization import normalize_doi
+from ....contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -14,13 +14,14 @@ from ...contracts.options import (
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import OAResolution
-from ...errors import InputFailure
-from ...observability import SecretValue
-from ...observability.diagnostics import CandidateCounts
-from ...url_normalization import NormalizedURL, normalize_url
-from ..http import HttpStatusFailure, validate_query_params
-from ..native.paper_common import (
+from ....contracts.results import OAResolution
+from ....errors import InputFailure
+from ....observability import SecretValue
+from ....observability.diagnostics import CandidateCounts
+from ....url_normalization import NormalizedURL, normalize_url
+from ...http import HttpStatusFailure, validate_query_params
+from ...response import ResponseContext
+from ..paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
@@ -29,7 +30,6 @@ from ..native.paper_common import (
     protocol_failure,
     text,
 )
-from ..response import ResponseContext
 
 _DEFAULT_API_URL = "https://api.unpaywall.org/v2"
 

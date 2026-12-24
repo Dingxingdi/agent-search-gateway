@@ -6,13 +6,20 @@ from types import MappingProxyType
 from ...contracts.instances import ProviderDefinition
 from .alphaxiv import DEFINITION as ALPHAXIV
 from .apify import DEFINITION as APIFY
+from .arxiv import DEFINITION as ARXIV
 from .baiduqianfan import DEFINITION as BAIDUQIANFAN
 from .brightdata import DEFINITION as BRIGHTDATA
+from .core import DEFINITION as CORE
+from .crossref import DEFINITION as CROSSREF
+from .dblp import DEFINITION as DBLP
 from .deepseek import DEFINITION as DEEPSEEK
 from .linkup import DEFINITION as LINKUP
+from .openalex import DEFINITION as OPENALEX
 from .parallel import DEFINITION as PARALLEL
+from .semantic_scholar import DEFINITION as SEMANTIC_SCHOLAR
 from .tavily import DEFINITION as TAVILY
 from .tinyfish import DEFINITION as TINYFISH
+from .unpaywall import DEFINITION as UNPAYWALL
 from .valyu import DEFINITION as VALYU
 from .youcom import DEFINITION as YOUCOM
 from .zenrows import DEFINITION as ZENROWS
@@ -45,4 +52,11 @@ def builtin_definitions() -> Mapping[str, ProviderDefinition]:
         YOUCOM,
         DEEPSEEK,
         APIFY,
+        ARXIV,
+        SEMANTIC_SCHOLAR,
+        OPENALEX,
+        DBLP,
+        CROSSREF,
+        CORE,
+        UNPAYWALL,
     )

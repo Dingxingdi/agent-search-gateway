@@ -8,25 +8,23 @@ from collections.abc import Mapping
 from datetime import date
 from typing import cast
 
-from ...academic.normalization import normalize_dblp_key, normalize_doi
-from ...contracts.options import (
+from ....academic.normalization import normalize_dblp_key, normalize_doi
+from ....contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import PaperSearchHit
-from ...errors import ProtocolFailure
-from ...observability import log_event
-from ...observability.diagnostics import CandidateCounts
-from ..http import validate_query_params
-from ..native.paper_common import (
+from ....contracts.results import PaperSearchHit
+from ....errors import ProtocolFailure
+from ...http import validate_query_params
+from ...response import ResponseContext
+from ..paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
+    map_paper_candidates,
     protocol_failure,
-    reject_item,
 )
-from ..response import ResponseContext
 
 _DEFAULT_API_URL = "https://api.dblp.org/v1/search/publ/api"
 
@@ -112,27 +110,9 @@ class DblpProvider:
     def _parse_result(self, root: ET.Element) -> list[PaperSearchHit]:
         _validate_response_root(root)
         entries = root.findall("./hits/hit")
-        counts = CandidateCounts(len(entries))
-        hits: list[PaperSearchHit] = []
-        for hit in entries:
-            mapped, reason = self._map_hit(hit)
-            if mapped is None:
-                reject_item(self.name, reason)
-                counts.reject(reason)
-            else:
-                hits.append(mapped)
-                counts.accept()
-        log_event(
-            logging.getLogger(__name__),
-            logging.DEBUG,
-            "provider_candidates_summary",
-            provider=self.name,
-            stage="paper_search",
-            phase="adapter",
-            exc_info=False,
-            **counts.as_fields(),
+        return map_paper_candidates(
+            self.name, entries, self._map_hit, logger=logging.getLogger(__name__)
         )
-        return hits
 
     def _map_hit(self, hit: ET.Element) -> tuple[PaperSearchHit | None, str]:
         info = hit.find("info")

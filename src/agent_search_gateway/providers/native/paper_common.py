@@ -6,16 +6,17 @@ import logging
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
 from datetime import date
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from ...contracts.results import PaperSearchHit
 from ...errors import ErrorCode, ProtocolFailure
 from ...observability import log_event
 from ...observability.diagnostics import CandidateCounts
-from ..http import ResponseDiagnosticExtractor, join_endpoint
+from ..http import ResponseDiagnosticExtractor, join_endpoint, validate_https_config
 from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
+_Candidate = TypeVar("_Candidate")
 
 # These discovery adapters require synchronous, fixed-format paper responses.
 SEARCH_RESPONSE_CONTROLS = (
@@ -32,6 +33,12 @@ SEARCH_RESPONSE_CONTROLS = (
     ("webhookUrl",),
     ("actions",),
 )
+
+
+def validate_paper_config(options: Mapping[str, object], has_api_key: bool) -> None:
+    """Paper endpoints have HTTPS defaults and allow a credential-specific URL."""
+    if "api_url" in options:
+        validate_https_config(options, has_api_key)
 
 
 class AcademicHttpExecutor(Protocol):
@@ -122,8 +129,8 @@ def json_candidates_diagnostics(
 
 def map_paper_candidates(
     provider: str,
-    items: list[object],
-    map_item: Callable[[object], tuple[PaperSearchHit | None, str]],
+    items: list[_Candidate],
+    map_item: Callable[[_Candidate], tuple[PaperSearchHit | None, str]],
     *,
     logger: logging.Logger,
 ) -> list[PaperSearchHit]:

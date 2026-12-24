@@ -131,7 +131,9 @@ async def test_valyu_and_semantic_scholar_merge_strong_ids_and_keep_sparse_resul
     tmp_path: Path,
 ) -> None:
     from agent_search_gateway.observability import SecretValue
-    from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
+    from agent_search_gateway.providers.native.semantic_scholar.paper_search import (
+        SemanticScholarProvider,
+    )
     from agent_search_gateway.providers.native.valyu.search import ValyuProvider
     from tests.support.http import RecordingJsonExecutor
 
@@ -689,12 +691,14 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
     from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
     from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-    from agent_search_gateway.providers.academic.core import CoreProvider
-    from agent_search_gateway.providers.academic.crossref import CrossrefProvider
-    from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
-    from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
-    from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
     from agent_search_gateway.providers.http import HttpExecutor
+    from agent_search_gateway.providers.native.core.search_works import CoreProvider
+    from agent_search_gateway.providers.native.crossref.works import CrossrefProvider
+    from agent_search_gateway.providers.native.openalex.works import OpenAlexProvider
+    from agent_search_gateway.providers.native.semantic_scholar.paper_search import (
+        SemanticScholarProvider,
+    )
+    from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
 
     caplog.set_level(logging.DEBUG)
     gate = RateGate(ResolvedRatePolicy(min_interval_seconds=60))
@@ -802,8 +806,8 @@ async def test_oa_outage_keeps_paper_search_completion_and_all_papers(
 
     from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-    from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
     from agent_search_gateway.providers.http import HttpExecutor
+    from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
 
     caplog.set_level(logging.DEBUG)
     provider = FakeAcademicSearchProvider(

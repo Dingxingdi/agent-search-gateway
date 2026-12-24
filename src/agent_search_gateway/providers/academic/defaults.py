@@ -2,21 +2,21 @@
 
 from ...contracts.inputs import prefer_terms, require_terms
 from ..http import validate_https_config
+from ..native.arxiv.query import ArxivProvider
+from ..native.core.search_works import CoreProvider
+from ..native.crossref.works import CrossrefProvider
+from ..native.dblp.search_publ import DblpProvider
+from ..native.openalex.works import OpenAlexProvider
+from ..native.semantic_scholar.paper_search import SemanticScholarProvider
+from ..native.unpaywall.doi import UnpaywallResolver
 from ..native.valyu.search import ValyuProvider
 from .alphaxiv import AlphaXivProvider
-from .arxiv import ArxivProvider
-from .core import CoreProvider
-from .crossref import CrossrefProvider
-from .dblp import DblpProvider
-from .openalex import OpenAlexProvider
 from .registry import (
     AcademicProviderRegistration,
     AcademicProviderRegistry,
     OAResolverRegistration,
     OAResolverRegistry,
 )
-from .semantic_scholar import SemanticScholarProvider
-from .unpaywall import UnpaywallResolver
 
 _ALLOWED_OPTIONS = frozenset({"api_url"})
 

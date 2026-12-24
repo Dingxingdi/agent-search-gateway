@@ -6,7 +6,7 @@ import pytest
 
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.openalex import (
+from agent_search_gateway.providers.native.openalex.works import (
     OpenAlexProvider,
     reconstruct_abstract,
 )
