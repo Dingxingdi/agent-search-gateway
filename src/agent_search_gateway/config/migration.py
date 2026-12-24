@@ -41,6 +41,17 @@ def check_fetch_reference(value: object, path: str) -> None:
         )
 
 
+def check_processing_fields(value: object, path: str, *, entry: bool = False) -> None:
+    if isinstance(value, dict):
+        fields = ("model", "extra_body") if entry else ("model", "extra_body", "provider")
+        for key in fields:
+            if key in value:
+                raise _config_error(
+                    f"{path}.{key} was removed. Configure an LLM processing instance and "
+                    "reference it by provider and instance in the pool's providers array."
+                )
+
+
 def check_roots(data: Mapping[str, object]) -> None:
     errors = [
         f"{key} was removed. Migrate to {target}." for key, target in _ROOTS.items() if key in data

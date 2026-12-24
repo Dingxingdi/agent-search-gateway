@@ -8,6 +8,24 @@ from agent_search_gateway.config.references import resolve_fetch_order
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.providers.native.registry import builtin_definitions
 
+PROCESSOR_TOML = """
+    [providers.local]
+    type = "llm"
+    protocol = "openai"
+    api_endpoint = "responses"
+    credentials = [{api_url = "https://post.test", api_key_env = "POST_KEY"}]
+
+    [[providers.local.instances]]
+    name = "A"
+    interface = "processing"
+    model = "same"
+    enabled = true
+"""
+PUBLIC_POOL_TOML = """
+    [fetch_llm]
+    providers = [{provider = "local", instance = "A"}]
+"""
+
 
 def declare(data: Mapping[str, object]) -> tuple[ProviderDeclaration, ...]:
     return parse_declarations(data, builtin_definitions())

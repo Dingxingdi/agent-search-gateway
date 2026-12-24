@@ -66,7 +66,7 @@ def resolve_retry_policy(data: Mapping[str, object]) -> RetryPolicy:
     )
 
 
-def _resolve_input_limits(data: Mapping[str, object]) -> ResolvedInputLimits:
+def resolve_input_limits(data: Mapping[str, object]) -> ResolvedInputLimits:
     table = _require_mapping(data.get("input_limits", {}), "input_limits")
     if set(table) - {"llm_request_body_bytes", "agent_prompt_bytes"}:
         raise _config_error(
@@ -120,7 +120,7 @@ def resolve_config(
         fetch_order=resolved.fetch_order,
         fetch_llm=resolved.fetch_llm,
         retry=resolve_retry_policy(data),
-        input_limits=_resolve_input_limits(data),
+        input_limits=resolve_input_limits(data),
     )
 
 
