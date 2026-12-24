@@ -52,6 +52,10 @@ class AlphaXivRecorder:
         self.calls: list[ToolCall] = []
         self.by_tool: dict[str, list[ToolCall]] = {}
 
+    @property
+    def tool_names(self) -> list[str]:
+        return [call.name for call in self.calls]
+
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         call = read_call(request)
         self.calls.append(call)

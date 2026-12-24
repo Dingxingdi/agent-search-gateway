@@ -18,4 +18,7 @@ ENDPOINT_CASES = (
     EndpointCase("zhihu", "global_search", "web", ("web",)),
     EndpointCase("baiduqianfan", "web_search", "web", ("web",)),
     EndpointCase("baiduqianfan", "agentic_search", "web", ("web",)),
+    EndpointCase("alphaxiv", "discover_papers", "academic", ("academic",)),
+    EndpointCase("alphaxiv", "lookup_paper", "academic", ("academic",)),
+    EndpointCase("alphaxiv", "get_paper_content", "fetch", ("fetch",)),
 )

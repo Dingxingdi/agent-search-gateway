@@ -36,8 +36,8 @@ from agent_search_gateway.provider_config import AgentProviderConfig
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.generated_fetch import AgentFetchProvider, LLMFetchProvider
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
 from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.providers.web.alphaxiv import AlphaXivFetchAdapter
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.providers.web.epochal import EpochalAdapter
 from agent_search_gateway.scheduler.fetch import FetchScheduler

@@ -2,14 +2,14 @@
 
 import re
 
-from ...contracts.options import NativeOptions, OperationPolicy, OptionError, PreparedOptions
-from ...contracts.results import URLFetchCandidate
-from ...observability import SecretValue
-from ...url_normalization import NormalizedURL
-from .._alphaxiv_mcp import call_tool
-from .._alphaxiv_url import paper_id
-from ..http import HttpExecutor
-from ..native.web_common import failure
+from ....contracts.options import NativeOptions, OperationPolicy, OptionError, PreparedOptions
+from ....contracts.results import URLFetchCandidate
+from ....observability import SecretValue
+from ....url_normalization import NormalizedURL
+from ...http import HttpExecutor
+from ..web_common import failure
+from .transport import call_tool
+from .urls import paper_id
 
 _MISSING_PAPER = re.compile(r"Paper not found for ID: [0-9]{4}\.[0-9]{4,5}(?:v[1-9][0-9]*)?")
 

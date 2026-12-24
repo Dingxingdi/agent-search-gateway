@@ -3,7 +3,7 @@
 import re
 from urllib.parse import urlsplit
 
-from ..academic.normalization import normalize_arxiv_id
+from ....academic.normalization import normalize_arxiv_id
 
 _ARXIV = {"arxiv.org", "www.arxiv.org"}
 _ALPHAXIV = {"alphaxiv.org", "www.alphaxiv.org"}

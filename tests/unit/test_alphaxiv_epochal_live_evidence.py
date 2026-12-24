@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE
-from agent_search_gateway.providers import _alphaxiv_mcp as mcp
+from agent_search_gateway.providers.native.alphaxiv import transport as mcp
 from agent_search_gateway.runtime import Runtime
 from tests.integration import test_live_alphaxiv_epochal as live
 from tests.support.alphaxiv import AlphaXivRecorder, read_call, tool_response

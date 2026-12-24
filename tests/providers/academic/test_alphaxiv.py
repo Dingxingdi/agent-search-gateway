@@ -10,9 +10,14 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.contracts.execution import NativeAdapters
+from agent_search_gateway.contracts.execution import AcademicSearchProvider, NativeAdapters
 from agent_search_gateway.contracts.inputs import SearchInputs
-from agent_search_gateway.contracts.options import OptionError, PreparedOptions, resolve_options
+from agent_search_gateway.contracts.options import (
+    OptionError,
+    PreparedOptions,
+    prepare_options,
+    resolve_options,
+)
 from agent_search_gateway.contracts.results import PaperSearchHit
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import (
@@ -24,15 +29,18 @@ from agent_search_gateway.credentials.rate_limit import (
     initial_rate_budget,
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.errors import ProtocolFailure
+from agent_search_gateway.errors import ConfigFailure, ProtocolFailure
 from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.alphaxiv.discover_papers import DiscoverPapers
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from tests.support.academic_diagnostics import assert_candidate_counts, event_fields
 from tests.support.alphaxiv import AlphaXivRecorder, ToolCall, read_call, tool_response
 from tests.support.controlled import ManualClock
+from tests.support.endpoint_cases import ENDPOINT_CASES
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "alphaxiv"
 _LOOKUP = json.loads((_FIXTURES / "lookup.json").read_text(encoding="utf-8"))
@@ -79,7 +87,7 @@ def test_effort_priority_and_inclusive_dates(effort: float, priority: str) -> No
         "published_after": "2024-02-29",
         "published_before": "2024-02-29",
     }
-    assert resolve_options(AlphaXivProvider.search_policy, fields, {}) == fields
+    assert resolve_options(DiscoverPapers.search_policy, fields, {}) == fields
 
 
 @pytest.mark.parametrize(
@@ -99,7 +107,7 @@ def test_invalid_options_cannot_be_repaired(field: str, value: object) -> None:
         "published_after": "2024-01-01",
         "published_before": "2024-01-01",
     }
-    policy = AlphaXivProvider.search_policy
+    policy = DiscoverPapers.search_policy
     with pytest.raises(OptionError):
         resolve_options(policy, {**valid, field: value}, valid)
     with pytest.raises(OptionError):
@@ -107,7 +115,7 @@ def test_invalid_options_cannot_be_repaired(field: str, value: object) -> None:
 
 
 def test_missing_effort_or_reversed_publication_range() -> None:
-    policy = AlphaXivProvider.search_policy
+    policy = DiscoverPapers.search_policy
     with pytest.raises(OptionError):
         resolve_options(policy, {}, {"difficulty": 5})
     with pytest.raises(OptionError):
@@ -159,7 +167,7 @@ def test_missing_effort_or_reversed_publication_range() -> None:
 )
 def test_inputs_and_protocol_cannot_be_overridden(field: str) -> None:
     with pytest.raises(OptionError):
-        resolve_options(AlphaXivProvider.search_policy, {"difficulty": 5}, {field: "sentinel"})
+        resolve_options(DiscoverPapers.search_policy, {"difficulty": 5}, {field: "sentinel"})
 
 
 def _pooled(
@@ -882,3 +890,158 @@ async def test_combined_failure_uses_sanitized_discovery_diagnostics() -> None:
     assert error.diagnostics["http_status"] == 401
     assert error.__cause__ is None and error.__context__ is None
     assert "private" not in repr((error.args, error.diagnostics, error.reason))
+
+
+async def test_lookup_with_both_inputs_calls_only_lookup_paper() -> None:
+    terms = ('"deep  learning"', 'site:"example.org"')
+    inputs = SearchInputs(" ".join(terms), "  A different question?  ", terms)
+    recorder = AlphaXivRecorder()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        hits = await _native_search(client, "lookup_paper", inputs)
+    assert [hit.title for hit in hits] == ["Example lookup"]
+    [call] = recorder.calls
+    assert call.name == "lookup_paper"
+    assert call.arguments == {"query": '"deep  learning" site:"example.org"'}
+
+
+def test_native_alphaxiv_contracts() -> None:
+    provider = builtin_definitions()["alphaxiv"]
+    discovery = provider.endpoints["discover_papers"].bindings["academic"]
+    assert discovery.policy is DiscoverPapers.search_policy
+    assert discovery.policy.required_defaults == ("difficulty",)
+    assert provider.authentication == "required" and provider.contact == "none"
+    assert provider.allowed_config_keys == provider.required_config_keys == {"api_url"}
+    assert provider.validate_config
+    with pytest.raises(ConfigFailure):
+        provider.validate_config({"api_url": "http://example.test"}, True)
+    assert [
+        (name, endpoint.default_interface, tuple(endpoint.bindings))
+        for name, endpoint in provider.endpoints.items()
+    ] == [
+        (case.endpoint, case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == "alphaxiv"
+    ]
+
+
+@pytest.mark.parametrize("field", ["difficulty", "prioritize", "published_after", "query", "tool"])
+def test_native_lookup_rejects_discovery_and_control_fields(field: str) -> None:
+    policy = builtin_definitions()["alphaxiv"].endpoints["lookup_paper"].bindings["academic"].policy
+    assert policy and not policy.required_defaults
+    with pytest.raises(OptionError):
+        prepare_options(policy, {field: 5}, {})
+    with pytest.raises(OptionError):
+        prepare_options(policy, {}, {field: 5})
+
+
+async def _native_search(
+    client: httpx.AsyncClient, tool: str, inputs: SearchInputs
+) -> list[PaperSearchHit]:
+    endpoints = builtin_definitions()["alphaxiv"].endpoints
+    assert tool in endpoints
+    binding = endpoints[tool].bindings["academic"]
+    assert binding.policy and binding.bind_search
+    assert binding.result_type is PaperSearchHit and binding.supports_url is None
+    defaults = {"difficulty": 4.5} if tool == "discover_papers" else {}
+    options = prepare_options(binding.policy, defaults, {})
+    bound = binding.bind_search(inputs, options, binding.policy)
+    if bound is None:
+        return []
+    executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
+    adapter = binding.factory(executor, api_url=_ENDPOINT, api_key=SecretValue("key"))
+    assert isinstance(adapter, AcademicSearchProvider)
+    return await adapter.search(bound.query, effective_options=bound.options)
+
+
+_DISCOVER = "discover_papers"
+_FIND = "lookup_paper"
+_BOTH = (_DISCOVER, _FIND)
+_DUAL = SearchInputs(_QUERY, "  Question?  ", _TERMS)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "selected", "inputs", "expected"),
+    [
+        ((_DISCOVER,), None, _DUAL, [_DISCOVER]),
+        ((_FIND,), None, _DUAL, [_FIND]),
+        (_BOTH, None, _DUAL, [_DISCOVER, _FIND]),
+        (_BOTH, _DISCOVER, _DUAL, [_DISCOVER]),
+        (_BOTH, None, SearchInputs(_QUERY, None, _TERMS), [_FIND]),
+        (_BOTH, None, SearchInputs(None, "Question?"), []),
+    ],
+)
+async def test_native_tool_calls(
+    enabled: tuple[str, ...], selected: str | None, inputs: SearchInputs, expected: list[str]
+) -> None:
+    recorder = AlphaXivRecorder()
+    hits = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        for tool in enabled:
+            if selected is None or tool == selected:
+                hits.extend(await _native_search(client, tool, inputs))
+    assert recorder.tool_names == expected
+    titles = {_DISCOVER: "Example discovery", _FIND: "Example lookup"}
+    assert [hit.title for hit in hits] == [titles[name] for name in expected]
+    for call in recorder.calls:
+        if call.name == _DISCOVER:
+            assert call.arguments == {
+                "keywords": ["RAG", "open-domain QA"],
+                "question": "  Question?  ",
+                "difficulty": 4.5,
+            }
+        else:
+            assert call.arguments == {"query": "RAG open-domain QA"}
+
+
+@pytest.mark.parametrize("tool", _BOTH)
+async def test_native_cancel_only_cleans_up_the_started_tool(tool: str) -> None:
+    started = asyncio.Event()
+    closed = asyncio.Event()
+    sends = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        sends.append(read_call(request).name)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+        raise AssertionError
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with asyncio.timeout(2):
+            task = asyncio.create_task(_native_search(client, tool, _DUAL))
+            try:
+                await started.wait()
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+    assert closed.is_set() and sends == [tool]
+
+
+async def test_native_no_match_is_tool_specific() -> None:
+    recorder = AlphaXivRecorder({_DISCOVER: _LOOKUP["no_match"], _FIND: _LOOKUP["no_match"]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        assert await _native_search(client, _FIND, _DUAL) == []
+        with pytest.raises(ProtocolFailure):
+            await _native_search(client, _DISCOVER, _DUAL)
+        recorder.replies = {_DISCOVER: _DISCOVERY["rejected"]}
+        assert await _native_search(client, _DISCOVER, _DUAL) == []
+    assert recorder.tool_names == [_FIND, _DISCOVER, _DISCOVER]
+
+
+@pytest.mark.parametrize("control", ["method", "toolName", "MCP-Session-Id", "format"])
+async def test_discovery_rejects_injected_controls_before_dispatch(control: str) -> None:
+    binding = builtin_definitions()["alphaxiv"].endpoints[_DISCOVER].bindings["academic"]
+    recorder = AlphaXivRecorder()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
+        adapter = binding.factory(executor, api_url=_ENDPOINT, api_key=SecretValue("key"))
+        assert isinstance(adapter, AcademicSearchProvider)
+        options = PreparedOptions(
+            {"difficulty": 5, control: "sentinel"}, True, goal="Question?", keywords=_TERMS
+        )
+        with pytest.raises(OptionError):
+            await adapter.search(_QUERY, effective_options=options)
+    assert recorder.calls == []

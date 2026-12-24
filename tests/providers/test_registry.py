@@ -305,7 +305,9 @@ def test_deepseek_registration_contract() -> None:
 def test_alphaxiv_fetch_only_registration() -> None:
     registry = build_default_registry()
     registration = registry.require("alphaxiv")
-    from agent_search_gateway.providers.web.alphaxiv import AlphaXivFetchAdapter
+    from agent_search_gateway.providers.native.alphaxiv.get_paper_content import (
+        AlphaXivFetchAdapter,
+    )
 
     assert registration.factory is AlphaXivFetchAdapter
     assert registration.capabilities == ProviderCapabilities(False, True)

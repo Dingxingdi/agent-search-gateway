@@ -8,9 +8,9 @@ from uuid import uuid4
 
 import httpx
 
-from ..errors import ErrorCode, ProtocolFailure
-from ..observability import SecretValue
-from .http import HttpExecutor, ProviderResponseFailure, require_https_endpoint
+from ....errors import ErrorCode, ProtocolFailure
+from ....observability import SecretValue
+from ...http import HttpExecutor, ProviderResponseFailure, require_https_endpoint
 
 ToolName = Literal["lookup_paper", "discover_papers", "get_paper_content"]
 

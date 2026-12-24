@@ -3,10 +3,10 @@
 from ..contracts.inputs import prefer_terms
 from ..contracts.instances import ProviderCapabilities
 from .http import validate_https_config
+from .native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
 from .native.tavily.extract import TavilyExtract
 from .native.tavily.search import TavilySearch
 from .registry import ProviderRegistry, WebProviderRegistration
-from .web.alphaxiv import AlphaXivFetchAdapter
 from .web.anysearch import AnySearchAdapter
 from .web.apify import ApifyAdapter
 from .web.baiduqianfan import BaiduQianfanAdapter
