@@ -18,8 +18,9 @@ import pytest
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.models import RetryPolicy, SearchRequest, URLStatus
+from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.observability import (
     DebugLoggingSession,
     SecretValue,
@@ -27,12 +28,12 @@ from agent_search_gateway.observability import (
     log_event,
 )
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.doctor._support import environment_name, write_valid_config
 from tests.support.acceptance import (
     DEBUG_CREDENTIAL_SENTINEL,

@@ -9,9 +9,9 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.integration import test_live_brightdata as live
 from tests.integration.test_live_deepseek import _body, _Rejected
 

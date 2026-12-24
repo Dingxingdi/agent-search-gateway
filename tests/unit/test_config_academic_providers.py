@@ -610,7 +610,7 @@ def test_academic_and_oa_default_to_empty_credential_limits() -> None:
 def test_academic_and_oa_use_proxy_preserves_credential_rate_policy_and_frozen_config() -> None:
     from dataclasses import FrozenInstanceError
 
-    from agent_search_gateway.config import ResolvedRatePolicy
+    from agent_search_gateway.credentials.rate_limit import ResolvedRatePolicy
 
     for provider in _active_academic_and_resolver(min_interval_seconds=0.5):
         assert provider.credentials[0].rate_policy == ResolvedRatePolicy(min_interval_seconds=0.5)

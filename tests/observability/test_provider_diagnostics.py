@@ -11,11 +11,15 @@ from typing import cast
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.contracts.options import prepare_options
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import (
     DiagnosticText,
     KeyValueFormatter,
@@ -23,7 +27,7 @@ from agent_search_gateway.observability import (
     SecretValue,
     log_event,
 )
-from agent_search_gateway.providers.diagnostics import (
+from agent_search_gateway.observability.diagnostics import (
     CandidateCounts,
     best_effort_diagnostics,
     diagnostic_fields_from_failure,
@@ -39,7 +43,6 @@ from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
 from agent_search_gateway.providers.web.youcom import YouComAdapter
-from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger

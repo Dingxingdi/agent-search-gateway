@@ -5,16 +5,20 @@ from collections.abc import Mapping, Sequence
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, NativeAdapters
 from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
 from agent_search_gateway.contracts.results import URLFetchCandidate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    SelectionBudget,
+    consume_initial_rate_budget,
+)
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.observability.request_ids import bind_request_id
 from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
-from agent_search_gateway.request_ids import bind_request_id
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.controlled import ManualClock

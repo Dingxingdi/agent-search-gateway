@@ -315,7 +315,7 @@ async def test_unpaywall_response_diagnostics_classify_normal_404(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -357,7 +357,7 @@ async def test_unpaywall_response_diagnostics_count_location_skips_without_urls(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -425,7 +425,7 @@ async def test_unpaywall_invalid_envelope_has_safe_diagnostics(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -459,7 +459,7 @@ async def test_unpaywall_invalid_json_has_decode_diagnostics(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)

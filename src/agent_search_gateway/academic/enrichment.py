@@ -11,7 +11,7 @@ from ..contracts.execution import OAResolver
 from ..contracts.results import OAResolution, PaperRecord
 from ..errors import ExecutionFailure, ProtocolFailure
 from ..observability import log_event
-from ..providers.diagnostics import (
+from ..observability.diagnostics import (
     best_effort_diagnostics,
     diagnostic_fields_from_failure,
     safe_failure_reason,

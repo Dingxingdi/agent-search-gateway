@@ -17,12 +17,12 @@ import httpx
 from .config import AgentProviderConfig, ResolvedCredential, load_toml, resolve_config
 from .errors import ConfigFailure
 from .observability import normalize_log_reason
-from .paths import RuntimePaths
 from .providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
 from .providers.defaults import build_default_registry
+from .storage.paths import RuntimePaths
 
 
 class DoctorStatus(StrEnum):

@@ -4,9 +4,17 @@ import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import TypeVar
 
-from .models import RetryPolicy
+
+@dataclass(frozen=True, slots=True)
+class RetryPolicy:
+    max_attempts: int
+    base_delay_seconds: float
+    max_delay_seconds: float
+    request_timeout_seconds: float
+
 
 T = TypeVar("T")
 BeforeAttempt = Callable[[int], None]

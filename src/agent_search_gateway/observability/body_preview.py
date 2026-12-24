@@ -7,8 +7,8 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from html import unescape
 
-from .contracts.execution import ChatMessage
-from .input_limits import (
+from ..contracts.execution import ChatMessage
+from ..input_limits import (
     MAX_PREVIEW_SCAN_BYTES,
     TRUNCATION_MARKER,
     BodySelection,

@@ -8,8 +8,8 @@ import pytest
 
 from agent_search_gateway.contracts.execution import KeywordSearchProvider
 from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor

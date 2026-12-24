@@ -13,7 +13,8 @@ import pytest
 from agent_search_gateway.config import ResolvedConfig, load_toml, resolve_retry_policy
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.options import PreparedOptions, prepare_options
-from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.credentials.rate_limit import make_rate_gate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
@@ -21,7 +22,6 @@ from agent_search_gateway.providers.academic.registry import (
 )
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.registry import WebProviderRegistration
-from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import _NativeFactories
 from tests.support.native_config import resolve_with_postprocessor
 

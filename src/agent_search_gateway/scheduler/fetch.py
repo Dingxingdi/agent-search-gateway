@@ -10,14 +10,15 @@ from ..concurrency import join_cleanup
 from ..contracts.execution import FetchReservation, ReservableFetchProvider
 from ..contracts.options import OptionsMap, PreparedOptions, prepare_selected_options
 from ..contracts.results import URLFetchCandidate
+from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure
 from ..fetch_content_parser import FetchUnavailable
 from ..llm.stages import LLMStages, cheap_check
 from ..models import FetchOutcome
-from ..observability import elapsed_ms, fetch_stage_context, log_event, target_url_for_log
-from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
-from ..providers.http import seconds_to_ms
-from ..rate_limit import SelectionBudget
+from ..observability.context import fetch_stage_context
+from ..observability.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
+from ..observability.logging import elapsed_ms, log_event, seconds_to_ms
+from ..observability.redaction import target_url_for_log
 from ..url_normalization import NormalizedURL
 
 

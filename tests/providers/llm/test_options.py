@@ -6,8 +6,9 @@ import pytest
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.options import OptionError
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy, SearchEntry
+from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor

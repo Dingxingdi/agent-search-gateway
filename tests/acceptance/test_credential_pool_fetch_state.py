@@ -10,13 +10,14 @@ import pytest
 
 from agent_search_gateway import runtime as runtime_module
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.credential_pool import CredentialPool
+from agent_search_gateway.credentials.pool import CredentialPool
+from agent_search_gateway.credentials.rate_limit import make_rate_gate
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
-from agent_search_gateway.models import URLFetchRequest, URLRecord, URLStatus
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.models import URLFetchRequest
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.rate_limit import make_rate_gate
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLRecord, URLStatus
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _successful_path
 from tests.acceptance.test_search_cost_arxiv_proxy_cli import (

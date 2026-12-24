@@ -27,8 +27,7 @@ from agent_search_gateway.contracts.options import OperationPolicy, PreparedOpti
 from agent_search_gateway.contracts.results import ErrorResponse, KeywordSearchHit, SuccessResponse
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import URLStatus
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.observability.request_ids import current_request_id
 from agent_search_gateway.protocol import parse_response_frame
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -37,8 +36,9 @@ from agent_search_gateway.providers.academic.defaults import (
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
-from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import NormalizedURL
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.agent_cli import write_fake_cli

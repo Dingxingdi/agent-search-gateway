@@ -13,16 +13,11 @@ import pytest
 from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
-from agent_search_gateway.models import (
-    SearchEntry,
-    SearchRequest,
-    URLFetchRequest,
-    URLRecord,
-    URLStatus,
-)
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLRecord, URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _successful_path
 from tests.acceptance.test_search_cost_arxiv_proxy_cli import (

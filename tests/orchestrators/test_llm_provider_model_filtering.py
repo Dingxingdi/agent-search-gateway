@@ -11,10 +11,10 @@ from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.orchestrators.test_llm_invocation_selection import _invocations
 from tests.support.agent_search import SHARED_PAPER_ROW, shared_paper
 from tests.support.fakes import FakeAcademicSearchProvider, FakeLLMClient, FakeOAResolver

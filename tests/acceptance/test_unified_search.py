@@ -11,10 +11,10 @@ import httpx
 import pytest
 
 from agent_search_gateway.errors import ErrorCode, GatewayError
-from agent_search_gateway.models import URLStatus
 from agent_search_gateway.orchestrators.search_plan import prepare_plan
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from tests.docs.test_installation_contract import mcp_request_examples
 from tests.support.alphaxiv import read_call
 from tests.support.unified_quotas import MIGRATION_CALLS, QuotaClock, migration_example

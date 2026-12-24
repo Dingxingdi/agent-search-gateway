@@ -10,13 +10,14 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
 from agent_search_gateway.contracts.options import OptionError
 from agent_search_gateway.contracts.results import URLFetchCandidate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import SelectionBudget
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.prompts import fetch_content_messages
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers import generated_fetch
@@ -28,10 +29,9 @@ from agent_search_gateway.providers.llm.gemini_interactions import GeminiInterac
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.pooled import PooledLLMClient
-from agent_search_gateway.rate_limit import SelectionBudget
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeURLFetchProvider, pooled_web
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger

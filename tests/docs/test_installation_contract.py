@@ -224,7 +224,7 @@ async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> N
     import json
 
     from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
-    from agent_search_gateway.paths import RuntimePaths
+    from agent_search_gateway.storage.paths import RuntimePaths
     from tests.mcp._support import RecordingClient, gateway_client, successful_response
 
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")

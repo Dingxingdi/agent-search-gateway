@@ -6,20 +6,21 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, make_capacity_gate
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
-from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.observability import CredentialIdentity, SecretValue, credential_context
-from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
-from agent_search_gateway.rate_limit import (
+from agent_search_gateway.credentials.rate_limit import (
     RateGate,
     RateLimitWaitTimeout,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
     SelectionBudget,
     consume_initial_rate_budget,
     initial_rate_budget,
     make_rate_gate,
 )
+from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.observability import CredentialIdentity, SecretValue, credential_context
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from tests.support.controlled import ManualClock
 from tests.support.template_config import resolve_dblp_template
 
@@ -293,7 +294,7 @@ async def test_slow_acquisition_logging_preserves_physical_request_spacing(
             if getattr(record, "gateway_event", None) == "rate_gate_acquired" and not sends:
                 clock.now += 0.75
 
-    logger = logging.getLogger("agent_search_gateway.rate_limit")
+    logger = logging.getLogger("agent_search_gateway.credentials.rate_limit")
     caplog.set_level(logging.DEBUG, logger=logger.name)
     monkeypatch.setattr(logger, "handlers", [SlowFirstAcquisition()])
     gate = RateGate(

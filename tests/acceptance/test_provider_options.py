@@ -17,20 +17,15 @@ from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import (
-    SearchEntry,
-    SearchRequest,
-    ShutdownRequest,
-    URLFetchRequest,
-    URLStatus,
-)
+from agent_search_gateway.models import SearchEntry, SearchRequest, ShutdownRequest, URLFetchRequest
 from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter, SecretRedactor
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.acceptance.test_search_cost_arxiv_proxy_cli import _completion, _gateway

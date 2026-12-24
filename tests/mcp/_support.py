@@ -26,7 +26,7 @@ from agent_search_gateway.contracts.results import Response, SuccessResponse
 from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.mcp.server import create_http_app, create_server
 from agent_search_gateway.models import Request
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 class RecordingClient:

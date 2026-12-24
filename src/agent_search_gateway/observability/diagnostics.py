@@ -6,12 +6,72 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 from ..errors import ExecutionFailure
-from ..observability import (
-    CANDIDATE_REJECTION_REASONS,
-    DIAGNOSTIC_TEXT_LIMITS,
-    DiagnosticText,
-    safe_rejection_counts,
+
+DIAGNOSTIC_TEXT_LIMITS = (
+    ("upstream_code", 128),
+    ("upstream_status", 128),
+    ("upstream_type", 128),
+    ("upstream_message", 512),
 )
+
+CANDIDATE_REJECTION_REASONS = frozenset(
+    {
+        "missing_url",
+        "invalid_url",
+        "missing_required_field",
+        "invalid_record",
+        "invalid_record_shape",
+        "unsupported_scheme",
+        "recognized_invalid_redirect",
+        "decode_error",
+        "empty_abstract",
+        "judge_execution_failed",
+        "duplicate",
+        "missing_title",
+        "missing_source_id",
+        "invalid_identifier",
+        "identifier_conflict",
+        "invalid_date",
+        "invalid_landing_url",
+    }
+)
+
+
+def safe_rejection_counts(value: object) -> dict[str, int] | None:
+    """Snapshot only a bounded mapping of known reasons and nonnegative counts."""
+    if not isinstance(value, Mapping) or len(value) > len(CANDIDATE_REJECTION_REASONS):
+        return None
+    counts: dict[str, int] = {}
+    for reason, count in value.items():
+        if (
+            type(reason) is not str
+            or reason not in CANDIDATE_REJECTION_REASONS
+            or type(count) is not int
+            or count < 0
+        ):
+            return None
+        counts[reason] = count
+    return counts
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class DiagnosticText:
+    """Selected upstream scalar text, rendered only with the active redactor."""
+
+    text: str
+    max_chars: int
+
+    def __post_init__(self) -> None:
+        if type(self.text) is not str:
+            raise TypeError("diagnostic text must be a string")
+        if type(self.max_chars) is not int or not 1 <= self.max_chars <= 512:
+            raise ValueError("diagnostic text limit must be between 1 and 512")
+
+    def __repr__(self) -> str:
+        return "<DiagnosticText>"
+
+    __str__ = __repr__
+
 
 _COUNT_FIELDS = frozenset(
     {

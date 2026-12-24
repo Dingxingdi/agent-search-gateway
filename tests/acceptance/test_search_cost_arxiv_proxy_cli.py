@@ -15,17 +15,18 @@ import pytest
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.llm.stages import cheap_check
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLStatus
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators import fetch
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import encode_request
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import (
     _filtering_cli,

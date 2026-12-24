@@ -23,8 +23,8 @@ from agent_search_gateway.models import (
     URLFetchRequest,
 )
 from agent_search_gateway.observability import DebugLoggingSession
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
 
 

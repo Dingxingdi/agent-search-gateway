@@ -8,11 +8,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Generic, Literal, TypeVar
 
-from .concurrency import CapacityGate, CapacityLease, join_cleanup
-from .config import CredentialStrategy
-from .errors import ErrorCode, ExecutionFailure
-from .observability import CredentialIdentity, credential_context, log_event, seconds_to_ms
+from ..concurrency import CapacityGate, CapacityLease, join_cleanup
+from ..errors import ErrorCode, ExecutionFailure
+from ..observability.context import CredentialIdentity, credential_context
+from ..observability.logging import log_event, seconds_to_ms
 from .rate_limit import RateGate, RateLimitWaitTimeout, SelectionBudget, initial_rate_budget
+
+CredentialStrategy = Literal["round_robin", "fill_first"]
 
 A = TypeVar("A")
 T = TypeVar("T")

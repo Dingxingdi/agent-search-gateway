@@ -186,7 +186,7 @@ async def test_fetch_reports_safe_response_diagnostics(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 

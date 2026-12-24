@@ -5,9 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import RetryPolicy
+from .credentials.retry import RetryPolicy
 from .provider_config import AgentProviderConfig as AgentProviderConfig
-from .provider_config import CredentialStrategy as CredentialStrategy
 from .provider_config import FetchLLMStage as FetchLLMStage
 from .provider_config import (
     ProviderSet,
@@ -19,8 +18,6 @@ from .provider_config import (
 )
 from .provider_config import ResolvedCredential as ResolvedCredential
 from .provider_config import ResolvedLLMInvocationPool as ResolvedLLMInvocationPool
-from .provider_config import ResolvedRatePolicy as ResolvedRatePolicy
-from .provider_config import ResolvedRateWindow as ResolvedRateWindow
 from .providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,

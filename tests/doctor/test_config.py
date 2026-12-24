@@ -10,7 +10,7 @@ from agent_search_gateway.config import load_toml, resolve_config
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor, run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_valid_config
 from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
 

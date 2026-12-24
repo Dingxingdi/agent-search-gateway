@@ -4,9 +4,8 @@ from enum import StrEnum
 
 import pytest
 
-from agent_search_gateway.models import URLRecord, URLStatus
+from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
 
 
 def test_url_record_preserves_exactly_five_frozen_fields() -> None:
@@ -38,7 +37,7 @@ def test_url_record_preserves_exactly_five_frozen_fields() -> None:
 async def test_get_or_create_initializes_direct_record_once(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.url_store")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.storage.url_store")
     store = URLStore()
     url = normalize_url(" https://EXAMPLE.com/page ")
     assert store.get(url) is None
@@ -132,7 +131,7 @@ async def test_get_or_create_preserves_every_existing_snapshot(
 ) -> None:
     store, before = await _store_at(status, abstract)
     caplog.clear()
-    caplog.set_level("DEBUG", logger="agent_search_gateway.url_store")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.storage.url_store")
     async with store.serialization(before.url):
         assert store.get_or_create(before.url) is before
         assert store.get_or_create(before.url) is before
@@ -414,7 +413,7 @@ async def test_invalid_abstract_never_writes(
         store, before = await _store_at(status, existing_abstract)
         url = before.url
     caplog.clear()
-    caplog.set_level("DEBUG", logger="agent_search_gateway.url_store")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.storage.url_store")
     with pytest.raises(ValueError, match="non-empty abstract"):
         if with_candidate:
             await store.admit_candidate(url, abstract, raw_content="raw-B", content="content-B")

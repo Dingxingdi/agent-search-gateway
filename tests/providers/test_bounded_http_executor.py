@@ -5,14 +5,19 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+    SelectionBudget,
+    initial_rate_budget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.input_limits import PreparedInput
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web.common import JsonRequester
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger

@@ -19,9 +19,9 @@ import pytest
 from agent_search_gateway import cli
 from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import URLStatus
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration._live_nimble_context_valyu import _private_daemon, opt_in
 from tests.integration.test_live_langsearch import _admitted, _search_argv

@@ -19,11 +19,10 @@ import pytest
 from agent_search_gateway import cli
 from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.models import URLStatus
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.integration.test_live_zenrows_decodo import (
     _BASE,
     _KEYS,

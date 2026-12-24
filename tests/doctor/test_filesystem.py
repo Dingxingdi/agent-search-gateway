@@ -8,7 +8,7 @@ from agent_search_gateway.doctor import (
     probe_directory_writable,
     run_doctor,
 )
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 def test_directory_probe_is_transient_for_existing_and_missing_directories(tmp_path: Path) -> None:

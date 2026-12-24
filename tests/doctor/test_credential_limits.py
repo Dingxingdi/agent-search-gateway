@@ -5,7 +5,7 @@ import pytest
 from agent_search_gateway import doctor
 from agent_search_gateway.config import load_toml
 from agent_search_gateway.doctor import DoctorStatus, run_doctor
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_valid_config
 
 

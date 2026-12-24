@@ -12,9 +12,9 @@ from ..contracts.execution import (
 )
 from ..contracts.options import NativeOptions, OptionError, PreparedOptions
 from ..contracts.results import URLFetchCandidate
+from ..credentials.rate_limit import SelectionBudget
 from ..fetch_content_parser import parse_fetch_markdown
 from ..llm.prompts import fetch_content_messages
-from ..rate_limit import SelectionBudget
 from ..url_normalization import NormalizedURL
 from .agent.runner import AntigravityRunner
 from .llm.options import prepare_llm_invocation

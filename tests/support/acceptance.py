@@ -15,12 +15,12 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import ProviderInventory
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import OptionPrivacy
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import (
     FakeAcademicSearchProvider,
     FakeKeywordSearchProvider,

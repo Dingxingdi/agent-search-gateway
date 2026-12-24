@@ -4,10 +4,10 @@ import pytest
 
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.instances import ProviderCapabilities
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient, _environment
 from tests.support.fakes import FakeKeywordSearchProvider
 

@@ -18,7 +18,7 @@ from typing_extensions import TypedDict
 
 from ..contracts.options import OptionError
 from ..errors import InputFailure
-from ..paths import RuntimePaths
+from ..storage.paths import RuntimePaths
 from .adapter import AdapterFailure, GatewayAdapter
 
 

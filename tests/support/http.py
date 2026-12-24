@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     RequestHeaders,

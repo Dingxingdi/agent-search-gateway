@@ -11,7 +11,7 @@ from typing import Any, Protocol
 from ...contracts.results import PaperSearchHit
 from ...errors import ErrorCode, ProtocolFailure
 from ...observability import log_event
-from ..diagnostics import CandidateCounts
+from ...observability.diagnostics import CandidateCounts
 from ..http import ResponseDiagnosticExtractor, join_endpoint
 from ..response import ResponseContext
 

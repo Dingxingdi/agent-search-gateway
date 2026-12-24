@@ -25,8 +25,7 @@ from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.contracts.options import NativeOptions
 from agent_search_gateway.contracts.results import PaperSearchHit, StageDecision
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, InputFailure
-from agent_search_gateway.models import SearchRequest, URLStatus
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.providers import _alphaxiv_mcp as mcp
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
 from agent_search_gateway.providers.http import HttpExecutor
@@ -35,6 +34,8 @@ from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.live_config import build_live_config, key_env
 

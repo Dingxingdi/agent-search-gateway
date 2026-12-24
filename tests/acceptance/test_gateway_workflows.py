@@ -24,20 +24,13 @@ from agent_search_gateway.contracts.results import (
     SuccessResponse,
     URLFetchCandidate,
 )
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode
-from agent_search_gateway.models import (
-    RetryPolicy,
-    SearchEntry,
-    SearchRequest,
-    ShutdownRequest,
-    URLFetchRequest,
-    URLStatus,
-)
+from agent_search_gateway.models import SearchEntry, SearchRequest, ShutdownRequest, URLFetchRequest
 from agent_search_gateway.observability import SecretValue, configure_debug_logging
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import parse_response_frame, send_request
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
@@ -49,10 +42,11 @@ from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.acceptance import (
     FilteringAcceptanceRuntime,
     build_acceptance_runtime,
@@ -437,8 +431,7 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
 async def test_fetch_singleflight_cancellation_stops_pending_attempt(
     tmp_path: Path, wait: str, shutdown: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from agent_search_gateway.config import ResolvedRatePolicy
-    from agent_search_gateway.rate_limit import RateGate
+    from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
 
     sleeping, cancelled = asyncio.Event(), asyncio.Event()
     sends = 0

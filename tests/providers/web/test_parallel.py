@@ -9,9 +9,10 @@ from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.options import OptionError, prepare_options
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy, SearchEntry
+from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.catalog import ProviderInterface
 from agent_search_gateway.providers.defaults import build_default_registry

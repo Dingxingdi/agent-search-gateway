@@ -18,16 +18,16 @@ from ...contracts.options import (
     compose_parameters,
 )
 from ...contracts.results import PaperSearchHit
+from ...credentials.rate_limit import transfer_initial_rate_budget
 from ...errors import ExecutionFailure, ProtocolFailure
 from ...observability import SecretValue, log_event, seconds_to_ms
-from ...rate_limit import transfer_initial_rate_budget
-from .._alphaxiv_mcp import call_tool
-from .._alphaxiv_url import paper_id
-from ..diagnostics import (
+from ...observability.diagnostics import (
     best_effort_diagnostics,
     diagnostic_fields_from_failure,
     safe_failure_reason,
 )
+from .._alphaxiv_mcp import call_tool
+from .._alphaxiv_url import paper_id
 from ..http import HttpExecutor
 from .common import SEARCH_RESPONSE_CONTROLS, map_paper_candidates, parse_iso_date, protocol_failure
 

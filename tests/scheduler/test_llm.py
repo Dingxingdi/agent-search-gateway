@@ -15,11 +15,12 @@ from agent_search_gateway.contracts.execution import (
     PreparedLLMClient,
     ReservableLLMClient,
 )
-from agent_search_gateway.credential_pool import (
+from agent_search_gateway.credentials.pool import (
     CredentialMember,
     CredentialPool,
     CredentialReservation,
 )
+from agent_search_gateway.credentials.rate_limit import SelectionBudget
 from agent_search_gateway.errors import (
     ConfigFailure,
     ErrorCode,
@@ -30,7 +31,6 @@ from agent_search_gateway.errors import (
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.providers.pooled import PooledLLMClient
-from agent_search_gateway.rate_limit import SelectionBudget
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.support.controlled import ControlledProvider
 

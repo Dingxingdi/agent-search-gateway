@@ -19,10 +19,10 @@ from agent_search_gateway.contracts.results import (
     PaperSearchHit,
     URLFetchCandidate,
 )
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import RateGate
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import NormalizedURL
 
 

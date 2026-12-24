@@ -10,9 +10,9 @@ import pytest
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.options import prepare_options
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import (
     DiagnosticText,
     KeyValueFormatter,

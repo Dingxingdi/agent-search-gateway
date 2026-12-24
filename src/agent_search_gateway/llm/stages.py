@@ -16,12 +16,12 @@ from ..contracts.execution import (
     ReservableLLMClient,
 )
 from ..contracts.results import StageDecision
-from ..credential_pool import CredentialReservation
+from ..credentials.pool import CredentialReservation
+from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput
 from ..observability import agent_model_context, elapsed_ms, log_event
-from ..providers.diagnostics import diagnostic_fields_from_failure
-from ..rate_limit import SelectionBudget
+from ..observability.diagnostics import diagnostic_fields_from_failure
 from ..scheduler.llm import FetchLLMScheduler
 from .prompts import (
     content_clean_messages,

@@ -2,12 +2,30 @@
 
 import logging
 from contextlib import AbstractAsyncContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import StrEnum
 
-from .concurrency import PerKeyLockPool
-from .models import URLRecord, URLStatus
-from .observability import log_event
-from .url_normalization import NormalizedURL
+from ..concurrency import PerKeyLockPool
+from ..observability.logging import log_event
+from ..url_normalization import NormalizedURL
+
+
+class URLStatus(StrEnum):
+    NEED_FETCH = "need_fetch"
+    NEED_JUDGE = "need_judge"
+    NEED_CLEAN = "need_clean"
+    NEED_SAFETY = "need_safety"
+    READY = "ready"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class URLRecord:
+    url: NormalizedURL
+    raw_content: str = ""
+    content: str = ""
+    abstract: str = ""
+    status: URLStatus = URLStatus.NEED_FETCH
 
 
 def _body_pair(raw_content: str, content: str) -> tuple[str, str]:

@@ -10,19 +10,23 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.contracts.execution import PreparedLLMClient
-from agent_search_gateway.credential_pool import (
+from agent_search_gateway.credentials.pool import (
     CredentialMember,
     CredentialPool,
     CredentialReservation,
 )
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    SelectionBudget,
+    consume_initial_rate_budget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.input_limits import PreparedInput
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledLLMClient
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.scheduler.test_llm import pool, stage_result
 from tests.support.controlled import ManualClock

@@ -13,7 +13,11 @@ from ...contracts.options import (
 )
 from ...contracts.results import PaperSearchHit
 from ...observability import SecretValue, log_event
-from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
+from ...observability.diagnostics import (
+    CandidateCounts,
+    best_effort_diagnostics,
+    safe_diagnostic_fields,
+)
 from ..http import validate_query_params
 from ..response import ResponseContext
 from .common import (

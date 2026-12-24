@@ -18,7 +18,7 @@ from ...contracts.options import (
 from ...contracts.results import PaperSearchHit
 from ...errors import ProtocolFailure
 from ...observability import log_event
-from ..diagnostics import CandidateCounts
+from ...observability.diagnostics import CandidateCounts
 from ..http import validate_query_params
 from ..response import ResponseContext
 from .common import (

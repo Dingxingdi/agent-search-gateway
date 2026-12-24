@@ -16,27 +16,24 @@ from typing import Any, Literal, cast
 import httpx
 
 from ..contracts.options import validate_encoded_query
+from ..credentials.rate_limit import RateGate, RateLimitWaitTimeout, consume_initial_rate_budget
+from ..credentials.retry import RetryPolicy, retry_async
 from ..errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput, PreviewProjector
-from ..models import RetryPolicy
-from ..observability import (
-    elapsed_ms,
-    http_endpoint_for_log,
-    log_event,
-    log_upstream_body_preview,
-    make_input_preview_projector,
-)
-from ..observability import (
-    seconds_to_ms as seconds_to_ms,
-)
-from ..rate_limit import RateGate, RateLimitWaitTimeout, consume_initial_rate_budget
-from ..retry import retry_async
-from .diagnostics import (
+from ..observability.diagnostics import (
     best_effort_diagnostics,
     diagnostic_fields_from_failure,
     safe_diagnostic_fields,
     safe_failure_reason,
 )
+from ..observability.logging import (
+    elapsed_ms,
+    log_event,
+    log_upstream_body_preview,
+    make_input_preview_projector,
+    seconds_to_ms,
+)
+from ..observability.redaction import http_endpoint_for_log
 from .response import ResponseContext
 
 

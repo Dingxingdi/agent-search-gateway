@@ -17,8 +17,8 @@ from agent_search_gateway.contracts.execution import (
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import PaperSearchHit
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.result_writer import ResultWriter
-from agent_search_gateway.url_store import URLStore
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from tests.support.fakes import FakeAcademicSearchProvider
 from tests.support.llm_stages import make_llm_stages
 

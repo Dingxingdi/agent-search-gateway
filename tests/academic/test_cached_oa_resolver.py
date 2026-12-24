@@ -12,9 +12,9 @@ from agent_search_gateway.academic.cached_resolver import CachedOAResolver, _Sha
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import OAResolution
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure

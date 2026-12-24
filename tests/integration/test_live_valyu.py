@@ -7,7 +7,7 @@ from typing import Any
 
 from agent_search_gateway.academic.normalization import normalize_source_id, normalize_topic
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration._live_nimble_context_valyu import (
     Case,

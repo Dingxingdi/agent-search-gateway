@@ -19,16 +19,11 @@ from agent_search_gateway.contracts.execution import (
 from agent_search_gateway.contracts.inputs import BoundSearch, require_terms
 from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
 from agent_search_gateway.contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import (
-    RetryPolicy,
-    SearchEntry,
-    SearchRequest,
-    URLRecord,
-    URLStatus,
-)
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue, log_event
 from agent_search_gateway.orchestrators import search
 from agent_search_gateway.orchestrators.search_plan import (
@@ -44,9 +39,9 @@ from agent_search_gateway.orchestrators.search_plan import (
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.controlled import ControlledProvider
 from tests.support.fakes import FakeAcademicSearchProvider, FakeKeywordSearchProvider
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm

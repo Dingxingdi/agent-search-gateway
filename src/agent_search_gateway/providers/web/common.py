@@ -9,8 +9,12 @@ from urllib.parse import urlencode, urlsplit
 from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...errors import ErrorCode, ExecutionFailure
 from ...observability import log_event
+from ...observability.diagnostics import (
+    CandidateCounts,
+    best_effort_diagnostics,
+    safe_diagnostic_fields,
+)
 from ...url_normalization import NormalizedURL, normalize_url
-from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..http import (
     RequestHeaders,
     ResponseDecoder,

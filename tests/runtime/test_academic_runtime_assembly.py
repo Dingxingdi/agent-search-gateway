@@ -10,10 +10,10 @@ import pytest
 
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.inputs import SearchInputs
-from agent_search_gateway.credential_pool import CredentialPool
+from agent_search_gateway.credentials.pool import CredentialPool
+from agent_search_gateway.credentials.rate_limit import make_rate_gate
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -22,8 +22,8 @@ from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
 from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient, _environment

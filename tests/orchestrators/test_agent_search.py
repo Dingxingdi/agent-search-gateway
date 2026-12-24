@@ -14,8 +14,8 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.agent_search import (
     MERGED_PAPER_ROW,
     SHARED_PAPER_ROW,

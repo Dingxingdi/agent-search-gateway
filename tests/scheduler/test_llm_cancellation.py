@@ -8,21 +8,24 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, CapacityLease
-from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
-from agent_search_gateway.credential_pool import (
+from agent_search_gateway.credentials.pool import (
     CredentialMember,
     CredentialPool,
     CredentialReservation,
 )
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    SelectionBudget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.input_limits import PreparedInput
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledLLMClient
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.scheduler.test_llm import client, execute_text, pool, stage_result
 from tests.scheduler.test_llm_wait import Candidate, running, scheduler, until
@@ -431,7 +434,7 @@ async def test_logger_failure_after_selection_releases_first_and_stops_fallback(
     a, b, router = primary_and_backup(clock)
     failure = RuntimeError("logger failed")
     with monkeypatch.context() as patch:
-        patch.setattr("agent_search_gateway.credential_pool.log_event", Mock(side_effect=failure))
+        patch.setattr("agent_search_gateway.credentials.pool.log_event", Mock(side_effect=failure))
         with pytest.raises(RuntimeError) as caught:
             await stage_result(router, "judge")
 

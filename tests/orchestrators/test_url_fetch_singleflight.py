@@ -13,18 +13,18 @@ from agent_search_gateway.config import ResolvedLLMInvocationPool
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import RetryPolicy, URLStatus
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.observability.request_ids import bind_request_id, current_request_id
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
-from agent_search_gateway.request_ids import bind_request_id, current_request_id
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeLLMClient, pooled_web
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 from tests.support.logging import structured_test_logger
@@ -319,7 +319,7 @@ async def test_url_fetch_singleflight_shares_exact_request_and_serializes_differ
 async def test_direct_fetch_shares_normalized_focus_and_serializes_other_focus(
     failure: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.url_store")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.storage.url_store")
     store = URLStore()
     url = normalize_url("https://example.com/direct")
     logger, _ = structured_test_logger("tests.fetch.direct-focus")

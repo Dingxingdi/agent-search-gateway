@@ -12,7 +12,11 @@ from ...contracts.options import (
 from ...contracts.results import KeywordSearchHit
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
-from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
+from ...observability.diagnostics import (
+    CandidateCounts,
+    best_effort_diagnostics,
+    safe_diagnostic_fields,
+)
 from ..response import ResponseContext
 from .common import (
     OUT_OF_BAND_ACTIONS,

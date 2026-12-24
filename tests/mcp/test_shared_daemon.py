@@ -29,7 +29,8 @@ from agent_search_gateway.contracts.execution import (
     LLMInvocation,
 )
 from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
-from agent_search_gateway.credential_pool import CredentialPool, CredentialReservation
+from agent_search_gateway.credentials.pool import CredentialPool, CredentialReservation
+from agent_search_gateway.credentials.rate_limit import RateGate, make_rate_gate
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
@@ -39,16 +40,16 @@ from agent_search_gateway.errors import (
 )
 from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.mcp.server import create_http_app, create_server
-from agent_search_gateway.models import Request, SearchEntry, SearchRequest, URLStatus
+from agent_search_gateway.models import Request, SearchEntry, SearchRequest
+from agent_search_gateway.observability.request_ids import current_request_id
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import parse_response_frame, send_request
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.rate_limit import RateGate, make_rate_gate
-from agent_search_gateway.request_ids import current_request_id
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import (
     _filtering_cli,

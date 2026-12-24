@@ -18,8 +18,12 @@ from ...contracts.options import (
 from ...contracts.results import KeywordSearchHit
 from ...errors import ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
+from ...observability.diagnostics import (
+    CandidateCounts,
+    diagnostic_fields_from_failure,
+    safe_failure_reason,
+)
 from ...url_normalization import normalize_url
-from ..diagnostics import CandidateCounts, diagnostic_fields_from_failure, safe_failure_reason
 from ..http import ProviderResponseFailure
 from ..response import ResponseContext
 from .common import (

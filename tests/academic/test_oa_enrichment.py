@@ -7,19 +7,18 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.academic.enrichment import enrich_paper_records
-from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.contracts.results import (
     OAResolution,
     PaperIdentifiers,
     PaperRecord,
     PaperSearchHit,
 )
+from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 

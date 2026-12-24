@@ -20,11 +20,13 @@ from agent_search_gateway.contracts.execution import (
 )
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import KeywordSearchHit, PaperSearchHit, SuccessResponse
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import SelectionBudget
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import RetryPolicy, SearchEntry, SearchRequest, URLStatus
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import (
     CredentialIdentity,
     SecretValue,
@@ -32,21 +34,20 @@ from agent_search_gateway.observability import (
     credential_context,
     log_event,
 )
+from agent_search_gateway.observability.request_ids import bind_request_id
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
-from agent_search_gateway.rate_limit import SelectionBudget
-from agent_search_gateway.request_ids import bind_request_id
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.acceptance import AcceptanceRuntime
 from tests.support.agent_search import agent_orchestrator, web_markdown
 from tests.support.fakes import (
@@ -721,7 +722,7 @@ def test_url_state_sink_failure_preserves_committed_record(
     store = URLStore()
     url = normalize_url("https://example.test/committed")
     observed = []
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.url_store")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.storage.url_store")
 
     def broken_sink(record: logging.LogRecord) -> None:
         observed.append((vars(record)["gateway_event"], store.get(url)))

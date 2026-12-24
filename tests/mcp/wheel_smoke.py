@@ -126,9 +126,9 @@ async def _check_daemon_commands(
 
     from agent_search_gateway.config import resolve_config
     from agent_search_gateway.daemon import ForegroundDaemon
-    from agent_search_gateway.paths import RuntimePaths
     from agent_search_gateway.providers.defaults import build_default_registry
     from agent_search_gateway.runtime import Runtime
+    from agent_search_gateway.storage.paths import RuntimePaths
 
     query = "wheel smoke"
     article = {"url": "https://example.test/article", "name": "Article", "snippet": "Abstract"}
@@ -310,7 +310,7 @@ def main() -> None:
 
     with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
         home = Path(directory)
-        from agent_search_gateway.paths import RuntimePaths
+        from agent_search_gateway.storage.paths import RuntimePaths
 
         offline_home = home / "offline"
         config = RuntimePaths.from_home(offline_home).config_file

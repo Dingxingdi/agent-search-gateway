@@ -11,10 +11,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import (
-    ResolvedRatePolicy,
-    resolve_config,
-)
+from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts import options as provider_options
 from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
@@ -25,11 +22,11 @@ from agent_search_gateway.contracts.execution import (
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.instances import ProviderCapabilities
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
@@ -42,8 +39,8 @@ from agent_search_gateway.providers.pooled import PooledAcademicProvider, Pooled
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.providers.web import youcom
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
-from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
 from tests.support.alphaxiv import AlphaXivRecorder

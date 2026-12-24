@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 from ...concurrency import CapacityGate
 from ...contracts.execution import ChatMessage
+from ...credentials.rate_limit import RateLimitWaitTimeout
 from ...errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ...input_limits import InputBudgetUnfit, PreparedInput, fit_messages_to_budget
 from ...observability import (
@@ -23,8 +24,7 @@ from ...observability import (
     log_upstream_body_preview,
     make_input_preview_projector,
 )
-from ...rate_limit import RateLimitWaitTimeout
-from ..diagnostics import best_effort_diagnostics, safe_diagnostic_fields
+from ...observability.diagnostics import best_effort_diagnostics, safe_diagnostic_fields
 from .options import is_safe_agent_model
 
 _BASE_ENVIRONMENT = (

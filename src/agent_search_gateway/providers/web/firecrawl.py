@@ -14,8 +14,8 @@ from ...contracts.options import (
 from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
+from ...observability.diagnostics import CandidateCounts, best_effort_diagnostics
 from ...url_normalization import NormalizedURL
-from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
 from ._firecrawl_pdf import has_pdf_signature as _has_pdf_signature
 from .common import (

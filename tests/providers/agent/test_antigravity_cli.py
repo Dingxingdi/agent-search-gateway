@@ -212,8 +212,8 @@ async def test_agent_previews_the_sent_prompt_and_full_stdout_safely(
     from io import StringIO
 
     from agent_search_gateway import observability
-    from agent_search_gateway.body_preview import BodyScrubber
     from agent_search_gateway.input_limits import TruncatableMessage
+    from agent_search_gateway.observability.body_preview import BodyScrubber
     from agent_search_gateway.providers.agent import antigravity_cli as adapter
 
     credential = "PRIVATE_LEFT" + "x" * 2000 + "PRIVATE_MIDDLE" + "y" * 2000 + "PRIVATE_RIGHT"
@@ -249,7 +249,9 @@ async def test_agent_previews_the_sent_prompt_and_full_stdout_safely(
 
             monkeypatch.setattr(BodyScrubber, "project", unexpected)
             if mode == "info":
-                monkeypatch.setattr(observability, "_active_scrubber", unexpected)
+                monkeypatch.setattr(
+                    "agent_search_gateway.observability.logging._active_scrubber", unexpected
+                )
         async with gate.lease():
             task = asyncio.create_task(
                 adapter.run_antigravity(

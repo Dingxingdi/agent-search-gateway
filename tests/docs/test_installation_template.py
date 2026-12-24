@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.template_config import assert_fresh_template
 
 _ROOT = Path(__file__).parents[2]

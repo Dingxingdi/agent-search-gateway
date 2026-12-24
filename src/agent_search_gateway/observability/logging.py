@@ -1,26 +1,32 @@
-"""Secret-safe structured observability primitives."""
+"""Structured gateway events, previews and DEBUG sinks."""
 
 import json
 import logging
 import re
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
-from contextvars import ContextVar
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from contextlib import suppress
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
-from urllib.parse import urlsplit, urlunsplit
 
-from . import body_preview
-from .errors import ConfigFailure, ErrorCode
-from .input_limits import (
+from ..errors import ConfigFailure, ErrorCode
+from ..input_limits import (
     MAX_PREVIEW_SCAN_BYTES,
     PreparedInput,
     PreviewProjector,
     PreviewScanBudgetExceeded,
+)
+from . import body_preview
+from .context import add_context_fields
+from .diagnostics import DIAGNOSTIC_TEXT_LIMITS, DiagnosticText, safe_rejection_counts
+from .redaction import (
+    SecretRedactor,
+    SecretValue,
+    diagnostic_text_for_log,
+    http_endpoint_for_log,
+    normalize_log_reason,
 )
 from .request_ids import current_request_id
 
@@ -31,52 +37,7 @@ FileHandlerFactory = Callable[..., logging.Handler]
 
 _FIELD_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 _PREFERRED_FIELD_ORDER = ("provider", "stage", "url", "event")
-DIAGNOSTIC_TEXT_LIMITS = (
-    ("upstream_code", 128),
-    ("upstream_status", 128),
-    ("upstream_type", 128),
-    ("upstream_message", 512),
-)
 _EMERGENCY_MESSAGE = "agent-search-gateway debug logging sink failure\n"
-
-CANDIDATE_REJECTION_REASONS = frozenset(
-    {
-        "missing_url",
-        "invalid_url",
-        "missing_required_field",
-        "invalid_record",
-        "invalid_record_shape",
-        "unsupported_scheme",
-        "recognized_invalid_redirect",
-        "decode_error",
-        "empty_abstract",
-        "judge_execution_failed",
-        "duplicate",
-        "missing_title",
-        "missing_source_id",
-        "invalid_identifier",
-        "identifier_conflict",
-        "invalid_date",
-        "invalid_landing_url",
-    }
-)
-
-
-def safe_rejection_counts(value: object) -> dict[str, int] | None:
-    """Snapshot only a bounded mapping of known reasons and nonnegative counts."""
-    if not isinstance(value, Mapping) or len(value) > len(CANDIDATE_REJECTION_REASONS):
-        return None
-    counts: dict[str, int] = {}
-    for reason, count in value.items():
-        if (
-            type(reason) is not str
-            or reason not in CANDIDATE_REJECTION_REASONS
-            or type(count) is not int
-            or count < 0
-        ):
-            return None
-        counts[reason] = count
-    return counts
 
 
 def _render_field(name: str, value: object) -> str:
@@ -85,104 +46,6 @@ def _render_field(name: str, value: object) -> str:
         if counts is not None:
             return json.dumps(counts, sort_keys=True, separators=(",", ":"))
     return _render_scalar(value)
-
-
-@dataclass(frozen=True, slots=True, repr=False)
-class DiagnosticText:
-    """Selected upstream scalar text, rendered only with the active redactor."""
-
-    text: str
-    max_chars: int
-
-    def __post_init__(self) -> None:
-        if type(self.text) is not str:
-            raise TypeError("diagnostic text must be a string")
-        if type(self.max_chars) is not int or not 1 <= self.max_chars <= 512:
-            raise ValueError("diagnostic text limit must be between 1 and 512")
-
-    def __repr__(self) -> str:
-        return "<DiagnosticText>"
-
-    __str__ = __repr__
-
-
-class SecretValue:
-    """A secret whose implicit string representations are always redacted."""
-
-    __slots__ = ("_value",)
-
-    def __init__(self, value: str) -> None:
-        self._value = value
-
-    def reveal(self) -> str:
-        return self._value
-
-    def __repr__(self) -> str:
-        return "<redacted>"
-
-    def __str__(self) -> str:
-        return "<redacted>"
-
-
-class SecretRedactor:
-    """Redact configured secrets from fully rendered logging output."""
-
-    def __init__(self, secrets: Iterable[SecretValue] = ()) -> None:
-        self._secrets: set[str] = set()
-        self._ordered_secrets: tuple[str, ...] = ()
-        self.add_secrets(secrets)
-
-    def add_secrets(self, secrets: Iterable[SecretValue]) -> None:
-        for secret in secrets:
-            value = secret.reveal()
-            if not value:
-                continue
-            self._secrets.add(value)
-            escaped = json.dumps(value, ensure_ascii=False)[1:-1]
-            if escaped:
-                self._secrets.add(escaped)
-        self._ordered_secrets = tuple(sorted(self._secrets, key=len, reverse=True))
-
-    def sensitive_spans(self, text: str) -> list[tuple[int, int]]:
-        """Original ranges for each registered value with overlapping occurrences combined."""
-        spans = []
-        for value in self._ordered_secrets:
-            start = text.find(value)
-            while start >= 0:
-                left, right = start, start + len(value)
-                while (start := text.find(value, start + 1)) >= 0 and start < right:
-                    right = start + len(value)
-                spans.append((left, right))
-        return spans
-
-    def redact(self, rendered: str) -> str:
-        for secret in self._ordered_secrets:
-            rendered = rendered.replace(secret, "<redacted>")
-        return rendered
-
-
-class SecretRedactingFilter(logging.Filter):
-    """Compatibility filter for existing provider tests and ad-hoc handlers."""
-
-    def __init__(self, secrets: Iterable[SecretValue]) -> None:
-        super().__init__()
-        self._redactor = SecretRedactor(secrets)
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = self._redactor.redact(record.getMessage())
-        record.args = ()
-        return True
-
-
-def normalize_log_reason(value: str, max_chars: int = 160) -> str:
-    if max_chars <= 0:
-        raise ValueError("max_chars must be positive")
-    normalized = " ".join(value.split())
-    if len(normalized) <= max_chars:
-        return normalized
-    if max_chars == 1:
-        return "…"
-    return f"{normalized[: max_chars - 1]}…"
 
 
 def seconds_to_ms(seconds: float) -> int:
@@ -196,65 +59,6 @@ def elapsed_ms(monotonic: Callable[[], float], started: float) -> int:
     """Convert a monotonic interval to a non-negative whole-millisecond duration."""
 
     return seconds_to_ms(monotonic() - started)
-
-
-def target_url_for_log(value: str) -> str:
-    """Render a target path without userinfo, query, or fragment."""
-
-    return _url_for_log(value, keep_query=False, keep_fragment=False)
-
-
-def http_endpoint_for_log(value: str) -> str:
-    """Render an HTTP endpoint without userinfo or request-specific query data."""
-
-    rendered = _url_for_log(value, keep_query=False, keep_fragment=False)
-    parsed = urlsplit(rendered)
-    # Reader-style endpoints can embed a complete target URL in the path.
-    if re.search(r"https?:(?:/|%2f){2}", parsed.path, re.IGNORECASE):
-        return urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
-    return rendered
-
-
-def _url_for_log(value: str, *, keep_query: bool, keep_fragment: bool) -> str:
-    try:
-        parsed = urlsplit(value)
-    except (ValueError, UnicodeError):
-        return "<invalid-url>"
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return "<invalid-url>"
-    _, separator, hostport = parsed.netloc.rpartition("@")
-    netloc = hostport if separator else parsed.netloc
-    return urlunsplit(
-        (
-            parsed.scheme,
-            netloc,
-            parsed.path,
-            parsed.query if keep_query else "",
-            parsed.fragment if keep_fragment else "",
-        )
-    )
-
-
-_DIAGNOSTIC_URL = re.compile(
-    r"https?(?::|%3a)(?:/|\\+/|%2f){2}(?:<redacted>|[^\s<>\"'])+", re.IGNORECASE
-)
-_DIAGNOSTIC_AUTH = re.compile(
-    r"\b(?:authorization|proxy-authorization|cookie|set-cookie)[\"']?\s*[:=][^\r\n]*"
-    r"|\b(?:bearer|basic)\s+[^\s,;]+"
-    r"|\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret|signature)"
-    r"[\"']?\s*[:=]\s*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;]+)",
-    re.IGNORECASE,
-)
-
-
-def _diagnostic_text_for_log(value: str, redactor: SecretRedactor) -> str:
-    # Never decode/unescape URLs here: that could create a secret after redaction.
-    value = redactor.redact(value)
-    # Provider-supplied URLs can carry unregistered secrets in any component.
-    value = _DIAGNOSTIC_URL.sub("<redacted-url>", value)
-    value = _DIAGNOSTIC_AUTH.sub("<redacted>", value)
-    value = "".join(character if character.isprintable() else " " for character in value)
-    return " ".join(value.split())
 
 
 def _render_string(value: str) -> str:
@@ -314,7 +118,7 @@ class KeyValueFormatter(logging.Formatter):
             if type(value) is str:
                 value = DiagnosticText(value, limit)
             if type(value) is DiagnosticText:
-                safe = _diagnostic_text_for_log(value.text, self._redactor)
+                safe = diagnostic_text_for_log(value.text, self._redactor)
                 max_chars = min(limit, value.max_chars)
                 values[name] = normalize_log_reason(safe, max_chars)
                 if name == "upstream_message":
@@ -344,78 +148,6 @@ class KeyValueFormatter(logging.Formatter):
         return self._redactor.redact(" ".join(parts))
 
 
-@dataclass(frozen=True, slots=True)
-class CredentialIdentity:
-    """A logical provider and its zero-based credential index, never the credential itself."""
-
-    namespace: str
-    provider: str
-    index: int
-
-
-_credential_identity: ContextVar[CredentialIdentity | None] = ContextVar(
-    "credential_identity", default=None
-)
-
-
-def current_credential() -> CredentialIdentity | None:
-    return _credential_identity.get()
-
-
-@contextmanager
-def credential_context(identity: CredentialIdentity | None) -> Iterator[None]:
-    token = _credential_identity.set(identity)
-    try:
-        yield
-    finally:
-        _credential_identity.reset(token)
-
-
-_private_agent_model: ContextVar[bool] = ContextVar("private_agent_model", default=False)
-
-
-@contextmanager
-def agent_model_context(*, supplied: bool) -> Iterator[None]:
-    """Carry provenance through the two-argument Agent runner and its owned tasks."""
-    previous = _private_agent_model.set(supplied)
-    try:
-        yield
-    finally:
-        _private_agent_model.reset(previous)
-
-
-def agent_model_is_private() -> bool:
-    return _private_agent_model.get()
-
-
-_search_invocation: ContextVar[tuple[str, str, int] | None] = ContextVar(
-    "search_invocation", default=None
-)
-
-
-@contextmanager
-def search_invocation_context(provider: str, interface: str, ordinal: int) -> Iterator[None]:
-    """Bind the planner's identity to a scheduled task and its descendants."""
-    previous = _search_invocation.set((provider, interface, ordinal))
-    try:
-        yield
-    finally:
-        _search_invocation.reset(previous)
-
-
-_fetch_stage: ContextVar[str | None] = ContextVar("fetch_stage", default=None)
-
-
-@contextmanager
-def fetch_stage_context(stage: str) -> Iterator[None]:
-    """Bind the stage to its pool observers and physical calls."""
-    previous = _fetch_stage.set(stage)
-    try:
-        yield
-    finally:
-        _fetch_stage.reset(previous)
-
-
 def log_event(
     logger: logging.Logger,
     level: int,
@@ -430,22 +162,7 @@ def log_event(
     for name in fields:
         _validated_field_name(name)
     try:
-        invocation = _search_invocation.get()
-        if invocation is not None:
-            # Never let fields originating downstream override the configured identity.
-            fields["provider"], fields["interface"], fields["ordinal"] = invocation
-        stage = _fetch_stage.get()
-        if stage is not None:
-            fields["stage"] = stage
-        identity = _credential_identity.get()
-        if (
-            identity is not None
-            and fields.get("provider", identity.provider) == identity.provider
-            and fields.get("namespace", identity.namespace) == identity.namespace
-        ):
-            fields.setdefault("provider", identity.provider)
-            fields.setdefault("namespace", identity.namespace)
-            fields.setdefault("credential_index", identity.index)
+        add_context_fields(fields)
         for name, limit in DIAGNOSTIC_TEXT_LIMITS:
             value = fields.get(name)
             if type(value) is int and name != "upstream_message":

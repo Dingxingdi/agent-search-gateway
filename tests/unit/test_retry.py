@@ -4,8 +4,8 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from agent_search_gateway.config import resolve_retry_policy
+from agent_search_gateway.credentials.retry import retry_async
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
-from agent_search_gateway.retry import retry_async
 
 
 async def test_retry_engine_uses_configured_attempts_and_exponential_delays_without_sleeping() -> (

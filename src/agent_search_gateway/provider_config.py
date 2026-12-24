@@ -18,6 +18,9 @@ from .contracts.options import (
     resolve_options,
     validate_native,
 )
+from .credentials.pool import CredentialStrategy
+from .credentials.quota import QuotaIndex, QuotaRef, instance_base
+from .credentials.rate_limit import ResolvedRatePolicy, ResolvedRateWindow
 from .errors import ConfigFailure, ErrorCode
 from .observability import SecretValue
 from .providers.academic.registry import (
@@ -38,23 +41,9 @@ from .providers.catalog import (
 )
 from .providers.llm.options import LLM_PROTOCOL_PAIRS, search_llm_option_error
 from .providers.registry import WEB_ENDPOINT_KEYS, ProviderRegistry, WebProviderRegistration
-from .quota import QuotaIndex, QuotaRef, instance_base
 
 ProviderKind = Literal["native", "llm", "agent"]
-CredentialStrategy = Literal["round_robin", "fill_first"]
 FetchLLMStage = Literal["judge", "safety", "content_clean", "focus_summary"]
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedRateWindow:
-    requests: int
-    period_seconds: float
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedRatePolicy:
-    windows: tuple[ResolvedRateWindow, ...] = ()
-    min_interval_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

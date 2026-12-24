@@ -11,7 +11,7 @@ from ...contracts.options import (
 )
 from ...contracts.results import KeywordSearchHit
 from ...observability import SecretValue
-from ..diagnostics import best_effort_diagnostics
+from ...observability.diagnostics import best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (
     OUT_OF_BAND_ACTIONS,

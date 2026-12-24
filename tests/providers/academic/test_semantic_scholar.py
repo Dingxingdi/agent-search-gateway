@@ -27,7 +27,7 @@ def _fixture(name: str) -> object:
 async def test_semantic_scholar_honors_shared_retry_after() -> None:
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
 
     requests: list[httpx.Request] = []
@@ -169,7 +169,7 @@ async def test_scalar_error_diagnostics_preserve_public_envelope_failure(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 

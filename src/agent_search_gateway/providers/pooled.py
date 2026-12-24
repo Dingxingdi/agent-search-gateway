@@ -28,13 +28,12 @@ from ..contracts.options import (
     prepare_options,
 )
 from ..contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit, URLFetchCandidate
-from ..credential_pool import CredentialPool, CredentialReservation
+from ..credentials.pool import CredentialPool, CredentialReservation
+from ..credentials.rate_limit import SelectionBudget
 from ..input_limits import PreparedInput
 from ..models import SearchEntry
-from ..observability import log_event
-from ..rate_limit import SelectionBudget
+from ..observability.logging import log_event, seconds_to_ms
 from ..url_normalization import NormalizedURL
-from .http import seconds_to_ms
 
 
 @runtime_checkable

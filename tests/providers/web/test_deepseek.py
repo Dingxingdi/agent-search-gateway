@@ -7,19 +7,22 @@ from urllib.parse import quote, quote_plus
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.options import prepare_options
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
-from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingJsonExecutor, json_response_context

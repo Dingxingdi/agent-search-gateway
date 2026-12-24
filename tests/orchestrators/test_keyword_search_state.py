@@ -14,15 +14,15 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from agent_search_gateway.llm import stages as stage_module
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLRecord, URLStatus
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.observability.request_ids import bind_request_id
 from agent_search_gateway.orchestrators import search as search_module
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
-from agent_search_gateway.request_ids import bind_request_id
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.orchestrators.test_keyword_provider_filtering import _build as _build_keyword
 from tests.orchestrators.test_keyword_search_pipeline import _orchestrator, _stages
 from tests.orchestrators.test_url_fetch_flow import _build as _build_fetch

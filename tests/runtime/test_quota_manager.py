@@ -1,11 +1,10 @@
 import asyncio
 
 from agent_search_gateway.concurrency import CapacityGate, ProviderQuotaManager, make_capacity_gate
-from agent_search_gateway.config import ResolvedRatePolicy
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
 from agent_search_gateway.observability import CredentialIdentity, credential_context
-from agent_search_gateway.rate_limit import RateGate
-from agent_search_gateway.request_ids import bind_request_id
+from agent_search_gateway.observability.request_ids import bind_request_id
 from tests.support.logging import structured_test_logger
 
 

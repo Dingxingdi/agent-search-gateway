@@ -8,11 +8,10 @@ from ..concurrency import SingleflightGroup
 from ..contracts.options import OptionError, OptionsMap, PreparedOptions
 from ..errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure, InputFailure
 from ..llm.stages import LLMStages, cheap_check
-from ..models import URLRecord, URLStatus
 from ..observability import elapsed_ms, log_event, target_url_for_log
 from ..scheduler.fetch import FetchScheduler
+from ..storage.url_store import URLRecord, URLStatus, URLStore
 from ..url_normalization import NormalizedURL, normalize_url
-from ..url_store import URLStore
 
 
 class FetchOrchestrator:

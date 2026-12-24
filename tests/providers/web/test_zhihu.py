@@ -8,18 +8,17 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.contracts.execution import KeywordSearchProvider
 from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import zhihu
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.rate_limit import RateGate
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews

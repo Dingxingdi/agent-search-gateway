@@ -17,10 +17,10 @@ from .doctor import DoctorReport, render_doctor, run_doctor
 from .errors import DaemonUnavailable, ErrorCode, GatewayError, InputFailure
 from .models import Request, ShutdownRequest, URLFetchRequest
 from .observability import DebugLoggingSession, configure_debug_logging
-from .paths import RuntimePaths
 from .protocol import send_request
 from .search_request import parse_search_request
 from .status import run_status
+from .storage.paths import RuntimePaths
 from .url_normalization import normalize_url
 
 EXIT_OK = 0

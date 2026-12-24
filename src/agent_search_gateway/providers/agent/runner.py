@@ -9,9 +9,9 @@ from functools import partial
 
 from ...concurrency import CapacityGate, CapacityLease, join_cleanup
 from ...contracts.execution import ChatMessage, FetchReservation
+from ...credentials.rate_limit import SelectionBudget, make_rate_gate
 from ...errors import ErrorCode, ExecutionFailure
 from ...provider_config import AgentProviderConfig
-from ...rate_limit import SelectionBudget, make_rate_gate
 from .antigravity_cli import run_antigravity
 
 

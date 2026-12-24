@@ -11,17 +11,17 @@ from agent_search_gateway.contracts.execution import (
     NativeAdapters,
 )
 from agent_search_gateway.contracts.results import KeywordSearchHit
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLStatus
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
 from tests.support.http import RecordingJsonExecutor
 from tests.support.llm_stages import make_llm_stages

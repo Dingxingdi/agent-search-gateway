@@ -25,8 +25,6 @@ from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import URLStatus
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.http import _parse_retry_after
 from agent_search_gateway.providers.web._json_projection import (
     parse_json_integer,
@@ -37,6 +35,8 @@ from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
 from tests.support.live_config import build_live_config, key_env

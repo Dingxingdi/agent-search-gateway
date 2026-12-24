@@ -12,8 +12,8 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_nimble_context_valyu import _FETCH, _SEARCH, _markdown
 from tests.integration import test_live_context_dev as context_dev

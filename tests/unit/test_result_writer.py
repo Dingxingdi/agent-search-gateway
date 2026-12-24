@@ -6,8 +6,8 @@ from unittest.mock import patch
 import pytest
 
 from agent_search_gateway.contracts.results import PaperIdentifiers, PaperRecord, SearchRecord
-from agent_search_gateway.request_ids import RequestIdRegistry
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.observability.request_ids import RequestIdRegistry
+from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 
 

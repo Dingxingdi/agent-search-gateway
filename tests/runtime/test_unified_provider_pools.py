@@ -9,8 +9,8 @@ import httpx
 import pytest
 
 from agent_search_gateway.contracts.execution import LLMInvocation, NativeAdapters
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.provider_config import ProviderSet, resolve_providers
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,

@@ -10,9 +10,9 @@ from ..url_normalization import NormalizedURL
 from .results import KeywordSearchHit, OAResolution, PaperSearchHit, URLFetchCandidate
 
 if TYPE_CHECKING:
-    from ..credential_pool import CredentialReservation
+    from ..credentials.pool import CredentialReservation
+    from ..credentials.rate_limit import SelectionBudget
     from ..input_limits import PreparedInput
-    from ..rate_limit import SelectionBudget
     from .options import PreparedOptions
 
 ChatMessage = Mapping[str, str]

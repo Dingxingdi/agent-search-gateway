@@ -19,7 +19,6 @@ from agent_search_gateway.contracts.options import (
     PreparedOptions,
     prepare_selected_options,
 )
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -30,6 +29,7 @@ from agent_search_gateway.providers.pooled import PooledAcademicProvider, Pooled
 from agent_search_gateway.providers.registry import ProviderRegistry
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.provider_default_cases import OPEN_WEBSEARCH_ENGINES, V9_FIELDS, V9Field
 from tests.support.provider_option_cases import CASES, CaseKey, OperationCase

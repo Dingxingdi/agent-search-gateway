@@ -17,11 +17,10 @@ from agent_search_gateway.errors import (
     ExecutionFailure,
     InputFailure,
 )
-from agent_search_gateway.models import URLStatus
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeURLFetchProvider, pooled_web
 from tests.support.llm_stages import make_llm_stages
 

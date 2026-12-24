@@ -10,13 +10,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import (
-    FetchLLMStage,
-    ResolvedLLMInvocationPool,
-    ResolvedRatePolicy,
-    ResolvedRateWindow,
-    resolve_config,
-)
+from agent_search_gateway.config import FetchLLMStage, ResolvedLLMInvocationPool, resolve_config
 from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
     ChatMessage,
@@ -36,20 +30,27 @@ from agent_search_gateway.contracts.results import (
     StageDecision,
     URLFetchCandidate,
 )
-from agent_search_gateway.credential_pool import (
+from agent_search_gateway.credentials.pool import (
     CredentialMember,
     CredentialPool,
     CredentialReservation,
 )
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+    SelectionBudget,
+    consume_initial_rate_budget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput, TruncatableMessage
 from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import RetryPolicy, SearchEntry, SearchRequest
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.orchestrators.search_plan import prepare_calls
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
@@ -70,12 +71,12 @@ from agent_search_gateway.providers.pooled import (
 from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.scheduler.test_llm import execute_text
 from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.llm_stages import make_llm_stages
@@ -786,7 +787,7 @@ async def test_langsearch_pool_falls_back_only_after_member_failure(
 async def test_valyu_member_fallback_and_physical_retry(
     case: str, expected_hosts: list[str], count: int
 ) -> None:
-    from agent_search_gateway.config import ResolvedRateWindow
+    from agent_search_gateway.credentials.rate_limit import ResolvedRateWindow
     from agent_search_gateway.providers.web.valyu import ValyuAdapter
 
     async def unexpected_rate_wait(delay: float) -> None:
@@ -1591,7 +1592,7 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
     stages = runtime.search_orchestrator._stages
     try:
         with (
-            caplog.at_level(logging.DEBUG, logger="agent_search_gateway.credential_pool"),
+            caplog.at_level(logging.DEBUG, logger="agent_search_gateway.credentials.pool"),
             pytest.raises(InputFailure) as rejected,
         ):
             await search(

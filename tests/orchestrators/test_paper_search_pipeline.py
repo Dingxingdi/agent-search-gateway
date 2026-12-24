@@ -18,12 +18,12 @@ from agent_search_gateway.contracts.execution import (
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import SearchRequest, URLStatus
+from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.orchestrators.test_keyword_search_pipeline import _stages
 from tests.support.fakes import (
     FakeAcademicSearchProvider,
@@ -605,7 +605,7 @@ async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetc
     tmp_path: Path, abstract: str
 ) -> None:
     from agent_search_gateway.contracts.results import URLFetchCandidate
-    from agent_search_gateway.models import URLRecord, URLStatus
+    from agent_search_gateway.storage.url_store import URLRecord, URLStatus
     from tests.orchestrators.test_url_fetch_flow import _build as build_fetch
     from tests.orchestrators.test_url_fetch_flow import _FlowClient
     from tests.support.fakes import FakeURLFetchProvider
@@ -686,8 +686,8 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
 
     import httpx
 
-    from agent_search_gateway.config import ResolvedRatePolicy
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
     from agent_search_gateway.providers.academic.core import CoreProvider
     from agent_search_gateway.providers.academic.crossref import CrossrefProvider
@@ -695,7 +695,6 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
     from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
     from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
     from agent_search_gateway.providers.http import HttpExecutor
-    from agent_search_gateway.rate_limit import RateGate
 
     caplog.set_level(logging.DEBUG)
     gate = RateGate(ResolvedRatePolicy(min_interval_seconds=60))
@@ -801,7 +800,7 @@ async def test_oa_outage_keeps_paper_search_completion_and_all_papers(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
     from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
     from agent_search_gateway.providers.http import HttpExecutor

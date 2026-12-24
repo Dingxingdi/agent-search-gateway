@@ -223,8 +223,8 @@ def verify_transcript(
 
 
 async def preflight(case: Workload, level: int = logging.DEBUG) -> list[int]:
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-    from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
     from tests.support.response_decoding import wire_decode_counts
 
@@ -271,8 +271,8 @@ async def preflight(case: Workload, level: int = logging.DEBUG) -> list[int]:
 
 async def measure(case: Workload, args: argparse.Namespace) -> dict[str, object]:
     """Warm up, then time or trace batches without the spy or DEBUG logging."""
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ProtocolFailure
-    from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
 
     async def no_sleep(delay: float) -> None:

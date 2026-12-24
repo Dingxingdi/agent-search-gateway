@@ -14,6 +14,7 @@ from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.credentials.rate_limit import SelectionBudget
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
@@ -23,7 +24,6 @@ from agent_search_gateway.llm.prompts import (
     safety_messages,
 )
 from agent_search_gateway.models import SearchEntry, SearchRequest
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -44,8 +44,8 @@ from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.rate_limit import SelectionBudget
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
 from tests.support.academic_diagnostics import event_fields
@@ -375,7 +375,7 @@ async def test_separate_env_names_with_equal_keys_share_physical_sends(
     second_key: str,
     b_time: int,
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credential_pool")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credentials.pool")
     clock = QuotaClock(monkeypatch)
     env = {"KEY_A": "shared", "KEY_B": second_key, "KEY_C": "independent"}
     traffic = QuotaTraffic(clock)
@@ -549,7 +549,7 @@ async def test_alphaxiv_two_tools_spend_two_permits_under_one_runtime_lease(
     [fetch_llm]
     providers = [{ provider = "chat", model = "model" }]
     """
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credential_pool")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credentials.pool")
     clock = QuotaClock(monkeypatch)
     env = {"PAPER": "academic", "CHAT": "independent"}
     sends: list[tuple[str, float]] = []

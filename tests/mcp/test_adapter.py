@@ -22,8 +22,8 @@ from agent_search_gateway.models import (
     StatusRequest,
     URLFetchRequest,
 )
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import decode_request_frame, encode_response
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.mcp._support import RecordingClient, unix_peer
 
 

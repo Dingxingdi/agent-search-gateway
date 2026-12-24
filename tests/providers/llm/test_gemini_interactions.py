@@ -9,10 +9,10 @@ from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.llm.gemini_interactions import GeminiInteractionsClient
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.native_llm import NativeContract
 
 

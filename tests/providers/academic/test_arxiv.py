@@ -10,9 +10,10 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.options import OptionError, prepare_options
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy, SearchEntry
+from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.http import HttpExecutor
@@ -313,12 +314,12 @@ async def test_runtime_arxiv_options_reach_real_http_request(
     tmp_path: Path, custom_options: bool
 ) -> None:
     from agent_search_gateway.config import resolve_config
-    from agent_search_gateway.paths import RuntimePaths
     from agent_search_gateway.providers.academic.defaults import (
         build_default_oa_resolver_registry,
     )
     from agent_search_gateway.providers.defaults import build_default_registry
     from agent_search_gateway.runtime import Runtime
+    from agent_search_gateway.storage.paths import RuntimePaths
     from tests.runtime.test_runtime_assembly import _config, _environment
 
     web_registry = build_default_registry()

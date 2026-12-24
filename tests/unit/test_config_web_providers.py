@@ -178,7 +178,8 @@ def test_credential_strategy_defaults_and_rejects_invalid_values(
 def test_resolved_credential_snapshots_read_only_options_and_hides_sensitive_values() -> None:
     from dataclasses import FrozenInstanceError
 
-    from agent_search_gateway.config import ResolvedCredential, ResolvedRatePolicy
+    from agent_search_gateway.config import ResolvedCredential
+    from agent_search_gateway.credentials.rate_limit import ResolvedRatePolicy
 
     endpoint = "https://private.invalid/endpoint"
     options: dict[str, object] = {"base_url": endpoint}

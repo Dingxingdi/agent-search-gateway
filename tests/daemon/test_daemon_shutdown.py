@@ -17,9 +17,9 @@ from agent_search_gateway.models import (
     ShutdownRequest,
     StatusRequest,
 )
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import encode_request, parse_response_frame, send_request
 from agent_search_gateway.runtime import OptionPrivacy
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.runtime.conftest import configured_capacity
 from tests.runtime.test_academic_runtime_assembly import build_oa_runtime, openalex_response
 

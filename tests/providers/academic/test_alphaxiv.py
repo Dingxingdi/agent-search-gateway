@@ -10,24 +10,26 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.options import OptionError, PreparedOptions, resolve_options
 from agent_search_gateway.contracts.results import PaperSearchHit
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ProtocolFailure
-from agent_search_gateway.models import RetryPolicy, SearchEntry
-from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
-from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.pooled import PooledAcademicProvider
-from agent_search_gateway.rate_limit import (
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
     RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
     SelectionBudget,
     consume_initial_rate_budget,
     initial_rate_budget,
 )
+from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.errors import ProtocolFailure
+from agent_search_gateway.models import SearchEntry
+from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from tests.support.academic_diagnostics import assert_candidate_counts, event_fields
 from tests.support.alphaxiv import AlphaXivRecorder, ToolCall, read_call, tool_response
 from tests.support.controlled import ManualClock

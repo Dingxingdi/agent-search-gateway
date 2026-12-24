@@ -6,7 +6,7 @@ import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.credential_pool import CredentialMember
+from agent_search_gateway.credentials.pool import CredentialMember
 from agent_search_gateway.providers.pooled import (
     PooledAcademicProvider,
     PooledLLMClient,

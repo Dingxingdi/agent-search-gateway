@@ -519,9 +519,10 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
 
     from agent_search_gateway.concurrency import CapacityGate
     from agent_search_gateway.contracts.execution import LLMInvocation, PreparedLLMClient
-    from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+    from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ExecutionFailure
-    from agent_search_gateway.models import RetryPolicy, SearchEntry
+    from agent_search_gateway.models import SearchEntry
     from agent_search_gateway.observability import SecretValue
     from agent_search_gateway.providers.http import HttpExecutor
     from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient

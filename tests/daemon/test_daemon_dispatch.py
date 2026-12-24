@@ -19,7 +19,7 @@ from agent_search_gateway.models import (
     StatusRequest,
     URLFetchRequest,
 )
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.observability.request_ids import current_request_id
 from agent_search_gateway.protocol import (
     _MAX_RESPONSE_FRAME_BYTES,
     encode_request,
@@ -27,8 +27,8 @@ from agent_search_gateway.protocol import (
     parse_response_frame,
     send_request,
 )
-from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.runtime import OptionPrivacy
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.acceptance import build_acceptance_runtime, build_filtering_acceptance_runtime
 

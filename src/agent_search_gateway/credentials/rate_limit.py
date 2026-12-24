@@ -1,3 +1,5 @@
+"""Rate windows and request-scoped scheduling budgets."""
+
 import asyncio
 import logging
 import math
@@ -8,12 +10,20 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
-from agent_search_gateway.observability import (
-    current_credential,
-    log_event,
-    seconds_to_ms,
-)
-from agent_search_gateway.provider_config import ResolvedRatePolicy, ResolvedRateWindow
+from ..observability.context import current_credential
+from ..observability.logging import log_event, seconds_to_ms
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedRateWindow:
+    requests: int
+    period_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedRatePolicy:
+    windows: tuple[ResolvedRateWindow, ...] = ()
+    min_interval_seconds: float | None = None
 
 
 class RateLimitWaitTimeout(TimeoutError):

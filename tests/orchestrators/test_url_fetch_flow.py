@@ -18,7 +18,8 @@ from agent_search_gateway.contracts.execution import (
     NativeAdapters,
 )
 from agent_search_gateway.contracts.results import URLFetchCandidate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
     ErrorCode,
@@ -26,7 +27,7 @@ from agent_search_gateway.errors import (
     InputFailure,
 )
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import RetryPolicy, SearchRequest, URLStatus
+from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators import fetch as fetch_module
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
@@ -39,11 +40,11 @@ from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.alphaxiv import AlphaXivFetchAdapter
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.providers.web.epochal import EpochalAdapter
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.alphaxiv import read_call, tool_response
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
 from tests.support.http import RecordingJsonExecutor

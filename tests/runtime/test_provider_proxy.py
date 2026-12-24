@@ -19,7 +19,6 @@ import pytest
 from agent_search_gateway.config import ResolvedConfig, resolve_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -32,6 +31,7 @@ from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletions
 from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.runtime.conftest import only_member
 from tests.runtime.test_runtime_assembly import _config, _environment
 

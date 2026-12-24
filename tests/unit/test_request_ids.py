@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.request_ids import (
+from agent_search_gateway.observability.request_ids import (
     RequestIdRegistry,
     bind_request_id,
     current_request_id,

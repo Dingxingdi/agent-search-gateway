@@ -31,15 +31,17 @@ from .contracts.execution import (
 )
 from .contracts.instances import PUBLIC_INTERFACES
 from .contracts.options import prepare_options
-from .credential_pool import CredentialMember, CredentialPool
+from .credentials.pool import CredentialMember, CredentialPool
+from .credentials.quota import QuotaRef
+from .credentials.rate_limit import RateGate, make_rate_gate
+from .credentials.retry import RetryPolicy
 from .errors import ConfigFailure, ErrorCode
 from .llm.stages import LLMStages
-from .models import ProviderInventory, RetryPolicy
+from .models import ProviderInventory
 from .observability import log_event
 from .orchestrators.fetch import FetchOrchestrator
 from .orchestrators.search import SearchOrchestrator
 from .orchestrators.search_plan import SearchKey
-from .paths import RuntimePaths
 from .provider_config import ResolvedProvider
 from .providers.academic.registry import (
     AcademicProviderRegistration,
@@ -62,12 +64,11 @@ from .providers.pooled import (
     PooledWebProvider,
 )
 from .providers.registry import ProviderRegistry, WebProviderRegistration
-from .quota import QuotaRef
-from .rate_limit import RateGate, make_rate_gate
-from .result_writer import ResultWriter
 from .scheduler.fetch import FetchScheduler
 from .scheduler.llm import FetchLLMScheduler
-from .url_store import URLStore
+from .storage.paths import RuntimePaths
+from .storage.result_writer import ResultWriter
+from .storage.url_store import URLStore
 
 HttpClientFactory = Callable[..., httpx.AsyncClient]
 _RESERVED_WEB_ADAPTER_KWARGS = frozenset({"name", "http_executor", "secret"})

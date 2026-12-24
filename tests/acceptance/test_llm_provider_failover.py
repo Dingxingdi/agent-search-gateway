@@ -24,12 +24,13 @@ from agent_search_gateway.llm.prompts import (
     judge_messages,
     safety_messages,
 )
-from agent_search_gateway.models import URLFetchRequest, URLStatus
+from agent_search_gateway.models import URLFetchRequest
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.observability.request_ids import current_request_id
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.pooled import PooledLLMClient
-from agent_search_gateway.request_ids import current_request_id
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _successful_path
 from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
@@ -1191,7 +1192,7 @@ async def test_cancelled_fetch_joins_both_observers_and_releases_active_lease(
         "providers": {name: _alias(name, max_concurrency=1) for name in ("primary", "backup")},
         "fetch_llm": pools,
     }
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credential_pool")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credentials.pool")
     async with _gateway(
         paths, httpx.MockTransport(respond), web=("tavily",), overrides=overrides, environ=_ENV
     ) as runtime:

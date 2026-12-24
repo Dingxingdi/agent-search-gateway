@@ -9,7 +9,6 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, CapacityLease
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
 from agent_search_gateway.contracts.execution import (
     ChatMessage,
     FetchReservation,
@@ -19,19 +18,26 @@ from agent_search_gateway.contracts.execution import (
 )
 from agent_search_gateway.contracts.options import OptionError, PreparedOptions
 from agent_search_gateway.contracts.results import URLFetchCandidate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+    SelectionBudget,
+    consume_initial_rate_budget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import FetchOutcome, RetryPolicy, URLStatus
+from agent_search_gateway.models import FetchOutcome
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.controlled import ManualClock
 from tests.support.fakes import pooled_web
 from tests.support.llm_stages import make_llm_stages

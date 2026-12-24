@@ -23,17 +23,17 @@ from ..llm.stages import LLMStages
 from ..llm_search_parser import parse_search_markdown
 from ..models import SearchRequest
 from ..observability import elapsed_ms, log_event, search_invocation_context, target_url_for_log
-from ..paper_search_parser import parse_paper_markdown
-from ..providers.diagnostics import (
+from ..observability.diagnostics import (
     CandidateCounts,
     diagnostic_fields_from_failure,
     safe_failure_reason,
 )
-from ..request_ids import validate_request_id
-from ..result_writer import ResultWriter
+from ..observability.request_ids import validate_request_id
+from ..paper_search_parser import parse_paper_markdown
 from ..search_result_urls import InvalidSearchResultRedirect, unwrap_search_result_url
+from ..storage.result_writer import ResultWriter
+from ..storage.url_store import URLStore
 from ..url_normalization import NormalizedURL, normalize_url
-from ..url_store import URLStore
 from .paper import finalize_paper_hits, run_academic_provider
 from .search_plan import (
     AcademicCall,

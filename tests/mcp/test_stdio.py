@@ -12,8 +12,8 @@ from agent_search_gateway.contracts.results import ErrorResponse, SuccessRespons
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.models import Request, SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import decode_request_frame, encode_response
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _running_daemon
 from tests.mcp._support import (
     ClientMode,

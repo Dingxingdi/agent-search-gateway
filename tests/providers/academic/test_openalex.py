@@ -35,7 +35,7 @@ async def test_openalex_sends_bearer_header_without_key_in_url(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -80,8 +80,8 @@ async def test_openalex_auth_failure_has_no_anonymous_fallback(
 
     import httpx
 
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ExecutionFailure
-    from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -113,7 +113,7 @@ async def test_openalex_auth_failure_has_no_anonymous_fallback(
 async def test_openalex_honors_shared_retry_after_with_bearer_on_every_attempt() -> None:
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
 
     secret = SecretValue("[REDACTED_SECRET]")

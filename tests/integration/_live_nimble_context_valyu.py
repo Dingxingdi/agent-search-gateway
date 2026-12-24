@@ -19,14 +19,15 @@ from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.contracts.results import ErrorResponse, Response, StageDecision
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import Request, URLStatus
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.models import Request
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_nimble_context_valyu import _FETCH, _SEARCH
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv

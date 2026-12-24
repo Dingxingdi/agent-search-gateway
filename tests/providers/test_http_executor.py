@@ -7,10 +7,16 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+    SelectionBudget,
+    initial_rate_budget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.input_limits import PreparedInput
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.http import (
     HttpExecutor,
@@ -18,7 +24,6 @@ from agent_search_gateway.providers.http import (
     ProviderResponseFailure,
 )
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.response_decoding import json_decode_calls, wire_decode_counts
@@ -402,7 +407,7 @@ async def test_preview_logging_time_is_excluded_from_http_attempt_elapsed(mode: 
 async def test_http_preview_pairs_each_retry_with_its_own_response() -> None:
     from logging.handlers import BufferingHandler
 
-    from agent_search_gateway.request_ids import bind_request_id
+    from agent_search_gateway.observability.request_ids import bind_request_id
 
     logger, stream = structured_test_logger("tests.http.preview.retry")
     records = BufferingHandler(30)

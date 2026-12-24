@@ -26,8 +26,6 @@ from agent_search_gateway.contracts.results import (
     URLFetchCandidate,
 )
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import URLStatus
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.response import ResponseHeaders
 from agent_search_gateway.providers.web.brightdata import (
     _RECOVERABLE_SEARCH_CODES,
@@ -40,8 +38,9 @@ from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.integration.test_live_deepseek import (
     _Body,
     _body,

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.installation_smoke import (
     NAME,
     ROOT,

@@ -23,7 +23,6 @@ from agent_search_gateway.config import (
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_config import ResolvedProvider
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -31,6 +30,7 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.provider_default_cases import V9_FIELDS
@@ -1179,7 +1179,7 @@ async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_
 
 def test_documented_jsonl_matches_the_result_writer(tmp_path: Path) -> None:
     from agent_search_gateway.contracts.results import PaperIdentifiers, PaperRecord, SearchRecord
-    from agent_search_gateway.result_writer import ResultWriter
+    from agent_search_gateway.storage.result_writer import ResultWriter
 
     readme = (_ROOT / "README.md").read_text()
     (example,) = re.findall(r"^```jsonl\n(.*?)^```", readme, re.M | re.S)

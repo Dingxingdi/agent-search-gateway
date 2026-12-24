@@ -15,8 +15,8 @@ from ...contracts.options import (
 from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from ...observability import SecretValue
+from ...observability.diagnostics import safe_diagnostic_fields
 from ...url_normalization import NormalizedURL, normalize_url
-from ..diagnostics import safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (
     OUT_OF_BAND_ACTIONS,

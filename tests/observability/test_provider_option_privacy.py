@@ -14,12 +14,12 @@ import pytest
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import ErrorResponse
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy, SearchEntry, SearchRequest, URLFetchRequest
+from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
 from agent_search_gateway.providers.http import (
@@ -33,9 +33,10 @@ from agent_search_gateway.providers.llm.options import (
     prepare_search_llm_invocation,
 )
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.alphaxiv import AlphaXivRecorder, read_call, tool_response
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient

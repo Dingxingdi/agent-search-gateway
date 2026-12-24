@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 def test_runtime_paths_are_derived_from_home_without_global_mutation(tmp_path: Path) -> None:

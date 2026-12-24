@@ -13,7 +13,7 @@ from agent_search_gateway.contracts.execution import (
     LLMInvocation,
     PreparedLLMClient,
 )
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient

@@ -7,7 +7,8 @@ from collections.abc import Awaitable, Callable, Hashable, Mapping
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from .observability import credential_context, current_credential, log_event
+from .observability.context import credential_context, current_credential
+from .observability.logging import log_event
 
 T = TypeVar("T")
 K = TypeVar("K", bound=Hashable)

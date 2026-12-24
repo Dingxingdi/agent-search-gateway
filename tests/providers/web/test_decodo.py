@@ -12,18 +12,17 @@ from urllib.parse import quote
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy
 from agent_search_gateway.contracts.options import prepare_options
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import _json_projection, decodo
 from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
-from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor, recording_response_transport
 from tests.support.logging import structured_test_logger, without_debug_body_previews

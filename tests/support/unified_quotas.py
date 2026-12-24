@@ -14,13 +14,13 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import load_toml, resolve_config
-from agent_search_gateway.credential_pool import CredentialPool
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.credentials.pool import CredentialPool
+from agent_search_gateway.credentials.rate_limit import make_rate_gate
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.rate_limit import make_rate_gate
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.controlled import ManualClock
 
 MIGRATION_ENV = {"KEY_A": "shared", "KEY_B": "shared", "KEY_C": "independent"}

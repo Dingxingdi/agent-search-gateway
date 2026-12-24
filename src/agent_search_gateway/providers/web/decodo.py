@@ -13,8 +13,8 @@ from ...contracts.options import (
 from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...errors import ExecutionFailure
 from ...observability import SecretValue
+from ...observability.diagnostics import best_effort_diagnostics
 from ...url_normalization import NormalizedURL
-from ..diagnostics import best_effort_diagnostics
 from ..response import ResponseContext
 from ._json_projection import parse_json_integer, shallow_json_projection
 from .common import (

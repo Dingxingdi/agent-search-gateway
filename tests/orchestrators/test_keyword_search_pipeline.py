@@ -8,13 +8,13 @@ from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLStatus
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.http import ProviderResponseFailure
-from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
 from tests.support.llm_stages import make_llm_stages
 

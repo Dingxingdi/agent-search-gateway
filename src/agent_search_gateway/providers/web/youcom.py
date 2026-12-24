@@ -20,8 +20,8 @@ from ...contracts.options import (
 from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from ...observability import SecretValue, log_event
+from ...observability.diagnostics import CandidateCounts, safe_diagnostic_fields
 from ...url_normalization import NormalizedURL, normalize_url
-from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
 from ..response import ResponseContext
 from ._youcom_mcp import _FREE_ENDPOINT, decode_tool_response, tool_request

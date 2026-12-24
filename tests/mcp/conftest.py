@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import pytest
 from mcp.client import Client
 
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.mcp._support import ClientMode, Frontend, captured_stdio, http_frontend
 
 

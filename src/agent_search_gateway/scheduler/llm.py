@@ -12,12 +12,12 @@ from ..concurrency import join_cleanup
 from ..config import FetchLLMStage, ResolvedLLMInvocationPool
 from ..contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient, ReservableLLMClient
 from ..contracts.results import StageDecision
-from ..credential_pool import CredentialReservation
+from ..credentials.pool import CredentialReservation
+from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput
 from ..observability import credential_context, elapsed_ms, fetch_stage_context, log_event
-from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
-from ..rate_limit import SelectionBudget
+from ..observability.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 
 CandidateKey = tuple[str, str]
 RawT = TypeVar("RawT")

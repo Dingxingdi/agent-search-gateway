@@ -17,8 +17,8 @@ from ...contracts.options import (
 from ...contracts.results import OAResolution
 from ...errors import InputFailure
 from ...observability import SecretValue
+from ...observability.diagnostics import CandidateCounts
 from ...url_normalization import NormalizedURL, normalize_url
-from ..diagnostics import CandidateCounts
 from ..http import HttpStatusFailure, validate_query_params
 from ..response import ResponseContext
 from .common import (

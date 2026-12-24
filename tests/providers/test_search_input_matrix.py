@@ -8,9 +8,10 @@ from agent_search_gateway.contracts.execution import KeywordSearchProvider, Nati
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.options import OptionError
 from agent_search_gateway.contracts.results import KeywordSearchHit, PaperSearchHit
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy, SearchEntry
+from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor

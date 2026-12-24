@@ -13,8 +13,8 @@ from ..contracts.options import PreparedOptions
 from ..contracts.results import PaperRecord, PaperSearchHit
 from ..errors import ErrorCode, ExecutionFailure
 from ..observability import elapsed_ms, log_event
-from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
-from ..url_store import URLStore
+from ..observability.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
+from ..storage.url_store import URLStore
 
 
 async def finalize_paper_hits(
