@@ -34,6 +34,13 @@ _CONNECTION_FIELDS = {"credentials", "credential_strategy", "use_proxy"}
 _ROW_FIELDS = {"name", "interface", "enabled", "extra_body"}
 
 
+def check_fetch_reference(value: object, path: str) -> None:
+    if isinstance(value, str):
+        raise _config_error(
+            f"{path} no longer accepts strings. Use a table with provider and optional instance."
+        )
+
+
 def check_roots(data: Mapping[str, object]) -> None:
     errors = [
         f"{key} was removed. Migrate to {target}." for key, target in _ROOTS.items() if key in data

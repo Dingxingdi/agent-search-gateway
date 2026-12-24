@@ -4,6 +4,8 @@ from collections.abc import Mapping
 
 from agent_search_gateway.config.connections import ResolvedProvider, bind_connections
 from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
+from agent_search_gateway.config.references import resolve_fetch_order
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.providers.native.registry import builtin_definitions
 
 
@@ -18,3 +20,23 @@ def native(provider: str, endpoint: str, **row: object) -> ProviderDeclaration:
 def connect(data: Mapping[str, object], environ: Mapping[str, str]) -> tuple[ResolvedProvider, ...]:
     catalog = builtin_definitions()
     return bind_connections(data, parse_declarations(data, catalog), catalog, environ)
+
+
+def fetch_order(fetch: object) -> tuple[InstanceKey, ...]:
+    data = {
+        "providers": {
+            "tavily": {
+                "search": [{"enabled": True}],
+                "extract": [
+                    {"name": "basic", "enabled": True},
+                    {"name": "advanced", "enabled": True},
+                    {"name": "disabled"},
+                ],
+            },
+            "jina": {"reader": [{"enabled": True}]},
+            "exa": {"contents": [{}]},
+        },
+        "fetch": fetch,
+    }
+    catalog = builtin_definitions()
+    return resolve_fetch_order(data, parse_declarations(data, catalog), catalog)
