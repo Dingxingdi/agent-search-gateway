@@ -1,9 +1,11 @@
 """Task-local identity and provenance for gateway operations."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
+
+from ..contracts.instances import InstanceKey
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,12 +52,31 @@ def agent_model_is_private() -> bool:
     return _private_agent_model.get()
 
 
-_search_invocation: ContextVar[tuple[str, str, int, str | None, int | None] | None] = ContextVar(
-    "search_invocation", default=None
-)
+@dataclass(frozen=True, slots=True)
+class InvocationIdentity:
+    provider: str
+    interface: str
+    instance: str | None
+    ordinal: int | None = None
+    position: int | None = None
+
+
+_invocation: ContextVar[InvocationIdentity | None] = ContextVar("invocation", default=None)
+
+
+def current_invocation() -> InvocationIdentity | None:
+    return _invocation.get()
 
 
 @contextmanager
+def invocation_context(identity: InvocationIdentity | None) -> Iterator[None]:
+    previous = _invocation.set(identity)
+    try:
+        yield
+    finally:
+        _invocation.reset(previous)
+
+
 def search_invocation_context(
     provider: str,
     interface: str,
@@ -63,13 +84,21 @@ def search_invocation_context(
     *,
     instance: str | None = None,
     position: int | None = None,
-) -> Iterator[None]:
+) -> AbstractContextManager[None]:
     """Bind the planner's identity to a scheduled task and its descendants."""
-    previous = _search_invocation.set((provider, interface, ordinal, instance, position))
-    try:
-        yield
-    finally:
-        _search_invocation.reset(previous)
+    return invocation_context(InvocationIdentity(provider, interface, instance, ordinal, position))
+
+
+def instance_context(key: object, interface: str) -> AbstractContextManager[None]:
+    """Carry the selected instance through shared pools without losing plan coordinates."""
+    current = current_invocation()
+    if not isinstance(key, InstanceKey) or (
+        current is not None
+        and (current.provider, current.instance, current.interface)
+        == (key.provider, key.instance, interface)
+    ):
+        return nullcontext()
+    return invocation_context(InvocationIdentity(key.provider, interface, key.instance))
 
 
 _fetch_stage: ContextVar[str | None] = ContextVar("fetch_stage", default=None)
@@ -79,21 +108,28 @@ _fetch_stage: ContextVar[str | None] = ContextVar("fetch_stage", default=None)
 def fetch_stage_context(stage: str) -> Iterator[None]:
     """Bind the stage to its pool observers and physical calls."""
     previous = _fetch_stage.set(stage)
+    # A nested judge starts with its own pool, independent of the Fetch source.
+    parent = _invocation.set(None)
     try:
         yield
     finally:
+        _invocation.reset(parent)
         _fetch_stage.reset(previous)
 
 
 def add_context_fields(fields: dict[str, object]) -> None:
     """Apply task identity before diagnostic text is prepared for logging."""
-    invocation = _search_invocation.get()
+    invocation = _invocation.get()
     if invocation is not None:
         # Never let fields originating downstream override the configured identity.
-        fields["provider"], fields["interface"], fields["ordinal"], instance, position = invocation
-        if instance is not None:
-            fields["instance"] = instance
-            fields["position"] = position
+        fields["provider"] = invocation.provider
+        fields["interface"] = invocation.interface
+        if invocation.instance is not None:
+            fields["instance"] = invocation.instance
+        if invocation.ordinal is not None:
+            fields["ordinal"] = invocation.ordinal
+        if invocation.position is not None:
+            fields["position"] = invocation.position
     stage = _fetch_stage.get()
     if stage is not None:
         fields["stage"] = stage

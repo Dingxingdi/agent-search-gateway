@@ -19,6 +19,8 @@ from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.instances import EndpointBinding, InstanceKey, NativeAdapter
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.fetch.sources import FetchScheduler
+from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.provider_config import ProviderSet, resolve_providers
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -28,12 +30,15 @@ from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime._legacy import _HTTPAssembly, _HTTPViews
+from agent_search_gateway.runtime.bindings import bind_processing
 from agent_search_gateway.runtime.resources import RuntimeResources
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.controlled import ManualClock
+from tests.support.http import llm_text_response
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.unified_quotas import QuotaClock
 
 
 def _providers(**declarations: object) -> ProviderSet:
@@ -641,7 +646,9 @@ async def test_native_partial_allocation_preserves_failure_and_closes_once(failu
         client.aclose.assert_awaited_once_with()
 
 
-async def test_native_key_shares_gates_but_not_clients_or_instance_defaults() -> None:
+async def test_native_key_shares_gates_but_not_clients_or_instance_defaults(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     credential = _credentials()[0]
     config = _native_config(
         tavily={
@@ -682,6 +689,7 @@ async def test_native_key_shares_gates_but_not_clients_or_instance_defaults() ->
         domains.append("mutation.test")
         assert first.prepare_options("search", {}).values == {"include_domains": ["a.test"]}
         assert second.prepare_options("search", {}).values == {"include_domains": ["b.test"]}
+        caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
         ticket = await fetch.try_reserve_fetch()
         assert ticket is not None
         try:
@@ -689,3 +697,147 @@ async def test_native_key_shares_gates_but_not_clients_or_instance_defaults() ->
         finally:
             await ticket.release()
         assert configured_capacity(other).in_use == 0
+        (acquired,) = _events(caplog, "quota_acquired")
+        (released,) = _events(caplog, "quota_released")
+        assert acquired["instance"] == released.get("instance") == "extract"
+
+
+async def test_shared_key_cooldown_follows_the_actual_instance_across_providers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    shared, independent = _credentials()
+    config = _native_config(
+        tavily={
+            "credentials": [shared],
+            "search": [{"enabled": True, "name": name} for name in ("fast", "deep")],
+        },
+        valyu={"credentials": [shared], "search": [{"enabled": True, "name": "peer"}]},
+        exa={"credentials": [independent], "search": [{"enabled": True, "name": "free"}]},
+    )
+    config = replace(config, retry=RetryPolicy(1, 0, 0, 30))
+    reading, resume = asyncio.Event(), asyncio.Event()
+    sent: list[tuple[str, float]] = []
+
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            reading.set()
+            await resume.wait()
+            yield b"{}"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((json.loads(request.content)["query"], clock.now))
+        if len(sent) == 1:
+            return httpx.Response(429, headers={"Retry-After": "10"}, stream=SlowBody())
+        return httpx.Response(200, json={"success": True, "results": []})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
+        fast, deep, peer, free = (bound.target for bound in views.search_view.values())
+        assert isinstance(fast, PooledWebProvider)
+        assert isinstance(deep, PooledWebProvider)
+        assert isinstance(peer, PooledWebProvider)
+        assert isinstance(free, PooledWebProvider)
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+
+            async def limited() -> None:
+                with pytest.raises(ExecutionFailure, match="429"):
+                    await fast.search("first")
+
+            group.create_task(limited())
+            await reading.wait()
+            await clock.advance_to(1)
+            group.create_task(deep.search("second"))
+            group.create_task(peer.search("other"))
+            await clock.wait_until_sleeping(10)
+            await clock.wait_until_sleeping(10)
+            await free.search("independent")
+            assert sent == [("first", 0), ("independent", 1)]
+            await clock.advance_to(10)
+            # Both wake up while the body still owns the single shared slot.
+            await clock.wait_until_sleeping(31)
+            await clock.wait_until_sleeping(31)
+            waits = _events(caplog, "credential_waiting")
+            resume.set()
+        assert sorted(sent[2:]) == [("other", 10), ("second", 10)]
+        assert not clock.sleepers
+        assert configured_capacity(fast).max_observed_in_use == 1
+        assert configured_capacity(fast).in_use == 0
+
+    for reason in ("rate", "capacity"):
+        assert sorted(
+            (w["provider"], w.get("instance")) for w in waits if w["reason"] == reason
+        ) == [("tavily", "deep"), ("valyu", "peer")]
+
+
+def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[dict[str, object]]:
+    return [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == event
+    ]
+
+
+@pytest.mark.parametrize("failure", [408, 429, 503, "transport"])
+async def test_retries_precede_member_and_instance_fallback(
+    failure: int | str, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["local"]["credentials"][0]["max_concurrency"] = 1
+    data["providers"]["tavily"] = {
+        "credentials": _credentials(),
+        "extract": [{"enabled": True, "name": name} for name in ("basic", "advanced")],
+    }
+    config = resolve_config(
+        data, builtin_definitions(), {"FIRST": "a", "SECOND": "b", "POST_KEY": "a"}
+    )
+    config = replace(config, retry=RetryPolicy(2, 0, 0, 1))
+    url = normalize_url("https://example.org/article")
+    sent: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.host)
+        if len(sent) <= 2:
+            if isinstance(failure, str):
+                raise httpx.ReadError("interrupted")
+            return httpx.Response(failure)
+        if len(sent) == 3:
+            return httpx.Response(400)
+        if len(sent) == 4:
+            return httpx.Response(200, json={"results": [{"url": url, "raw_content": "body"}]})
+        return llm_text_response(request, '{"ok":true}')
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
+        processing = bind_processing(views.directory, config.fetch_llm, request_timeout_seconds=1)
+        scheduler = FetchScheduler(views.fetch_view, LLMStages({}, fetch_scheduler=processing))
+        async with asyncio.timeout(3):
+            outcome = await scheduler.fetch_until_accepted(url, prepared={})
+            assert outcome.kind == "accepted"
+    assert sent == ["m0.test", "m0.test", "m1.test", "m0.test", "post.test"]
+    assert [e.get("instance") for e in _events(caplog, "provider_selected")] == [
+        "basic",
+        "advanced",
+    ]
+    assert [e.get("instance") for e in _events(caplog, "http_retrying")] == ["basic"]
+    assert [e.get("instance") for e in _events(caplog, "credential_fallback")] == ["basic"]
+    assert [
+        (e.get("instance"), e["credential_index"]) for e in _events(caplog, "credential_selected")
+    ] == [("basic", 0), ("basic", 1), ("advanced", 0), ("A", 0)]
+    attempts = _events(caplog, "http_attempt_started")
+    assert [(e.get("instance"), e["attempt"]) for e in attempts] == [
+        ("basic", 1),
+        ("basic", 2),
+        ("basic", 1),
+        ("advanced", 1),
+        ("A", 1),
+    ]
+    assert [e.get("instance") for e in _events(caplog, "rate_gate_acquired")] == [
+        e["instance"] for e in attempts
+    ]

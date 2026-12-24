@@ -7,7 +7,7 @@ import random
 import re
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
 from datetime import UTC
 from email.utils import parsedate_to_datetime
@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 
 import httpx
 
+from ..concurrency import join_cleanup
 from ..contracts.options import validate_encoded_query
 from ..credentials.rate_limit import RateGate, RateLimitWaitTimeout, consume_initial_rate_budget
 from ..credentials.retry import RetryPolicy, retry_async
@@ -120,6 +121,32 @@ def _parse_retry_after(value: str | None, *, now: float) -> float | None:
         except (TypeError, ValueError, OverflowError, OSError):
             return None
     return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+class _OwnedStream(httpx.AsyncByteStream):
+    """Finish transport cleanup even when HTTPX closes the stream inside aread()."""
+
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._stream:
+            yield chunk
+
+    async def aclose(self) -> None:
+        failure: Exception | None = None
+
+        async def close() -> None:
+            nonlocal failure
+            try:
+                await self._stream.aclose()
+            except Exception as exc:
+                failure = exc
+
+        # Preserve caller cancellation even if cleanup fails at the same time.
+        await join_cleanup(asyncio.create_task(close()))
+        if failure is not None:
+            raise failure
 
 
 class _RetryableStatus(Exception):
@@ -586,6 +613,10 @@ class HttpExecutor:
                     )
                     try:
                         retry_after_seconds = self._on_response_headers(response)
+                        if not response.is_closed and isinstance(
+                            response.stream, httpx.AsyncByteStream
+                        ):
+                            response.stream = _OwnedStream(response.stream)
                         received_bytes = len(await response.aread())
                     except BaseException:
                         if not response.is_closed:

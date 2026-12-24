@@ -56,6 +56,47 @@ class _BlockedBody(httpx.AsyncByteStream):
         self.closes += 1
 
 
+@pytest.mark.parametrize("during_read", [True, False])
+@pytest.mark.parametrize("close_fails", [True, False])
+async def test_repeated_cancellation_joins_stream_close(
+    during_read: bool, close_fails: bool
+) -> None:
+    closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class SlowClose(_BlockedBody):
+        async def aclose(self) -> None:
+            await super().aclose()
+            closing.set()
+            await release.wait()
+            closed.set()
+            if close_fails:
+                raise RuntimeError("close failed")
+
+    stream = SlowClose(fail=False)
+    if not during_read:
+        stream.resume.set()
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    async with httpx.AsyncClient(transport=transport) as client, asyncio.timeout(2):
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
+        task = asyncio.create_task(
+            executor.request_text("GET", "https://example.test", stage="search")
+        )
+        try:
+            await stream.started.wait()
+            if during_read:
+                task.cancel()
+            await closing.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert closed.is_set()
+        assert stream.reads == stream.closes == 1
+
+
 @pytest.mark.parametrize("outcome", ["last", "read_error", "cancel", "reject"])
 async def test_last_429_blocks_peer_before_body_is_read(outcome: str) -> None:
     clock = ManualClock()

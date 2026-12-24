@@ -16,7 +16,7 @@ from ...contracts.execution import (
     WebAdapter,
 )
 from ...contracts.inputs import BoundSearch, SearchBinder, SearchInputs, prefer_question
-from ...contracts.instances import AdapterKey
+from ...contracts.instances import AdapterKey, InstanceKey
 from ...contracts.options import (
     EncodedQueryTooLarge,
     NativeOptions,
@@ -29,6 +29,7 @@ from ...contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit,
 from ...credentials.pool import CredentialPool, CredentialReservation
 from ...credentials.rate_limit import SelectionBudget
 from ...models import SearchEntry
+from ...observability.context import instance_context
 from ...observability.logging import log_event, seconds_to_ms
 from ...url_normalization import NormalizedURL
 
@@ -43,6 +44,7 @@ class _PooledProvider(ABC):
         self,
         pool: CredentialPool[NativeAdapters],
         *,
+        key: InstanceKey | None = None,
         adapter_key: AdapterKey | None = None,
         policies: Mapping[str, OperationPolicy] | None = None,
         extra_body: Mapping[str, NativeOptions] | None = None,
@@ -52,6 +54,7 @@ class _PooledProvider(ABC):
     ) -> None:
         self.name = pool.name
         self._pool = pool
+        self._key = key
         self._adapter_key = adapter_key
         self._policies = dict(policies or {})
         self._configured = deepcopy(dict(extra_body or {}))
@@ -180,16 +183,19 @@ class PooledWebProvider(_PooledProvider):
                 return await adapter.search(query)
             return await adapter.search(query, effective_options=deepcopy(options))
 
-        return await self._pool.invoke(search_member)
+        with instance_context(self._key, "web"):
+            return await self._pool.invoke(search_member)
 
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
         options = self._snapshot("fetch", effective_options)
-        return await self._pool.invoke(lambda member: self._fetch(member, url, options))
+        with instance_context(self._key, "fetch"):
+            return await self._pool.invoke(lambda member: self._fetch(member, url, options))
 
     async def try_reserve_fetch(self) -> CredentialReservation[NativeAdapters] | None:
-        return await self._pool.try_reserve(set())
+        with instance_context(self._key, "fetch"):
+            return await self._pool.try_reserve(set())
 
     async def wait_fetch_available(self, budget: SelectionBudget) -> None:
         def log_wait(delay: float) -> None:
@@ -203,7 +209,8 @@ class PooledWebProvider(_PooledProvider):
                 estimated_wait_ms=seconds_to_ms(delay),
             )
 
-        await self._pool.wait_available(set(), budget, on_rate_wait=log_wait)
+        with instance_context(self._key, "fetch"):
+            await self._pool.wait_available(set(), budget, on_rate_wait=log_wait)
 
     async def fetch_reserved(
         self,
@@ -213,17 +220,18 @@ class PooledWebProvider(_PooledProvider):
         *,
         effective_options: PreparedOptions | None = None,
     ) -> URLFetchCandidate:
-        reservation = self._pool.require_reservation(first)
-        try:
-            options = self._snapshot("fetch", effective_options)
-        except Exception:
-            await reservation.release()
-            raise
-        return await self._pool.invoke(
-            lambda member: self._fetch(member, url, options),
-            first=reservation,
-            budget=budget,
-        )
+        with instance_context(self._key, "fetch"):
+            reservation = self._pool.require_reservation(first)
+            try:
+                options = self._snapshot("fetch", effective_options)
+            except Exception:
+                await reservation.release()
+                raise
+            return await self._pool.invoke(
+                lambda member: self._fetch(member, url, options),
+                first=reservation,
+                budget=budget,
+            )
 
     async def _fetch(
         self, member: NativeAdapters, url: NormalizedURL, options: PreparedOptions | None
@@ -244,11 +252,14 @@ class PooledAcademicProvider(_PooledProvider):
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[PaperSearchHit]:
         options = self._snapshot("search", effective_options)
-        if options is None:
-            return await self._pool.invoke(lambda member: self._adapter(member).search(query))
-        return await self._pool.invoke(
-            lambda member: self._adapter(member).search(query, effective_options=deepcopy(options))
-        )
+        with instance_context(self._key, "academic"):
+            if options is None:
+                return await self._pool.invoke(lambda member: self._adapter(member).search(query))
+            return await self._pool.invoke(
+                lambda member: self._adapter(member).search(
+                    query, effective_options=deepcopy(options)
+                )
+            )
 
 
 class PooledOAResolver:
@@ -256,21 +267,24 @@ class PooledOAResolver:
         self,
         pool: CredentialPool[NativeAdapters],
         *,
+        key: InstanceKey | None = None,
         adapter_key: AdapterKey | None = None,
         effective_options: PreparedOptions | None = None,
     ) -> None:
         self.name = pool.name
         self._pool = pool
+        self._key = key
         self._adapter_key = adapter_key
         self._options = deepcopy(effective_options)
 
     async def resolve(self, doi: str) -> OAResolution | None:
-        if self._options is None:
+        with instance_context(self._key, "resolve"):
+            if self._options is None:
+                return await self._pool.invoke(
+                    lambda member: member.require_resolver(self._adapter_key).resolve(doi)
+                )
             return await self._pool.invoke(
-                lambda member: member.require_resolver(self._adapter_key).resolve(doi)
+                lambda member: member.require_resolver(self._adapter_key).resolve(
+                    doi, effective_options=deepcopy(self._options)
+                )
             )
-        return await self._pool.invoke(
-            lambda member: member.require_resolver(self._adapter_key).resolve(
-                doi, effective_options=deepcopy(self._options)
-            )
-        )

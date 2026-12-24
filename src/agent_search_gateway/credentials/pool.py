@@ -10,7 +10,13 @@ from typing import Generic, Literal, TypeVar
 
 from ..concurrency import CapacityGate, CapacityLease, join_cleanup
 from ..errors import ErrorCode, ExecutionFailure
-from ..observability.context import CredentialIdentity, credential_context
+from ..observability.context import (
+    CredentialIdentity,
+    InvocationIdentity,
+    credential_context,
+    current_invocation,
+    invocation_context,
+)
 from ..observability.logging import log_event, seconds_to_ms
 from .rate_limit import RateGate, RateLimitWaitTimeout, SelectionBudget, initial_rate_budget
 
@@ -35,6 +41,7 @@ class CredentialReservation(Generic[A]):
     _lease: CapacityLease | None = None
     _state: Literal["reserved", "active", "closed"] = field(default="reserved", init=False)
 
+    _owner: InvocationIdentity | None = field(default_factory=current_invocation, init=False)
     _cleanup: asyncio.Task[None] | None = field(default=None, init=False)
 
     @asynccontextmanager
@@ -57,7 +64,11 @@ class CredentialReservation(Generic[A]):
         if self._lease is None:
             return
         if self._cleanup is None:
-            with credential_context(self._pool._identity(self.index)):
+            # An unused reservation may be released outside the selecting task's scope.
+            with (
+                invocation_context(self._owner),
+                credential_context(self._pool._identity(self.index)),
+            ):
                 self._cleanup = asyncio.create_task(self._lease.release())
         await join_cleanup(self._cleanup)
 

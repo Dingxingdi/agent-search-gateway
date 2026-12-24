@@ -18,11 +18,13 @@ from ..contracts.execution import (
     ReservableLLMClient,
     StageExecutor,
 )
+from ..contracts.instances import InstanceKey
 from ..contracts.results import StageDecision
 from ..credentials.pool import CredentialReservation
 from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ..observability import credential_context, elapsed_ms, fetch_stage_context, log_event
+from ..observability.context import instance_context
 from ..observability.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 
 KeyT = TypeVar("KeyT", bound=Hashable)
@@ -58,6 +60,16 @@ class ProcessingCandidate(Generic[KeyT]):
     invocation: LLMInvocation
     client: ReservableLLMClient
     index: int
+
+    def identity(self, *, specific: bool) -> dict[str, str]:
+        fields = {
+            "provider": self.invocation.provider,
+            "model": self.invocation.diagnostic_model,
+            "pool_tier": "stage" if specific else "public",
+        }
+        if isinstance(self.key, InstanceKey):
+            fields.update(instance=self.key.instance, interface="processing")
+        return fields
 
     def new_invocation(self) -> LLMInvocation:
         return replace(self.invocation, extra_body=deepcopy(dict(self.invocation.extra_body)))
@@ -159,7 +171,8 @@ class ProcessingScheduler(Generic[KeyT]):
                                 key = candidate.key
                                 client = candidate.client
                                 invocation = candidate.invocation
-                                first = await client.try_reserve()
+                                with instance_context(key, "processing"):
+                                    first = await client.try_reserve()
                                 if first is not None:
                                     pool.reserved(candidate.index)
                                     attempted.add(key)
@@ -184,28 +197,19 @@ class ProcessingScheduler(Generic[KeyT]):
                             for expired_key in remaining:
                                 if expired_key not in expired:
                                     continue
-                                expired_call = candidates[expired_key].invocation
                                 self._event(
                                     "llm_candidate_wait_timed_out",
                                     stage,
-                                    {
-                                        "provider": expired_call.provider,
-                                        "model": expired_call.diagnostic_model,
-                                        "pool_tier": "stage"
-                                        if expired_key in stage_keys
-                                        else "public",
-                                    },
+                                    candidates[expired_key].identity(
+                                        specific=expired_key in stage_keys
+                                    ),
                                     reason="rate_limit_wait_timeout",
                                 )
                             continue
                         if last_execution_failure is not None:
                             raise last_execution_failure
                         raise _availability_timeout()
-                    identity = {
-                        "provider": invocation.provider,
-                        "model": invocation.diagnostic_model,
-                        "pool_tier": "stage" if pool is stage_pool else "public",
-                    }
+                    identity = candidate.identity(specific=pool is stage_pool)
                     invocation_started = self._monotonic()
                     self._event(
                         "llm_stage_started",
@@ -223,9 +227,10 @@ class ProcessingScheduler(Generic[KeyT]):
                     await asyncio.sleep(0)
                     try:
                         phase = "execution"
-                        raw = await execute(
-                            client, invocation, messages, prepared, first, budgets[key]
-                        )
+                        with instance_context(key, "processing"):
+                            raw = await execute(
+                                client, invocation, messages, prepared, first, budgets[key]
+                            )
                         # The credential operation has already released its capacity lease.
                         phase = "validation"
                         result = validate(raw)
@@ -248,7 +253,8 @@ class ProcessingScheduler(Generic[KeyT]):
                     raise
                 finally:
                     if first is not None:
-                        await self._release(first, stage, invocation, primary)
+                        with instance_context(key, "processing"):
+                            await self._release(first, stage, invocation, primary)
                 await asyncio.sleep(0)
                 fields: dict[str, object] = {}
                 if isinstance(result, StageDecision):
@@ -370,7 +376,7 @@ class ProcessingScheduler(Generic[KeyT]):
             for key, budget in remaining.items()
         }
         observers = {
-            key: asyncio.create_task(self._observe(candidates[key].client, budget, started))
+            key: asyncio.create_task(self._observe(candidates[key], budget, started))
             for key, budget in remaining.items()
         }
         cancelled_here = set()
@@ -427,7 +433,7 @@ class ProcessingScheduler(Generic[KeyT]):
         return expired
 
     async def _observe(
-        self, client: ReservableLLMClient, budget: SelectionBudget, started: float
+        self, candidate: ProcessingCandidate[KeyT], budget: SelectionBudget, started: float
     ) -> None:
         # The coordinator is already waiting before this observer gets its first turn.
         elapsed = self._monotonic() - started
@@ -435,7 +441,8 @@ class ProcessingScheduler(Generic[KeyT]):
         budget.charge_wait(elapsed)
         if elapsed > remaining:
             raise _availability_timeout()
-        await client.wait_available(budget)
+        with instance_context(candidate.key, "processing"):
+            await candidate.client.wait_available(budget)
 
     @staticmethod
     async def _join_observers(
@@ -453,4 +460,5 @@ class ProcessingScheduler(Generic[KeyT]):
                     and failure.reason == "rate_limit_wait_timeout"
                 ):
                     cleanup_errors[key] = failure
-                    _log_cleanup_failure(stage, candidates[key].invocation, "observer_cleanup")
+                    with instance_context(key, "processing"):
+                        _log_cleanup_failure(stage, candidates[key].invocation, "observer_cleanup")

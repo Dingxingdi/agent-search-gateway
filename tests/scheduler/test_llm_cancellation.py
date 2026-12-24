@@ -212,6 +212,8 @@ async def test_failed_cleanup_stops_fallback_and_preserves_primary(
     assert getattr(records[0], "gateway_fields", None) == {
         "stage": "judge",
         "provider": "A",
+        "instance": "processor",
+        "interface": "processing",
         "model": "model",
         "reason": "reservation_release",
     }

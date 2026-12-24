@@ -128,13 +128,16 @@ def _bind_instance(
             if item.policy
             else None
         )
-        resolver = PooledOAResolver(shared.target, adapter_key=key, effective_options=options)
+        resolver = PooledOAResolver(
+            shared.target, key=item.key, adapter_key=key, effective_options=options
+        )
         return BoundInstance(item, CachedOAResolver(resolver))
 
     operation = "fetch" if item.interface == "fetch" else "search"
     facade = PooledAcademicProvider if item.interface == "academic" else PooledWebProvider
     target = facade(
         shared.target,
+        key=item.key,
         adapter_key=key,
         policies={operation: item.policy} if item.policy else {},
         extra_body={operation: item.defaults},

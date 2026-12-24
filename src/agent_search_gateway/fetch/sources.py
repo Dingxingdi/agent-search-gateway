@@ -15,7 +15,7 @@ from ..contracts.results import StageDecision, URLFetchCandidate
 from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure
 from ..llm.stages import LLMStages, cheap_check
-from ..observability.context import fetch_stage_context
+from ..observability.context import fetch_stage_context, instance_context
 from ..observability.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..observability.logging import elapsed_ms, log_event, seconds_to_ms
 from ..observability.redaction import target_url_for_log
@@ -109,18 +109,19 @@ class SourceSelection(Generic[KeyT]):
             candidate, first = selected
             remaining.remove(candidate)
             provider = candidate.provider
-            outcome = await self._attempt(candidate, first, url, len(remaining) + 1)
-            if outcome.kind == "accepted":
-                return FetchOutcome("accepted", outcome.candidate, tuple(failures))
-            log_event(
-                self._logger,
-                logging.DEBUG,
-                "provider_fallback",
-                provider=provider.name,
-                url=target_url_for_log(str(url)),
-                outcome=outcome.kind,
-                remaining=len(remaining),
-            )
+            with instance_context(candidate.key, "fetch"):
+                outcome = await self._attempt(candidate, first, url, len(remaining) + 1)
+                if outcome.kind == "accepted":
+                    return FetchOutcome("accepted", outcome.candidate, tuple(failures))
+                log_event(
+                    self._logger,
+                    logging.DEBUG,
+                    "provider_fallback",
+                    provider=provider.name,
+                    url=target_url_for_log(str(url)),
+                    outcome=outcome.kind,
+                    remaining=len(remaining),
+                )
             if outcome.kind == "semantic_failure":
                 semantic_failure_seen = True
             else:
@@ -135,7 +136,8 @@ class SourceSelection(Generic[KeyT]):
     ) -> tuple[FetchCandidate[KeyT], FetchReservation] | None:
         while remaining:
             for candidate in remaining:
-                first = await candidate.provider.try_reserve_fetch()
+                with instance_context(candidate.key, "fetch"):
+                    first = await candidate.provider.try_reserve_fetch()
                 if first is not None:
                     return candidate, first
 
@@ -164,16 +166,17 @@ class SourceSelection(Generic[KeyT]):
                     remaining.remove(candidate)
                     failures.append(failure)
                     if failure.reason == "rate_limit_wait_timeout":
-                        log_event(
-                            self._logger,
-                            logging.DEBUG,
-                            failure.reason,
-                            provider=candidate.provider.name,
-                            stage="fetch",
-                            attempt=1,
-                            elapsed_ms=seconds_to_ms(candidate.budget.waited_seconds),
-                            reason=failure.reason,
-                        )
+                        with instance_context(candidate.key, "fetch"):
+                            log_event(
+                                self._logger,
+                                logging.DEBUG,
+                                failure.reason,
+                                provider=candidate.provider.name,
+                                stage="fetch",
+                                attempt=1,
+                                elapsed_ms=seconds_to_ms(candidate.budget.waited_seconds),
+                                reason=failure.reason,
+                            )
         return None
 
     async def _wait_available(self, candidate: FetchCandidate[KeyT], started: float) -> None:
@@ -183,7 +186,8 @@ class SourceSelection(Generic[KeyT]):
         candidate.budget.charge_wait(elapsed)
         if elapsed <= remaining:
             try:
-                await candidate.provider.wait_fetch_available(candidate.budget)
+                with instance_context(candidate.key, "fetch"):
+                    await candidate.provider.wait_fetch_available(candidate.budget)
                 return
             except asyncio.CancelledError:
                 # A losing observer may already have crossed its deadline and be joining
