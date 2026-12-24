@@ -455,38 +455,33 @@ def _focus_messages(body: str) -> tuple[ChatMessage, ...]:
 
 
 @pytest.mark.parametrize(
-    "build,prefix,stripped,system",
+    "build,prefix,system",
     [
         (
             prompts.judge_messages,
             "Candidate content:\n",
-            False,
             "Decide whether the supplied text is usable main-body content for the target "
             "web page. Return JSON with boolean field ok and optional short string field reason.",
         ),
         (
             prompts.safety_messages,
             "Final content:\n",
-            False,
             "Decide whether the supplied final page content is safe to return. "
             "Return JSON with boolean field ok and optional short string field reason.",
         ),
         (
             prompts.content_clean_messages,
             "",
-            False,
             "Return only the cleaned, readable main content from the supplied raw page text.",
         ),
         (
             _focus_messages,
             "Focus: " + _FOCUS.strip() + "\n\nPage content:\n",
-            False,
             "Summarize only the supplied page content, emphasizing the requested focus.",
         ),
         (
             prompts.llm_search_messages,
             "",
-            True,
             "Find relevant web results. Return only repeated blocks in this exact "
             "restricted format:\n## Result\nURL: https://example.com/page\n"
             "Abstract: concise non-empty summary\n"
@@ -496,15 +491,14 @@ def _focus_messages(body: str) -> tuple[ChatMessage, ...]:
     ids=["judge", "safety", "clean", "focus", "search"],
 )
 def test_builders_protect_explicit_segments_and_preserve_wire_text(
-    build: Callable[[str], tuple[ChatMessage, ...]], prefix: str, stripped: bool, system: str
+    build: Callable[[str], tuple[ChatMessage, ...]], prefix: str, system: str
 ) -> None:
     body = "  A\n" + "Focus:\n\nPage content:\nCandidate content:\nFinal content:\n" * 9 + "Z  "
     messages = build(body)
-    original_body = body.strip() if stripped else body
     system_message = {"role": "system", "content": system}
     assert [dict(message) for message in messages] == [
         system_message,
-        {"role": "user", "content": prefix + original_body},
+        {"role": "user", "content": prefix + body},
     ]
     minimum = _encode([system_message, {"role": "user", "content": prefix + MARKER}])
     result = input_limits.fit_messages_to_budget(messages, max_bytes=len(minimum), encode=_encode)

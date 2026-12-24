@@ -3,9 +3,10 @@ from collections.abc import Sequence
 
 import pytest
 
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.options import OptionError
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.prompts import llm_search_messages
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import SearchEntry
@@ -16,19 +17,13 @@ from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
 
-def test_agent_model_override_uses_presence_and_keeps_defaults() -> None:
-    default = AgentInvocation("agy", "configured")
-    implicit = prepare_search_agent_invocation(default, SearchEntry())
-    assert implicit is not default and implicit == default
-    assert implicit.diagnostic_model == "configured"
-    missing = prepare_search_agent_invocation(AgentInvocation("agy"), SearchEntry())
-    assert missing.model is None and not missing.model_supplied
-    equal = prepare_search_agent_invocation(default, SearchEntry(model="configured"))
-    assert equal.model == default.model and equal.model_supplied
-    assert equal.diagnostic_model == "-" and "configured" not in repr(equal)
-    other = prepare_search_agent_invocation(default, SearchEntry(model="other"))
-    assert other.model == "other" and other.model_supplied
-    assert default == AgentInvocation("agy", "configured")
+@pytest.mark.parametrize("model", ["configured", "other", None])
+def test_agent_search_cannot_inject_even_the_configured_model(model: str | None) -> None:
+    with pytest.raises(InputFailure, match="instance") as caught:
+        requests.parse_search_request(
+            {"question": "q", "providers": {"antigravity": [{"instance": "web", "model": model}]}}
+        )
+    assert caught.value.code is ErrorCode.BAD_REQUEST
 
 
 @pytest.mark.parametrize(
@@ -80,7 +75,7 @@ async def test_agent_model_context_is_local_through_cancelled_cleanup() -> None:
         agent_runners={"agy": runner},
     )
     default = AgentInvocation("agy", "configured")
-    private = prepare_search_agent_invocation(default, SearchEntry(model="configured"))
+    private = AgentInvocation("agy", "configured", model_supplied=True)
 
     async def run_private() -> None:
         with pytest.raises(asyncio.CancelledError):

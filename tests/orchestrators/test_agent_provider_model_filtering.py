@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import AgentInvocation, AgentTextRunner, ChatMessage
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
@@ -111,17 +112,13 @@ async def test_agent_selectors_fail_before_any_generation(
 
 
 @pytest.mark.parametrize("model", ["saved-harness-model", "M1", "m2", "absent"])
-async def test_agent_model_override_preserves_unpinned_default(tmp_path: Path, model: str) -> None:
-    search, calls = configured(tmp_path)
-    await search.search(
-        SearchRequest(question="q", providers={"a": (SearchEntry(model=model, interface="web"),)}),
-        request_id="11111111",
-    )
-    await search.search(
-        SearchRequest(question="q", providers={"a": (SearchEntry(interface="web"),)}),
-        request_id="22222222",
-    )
-    assert calls == [("a", model), ("a", None)]
+def test_agent_model_override_is_rejected(model: str) -> None:
+    with pytest.raises(InputFailure, match="instance") as caught:
+        requests.parse_search_request(
+            {"question": "q", "providers": {"antigravity": [{"model": model}]}}
+        )
+    assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert model not in caught.value.message
 
 
 async def test_agent_direct_input_validation_order_and_empty_config(tmp_path: Path) -> None:

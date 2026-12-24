@@ -47,6 +47,7 @@ from tests.doctor._support import environment_name, write_valid_config
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.controlled import ControlledProvider
+from tests.support.http import llm_text_response
 from tests.support.unified_quotas import QuotaClock, quota_runtime
 from tests.support.unified_search import (
     LATE_LAST,
@@ -132,35 +133,7 @@ def _wire_reply(request: httpx.Request, reply: str | None = None) -> httpx.Respo
             "safety": _ACCEPT,
             "focus_summary": "Focused summary",
         }[json.loads(request.content)["model"]]
-    block = {"type": "text", "text": reply}
-    payload: dict[str, object]
-    if path == "/v1/responses":
-        payload = {
-            "status": "completed",
-            "output": [
-                {
-                    "type": "message",
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": reply}],
-                }
-            ],
-        }
-    elif path == "/v1/messages":
-        payload = {
-            "type": "message",
-            "role": "assistant",
-            "stop_reason": "end_turn",
-            "content": [block],
-        }
-    else:
-        assert path == "/v1beta/interactions"
-        payload = {
-            "id": "private-interaction-id",
-            "status": "completed",
-            "steps": [{"type": "model_output", "content": [block]}],
-        }
-    return httpx.Response(200, json=payload)
+    return llm_text_response(request, reply)
 
 
 def _assert_wire(

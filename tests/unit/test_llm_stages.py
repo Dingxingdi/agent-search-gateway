@@ -21,7 +21,7 @@ def test_paper_search_prompt_uses_ordered_paper_fields() -> None:
     from agent_search_gateway.llm.prompts import llm_paper_search_messages
 
     system, user = llm_paper_search_messages("  USER_PAPER_PROMPT_SENTINEL  ")
-    assert user["content"] == "USER_PAPER_PROMPT_SENTINEL"
+    assert user["content"] == "  USER_PAPER_PROMPT_SENTINEL  "
     assert "## Result" not in system["content"]
     lines = system["content"].splitlines()[-16:]
     assert [line.partition(":")[0] for line in lines] == [

@@ -81,7 +81,7 @@ def llm_search_messages(prompt: str) -> tuple[ChatMessage, ...]:
                 "Do not use Markdown links or other result formats."
             ),
         },
-        TruncatableMessage("", prompt.strip()),
+        TruncatableMessage("", prompt),
     )
 
 
@@ -115,5 +115,5 @@ def llm_paper_search_messages(prompt: str) -> tuple[ChatMessage, ...]:
                 "License: "
             ),
         },
-        TruncatableMessage("", prompt.strip()),
+        TruncatableMessage("", prompt),
     )

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
 from ..contracts.execution import (
@@ -69,6 +69,86 @@ def _search_messages(prompt: str, interface: Literal["web", "academic"]) -> tupl
     return llm_search_messages(prompt)
 
 
+async def llm_search_markdown(
+    client: LLMClient,
+    invocation: LLMInvocation,
+    prompt: str,
+    interface: Literal["web", "academic"],
+    *,
+    logger: logging.Logger,
+    monotonic: Callable[[], float],
+) -> str:
+    started = monotonic()
+    fields = {
+        "provider": invocation.provider,
+        "stage": "llm_search",
+        "model": invocation.diagnostic_model,
+    }
+    log_event(
+        logger,
+        logging.DEBUG,
+        "llm_stage_started",
+        exc_info=False,
+        **fields,
+        input_chars=len(prompt),
+        focus_present=False,
+        focus_chars=0,
+    )
+    try:
+        output = await client.complete_text(invocation, _search_messages(prompt, interface))
+        if not isinstance(output, str):
+            raise ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "llm-search returned invalid text")
+        text = LLMStages._require_non_empty(output, "llm-search")
+    except asyncio.CancelledError:
+        log_event(
+            logger,
+            logging.DEBUG,
+            "llm_stage_cancelled",
+            exc_info=False,
+            **fields,
+            elapsed_ms=elapsed_ms(monotonic, started),
+        )
+        raise
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.DEBUG,
+            "llm_stage_failed",
+            **fields,
+            error_type=type(exc).__name__,
+            category="protocol" if isinstance(exc, ProtocolFailure) else "execution_failure",
+            elapsed_ms=elapsed_ms(monotonic, started),
+            exc_info=False,
+            **diagnostic_fields_from_failure(exc, private_options=invocation.private),
+        )
+        raise
+    log_event(
+        logger,
+        logging.DEBUG,
+        "llm_stage_completed",
+        exc_info=False,
+        **fields,
+        output_chars=len(text),
+        elapsed_ms=elapsed_ms(monotonic, started),
+    )
+    return text
+
+
+async def agent_search_markdown(
+    runner: AgentTextRunner,
+    invocation: AgentInvocation,
+    prompt: str,
+    interface: Literal["web", "academic"],
+) -> str:
+    with agent_model_context(supplied=invocation.model_supplied):
+        text = await runner(invocation.model, _search_messages(prompt, interface))
+    if not isinstance(text, str) or not text.strip():
+        raise ExecutionFailure(
+            ErrorCode.ALL_PROVIDERS_FAILED, "Agent returned empty text", reason="empty_response"
+        )
+    return text.strip()
+
+
 class LLMStages:
     def __init__(
         self,
@@ -131,14 +211,13 @@ class LLMStages:
         prompt: str,
         interface: Literal["web", "academic"] = "web",
     ) -> str:
-        return await self._run_text_stage(
+        return await llm_search_markdown(
+            self._client(invocation.provider),
             invocation,
-            "llm_search",
-            input_chars=len(prompt),
-            operation=lambda: self._client(invocation.provider).complete_text(
-                invocation,
-                _search_messages(prompt, interface),
-            ),
+            prompt,
+            interface,
+            logger=self._logger,
+            monotonic=self._monotonic,
         )
 
     async def agent_search_markdown(
@@ -147,11 +226,6 @@ class LLMStages:
         prompt: str,
         interface: Literal["web", "academic"] = "web",
     ) -> str:
-        return await self._agent_markdown(invocation, _search_messages(prompt, interface))
-
-    async def _agent_markdown(
-        self, invocation: AgentInvocation, messages: Sequence[ChatMessage]
-    ) -> str:
         runner = self._agent_runners.get(invocation.provider)
         if runner is None:
             raise ExecutionFailure(
@@ -159,102 +233,7 @@ class LLMStages:
                 "Agent provider is not initialized",
                 reason="execution_failure",
             )
-        with agent_model_context(supplied=invocation.model_supplied):
-            text = await runner(invocation.model, messages)
-        if not isinstance(text, str) or not text.strip():
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED, "Agent returned empty text", reason="empty_response"
-            )
-        return text.strip()
-
-    async def _run_text_stage(
-        self,
-        invocation: LLMInvocation,
-        stage: str,
-        *,
-        input_chars: int,
-        operation: Callable[[], Awaitable[str]],
-        focus_chars: int = 0,
-    ) -> str:
-        started = self._stage_started(
-            invocation,
-            stage,
-            input_chars=input_chars,
-            focus_chars=focus_chars,
-        )
-        try:
-            text = self._require_non_empty(await operation(), stage.replace("_", "-"))
-        except asyncio.CancelledError:
-            self._stage_cancelled(invocation, stage, started)
-            raise
-        except Exception as exc:
-            self._stage_failed(invocation, stage, started, exc)
-            raise
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "llm_stage_completed",
-            provider=invocation.provider,
-            stage=stage,
-            model=invocation.diagnostic_model,
-            output_chars=len(text),
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-        )
-        return text
-
-    def _stage_started(
-        self,
-        invocation: LLMInvocation,
-        stage: str,
-        *,
-        input_chars: int,
-        focus_chars: int = 0,
-    ) -> float:
-        started = self._monotonic()
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "llm_stage_started",
-            provider=invocation.provider,
-            stage=stage,
-            model=invocation.diagnostic_model,
-            input_chars=input_chars,
-            focus_present=focus_chars > 0,
-            focus_chars=focus_chars,
-        )
-        return started
-
-    def _stage_failed(
-        self,
-        invocation: LLMInvocation,
-        stage: str,
-        started: float,
-        exc: Exception,
-    ) -> None:
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "llm_stage_failed",
-            provider=invocation.provider,
-            stage=stage,
-            model=invocation.diagnostic_model,
-            error_type=type(exc).__name__,
-            category="protocol" if isinstance(exc, ProtocolFailure) else "execution_failure",
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-            exc_info=False,
-            **diagnostic_fields_from_failure(exc, private_options=invocation.private),
-        )
-
-    def _stage_cancelled(self, invocation: LLMInvocation, stage: str, started: float) -> None:
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "llm_stage_cancelled",
-            provider=invocation.provider,
-            stage=stage,
-            model=invocation.diagnostic_model,
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-        )
+        return await agent_search_markdown(runner, invocation, prompt, interface)
 
     def _client(self, provider: str) -> LLMClient:
         client = self._clients.get(provider)

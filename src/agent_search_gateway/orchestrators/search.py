@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Literal, TypeAlias
+from typing import TypeAlias, cast
 
 from ..academic.aggregator import PaperAggregator
 from ..contracts.execution import (
@@ -18,9 +18,8 @@ from ..contracts.execution import (
 )
 from ..contracts.options import PreparedOptions
 from ..contracts.results import KeywordSearchHit, PaperSearchHit, SearchRecord
-from ..errors import ErrorCode, ExecutionFailure, InputFailure, ParserFailure
+from ..errors import ErrorCode, ExecutionFailure, InputFailure
 from ..llm.stages import LLMStages
-from ..llm_search_parser import parse_search_markdown
 from ..models import SearchRequest
 from ..observability import elapsed_ms, log_event, search_invocation_context, target_url_for_log
 from ..observability.diagnostics import (
@@ -29,7 +28,7 @@ from ..observability.diagnostics import (
     safe_failure_reason,
 )
 from ..observability.request_ids import validate_request_id
-from ..paper_search_parser import parse_paper_markdown
+from ..search.execution import generate_records, search_failure_reason
 from ..search_result_urls import InvalidSearchResultRedirect, unwrap_search_result_url
 from ..storage.result_writer import ResultWriter
 from ..storage.url_store import URLStore
@@ -84,10 +83,6 @@ class _InvalidKeywordHit(TypeError):
     """A provider returned a hit outside the Web contract."""
 
 
-def _search_failure_reason(exc: BaseException) -> str:
-    return "invalid_markdown" if isinstance(exc, ParserFailure) else safe_failure_reason(exc)
-
-
 def _usable_keyword_body(text: str) -> str:
     """Keep the original body only if Fetch can send it to the LLM."""
     if not text.strip():
@@ -97,24 +92,6 @@ def _usable_keyword_body(text: str) -> str:
     except UnicodeEncodeError:
         return ""
     return text
-
-
-def _parse_text_batch(
-    call: LLMCall | AgentCall, markdown: str, kind: Literal["llm", "agent"]
-) -> WebBatch | PaperBatch:
-    if not isinstance(markdown, str):
-        raise ParserFailure("Search response must be text")
-    if call.key.interface == "academic":
-        papers = parse_paper_markdown(markdown, provider=call.key.provider, source_kind=kind)
-        return PaperBatch(call.key, call.ordinal, tuple(papers))
-
-    # Model URLs are normalized by the parser. Only API hits use redirect rules.
-    records = parse_search_markdown(markdown)
-    return WebBatch(
-        call.key,
-        call.ordinal,
-        tuple(_StagedKeyword(row.url, row.abstract, call.key.provider) for row in records),
-    )
 
 
 class SearchOrchestrator:
@@ -306,81 +283,33 @@ class SearchOrchestrator:
                 return WebBatch(call.key, call.ordinal, tuple(hits))
             return await self._run_text_pipeline(call)
         except ExecutionFailure as exc:
-            return CallFailure(call.key, call.ordinal, _search_failure_reason(exc))
+            return CallFailure(call.key, call.ordinal, search_failure_reason(exc))
 
     async def _run_text_pipeline(self, call: LLMCall | AgentCall) -> WebBatch | PaperBatch:
-        invocation = call.invocation
-        kind: Literal["llm", "agent"] = "llm" if isinstance(call, LLMCall) else "agent"
-        started = self._monotonic()
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "provider_started",
-            provider=invocation.provider,
-            stage=f"{kind}_search",
-            model=invocation.diagnostic_model,
-        )
-        try:
+        async def generate() -> str:
             if isinstance(call, LLMCall):
-                markdown = await self._stages.llm_search_markdown(
+                return await self._stages.llm_search_markdown(
                     call.invocation, call.question, call.key.interface
                 )
-            else:
-                markdown = await self._stages.agent_search_markdown(
-                    call.invocation, call.question, call.key.interface
-                )
-        except (asyncio.CancelledError, ExecutionFailure) as exc:
-            self._log_text_provider_failure(invocation, f"{kind}_search", started, exc)
-            raise
-        except Exception as exc:
-            self._log_text_provider_failure(invocation, f"{kind}_search", started, exc)
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                f"{'LLM' if kind == 'llm' else 'Agent'} search provider "
-                f"{invocation.provider} returned invalid data",
-            ) from exc
-        try:
-            batch = _parse_text_batch(call, markdown, kind)
-        except ParserFailure as exc:
-            self._log_text_provider_failure(invocation, f"{kind}_search", started, exc)
-            raise
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "provider_completed",
-            provider=invocation.provider,
-            stage=f"{kind}_search",
-            model=invocation.diagnostic_model,
-            output_chars=len(markdown),
-            results=len(batch.hits),
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-        )
-        return batch
+            return await self._stages.agent_search_markdown(
+                call.invocation, call.question, call.key.interface
+            )
 
-    def _log_text_provider_failure(
-        self,
-        invocation: LLMInvocation | AgentInvocation,
-        stage: str,
-        started: float,
-        exc: BaseException,
-    ) -> None:
-        private = (
-            invocation.private
-            if isinstance(invocation, LLMInvocation)
-            else invocation.model_supplied
+        records = await generate_records(
+            call.invocation,
+            call.key.interface,
+            generate,
+            logger=self._logger,
+            monotonic=self._monotonic,
         )
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "provider_failed",
-            provider=invocation.provider,
-            model=invocation.diagnostic_model,
-            stage=stage,
-            error_type=type(exc).__name__,
-            reason=_search_failure_reason(exc),
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-            exc_info=False,
-            **diagnostic_fields_from_failure(exc, private_options=private),
+        if call.key.interface == "academic":
+            return PaperBatch(call.key, call.ordinal, cast(tuple[PaperSearchHit, ...], records))
+        # Generated URLs are already normalized and do not use native redirect rules.
+        web = cast(tuple[SearchRecord, ...], records)
+        return WebBatch(
+            call.key,
+            call.ordinal,
+            tuple(_StagedKeyword(row.url, row.abstract, call.key.provider) for row in web),
         )
 
     async def _run_keyword_pipeline(

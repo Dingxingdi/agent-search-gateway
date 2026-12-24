@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import tomllib
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import aclosing
 from io import StringIO
 from pathlib import Path
 from time import monotonic
@@ -13,19 +15,113 @@ import pytest
 
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.config import load_toml, resolve_config
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage
+from agent_search_gateway.contracts.results import PaperSearchHit, SearchRecord
 from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.errors import InputFailure, ParserFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import Runtime, build_bindings
+from agent_search_gateway.search.execution import run_generated
+from agent_search_gateway.search.plan import AgentCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.acceptance import build_acceptance_runtime
 from tests.support.agent_cli import write_fake_cli
-from tests.support.agent_search import agent_orchestrator, web_markdown
+from tests.support.agent_search import VALID_BLOCK, agent_orchestrator, web_markdown
+from tests.support.http import recording_response_transport
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.unified_search import CALLS, PAPER, UNION, cli, frame, unified_gateway
+
+
+async def test_antigravity_uses_the_selected_search_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    evidence = tmp_path / "calls.jsonl"
+    command = write_fake_cli(
+        tmp_path,
+        f"""
+        with Path({str(evidence)!r}).open("a") as output:
+            print(json.dumps(sys.argv[1:]), file=output)
+        paper = "## Paper" in sys.argv[2]
+        if "wrong grammar" in sys.argv[2]:
+            paper = not paper
+        answer = {VALID_BLOCK!r} if paper else {web_markdown()!r}
+        print(json.dumps({{"status": "SUCCESS", "response": answer}}))
+        """,
+    )
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["antigravity"] = {
+        "command": str(command),
+        "instances": [
+            {"name": "web", "enabled": True, "interface": "academic", "model": "same"},
+            {"name": "academic", "enabled": True, "model": "same"},
+            {"name": "other", "enabled": True, "model": "same"},
+            {"name": "unpinned", "enabled": True},
+        ],
+    }
+    config = resolve_instances(data, builtin_definitions(), {"POST_KEY": "synthetic"})
+    transport, sent = recording_response_transport(500, b"")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as views:
+        skipped = prepare_plan(requests.SearchRequest(keywords=("K",)), views.search_view)
+        assert not skipped.calls
+        assert [item.key.instance for item in skipped.skipped] == [
+            "academic",
+            "other",
+            "unpinned",
+            "web",
+        ]
+        for body in ({}, {"model": "other"}, {"temperature": 0}):
+            entry = requests.SearchEntry("web", dict(body))
+            with pytest.raises(InputFailure, match="Invalid provider options"):
+                prepare_plan(
+                    requests.SearchRequest(keywords=("K",), providers={"antigravity": (entry,)}),
+                    views.search_view,
+                )
+        assert not evidence.exists()
+
+        def select(name: str, question: str) -> AgentCall:
+            request = requests.SearchRequest(
+                question=question, providers={"antigravity": (requests.SearchEntry(name),)}
+            )
+            (call,) = prepare_plan(request, views.search_view).require_calls()
+            assert isinstance(call, AgentCall) and call.key.instance == name
+            return call
+
+        for count, name in enumerate(("web", "academic"), 1):
+            with pytest.raises(ParserFailure):
+                await run_generated(select(name, "wrong grammar"))
+            assert len(evidence.read_text().splitlines()) == count
+
+        question = "  Which studies?  "
+        for count, name in enumerate(("web", "academic", "other", "unpinned"), 3):
+            (record,) = await run_generated(select(name, question))
+            calls = evidence.read_text().splitlines()
+            assert len(calls) == count
+            args = json.loads(calls[-1])
+            assert args[0] == "-p" and args[1].endswith("[USER]\n" + question)
+            assert args[6:] == ([] if name == "unpinned" else ["--model", "same"])
+            if name == "web":
+                assert "## Paper" in args[1] and "## Result" not in args[1]
+                assert isinstance(record, PaperSearchHit)
+                assert record.source == "agent:antigravity"
+            else:
+                assert "## Result" in args[1] and "## Paper" not in args[1]
+                assert record == SearchRecord(
+                    normalize_url("https://example.test/web"), "Agent result"
+                )
+    assert not sent
+
 
 _OPENALEX_ROW = {
     "type": "paper",

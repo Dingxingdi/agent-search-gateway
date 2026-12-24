@@ -654,7 +654,10 @@ async def test_collector_drains_once_and_preserves_original_exit(
     calls = list(_MODELS)
     if defect:
         # Fail in staging, outside the provider exception boundary.
-        monkeypatch.setattr(search, "parse_search_markdown", Mock(side_effect=RuntimeError("bug")))
+        monkeypatch.setattr(
+            "agent_search_gateway.search.execution.parse_search_markdown",
+            Mock(side_effect=RuntimeError("bug")),
+        )
     owner = asyncio.create_task(orchestrator._collect_calls(calls))
     async with asyncio.timeout(3):
         await running.wait()

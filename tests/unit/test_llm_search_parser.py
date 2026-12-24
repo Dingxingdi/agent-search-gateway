@@ -1,7 +1,7 @@
 import pytest
 
 from agent_search_gateway.errors import ParserFailure
-from agent_search_gateway.llm_search_parser import parse_search_markdown
+from agent_search_gateway.search.web_parser import parse_search_markdown
 
 
 def test_restricted_markdown_parser_accepts_only_result_blocks_and_drops_empty_abstracts() -> None:

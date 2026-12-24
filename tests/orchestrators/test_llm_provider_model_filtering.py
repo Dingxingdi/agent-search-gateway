@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
@@ -15,11 +16,18 @@ from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from tests.orchestrators.test_llm_invocation_selection import _invocations
 from tests.support.agent_search import SHARED_PAPER_ROW, shared_paper
 from tests.support.fakes import FakeAcademicSearchProvider, FakeLLMClient, FakeOAResolver
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
+
+
+def _invocations() -> tuple[LLMInvocation, ...]:
+    return (
+        LLMInvocation("openai_main", "gpt-5", {"temperature": 0.1}),
+        LLMInvocation("deepseek_main", "deepseek-v3"),
+        LLMInvocation("azure_main", "gpt-5"),
+    )
 
 
 class RecordingClient(FakeLLMClient):
@@ -187,16 +195,13 @@ async def test_llm_invalid_selection_never_starts_work(
 @pytest.mark.parametrize(
     "model", ["missing-model", "deepseek-v3", "global-model", "GPT-5", " gpt-5 "]
 )
-async def test_llm_model_override_never_expands_to_other_aliases(
-    tmp_path: Path, model: str
-) -> None:
-    search, clients, _ = _build(tmp_path)
-    request = parse_search_request(
-        {"question": "q", "providers": {"openai_main": [{"interface": "web", "model": model}]}}
-    )
-    await search.search(request, request_id="11111111")
-    assert [item.model for item, _ in clients["openai_main"].text_calls] == [model]
-    assert all(not client.text_calls for name, client in clients.items() if name != "openai_main")
+def test_llm_model_override_is_rejected(model: str) -> None:
+    with pytest.raises(InputFailure, match="instance") as caught:
+        requests.parse_search_request(
+            {"question": "q", "providers": {"openai_main": [{"instance": "web", "model": model}]}}
+        )
+    assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert model not in caught.value.message
 
 
 async def test_llm_empty_runtime_and_empty_prompt_priority(tmp_path: Path) -> None:

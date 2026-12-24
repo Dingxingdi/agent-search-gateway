@@ -1,27 +1,140 @@
 import asyncio
 import json
+import tomllib
 from collections.abc import Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.results import PaperSearchHit, SearchRecord
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure, ParserFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.observability.request_ids import bind_request_id
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import build_bindings
+from agent_search_gateway.search.execution import run_generated
+from agent_search_gateway.search.plan import LLMCall, prepare_plan
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.agent_search import VALID_BLOCK, web_markdown
+from tests.support.http import llm_text_response
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+
+
+@pytest.mark.parametrize(
+    "protocol,endpoint,path,owned",
+    [
+        ("openai", "chat_completions", "/v1/chat/completions", "messages"),
+        ("openai", "responses", "/v1/responses", "instructions"),
+        ("anthropic", "messages", "/v1/messages", "system"),
+        ("gemini", "interactions", "/v1beta/interactions", "system_instruction"),
+    ],
+)
+async def test_same_model_instances_use_their_own_prompt_and_parser(
+    protocol: str, endpoint: str, path: str, owned: str
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    local = data["providers"]["local"]
+    local.update(protocol=protocol, api_endpoint=endpoint)
+    local["credentials"] = [
+        {"api_url": f"https://member{i}.test", "api_key_env": f"KEY{i}"} for i in range(2)
+    ]
+    required = {"max_tokens": 256} if protocol == "anthropic" else {}
+    local["instances"][0]["extra_body"] = required
+    rows = [("web", "academic", 0.1), ("academic", "web", 0.2), ("alternate", "web", 0.3)]
+    for name, interface, temperature in rows:
+        local["instances"].append(
+            {
+                "name": name,
+                "interface": interface,
+                "enabled": True,
+                "model": "same",
+                "extra_body": {**required, "temperature": temperature},
+            }
+        )
+    config = resolve_config(data, builtin_definitions(), {"KEY0": "first", "KEY1": "second"})
+    sent: list[httpx.Request] = []
+    replies = [web_markdown(), VALID_BLOCK, VALID_BLOCK, web_markdown(), web_markdown()]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return llm_text_response(request, replies.pop(0))
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    question = "  Which studies?  "
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as views:
+        skipped = prepare_plan(requests.SearchRequest(keywords=("K",)), views.search_view)
+        assert not skipped.calls
+        assert [item.key.instance for item in skipped.skipped] == ["academic", "alternate", "web"]
+        for field in (owned, "model"):
+            bad = requests.SearchEntry(extra_body={field: "private"})
+            with pytest.raises(InputFailure, match="Invalid provider options"):
+                prepare_plan(
+                    requests.SearchRequest(keywords=("K",), providers={"local": (bad,)}),
+                    views.search_view,
+                )
+        assert not sent
+
+        def select(instance: str) -> LLMCall:
+            request = requests.parse_search_request(
+                {
+                    "question": question,
+                    "providers": {"local": [{"instance": instance, "extra_body": {"top_p": 0.8}}]},
+                }
+            )
+            (call,) = prepare_plan(request, views.search_view).require_calls()
+            assert isinstance(call, LLMCall) and call.key.instance == instance
+            return call
+
+        # A valid envelope with the opposite grammar must not rotate to another member.
+        for count, instance in enumerate(("web", "academic"), 1):
+            with pytest.raises(ParserFailure):
+                await run_generated(select(instance))
+            assert len(sent) == count
+        for count, (instance, interface, temperature) in enumerate(rows, 3):
+            (record,) = await run_generated(select(instance))
+            assert len(sent) == count and sent[-1].url.path == path
+            body = json.loads(sent[-1].content)
+            assert body["model"] == "same" and body["temperature"] == temperature
+            assert body["top_p"] == 0.8
+            if endpoint == "chat_completions":
+                system, user = body["messages"]
+                prompt = system["content"]
+                assert user == {"role": "user", "content": question}
+            else:
+                prompt = body[owned]
+                if endpoint == "messages":
+                    assert body["max_tokens"] == 256
+                    assert body["messages"] == [{"role": "user", "content": question}]
+                else:
+                    assert body["input"] == question
+            if interface == "academic":
+                assert "## Paper" in prompt and "## Result" not in prompt
+                assert isinstance(record, PaperSearchHit)
+                assert record.source == "llm:local" and record.url == "https://example.com/paper"
+            else:
+                assert "## Result" in prompt and "## Paper" not in prompt
+                assert record == SearchRecord(
+                    normalize_url("https://example.test/web"), "Agent result"
+                )
+    assert not replies
 
 
 class _SearchClient:
@@ -104,7 +217,7 @@ async def test_web_searches_share_first_abstract_after_direct_fetch(
     from tests.orchestrators.test_keyword_provider_filtering import _build as build_keyword
     from tests.orchestrators.test_url_fetch_flow import _build as build_fetch
     from tests.orchestrators.test_url_fetch_flow import _FlowClient
-    from tests.support.agent_search import RecordingRunner, agent_orchestrator, web_markdown
+    from tests.support.agent_search import RecordingRunner, agent_orchestrator
     from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
 
     url = normalize_url("https://example.org/shared")

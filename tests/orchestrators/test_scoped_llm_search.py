@@ -4,20 +4,25 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
+    AgentInvocation,
     ChatMessage,
     LLMClient,
     LLMInvocation,
     OAResolver,
 )
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.search.execution import run_generated
+from agent_search_gateway.search.plan import AgentCall, LLMCall
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
@@ -29,9 +34,49 @@ from tests.support.agent_search import (
 )
 from tests.support.fakes import FakeAcademicSearchProvider, FakeLLMClient, FakeOAResolver
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm
+from tests.support.logging import structured_test_logger
 
 WEB_BLOCK = "## Result\nURL: https://example.com/web\nAbstract: Web abstract"
 WEB_ROW = {"type": "web", "url": "https://example.com/web", "abstract": "Web abstract"}
+
+
+@pytest.mark.parametrize("kind", ["llm", "agent"])
+@pytest.mark.parametrize("response", ["   ", {"value": "PRIVATE"}, "## PRIVATE", None])
+async def test_generated_failure_is_local_and_omits_payloads(kind: str, response: object) -> None:
+    logger, stream = structured_test_logger("tests.search.generated.failure")
+    key = InstanceKey("local", "papers")
+    target = AsyncMock(return_value=response)
+    client = FakeLLMClient("local")
+    call: LLMCall | AgentCall
+    if kind == "llm":
+        invocation = LLMInvocation("local", "fixed", {"vendor": "PRIVATE"}, search_prepared=True)
+        call = LLMCall(key, "academic", 0, 1, client, invocation, "PRIVATE")
+    else:
+        call = AgentCall(key, "academic", 0, 1, target, AgentInvocation("local"), "PRIVATE")
+    with patch.object(client, "complete_text", target), pytest.raises(ExecutionFailure):
+        await run_generated(call, logger=logger)
+    target.assert_awaited_once()
+    assert target.await_args is not None
+    argument = target.await_args.args[0]
+    assert argument is (call.invocation if isinstance(call, LLMCall) else None)
+    logged = stream.getvalue()
+    assert logged.count("event=provider_failed") == 1
+    assert "event=provider_completed" not in logged and "PRIVATE" not in logged
+
+
+@pytest.mark.parametrize("kind", ["llm", "agent"])
+async def test_generated_cancellation_propagates_without_resending(kind: str) -> None:
+    key = InstanceKey("local", "general")
+    target = AsyncMock(side_effect=asyncio.CancelledError)
+    client = FakeLLMClient("local")
+    call: LLMCall | AgentCall
+    if kind == "llm":
+        call = LLMCall(key, "web", 0, 0, client, LLMInvocation("local", "fixed"), "query")
+    else:
+        call = AgentCall(key, "web", 0, 0, target, AgentInvocation("local"), "query")
+    with patch.object(client, "complete_text", target), pytest.raises(asyncio.CancelledError):
+        await run_generated(call)
+    target.assert_awaited_once()
 
 
 def make_orchestrator(

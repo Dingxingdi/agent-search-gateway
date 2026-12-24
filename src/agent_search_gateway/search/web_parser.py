@@ -1,8 +1,8 @@
 """Restricted Markdown parser for LLM search results."""
 
-from .contracts.results import SearchRecord
-from .errors import InputFailure, ParserFailure
-from .url_normalization import normalize_url
+from ..contracts.results import SearchRecord
+from ..errors import InputFailure, ParserFailure
+from ..url_normalization import normalize_url
 
 _RESULT_HEADING = "## Result"
 _URL_PREFIX = "URL:"
