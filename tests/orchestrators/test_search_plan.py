@@ -1,4 +1,6 @@
+import tomllib
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -7,8 +9,11 @@ import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.contracts.inputs import BoundSearch, SearchInputs
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
 from agent_search_gateway.credentials.pool import CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
@@ -27,11 +32,59 @@ from agent_search_gateway.providers.native.pooled import (
     PooledOAResolver,
     PooledWebProvider,
 )
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import Runtime, build_bindings
+from agent_search_gateway.search import selection
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.fakes import FakeKeywordSearchProvider, pooled_web
+from tests.support.http import recording_response_transport
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.search_input_cases import YOU_FREE
+
+
+async def test_explicit_instance_claims_provider_even_when_input_is_missing() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    credentials = [{"api_url": "https://search.test", "api_key_env": "SEARCH_KEY"}]
+    data["providers"]["linkup"] = {
+        "credentials": credentials,
+        "search": [
+            {"name": "fast", "enabled": True, "extra_body": {"depth": "fast"}},
+            {"name": "deep", "enabled": True, "extra_body": {"depth": "deep"}},
+        ],
+    }
+    data["providers"]["tavily"] = {
+        "credentials": credentials,
+        "search": [{"name": "general", "enabled": True}],
+    }
+    config = resolve_instances(
+        data, builtin_definitions(), {"POST_KEY": "model", "SEARCH_KEY": "synthetic"}
+    )
+    transport, sent = recording_response_transport(500, b"")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    request = requests.parse_search_request(
+        {"question": "Q", "providers": {"linkup": [{"instance": "fast"}]}, "include_others": True}
+    )
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        view = bindings.search_view
+        fast = InstanceKey("linkup", "fast")
+        deep = InstanceKey("linkup", "deep")
+        other = InstanceKey("tavily", "general")
+        inputs = SearchInputs(None, request.question)
+        for key in (fast, deep, other):
+            target = view[key].target
+            assert isinstance(target, PooledWebProvider)
+            assert (target.bind_search(inputs, None) is None) == (key == fast)
+
+        selected = selection.resolve_selection(request, view)
+        assert [(item.key, item.ordinal, item.position) for item in selected] == [
+            (fast, 0, 0),
+            (other, 0, 1),
+        ]
+    assert sent == []
 
 
 def test_explicit_valyu_web_claims_the_entire_name() -> None:

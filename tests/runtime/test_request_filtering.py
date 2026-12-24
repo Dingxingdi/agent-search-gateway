@@ -1,18 +1,227 @@
 import json
+from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import parse_search_request
 from agent_search_gateway.errors import ErrorCode, InputFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search_plan import SearchKey
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import Runtime, build_bindings
+from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.search.selection import resolve_selection
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.runtime.conftest import configured_capacity
 from tests.runtime.test_runtime_assembly import _config, _environment
+from tests.support.http import recording_response_transport
+
+
+def _instance_providers() -> dict[str, dict[str, object]]:
+    credentials = [{"api_url": "https://search.test", "api_key_env": "KEY"}]
+    return {
+        "tavily": {
+            "credentials": credentials,
+            "search": [
+                {"name": "fast", "enabled": True, "extra_body": {"search_depth": "basic"}},
+                {"name": "deep", "enabled": True, "extra_body": {"search_depth": "advanced"}},
+                {"name": "disabled", "enabled": False},
+            ],
+            "extract": [
+                {"name": "basic", "enabled": True},
+                {"name": "advanced", "enabled": True},
+            ],
+        },
+        "brave": {"web_search": [{"enabled": False}]},
+        "valyu": {
+            "credentials": credentials,
+            "search": [
+                {"name": "papers", "interface": "academic", "enabled": True},
+                {"name": "general", "enabled": True},
+            ],
+        },
+        "jina": {
+            "credentials": [{"api_url": "https://reader.test"}],
+            "reader": [{"enabled": True}],
+        },
+        "openai_main": {
+            "type": "llm",
+            "protocol": "openai",
+            "api_endpoint": "chat_completions",
+            "credentials": credentials,
+            "instances": [
+                {"name": "papers", "interface": "academic", "model": "same", "enabled": True},
+                {"name": "processor", "interface": "processing", "model": "same", "enabled": True},
+            ],
+        },
+        "antigravity": {"instances": [{"name": "general", "model": "same", "enabled": True}]},
+    }
+
+
+@asynccontextmanager
+async def _search_view(
+    providers: dict[str, dict[str, object]],
+) -> AsyncIterator[Mapping[InstanceKey, BoundInstance]]:
+    data = {
+        "providers": providers,
+        "fetch_llm": {"providers": [{"provider": "openai_main", "instance": "processor"}]},
+    }
+    config = resolve_instances(data, builtin_definitions(), {"KEY": "synthetic"})
+    transport, sent = recording_response_transport(500, b"")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        yield bindings.search_view
+    assert sent == []
+
+
+async def test_instance_selection_uses_configuration_order_and_search_only() -> None:
+    fields = {
+        "keywords": ["retrieval", "evaluation"],
+        "question": "有哪些公开的检索评测方法？",
+        "providers": {
+            "valyu": [{"instance": "papers"}],
+            "tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}],
+        },
+    }
+    fast = InstanceKey("tavily", "fast")
+    deep = InstanceKey("tavily", "deep")
+    general = InstanceKey("valyu", "general")
+    papers = InstanceKey("valyu", "papers")
+    llm = InstanceKey("openai_main", "papers")
+    agent = InstanceKey("antigravity", "general")
+    async with _search_view(_instance_providers()) as view:
+        assert tuple(view) == (fast, deep, papers, general, llm, agent)
+        for options, expected in [
+            (fields, [deep, papers]),
+            (dict(fields, include_others=False), [deep, papers]),
+            (dict(fields, include_others=True), [deep, papers, llm, agent]),
+            ({"question": "Q"}, [fast, deep, general, papers, llm, agent]),
+            ({"question": "Q", "include_others": False}, [fast, deep, general, papers, llm, agent]),
+        ]:
+            selected = resolve_selection(parse_search_request(options), view)
+            assert [(s.key, s.ordinal, s.position) for s in selected] == [
+                (key, 0, index) for index, key in enumerate(expected)
+            ]
+
+
+async def test_instance_selection_expands_each_entry_without_deduplication() -> None:
+    entries = [
+        {"instance": "papers"},
+        {},
+        {"instance": "general", "extra_body": {}},
+        {"instance": "papers", "extra_body": {"max_num_results": 3}},
+        {},
+    ]
+    request = parse_search_request({"question": "Q", "providers": {"valyu": entries}})
+    web = InstanceKey("valyu", "general")
+    paper = InstanceKey("valyu", "papers")
+    async with _search_view(_instance_providers()) as view:
+        selected = resolve_selection(request, view)
+    assert [(s.key, s.ordinal, s.position) for s in selected] == [
+        (paper, 0, 0),
+        (web, 1, 1),
+        (paper, 1, 2),
+        (web, 2, 3),
+        (paper, 3, 4),
+        (web, 4, 5),
+        (paper, 4, 6),
+    ]
+    assert request.providers is not None
+    assert all(s.entry == request.providers["valyu"][s.ordinal] for s in selected)
+    assert selected[3].entry.extra_body == {}
+
+
+async def test_instance_selection_preserves_endpoint_row_and_same_model_order() -> None:
+    providers = _instance_providers()
+    same_model = [
+        {"name": "z", "model": "same", "enabled": True},
+        {"name": "a", "model": "same", "enabled": True},
+    ]
+    providers["antigravity"]["instances"] = same_model
+    providers["openai_main"]["instances"] = [
+        *same_model,
+        {"name": "processor", "interface": "processing", "model": "same", "enabled": True},
+    ]
+    providers["zhihu"] = {
+        "credentials": providers["tavily"]["credentials"],
+        "global_search": [{"name": "z", "enabled": True}, {"name": "a", "enabled": True}],
+        "zhihu_search": [{"name": "first", "enabled": True}],
+    }
+    request = parse_search_request(
+        {
+            "keywords": ["K"],
+            "providers": {"zhihu": [{}], "antigravity": [{}], "openai_main": [{}]},
+        }
+    )
+    async with _search_view(providers) as view:
+        assert [s.key for s in resolve_selection(request, view)] == [
+            InstanceKey("openai_main", "z"),
+            InstanceKey("openai_main", "a"),
+            InstanceKey("antigravity", "z"),
+            InstanceKey("antigravity", "a"),
+            InstanceKey("zhihu", "z"),
+            InstanceKey("zhihu", "a"),
+            InstanceKey("zhihu", "first"),
+        ]
+        pinned = parse_search_request(
+            {
+                "question": "Q",
+                "providers": {
+                    "antigravity": [{"instance": "z"}],
+                    "openai_main": [{"instance": "a"}, {"instance": "a"}],
+                },
+            }
+        )
+        assert [(s.key, s.ordinal) for s in resolve_selection(pinned, view)] == [
+            (InstanceKey("openai_main", "a"), 0),
+            (InstanceKey("openai_main", "a"), 1),
+            (InstanceKey("antigravity", "z"), 0),
+        ]
+
+
+@pytest.mark.parametrize(
+    ("name", "entry"),
+    [
+        ("unknown", {}),
+        ("brave", {}),
+        ("jina", {}),
+        ("tavily", {"instance": "disabled"}),
+        ("tavily", {"instance": "basic"}),
+        ("tavily", {"instance": "papers"}),
+        ("tavily", {"instance": "FAST"}),
+        ("tavily", {"instance": " fast "}),
+        ("openai_main", {"instance": "processor"}),
+    ],
+)
+async def test_instance_selection_rejects_invalid_final_entry(
+    name: str, entry: dict[str, str]
+) -> None:
+    claimed = {"tavily": [{"instance": "deep"}]}
+    claimed.setdefault(name, []).append(entry)
+    request = parse_search_request({"question": "Q", "providers": claimed, "include_others": True})
+    async with _search_view(_instance_providers()) as view:
+        with pytest.raises(InputFailure) as error:
+            resolve_selection(request, view)
+    assert error.value.code is ErrorCode.BAD_REQUEST
+    assert error.value.message == "Search selector has no enabled match"
+
+
+def test_instance_selection_empty_view_distinguishes_default_and_explicit() -> None:
+    assert resolve_selection(parse_search_request({"question": "Q"}), {}) == ()
+    request = parse_search_request({"question": "Q", "providers": {"tavily": [{}]}})
+    with pytest.raises(InputFailure) as error:
+        resolve_selection(request, {})
+    assert error.value.code is ErrorCode.BAD_REQUEST
 
 
 @pytest.mark.parametrize("provider", ["tinyfish", "firecrawl"])
