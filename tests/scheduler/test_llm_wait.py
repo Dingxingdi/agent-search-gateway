@@ -26,7 +26,7 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.pooled import PooledLLMClient
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.scheduler.test_llm import pool, stage_result
 from tests.support.controlled import ManualClock

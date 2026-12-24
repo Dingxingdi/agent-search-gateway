@@ -25,7 +25,7 @@ from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.pooled import PooledLLMClient
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.scheduler.test_llm import client, execute_text, pool, stage_result
 from tests.scheduler.test_llm_wait import Candidate, running, scheduler, until

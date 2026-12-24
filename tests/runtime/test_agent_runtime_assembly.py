@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import tomllib
+from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -10,32 +12,169 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, ProviderQuotaManager
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
 from agent_search_gateway.contracts.execution import AgentInvocation
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import (
     OptionError,
     PreparedOptions,
     prepare_selected_options,
 )
 from agent_search_gateway.contracts.results import URLFetchCandidate
-from agent_search_gateway.credentials.rate_limit import RateGate, SelectionBudget
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    SelectionBudget,
+)
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.providers import generated_fetch
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
+from agent_search_gateway.providers.agent import antigravity_cli
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import Runtime, build_bindings
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity
 from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient, _environment
 from tests.runtime.test_unified_provider_pools import _providers
-from tests.support.agent_cli import write_fake_cli
+from tests.support.agent_cli import process_is_alive, wait_for_json, write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.controlled import ManualClock
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+
+def _agent_instances(command: Path, **settings: object) -> ResolvedConfig:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["antigravity"] = {
+        "command": str(command),
+        "max_concurrency": 1,
+        **settings,
+        "instances": [
+            {"name": "default", "enabled": True},
+            {"name": "pinned", "enabled": True, "model": "pin"},
+        ],
+    }
+    data["input_limits"] = {"agent_prompt_bytes": 4096}
+    return resolve_instances(data, builtin_definitions(), {"POST_KEY": "synthetic"})
+
+
+async def test_two_instances_share_a_single_antigravity_start_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "ready.json"
+    command = write_fake_cli(
+        tmp_path,
+        f"""
+        if "--model" not in sys.argv:
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            target = Path({str(ready)!r})
+            pending = target.with_suffix(".tmp")
+            pending.write_text(json.dumps({{"pid": os.getpid(), "child": child.pid}}))
+            pending.replace(target)
+            time.sleep(60)
+        print(json.dumps({{"status": "SUCCESS", "response": sys.argv[-1]}}))
+        """,
+    )
+    config = _agent_instances(command)
+    async with aclosing(
+        await build_bindings(config, http_client_factory=_CountingAsyncClient)
+    ) as bindings:
+        keys = tuple(InstanceKey("antigravity", name) for name in ("default", "pinned"))
+        assert tuple(bindings.search_view) == keys
+        first, second = bindings.search_view.values()
+        runner = first.target
+        assert isinstance(runner, AntigravityRunner) and runner is second.target
+        waiting = asyncio.Event()
+        wait_available = runner.wait_available
+
+        async def wait(budget: SelectionBudget) -> None:
+            waiting.set()
+            await wait_available(budget)
+
+        monkeypatch.setattr(runner, "wait_available", wait)
+        starts: list[tuple[str, ...]] = []
+        spawn = asyncio.create_subprocess_exec
+
+        async def observe(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+            if starts:
+                state = json.loads(ready.read_text())
+                assert not process_is_alive(state["pid"])
+                assert not process_is_alive(state["child"])
+            starts.append(args[7:])
+            return await spawn(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", observe)
+        async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+            running = group.create_task(runner(first.resolved.model, []))
+            await wait_for_json(ready)
+            queued = group.create_task(runner(second.resolved.model, []))
+            await waiting.wait()
+            assert starts == [()] and not queued.done()
+            running.cancel()
+        assert running.cancelled()
+        assert queued.result() == "pin"
+        assert starts == [(), ("--model", "pin")]
+
+
+@pytest.mark.parametrize("reason", ["spawn_failure", "timeout", "nonzero_exit"])
+async def test_agent_instances_recover_after_one_charged_start(
+    reason: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = ManualClock()
+
+    def rate(policy: ResolvedRatePolicy, **kwargs: object) -> RateGate:
+        return RateGate(policy, monotonic=clock.monotonic, sleep=clock.sleep)
+
+    monkeypatch.setattr("agent_search_gateway.providers.agent.runner.make_rate_gate", rate)
+    monkeypatch.setattr(antigravity_cli, "_HARD_TIMEOUT_MARGIN_SECONDS", 0)
+    command = write_fake_cli(
+        tmp_path,
+        f"""
+        if "--model" not in sys.argv:
+            print("429 Retry-After: 60", file=sys.stderr, flush=True)
+            if {reason!r} == "timeout":
+                time.sleep(30)
+            sys.exit(1)
+        print(json.dumps({{"status":"SUCCESS", "response":sys.argv[-1]}}))
+        """,
+    )
+    starts: list[float] = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def observe(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        starts.append(clock.now)
+        if reason == "spawn_failure" and len(starts) == 1:
+            raise FileNotFoundError
+        return await spawn(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe)
+    config = _agent_instances(command, timeout_seconds=1, min_interval_seconds=10)
+    async with (
+        asyncio.timeout(5),
+        aclosing(
+            await build_bindings(config, http_client_factory=_CountingAsyncClient)
+        ) as bindings,
+    ):
+        first, second = bindings.search_view.values()
+        runner = first.target
+        assert isinstance(runner, AntigravityRunner) and runner is second.target
+        with pytest.raises(ExecutionFailure) as unfit:
+            await runner(first.resolved.model, [{"role": "system", "content": "界" * 4096}])
+        assert unfit.value.reason == "input_budget_unfit" and not starts
+        with pytest.raises(ExecutionFailure) as failed:
+            await runner(first.resolved.model, [])
+        assert failed.value.reason == reason
+        assert await second.target.try_reserve() is None
+        await clock.advance_to(10)
+        assert await second.target(second.resolved.model, []) == "pin"
+        assert starts == [0, 10]
 
 
 def agent_config(command: str, *, model: str | None = None) -> dict[str, object]:

@@ -527,7 +527,7 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
     from agent_search_gateway.providers.http import HttpExecutor
     from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
     from agent_search_gateway.providers.llm.options import prepare_search_llm_invocation
-    from agent_search_gateway.providers.pooled import PooledLLMClient
+    from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 
     default = LLMInvocation("main", "m")
     model = 'new/中"'

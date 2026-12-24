@@ -7,10 +7,13 @@ from types import MappingProxyType
 import httpx
 
 from ..academic.cached_resolver import CachedOAResolver
+from ..config.connections import ResolvedProvider
 from ..config.declarations import ResolvedInstance
 from ..config.resolve import ResolvedConfig
 from ..contracts.instances import EndpointBinding, InstanceKey
 from ..contracts.options import prepare_options
+from ..providers.agent.runner import AntigravityRunner
+from ..providers.llm.pooled import PooledLLMClient
 from ..providers.native.pooled import PooledAcademicProvider, PooledOAResolver, PooledWebProvider
 from .resources import (
     HttpClientFactory,
@@ -25,7 +28,15 @@ from .resources import (
 @dataclass(frozen=True, slots=True)
 class BoundInstance:
     resolved: ResolvedInstance
-    target: PooledWebProvider | PooledAcademicProvider | CachedOAResolver
+    target: (
+        PooledWebProvider
+        | PooledAcademicProvider
+        | CachedOAResolver
+        | AntigravityRunner
+        | PooledLLMClient
+    )
+    protocol: str | None = None
+    api_endpoint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +51,13 @@ class RuntimeBindings:
         await self.resources.aclose()
 
 
-def _bind_native(shared: ProviderResources, item: ResolvedInstance) -> BoundInstance:
+def _bind_instance(
+    shared: ProviderResources, provider: ResolvedProvider, item: ResolvedInstance
+) -> BoundInstance:
+    """Keep invocation defaults on the instance and transport state on the provider."""
+    if isinstance(shared.target, (PooledLLMClient, AntigravityRunner)):
+        return BoundInstance(item, shared.target, provider.protocol, provider.api_endpoint)
+
     key = native_adapter_key(item)
     binding = item.binding
     assert isinstance(binding, EndpointBinding)
@@ -50,13 +67,13 @@ def _bind_native(shared: ProviderResources, item: ResolvedInstance) -> BoundInst
             if item.policy
             else None
         )
-        resolver = PooledOAResolver(shared.pool, adapter_key=key, effective_options=options)
+        resolver = PooledOAResolver(shared.target, adapter_key=key, effective_options=options)
         return BoundInstance(item, CachedOAResolver(resolver))
 
     operation = "fetch" if item.interface == "fetch" else "search"
     facade = PooledAcademicProvider if item.interface == "academic" else PooledWebProvider
     target = facade(
-        shared.pool,
+        shared.target,
         adapter_key=key,
         policies={operation: item.policy} if item.policy else {},
         extra_body={operation: item.defaults},
@@ -72,18 +89,19 @@ async def build_bindings(
 ) -> RuntimeBindings:
     """Own all transport state for one assembly, including a fresh quota index."""
     resources = RuntimeResources()
-    active = tuple(p for p in config.providers if p.active and p.kind == "native")
-    direct = _prepare_direct_ssl_context() if any(not p.use_proxy for p in active) else None
+    active = tuple(p for p in config.providers if p.active)
+    needs_tls = any(not p.use_proxy for p in active if p.kind != "agent")
+    direct = _prepare_direct_ssl_context() if needs_tls else None
     builder = HTTPPoolBuilder(resources, http_client_factory, direct, config.retry)
     async with resources.close_on_error():
         directory: dict[InstanceKey, BoundInstance] = {}
         resolver = None
         for provider in active:
-            shared = await ProviderResources.build(provider, builder)
+            shared = await ProviderResources.build(provider, builder, config.input_limits)
             for item in provider.instances:
                 if not item.enabled:
                     continue
-                bound = _bind_native(shared, item)
+                bound = _bind_instance(shared, provider, item)
                 directory[item.key] = bound
                 if isinstance(bound.target, CachedOAResolver):
                     resolver = bound.target

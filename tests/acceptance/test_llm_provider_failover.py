@@ -28,7 +28,7 @@ from agent_search_gateway.models import URLFetchRequest
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.observability.request_ids import current_request_id
 from agent_search_gateway.protocol import send_request
-from agent_search_gateway.providers.pooled import PooledLLMClient
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url

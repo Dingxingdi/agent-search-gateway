@@ -20,7 +20,6 @@ from ..contracts.execution import (
     NativeAdapters,
     OAResolver,
     OAResolverMember,
-    PreparedLLMClient,
     ReservableFetchProvider,
     ReservableLLMClient,
     WebAdapter,
@@ -28,7 +27,6 @@ from ..contracts.execution import (
 from ..contracts.instances import PUBLIC_INTERFACES
 from ..contracts.options import prepare_options
 from ..credentials.pool import CredentialPool
-from ..credentials.retry import RetryPolicy
 from ..errors import ConfigFailure, ErrorCode
 from ..llm.stages import LLMStages
 from ..models import ProviderInventory
@@ -46,13 +44,7 @@ from ..providers.academic.registry import (
 from ..providers.agent.runner import AntigravityRunner
 from ..providers.generated_fetch import AgentFetchProvider, LLMFetchProvider
 from ..providers.http import HttpExecutor
-from ..providers.llm.anthropic_messages import AnthropicMessagesClient
-from ..providers.llm.common import ProtocolLLMClient
-from ..providers.llm.gemini_interactions import GeminiInteractionsClient
-from ..providers.llm.openai_chat import OpenAIChatCompletionsClient
-from ..providers.llm.openai_responses import OpenAIResponsesClient
 from ..providers.native.pooled import PooledAcademicProvider, PooledOAResolver, PooledWebProvider
-from ..providers.pooled import PooledLLMClient
 from ..providers.registry import ProviderRegistry, WebProviderRegistration
 from ..scheduler.fetch import FetchScheduler
 from ..scheduler.llm import FetchLLMScheduler
@@ -64,6 +56,7 @@ from .resources import (
     HTTPPoolBuilder,
     RuntimeResources,
     _prepare_direct_ssl_context,
+    build_agent,
 )
 
 _RESERVED_WEB_ADAPTER_KWARGS = frozenset({"name", "http_executor", "secret"})
@@ -100,13 +93,6 @@ class _HTTPAssembly(HTTPPoolBuilder):
                     pool, _ = await self.build_pool("native", provider, factories.create)
                     factories.bind(provider, pool, views)
             return views
-
-    async def build_llm(
-        self, provider: ResolvedProvider, request_body_bytes: int
-    ) -> PooledLLMClient:
-        create = _llm_adapter(provider, self.retry, request_body_bytes)
-        pool, first = await self.build_pool("llm", provider, create)
-        return PooledLLMClient(pool, first.prepare_request)
 
 
 def _vendor_adapter(
@@ -152,39 +138,6 @@ def _web_adapter(
             **kwargs,
         ),
     )
-
-
-def _llm_adapter(
-    provider: ResolvedProvider, retry: RetryPolicy, request_body_bytes: int
-) -> Callable[[ResolvedCredential, HttpExecutor], PreparedLLMClient]:
-    factories: dict[tuple[str, str], type[ProtocolLLMClient]] = {
-        ("anthropic", "messages"): AnthropicMessagesClient,
-        ("gemini", "interactions"): GeminiInteractionsClient,
-        ("openai", "chat_completions"): OpenAIChatCompletionsClient,
-        ("openai", "responses"): OpenAIResponsesClient,
-    }
-    if provider.protocol is None or provider.api_endpoint is None:
-        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Missing LLM protocol or endpoint")
-    factory = factories.get((provider.protocol, provider.api_endpoint))
-    if factory is None:
-        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported LLM protocol and endpoint")
-
-    def create(credential: ResolvedCredential, executor: HttpExecutor) -> PreparedLLMClient:
-        api_url = credential.options.get("api_url")
-        if not isinstance(api_url, str) or credential.api_key is None:
-            raise ConfigFailure(
-                ErrorCode.CONFIG_ERROR, f"Invalid configuration for LLM provider {provider.name}"
-            )
-        return factory(
-            name=provider.name,
-            api_url=api_url,
-            secret=credential.api_key,
-            executor=executor,
-            request_body_bytes=request_body_bytes,
-            retry_policy=retry,
-        )
-
-    return create
 
 
 def _academic_adapter(
@@ -565,13 +518,11 @@ class Runtime:
             provider = item.agent
             if not item.active or provider is None:
                 continue
-            if provider.harness != "antigravity":
-                raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported Agent harness")
-            runners[provider.name] = AntigravityRunner(
+            runners[provider.name] = build_agent(
                 provider,
                 quotas.get_agent(provider.name),
-                request_timeout_seconds=config.retry.request_timeout_seconds,
-                prompt_max_bytes=config.input_limits.agent_prompt_bytes,
+                config.retry,
+                config.input_limits.agent_prompt_bytes,
             )
         return runners
 

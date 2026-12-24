@@ -26,7 +26,7 @@ from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
-from agent_search_gateway.providers.pooled import PooledLLMClient
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.logging import structured_test_logger
 from tests.support.response_decoding import wire_decode_counts

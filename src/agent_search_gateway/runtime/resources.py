@@ -1,4 +1,4 @@
-"""Runtime-local HTTP clients, credential pools and shared quota gates."""
+"""Runtime-local HTTP clients, Agent runners and shared quota gates."""
 
 import asyncio
 import logging
@@ -14,7 +14,8 @@ import httpx
 from ..concurrency import CapacityGate, join_cleanup, make_capacity_gate
 from ..config.connections import ResolvedProvider
 from ..config.declarations import ResolvedInstance
-from ..contracts.execution import NativeAdapters
+from ..config.loader import ResolvedInputLimits
+from ..contracts.execution import NativeAdapters, PreparedLLMClient
 from ..contracts.instances import AdapterKey, EndpointBinding, NativeAdapter, NativeInterface
 from ..credentials.pool import CredentialMember, CredentialPool
 from ..credentials.quota import QuotaRef
@@ -22,9 +23,16 @@ from ..credentials.rate_limit import RateGate, make_rate_gate
 from ..credentials.retry import RetryPolicy
 from ..errors import ConfigFailure, ErrorCode
 from ..observability import log_event
-from ..provider_config import ResolvedCredential
+from ..provider_config import AgentProviderConfig, ResolvedCredential
 from ..provider_config import ResolvedProvider as LegacyProvider
+from ..providers.agent.runner import AntigravityRunner
 from ..providers.http import HttpExecutor
+from ..providers.llm.anthropic_messages import AnthropicMessagesClient
+from ..providers.llm.common import ProtocolLLMClient
+from ..providers.llm.gemini_interactions import GeminiInteractionsClient
+from ..providers.llm.openai_chat import OpenAIChatCompletionsClient
+from ..providers.llm.openai_responses import OpenAIResponsesClient
+from ..providers.llm.pooled import PooledLLMClient
 
 HttpClientFactory = Callable[..., httpx.AsyncClient]
 
@@ -119,6 +127,22 @@ class RuntimeResources:
                 )
 
 
+def build_agent(
+    agent: AgentProviderConfig,
+    capacity: CapacityGate | None,
+    retry: RetryPolicy,
+    prompt_max_bytes: int,
+) -> AntigravityRunner:
+    if agent.harness != "antigravity":
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported Agent harness")
+    return AntigravityRunner(
+        agent,
+        capacity,
+        request_timeout_seconds=retry.request_timeout_seconds,
+        prompt_max_bytes=prompt_max_bytes,
+    )
+
+
 Adapter = TypeVar("Adapter")
 
 
@@ -195,6 +219,46 @@ class HTTPPoolBuilder:
         )
         return pool, members[0].adapter
 
+    async def build_llm(
+        self, provider: ResolvedProvider | LegacyProvider, request_body_bytes: int
+    ) -> PooledLLMClient:
+        create = _llm_adapter(provider, self.retry, request_body_bytes)
+        pool, first = await self.build_pool("llm", provider, create)
+        return PooledLLMClient(pool, first.prepare_request)
+
+
+def _llm_adapter(
+    provider: ResolvedProvider | LegacyProvider, retry: RetryPolicy, request_body_bytes: int
+) -> Callable[[ResolvedCredential, HttpExecutor], PreparedLLMClient]:
+    factories: dict[tuple[str, str], type[ProtocolLLMClient]] = {
+        ("anthropic", "messages"): AnthropicMessagesClient,
+        ("gemini", "interactions"): GeminiInteractionsClient,
+        ("openai", "chat_completions"): OpenAIChatCompletionsClient,
+        ("openai", "responses"): OpenAIResponsesClient,
+    }
+    if provider.protocol is None or provider.api_endpoint is None:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Missing LLM protocol or endpoint")
+    factory = factories.get((provider.protocol, provider.api_endpoint))
+    if factory is None:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported LLM protocol and endpoint")
+
+    def create(credential: ResolvedCredential, executor: HttpExecutor) -> PreparedLLMClient:
+        api_url = credential.options.get("api_url")
+        if not isinstance(api_url, str) or credential.api_key is None:
+            raise ConfigFailure(
+                ErrorCode.CONFIG_ERROR, f"Invalid configuration for LLM provider {provider.name}"
+            )
+        return factory(
+            name=provider.name,
+            api_url=api_url,
+            secret=credential.api_key,
+            executor=executor,
+            request_body_bytes=request_body_bytes,
+            retry_policy=retry,
+        )
+
+    return create
+
 
 def native_adapter_key(item: ResolvedInstance) -> AdapterKey:
     assert item.endpoint is not None and item.interface != "processing"
@@ -225,15 +289,31 @@ def _create_adapter(
 
 @dataclass(frozen=True, slots=True)
 class ProviderResources:
-    """One provider owns a single physical pool across all enabled endpoints."""
+    """Allocate one pool or process runner for all enabled instances of a provider."""
 
-    pool: CredentialPool[NativeAdapters]
-    transport_kinds: tuple[str, ...]
+    target: CredentialPool[NativeAdapters] | PooledLLMClient | AntigravityRunner
+    transport_kinds: tuple[str, ...] = ()
 
     @classmethod
     async def build(
-        cls, provider: ResolvedProvider, builder: HTTPPoolBuilder
+        cls, provider: ResolvedProvider, builder: HTTPPoolBuilder, limits: ResolvedInputLimits
     ) -> "ProviderResources":
+        if provider.kind == "llm":
+            return cls(await builder.build_llm(provider, limits.llm_request_body_bytes))
+        if provider.kind == "agent":
+            agent = provider.agent
+            assert agent is not None
+            capacity = (
+                CapacityGate(
+                    agent.max_concurrency,
+                    agent_name=agent.name,
+                    logger=logging.getLogger(__package__),
+                )
+                if agent.max_concurrency is not None
+                else None
+            )
+            return cls(build_agent(agent, capacity, builder.retry, limits.agent_prompt_bytes))
+
         bindings: dict[AdapterKey, EndpointBinding] = {}
         for item in provider.instances:
             if item.enabled:

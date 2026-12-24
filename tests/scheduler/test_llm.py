@@ -30,7 +30,7 @@ from agent_search_gateway.errors import (
 )
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.providers.pooled import PooledLLMClient
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.support.controlled import ControlledProvider
 

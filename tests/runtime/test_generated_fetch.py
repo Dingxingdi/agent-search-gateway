@@ -28,7 +28,7 @@ from agent_search_gateway.providers.llm.common import ProtocolLLMClient
 from agent_search_gateway.providers.llm.gemini_interactions import GeminiInteractionsClient
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
-from agent_search_gateway.providers.pooled import PooledLLMClient
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url

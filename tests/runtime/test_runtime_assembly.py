@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import tomllib
 from collections.abc import Callable
+from contextlib import aclosing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -11,9 +13,10 @@ import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
 from agent_search_gateway.contracts.inputs import SearchInputs
-from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.instances import InstanceKey, ProviderCapabilities
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.prompts import (
@@ -34,7 +37,8 @@ from agent_search_gateway.providers.defaults import (
     ZenRowsAdapter,
     build_default_registry,
 )
-from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.jina.reader import JinaReaderAdapter
 from agent_search_gateway.providers.native.parallel.search import ParallelSearch
 from agent_search_gateway.providers.native.pooled import (
@@ -42,11 +46,11 @@ from agent_search_gateway.providers.native.pooled import (
     PooledOAResolver,
     PooledWebProvider,
 )
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
-from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.runtime import Runtime, build_bindings
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
@@ -54,6 +58,7 @@ from tests.support.academic_diagnostics import event_fields
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.alphaxiv import read_call, tool_response
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.logging import structured_test_logger
 from tests.support.provider_option_cases import CASES, PARALLEL_EXAMPLE_FETCH
 from tests.support.unified_quotas import QuotaClock, QuotaTraffic, quota_runtime
@@ -71,6 +76,100 @@ class _CountingAsyncClient(httpx.AsyncClient):
     async def aclose(self) -> None:
         self.close_calls += 1
         await super().aclose()
+
+
+@pytest.mark.parametrize(
+    "protocol,endpoint,path",
+    [
+        ("openai", "chat_completions", "/v1/chat/completions"),
+        ("openai", "responses", "/v1/responses"),
+        ("anthropic", "messages", "/v1/messages"),
+        ("gemini", "interactions", "/v1beta/interactions"),
+    ],
+)
+async def test_processing_only_binds_protocol_without_probing(
+    protocol: str, endpoint: str, path: str
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    local = data["providers"]["local"]
+    local.update(protocol=protocol, api_endpoint=endpoint)
+    if protocol == "anthropic":
+        local["instances"][0]["extra_body"] = {"max_tokens": 64}
+    config = resolve_instances(data, builtin_definitions(), {"POST_KEY": "synthetic"})
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(401)
+
+    async with aclosing(
+        await build_bindings(config, http_client_factory=partial(_CountingAsyncClient, respond))
+    ) as views:
+        key = InstanceKey("local", "A")
+        assert tuple(views.directory) == (key,)
+        assert not views.search_view and not views.fetch_view and not requests
+        bound = views.directory[key]
+        assert (bound.protocol, bound.api_endpoint) == (protocol, endpoint)
+        assert isinstance(bound.target, PooledLLMClient)
+        invocation = bound.resolved.invocation
+        assert isinstance(invocation, LLMInvocation)
+        with pytest.raises(HttpStatusFailure) as error:
+            await bound.target.complete_text(invocation, [{"role": "user", "content": "q"}])
+        assert error.value.code == ErrorCode.ALL_PROVIDERS_FAILED and error.value.status_code == 401
+        assert [request.url.path for request in requests] == [path]
+
+
+async def test_llm_instances_share_members_across_search_fetch_and_processing() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    local = data["providers"]["local"]
+    local["api_endpoint"] = "chat_completions"
+    local["credentials"] = [
+        {"api_url": f"https://member{i}.test", "api_key_env": f"KEY{i}"} for i in range(2)
+    ]
+    local["instances"].extend(
+        [
+            {"name": "cold", "enabled": True, "model": "same", "extra_body": {"temperature": 0}},
+            {"name": "warm", "enabled": True, "model": "same", "extra_body": {"temperature": 1}},
+            {"interface": "fetch", "enabled": True, "model": "reader"},
+            {"name": "off", "enabled": False},
+        ]
+    )
+    data["input_limits"] = {"llm_request_body_bytes": 4096}
+    config = resolve_instances(data, builtin_definitions(), {"KEY0": "first", "KEY1": "second"})
+    clients: list[_CountingAsyncClient] = []
+    sends: list[tuple[str, str, int | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert len(request.content) <= 4096
+        body = json.loads(request.content)
+        sends.append((request.url.host, body["model"], body.get("temperature")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    def factory(**kwargs: object) -> _CountingAsyncClient:
+        clients.append(_CountingAsyncClient(respond))
+        return clients[-1]
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as views:
+        keys = tuple(InstanceKey("local", name) for name in ("A", "cold", "warm", "fetch"))
+        assert tuple(views.directory) == keys
+        assert tuple(views.search_view) == keys[1:3] and tuple(views.fetch_view) == keys[3:]
+        assert len(clients) == 2 and not sends
+        client = views.directory[keys[0]].target
+        assert isinstance(client, PooledLLMClient)
+        for key in (keys[1], keys[2], keys[3], keys[0]):
+            bound = views.directory[key]
+            assert bound.target is client
+            invocation = bound.resolved.invocation
+            assert isinstance(invocation, LLMInvocation)
+            assert invocation is not bound.resolved.invocation
+            assert await client.complete_text(invocation, judge_messages("界" * 4096)) == "ok"
+    assert sends == [
+        ("member0.test", "same", 0),
+        ("member1.test", "same", 1),
+        ("member0.test", "reader", None),
+        ("member1.test", "same", None),
+    ]
+    assert [client.close_calls for client in clients] == [1, 1]
 
 
 def _config(web: dict[str, object] | None = None) -> dict[str, object]:

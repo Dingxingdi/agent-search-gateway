@@ -7,12 +7,12 @@ import pytest
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.credentials.pool import CredentialMember
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.pooled import (
     PooledAcademicProvider,
     PooledOAResolver,
     PooledWebProvider,
 )
-from agent_search_gateway.providers.pooled import PooledLLMClient
 
 
 @pytest.fixture(autouse=True)

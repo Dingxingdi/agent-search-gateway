@@ -3,10 +3,10 @@
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 
-from ..contracts.execution import ChatMessage, FetchReservation, LLMInvocation, PreparedLLMClient
-from ..credentials.pool import CredentialPool, CredentialReservation
-from ..credentials.rate_limit import SelectionBudget
-from ..input_limits import PreparedInput
+from ...contracts.execution import ChatMessage, FetchReservation, LLMInvocation, PreparedLLMClient
+from ...credentials.pool import CredentialPool, CredentialReservation
+from ...credentials.rate_limit import SelectionBudget
+from ...input_limits import PreparedInput
 
 
 class PooledLLMClient:

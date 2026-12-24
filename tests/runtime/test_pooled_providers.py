@@ -66,13 +66,13 @@ from agent_search_gateway.providers.llm.options import (
     prepare_llm_invocation,
     prepare_search_llm_invocation,
 )
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.langsearch.web_search import LangSearchAdapter
 from agent_search_gateway.providers.native.pooled import (
     PooledAcademicProvider,
     PooledOAResolver,
     PooledWebProvider,
 )
-from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.storage.paths import RuntimePaths
