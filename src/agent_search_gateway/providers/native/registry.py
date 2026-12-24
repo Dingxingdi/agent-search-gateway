@@ -5,14 +5,20 @@ from types import MappingProxyType
 
 from ...contracts.instances import ProviderDefinition
 from .alphaxiv import DEFINITION as ALPHAXIV
+from .anysearch import DEFINITION as ANYSEARCH
 from .apify import DEFINITION as APIFY
 from .arxiv import DEFINITION as ARXIV
 from .baiduqianfan import DEFINITION as BAIDUQIANFAN
+from .brave import DEFINITION as BRAVE
 from .brightdata import DEFINITION as BRIGHTDATA
 from .core import DEFINITION as CORE
 from .crossref import DEFINITION as CROSSREF
 from .dblp import DEFINITION as DBLP
+from .decodo import DEFINITION as DECODO
 from .deepseek import DEFINITION as DEEPSEEK
+from .epochal import DEFINITION as EPOCHAL
+from .exa import DEFINITION as EXA
+from .firecrawl import DEFINITION as FIRECRAWL
 from .linkup import DEFINITION as LINKUP
 from .openalex import DEFINITION as OPENALEX
 from .parallel import DEFINITION as PARALLEL
@@ -59,4 +65,10 @@ def builtin_definitions() -> Mapping[str, ProviderDefinition]:
         CROSSREF,
         CORE,
         UNPAYWALL,
+        FIRECRAWL,
+        EXA,
+        ANYSEARCH,
+        BRAVE,
+        EPOCHAL,
+        DECODO,
     )

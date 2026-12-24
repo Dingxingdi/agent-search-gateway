@@ -23,12 +23,11 @@ from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import FirecrawlAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
 from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
-from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths

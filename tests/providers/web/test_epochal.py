@@ -23,8 +23,10 @@ from agent_search_gateway.credentials.rate_limit import (
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
+from agent_search_gateway.providers.defaults import EpochalAdapter
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.epochal import EpochalAdapter
+from agent_search_gateway.providers.native.epochal.fetch import EpochalFetch
+from agent_search_gateway.providers.native.epochal.search import EpochalSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 
@@ -259,9 +261,7 @@ async def test_fetch_preserves_markdown_and_only_sends_supplied_limits(
 def test_limits_validate_configuration_and_overrides_independently(
     field: str, maximum: int
 ) -> None:
-    policy = (
-        EpochalAdapter.fetch_policy if field == "max_characters" else EpochalAdapter.search_policy
-    )
+    policy = EpochalFetch.fetch_policy if field == "max_characters" else EpochalSearch.search_policy
     for value in (0, maximum + 1, 1.0, "1", True, False, None):
         with pytest.raises(OptionError):
             prepare_options(policy, {field: value}, {field: 1})
@@ -271,7 +271,7 @@ def test_limits_validate_configuration_and_overrides_independently(
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 def test_gateway_controls_are_protected_even_when_false(operation: str) -> None:
-    policy = EpochalAdapter.fetch_policy if operation == "fetch" else EpochalAdapter.search_policy
+    policy = EpochalFetch.fetch_policy if operation == "fetch" else EpochalSearch.search_policy
     for key in (
         "query",
         "keywords",
@@ -400,7 +400,7 @@ async def test_retries_consume_permits_before_credential_fallback(
                 monotonic=clock.monotonic,
                 sleep=sleep,
             )
-            adapter = EpochalAdapter(
+            adapter = EpochalFetch(
                 name="epochal",
                 api_url="https://epochal.test",
                 secret=SecretValue(key),
@@ -461,7 +461,7 @@ async def test_interrupted_attempt_releases_capacity_and_recovers(phase: str) ->
         asyncio.timeout(3),
         httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
     ):
-        adapter = EpochalAdapter(
+        adapter = EpochalSearch(
             name="epochal",
             api_url="https://epochal.test",
             secret=SecretValue("PRIVATE_AUTH"),
@@ -476,7 +476,7 @@ async def test_interrupted_attempt_releases_capacity_and_recovers(phase: str) ->
         )
         pool = CredentialPool("web", "epochal", [CredentialMember(adapter, capacity, gate)])
 
-        async def search(member: EpochalAdapter) -> list[KeywordSearchHit]:
+        async def search(member: EpochalSearch) -> list[KeywordSearchHit]:
             if phase in ("permit", "timeout"):
                 # Simulate contention after selection but before the first physical request.
                 await gate.permit(timeout_seconds=0)
@@ -505,7 +505,7 @@ async def test_diagnostic_extraction_cannot_replace_results_or_swallow_cancellat
     stage: str,
 ) -> None:
     diagnostic = "_search_diagnostics" if stage == "search" else "fetch_response_diagnostics"
-    path = f"agent_search_gateway.providers.web.epochal.{diagnostic}"
+    path = f"agent_search_gateway.providers.native.epochal.{stage}.{diagnostic}"
     async with _record({"results": [], "status": "success", "content": "page"}) as (
         adapter,
         requests,

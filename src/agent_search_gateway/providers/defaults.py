@@ -6,11 +6,21 @@ from ..contracts.inputs import prefer_terms
 from ..contracts.instances import ProviderCapabilities
 from .http import validate_https_config
 from .native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
+from .native.anysearch.search import AnySearchAdapter
 from .native.apify.web_fetch import ApifyWebFetch
 from .native.apify.web_search import ApifyWebSearch
+from .native.brave.web_search import BraveWebSearch
 from .native.brightdata.request import BrightDataFetch, BrightDataSearch
+from .native.decodo.scrape import DecodoScrape
+from .native.decodo.search import DecodoSearch
 from .native.deepseek.fetch import DeepSeekFetch
 from .native.deepseek.search import DeepSeekSearch
+from .native.epochal.fetch import EpochalFetch
+from .native.epochal.search import EpochalSearch
+from .native.exa.contents import ExaContents
+from .native.exa.search import ExaSearch
+from .native.firecrawl.scrape import FirecrawlScrape
+from .native.firecrawl.search import FirecrawlSearch
 from .native.linkup.fetch import LinkupFetch
 from .native.linkup.search import LinkupSearch
 from .native.linkup.search import bind_search as bind_linkup
@@ -28,15 +38,9 @@ from .native.youcom.contents import YouComContents
 from .native.youcom.search import YouComSearch
 from .native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from .registry import ProviderRegistry, WebProviderRegistration
-from .web.anysearch import AnySearchAdapter
 from .web.baiduqianfan import BaiduQianfanAdapter
-from .web.brave import BraveAdapter
 from .web.context_dev import ContextDevAdapter
-from .web.decodo import DecodoAdapter
 from .web.doubao import DoubaoAdapter
-from .web.epochal import EpochalAdapter
-from .web.exa import ExaAdapter
-from .web.firecrawl import FirecrawlAdapter
 from .web.jina import JinaReaderAdapter
 from .web.keenable import KeenableAdapter
 from .web.langsearch import LangSearchAdapter
@@ -50,6 +54,22 @@ from .web.scrapingdog import ScrapingDogAdapter
 from .web.serpapi import SerpApiAdapter
 from .web.yuanbao import YuanbaoAdapter
 from .web.zhihu import ZhihuAdapter
+
+
+class FirecrawlAdapter(FirecrawlSearch, FirecrawlScrape):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class ExaAdapter(ExaSearch, ExaContents):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class EpochalAdapter(EpochalSearch, EpochalFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class DecodoAdapter(DecodoSearch, DecodoScrape):
+    """Combined factory for the legacy web registry until the instance cutover."""
 
 
 class YouComAdapter(YouComSearch, YouComContents):
@@ -147,10 +167,10 @@ def build_default_registry() -> ProviderRegistry:
         WebProviderRegistration(
             "brave",
             ProviderCapabilities(search=True, fetch=False),
-            BraveAdapter,
+            BraveWebSearch,
             frozenset({"api_url"}),
             required_config_keys=frozenset({"api_url"}),
-            operation_policies={"search": BraveAdapter.search_policy},
+            operation_policies={"search": BraveWebSearch.search_policy},
         ),
         WebProviderRegistration(
             "anysearch",

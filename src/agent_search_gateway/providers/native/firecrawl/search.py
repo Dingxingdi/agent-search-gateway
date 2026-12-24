@@ -1,32 +1,31 @@
-"""Brave web search adapter."""
+"""Firecrawl search."""
 
 import logging
 from collections.abc import Mapping
 
-from ...contracts.options import (
+from ....contracts.options import (
+    NativeOptions,
     OperationPolicy,
+    OptionError,
     PreparedOptions,
     compose_parameters,
     prepare_options,
-    validate_encoded_query,
 )
-from ...contracts.results import KeywordSearchHit
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...observability.diagnostics import CandidateCounts
-from ..native.web_common import (
+from ....contracts.results import KeywordSearchHit
+from ....errors import ExecutionFailure
+from ....observability import log_event
+from ....observability.diagnostics import CandidateCounts
+from ...response import ResponseContext
+from ..web_common import (
     OUT_OF_BAND_ACTIONS,
-    JsonRequester,
     candidate_rejection_reason,
-    endpoint,
     non_empty_string,
     optional_string,
-    parser_diagnostics,
-    query_url,
     require_list,
     require_object,
+    selected_error_fields,
 )
-from ..response import ResponseContext
+from .common import FirecrawlClient, v2_endpoint
 
 
 def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
@@ -36,82 +35,65 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
         return {"category": "decode", "semantic_result": "unknown"}
     if not isinstance(payload, dict):
         return {"category": "invalid_envelope", "semantic_result": "unknown"}
-    web = payload.get("web")
-    if web is None:
-        return {"category": "unknown", "semantic_result": "unknown", "response_kind": "object"}
-    if not isinstance(web, dict) or (
-        web.get("results") is not None and not isinstance(web["results"], list)
-    ):
+    if payload.get("success") is not True:
         return {
-            "category": "invalid_envelope",
-            "semantic_result": "unknown",
+            "category": "provider_response",
+            "semantic_result": "error",
             "response_kind": "object",
+            **selected_error_fields(payload.get("error")),
         }
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("web"), list):
+        return {"category": "invalid_envelope", "semantic_result": "unknown"}
     return {"semantic_result": "success", "response_kind": "object"}
 
 
-class BraveAdapter:
+def _validate_search(fields: NativeOptions) -> None:
+    if "limit" in fields:
+        limit = fields["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise OptionError("limit must be an integer from 1 to 100")
+    if "highlights" in fields and not isinstance(fields["highlights"], bool):
+        raise OptionError("highlights must be boolean")
+
+
+class FirecrawlSearch(FirecrawlClient):
     search_policy = OperationPolicy(
         protected=(
-            ("q",),
             ("query",),
             ("queries",),
-            ("result_filter",),
-            ("format",),
-            ("output",),
+            ("sources",),
+            ("scrapeOptions",),
+            ("scrape_options",),
+            ("scrape",),
+            ("fetchPageContent",),
+            ("formats",),
+            ("parsers",),
             *OUT_OF_BAND_ACTIONS,
         ),
-        query_paths=((),),
+        validate=_validate_search,
+        removed_config_keys={"search_limit": "limit", "search_highlights": "highlights"},
     )
-
-    def __init__(
-        self,
-        *,
-        name: str,
-        api_url: str,
-        secret: SecretValue,
-        http_executor: JsonRequester,
-    ) -> None:
-        self.name = name
-        self._api_url = api_url
-        self._secret = secret
-        self._http = http_executor
-
-    def _search_url(self, query: str, options: PreparedOptions) -> str:
-        base = endpoint(self._api_url, "/res/v1/web/search")
-        parameters = compose_parameters({"q": query}, options.values)
-        return query_url(base, parameters)
-
-    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
-        validate_encoded_query(self._search_url(target, options))
 
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
         options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
-            "GET",
-            self._search_url(query, options),
+            "POST",
+            v2_endpoint(self._api_url, "search"),
             stage="search",
-            private_options=options.private,
             response_diagnostics=_search_response_diagnostics,
-            headers={"X-Subscription-Token": self._secret.reveal()},
+            headers=self._headers,
+            json_body=compose_parameters({"query": query, "sources": ["web"]}, options.values),
+            private_options=options.private,
         )
-        with parser_diagnostics(private_options=options.private):
-            return self._parse_search(payload)
-
-    def _parse_search(self, payload: object) -> list[KeywordSearchHit]:
-        root = require_object(payload, self.name, "search", "response")
-        web_value = root.get("web")
-        results: list[object] = []
-        if web_value is not None:
-            web = require_object(web_value, self.name, "search", "web")
-            results_value = web.get("results")
-            if results_value is not None:
-                results = require_list(results_value, self.name, "search", "web.results")
-        counts = CandidateCounts(len(results))
+        root = self._successful_root(payload, "search", private=options.private)
+        data = require_object(root.get("data"), self.name, "search", "data")
+        web = require_list(data.get("web"), self.name, "search", "data.web")
+        counts = CandidateCounts(len(web))
         hits: list[KeywordSearchHit] = []
-        for item in results:
+        for item in web:
             try:
                 result = require_object(item, self.name, "search", "result")
                 url = non_empty_string(result.get("url"), self.name, "search", "result.url")
@@ -127,6 +109,8 @@ class BraveAdapter:
                             "search",
                             "result.description",
                         ),
+                        raw_content="",
+                        content="",
                     )
                 )
             except ExecutionFailure:

@@ -6,7 +6,9 @@ import pytest
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.web.exa import ExaAdapter
+from agent_search_gateway.providers.defaults import ExaAdapter
+from agent_search_gateway.providers.native.exa.contents import ExaContents
+from agent_search_gateway.providers.native.exa.search import ExaSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 
@@ -35,7 +37,7 @@ async def test_exa_search_requests_highlights_without_full_text(
     executor = RecordingJsonExecutor(
         [{"results": [{"url": "https://example.com/exa", "title": "Exa result", **summary_fields}]}]
     )
-    adapter = ExaAdapter(
+    adapter = ExaSearch(
         name="exa",
         api_url="https://exa.example.test",
         secret=SecretValue("x"),
@@ -83,7 +85,7 @@ async def test_exa_adapter_maps_search_and_contents_without_deprecated_fields() 
         assert deprecated not in str(search_request.json_body)
         assert deprecated not in str(fetch_request.json_body)
 
-    bad = ExaAdapter(
+    bad = ExaContents(
         name="exa",
         api_url="https://exa.example.test",
         secret=SecretValue("x"),
@@ -132,7 +134,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = ExaAdapter(
+        adapter = ExaContents(
             name="exa",
             api_url="https://exa.example.test",
             secret=SecretValue("PRIVATE_AUTH"),

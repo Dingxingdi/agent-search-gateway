@@ -9,7 +9,7 @@ from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.brave import BraveAdapter
+from agent_search_gateway.providers.native.brave.web_search import BraveWebSearch
 from tests.support.http import RecordingJsonExecutor
 
 _FIXTURE = Path(__file__).parents[2] / "fixtures/providers/brave/search.json"
@@ -17,7 +17,7 @@ _FIXTURE = Path(__file__).parents[2] / "fixtures/providers/brave/search.json"
 
 async def test_brave_adapter_maps_web_results_as_search_only_provider() -> None:
     executor = RecordingJsonExecutor([json.loads(_FIXTURE.read_text(encoding="utf-8"))])
-    adapter = BraveAdapter(
+    adapter = BraveWebSearch(
         name="brave",
         api_url="https://brave.example.test/",
         secret=SecretValue("x"),
@@ -33,7 +33,7 @@ async def test_brave_adapter_maps_web_results_as_search_only_provider() -> None:
     assert request.json_body is None
     assert not hasattr(adapter, "fetch")
 
-    empty = BraveAdapter(
+    empty = BraveWebSearch(
         name="brave",
         api_url="https://brave.example.test",
         secret=SecretValue("x"),
@@ -41,7 +41,7 @@ async def test_brave_adapter_maps_web_results_as_search_only_provider() -> None:
     )
     assert await empty.search("query") == []
 
-    malformed = BraveAdapter(
+    malformed = BraveWebSearch(
         name="brave",
         api_url="https://brave.example.test",
         secret=SecretValue("x"),
@@ -63,7 +63,7 @@ async def test_brave_empty_branches_report_zero_candidates_without_invented_erro
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = BraveAdapter(
+        adapter = BraveWebSearch(
             name="brave",
             api_url="https://brave.example.test",
             secret=SecretValue("x"),

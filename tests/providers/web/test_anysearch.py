@@ -9,7 +9,7 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
+from agent_search_gateway.providers.native.anysearch.search import AnySearchAdapter
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 

@@ -10,9 +10,8 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.defaults import ZenRowsAdapter
+from agent_search_gateway.providers.defaults import DecodoAdapter, ZenRowsAdapter
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
-from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 

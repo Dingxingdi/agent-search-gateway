@@ -3,16 +3,17 @@
 import logging
 from collections.abc import Mapping
 
-from ...contracts.options import (
+from ....contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import KeywordSearchHit
-from ...observability import SecretValue
-from ...observability.diagnostics import best_effort_diagnostics
-from ..native.web_common import (
+from ....contracts.results import KeywordSearchHit
+from ....observability import SecretValue
+from ....observability.diagnostics import best_effort_diagnostics
+from ...response import ResponseContext
+from ..web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     endpoint,
@@ -23,7 +24,6 @@ from ..native.web_common import (
     require_object,
     selected_error_fields,
 )
-from ..response import ResponseContext
 
 
 def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:

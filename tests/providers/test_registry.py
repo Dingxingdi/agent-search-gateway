@@ -21,6 +21,7 @@ from agent_search_gateway.providers.catalog import (
 from agent_search_gateway.providers.defaults import (
     ApifyAdapter,
     BrightDataAdapter,
+    DecodoAdapter,
     ValyuAdapter,
     YouComAdapter,
     ZenRowsAdapter,
@@ -29,7 +30,6 @@ from agent_search_gateway.providers.defaults import (
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
-from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.jina import JinaReaderAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
@@ -323,7 +323,7 @@ def test_epochal_appends_one_dual_capability_registration() -> None:
     registry = build_default_registry()
     registration = registry.require("epochal")
     from agent_search_gateway.contracts.inputs import prefer_question
-    from agent_search_gateway.providers.web.epochal import EpochalAdapter
+    from agent_search_gateway.providers.defaults import EpochalAdapter
 
     assert registration.factory is EpochalAdapter
     assert registration.capabilities == ProviderCapabilities(True, True)
@@ -783,3 +783,135 @@ async def test_valyu_contents_only_accepts_synchronous_fetch() -> None:
         "screenshot": False,
         "async": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("name", "empty", "protected"),
+    [
+        ("firecrawl", {"success": True, "data": {"web": []}}, "scrapeOptions"),
+        ("exa", {"results": []}, "additionalQueries"),
+        ("anysearch", {"code": 0, "data": {"results": []}}, "format"),
+        ("brave", {"web": {"results": []}}, "q"),
+        ("epochal", {"results": []}, "include_text"),
+        ("decodo", {"status": "done", "organic": []}, "markdown"),
+    ],
+)
+async def test_web_endpoint_bindings(name: str, empty: object, protected: str) -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.contracts.inputs import SearchInputs, prefer_question
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.errors import ExecutionFailure
+    from agent_search_gateway.observability import SecretValue
+    from agent_search_gateway.providers.http import validate_https_config
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from tests.support.endpoint_cases import ENDPOINT_CASES
+    from tests.support.http import RecordingJsonExecutor
+
+    catalog = builtin_definitions()
+    assert name in catalog
+    provider = catalog[name]
+    assert provider.authentication == "required" and provider.contact == "none"
+    assert provider.allowed_config_keys == provider.required_config_keys == {"api_url"}
+    assert provider.credential_option_keys == {"api_url"}
+    assert provider.validate_config is (validate_https_config if name == "epochal" else None)
+    assert {
+        operation: (endpoint.default_interface, tuple(endpoint.bindings))
+        for operation, endpoint in provider.endpoints.items()
+    } == {
+        case.endpoint: (case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == name
+    }
+
+    executor = RecordingJsonExecutor([empty, []])
+    for endpoint in provider.endpoints.values():
+        binding = endpoint.bindings[endpoint.default_interface]
+        assert binding.policy is not None and binding.supports_url is None
+        member = binding.factory(
+            name=name,
+            api_url="https://api.test",
+            secret=SecretValue("fixture"),
+            http_executor=executor,
+        )
+        if endpoint.default_interface == "fetch":
+            assert binding.result_type is URLFetchCandidate and binding.bind_search is None
+            assert isinstance(member, URLFetchProvider) and not isinstance(
+                member, KeywordSearchProvider
+            )
+            with pytest.raises(OptionError, match="Protected"):
+                prepare_options(binding.policy, {}, {"url": "https://other.test/"})
+            continue
+        assert binding.result_type is KeywordSearchHit and binding.bind_search is prefer_question
+        assert isinstance(member, KeywordSearchProvider) and not isinstance(
+            member, URLFetchProvider
+        )
+        with pytest.raises(OptionError, match="Protected"):
+            prepare_options(binding.policy, {}, {protected: True})
+        options = prepare_options(binding.policy, {}, {})
+        bound = binding.bind_search(SearchInputs("terms", "question"), options, binding.policy)
+        assert bound is not None and bound.query == "question"
+        assert await member.search(bound.query, effective_options=bound.options) == []
+        with pytest.raises(ExecutionFailure):
+            await member.search(bound.query, effective_options=bound.options)
+    assert [request.stage for request in executor.requests] == ["search", "search"]
+
+
+@pytest.mark.parametrize(
+    ("name", "operation", "path", "payload", "body"),
+    [
+        (
+            "exa",
+            "contents",
+            "/contents",
+            {
+                "statuses": [{"id": "https://page.test/a", "status": "success"}],
+                "results": [{"url": "https://page.test/a", "text": "page"}],
+            },
+            {"urls": ["https://page.test/a"], "text": True},
+        ),
+        (
+            "epochal",
+            "fetch",
+            "/v1/fetch",
+            {"status": "success", "content": "page"},
+            {"url": "https://page.test/a"},
+        ),
+        (
+            "decodo",
+            "scrape",
+            "/v1/scrape",
+            {"results": [{"task_id": "1", "status_code": 200, "content": "page"}]},
+            {"url": "https://page.test/a", "markdown": True},
+        ),
+    ],
+)
+async def test_fetch_bindings_send_one_request_to_the_selected_endpoint(
+    name: str, operation: str, path: str, payload: object, body: dict[str, object]
+) -> None:
+    import json
+
+    import httpx
+
+    from agent_search_gateway.contracts.execution import URLFetchProvider
+    from agent_search_gateway.credentials.retry import RetryPolicy
+    from agent_search_gateway.observability import SecretValue
+    from agent_search_gateway.providers.http import HttpExecutor
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.url_normalization import normalize_url
+    from tests.support.http import recording_response_transport
+
+    binding = builtin_definitions()[name].endpoints[operation].bindings["fetch"]
+    transport, requests = recording_response_transport(200, json.dumps(payload).encode())
+    async with httpx.AsyncClient(transport=transport) as client:
+        member = binding.factory(
+            name=name,
+            api_url="https://api.test",
+            secret=SecretValue("fixture"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name),
+        )
+        assert isinstance(member, URLFetchProvider)
+        candidate = await member.fetch(normalize_url("https://page.test/a"))
+    assert candidate == URLFetchCandidate("page", "page")
+    [request] = requests
+    assert request.method == "POST" and str(request.url) == "https://api.test" + path
+    assert json.loads(request.content) == body

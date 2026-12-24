@@ -484,7 +484,8 @@ async def test_decodo_deep_envelope_evidence_rejects_broken_adapter(
     # Restore the original bug deliberately: transport still runs, but the adapter
     # accepts the whole envelope. The independent observer must reject its evidence.
     monkeypatch.setattr(
-        "agent_search_gateway.providers.web.decodo._fetch_content", lambda text, provider: text
+        "agent_search_gateway.providers.native.decodo.scrape._fetch_content",
+        lambda text, provider: text,
     )
     with pytest.raises(pytest.fail.Exception, match="scrape_schema"):
         await _run_case(
@@ -646,7 +647,8 @@ async def test_decodo_long_integer_evidence_rejects_broken_adapter(
     fields[field] = number
     body = '{"results":[{' + ",".join(f'"{key}":{value}' for key, value in fields.items()) + "}]}"
     monkeypatch.setattr(
-        "agent_search_gateway.providers.web.decodo._fetch_content", lambda text, provider: text
+        "agent_search_gateway.providers.native.decodo.scrape._fetch_content",
+        lambda text, provider: text,
     )
     with pytest.raises(pytest.fail.Exception, match=category):
         await _run_case(

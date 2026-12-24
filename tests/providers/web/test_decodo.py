@@ -18,12 +18,14 @@ from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePo
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
+from agent_search_gateway.providers.defaults import DecodoAdapter
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native import json_projection
+from agent_search_gateway.providers.native.decodo import scrape
+from agent_search_gateway.providers.native.decodo.scrape import DecodoScrape
+from agent_search_gateway.providers.native.decodo.search import DecodoSearch
 from agent_search_gateway.providers.native.web_common import HttpRequester
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web import decodo
-from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor, recording_response_transport
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -31,8 +33,8 @@ from tests.support.response_decoding import json_decode_calls
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 
-def _search_adapter(executor: HttpRequester) -> DecodoAdapter:
-    return DecodoAdapter(
+def _search_adapter(executor: HttpRequester) -> DecodoSearch:
+    return DecodoSearch(
         name="decodo",
         api_url="https://decodo.example.test",
         secret=SecretValue("PRIVATE_AUTH"),
@@ -41,7 +43,7 @@ def _search_adapter(executor: HttpRequester) -> DecodoAdapter:
 
 
 @asynccontextmanager
-async def _search_payload(payload: object) -> AsyncIterator[DecodoAdapter]:
+async def _search_payload(payload: object) -> AsyncIterator[DecodoSearch]:
     content = json.dumps(payload, ensure_ascii=True).encode("ascii")
     transport, requests = recording_response_transport(200, content)
     async with httpx.AsyncClient(transport=transport) as client:
@@ -429,13 +431,13 @@ async def test_decodo_search_validation_survives_diagnostic_callback_failure(
     diagnostic_calls = 0
 
     def broken_diagnostics(
-        self: DecodoAdapter, response: ResponseContext[object]
+        self: DecodoSearch, response: ResponseContext[object]
     ) -> dict[str, object]:
         nonlocal diagnostic_calls
         diagnostic_calls += 1
         raise RuntimeError("PRIVATE_DIAGNOSTIC_FAILURE")
 
-    monkeypatch.setattr(DecodoAdapter, "_search_response_diagnostics", broken_diagnostics)
+    monkeypatch.setattr(DecodoSearch, "_search_response_diagnostics", broken_diagnostics)
     requests: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -518,7 +520,7 @@ async def test_decodo_search_uses_web_data_api(api_url: str) -> None:
             }
         ]
     )
-    adapter = DecodoAdapter(
+    adapter = DecodoSearch(
         name="decodo",
         api_url=api_url,
         secret=SecretValue("synthetic-web-data-key"),
@@ -545,7 +547,7 @@ async def test_decodo_fetch_uses_web_data_api_markdown(api_url: str) -> None:
     markdown = "  # 页面\n\nBody with [a link](https://example.com)\n\n  "
     target = normalize_url("https://example.com/path?a=1&b=%26%2B#section")
     async with _fetch_http(markdown) as (executor, requests):
-        adapter = DecodoAdapter(
+        adapter = DecodoScrape(
             name="decodo",
             api_url=api_url,
             secret=SecretValue("synthetic-web-data-key"),
@@ -571,7 +573,7 @@ async def test_decodo_fetch_rejects_empty_body(body: str, status: int) -> None:
         return httpx.Response(status, text=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        adapter = DecodoAdapter(
+        adapter = DecodoScrape(
             name="decodo",
             api_url="https://decodo.example.test",
             secret=SecretValue("synthetic-native-key"),
@@ -589,7 +591,7 @@ async def test_decodo_fetch_rejects_empty_body(body: str, status: int) -> None:
 @pytest.mark.parametrize("api_url", ["", "   ", 1])
 def test_decodo_requires_non_empty_api_url(api_url: object) -> None:
     with pytest.raises(TypeError):
-        DecodoAdapter(
+        DecodoScrape(
             name="decodo",
             api_url=api_url,  # type: ignore[arg-type]
             secret=SecretValue("synthetic-web-data-key"),
@@ -616,7 +618,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_text_fetch_diagnostics(
         caplog,
         "decodo",
-        lambda executor: DecodoAdapter(
+        lambda executor: DecodoScrape(
             name="decodo",
             api_url="https://decodo.example.test",
             secret=SecretValue("PRIVATE_AUTH"),
@@ -1385,7 +1387,7 @@ async def test_decodo_fetch_decodes_once_before_response_diagnostics(
     caplog.set_level(logging.DEBUG)
     markdown = "# One functional decode\n"
     body = json.dumps({"results": [_scrape_result(status_code=status, content=markdown)]})
-    original_decode = decodo._fetch_content
+    original_decode = scrape._fetch_content
     decodes = 0
 
     def counted_decode(text: str, provider: str) -> str:
@@ -1393,7 +1395,7 @@ async def test_decodo_fetch_decodes_once_before_response_diagnostics(
         decodes += 1
         return original_decode(text, provider)
 
-    monkeypatch.setattr(decodo, "_fetch_content", counted_decode)
+    monkeypatch.setattr(scrape, "_fetch_content", counted_decode)
     with json_decode_calls() as calls:
         async with _fetch_http(body) as (executor, requests):
             if status == 200:

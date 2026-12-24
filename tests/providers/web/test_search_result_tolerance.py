@@ -18,16 +18,16 @@ from agent_search_gateway.providers.defaults import (
     ZenRowsAdapter,
 )
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.anysearch.search import AnySearchAdapter
+from agent_search_gateway.providers.native.brave.web_search import BraveWebSearch
+from agent_search_gateway.providers.native.decodo.search import DecodoSearch
+from agent_search_gateway.providers.native.exa.search import ExaSearch
+from agent_search_gateway.providers.native.firecrawl.search import FirecrawlSearch
 from agent_search_gateway.providers.native.linkup.search import LinkupSearch
 from agent_search_gateway.providers.native.parallel.search import ParallelSearch
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.providers.native.tinyfish.search import TinyFishSearch
 from agent_search_gateway.providers.native.web_common import HttpRequester, JsonRequester
-from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
-from agent_search_gateway.providers.web.brave import BraveAdapter
-from agent_search_gateway.providers.web.decodo import DecodoAdapter
-from agent_search_gateway.providers.web.exa import ExaAdapter
-from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.providers.web.scrape_do import ScrapeDoAdapter
 from agent_search_gateway.providers.web.scrapegraphai import ScrapeGraphAIAdapter
 from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
@@ -50,7 +50,7 @@ NewAdapterFactory = Callable[[RecordingHttpExecutor], _SearchAdapter]
 
 
 def _firecrawl(executor: JsonRequester) -> _SearchAdapter:
-    return FirecrawlAdapter(
+    return FirecrawlSearch(
         name="firecrawl",
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
@@ -77,7 +77,7 @@ def _deepseek(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _exa(executor: JsonRequester) -> _SearchAdapter:
-    return ExaAdapter(
+    return ExaSearch(
         name="exa",
         api_url="https://exa.example.test",
         secret=SecretValue("x"),
@@ -86,7 +86,7 @@ def _exa(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _brave(executor: JsonRequester) -> _SearchAdapter:
-    return BraveAdapter(
+    return BraveWebSearch(
         name="brave",
         api_url="https://brave.example.test",
         secret=SecretValue("x"),
@@ -317,7 +317,7 @@ def _scrape_do(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _decodo(executor: HttpRequester) -> _SearchAdapter:
-    return DecodoAdapter(
+    return DecodoSearch(
         name="decodo",
         api_url="https://decodo.example.test",
         secret=SecretValue("x"),

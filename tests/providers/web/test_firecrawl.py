@@ -19,10 +19,11 @@ from agent_search_gateway.observability import (
     SecretRedactor,
     SecretValue,
 )
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import FirecrawlAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.firecrawl.scrape import FirecrawlScrape
+from agent_search_gateway.providers.native.firecrawl.search import FirecrawlSearch
 from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
 from tests.support.http import RecordingJsonExecutor
@@ -43,7 +44,7 @@ async def _scrape(payload: object, fields: dict[str, object] | None = None) -> U
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = FirecrawlAdapter(
+        adapter = FirecrawlScrape(
             name="firecrawl",
             api_url="https://fire.example.test",
             secret=SecretValue("x"),
@@ -51,6 +52,50 @@ async def _scrape(payload: object, fields: dict[str, object] | None = None) -> U
         )
         options = prepare_options(adapter.fetch_policy, {}, fields) if fields is not None else None
         return await adapter.fetch(url, effective_options=options)
+
+
+async def test_scrape_binding_preserves_pdf_and_target_rules() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.contracts.options import OptionError
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    catalog = builtin_definitions()
+    assert "firecrawl" in catalog
+    endpoints = catalog["firecrawl"].endpoints
+    scrape = endpoints["scrape"].bindings["fetch"]
+    search = endpoints["search"].bindings["web"]
+    assert scrape.policy is not None
+    with pytest.raises(OptionError):
+        prepare_options(scrape.policy, {}, {"url": "https://other.test/"})
+    page = {"metadata": {"contentType": "application/pdf"}, "markdown": "PDF text"}
+    executor = RecordingJsonExecutor(
+        [{"success": True, "data": page}, {"success": True, "data": {"web": []}}]
+    )
+    connection = {
+        "name": "firecrawl",
+        "api_url": "https://fire.test/v2",
+        "secret": SecretValue("test"),
+        "http_executor": executor,
+    }
+    reader = scrape.factory(**connection)
+    assert isinstance(reader, URLFetchProvider)
+    assert not isinstance(reader, KeywordSearchProvider)
+    target = normalize_url("https://example.com/document.pdf")
+    options = prepare_options(scrape.policy, {"parsers": []}, {"parsers": ["pdf"]})
+    assert await reader.fetch(target, effective_options=options) == URLFetchCandidate(
+        "PDF text", "PDF text"
+    )
+    [request] = executor.requests
+    assert request.url == "https://fire.test/v2/scrape"
+    assert request.json_body == {"url": str(target), "parsers": ["pdf"]}
+
+    finder = search.factory(**connection)
+    assert isinstance(finder, KeywordSearchProvider)
+    assert not isinstance(finder, URLFetchProvider)
+    assert await finder.search("paper") == []
+    assert len(executor.requests) == 2
+    assert executor.requests[1].url == "https://fire.test/v2/search"
+    assert executor.requests[1].json_body == {"query": "paper", "sources": ["web"]}
 
 
 async def test_omitted_parsers_accept_extracted_pdf_without_sending_options(
@@ -95,7 +140,7 @@ async def test_concurrent_fetches_keep_independent_pdf_parser_decisions(
         policies["fetch"], configured, {"parsers": [], "future": {"labels": ["two"]}}
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = FirecrawlAdapter(
+        adapter = FirecrawlScrape(
             name="firecrawl",
             api_url="https://fire.example.test",
             secret=SecretValue("x"),
@@ -286,7 +331,7 @@ async def test_firecrawl_adapter_maps_v2_search_and_scrape_payloads() -> None:
     }
     assert fetch_request.json_body == {"url": "https://example.com/fire"}
 
-    markdown_only = FirecrawlAdapter(
+    markdown_only = FirecrawlScrape(
         name="firecrawl",
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
@@ -298,7 +343,7 @@ async def test_firecrawl_adapter_maps_v2_search_and_scrape_payloads() -> None:
         normalize_url("https://example.com/fire")
     ) == URLFetchCandidate("only markdown", "only markdown")
 
-    bad = FirecrawlAdapter(
+    bad = FirecrawlSearch(
         name="firecrawl",
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
@@ -345,7 +390,7 @@ async def test_firecrawl_search_never_requests_or_maps_body(body_fields: dict[st
             }
         ]
     )
-    adapter = FirecrawlAdapter(
+    adapter = FirecrawlSearch(
         name="firecrawl",
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
@@ -382,7 +427,7 @@ async def test_firecrawl_search_never_requests_or_maps_body(body_fields: dict[st
 )
 async def test_firecrawl_search_uses_custom_metadata_parameters(fields: dict[str, object]) -> None:
     executor = RecordingJsonExecutor([{"success": True, "data": {"web": []}}])
-    adapter = FirecrawlAdapter(
+    adapter = FirecrawlSearch(
         name="firecrawl",
         api_url="https://fire.example.test/v2",
         secret=SecretValue("x"),
@@ -415,7 +460,7 @@ async def test_firecrawl_search_failure_carries_selected_safe_diagnostics(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = FirecrawlAdapter(
+        adapter = FirecrawlSearch(
             name="firecrawl",
             api_url="https://fire.example.test",
             secret=SecretValue("x"),
@@ -497,7 +542,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_json_fetch_diagnostics(
         caplog,
         "firecrawl",
-        lambda executor: FirecrawlAdapter(
+        lambda executor: FirecrawlScrape(
             name="firecrawl",
             api_url="https://firecrawl.example.test",
             secret=SecretValue("PRIVATE_AUTH"),
@@ -509,7 +554,7 @@ async def test_fetch_reports_safe_response_diagnostics(
         check_provider_response_category=True,
     )
     if semantic == "empty":
-        adapter = FirecrawlAdapter(
+        adapter = FirecrawlScrape(
             name="firecrawl",
             api_url="https://fire.example.test",
             secret=SecretValue("x"),
@@ -588,7 +633,7 @@ async def test_firecrawl_fetch_preserves_body_mapping(
     data: dict[str, object], expected: URLFetchCandidate
 ) -> None:
     executor = RecordingJsonExecutor([{"success": True, "data": data}])
-    adapter = FirecrawlAdapter(
+    adapter = FirecrawlScrape(
         name="firecrawl",
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
@@ -601,7 +646,7 @@ async def test_firecrawl_fetch_preserves_body_mapping(
 @pytest.mark.parametrize("parsers", [["pdf"], ["image", "pdf"]])
 async def test_firecrawl_fetch_accepts_parsed_pdf_markdown(parsers: list[str]) -> None:
     page = {"metadata": {"contentType": "application/pdf"}, "markdown": "# Extracted PDF"}
-    adapter = FirecrawlAdapter(
+    adapter = FirecrawlScrape(
         name="firecrawl",
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
