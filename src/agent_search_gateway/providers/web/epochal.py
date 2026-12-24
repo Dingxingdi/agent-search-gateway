@@ -4,8 +4,7 @@ import logging
 from collections.abc import Mapping
 from typing import Literal
 
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -13,8 +12,9 @@ from ...provider_options import (
     compose_parameters,
     prepare_options,
 )
+from ...contracts.results import KeywordSearchHit, URLFetchCandidate
+from ...observability import SecretValue
 from ...url_normalization import NormalizedURL
-from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..http import ResponseDiagnosticExtractor, require_https_endpoint
 from ..response import ResponseContext
 from .common import (

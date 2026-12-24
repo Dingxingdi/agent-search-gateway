@@ -1,9 +1,9 @@
 """Built-in first-version web provider registrations."""
 
-from .contracts import ProviderCapabilities
+from ..contracts.inputs import prefer_terms
+from ..contracts.instances import ProviderCapabilities
 from .http import validate_https_config
 from .registry import ProviderRegistry, WebProviderRegistration
-from .search_inputs import prefer_terms
 from .web.alphaxiv import AlphaXivFetchAdapter
 from .web.anysearch import AnySearchAdapter
 from .web.apify import ApifyAdapter

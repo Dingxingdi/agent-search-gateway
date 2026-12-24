@@ -9,6 +9,12 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import FetchLLMStage, ResolvedLLMInvocationPool
+from agent_search_gateway.contracts.execution import (
+    ChatMessage,
+    LLMInvocation,
+    PreparedLLMClient,
+    ReservableLLMClient,
+)
 from agent_search_gateway.credential_pool import (
     CredentialMember,
     CredentialPool,
@@ -23,12 +29,6 @@ from agent_search_gateway.errors import (
 )
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
-    PreparedLLMClient,
-    ReservableLLMClient,
-)
 from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.rate_limit import SelectionBudget
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler

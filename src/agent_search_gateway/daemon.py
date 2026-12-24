@@ -14,22 +14,20 @@ from typing import Protocol
 
 from .concurrency import join_cleanup
 from .config import load_toml, resolve_config
+from .contracts.options import OptionsMap
+from .contracts.results import ErrorResponse, Response, SuccessResponse
 from .errors import ConfigFailure, ErrorCode, GatewayError
 from .models import (
-    ErrorResponse,
     ProviderInventory,
     Request,
-    Response,
     SearchRequest,
     ShutdownRequest,
     StatusRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
 from .observability import DebugLoggingSession, elapsed_ms, log_event
 from .paths import RuntimePaths
 from .protocol import NDJSONDecoder, encode_response, encode_status_response
-from .provider_options import OptionsMap
 from .providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,

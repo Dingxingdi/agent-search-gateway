@@ -11,19 +11,17 @@ import pytest
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.contracts.execution import NativeAdapters
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import OptionError, PreparedOptions, resolve_options
+from agent_search_gateway.contracts.results import PaperSearchHit
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ProtocolFailure
 from agent_search_gateway.models import RetryPolicy, SearchEntry
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import OptionError, PreparedOptions, resolve_options
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
-from agent_search_gateway.providers.contracts import (
-    NativeAdapters,
-    PaperSearchHit,
-)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
-from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.rate_limit import (
     RateGate,
     SelectionBudget,

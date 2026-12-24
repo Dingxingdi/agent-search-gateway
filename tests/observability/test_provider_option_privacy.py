@@ -11,23 +11,17 @@ from urllib.parse import quote
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import (
-    ErrorResponse,
-    LLMInvocation,
-    RetryPolicy,
-    SearchEntry,
-    SearchRequest,
-    URLFetchRequest,
-)
+from agent_search_gateway.models import RetryPolicy, SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
-from agent_search_gateway.provider_options import PreparedOptions
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
-from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,

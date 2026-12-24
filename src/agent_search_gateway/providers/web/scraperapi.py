@@ -3,15 +3,15 @@
 import logging
 from functools import partial
 
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
     validate_encoded_query,
 )
-from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
+from ...contracts.results import KeywordSearchHit, URLFetchCandidate
+from ...observability import SecretValue
 from ...url_normalization import NormalizedURL
 from .common import (
     PROXY_CONTROLS,

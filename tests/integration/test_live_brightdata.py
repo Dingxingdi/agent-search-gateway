@@ -19,11 +19,15 @@ import pytest
 
 from agent_search_gateway import cli
 from agent_search_gateway.config import ResolvedConfig, load_toml
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import (
+    KeywordSearchHit,
+    StageDecision,
+    URLFetchCandidate,
+)
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import StageDecision, URLStatus
+from agent_search_gateway.models import URLStatus
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.response import ResponseHeaders
 from agent_search_gateway.providers.web.brightdata import (
     _RECOVERABLE_SEARCH_CODES,

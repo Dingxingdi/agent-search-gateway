@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from .providers.contracts import ChatMessage
+from .contracts.execution import ChatMessage
 
 MAX_PREVIEW_SCAN_BYTES = 256 * 1024
 TRUNCATION_MARKER = "[... truncated ...]"

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TypeAlias
 
-from ..provider_options import OperationPolicy, PreparedOptions
+from .options import OperationPolicy, PreparedOptions
 
 
 @dataclass(frozen=True, slots=True)

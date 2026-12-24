@@ -16,8 +16,10 @@ import httpx
 import pytest
 
 from agent_search_gateway.cli import build_parser, run_command
+from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchRequest, URLStatus
+from agent_search_gateway.models import RetryPolicy, SearchRequest, URLStatus
 from agent_search_gateway.observability import (
     DebugLoggingSession,
     SecretValue,
@@ -26,7 +28,6 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.result_writer import ResultWriter

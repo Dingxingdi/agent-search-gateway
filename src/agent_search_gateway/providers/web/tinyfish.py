@@ -4,8 +4,8 @@ import logging
 from collections.abc import Mapping
 from dataclasses import replace
 
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.inputs import BoundSearch, SearchInputs, distinct_goal, prefer_terms
+from ...contracts.options import (
     OperationPolicy,
     OptionError,
     PreparedOptions,
@@ -13,11 +13,11 @@ from ...provider_options import (
     prepare_options,
     validate_encoded_query,
 )
-from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
+from ...contracts.results import KeywordSearchHit, URLFetchCandidate
+from ...observability import SecretValue
 from ...url_normalization import NormalizedURL
 from ..diagnostics import safe_diagnostic_fields
 from ..response import ResponseContext
-from ..search_inputs import BoundSearch, SearchInputs, distinct_goal, prefer_terms
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,

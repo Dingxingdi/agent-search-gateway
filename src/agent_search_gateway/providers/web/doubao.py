@@ -3,16 +3,16 @@
 import logging
 from collections.abc import Mapping
 
-from ...errors import ExecutionFailure, InputFailure
-from ...observability import SecretValue, log_event
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
+from ...contracts.results import KeywordSearchHit, URLFetchCandidate
+from ...errors import ExecutionFailure, InputFailure
+from ...observability import SecretValue, log_event
 from ...url_normalization import NormalizedURL, normalize_url
-from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, safe_diagnostic_fields
 from ..http import ProviderResponseFailure
 from ..response import ResponseContext

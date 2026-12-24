@@ -6,34 +6,30 @@ from typing import cast
 import httpx
 import pytest
 
-from agent_search_gateway import provider_options
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import SearchEntry
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import OperationPolicy, OptionError, PreparedOptions
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
-from agent_search_gateway.providers.academic.registry import (
-    AcademicProviderRegistration,
-    AcademicProviderRegistry,
-)
-from agent_search_gateway.providers.contracts import (
-    KeywordSearchHit,
-    NativeAdapters,
-    ProviderCapabilities,
-    URLFetchCandidate,
-    WebAdapter,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
-from agent_search_gateway.providers.search_inputs import (
+from agent_search_gateway.contracts import options as provider_options
+from agent_search_gateway.contracts.execution import NativeAdapters, WebAdapter
+from agent_search_gateway.contracts.inputs import (
     BoundSearch,
     SearchInputs,
     prefer_terms,
     require_terms,
 )
+from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.options import OperationPolicy, OptionError, PreparedOptions
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.models import SearchEntry
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
+from agent_search_gateway.providers.academic.registry import (
+    AcademicProviderRegistration,
+    AcademicProviderRegistry,
+)
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.rate_limit import SelectionBudget
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url

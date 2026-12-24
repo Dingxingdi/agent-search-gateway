@@ -89,8 +89,8 @@ async def test_private_agent_model_is_one_argument_and_never_previewed(
     from functools import partial
     from io import StringIO
 
+    from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
     from agent_search_gateway.llm.prompts import llm_search_messages
-    from agent_search_gateway.models import AgentInvocation, LLMInvocation
     from agent_search_gateway.observability import configure_debug_logging
     from agent_search_gateway.providers.agent import antigravity_cli as adapter
     from tests.support.llm_stages import make_llm_stages

@@ -6,20 +6,20 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from urllib.parse import urlsplit
 
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...provider_options import (
+from ...contracts.inputs import BoundSearch, SearchInputs, distinct_goal, prefer_terms
+from ...contracts.options import (
     OperationPolicy,
     OptionError,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
+from ...contracts.results import KeywordSearchHit, URLFetchCandidate
+from ...errors import ExecutionFailure
+from ...observability import SecretValue, log_event
 from ...url_normalization import NormalizedURL
-from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..response import ResponseContext
-from ..search_inputs import BoundSearch, SearchInputs, distinct_goal, prefer_terms
 from . import _deepseek_vercel
 from .common import (
     OUT_OF_BAND_ACTIONS,

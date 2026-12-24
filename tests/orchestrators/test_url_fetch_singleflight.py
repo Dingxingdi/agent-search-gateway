@@ -10,13 +10,14 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedLLMInvocationPool
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, URLStatus
+from agent_search_gateway.models import RetryPolicy, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.request_ids import bind_request_id, current_request_id

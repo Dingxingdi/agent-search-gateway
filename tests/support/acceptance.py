@@ -4,17 +4,18 @@ from collections.abc import Mapping, Sequence
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import LLMInvocation, OAResolution, ProviderInventory
-from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.results import (
     KeywordSearchHit,
+    OAResolution,
     PaperSearchHit,
     URLFetchCandidate,
 )
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.models import ProviderInventory
+from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
+from agent_search_gateway.orchestrators.search import SearchOrchestrator
+from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import OptionPrivacy
 from agent_search_gateway.scheduler.fetch import FetchScheduler

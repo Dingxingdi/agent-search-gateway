@@ -16,7 +16,8 @@ import httpx
 import pytest
 
 from agent_search_gateway import cli
-from agent_search_gateway.models import SearchRecord, URLStatus
+from agent_search_gateway.contracts.results import SearchRecord
+from agent_search_gateway.models import URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.runtime import Runtime

@@ -3,10 +3,10 @@ from dataclasses import replace
 
 import pytest
 
+from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.options import OptionError, resolve_options
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import OptionError, resolve_options
-from agent_search_gateway.providers.contracts import ProviderCapabilities
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from tests.support.native_config import resolve_with_postprocessor

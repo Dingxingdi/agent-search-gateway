@@ -1,7 +1,7 @@
 """Built-in academic discovery and open-access resolver registrations."""
 
+from ...contracts.inputs import prefer_terms, require_terms
 from ..http import validate_https_config
-from ..search_inputs import prefer_terms, require_terms
 from .alphaxiv import AlphaXivProvider
 from .arxiv import ArxivProvider
 from .core import CoreProvider

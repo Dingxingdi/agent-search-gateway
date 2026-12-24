@@ -5,9 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 
-from ...errors import ExecutionFailure, InputFailure
-from ...observability import SecretValue, log_event
-from ...provider_options import (
+from ...contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -17,8 +15,10 @@ from ...provider_options import (
     resolve_options,
     validate_native,
 )
+from ...contracts.results import KeywordSearchHit
+from ...errors import ExecutionFailure, InputFailure
+from ...observability import SecretValue, log_event
 from ...url_normalization import normalize_url
-from ..contracts import KeywordSearchHit
 from ..diagnostics import CandidateCounts, diagnostic_fields_from_failure, safe_failure_reason
 from ..http import ProviderResponseFailure
 from ..response import ResponseContext

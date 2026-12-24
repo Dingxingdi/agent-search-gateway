@@ -11,23 +11,22 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.contracts.options import OptionsMap, PreparedOptions
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.credential_pool import CredentialPool
 from agent_search_gateway.daemon import ForegroundDaemon, _private_workflow
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.models import (
-    ErrorResponse,
     ProviderInventory,
     SearchEntry,
     SearchRequest,
     StatusRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.observability import SecretValue, configure_debug_logging, log_event
 from agent_search_gateway.orchestrators.search_plan import SearchKey
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import encode_request, parse_response_frame, send_request
-from agent_search_gateway.provider_options import OptionsMap, PreparedOptions
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.rate_limit import RateGate

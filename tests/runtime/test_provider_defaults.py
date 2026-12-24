@@ -12,13 +12,14 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import load_toml, resolve_config
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import (
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import (
     NativeOptions,
     OptionError,
     PreparedOptions,
     prepare_selected_options,
 )
+from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -27,7 +28,6 @@ from agent_search_gateway.providers.academic.registry import AcademicProviderReg
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry
-from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url

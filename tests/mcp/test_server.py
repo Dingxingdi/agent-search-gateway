@@ -8,16 +8,10 @@ from mcp import types
 from mcp.shared.exceptions import MCPError
 
 from agent_search_gateway.cli import _request_from_args, build_parser
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.errors import DaemonUnavailable, ErrorCode
 from agent_search_gateway.mcp.adapter import GatewayAdapter
-from agent_search_gateway.models import (
-    ErrorResponse,
-    Request,
-    SearchEntry,
-    SearchRequest,
-    SuccessResponse,
-    URLFetchRequest,
-)
+from agent_search_gateway.models import Request, SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import encode_response
 from agent_search_gateway.socket_probe import SocketProbeResult, SocketState

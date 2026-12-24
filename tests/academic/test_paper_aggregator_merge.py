@@ -2,7 +2,7 @@ from datetime import date
 from itertools import permutations
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
-from agent_search_gateway.providers.contracts import PaperSearchHit
+from agent_search_gateway.contracts.results import PaperSearchHit
 
 PRIORITY = ("arxiv", "semantic_scholar", "openalex", "dblp", "crossref", "core")
 DOI = "10.1000/merged"

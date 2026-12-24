@@ -7,10 +7,10 @@ import logging
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web.tavily import TavilyAdapter

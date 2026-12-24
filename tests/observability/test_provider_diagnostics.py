@@ -12,6 +12,8 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.contracts.options import prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import (
@@ -21,8 +23,6 @@ from agent_search_gateway.observability import (
     SecretValue,
     log_event,
 )
-from agent_search_gateway.provider_options import prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.diagnostics import (
     CandidateCounts,
     best_effort_diagnostics,

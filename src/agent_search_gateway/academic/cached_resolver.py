@@ -4,8 +4,8 @@ import asyncio
 from collections import OrderedDict
 
 from ..concurrency import SingleflightGroup
-from ..models import OAResolution
-from ..providers.contracts import OAResolver
+from ..contracts.execution import OAResolver
+from ..contracts.results import OAResolution
 from .normalization import normalize_doi
 
 

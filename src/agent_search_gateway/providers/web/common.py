@@ -6,10 +6,10 @@ from contextlib import contextmanager
 from typing import Literal, Protocol
 from urllib.parse import urlencode, urlsplit
 
+from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...errors import ErrorCode, ExecutionFailure
 from ...observability import log_event
 from ...url_normalization import NormalizedURL, normalize_url
-from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..http import (
     RequestHeaders,

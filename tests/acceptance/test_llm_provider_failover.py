@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import load_toml
+from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
 from agent_search_gateway.input_limits import TRUNCATION_MARKER
@@ -23,7 +24,7 @@ from agent_search_gateway.llm.prompts import (
     judge_messages,
     safety_messages,
 )
-from agent_search_gateway.models import ErrorResponse, URLFetchRequest, URLStatus
+from agent_search_gateway.models import URLFetchRequest, URLStatus
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request

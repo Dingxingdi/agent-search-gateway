@@ -10,6 +10,14 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import FetchLLMStage, ResolvedLLMInvocationPool
+from agent_search_gateway.contracts.execution import (
+    AgentInvocation,
+    ChatMessage,
+    LLMClient,
+    LLMInvocation,
+    NativeAdapters,
+)
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
@@ -18,25 +26,13 @@ from agent_search_gateway.errors import (
     InputFailure,
 )
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import (
-    AgentInvocation,
-    LLMInvocation,
-    RetryPolicy,
-    SearchRequest,
-    URLStatus,
-)
+from agent_search_gateway.models import RetryPolicy, SearchRequest, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators import fetch as fetch_module
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.provider_config import AgentProviderConfig
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
-    LLMClient,
-    NativeAdapters,
-    URLFetchCandidate,
-)
 from agent_search_gateway.providers.generated_fetch import AgentFetchProvider, LLMFetchProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider

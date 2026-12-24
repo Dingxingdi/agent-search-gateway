@@ -9,10 +9,8 @@ from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import parse_qsl, urlsplit
 
-from .errors import ConfigFailure, ErrorCode
-from .models import AgentInvocation, LLMInvocation
-from .observability import SecretValue
-from .provider_options import (
+from .contracts.execution import AgentInvocation, LLMInvocation
+from .contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -20,6 +18,8 @@ from .provider_options import (
     resolve_options,
     validate_native,
 )
+from .errors import ConfigFailure, ErrorCode
+from .observability import SecretValue
 from .providers.academic.registry import (
     AcademicProviderRegistry,
     OAResolverRegistration,

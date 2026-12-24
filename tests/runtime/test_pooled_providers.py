@@ -17,6 +17,25 @@ from agent_search_gateway.config import (
     ResolvedRateWindow,
     resolve_config,
 )
+from agent_search_gateway.contracts.execution import (
+    AcademicSearchProvider,
+    ChatMessage,
+    KeywordSearchProvider,
+    LLMClient,
+    LLMInvocation,
+    NativeAdapters,
+    OAResolver,
+    PreparedLLMClient,
+    ReservableLLMClient,
+)
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import (
+    KeywordSearchHit,
+    OAResolution,
+    PaperSearchHit,
+    StageDecision,
+    URLFetchCandidate,
+)
 from agent_search_gateway.credential_pool import (
     CredentialMember,
     CredentialPool,
@@ -26,32 +45,11 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailur
 from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput, TruncatableMessage
 from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import (
-    LLMInvocation,
-    OAResolution,
-    RetryPolicy,
-    SearchEntry,
-    SearchRequest,
-    StageDecision,
-)
+from agent_search_gateway.models import RetryPolicy, SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.orchestrators.search_plan import prepare_calls
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import (
-    AcademicSearchProvider,
-    ChatMessage,
-    KeywordSearchHit,
-    KeywordSearchProvider,
-    LLMClient,
-    NativeAdapters,
-    OAResolver,
-    PaperSearchHit,
-    PreparedLLMClient,
-    ReservableLLMClient,
-    URLFetchCandidate,
-)
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient

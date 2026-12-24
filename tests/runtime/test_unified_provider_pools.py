@@ -8,14 +8,14 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import LLMInvocation, NativeAdapters
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
+from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.provider_config import ProviderSet, resolve_providers
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
-from agent_search_gateway.providers.contracts import NativeAdapters
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import _HTTPAssembly, _HTTPViews, _RuntimeResources
 from agent_search_gateway.url_normalization import normalize_url

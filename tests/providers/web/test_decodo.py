@@ -13,11 +13,11 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import ResolvedRatePolicy
+from agent_search_gateway.contracts.options import prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.provider_options import prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import _json_projection, decodo

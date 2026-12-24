@@ -1,18 +1,18 @@
 import asyncio
 from pathlib import Path
 
+from agent_search_gateway.contracts.options import OptionsMap
+from agent_search_gateway.contracts.results import SuccessResponse
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.models import (
     ProviderInventory,
     SearchRequest,
     ShutdownRequest,
     StatusRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
-from agent_search_gateway.provider_options import OptionsMap
 from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.runtime import OptionPrivacy
 

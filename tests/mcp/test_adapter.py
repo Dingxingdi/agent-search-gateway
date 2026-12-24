@@ -6,6 +6,7 @@ from typing import cast
 
 import pytest
 
+from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
     DaemonUnavailable,
@@ -15,13 +16,10 @@ from agent_search_gateway.errors import (
 )
 from agent_search_gateway.mcp.adapter import AdapterFailure, GatewayAdapter
 from agent_search_gateway.models import (
-    ErrorResponse,
     Request,
-    Response,
     SearchEntry,
     SearchRequest,
     StatusRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.paths import RuntimePaths

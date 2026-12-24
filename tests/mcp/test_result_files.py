@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
+from agent_search_gateway.contracts.results import SearchRecord, SuccessResponse
 from agent_search_gateway.mcp.adapter import AdapterFailure, GatewayAdapter
-from agent_search_gateway.models import SearchRecord, SuccessResponse
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.request_ids import result_filename
 from agent_search_gateway.result_writer import ResultWriter

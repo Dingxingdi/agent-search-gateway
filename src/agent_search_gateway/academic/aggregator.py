@@ -7,10 +7,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date
 
+from ..contracts.results import PaperIdentifiers, PaperRecord, PaperSearchHit
 from ..errors import InputFailure
-from ..models import PaperIdentifiers, PaperRecord
 from ..observability import log_event
-from ..providers.contracts import PaperSearchHit
 from ..url_normalization import NormalizedURL, normalize_url
 from .normalization import (
     bibliographic_fingerprint,

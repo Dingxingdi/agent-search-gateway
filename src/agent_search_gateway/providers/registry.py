@@ -4,10 +4,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
-from ..provider_options import OperationPolicy
+from ..contracts.inputs import SearchBinder, prefer_question
+from ..contracts.instances import ProviderCapabilities
+from ..contracts.options import OperationPolicy
 from ..url_normalization import NormalizedURL
-from .contracts import ProviderCapabilities
-from .search_inputs import SearchBinder, prefer_question
 
 WEB_ENDPOINT_KEYS = frozenset({"api_url", "search_api_url", "fetch_api_url"})
 

@@ -3,8 +3,8 @@ import json
 import pytest
 
 from agent_search_gateway import models
+from agent_search_gateway.contracts.options import strict_json_loads
 from agent_search_gateway.errors import ErrorCode, InputFailure
-from agent_search_gateway.provider_options import strict_json_loads
 
 
 def test_preserves_literal_keyword_elements_and_question() -> None:

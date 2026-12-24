@@ -10,19 +10,20 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, ProviderQuotaManager
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
-from agent_search_gateway.models import AgentInvocation, RetryPolicy, SearchEntry, SearchRequest
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import (
+from agent_search_gateway.contracts.execution import AgentInvocation
+from agent_search_gateway.contracts.options import (
     OptionError,
     PreparedOptions,
     prepare_selected_options,
 )
+from agent_search_gateway.contracts.results import URLFetchCandidate
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
+from agent_search_gateway.models import RetryPolicy, SearchEntry, SearchRequest
+from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers import generated_fetch
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
-from agent_search_gateway.providers.contracts import URLFetchCandidate
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget

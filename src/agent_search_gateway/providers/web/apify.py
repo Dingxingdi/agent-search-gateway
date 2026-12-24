@@ -6,16 +6,16 @@ from functools import partial
 
 import httpx
 
-from ...errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
+from ...contracts.results import KeywordSearchHit, URLFetchCandidate
+from ...errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from ...observability import SecretValue
 from ...url_normalization import NormalizedURL, normalize_url
-from ..contracts import KeywordSearchHit, URLFetchCandidate
 from ..diagnostics import safe_diagnostic_fields
 from ..response import ResponseContext
 from .common import (

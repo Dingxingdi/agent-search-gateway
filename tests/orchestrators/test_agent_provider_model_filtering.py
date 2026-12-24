@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts.execution import AgentInvocation, AgentTextRunner, ChatMessage
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import AgentInvocation, SearchEntry, SearchRequest
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import AgentTextRunner, ChatMessage
 from agent_search_gateway.search_request import parse_search_request
 from tests.support.agent_search import agent_orchestrator, web_markdown
 

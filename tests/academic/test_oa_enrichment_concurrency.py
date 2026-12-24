@@ -6,7 +6,7 @@ import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.academic.enrichment import enrich_paper_records
-from agent_search_gateway.models import OAResolution
+from agent_search_gateway.contracts.results import OAResolution
 from tests.academic.test_cached_oa_resolver import _GatedResolver, _watch_followers
 from tests.academic.test_oa_enrichment import _record
 

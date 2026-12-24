@@ -7,14 +7,16 @@ import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
+from agent_search_gateway.contracts.inputs import BoundSearch, SearchInputs
+from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
 from agent_search_gateway.credential_pool import CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm import prompts
-from agent_search_gateway.models import AgentInvocation, LLMInvocation, SearchEntry, SearchRequest
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators import search_plan
 from agent_search_gateway.orchestrators.search_plan import SearchKey, Selected, resolve_selection
 from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -26,7 +28,6 @@ from agent_search_gateway.providers.pooled import (
     PooledOAResolver,
     PooledWebProvider,
 )
-from agent_search_gateway.providers.search_inputs import BoundSearch, SearchInputs
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search_request import parse_search_request
 from tests.support.fakes import FakeKeywordSearchProvider, pooled_web

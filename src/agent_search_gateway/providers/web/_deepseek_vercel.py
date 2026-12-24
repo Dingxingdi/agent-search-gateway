@@ -11,9 +11,9 @@ from typing import Literal
 
 import httpx
 
+from ...contracts.options import OptionError, strict_json_loads
 from ...errors import ConfigFailure, ErrorCode, ExecutionFailure
 from ...observability import SecretValue, log_event
-from ...provider_options import OptionError, strict_json_loads
 from ..response import ResponseContext
 from .common import JsonRequester, failure, parser_diagnostics
 

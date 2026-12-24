@@ -8,15 +8,15 @@ from pathlib import Path
 import pytest
 from _pytest.logging import LogCaptureFixture
 
+from agent_search_gateway.contracts.options import OptionsMap
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import (
-    ErrorResponse,
     ProviderInventory,
     SearchEntry,
     SearchRequest,
     StatusRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.paths import RuntimePaths
@@ -27,7 +27,6 @@ from agent_search_gateway.protocol import (
     parse_response_frame,
     send_request,
 )
-from agent_search_gateway.provider_options import OptionsMap
 from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.runtime import OptionPrivacy
 from agent_search_gateway.url_normalization import normalize_url

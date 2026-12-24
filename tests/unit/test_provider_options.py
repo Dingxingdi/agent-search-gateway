@@ -6,7 +6,7 @@ from datetime import date, datetime, time
 
 import pytest
 
-from agent_search_gateway.provider_options import (
+from agent_search_gateway.contracts.options import (
     OperationPolicy,
     OptionError,
     PreparedOptions,

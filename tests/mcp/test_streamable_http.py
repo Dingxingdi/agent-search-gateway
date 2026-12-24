@@ -13,9 +13,9 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from starlette.applications import Starlette
 
+from agent_search_gateway.contracts.results import SuccessResponse
 from agent_search_gateway.mcp import server as gateway_server
 from agent_search_gateway.mcp.adapter import GatewayAdapter
-from agent_search_gateway.models import SuccessResponse
 from agent_search_gateway.paths import RuntimePaths
 from tests.mcp._support import RecordingClient, running_http
 

@@ -22,9 +22,10 @@ import pytest
 from agent_search_gateway import cli
 from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.config import ResolvedConfig
+from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import StageDecision, URLStatus
+from agent_search_gateway.models import URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.http import _parse_retry_after
 from agent_search_gateway.providers.web._json_projection import (

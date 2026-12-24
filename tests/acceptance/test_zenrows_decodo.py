@@ -11,14 +11,9 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import join_cleanup
+from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
-from agent_search_gateway.models import (
-    ErrorResponse,
-    SearchEntry,
-    SearchRequest,
-    URLFetchRequest,
-    URLStatus,
-)
+from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.pooled import PooledWebProvider

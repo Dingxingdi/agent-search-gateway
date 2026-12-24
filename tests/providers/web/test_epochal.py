@@ -11,14 +11,14 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.contracts.inputs import SearchInputs, prefer_question
+from agent_search_gateway.contracts.options import OptionError, prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.provider_options import OptionError, prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.search_inputs import SearchInputs, prefer_question
 from agent_search_gateway.providers.web.epochal import EpochalAdapter
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget
 from agent_search_gateway.url_normalization import normalize_url

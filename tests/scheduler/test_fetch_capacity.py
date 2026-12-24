@@ -10,20 +10,21 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, CapacityLease
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.contracts.execution import (
+    ChatMessage,
+    FetchReservation,
+    LLMInvocation,
+    NativeAdapters,
+    ReservableFetchProvider,
+)
+from agent_search_gateway.contracts.options import OptionError, PreparedOptions
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import FetchOutcome, LLMInvocation, RetryPolicy, URLStatus
+from agent_search_gateway.models import FetchOutcome, RetryPolicy, URLStatus
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.provider_options import OptionError, PreparedOptions
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
-    FetchReservation,
-    NativeAdapters,
-    ReservableFetchProvider,
-    URLFetchCandidate,
-)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.parallel import ParallelAdapter

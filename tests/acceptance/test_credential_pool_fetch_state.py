@@ -9,15 +9,10 @@ import httpx
 import pytest
 
 from agent_search_gateway import runtime as runtime_module
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.credential_pool import CredentialPool
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
-from agent_search_gateway.models import (
-    ErrorResponse,
-    SuccessResponse,
-    URLFetchRequest,
-    URLRecord,
-    URLStatus,
-)
+from agent_search_gateway.models import URLFetchRequest, URLRecord, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.http import HttpExecutor

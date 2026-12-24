@@ -10,10 +10,10 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
 from agent_search_gateway.models import (
-    ErrorResponse,
     SearchEntry,
     SearchRequest,
     URLFetchRequest,

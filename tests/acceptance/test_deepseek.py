@@ -7,12 +7,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
 from agent_search_gateway.models import (
-    ErrorResponse,
     SearchEntry,
     SearchRequest,
-    SuccessResponse,
     URLFetchRequest,
     URLRecord,
     URLStatus,

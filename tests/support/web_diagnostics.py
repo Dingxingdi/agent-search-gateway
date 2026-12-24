@@ -8,6 +8,8 @@ from typing import cast
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import URLFetchProvider
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import (
     DiagnosticText,
@@ -15,7 +17,6 @@ from agent_search_gateway.observability import (
     SecretRedactor,
     SecretValue,
 )
-from agent_search_gateway.providers.contracts import URLFetchCandidate, URLFetchProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import provider_response

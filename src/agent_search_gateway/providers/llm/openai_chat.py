@@ -2,9 +2,8 @@
 
 from collections.abc import Mapping, Sequence
 
+from ...contracts.execution import ChatMessage, LLMInvocation
 from ...errors import ErrorCode, ExecutionFailure
-from ...models import LLMInvocation
-from ..contracts import ChatMessage
 from ..diagnostics import best_effort_diagnostics
 from ..response import ResponseContext
 from .common import ProtocolLLMClient

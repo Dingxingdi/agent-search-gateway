@@ -9,20 +9,21 @@ from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 from ..academic.aggregator import PaperAggregator
+from ..contracts.execution import (
+    AcademicSearchProvider,
+    AgentInvocation,
+    KeywordSearchProvider,
+    LLMInvocation,
+    OAResolver,
+)
+from ..contracts.options import PreparedOptions
+from ..contracts.results import KeywordSearchHit, PaperSearchHit, SearchRecord
 from ..errors import ErrorCode, ExecutionFailure, InputFailure, ParserFailure
 from ..llm.stages import LLMStages
 from ..llm_search_parser import parse_search_markdown
-from ..models import AgentInvocation, LLMInvocation, SearchRecord, SearchRequest
+from ..models import SearchRequest
 from ..observability import elapsed_ms, log_event, search_invocation_context, target_url_for_log
 from ..paper_search_parser import parse_paper_markdown
-from ..provider_options import PreparedOptions
-from ..providers.contracts import (
-    AcademicSearchProvider,
-    KeywordSearchHit,
-    KeywordSearchProvider,
-    OAResolver,
-    PaperSearchHit,
-)
 from ..providers.diagnostics import (
     CandidateCounts,
     diagnostic_fields_from_failure,

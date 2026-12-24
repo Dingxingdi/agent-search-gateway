@@ -2,15 +2,14 @@ import json
 
 import pytest
 
+from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
-    ErrorResponse,
-    LLMInvocation,
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
     StatusRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.protocol import (

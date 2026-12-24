@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.models import AgentInvocation, LLMInvocation
 from agent_search_gateway.provider_config import ProviderSet, resolve_providers
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,

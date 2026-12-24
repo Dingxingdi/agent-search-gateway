@@ -9,11 +9,11 @@ from typing import cast
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.options import OptionError, PreparedOptions, prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.provider_options import OptionError, PreparedOptions, prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
 from agent_search_gateway.url_normalization import normalize_url

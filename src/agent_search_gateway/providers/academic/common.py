@@ -8,9 +8,9 @@ from collections.abc import Callable, Mapping
 from datetime import date
 from typing import Any, Protocol
 
+from ...contracts.results import PaperSearchHit
 from ...errors import ErrorCode, ProtocolFailure
 from ...observability import log_event
-from ..contracts import PaperSearchHit
 from ..diagnostics import CandidateCounts
 from ..http import ResponseDiagnosticExtractor, join_endpoint
 from ..response import ResponseContext

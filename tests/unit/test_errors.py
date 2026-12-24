@@ -1,5 +1,6 @@
 import pytest
 
+from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
     ConfigFailure,
@@ -9,7 +10,6 @@ from agent_search_gateway.errors import (
     InputFailure,
     ProtocolFailure,
 )
-from agent_search_gateway.models import ErrorResponse
 from agent_search_gateway.protocol import encode_response, parse_response_frame
 
 

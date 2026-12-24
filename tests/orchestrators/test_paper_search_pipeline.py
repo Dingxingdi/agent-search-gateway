@@ -7,24 +7,19 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import (
-    AgentInvocation,
-    LLMInvocation,
-    OAResolution,
-    SearchRequest,
-    URLStatus,
-)
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
+    AgentInvocation,
     AgentTextRunner,
     ChatMessage,
-    KeywordSearchHit,
+    LLMInvocation,
     OAResolver,
-    PaperSearchHit,
 )
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.models import SearchRequest, URLStatus
+from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url
@@ -609,8 +604,8 @@ async def test_duplicate_hits_merge_then_resolve_doi_once_and_admit_only_landing
 async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetch(
     tmp_path: Path, abstract: str
 ) -> None:
+    from agent_search_gateway.contracts.results import URLFetchCandidate
     from agent_search_gateway.models import URLRecord, URLStatus
-    from agent_search_gateway.providers.contracts import URLFetchCandidate
     from tests.orchestrators.test_url_fetch_flow import _build as build_fetch
     from tests.orchestrators.test_url_fetch_flow import _FlowClient
     from tests.support.fakes import FakeURLFetchProvider

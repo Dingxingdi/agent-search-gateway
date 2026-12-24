@@ -3,8 +3,7 @@ import os
 import httpx
 import pytest
 
-from agent_search_gateway.models import LLMInvocation
-from agent_search_gateway.providers.contracts import KeywordSearchProvider
+from agent_search_gateway.contracts.execution import KeywordSearchProvider, LLMInvocation
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from tests.support.live_config import build_live_config, chat_settings, direct_adapters, live_retry

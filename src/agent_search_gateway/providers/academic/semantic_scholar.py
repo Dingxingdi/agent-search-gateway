@@ -5,14 +5,14 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 
-from ...observability import SecretValue, log_event
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ..contracts import PaperSearchHit
+from ...contracts.results import PaperSearchHit
+from ...observability import SecretValue, log_event
 from ..diagnostics import CandidateCounts, best_effort_diagnostics, safe_diagnostic_fields
 from ..http import validate_query_params
 from ..response import ResponseContext

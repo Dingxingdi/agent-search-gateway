@@ -8,9 +8,9 @@ from dataclasses import dataclass, field
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.providers.contracts import KeywordSearchProvider, URLFetchProvider
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,

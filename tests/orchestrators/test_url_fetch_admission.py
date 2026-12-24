@@ -4,20 +4,21 @@ from collections.abc import Mapping, Sequence
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.contracts.execution import (
+    ChatMessage,
+    LLMInvocation,
+    ReservableFetchProvider,
+)
+from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
     ErrorCode,
     ExecutionFailure,
     InputFailure,
 )
-from agent_search_gateway.models import LLMInvocation, URLStatus
+from agent_search_gateway.models import URLStatus
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
-    ReservableFetchProvider,
-    URLFetchCandidate,
-)
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore

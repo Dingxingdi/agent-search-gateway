@@ -7,8 +7,8 @@ from collections.abc import Callable, Sequence
 import pytest
 
 from agent_search_gateway import input_limits
+from agent_search_gateway.contracts.execution import ChatMessage
 from agent_search_gateway.llm import prompts
-from agent_search_gateway.providers.contracts import ChatMessage
 
 MARKER = "[... truncated ...]"
 
@@ -518,11 +518,11 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
     import httpx
 
     from agent_search_gateway.concurrency import CapacityGate
+    from agent_search_gateway.contracts.execution import LLMInvocation, PreparedLLMClient
     from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
     from agent_search_gateway.errors import ExecutionFailure
-    from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry
+    from agent_search_gateway.models import RetryPolicy, SearchEntry
     from agent_search_gateway.observability import SecretValue
-    from agent_search_gateway.providers.contracts import PreparedLLMClient
     from agent_search_gateway.providers.http import HttpExecutor
     from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
     from agent_search_gateway.providers.llm.options import prepare_search_llm_invocation

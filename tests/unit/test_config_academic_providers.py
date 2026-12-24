@@ -1,8 +1,8 @@
 import pytest
 
+from agent_search_gateway.contracts.options import OptionError, prepare_options
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.provider_config import ResolvedProvider
-from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.academic.registry import (
     AcademicProviderRegistration,
     AcademicProviderRegistry,

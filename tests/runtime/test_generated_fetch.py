@@ -7,22 +7,19 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.options import OptionError
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.prompts import fetch_content_messages
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
+from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.provider_options import OptionError
 from agent_search_gateway.providers import generated_fetch
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
-    PreparedLLMClient,
-    URLFetchCandidate,
-)
 from agent_search_gateway.providers.generated_fetch import LLMFetchProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient

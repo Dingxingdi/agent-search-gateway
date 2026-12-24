@@ -5,8 +5,8 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal
 
+from .contracts.results import PaperSearchHit
 from .errors import InputFailure, ParserFailure
-from .providers.contracts import PaperSearchHit
 from .url_normalization import normalize_url
 
 _HEADING = "## Paper"

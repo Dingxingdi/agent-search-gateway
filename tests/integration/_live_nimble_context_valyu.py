@@ -16,9 +16,10 @@ import pytest
 
 from agent_search_gateway import cli
 from agent_search_gateway.config import ResolvedConfig
+from agent_search_gateway.contracts.results import ErrorResponse, Response, StageDecision
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import ErrorResponse, Request, Response, StageDecision, URLStatus
+from agent_search_gateway.models import Request, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.runtime import HttpClientFactory, Runtime

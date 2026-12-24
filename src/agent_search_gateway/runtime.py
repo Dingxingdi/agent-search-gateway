@@ -15,34 +15,12 @@ from .academic.aggregator import PaperAggregator
 from .academic.cached_resolver import CachedOAResolver
 from .concurrency import CapacityGate, ProviderQuotaManager, join_cleanup, make_capacity_gate
 from .config import ResolvedConfig, ResolvedCredential, ResolvedLLMInvocationPool
-from .credential_pool import CredentialMember, CredentialPool
-from .errors import ConfigFailure, ErrorCode
-from .llm.stages import LLMStages
-from .models import (
-    PUBLIC_INTERFACES,
-    AgentInvocation,
-    LLMInvocation,
-    ProviderInventory,
-    RetryPolicy,
-)
-from .observability import log_event
-from .orchestrators.fetch import FetchOrchestrator
-from .orchestrators.search import SearchOrchestrator
-from .orchestrators.search_plan import SearchKey
-from .paths import RuntimePaths
-from .provider_config import ResolvedProvider
-from .provider_options import prepare_options
-from .providers.academic.registry import (
-    AcademicProviderRegistration,
-    AcademicProviderRegistry,
-    OAResolverRegistration,
-    OAResolverRegistry,
-)
-from .providers.agent.runner import AntigravityRunner
-from .providers.contracts import (
+from .contracts.execution import (
     AcademicSearchProvider,
+    AgentInvocation,
     KeywordSearchProvider,
     LLMClient,
+    LLMInvocation,
     NativeAdapters,
     OAResolver,
     OAResolverMember,
@@ -51,6 +29,25 @@ from .providers.contracts import (
     ReservableLLMClient,
     WebAdapter,
 )
+from .contracts.instances import PUBLIC_INTERFACES
+from .contracts.options import prepare_options
+from .credential_pool import CredentialMember, CredentialPool
+from .errors import ConfigFailure, ErrorCode
+from .llm.stages import LLMStages
+from .models import ProviderInventory, RetryPolicy
+from .observability import log_event
+from .orchestrators.fetch import FetchOrchestrator
+from .orchestrators.search import SearchOrchestrator
+from .orchestrators.search_plan import SearchKey
+from .paths import RuntimePaths
+from .provider_config import ResolvedProvider
+from .providers.academic.registry import (
+    AcademicProviderRegistration,
+    AcademicProviderRegistry,
+    OAResolverRegistration,
+    OAResolverRegistry,
+)
+from .providers.agent.runner import AntigravityRunner
 from .providers.generated_fetch import AgentFetchProvider, LLMFetchProvider
 from .providers.http import HttpExecutor
 from .providers.llm.anthropic_messages import AnthropicMessagesClient

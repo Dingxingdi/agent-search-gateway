@@ -2,8 +2,9 @@
 
 import re
 
-from ...models import AgentInvocation, SearchEntry
-from ...provider_options import OptionError
+from ...contracts.execution import AgentInvocation
+from ...contracts.options import OptionError
+from ...models import SearchEntry
 
 
 def is_safe_agent_command(command: str) -> bool:

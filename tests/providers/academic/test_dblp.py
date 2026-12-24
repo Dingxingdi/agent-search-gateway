@@ -7,9 +7,9 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
+from agent_search_gateway.contracts.options import prepare_options
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.provider_options import prepare_options
 from agent_search_gateway.providers.academic import dblp
 from agent_search_gateway.providers.academic.dblp import DblpProvider
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure

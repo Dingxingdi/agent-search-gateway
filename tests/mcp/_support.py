@@ -22,9 +22,10 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from starlette.applications import Starlette
 
+from agent_search_gateway.contracts.results import Response, SuccessResponse
 from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.mcp.server import create_http_app, create_server
-from agent_search_gateway.models import Request, Response, SuccessResponse
+from agent_search_gateway.models import Request
 from agent_search_gateway.paths import RuntimePaths
 
 

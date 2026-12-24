@@ -4,8 +4,9 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 
-from ...models import LLMInvocation, SearchEntry
-from ...provider_options import OperationPolicy, OptionError, merge_request_options
+from ...contracts.execution import LLMInvocation
+from ...contracts.options import OperationPolicy, OptionError, merge_request_options
+from ...models import SearchEntry
 
 CHAT_RESERVED_FIELDS = frozenset({"model", "messages"})
 _CHAT_PAIR = ("openai", "chat_completions")

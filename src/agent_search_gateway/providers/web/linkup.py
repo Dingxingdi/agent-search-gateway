@@ -3,9 +3,8 @@
 import logging
 from collections.abc import Mapping
 
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...provider_options import (
+from ...contracts.inputs import BoundSearch, SearchInputs, prefer_question, require_terms
+from ...contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -13,11 +12,12 @@ from ...provider_options import (
     compose_parameters,
     prepare_options,
 )
-from ...providers.contracts import KeywordSearchHit, URLFetchCandidate
+from ...contracts.results import KeywordSearchHit, URLFetchCandidate
+from ...errors import ExecutionFailure
+from ...observability import SecretValue, log_event
 from ...url_normalization import NormalizedURL
 from ..diagnostics import CandidateCounts, best_effort_diagnostics
 from ..response import ResponseContext
-from ..search_inputs import BoundSearch, SearchInputs, prefer_question, require_terms
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,

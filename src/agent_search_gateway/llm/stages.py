@@ -6,18 +6,20 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Literal
 
-from ..credential_pool import CredentialReservation
-from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from ..input_limits import PreparedInput
-from ..models import AgentInvocation, LLMInvocation, StageDecision
-from ..observability import agent_model_context, elapsed_ms, log_event
-from ..providers.contracts import (
+from ..contracts.execution import (
+    AgentInvocation,
     AgentTextRunner,
     ChatMessage,
     LLMClient,
+    LLMInvocation,
     PreparedLLMClient,
     ReservableLLMClient,
 )
+from ..contracts.results import StageDecision
+from ..credential_pool import CredentialReservation
+from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
+from ..input_limits import PreparedInput
+from ..observability import agent_model_context, elapsed_ms, log_event
 from ..providers.diagnostics import diagnostic_fields_from_failure
 from ..rate_limit import SelectionBudget
 from ..scheduler.llm import FetchLLMScheduler

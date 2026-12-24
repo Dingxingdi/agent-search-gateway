@@ -9,13 +9,13 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.contracts.options import OptionError, prepare_options
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers._alphaxiv_url import paper_id
-from agent_search_gateway.providers.contracts import URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.alphaxiv import AlphaXivFetchAdapter
 from agent_search_gateway.rate_limit import RateGate

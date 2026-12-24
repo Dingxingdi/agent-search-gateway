@@ -3,16 +3,16 @@
 import logging
 from collections.abc import Mapping
 
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
     validate_encoded_query,
 )
-from ...providers.contracts import KeywordSearchHit
+from ...contracts.results import KeywordSearchHit
+from ...errors import ExecutionFailure
+from ...observability import SecretValue, log_event
 from ..diagnostics import CandidateCounts
 from ..response import ResponseContext
 from .common import (

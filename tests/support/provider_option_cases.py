@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
-from agent_search_gateway.provider_options import PreparedOptions, prepare_options
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.options import PreparedOptions, prepare_options
+from agent_search_gateway.contracts.results import (
     KeywordSearchHit,
     PaperSearchHit,
     URLFetchCandidate,

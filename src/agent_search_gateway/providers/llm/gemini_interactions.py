@@ -3,8 +3,7 @@
 from collections.abc import Mapping, Sequence
 from typing import cast
 
-from ...models import LLMInvocation
-from ..contracts import ChatMessage
+from ...contracts.execution import ChatMessage, LLMInvocation
 from .common import NativeLLMClient
 
 

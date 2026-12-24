@@ -6,12 +6,12 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, NativeAdapters
+from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
-from agent_search_gateway.providers.contracts import ChatMessage, NativeAdapters, URLFetchCandidate
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from agent_search_gateway.request_ids import bind_request_id
@@ -82,9 +82,9 @@ def _scheduler(
 async def test_generated_fetch_rejection_skips_judge_and_allows_fallback(
     response: str, with_fallback: bool
 ) -> None:
+    from agent_search_gateway.contracts.execution import FetchReservation
     from agent_search_gateway.errors import ParserFailure
     from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
-    from agent_search_gateway.providers.contracts import FetchReservation
 
     class GeneratedProvider(PooledWebProvider):
         async def fetch_reserved(

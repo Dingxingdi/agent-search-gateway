@@ -12,16 +12,14 @@ import pytest
 
 from agent_search_gateway import __version__
 from agent_search_gateway.cli import _request_from_args, build_parser, main, run_command
+from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
 from agent_search_gateway.doctor import DoctorCheck, DoctorReport, DoctorStatus
 from agent_search_gateway.errors import ConfigFailure, DaemonUnavailable, ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
-    ErrorResponse,
     Request,
-    Response,
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.observability import DebugLoggingSession

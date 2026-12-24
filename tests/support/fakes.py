@@ -6,18 +6,21 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import LLMInvocation, OAResolution
-from agent_search_gateway.provider_options import NativeOptions, OperationPolicy, PreparedOptions
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     ChatMessage,
-    KeywordSearchHit,
+    LLMInvocation,
     NativeAdapters,
-    PaperSearchHit,
-    URLFetchCandidate,
     WebAdapter,
 )
+from agent_search_gateway.contracts.options import NativeOptions, OperationPolicy, PreparedOptions
+from agent_search_gateway.contracts.results import (
+    KeywordSearchHit,
+    OAResolution,
+    PaperSearchHit,
+    URLFetchCandidate,
+)
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.rate_limit import RateGate
 from agent_search_gateway.url_normalization import NormalizedURL

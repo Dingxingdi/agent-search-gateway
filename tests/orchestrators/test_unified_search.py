@@ -10,13 +10,19 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
+from agent_search_gateway.contracts.execution import (
+    AgentInvocation,
+    ChatMessage,
+    LLMInvocation,
+    NativeAdapters,
+)
+from agent_search_gateway.contracts.inputs import BoundSearch, require_terms
+from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
+from agent_search_gateway.contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import (
-    AgentInvocation,
-    LLMInvocation,
-    OAResolution,
     RetryPolicy,
     SearchEntry,
     SearchRequest,
@@ -35,17 +41,9 @@ from agent_search_gateway.orchestrators.search_plan import (
     prepare_calls,
     prepare_plan,
 )
-from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
-    KeywordSearchHit,
-    NativeAdapters,
-    PaperSearchHit,
-)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.providers.search_inputs import BoundSearch, require_terms
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore

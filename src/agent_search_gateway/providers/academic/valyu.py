@@ -3,16 +3,16 @@
 import logging
 
 from ...academic.normalization import normalize_arxiv_id, normalize_doi
-from ...errors import InputFailure
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
+from ...contracts.results import PaperSearchHit
+from ...errors import InputFailure
+from ...observability import SecretValue
 from ...url_normalization import normalize_url
-from ..contracts import PaperSearchHit
 from ..response import ResponseContext
 from .common import (
     SEARCH_RESPONSE_CONTROLS,

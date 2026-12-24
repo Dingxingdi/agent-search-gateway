@@ -17,10 +17,10 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.input_limits import MAX_PREVIEW_SCAN_BYTES
 from agent_search_gateway.llm.prompts import judge_messages
-from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.agent.antigravity_cli import run_antigravity
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure

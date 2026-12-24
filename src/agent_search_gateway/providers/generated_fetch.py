@@ -3,14 +3,20 @@
 from copy import deepcopy
 from dataclasses import replace
 
+from ..contracts.execution import (
+    AgentInvocation,
+    ChatMessage,
+    FetchReservation,
+    LLMInvocation,
+    ReservableLLMClient,
+)
+from ..contracts.options import NativeOptions, OptionError, PreparedOptions
+from ..contracts.results import URLFetchCandidate
 from ..fetch_content_parser import parse_fetch_markdown
 from ..llm.prompts import fetch_content_messages
-from ..models import AgentInvocation, LLMInvocation
-from ..provider_options import NativeOptions, OptionError, PreparedOptions
 from ..rate_limit import SelectionBudget
 from ..url_normalization import NormalizedURL
 from .agent.runner import AntigravityRunner
-from .contracts import ChatMessage, FetchReservation, ReservableLLMClient, URLFetchCandidate
 from .llm.options import prepare_llm_invocation
 
 

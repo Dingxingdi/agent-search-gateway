@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.url_normalization import normalize_url

@@ -16,9 +16,9 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, with_config
 from starlette.applications import Starlette
 from typing_extensions import TypedDict
 
+from ..contracts.options import OptionError
 from ..errors import InputFailure
 from ..paths import RuntimePaths
-from ..provider_options import OptionError
 from .adapter import AdapterFailure, GatewayAdapter
 
 

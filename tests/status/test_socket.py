@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from agent_search_gateway.models import SuccessResponse
+from agent_search_gateway.contracts.results import SuccessResponse
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import encode_response
 from agent_search_gateway.status import run_status

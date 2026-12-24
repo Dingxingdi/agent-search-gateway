@@ -3,9 +3,9 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts.options import prepare_options
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import prepare_options
 from agent_search_gateway.providers.academic.defaults import build_default_oa_resolver_registry
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.http import HttpStatusFailure

@@ -6,11 +6,11 @@ from unittest.mock import patch
 import pytest
 
 from agent_search_gateway.config import ResolvedLLMInvocationPool
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, StageDecision
-from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.support.fakes import FakeLLMClient
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm

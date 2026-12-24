@@ -7,16 +7,16 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.contracts.execution import NativeAdapters
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import OptionError, prepare_options
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy, SearchEntry
-from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
-from agent_search_gateway.providers.contracts import NativeAdapters
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledAcademicProvider
-from agent_search_gateway.providers.search_inputs import SearchInputs
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_candidate_counts,

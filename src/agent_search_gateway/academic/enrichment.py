@@ -7,10 +7,10 @@ import logging
 from dataclasses import replace
 
 from ..concurrency import join_cleanup
+from ..contracts.execution import OAResolver
+from ..contracts.results import OAResolution, PaperRecord
 from ..errors import ExecutionFailure, ProtocolFailure
-from ..models import OAResolution, PaperRecord
 from ..observability import log_event
-from ..providers.contracts import OAResolver
 from ..providers.diagnostics import (
     best_effort_diagnostics,
     diagnostic_fields_from_failure,

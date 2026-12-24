@@ -3,7 +3,7 @@ import os
 import httpx
 import pytest
 
-from agent_search_gateway.providers.contracts import KeywordSearchProvider, URLFetchProvider
+from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.live_config import build_live_config, direct_adapters
 

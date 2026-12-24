@@ -1,7 +1,7 @@
 """Parse the shared generated Fetch response without rewriting the page body."""
 
+from .contracts.results import URLFetchCandidate
 from .errors import ParserFailure
-from .providers.contracts import URLFetchCandidate
 
 
 class FetchUnavailable(Exception):

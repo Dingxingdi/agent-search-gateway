@@ -19,7 +19,7 @@ from agent_search_gateway import __version__
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.config import ResolvedConfig
-from agent_search_gateway.providers.contracts import PaperSearchHit
+from agent_search_gateway.contracts.results import PaperSearchHit
 from agent_search_gateway.providers.http import _parse_retry_after
 from tests.support import live_config as live
 from tests.support.template_config import anonymous_dblp_rates

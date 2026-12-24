@@ -4,15 +4,10 @@ from pathlib import Path
 import pytest
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import (
-    ErrorResponse,
-    SearchEntry,
-    SearchRequest,
-    ShutdownRequest,
-    SuccessResponse,
-)
+from agent_search_gateway.models import SearchEntry, SearchRequest, ShutdownRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.agent import antigravity_cli as adapter
 from agent_search_gateway.providers.defaults import build_default_registry

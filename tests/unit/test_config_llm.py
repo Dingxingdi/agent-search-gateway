@@ -7,8 +7,8 @@ import pytest
 
 from agent_search_gateway import config
 from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.models import AgentInvocation, LLMInvocation
 from agent_search_gateway.providers.registry import ProviderRegistry
 from tests.support.native_config import resolve_with_postprocessor
 

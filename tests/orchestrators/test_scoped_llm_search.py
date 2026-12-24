@@ -8,15 +8,16 @@ from pathlib import Path
 import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
     ChatMessage,
     LLMClient,
+    LLMInvocation,
     OAResolver,
 )
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.models import SearchEntry, SearchRequest
+from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import normalize_url
 from agent_search_gateway.url_store import URLStore

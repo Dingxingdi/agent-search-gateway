@@ -6,14 +6,14 @@ import logging
 from collections.abc import Mapping
 
 from ...academic.normalization import normalize_openalex_id
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ..contracts import PaperSearchHit
+from ...contracts.results import PaperSearchHit
+from ...observability import SecretValue
 from ..http import validate_query_params
 from ..response import ResponseContext
 from .common import (

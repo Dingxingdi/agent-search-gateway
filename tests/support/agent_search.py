@@ -6,16 +6,17 @@ from datetime import date
 from pathlib import Path
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
-from agent_search_gateway.models import AgentInvocation, LLMInvocation
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
+    AgentInvocation,
     AgentTextRunner,
     ChatMessage,
+    LLMInvocation,
     OAResolver,
-    PaperSearchHit,
 )
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import PaperSearchHit
+from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.result_writer import ResultWriter
 from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import FakeAcademicSearchProvider

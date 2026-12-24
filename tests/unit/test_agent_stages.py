@@ -3,14 +3,14 @@ from collections.abc import Sequence
 
 import pytest
 
+from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.options import OptionError
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.prompts import llm_search_messages
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import AgentInvocation, LLMInvocation, SearchEntry
+from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.observability import agent_model_is_private
-from agent_search_gateway.provider_options import OptionError
 from agent_search_gateway.providers.agent.options import prepare_search_agent_invocation
-from agent_search_gateway.providers.contracts import ChatMessage
 from tests.support.fakes import FakeLLMClient
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger

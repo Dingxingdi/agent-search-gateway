@@ -1,5 +1,7 @@
 import pytest
 
+from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
@@ -15,11 +17,6 @@ from agent_search_gateway.providers.catalog import (
     ProviderCatalog,
     build_provider_catalog,
     validate_custom_llm,
-)
-from agent_search_gateway.providers.contracts import (
-    KeywordSearchHit,
-    ProviderCapabilities,
-    URLFetchCandidate,
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
@@ -321,7 +318,7 @@ def test_alphaxiv_fetch_only_registration() -> None:
 def test_epochal_appends_one_dual_capability_registration() -> None:
     registry = build_default_registry()
     registration = registry.require("epochal")
-    from agent_search_gateway.providers.search_inputs import prefer_question
+    from agent_search_gateway.contracts.inputs import prefer_question
     from agent_search_gateway.providers.web.epochal import EpochalAdapter
 
     assert registration.factory is EpochalAdapter
@@ -370,7 +367,7 @@ def builtin_catalog() -> ProviderCatalog:
 
 
 def test_catalog_keeps_both_valyu_search_registrations() -> None:
-    from agent_search_gateway.providers.search_inputs import prefer_terms
+    from agent_search_gateway.contracts.inputs import prefer_terms
 
     web_registry = build_default_registry()
     academic_registry = build_default_academic_registry()

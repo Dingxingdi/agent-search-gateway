@@ -1,8 +1,9 @@
 import pytest
 
+from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import cheap_check
-from agent_search_gateway.models import LLMInvocation, StageDecision
 from tests.support.fakes import FakeLLMClient
 from tests.support.llm_stages import make_llm_stages
 

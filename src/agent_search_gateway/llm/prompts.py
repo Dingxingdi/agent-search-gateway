@@ -1,7 +1,7 @@
 """Pure prompt builders for gateway LLM stages."""
 
+from ..contracts.execution import ChatMessage
 from ..input_limits import TruncatableMessage
-from ..providers.contracts import ChatMessage
 
 
 def judge_messages(candidate: str) -> tuple[ChatMessage, ...]:

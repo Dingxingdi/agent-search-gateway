@@ -3,14 +3,14 @@
 import logging
 from collections.abc import Mapping
 
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...providers.contracts import KeywordSearchHit
+from ...contracts.results import KeywordSearchHit
+from ...observability import SecretValue
 from ..diagnostics import best_effort_diagnostics
 from ..response import ResponseContext
 from .common import (

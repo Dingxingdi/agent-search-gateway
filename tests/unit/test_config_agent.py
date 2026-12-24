@@ -5,8 +5,8 @@ import copy
 import pytest
 
 from agent_search_gateway.config import AgentProviderConfig, ResolvedConfig, resolve_config
+from agent_search_gateway.contracts.execution import AgentInvocation
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.models import AgentInvocation
 from agent_search_gateway.providers.registry import ProviderRegistry
 from tests.unit.test_config_llm import (
     _INVALID_EXPLICIT_LIMITS,

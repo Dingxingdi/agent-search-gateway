@@ -10,18 +10,12 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import TypeAlias
 
+from ..contracts.options import validate_options_map
+from ..contracts.results import ErrorResponse, Response, SuccessResponse
 from ..errors import DaemonUnavailable, ErrorCode, GatewayError, InputFailure
-from ..models import (
-    ErrorResponse,
-    Request,
-    Response,
-    SearchRequest,
-    SuccessResponse,
-    URLFetchRequest,
-)
+from ..models import Request, SearchRequest, URLFetchRequest
 from ..paths import RuntimePaths
 from ..protocol import send_request
-from ..provider_options import validate_options_map
 from ..request_ids import result_filename
 from ..search_request import parse_search_request
 from ..socket_probe import SocketState

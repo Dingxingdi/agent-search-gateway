@@ -13,9 +13,10 @@ from urllib.parse import urlencode
 import httpx
 
 from agent_search_gateway import __version__
+from agent_search_gateway.contracts.execution import AcademicSearchProvider
+from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.registry import AcademicProviderRegistration
-from agent_search_gateway.providers.contracts import AcademicSearchProvider, KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from tests.support.http import RecordingJsonExecutor

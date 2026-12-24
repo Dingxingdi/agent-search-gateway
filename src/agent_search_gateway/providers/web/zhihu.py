@@ -6,9 +6,8 @@ import time
 from contextlib import suppress
 from dataclasses import replace
 
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...provider_options import (
+from ...contracts.inputs import BoundSearch, SearchInputs
+from ...contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -19,7 +18,9 @@ from ...provider_options import (
     validate_encoded_query,
     validate_native,
 )
-from ..contracts import KeywordSearchHit
+from ...contracts.results import KeywordSearchHit
+from ...errors import ExecutionFailure
+from ...observability import SecretValue, log_event
 from ..diagnostics import (
     CandidateCounts,
     best_effort_diagnostics,
@@ -28,7 +29,6 @@ from ..diagnostics import (
     safe_failure_reason,
 )
 from ..response import ResponseContext
-from ..search_inputs import BoundSearch, SearchInputs
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,

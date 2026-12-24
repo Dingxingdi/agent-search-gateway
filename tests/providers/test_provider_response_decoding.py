@@ -12,8 +12,15 @@ from uuid import UUID
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import (
+    AcademicSearchProvider,
+    KeywordSearchProvider,
+    LLMInvocation,
+    URLFetchProvider,
+)
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
+from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
 from agent_search_gateway.providers.academic.core import CoreProvider
@@ -23,13 +30,6 @@ from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
 from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.academic.valyu import ValyuProvider
-from agent_search_gateway.providers.contracts import (
-    AcademicSearchProvider,
-    KeywordSearchHit,
-    KeywordSearchProvider,
-    URLFetchCandidate,
-    URLFetchProvider,
-)
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient

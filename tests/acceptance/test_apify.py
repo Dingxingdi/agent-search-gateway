@@ -7,8 +7,9 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
-from agent_search_gateway.models import ErrorResponse, URLFetchRequest, URLStatus
+from agent_search_gateway.models import URLFetchRequest, URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.runtime import Runtime

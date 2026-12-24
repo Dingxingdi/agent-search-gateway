@@ -5,21 +5,18 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import NativeAdapters
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import OptionError, prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
 from agent_search_gateway.models import RetryPolicy, SearchEntry
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import OptionError, prepare_options
 from agent_search_gateway.providers.catalog import ProviderInterface
-from agent_search_gateway.providers.contracts import (
-    KeywordSearchHit,
-    NativeAdapters,
-    URLFetchCandidate,
-)
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor

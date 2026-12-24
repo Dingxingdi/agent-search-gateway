@@ -2,9 +2,9 @@
 
 from collections.abc import Mapping
 
+from .contracts.options import OptionError, validate_native
 from .errors import ErrorCode, InputFailure
 from .models import SearchEntry, SearchRequest
-from .provider_options import OptionError, validate_native
 
 _SEARCH_FIELDS = frozenset({"keywords", "question", "providers", "include_others"})
 _ENTRY_FIELDS = frozenset({"model", "extra_body", "interface"})

@@ -24,8 +24,9 @@ import pytest
 from agent_search_gateway import cli
 from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.config import ResolvedConfig
+from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import StageDecision, URLStatus
+from agent_search_gateway.models import URLStatus
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
 from agent_search_gateway.search_result_urls import (

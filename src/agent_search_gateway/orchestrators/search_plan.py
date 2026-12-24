@@ -6,13 +6,18 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Literal, Protocol, TypeAlias, runtime_checkable
 
+from ..contracts.execution import (
+    AcademicSearchProvider,
+    AgentInvocation,
+    KeywordSearchProvider,
+    LLMInvocation,
+)
+from ..contracts.inputs import BoundSearch, SearchInputs, prefer_question
+from ..contracts.options import OptionError
 from ..errors import ErrorCode, ExecutionFailure, InputFailure
-from ..models import AgentInvocation, LLMInvocation, SearchEntry, SearchRequest
-from ..provider_options import OptionError
+from ..models import SearchEntry, SearchRequest
 from ..providers.agent.options import prepare_search_agent_invocation
-from ..providers.contracts import AcademicSearchProvider, KeywordSearchProvider
 from ..providers.llm.options import prepare_search_llm_invocation
-from ..providers.search_inputs import BoundSearch, SearchInputs, prefer_question
 
 
 @dataclass(frozen=True, slots=True)

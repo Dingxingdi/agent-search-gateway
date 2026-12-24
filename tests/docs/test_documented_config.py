@@ -20,8 +20,9 @@ from agent_search_gateway.config import (
     resolve_config,
     resolve_retry_policy,
 )
+from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.errors import ConfigFailure
-from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest, URLFetchRequest
+from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.provider_config import ResolvedProvider
 from agent_search_gateway.providers.academic.defaults import (
@@ -849,7 +850,7 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
 
 
 def test_agent_example_config_matches_documented_command() -> None:
-    from agent_search_gateway.models import AgentInvocation
+    from agent_search_gateway.contracts.execution import AgentInvocation
 
     raw = load_toml(_ROOT / "config.example.toml")
     resolved = resolve_config(raw, build_default_registry(), _stub_environment(raw))
@@ -1177,7 +1178,7 @@ async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_
 
 
 def test_documented_jsonl_matches_the_result_writer(tmp_path: Path) -> None:
-    from agent_search_gateway.models import PaperIdentifiers, PaperRecord, SearchRecord
+    from agent_search_gateway.contracts.results import PaperIdentifiers, PaperRecord, SearchRecord
     from agent_search_gateway.result_writer import ResultWriter
 
     readme = (_ROOT / "README.md").read_text()

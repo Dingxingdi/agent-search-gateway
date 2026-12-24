@@ -9,17 +9,18 @@ from agent_search_gateway.config import (
     load_toml,
     resolve_config,
 )
-from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.doctor import run_doctor
-from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import (
+from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
     prepare_options,
 )
+from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.doctor import run_doctor
+from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.arxiv import ArxivProvider
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -31,7 +32,6 @@ from agent_search_gateway.providers.academic.registry import (
     OAResolverRegistration,
     OAResolverRegistry,
 )
-from agent_search_gateway.providers.contracts import ProviderCapabilities
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration

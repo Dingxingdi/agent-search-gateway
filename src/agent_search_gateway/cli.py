@@ -10,21 +10,15 @@ from pathlib import Path
 from typing import Any, Never, Protocol, TextIO
 
 from . import __version__
+from .contracts.options import OptionError, strict_json_loads, validate_options_map
+from .contracts.results import ErrorResponse, Response, SuccessResponse
 from .daemon import ForegroundDaemon
 from .doctor import DoctorReport, render_doctor, run_doctor
 from .errors import DaemonUnavailable, ErrorCode, GatewayError, InputFailure
-from .models import (
-    ErrorResponse,
-    Request,
-    Response,
-    ShutdownRequest,
-    SuccessResponse,
-    URLFetchRequest,
-)
+from .models import Request, ShutdownRequest, URLFetchRequest
 from .observability import DebugLoggingSession, configure_debug_logging
 from .paths import RuntimePaths
 from .protocol import send_request
-from .provider_options import OptionError, strict_json_loads, validate_options_map
 from .search_request import parse_search_request
 from .status import run_status
 from .url_normalization import normalize_url

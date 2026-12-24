@@ -16,26 +16,27 @@ from unittest.mock import patch
 import httpx
 
 from agent_search_gateway.config import ResolvedConfig, resolve_config
-from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import ErrorResponse, SuccessResponse, URLStatus
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import parse_response_frame
-from agent_search_gateway.provider_options import OperationPolicy, PreparedOptions
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.contracts import KeywordSearchHit, ProviderCapabilities
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
-from agent_search_gateway.providers.search_inputs import (
+from agent_search_gateway.contracts.inputs import (
     BoundSearch,
     SearchInputs,
     prefer_question,
     require_terms,
 )
+from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
+from agent_search_gateway.contracts.results import ErrorResponse, KeywordSearchHit, SuccessResponse
+from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.models import URLStatus
+from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.protocol import parse_response_frame
+from agent_search_gateway.providers.academic.defaults import (
+    build_default_academic_registry,
+    build_default_oa_resolver_registry,
+)
+from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.request_ids import current_request_id
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import NormalizedURL

@@ -2,12 +2,12 @@
 
 import re
 
+from ...contracts.options import NativeOptions, OperationPolicy, OptionError, PreparedOptions
+from ...contracts.results import URLFetchCandidate
 from ...observability import SecretValue
-from ...provider_options import NativeOptions, OperationPolicy, OptionError, PreparedOptions
 from ...url_normalization import NormalizedURL
 from .._alphaxiv_mcp import call_tool
 from .._alphaxiv_url import paper_id
-from ..contracts import URLFetchCandidate
 from ..http import HttpExecutor
 from .common import failure
 

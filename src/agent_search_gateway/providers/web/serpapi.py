@@ -3,15 +3,15 @@
 import logging
 from functools import partial
 
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
     validate_encoded_query,
 )
-from ...providers.contracts import KeywordSearchHit
+from ...contracts.results import KeywordSearchHit
+from ...observability import SecretValue
 from .common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,

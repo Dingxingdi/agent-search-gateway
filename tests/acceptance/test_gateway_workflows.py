@@ -13,17 +13,24 @@ import pytest
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.contracts.execution import (
+    AgentInvocation,
+    KeywordSearchProvider,
+    LLMInvocation,
+)
+from agent_search_gateway.contracts.results import (
+    ErrorResponse,
+    PaperSearchHit,
+    SuccessResponse,
+    URLFetchCandidate,
+)
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.models import (
-    AgentInvocation,
-    ErrorResponse,
-    LLMInvocation,
     RetryPolicy,
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
-    SuccessResponse,
     URLFetchRequest,
     URLStatus,
 )
@@ -32,11 +39,6 @@ from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import parse_response_frame, send_request
-from agent_search_gateway.providers.contracts import (
-    KeywordSearchProvider,
-    PaperSearchHit,
-    URLFetchCandidate,
-)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter

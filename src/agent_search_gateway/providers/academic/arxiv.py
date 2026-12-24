@@ -11,9 +11,7 @@ from typing import cast
 import httpx
 
 from ...academic.normalization import normalize_arxiv_id, normalize_doi
-from ...errors import ProtocolFailure
-from ...observability import log_event
-from ...provider_options import (
+from ...contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -21,7 +19,9 @@ from ...provider_options import (
     compose_parameters,
     prepare_options,
 )
-from ..contracts import PaperSearchHit
+from ...contracts.results import PaperSearchHit
+from ...errors import ProtocolFailure
+from ...observability import log_event
 from ..diagnostics import CandidateCounts
 from ..http import validate_query_params
 from ..response import ResponseContext

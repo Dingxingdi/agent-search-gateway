@@ -1,12 +1,12 @@
 """Jina Reader fetch adapter."""
 
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...providers.contracts import URLFetchCandidate
+from ...contracts.results import URLFetchCandidate
 from ...url_normalization import NormalizedURL
 from .common import OUT_OF_BAND_ACTIONS, TextRequester, configured_string, failure
 

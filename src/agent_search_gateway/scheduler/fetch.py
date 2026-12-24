@@ -7,13 +7,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ..concurrency import join_cleanup
+from ..contracts.execution import FetchReservation, ReservableFetchProvider
+from ..contracts.options import OptionsMap, PreparedOptions, prepare_selected_options
+from ..contracts.results import URLFetchCandidate
 from ..errors import ErrorCode, ExecutionFailure
 from ..fetch_content_parser import FetchUnavailable
 from ..llm.stages import LLMStages, cheap_check
 from ..models import FetchOutcome
 from ..observability import elapsed_ms, fetch_stage_context, log_event, target_url_for_log
-from ..provider_options import OptionsMap, PreparedOptions, prepare_selected_options
-from ..providers.contracts import FetchReservation, ReservableFetchProvider, URLFetchCandidate
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..providers.http import seconds_to_ms
 from ..rate_limit import SelectionBudget

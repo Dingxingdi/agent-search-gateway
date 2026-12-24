@@ -8,8 +8,8 @@ import pytest
 
 import agent_search_gateway
 from agent_search_gateway.config import load_toml, resolve_retry_policy
+from agent_search_gateway.contracts.execution import KeywordSearchProvider
 from agent_search_gateway.errors import ConfigFailure
-from agent_search_gateway.providers.contracts import KeywordSearchProvider
 from tests.integration import test_live_brightdata as brightdata
 from tests.integration import test_live_dblp as dblp
 from tests.integration import test_live_rate_limits_and_inputs as academic

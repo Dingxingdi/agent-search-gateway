@@ -9,15 +9,15 @@ from datetime import date
 from typing import cast
 
 from ...academic.normalization import normalize_dblp_key, normalize_doi
-from ...errors import ProtocolFailure
-from ...observability import log_event
-from ...provider_options import (
+from ...contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ..contracts import PaperSearchHit
+from ...contracts.results import PaperSearchHit
+from ...errors import ProtocolFailure
+from ...observability import log_event
 from ..diagnostics import CandidateCounts
 from ..http import validate_query_params
 from ..response import ResponseContext

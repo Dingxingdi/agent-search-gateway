@@ -7,9 +7,10 @@ from time import monotonic
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage
+from agent_search_gateway.contracts.results import OAResolution
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import AgentInvocation, OAResolution, SearchEntry, SearchRequest
-from agent_search_gateway.providers.contracts import ChatMessage
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from tests.support.agent_search import (
     SHARED_PAPER_ROW,
     WaitingAcademicProvider,

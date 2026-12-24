@@ -59,7 +59,7 @@ class Workload:
 
 
 def workloads() -> list[Workload]:
-    from agent_search_gateway.providers.contracts import (
+    from agent_search_gateway.contracts.results import (
         KeywordSearchHit,
         PaperSearchHit,
         URLFetchCandidate,

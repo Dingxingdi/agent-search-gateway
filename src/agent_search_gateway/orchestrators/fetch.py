@@ -5,11 +5,11 @@ import time
 from collections.abc import Callable, Mapping
 
 from ..concurrency import SingleflightGroup
+from ..contracts.options import OptionError, OptionsMap, PreparedOptions
 from ..errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure, InputFailure
 from ..llm.stages import LLMStages, cheap_check
 from ..models import URLRecord, URLStatus
 from ..observability import elapsed_ms, log_event, target_url_for_log
-from ..provider_options import OptionError, OptionsMap, PreparedOptions
 from ..scheduler.fetch import FetchScheduler
 from ..url_normalization import NormalizedURL, normalize_url
 from ..url_store import URLStore

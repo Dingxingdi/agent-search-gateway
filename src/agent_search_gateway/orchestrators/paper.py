@@ -8,11 +8,11 @@ from collections.abc import Callable, Sequence
 
 from ..academic.aggregator import PaperAggregator
 from ..academic.enrichment import enrich_paper_records
+from ..contracts.execution import AcademicSearchProvider, OAResolver
+from ..contracts.options import PreparedOptions
+from ..contracts.results import PaperRecord, PaperSearchHit
 from ..errors import ErrorCode, ExecutionFailure
-from ..models import PaperRecord
 from ..observability import elapsed_ms, log_event
-from ..provider_options import PreparedOptions
-from ..providers.contracts import AcademicSearchProvider, OAResolver, PaperSearchHit
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..url_store import URLStore
 

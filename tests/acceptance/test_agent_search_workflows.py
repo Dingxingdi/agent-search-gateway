@@ -13,11 +13,11 @@ import pytest
 
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.config import load_toml, resolve_config
+from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage
 from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.models import AgentInvocation, SearchEntry, SearchRequest
+from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
-from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.url_normalization import normalize_url

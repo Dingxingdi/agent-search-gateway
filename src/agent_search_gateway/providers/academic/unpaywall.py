@@ -6,10 +6,7 @@ from collections.abc import Mapping
 from urllib.parse import quote
 
 from ...academic.normalization import normalize_doi
-from ...errors import InputFailure
-from ...models import OAResolution
-from ...observability import SecretValue
-from ...provider_options import (
+from ...contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -17,6 +14,9 @@ from ...provider_options import (
     compose_parameters,
     prepare_options,
 )
+from ...contracts.results import OAResolution
+from ...errors import InputFailure
+from ...observability import SecretValue
 from ...url_normalization import NormalizedURL, normalize_url
 from ..diagnostics import CandidateCounts
 from ..http import HttpStatusFailure, validate_query_params

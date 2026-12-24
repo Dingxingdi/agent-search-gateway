@@ -1,65 +1,55 @@
-"""Provider-facing contracts and candidate value objects."""
+"""Execution protocols, invocations and provider reservations."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from ..models import LLMInvocation, OAResolution
 from ..url_normalization import NormalizedURL
+from .results import KeywordSearchHit, OAResolution, PaperSearchHit, URLFetchCandidate
 
 if TYPE_CHECKING:
     from ..credential_pool import CredentialReservation
     from ..input_limits import PreparedInput
-    from ..provider_options import PreparedOptions
     from ..rate_limit import SelectionBudget
+    from .options import PreparedOptions
 
 ChatMessage = Mapping[str, str]
 AgentTextRunner = Callable[[str | None, Sequence[ChatMessage]], Awaitable[str]]
 
 
 @dataclass(frozen=True, slots=True)
-class KeywordSearchHit:
-    url: str
-    title: str = ""
-    snippet: str = ""
-    raw_content: str = ""
-    content: str = ""
+class LLMInvocation:
+    provider: str
+    model: str = field(repr=False)
+    extra_body: Mapping[str, object] = field(default_factory=dict, repr=False)
+    options_supplied: bool = field(default=False, repr=False)
+    model_supplied: bool = field(default=False, repr=False)
+    search_prepared: bool = field(default=False, repr=False)
+
+    @property
+    def private(self) -> bool:
+        return (
+            self.model_supplied
+            or self.options_supplied
+            or (self.search_prepared and bool(self.extra_body))
+        )
+
+    @property
+    def diagnostic_model(self) -> str:
+        return "-" if self.model_supplied else self.model
 
 
 @dataclass(frozen=True, slots=True)
-class URLFetchCandidate:
-    raw_content: str
-    content: str = ""
+class AgentInvocation:
+    provider: str
+    model: str | None = field(default=None, repr=False)
+    model_supplied: bool = field(default=False, repr=False)
 
-
-@dataclass(frozen=True, slots=True)
-class PaperSearchHit:
-    source: str
-    source_id: str
-    title: str
-    authors: tuple[str, ...] = ()
-    abstract: str = ""
-    doi: str = ""
-    arxiv_id: str = ""
-    published_date: date | None = None
-    updated_date: date | None = None
-    url: str = ""
-    pdf_url: str = ""
-    venue: str = ""
-    topics: tuple[str, ...] = ()
-    citation_count: int | None = None
-    is_open_access: bool | None = None
-    oa_status: str = ""
-    license: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class ProviderCapabilities:
-    search: bool
-    fetch: bool
+    @property
+    def diagnostic_model(self) -> str | None:
+        return "-" if self.model_supplied else self.model
 
 
 @runtime_checkable

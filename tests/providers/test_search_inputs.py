@@ -7,27 +7,24 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 import pytest
 
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy, SearchEntry
-from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import (
+from agent_search_gateway.contracts.execution import KeywordSearchProvider, NativeAdapters
+from agent_search_gateway.contracts.inputs import BoundSearch, SearchInputs
+from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.options import (
     OperationPolicy,
     OptionError,
     PreparedOptions,
     validate_encoded_query,
 )
-from agent_search_gateway.providers.contracts import (
-    KeywordSearchHit,
-    KeywordSearchProvider,
-    NativeAdapters,
-    ProviderCapabilities,
-)
+from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.models import RetryPolicy, SearchEntry
+from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.registry import WebProviderRegistration
-from agent_search_gateway.providers.search_inputs import BoundSearch, SearchInputs
 from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from tests.support.academic_diagnostics import event_fields

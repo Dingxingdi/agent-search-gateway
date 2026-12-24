@@ -12,19 +12,19 @@ import pytest
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedLLMInvocationPool
+from agent_search_gateway.contracts.execution import (
+    AgentInvocation,
+    ChatMessage,
+    LLMInvocation,
+    NativeAdapters,
+)
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import KeywordSearchHit, PaperSearchHit, SuccessResponse
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import (
-    AgentInvocation,
-    LLMInvocation,
-    RetryPolicy,
-    SearchEntry,
-    SearchRequest,
-    SuccessResponse,
-    URLStatus,
-)
+from agent_search_gateway.models import RetryPolicy, SearchEntry, SearchRequest, URLStatus
 from agent_search_gateway.observability import (
     CredentialIdentity,
     SecretValue,
@@ -36,13 +36,6 @@ from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.protocol import send_request
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
-    KeywordSearchHit,
-    NativeAdapters,
-    PaperSearchHit,
-)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider

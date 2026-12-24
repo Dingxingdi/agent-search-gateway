@@ -7,8 +7,8 @@ from contextlib import suppress
 from datetime import date
 from pathlib import Path
 
+from .contracts.results import PaperRecord, SearchRecord
 from .errors import InputFailure
-from .models import PaperRecord, SearchRecord
 from .request_ids import result_filename
 from .url_normalization import normalize_url
 

@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agent_search_gateway import status
+from agent_search_gateway.contracts.results import SuccessResponse
 from agent_search_gateway.errors import ProtocolFailure
-from agent_search_gateway.models import SuccessResponse
 from agent_search_gateway.protocol import (
     _MAX_RESPONSE_FRAME_BYTES,
     encode_response,

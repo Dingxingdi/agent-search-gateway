@@ -11,6 +11,7 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import ResolvedRatePolicy
+from agent_search_gateway.contracts.execution import PreparedLLMClient
 from agent_search_gateway.credential_pool import (
     CredentialMember,
     CredentialPool,
@@ -19,7 +20,6 @@ from agent_search_gateway.credential_pool import (
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.providers.contracts import PreparedLLMClient
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget

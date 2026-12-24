@@ -370,7 +370,7 @@ def test_input_cut_inside_json_string_preserves_the_safe_edges() -> None:
     from collections.abc import Sequence
 
     from agent_search_gateway import input_limits
-    from agent_search_gateway.providers.contracts import ChatMessage
+    from agent_search_gateway.contracts.execution import ChatMessage
 
     logger, stream = structured_test_logger("tests.preview.json_edges")
     original = json.dumps(
@@ -493,7 +493,7 @@ def test_input_and_preview_flags_follow_independent_cuts(
     from collections.abc import Sequence
 
     from agent_search_gateway import input_limits
-    from agent_search_gateway.providers.contracts import ChatMessage
+    from agent_search_gateway.contracts.execution import ChatMessage
 
     logger, stream = structured_test_logger("tests.preview.flags")
     marker = input_limits.TRUNCATION_MARKER
@@ -551,7 +551,7 @@ def test_debug_enabled_after_input_was_fitted_never_previews_partial_wire_bytes(
     from collections.abc import Sequence
 
     from agent_search_gateway import input_limits
-    from agent_search_gateway.providers.contracts import ChatMessage
+    from agent_search_gateway.contracts.execution import ChatMessage
 
     logger, stream = structured_test_logger("tests.preview.debug_switch")
     logger.setLevel(logging.INFO)

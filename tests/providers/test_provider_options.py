@@ -10,12 +10,21 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 import pytest
 
-from agent_search_gateway import provider_options
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config import (
     ResolvedRatePolicy,
     resolve_config,
 )
+from agent_search_gateway.contracts import options as provider_options
+from agent_search_gateway.contracts.execution import (
+    AcademicSearchProvider,
+    KeywordSearchProvider,
+    NativeAdapters,
+    URLFetchProvider,
+)
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import RetryPolicy
@@ -27,20 +36,10 @@ from agent_search_gateway.providers.academic.registry import (
     OAResolverRegistration,
 )
 from agent_search_gateway.providers.catalog import ProviderInterface
-from agent_search_gateway.providers.contracts import (
-    AcademicSearchProvider,
-    KeywordSearchHit,
-    KeywordSearchProvider,
-    NativeAdapters,
-    ProviderCapabilities,
-    URLFetchCandidate,
-    URLFetchProvider,
-)
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
-from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.providers.web import youcom
 from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.rate_limit import RateGate

@@ -7,11 +7,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry, SearchRequest
+from agent_search_gateway.models import RetryPolicy, SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import ChatMessage
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.request_ids import bind_request_id
@@ -97,8 +97,9 @@ def _orchestrator(
 async def test_web_searches_share_first_abstract_after_direct_fetch(
     tmp_path: Path, first: str, second: str
 ) -> None:
-    from agent_search_gateway.models import AgentInvocation, URLRecord, URLStatus
-    from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
+    from agent_search_gateway.contracts.execution import AgentInvocation
+    from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+    from agent_search_gateway.models import URLRecord, URLStatus
     from tests.orchestrators.test_keyword_provider_filtering import _build as build_keyword
     from tests.orchestrators.test_url_fetch_flow import _build as build_fetch
     from tests.orchestrators.test_url_fetch_flow import _FlowClient

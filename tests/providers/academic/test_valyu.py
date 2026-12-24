@@ -8,11 +8,11 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
+from agent_search_gateway.contracts.results import PaperSearchHit
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic import valyu
 from agent_search_gateway.providers.academic.valyu import ValyuProvider
-from agent_search_gateway.providers.contracts import PaperSearchHit
 from agent_search_gateway.providers.response import ResponseContext
 from tests.support.academic_diagnostics import (
     academic_response,

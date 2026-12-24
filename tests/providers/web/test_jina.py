@@ -1,7 +1,7 @@
 import pytest
 
+from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.providers.contracts import URLFetchCandidate
 from agent_search_gateway.providers.web.jina import JinaReaderAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingTextExecutor

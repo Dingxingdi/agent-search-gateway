@@ -4,9 +4,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
+from ...contracts.inputs import SearchBinder, prefer_question
+from ...contracts.options import NativeOptions, OperationPolicy
 from ...observability import SecretValue
-from ...provider_options import NativeOptions, OperationPolicy
-from ..search_inputs import SearchBinder, prefer_question
 
 Requirement = Literal["none", "optional", "required"]
 AcademicProviderFactory = Callable[..., object]

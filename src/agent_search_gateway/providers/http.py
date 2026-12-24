@@ -15,6 +15,7 @@ from typing import Any, Literal, cast
 
 import httpx
 
+from ..contracts.options import validate_encoded_query
 from ..errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput, PreviewProjector
 from ..models import RetryPolicy
@@ -28,7 +29,6 @@ from ..observability import (
 from ..observability import (
     seconds_to_ms as seconds_to_ms,
 )
-from ..provider_options import validate_encoded_query
 from ..rate_limit import RateGate, RateLimitWaitTimeout, consume_initial_rate_budget
 from ..retry import retry_async
 from .diagnostics import (

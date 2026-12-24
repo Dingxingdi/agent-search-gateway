@@ -3,13 +3,13 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts.results import SuccessResponse
 from agent_search_gateway.errors import DaemonUnavailable, ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
     Request,
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
 from agent_search_gateway.protocol import (

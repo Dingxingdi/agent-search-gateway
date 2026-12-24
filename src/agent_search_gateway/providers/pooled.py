@@ -7,11 +7,19 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import Protocol, runtime_checkable
 
-from ..credential_pool import CredentialPool, CredentialReservation
-from ..input_limits import PreparedInput
-from ..models import LLMInvocation, OAResolution, SearchEntry
-from ..observability import log_event
-from ..provider_options import (
+from ..contracts.execution import (
+    AcademicSearchProvider,
+    ChatMessage,
+    FetchReservation,
+    KeywordSearchProvider,
+    LLMInvocation,
+    NativeAdapters,
+    PreparedLLMClient,
+    URLFetchProvider,
+    WebAdapter,
+)
+from ..contracts.inputs import BoundSearch, SearchBinder, SearchInputs, prefer_question
+from ..contracts.options import (
     EncodedQueryTooLarge,
     NativeOptions,
     OperationPolicy,
@@ -19,23 +27,14 @@ from ..provider_options import (
     PreparedOptions,
     prepare_options,
 )
+from ..contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit, URLFetchCandidate
+from ..credential_pool import CredentialPool, CredentialReservation
+from ..input_limits import PreparedInput
+from ..models import SearchEntry
+from ..observability import log_event
 from ..rate_limit import SelectionBudget
 from ..url_normalization import NormalizedURL
-from .contracts import (
-    AcademicSearchProvider,
-    ChatMessage,
-    FetchReservation,
-    KeywordSearchHit,
-    KeywordSearchProvider,
-    NativeAdapters,
-    PaperSearchHit,
-    PreparedLLMClient,
-    URLFetchCandidate,
-    URLFetchProvider,
-    WebAdapter,
-)
 from .http import seconds_to_ms
-from .search_inputs import BoundSearch, SearchBinder, SearchInputs, prefer_question
 
 
 @runtime_checkable

@@ -10,12 +10,12 @@ from typing import TypeVar
 
 from ..concurrency import join_cleanup
 from ..config import FetchLLMStage, ResolvedLLMInvocationPool
+from ..contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient, ReservableLLMClient
+from ..contracts.results import StageDecision
 from ..credential_pool import CredentialReservation
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput
-from ..models import LLMInvocation, StageDecision
 from ..observability import credential_context, elapsed_ms, fetch_stage_context, log_event
-from ..providers.contracts import ChatMessage, PreparedLLMClient, ReservableLLMClient
 from ..providers.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..rate_limit import SelectionBudget
 

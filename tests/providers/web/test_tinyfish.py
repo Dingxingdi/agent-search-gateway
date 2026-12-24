@@ -3,12 +3,12 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.search_inputs import SearchInputs
 from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
