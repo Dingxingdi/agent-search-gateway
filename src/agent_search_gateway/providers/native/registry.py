@@ -7,7 +7,10 @@ from ...contracts.instances import ProviderDefinition
 from .alphaxiv import DEFINITION as ALPHAXIV
 from .baiduqianfan import DEFINITION as BAIDUQIANFAN
 from .brightdata import DEFINITION as BRIGHTDATA
+from .linkup import DEFINITION as LINKUP
+from .parallel import DEFINITION as PARALLEL
 from .tavily import DEFINITION as TAVILY
+from .tinyfish import DEFINITION as TINYFISH
 from .valyu import DEFINITION as VALYU
 from .zenrows import DEFINITION as ZENROWS
 from .zhihu import DEFINITION as ZHIHU
@@ -25,4 +28,15 @@ def definition_map(*providers: ProviderDefinition) -> Mapping[str, ProviderDefin
 
 
 def builtin_definitions() -> Mapping[str, ProviderDefinition]:
-    return definition_map(TAVILY, ZHIHU, BAIDUQIANFAN, ALPHAXIV, VALYU, BRIGHTDATA, ZENROWS)
+    return definition_map(
+        TAVILY,
+        ZHIHU,
+        BAIDUQIANFAN,
+        ALPHAXIV,
+        VALYU,
+        BRIGHTDATA,
+        ZENROWS,
+        LINKUP,
+        PARALLEL,
+        TINYFISH,
+    )

@@ -10,14 +10,14 @@ from agent_search_gateway.contracts.results import (
     PaperSearchHit,
     URLFetchCandidate,
 )
-from agent_search_gateway.providers.web.linkup import LinkupAdapter
+from agent_search_gateway.providers.native.linkup.search import LinkupSearch
 
 CaseKey = tuple[str, str, str]
 
 
 def linkup_search_options() -> PreparedOptions:
     defaults = CASES["web", "linkup", "search"].required_defaults
-    return prepare_options(LinkupAdapter.search_policy, defaults, {})
+    return prepare_options(LinkupSearch.search_policy, defaults, {})
 
 
 @dataclass(frozen=True)

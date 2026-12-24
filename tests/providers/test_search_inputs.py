@@ -24,10 +24,10 @@ from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.parallel.search import ParallelSearch
 from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.registry import WebProviderRegistration
-from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from tests.support.academic_diagnostics import event_fields
 from tests.support.http import RecordingJsonExecutor, provider_response
 
@@ -228,7 +228,7 @@ async def test_parallel_uses_one_expression_and_distinct_objective() -> None:
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="parallel"),
         )
-        assert isinstance(adapter, ParallelAdapter)
+        assert isinstance(adapter, ParallelSearch)
         provider = PooledWebProvider(
             CredentialPool[NativeAdapters](
                 "web", "parallel", [CredentialMember(NativeAdapters(web=adapter))]

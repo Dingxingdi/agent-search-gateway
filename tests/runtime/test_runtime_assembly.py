@@ -34,6 +34,7 @@ from agent_search_gateway.providers.defaults import (
     build_default_registry,
 )
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.parallel.search import ParallelSearch
 from agent_search_gateway.providers.pooled import (
     PooledAcademicProvider,
     PooledLLMClient,
@@ -43,7 +44,6 @@ from agent_search_gateway.providers.pooled import (
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.jina import JinaReaderAdapter
-from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.runtime import Runtime
@@ -726,7 +726,7 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
     assert id(runtime.web_search_providers[0]) == id(runtime.web_fetch_providers[0])
     parallel_search = runtime.web_search_providers[-1]
     parallel_fetch = runtime.web_fetch_providers[-1]
-    assert isinstance(only_member(parallel_search).adapter.web, ParallelAdapter)
+    assert isinstance(only_member(parallel_search).adapter.web, ParallelSearch)
     assert id(parallel_search) == id(parallel_fetch)
     assert set(runtime.llm_clients) == {"primary", "secondary"}
     assert [configured_capacity(p).limit for p in runtime.web_fetch_providers] == [3, 4, 6]

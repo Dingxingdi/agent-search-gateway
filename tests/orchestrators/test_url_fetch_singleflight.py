@@ -20,7 +20,7 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.observability.request_ids import bind_request_id, current_request_id
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.parallel import ParallelAdapter
+from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
@@ -183,7 +183,7 @@ async def test_invalid_override_cannot_join_a_valid_fetch_leader() -> None:
         focus_summary=invocation,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        adapter = ParallelAdapter(
+        adapter = ParallelExtract(
             name="p",
             api_url="https://api.example.test",
             secret=SecretValue("synthetic"),

@@ -14,7 +14,10 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFai
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.defaults import BrightDataAdapter, ZenRowsAdapter
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.linkup.search import LinkupSearch
+from agent_search_gateway.providers.native.parallel.search import ParallelSearch
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
+from agent_search_gateway.providers.native.tinyfish.search import TinyFishSearch
 from agent_search_gateway.providers.native.web_common import HttpRequester, JsonRequester
 from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
 from agent_search_gateway.providers.web.brave import BraveAdapter
@@ -22,14 +25,11 @@ from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.exa import ExaAdapter
 from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
-from agent_search_gateway.providers.web.linkup import LinkupAdapter
-from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.providers.web.scrape_do import ScrapeDoAdapter
 from agent_search_gateway.providers.web.scrapegraphai import ScrapeGraphAIAdapter
 from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
 from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
 from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
-from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.provider_option_cases import linkup_search_options
@@ -101,7 +101,7 @@ def _anysearch(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _tinyfish(executor: JsonRequester) -> _SearchAdapter:
-    return TinyFishAdapter(
+    return TinyFishSearch(
         name="tinyfish",
         search_api_url="https://search.tiny.example.test",
         fetch_api_url="https://fetch.tiny.example.test",
@@ -111,7 +111,7 @@ def _tinyfish(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _parallel(executor: JsonRequester) -> _SearchAdapter:
-    return ParallelAdapter(
+    return ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test",
         secret=SecretValue("x"),
@@ -233,7 +233,7 @@ async def test_search_adapters_keep_valid_hits_when_presentation_fields_are_malf
 
 
 async def test_linkup_skips_only_isolated_malformed_search_results() -> None:
-    adapter = LinkupAdapter(
+    adapter = LinkupSearch(
         name="linkup",
         api_url="https://linkup.example.test",
         secret=SecretValue("x"),
@@ -280,12 +280,12 @@ async def test_linkup_skips_only_isolated_malformed_search_results() -> None:
 
 
 async def _search_with_defaults(adapter: _SearchAdapter) -> list[KeywordSearchHit]:
-    options = linkup_search_options() if isinstance(adapter, LinkupAdapter) else None
+    options = linkup_search_options() if isinstance(adapter, LinkupSearch) else None
     return await adapter.search("query", effective_options=options)
 
 
 def _linkup(executor: JsonRequester) -> _SearchAdapter:
-    return LinkupAdapter(
+    return LinkupSearch(
         name="linkup",
         api_url="https://linkup.example.test",
         secret=SecretValue("x"),

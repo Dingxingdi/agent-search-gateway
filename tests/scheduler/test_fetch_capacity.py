@@ -33,8 +33,8 @@ from agent_search_gateway.models import FetchOutcome
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
 from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
@@ -591,7 +591,7 @@ async def test_cancelled_optioned_fetch_releases_capacity_and_retries_fresh(wait
             sleep=clock.sleep,
             monotonic=clock.monotonic,
         )
-        adapter = ParallelAdapter(
+        adapter = ParallelExtract(
             name="p",
             api_url="https://api.example.test",
             secret=SecretValue("synthetic"),

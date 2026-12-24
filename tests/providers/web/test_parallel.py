@@ -17,8 +17,10 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.catalog import ProviderInterface
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
+from agent_search_gateway.providers.native.parallel.search import ParallelSearch
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.providers.web.parallel import ParallelAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.native_config import resolve_with_postprocessor
@@ -69,9 +71,10 @@ async def test_parallel_preserves_primary_and_explicit_objective(
     override: dict[str, object],
     expected: dict[str, object],
 ) -> None:
-    registration = build_default_registry().require("parallel")
+    endpoint = builtin_definitions()["parallel"].endpoints["search"].bindings["web"]
+    assert endpoint.policy is not None and endpoint.bind_search is not None
     executor = RecordingJsonExecutor([{"results": []}])
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -81,9 +84,9 @@ async def test_parallel_preserves_primary_and_explicit_objective(
         CredentialPool[NativeAdapters](
             "web", "parallel", [CredentialMember(NativeAdapters(web=adapter))]
         ),
-        policies=registration.operation_policies,
+        policies={"search": endpoint.policy},
         extra_body={"search": {"mode": "fast", **configured}},
-        bind_search=registration.bind_search,
+        bind_search=endpoint.bind_search,
     )
     binding = provider.prepare_search(
         SearchInputs("graph", question), SearchEntry(extra_body=override)
@@ -99,7 +102,7 @@ async def test_parallel_preserves_primary_and_explicit_objective(
 
 async def test_parallel_search_builds_minimal_v1_request_and_maps_excerpts() -> None:
     executor = RecordingJsonExecutor([_fixture("search.json")])
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -134,7 +137,7 @@ async def test_parallel_search_builds_minimal_v1_request_and_maps_excerpts() -> 
 @pytest.mark.parametrize("mode", ["turbo", "fast", "basic", "advanced"])
 async def test_parallel_search_includes_configured_mode(mode: str) -> None:
     executor = RecordingJsonExecutor([{"results": []}])
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -158,7 +161,7 @@ async def test_parallel_search_includes_configured_mode(mode: str) -> None:
 
 async def test_parallel_search_omits_mode_when_not_configured() -> None:
     executor = RecordingJsonExecutor([{"results": []}])
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -184,7 +187,7 @@ async def test_parallel_search_maps_partial_search_fetch_policy(
     policy: dict[str, object],
 ) -> None:
     executor = RecordingJsonExecutor([{"results": []}])
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -239,7 +242,7 @@ async def test_parallel_search_tolerance_skips_only_malformed_results(malformed:
             }
         ]
     )
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -256,7 +259,7 @@ async def test_parallel_search_tolerance_skips_only_malformed_results(malformed:
 
 @pytest.mark.parametrize("payload", [[], {}, {"results": {}}])
 async def test_parallel_search_malformed_top_level_response_fails(payload: object) -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -268,7 +271,7 @@ async def test_parallel_search_malformed_top_level_response_fails(payload: objec
 
 
 async def test_parallel_search_empty_results_are_valid() -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -290,7 +293,7 @@ async def test_parallel_search_empty_results_are_valid() -> None:
 async def test_parallel_search_excerpts_preserve_provider_values(
     excerpts: list[str], expected_snippet: str
 ) -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -316,7 +319,7 @@ async def test_parallel_search_excerpts_preserve_provider_values(
 
 async def test_parallel_extract_requests_full_content_and_maps_matching_body() -> None:
     executor = RecordingJsonExecutor([_fixture("extract.json")])
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -358,7 +361,7 @@ async def test_parallel_extract_maps_partial_extract_fetch_policy(
     policy: dict[str, object],
 ) -> None:
     executor = RecordingJsonExecutor([_fixture("extract.json")])
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -380,7 +383,7 @@ async def test_parallel_extract_maps_partial_extract_fetch_policy(
 
 
 async def test_parallel_extract_accepts_normalization_equivalent_result_url() -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -405,7 +408,7 @@ async def test_parallel_extract_accepts_normalization_equivalent_result_url() ->
 
 
 async def test_parallel_extract_returns_matching_result_after_unrelated_result() -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -431,7 +434,7 @@ async def test_parallel_extract_returns_matching_result_after_unrelated_result()
 
 
 async def test_parallel_extract_prefers_matching_result_over_matching_error() -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -456,7 +459,7 @@ async def test_parallel_extract_prefers_matching_result_over_matching_error() ->
 
 
 async def test_parallel_extract_matching_provider_error_raises_sanitized_failure() -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -471,7 +474,7 @@ async def test_parallel_extract_matching_provider_error_raises_sanitized_failure
 
 
 async def test_parallel_extract_without_matching_result_or_error_fails() -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -490,7 +493,7 @@ async def test_parallel_extract_without_matching_result_or_error_fails() -> None
 
 
 async def test_parallel_extract_malformed_result_url_fails() -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -521,7 +524,7 @@ async def test_parallel_extract_malformed_result_url_fails() -> None:
 async def test_parallel_extract_matching_invalid_full_content_fails(
     result: dict[str, object],
 ) -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -543,7 +546,7 @@ async def test_parallel_extract_matching_invalid_full_content_fails(
     ],
 )
 async def test_parallel_extract_malformed_top_level_response_fails(payload: object) -> None:
-    adapter = ParallelAdapter(
+    adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -657,7 +660,13 @@ async def test_parallel_policy_mutation_does_not_change_captured_configuration()
         "timeout_seconds": 30,
     }
     executor = RecordingJsonExecutor([{"results": []}, _fixture("extract.json")])
-    adapter = ParallelAdapter(
+    adapter = ParallelSearch(
+        name="parallel",
+        api_url="https://parallel.example.test/",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+    fetch_adapter = ParallelExtract(
         name="parallel",
         api_url="https://parallel.example.test/",
         secret=SecretValue("x"),
@@ -667,7 +676,7 @@ async def test_parallel_policy_mutation_does_not_change_captured_configuration()
         adapter.search_policy, {"advanced_settings": {"fetch_policy": search_policy}}, {}
     )
     fetch = prepare_options(
-        adapter.fetch_policy, {"advanced_settings": {"fetch_policy": extract_policy}}, {}
+        fetch_adapter.fetch_policy, {"advanced_settings": {"fetch_policy": extract_policy}}, {}
     )
 
     search_policy["max_age_seconds"] = 86400
@@ -675,7 +684,9 @@ async def test_parallel_policy_mutation_does_not_change_captured_configuration()
     extract_policy.clear()
 
     await adapter.search("hello world", effective_options=search)
-    await adapter.fetch(normalize_url("https://example.com/parallel"), effective_options=fetch)
+    await fetch_adapter.fetch(
+        normalize_url("https://example.com/parallel"), effective_options=fetch
+    )
 
     search_request, extract_request = executor.requests
     assert search_request.json_body == {
@@ -713,7 +724,7 @@ async def test_parallel_private_extract_error_never_exposes_echoes(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = ParallelAdapter(
+        adapter = ParallelExtract(
             name="parallel",
             api_url="https://parallel.example.test",
             secret=SecretValue("x"),
@@ -775,7 +786,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = ParallelAdapter(
+        adapter = ParallelExtract(
             name="parallel",
             api_url="https://parallel.example.test",
             secret=SecretValue("PRIVATE_AUTH"),

@@ -5,8 +5,17 @@ from ..contracts.instances import ProviderCapabilities
 from .http import validate_https_config
 from .native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
 from .native.brightdata.request import BrightDataFetch, BrightDataSearch
+from .native.linkup.fetch import LinkupFetch
+from .native.linkup.search import LinkupSearch
+from .native.linkup.search import bind_search as bind_linkup
+from .native.parallel.extract import ParallelExtract
+from .native.parallel.search import ParallelSearch
+from .native.parallel.search import bind_search as bind_parallel
 from .native.tavily.extract import TavilyExtract
 from .native.tavily.search import TavilySearch
+from .native.tinyfish.fetch import TinyFishFetch
+from .native.tinyfish.search import TinyFishSearch
+from .native.tinyfish.search import bind_search as bind_tinyfish
 from .native.valyu.contents import ValyuContents
 from .native.valyu.search import ValyuSearch
 from .native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
@@ -25,20 +34,29 @@ from .web.firecrawl import FirecrawlAdapter
 from .web.jina import JinaReaderAdapter
 from .web.keenable import KeenableAdapter
 from .web.langsearch import LangSearchAdapter
-from .web.linkup import LinkupAdapter
 from .web.nimble import NimbleAdapter
 from .web.open_websearch import OpenWebSearchAdapter
-from .web.parallel import ParallelAdapter
 from .web.scrape_do import ScrapeDoAdapter
 from .web.scrapegraphai import ScrapeGraphAIAdapter
 from .web.scraperapi import ScraperAPIAdapter
 from .web.scrapingant import ScrapingAntAdapter
 from .web.scrapingdog import ScrapingDogAdapter
 from .web.serpapi import SerpApiAdapter
-from .web.tinyfish import TinyFishAdapter
 from .web.youcom import YouComAdapter
 from .web.yuanbao import YuanbaoAdapter
 from .web.zhihu import ZhihuAdapter
+
+
+class LinkupAdapter(LinkupSearch, LinkupFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class ParallelAdapter(ParallelSearch, ParallelExtract):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class TinyFishAdapter(TinyFishSearch, TinyFishFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
 
 
 class TavilyAdapter(TavilySearch, TavilyExtract):
@@ -103,7 +121,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": LinkupAdapter.search_policy,
                 "fetch": LinkupAdapter.fetch_policy,
             },
-            bind_search=LinkupAdapter.bind_search,
+            bind_search=bind_linkup,
         ),
         WebProviderRegistration(
             "brave",
@@ -131,7 +149,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": TinyFishAdapter.search_policy,
                 "fetch": TinyFishAdapter.fetch_policy,
             },
-            bind_search=TinyFishAdapter.bind_search,
+            bind_search=bind_tinyfish,
         ),
         WebProviderRegistration(
             "parallel",
@@ -143,7 +161,7 @@ def build_default_registry() -> ProviderRegistry:
                 "search": ParallelAdapter.search_policy,
                 "fetch": ParallelAdapter.fetch_policy,
             },
-            bind_search=ParallelAdapter.bind_search,
+            bind_search=bind_parallel,
         ),
         WebProviderRegistration(
             "brightdata",

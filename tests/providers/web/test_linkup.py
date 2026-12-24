@@ -4,12 +4,16 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.inputs import BoundSearch, SearchInputs
+from agent_search_gateway.contracts.options import prepare_options
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.linkup import LinkupAdapter
+from agent_search_gateway.providers.native.linkup.fetch import LinkupFetch
+from agent_search_gateway.providers.native.linkup.search import LinkupSearch
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -24,7 +28,13 @@ def _fixture(name: str) -> object:
 
 async def test_linkup_adapter_maps_search_results_and_fetch_markdown() -> None:
     executor = RecordingJsonExecutor([_fixture("search.json"), _fixture("fetch.json")])
-    adapter = LinkupAdapter(
+    adapter = LinkupSearch(
+        name="linkup",
+        api_url="https://linkup.example.test/",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+    fetch_adapter = LinkupFetch(
         name="linkup",
         api_url="https://linkup.example.test/",
         secret=SecretValue("x"),
@@ -37,9 +47,9 @@ async def test_linkup_adapter_maps_search_results_and_fetch_markdown() -> None:
             "Linkup search snippet",
         )
     ]
-    assert await adapter.fetch(normalize_url("https://example.com/linkup")) == URLFetchCandidate(
-        "<article>Linkup raw</article>", "Linkup markdown"
-    )
+    assert await fetch_adapter.fetch(
+        normalize_url("https://example.com/linkup")
+    ) == URLFetchCandidate("<article>Linkup raw</article>", "Linkup markdown")
 
     search_request, fetch_request = executor.requests
     assert search_request.url == "https://linkup.example.test/v1/search"
@@ -55,7 +65,7 @@ async def test_linkup_adapter_maps_search_results_and_fetch_markdown() -> None:
         "includeRawContent": True,
     }
 
-    bad = LinkupAdapter(
+    bad = LinkupFetch(
         name="linkup",
         api_url="https://linkup.example.test",
         secret=SecretValue("x"),
@@ -89,7 +99,7 @@ async def test_linkup_counts_malformed_name_and_content_without_logging_them(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = LinkupAdapter(
+        adapter = LinkupSearch(
             name="linkup",
             api_url="https://linkup.example.test",
             secret=SecretValue("x"),
@@ -148,7 +158,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_json_fetch_diagnostics(
         caplog,
         "linkup",
-        lambda executor: LinkupAdapter(
+        lambda executor: LinkupFetch(
             name="linkup",
             api_url="https://linkup.example.test",
             secret=SecretValue("PRIVATE_AUTH"),
@@ -159,3 +169,20 @@ async def test_fetch_reports_safe_response_diagnostics(
         semantic,
         check_provider_response_category=True,
     )
+
+
+def test_endpoint_binds_question_after_depth_override() -> None:
+    binding = builtin_definitions()["linkup"].endpoints["search"].bindings["web"]
+    assert binding.policy is not None and binding.bind_search is not None
+    inputs = SearchInputs(None, "Why?")
+    defaults = {"depth": "fast"}
+    override = {"depth": "deep"}
+    fast = prepare_options(binding.policy, defaults, {})
+    assert binding.bind_search(inputs, fast, binding.policy) is None
+    deep = prepare_options(binding.policy, defaults, override)
+    assert binding.bind_search(inputs, deep, binding.policy) == BoundSearch("Why?", deep)
+    again = prepare_options(binding.policy, defaults, {})
+    assert binding.bind_search(inputs, again, binding.policy) is None
+    assert defaults == fast.values == {"depth": "fast"}
+    assert override == deep.values == {"depth": "deep"}
+    assert inputs == SearchInputs(None, "Why?")
