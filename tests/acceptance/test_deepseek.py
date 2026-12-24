@@ -9,8 +9,8 @@ import pytest
 
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
+from agent_search_gateway.fetch import workflow as fetch_module
 from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.orchestrators import fetch as fetch_module
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths

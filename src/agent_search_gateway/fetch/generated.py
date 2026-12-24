@@ -13,11 +13,11 @@ from ..contracts.execution import (
 from ..contracts.options import NativeOptions, OptionError, PreparedOptions
 from ..contracts.results import URLFetchCandidate
 from ..credentials.rate_limit import SelectionBudget
-from ..fetch_content_parser import parse_fetch_markdown
 from ..llm.prompts import fetch_content_messages
+from ..providers.agent.runner import AntigravityRunner
+from ..providers.llm.options import prepare_llm_invocation
 from ..url_normalization import NormalizedURL
-from .agent.runner import AntigravityRunner
-from .llm.options import prepare_llm_invocation
+from .parser import parse_fetch_markdown
 
 
 class LLMFetchProvider:

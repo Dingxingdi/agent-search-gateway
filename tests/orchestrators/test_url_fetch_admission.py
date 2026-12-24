@@ -1,15 +1,21 @@
 import asyncio
+import tomllib
 from collections.abc import Mapping, Sequence
+from contextlib import aclosing
 
+import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.config.resolve import resolve_config
 from agent_search_gateway.contracts.execution import (
     ChatMessage,
     LLMInvocation,
     ReservableFetchProvider,
 )
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
+from agent_search_gateway.contracts.requests import URLFetchRequest, parse_fetch_request
 from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
@@ -17,11 +23,19 @@ from agent_search_gateway.errors import (
     ExecutionFailure,
     InputFailure,
 )
+from agent_search_gateway.fetch.workflow import FetchWorkflow
+from agent_search_gateway.llm.stages import LLMStages
+from agent_search_gateway.models import FetchOutcome
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
-from agent_search_gateway.url_normalization import normalize_url
+from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
+from tests.support.controlled import ControlledProvider
 from tests.support.fakes import FakeURLFetchProvider, pooled_web
+from tests.support.http import recording_response_transport
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages
 
 
@@ -60,22 +74,121 @@ class _CachedPathClient:
         return None
 
 
-def _build(
-    store: URLStore, client: _CachedPathClient, *providers: ReservableFetchProvider
-) -> FetchOrchestrator:
+def _stages(client: _CachedPathClient) -> LLMStages:
     judge = LLMInvocation("llm", "judge-model", {})
     safety = LLMInvocation("llm", "safety-model", {})
     clean = LLMInvocation("llm", "clean-model", {})
     focus = LLMInvocation("llm", "focus-model", {})
-    stages = make_llm_stages(
+    return make_llm_stages(
         {"llm": client},
         judge=judge,
         safety=safety,
         content_clean=clean,
         focus_summary=focus,
     )
+
+
+def _build(
+    store: URLStore, client: _CachedPathClient, *providers: ReservableFetchProvider
+) -> FetchOrchestrator:
+    stages = _stages(client)
     scheduler = FetchScheduler(providers, stages)
     return FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
+
+
+async def test_invalid_tail_override_cannot_join_an_existing_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["tavily"] = {
+        "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
+        "search": [{"name": "search", "enabled": True}],
+        "extract": [
+            {"name": "basic", "enabled": True},
+            {"name": "tail", "enabled": True},
+            {"name": "off"},
+        ],
+    }
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})
+    transport, sent = recording_response_transport(500, b"")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    store = URLStore()
+    source = ControlledProvider()
+    client = _CachedPathClient()
+    url = normalize_url("https://example.com/page")
+    first, tail = InstanceKey("tavily", "basic"), InstanceKey("tavily", "tail")
+
+    class Sources:
+        async def fetch_until_accepted(
+            self, url: NormalizedURL, *, prepared: Mapping[InstanceKey, PreparedOptions]
+        ) -> FetchOutcome:
+            assert list(prepared) == [first, tail]
+            assert prepared[first].values == {} and prepared[tail].values == {"format": "text"}
+            return await source.run(FetchOutcome("accepted", URLFetchCandidate("body", "body")))
+
+    def request(options: object) -> URLFetchRequest:
+        return parse_fetch_request({"url": str(url), "focus": "topic", "options": options})
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        assert tuple(bindings.fetch_view) == (first, tail)
+
+        flow = FetchWorkflow(
+            store=store,
+            scheduler=Sources(),
+            stages=_stages(client),
+            fetch_view=bindings.fetch_view,
+        )
+        bad = {"tavily": {"instances": {"tail": {"extra_body": {"urls": ["private"]}}}}}
+
+        too_deep: object = "leaf"
+        for _ in range(33):
+            too_deep = {"nested": too_deep}
+        bad_options = [
+            bad,
+            {"unknown": {}},
+            {"tavily": {"format": "text"}},
+            {"tavily": {"extra_body": too_deep}},
+            *({"tavily": {"instances": {name: {}}}} for name in ("tail ", "off", "search")),
+        ]
+        with pytest.raises(InputFailure) as invalid:
+            await flow.url_fetch(
+                URLFetchRequest("ftp://example.com", " topic ", request(bad).options)
+            )
+        assert invalid.value.code is ErrorCode.INVALID_URL
+
+        async def reject() -> None:
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "serialization", lambda _: pytest.fail("reached URL lock"))
+                patch.setattr(store, "get_or_create", lambda _: pytest.fail("reached store"))
+                for options in bad_options:
+                    with pytest.raises(InputFailure) as caught:
+                        async with asyncio.timeout(0):
+                            await flow.url_fetch(request(options))
+                    assert caught.value.code is ErrorCode.BAD_REQUEST
+                    assert caught.value.__context__ is None and "private" not in str(caught.value)
+
+        await reject()
+        assert store.get(url) is None and not source.calls
+        valid = request({"tavily": {"instances": {"tail": {"extra_body": {"format": "text"}}}}})
+        leader = asyncio.create_task(flow.url_fetch(valid))
+        try:
+            async with asyncio.timeout(3):
+                await source.entered.wait()
+            await reject()
+            assert source.calls == source.active == 1 and not leader.done()
+        finally:
+            source.release.set()
+            result = await leader
+        assert result == "summary"
+        snapshot = store.get(url)
+        assert snapshot is not None and snapshot.status is URLStatus.READY
+        await reject()
+        assert source.calls == 1 and store.get(url) is snapshot
+        assert len(client.text_calls) == len(client.json_calls) == 1
+    assert not sent
 
 
 @pytest.mark.parametrize(

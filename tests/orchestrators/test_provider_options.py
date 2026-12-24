@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import tomllib
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -13,8 +13,12 @@ import pytest
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.config.resolve import resolve_config as resolve_instances
 from agent_search_gateway.contracts import requests
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import FetchInstanceOverride, FetchOverrides
 from agent_search_gateway.credentials.pool import CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search_plan import AcademicCall, WebCall, prepare_calls
 from agent_search_gateway.providers.academic.defaults import (
@@ -127,6 +131,115 @@ async def test_instance_query_limit_uses_longest_member_and_only_drops_auto_cont
         assert caught.value.code is ErrorCode.BAD_REQUEST
         compiled = plan.prepare_plan(requests.SearchRequest(keywords=('""',)), bindings.search_view)
         assert [call.key.provider for call in compiled.calls] == ["tinyfish", "arxiv"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_fetch_options_preflight_all_enabled_instances_and_transports(
+    reverse: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["local"]["instances"].extend(
+        {
+            "name": name,
+            "interface": "fetch",
+            "model": "m",
+            "enabled": True,
+            "extra_body": {"custom": {"default": name}},
+        }
+        for name in ("first", "tail")
+    )
+    data["providers"]["antigravity"] = {
+        "instances": [{"name": "read", "interface": "fetch", "enabled": True}]
+    }
+    credentials = [
+        {"api_url": "https://native.test", "api_key_env": "DIRECT"},
+        {"api_url": "https://ai-gateway.vercel.sh", "api_key_env": "GATEWAY"},
+    ]
+    if reverse:
+        credentials.reverse()
+    data["providers"]["deepseek"] = {
+        "credentials": credentials,
+        "fetch": [{"name": "body", "enabled": True}],
+    }
+    monkeypatch.setattr(PooledWebProvider, "supports_url", lambda *_: pytest.fail("premature"))
+    reserve = AsyncMock()
+    monkeypatch.setattr(CredentialPool, "try_reserve", reserve)
+    async with _idle_bindings(data, {"DIRECT": "one", "GATEWAY": "two"}) as bindings:
+        check = FetchPreflight(bindings.fetch_view)
+        url = normalize_url("https://page.test")
+
+        def prepare(options: object) -> Mapping[InstanceKey, PreparedOptions]:
+            request = requests.parse_fetch_request({"url": url, "focus": None, "options": options})
+            return check.prepare_fetch_options(request.options, url=url)
+
+        first, tail = InstanceKey("local", "first"), InstanceKey("local", "tail")
+        options = {
+            "local": {
+                "extra_body": {"custom": {"shared": [1]}, "temperature": 1},
+                "instances": {"tail": {"extra_body": {"temperature": 0}}},
+            }
+        }
+        prepared = prepare(options)
+        assert set(prepared) == {first, tail, InstanceKey("deepseek", "body")}
+        for key, temperature in ((first, 1), (tail, 0)):
+            assert prepared[key].private
+            assert prepared[key].values == {
+                "custom": {"default": key.instance, "shared": [1]},
+                "temperature": temperature,
+            }
+        assert prepared[first].values["custom"] is not prepared[tail].values["custom"]
+        assert prepare({})[tail].values == {"custom": {"default": "tail"}}
+        invalid_options: tuple[object, ...] = (
+            {"antigravity": {}},
+            {"antigravity": {"instances": {"read": {}}}},
+            {"deepseek": {"instances": {"body": {"extra_body": {"custom": 1}}}}},
+            {"local": {"instances": {"tail": {"extra_body": {"input": "private"}}}}},
+            {
+                "local": {
+                    "extra_body": {"stream": True},
+                    "instances": {
+                        "tail": {"extra_body": {"stream": False}},
+                        "first": {"extra_body": {"stream": False}},
+                    },
+                }
+            },
+        )
+        for invalid in invalid_options:
+            with pytest.raises(InputFailure) as caught:
+                prepare(invalid)
+            assert caught.value.code is ErrorCode.BAD_REQUEST
+            assert caught.value.__context__ is None
+        reserve.assert_not_called()
+
+
+async def test_fetch_instance_overrides_cannot_change_model_or_overflow_any_member() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["keenable"] = {
+        "credentials": [
+            {"api_url": f"https://{host}.test", "api_key_env": name}
+            for host, name in (("short", "SHORT"), ("longer", "LONG"))
+        ],
+        "fetch": [{"name": "read", "enabled": True}],
+    }
+    async with _idle_bindings(data, {"SHORT": "one", "LONG": "two"}) as bindings:
+        preflight = FetchPreflight(bindings.fetch_view)
+        url = normalize_url("https://page.test")
+        longest = "https://longer.test/v1/fetch?url=https%3A%2F%2Fpage.test&pad="
+        fits = "x" * (65_536 - len(longest))
+
+        def local(body: dict[str, object]) -> FetchOverrides:
+            return FetchOverrides(instances={"read": FetchInstanceOverride(body)})
+
+        preflight.prepare_fetch_options({"keenable": local({"pad": fits})}, url=url)
+        for invalid in (
+            local({"pad": fits + "x"}),
+            local({"model": "private"}),
+            FetchOverrides(extra_body={"model": "private"}),
+        ):
+            with pytest.raises(InputFailure) as caught:
+                preflight.prepare_fetch_options({"keenable": invalid}, url=url)
+            assert caught.value.code is ErrorCode.BAD_REQUEST
+            assert caught.value.__context__ is None
 
 
 def _members(host: str, count: int = 2, **fields: str) -> list[dict[str, object]]:

@@ -28,6 +28,7 @@ from ..contracts.instances import PUBLIC_INTERFACES
 from ..contracts.options import prepare_options
 from ..credentials.pool import CredentialPool
 from ..errors import ConfigFailure, ErrorCode
+from ..fetch.generated import AgentFetchProvider, LLMFetchProvider
 from ..llm.stages import LLMStages
 from ..models import ProviderInventory
 from ..observability import log_event
@@ -42,7 +43,6 @@ from ..providers.academic.registry import (
     OAResolverRegistry,
 )
 from ..providers.agent.runner import AntigravityRunner
-from ..providers.generated_fetch import AgentFetchProvider, LLMFetchProvider
 from ..providers.http import HttpExecutor
 from ..providers.native.pooled import PooledAcademicProvider, PooledOAResolver, PooledWebProvider
 from ..providers.registry import ProviderRegistry, WebProviderRegistration

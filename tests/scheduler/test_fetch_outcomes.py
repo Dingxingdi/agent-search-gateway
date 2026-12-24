@@ -88,7 +88,7 @@ async def test_generated_fetch_rejection_skips_judge_and_allows_fallback(
 ) -> None:
     from agent_search_gateway.contracts.execution import FetchReservation
     from agent_search_gateway.errors import ParserFailure
-    from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
+    from agent_search_gateway.fetch.parser import parse_fetch_markdown
 
     class GeneratedProvider(PooledWebProvider):
         async def fetch_reserved(

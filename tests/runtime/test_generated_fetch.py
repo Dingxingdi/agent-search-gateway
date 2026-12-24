@@ -14,14 +14,14 @@ from agent_search_gateway.credentials.pool import CredentialMember, CredentialPo
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.fetch_content_parser import parse_fetch_markdown
+from agent_search_gateway.fetch import generated as generated_fetch
+from agent_search_gateway.fetch.generated import LLMFetchProvider
+from agent_search_gateway.fetch.parser import parse_fetch_markdown
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.prompts import fetch_content_messages
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.providers import generated_fetch
-from agent_search_gateway.providers.generated_fetch import LLMFetchProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient

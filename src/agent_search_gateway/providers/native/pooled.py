@@ -129,7 +129,12 @@ class _PooledProvider(ABC):
         return operation in self._policies
 
     def prepare_options(
-        self, operation: str, override: NativeOptions, *, target: str | None = None
+        self,
+        operation: str,
+        override: NativeOptions,
+        *,
+        target: str | None = None,
+        instance_override: NativeOptions | None = None,
     ) -> PreparedOptions:
         policy = self._policies.get(operation)
         if policy is None:
@@ -138,6 +143,7 @@ class _PooledProvider(ABC):
             policy,
             self._configured.get(operation, {}),
             override,
+            instance_override=instance_override if instance_override is not None else {},
             transport_kinds=self._transport_kinds,
         )
         if options.private and policy.query_paths and target is not None:

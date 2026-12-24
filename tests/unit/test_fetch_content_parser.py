@@ -1,7 +1,7 @@
 import pytest
 
 from agent_search_gateway.errors import ExecutionFailure, ParserFailure
-from agent_search_gateway.fetch_content_parser import FetchUnavailable, parse_fetch_markdown
+from agent_search_gateway.fetch.parser import FetchUnavailable, parse_fetch_markdown
 from agent_search_gateway.llm import prompts
 
 

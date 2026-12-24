@@ -12,7 +12,7 @@ from ..contracts.options import OptionsMap, PreparedOptions, prepare_selected_op
 from ..contracts.results import URLFetchCandidate
 from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure
-from ..fetch_content_parser import FetchUnavailable
+from ..fetch.parser import FetchUnavailable
 from ..llm.stages import LLMStages, cheap_check
 from ..models import FetchOutcome
 from ..observability.context import fetch_stage_context

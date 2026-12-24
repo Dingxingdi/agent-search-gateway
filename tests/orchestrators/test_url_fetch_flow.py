@@ -26,16 +26,16 @@ from agent_search_gateway.errors import (
     ExecutionFailure,
     InputFailure,
 )
+from agent_search_gateway.fetch import workflow as fetch_module
+from agent_search_gateway.fetch.generated import AgentFetchProvider, LLMFetchProvider
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.orchestrators import fetch as fetch_module
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.provider_config import AgentProviderConfig
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.defaults import EpochalAdapter
-from agent_search_gateway.providers.generated_fetch import AgentFetchProvider, LLMFetchProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
