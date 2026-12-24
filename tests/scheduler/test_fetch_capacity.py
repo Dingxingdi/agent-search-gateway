@@ -2,13 +2,16 @@ import asyncio
 import json
 import logging
 import time
+import tomllib
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import aclosing, asynccontextmanager, nullcontext
+from pathlib import Path
 
 import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, CapacityLease
+from agent_search_gateway.config.resolve import resolve_config
 from agent_search_gateway.contracts.execution import (
     ChatMessage,
     FetchReservation,
@@ -16,8 +19,10 @@ from agent_search_gateway.contracts.execution import (
     NativeAdapters,
     ReservableFetchProvider,
 )
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OptionError, PreparedOptions
-from agent_search_gateway.contracts.results import URLFetchCandidate
+from agent_search_gateway.contracts.requests import parse_fetch_request
+from agent_search_gateway.contracts.results import StageDecision, URLFetchCandidate
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import (
     RateGate,
@@ -28,19 +33,243 @@ from agent_search_gateway.credentials.rate_limit import (
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.fetch import sources
+from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import FetchOutcome
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.bindings import RuntimeBindings, build_bindings
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
+from tests.support.agent_cli import write_fake_cli
+from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.controlled import ManualClock
 from tests.support.fakes import pooled_web
+from tests.support.http import llm_text_response, recording_response_transport
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages
+
+
+@asynccontextmanager
+async def _fetch_bindings(
+    data: Mapping[str, object], transport: httpx.MockTransport
+) -> AsyncIterator[RuntimeBindings]:
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "key"})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        yield bindings
+
+
+async def test_two_extract_instances_keep_separate_options_and_wait_budgets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["tavily"] = {
+        "credentials": [{"api_url": "https://extract.test", "api_key_env": "KEY"}],
+        "extract": [{"name": name, "enabled": True} for name in ("basic", "advanced")],
+    }
+    data["providers"]["jina"] = {
+        "credentials": [{"api_url": "https://reader.test"}],
+        "reader": [{"name": "reader", "enabled": True}],
+    }
+    data["fetch"] = {"order": [{"provider": "tavily", "instance": "basic"}, {"provider": "jina"}]}
+    url = normalize_url("https://example.org/article")
+    request = parse_fetch_request(
+        {
+            "url": str(url),
+            "focus": None,
+            "options": {
+                "tavily": {
+                    "extra_body": {"format": "markdown"},
+                    "instances": {"advanced": {"extra_body": {"format": "text"}}},
+                }
+            },
+        }
+    )
+    sent: list[tuple[str, object]] = []
+    judged: list[str] = []
+    budgets: list[SelectionBudget] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.host, json.loads(request.content)))
+        if request.url.host == "reader.test":
+            return httpx.Response(200, text="reader")
+        body = "basic" if len(sent) == 1 else "advanced"
+        return httpx.Response(200, json={"results": [{"url": url, "raw_content": body}]})
+
+    async def judge(body: str) -> StageDecision:
+        judged.append(body)
+        return StageDecision(body == "advanced")
+
+    fetch_reserved = PooledWebProvider.fetch_reserved
+
+    async def observe(
+        provider: PooledWebProvider,
+        url: NormalizedURL,
+        first: FetchReservation,
+        budget: SelectionBudget,
+        *,
+        effective_options: PreparedOptions | None = None,
+    ) -> URLFetchCandidate:
+        budgets.append(budget)
+        return await fetch_reserved(
+            provider, url, first, budget, effective_options=effective_options
+        )
+
+    async with _fetch_bindings(data, httpx.MockTransport(respond)) as bindings:
+        view = bindings.fetch_view
+        prepared = FetchPreflight(view).prepare_fetch_options(request.options, url=url)
+        stages = _stages()
+        monkeypatch.setattr(stages, "judge", judge)
+        monkeypatch.setattr(PooledWebProvider, "fetch_reserved", observe)
+        scheduler = sources.FetchScheduler(view, stages)
+        outcome = await scheduler.fetch_until_accepted(url, prepared=prepared)
+
+    assert sent == [
+        ("extract.test", {"urls": [url], "format": "markdown"}),
+        ("reader.test", {"url": url}),
+        ("extract.test", {"urls": [url], "format": "text"}),
+    ]
+    assert judged == ["basic", "reader", "advanced"]
+    assert outcome == FetchOutcome("accepted", URLFetchCandidate("advanced"))
+    assert len(budgets) == len({id(budget) for budget in budgets}) == 3
+
+
+async def test_cooling_first_instance_does_not_delay_a_ready_reader() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["tavily"] = {
+        "credentials": [
+            {"api_url": "https://extract.test", "api_key_env": "KEY", "min_interval_seconds": 60}
+        ],
+        "extract": [{"name": "basic", "enabled": True}, {"name": "advanced", "enabled": True}],
+    }
+    data["providers"]["jina"] = {
+        "credentials": [{"api_url": "https://reader.test"}],
+        "reader": [{"enabled": True}],
+    }
+    url = normalize_url("https://example.org/article")
+    sent: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.host)
+        if request.url.host == "reader.test":
+            return httpx.Response(200, text="ready")
+        return httpx.Response(200, json={"results": [{"url": url, "raw_content": "first"}]})
+
+    async with _fetch_bindings(data, httpx.MockTransport(respond)) as bindings:
+        view = bindings.fetch_view
+        scheduler = sources.FetchScheduler(view, _stages())
+        async with asyncio.timeout(2):
+            for body in ("first", "ready"):
+                prepared = FetchPreflight(view).prepare_fetch_options({}, url=url)
+                result = await scheduler.fetch_until_accepted(url, prepared=prepared)
+                assert result.candidate is not None and result.candidate.raw_content == body
+                assert not result.failures
+    assert sent == ["extract.test", "reader.test"]
+
+
+async def test_paper_only_fetch_filters_before_reservation_and_requests_full_text() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["alphaxiv"] = {
+        "credentials": [{"api_url": "https://paper.test", "api_key_env": "KEY"}],
+        "get_paper_content": [{"enabled": True}],
+    }
+    recorder = AlphaXivRecorder()
+
+    async with _fetch_bindings(data, httpx.MockTransport(recorder)) as bindings:
+        view = bindings.fetch_view
+        scheduler = sources.FetchScheduler(view, _stages())
+        preflight = FetchPreflight(view)
+        ordinary = normalize_url("https://example.org/article")
+        with pytest.raises(ExecutionFailure) as caught:
+            await scheduler.fetch_until_accepted(
+                ordinary, prepared=preflight.prepare_fetch_options({}, url=ordinary)
+            )
+        assert caught.value.code is ErrorCode.NO_URL_FETCH_PROVIDERS
+        assert not recorder.calls
+        paper = normalize_url("https://arxiv.org/pdf/1706.03762v2.pdf")
+        result = await scheduler.fetch_until_accepted(
+            paper, prepared=preflight.prepare_fetch_options({}, url=paper)
+        )
+        assert result.kind == "accepted"
+    assert recorder.tool_names == ["get_paper_content"]
+    assert recorder.calls[0].arguments == {"url": paper, "fullText": True}
+
+
+async def test_llm_fetch_and_judge_share_a_single_slot() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    local = data["providers"]["local"]
+    local["credentials"][0]["max_concurrency"] = 1
+    local["instances"].append(
+        {"name": "read", "interface": "fetch", "model": "reader", "enabled": True}
+    )
+    url = normalize_url("https://example.org/article")
+    sent: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        sent.append(model)
+        reply = "## Content\nbody" if model == "reader" else '{"ok": true}'
+        return llm_text_response(request, reply)
+
+    async with _fetch_bindings(data, httpx.MockTransport(respond)) as bindings:
+        judge = bindings.directory[InstanceKey("local", "A")]
+        stage = judge.resolved.invocation
+        assert isinstance(stage, LLMInvocation) and isinstance(judge.target, PooledLLMClient)
+        assert bindings.fetch_view[InstanceKey("local", "read")].target is judge.target
+        stages = make_llm_stages(
+            {"local": judge.target},
+            judge=stage,
+            safety=stage,
+            content_clean=stage,
+            focus_summary=stage,
+        )
+        view = bindings.fetch_view
+        prepared = FetchPreflight(view).prepare_fetch_options({}, url=url)
+        scheduler = sources.FetchScheduler(view, stages)
+        async with asyncio.timeout(2):
+            result = await scheduler.fetch_until_accepted(url, prepared=prepared)
+        assert result.candidate == URLFetchCandidate("body", "body")
+    assert sent == ["reader", "same"]
+
+
+async def test_agent_fetch_uses_its_bound_model_without_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    command = write_fake_cli(
+        tmp_path,
+        r"""
+        model = sys.argv[sys.argv.index("--model") + 1]
+        print(json.dumps({"status": "SUCCESS", "response": "## Content\n" + model}))
+        """,
+    )
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["antigravity"] = {
+        "command": str(command),
+        "instances": [{"name": "read", "interface": "fetch", "enabled": True, "model": "chosen"}],
+    }
+    transport, sent = recording_response_transport(500, b"")
+    url = normalize_url("https://example.org/article")
+    async with _fetch_bindings(data, transport) as bindings:
+        view = bindings.fetch_view
+        prepared = FetchPreflight(view).prepare_fetch_options({}, url=url)
+        assert not prepared
+        scheduler = sources.FetchScheduler(view, _stages())
+        async with asyncio.timeout(3):
+            result = await scheduler.fetch_until_accepted(url, prepared=prepared)
+        assert result.candidate == URLFetchCandidate("chosen", "chosen")
+    assert not sent
 
 
 class _AlwaysAcceptJudge:
@@ -89,7 +318,10 @@ class _ControlledFetchProvider:
             self.active -= 1
 
 
-async def test_scheduler_releases_an_opaque_non_web_reservation() -> None:
+@pytest.mark.parametrize("consumed", [True, False])
+async def test_scheduler_releases_an_opaque_non_web_reservation(
+    consumed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     gate = CapacityGate(1)
 
     class Ticket:
@@ -121,14 +353,23 @@ async def test_scheduler_releases_an_opaque_non_web_reservation() -> None:
             assert isinstance(first, Ticket) and first is issued[-1]
             received.append(first)
             await self.release.wait()
-            await first.release()
+            if consumed:
+                await first.release()
             return await self.fetch(url, effective_options=effective_options)
 
     issued: list[Ticket] = []
     received: list[object] = []
     implementation = Provider("opaque")
     provider: ReservableFetchProvider = implementation
-    scheduler = FetchScheduler([provider], _stages())
+    stages = _stages()
+    judge = stages.judge
+
+    async def judge_after_release(body: str) -> StageDecision:
+        assert gate.in_use == 0
+        return await judge(body)
+
+    monkeypatch.setattr(stages, "judge", judge_after_release)
+    scheduler = FetchScheduler([provider], stages)
     url = normalize_url("https://example.org/")
     task = asyncio.create_task(scheduler.fetch_until_accepted(url))
     try:
@@ -244,7 +485,7 @@ async def test_ineligible_provider_spends_no_selection_budget(
     def decline(provider: PooledWebProvider, url: NormalizedURL) -> bool:
         return provider.name != "first"
 
-    monkeypatch.setattr("agent_search_gateway.scheduler.fetch.SelectionBudget", count_budget)
+    monkeypatch.setattr("agent_search_gateway.fetch.sources.SelectionBudget", count_budget)
     monkeypatch.setattr(PooledWebProvider, "supports_url", decline, raising=False)
     url = normalize_url("https://example.org/")
     assert scheduler.provider_names == ("first", "second")

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tomllib
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing
@@ -23,6 +24,7 @@ from agent_search_gateway.errors import (
     ExecutionFailure,
     InputFailure,
 )
+from agent_search_gateway.fetch.sources import FetchScheduler as InstanceFetchScheduler
 from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import FetchOutcome
@@ -34,7 +36,6 @@ from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.controlled import ControlledProvider
 from tests.support.fakes import FakeURLFetchProvider, pooled_web
-from tests.support.http import recording_response_transport
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages
 
@@ -110,10 +111,16 @@ async def test_invalid_tail_override_cannot_join_an_existing_fetch(
         ],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})
-    transport, sent = recording_response_transport(500, b"")
+    sent: list[object] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return await source.run(
+            httpx.Response(200, json={"results": [{"url": url, "raw_content": "body"}]})
+        )
 
     def factory(**kwargs: object) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=transport)
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
 
     store = URLStore()
     source = ControlledProvider()
@@ -121,13 +128,13 @@ async def test_invalid_tail_override_cannot_join_an_existing_fetch(
     url = normalize_url("https://example.com/page")
     first, tail = InstanceKey("tavily", "basic"), InstanceKey("tavily", "tail")
 
-    class Sources:
+    class Sources(InstanceFetchScheduler):
         async def fetch_until_accepted(
             self, url: NormalizedURL, *, prepared: Mapping[InstanceKey, PreparedOptions]
         ) -> FetchOutcome:
             assert list(prepared) == [first, tail]
             assert prepared[first].values == {} and prepared[tail].values == {"format": "text"}
-            return await source.run(FetchOutcome("accepted", URLFetchCandidate("body", "body")))
+            return await super().fetch_until_accepted(url, prepared=prepared)
 
     def request(options: object) -> URLFetchRequest:
         return parse_fetch_request({"url": str(url), "focus": "topic", "options": options})
@@ -135,10 +142,11 @@ async def test_invalid_tail_override_cannot_join_an_existing_fetch(
     async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
         assert tuple(bindings.fetch_view) == (first, tail)
 
+        stages = _stages(client)
         flow = FetchWorkflow(
             store=store,
-            scheduler=Sources(),
-            stages=_stages(client),
+            scheduler=Sources(bindings.fetch_view, stages),
+            stages=stages,
             fetch_view=bindings.fetch_view,
         )
         bad = {"tavily": {"instances": {"tail": {"extra_body": {"urls": ["private"]}}}}}
@@ -187,8 +195,9 @@ async def test_invalid_tail_override_cannot_join_an_existing_fetch(
         assert snapshot is not None and snapshot.status is URLStatus.READY
         await reject()
         assert source.calls == 1 and store.get(url) is snapshot
-        assert len(client.text_calls) == len(client.json_calls) == 1
-    assert not sent
+        assert [call.model for call, _ in client.json_calls] == ["judge-model", "safety-model"]
+        assert [call.model for call, _ in client.text_calls] == ["clean-model", "focus-model"]
+    assert sent == [{"urls": [url]}]
 
 
 @pytest.mark.parametrize(

@@ -10,8 +10,10 @@ from ..academic.cached_resolver import CachedOAResolver
 from ..config.connections import ResolvedProvider
 from ..config.declarations import ResolvedInstance
 from ..config.resolve import ResolvedConfig
+from ..contracts.execution import AgentInvocation, LLMInvocation, ReservableFetchProvider
 from ..contracts.instances import EndpointBinding, InstanceKey
 from ..contracts.options import prepare_options
+from ..fetch.generated import AgentFetchProvider, LLMFetchProvider
 from ..providers.agent.runner import AntigravityRunner
 from ..providers.llm.pooled import PooledLLMClient
 from ..providers.native.pooled import PooledAcademicProvider, PooledOAResolver, PooledWebProvider
@@ -37,6 +39,22 @@ class BoundInstance:
     )
     protocol: str | None = None
     api_endpoint: str | None = None
+
+    def fetch_provider(self) -> ReservableFetchProvider:
+        """Bind generation to this instance without creating a new pool or process runner."""
+        if self.resolved.interface != "fetch":
+            raise TypeError("Expected a Fetch instance")
+        if isinstance(self.target, PooledWebProvider):
+            return self.target
+        invocation = self.resolved.invocation
+        if isinstance(self.target, PooledLLMClient) and isinstance(invocation, LLMInvocation):
+            assert self.protocol is not None and self.api_endpoint is not None
+            return LLMFetchProvider(
+                self.target, invocation, protocol=self.protocol, api_endpoint=self.api_endpoint
+            )
+        if isinstance(self.target, AntigravityRunner) and isinstance(invocation, AgentInvocation):
+            return AgentFetchProvider(self.target, invocation)
+        raise TypeError("Invalid Fetch binding")
 
 
 @dataclass(frozen=True, slots=True)
