@@ -126,7 +126,8 @@ class KeyValueFormatter(logging.Formatter):
                     values["upstream_message_bytes"] = len(value.text.encode("utf-8"))
                     values["upstream_message_truncated"] = len(safe) > max_chars
         values["event"] = event
-        request_id = current_request_id() or "-"
+        # A sink may format an event after its originating task has already exited.
+        request_id = getattr(record, "gateway_request_id", current_request_id()) or "-"
         timestamp = datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds")
         parts = [
             record.levelname,
@@ -177,7 +178,11 @@ def log_event(
             level,
             "",
             exc_info=exc_info,
-            extra={"gateway_event": event, "gateway_fields": dict(fields)},
+            extra={
+                "gateway_event": event,
+                "gateway_fields": dict(fields),
+                "gateway_request_id": current_request_id(),
+            },
         )
     except Exception:
         # Logging and diagnostic preparation must not change the business result.

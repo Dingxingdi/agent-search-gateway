@@ -40,6 +40,25 @@ def _availability_timeout() -> ExecutionFailure:
     )
 
 
+def _private_stage_failure(stage: FetchLLMStage, exc: Exception) -> Exception:
+    """Keep typed failures distinct from defects for the fresh and cached Judge paths."""
+    if not isinstance(exc, ExecutionFailure):
+        return RuntimeError("Processing stage failed")
+    failure_type = ProtocolFailure if isinstance(exc, ProtocolFailure) else ExecutionFailure
+    reason = safe_failure_reason(exc) if exc.reason else None
+    message = (
+        "Invalid judge reply"
+        if stage == "judge" and exc.code == ErrorCode.PROTOCOL_ERROR
+        else "Processing stage failed"
+    )
+    return failure_type(
+        exc.code,
+        message,
+        reason=reason,
+        diagnostics=diagnostic_fields_from_failure(exc, private_options=True),
+    )
+
+
 def _log_cleanup_failure(stage: FetchLLMStage, invocation: LLMInvocation, reason: str) -> None:
     # Even a broken diagnostic sink must leave the primary exception intact.
     with suppress(Exception):
@@ -150,10 +169,12 @@ class ProcessingScheduler(Generic[KeyT]):
         started = self._monotonic()
         identity: dict[str, str] = {}
         last_identity: dict[str, str] = {}
+        last_private = private = False
         last_phase = phase = "availability"
         try:
             while True:
                 identity = {}
+                private = False
                 phase = "availability"
                 await asyncio.sleep(0)
                 first = None
@@ -171,6 +192,7 @@ class ProcessingScheduler(Generic[KeyT]):
                                 key = candidate.key
                                 client = candidate.client
                                 invocation = candidate.invocation
+                                private = invocation.private
                                 with instance_context(key, "processing"):
                                     first = await client.try_reserve()
                                 if first is not None:
@@ -183,6 +205,7 @@ class ProcessingScheduler(Generic[KeyT]):
                             if first is not None:
                                 break
                     if first is None:
+                        private = False
                         remaining = {
                             key: budget for key, budget in budgets.items() if key not in excluded
                         }
@@ -222,8 +245,9 @@ class ProcessingScheduler(Generic[KeyT]):
                     await asyncio.sleep(0)
                     phase = "preflight"
                     # Local request-preparation failures terminate the stage.
-                    invocation = candidate.new_invocation()
-                    prepared = client.prepare_request(invocation, messages)
+                    with instance_context(key, "processing"):
+                        invocation = candidate.new_invocation()
+                        prepared = client.prepare_request(invocation, messages)
                     await asyncio.sleep(0)
                     try:
                         phase = "execution"
@@ -231,14 +255,14 @@ class ProcessingScheduler(Generic[KeyT]):
                             raw = await execute(
                                 client, invocation, messages, prepared, first, budgets[key]
                             )
-                        # The credential operation has already released its capacity lease.
-                        phase = "validation"
-                        result = validate(raw)
+                            # The credential operation has already released its capacity lease.
+                            phase = "validation"
+                            result = validate(raw)
                     except ExecutionFailure as failure:
                         if task is not None and task.cancelling():
                             await asyncio.sleep(0)
                         primary = last_execution_failure = failure
-                        last_identity, last_phase = identity, phase
+                        last_identity, last_phase, last_private = identity, phase, private
                         self._failure_event(
                             "llm_invocation_failed",
                             stage,
@@ -246,6 +270,7 @@ class ProcessingScheduler(Generic[KeyT]):
                             failure,
                             phase,
                             started=invocation_started,
+                            private=private,
                         )
                         continue
                 except BaseException as exc:
@@ -282,7 +307,7 @@ class ProcessingScheduler(Generic[KeyT]):
             raise
         except Exception as exc:
             if exc is last_execution_failure:
-                identity, phase = last_identity, last_phase
+                identity, phase, private = last_identity, last_phase, last_private
             self._failure_event(
                 "llm_stage_failed",
                 stage,
@@ -290,6 +315,7 @@ class ProcessingScheduler(Generic[KeyT]):
                 exc,
                 phase,
                 started=started,
+                private=private,
                 attempted_count=len(attempted),
                 wait_timeout_count=len(timed_out),
             )
@@ -304,7 +330,11 @@ class ProcessingScheduler(Generic[KeyT]):
                         elapsed_ms=elapsed_ms(self._monotonic, started),
                     )
                     raise
-            raise
+            if not private:
+                raise
+            safe_failure = _private_stage_failure(stage, exc)
+        # Do not chain the original exception, including a failed local validation.
+        raise safe_failure
 
     def _event(
         self, name: str, stage: FetchLLMStage, identity: Mapping[str, str], **fields: object
@@ -324,19 +354,20 @@ class ProcessingScheduler(Generic[KeyT]):
         phase: str,
         *,
         started: float,
+        private: bool,
         **counts: int,
     ) -> None:
         self._event(
             name,
             stage,
             identity,
-            error_type=type(exc).__name__,
+            error_type="ExecutionFailure" if private else type(exc).__name__,
             failure_phase=phase,
             reason=safe_failure_reason(exc),
             category="protocol" if isinstance(exc, ProtocolFailure) else "execution_failure",
             elapsed_ms=elapsed_ms(self._monotonic, started),
             **counts,
-            **diagnostic_fields_from_failure(exc),
+            **diagnostic_fields_from_failure(exc, private_options=private),
         )
 
     @staticmethod

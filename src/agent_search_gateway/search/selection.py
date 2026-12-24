@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from ..contracts.instances import InstanceKey
@@ -20,27 +21,38 @@ class Selected:
     entry: SearchEntry = field(repr=False)
 
 
-def _group_keys(
-    search_view: Mapping[InstanceKey, "BoundInstance"],
-) -> dict[str, list[InstanceKey]]:
-    """Keep provider order and stably place web before academic within each provider."""
-    grouped: dict[str, list[InstanceKey]] = {}
-    for key in search_view:
-        grouped.setdefault(key.provider, []).append(key)
-    for keys in grouped.values():
-        keys.sort(key=lambda key: search_view[key].resolved.interface == "academic")
-    return grouped
+@dataclass(frozen=True, slots=True)
+class SelectionIndex:
+    """The ordered, enabled selectors without targets, credentials or options."""
+
+    groups: Mapping[str, tuple[InstanceKey, ...]]
+    keys: frozenset[InstanceKey]
+
+    @classmethod
+    def from_view(cls, view: Mapping[InstanceKey, "BoundInstance"]) -> "SelectionIndex":
+        grouped: dict[str, list[InstanceKey]] = {}
+        for key in view:
+            grouped.setdefault(key.provider, []).append(key)
+        for keys in grouped.values():
+            keys.sort(key=lambda key: view[key].resolved.interface == "academic")
+        groups = {name: tuple(keys) for name, keys in grouped.items()}
+        return cls(MappingProxyType(groups), frozenset(view))
 
 
 def resolve_selection(
-    request: SearchRequest, search_view: Mapping[InstanceKey, "BoundInstance"]
+    request: SearchRequest, search_view: Mapping[InstanceKey, "BoundInstance"] | SelectionIndex
 ) -> tuple[Selected, ...]:
     """Validate all selectors against the enabled search view before expanding any entry."""
-    grouped = _group_keys(search_view)
+    index = (
+        search_view
+        if isinstance(search_view, SelectionIndex)
+        else SelectionIndex.from_view(search_view)
+    )
+    grouped = index.groups
     claimed = request.providers or {}
     for name, entries in claimed.items():
         if name not in grouped or any(
-            entry.instance is not None and InstanceKey(name, entry.instance) not in search_view
+            entry.instance is not None and InstanceKey(name, entry.instance) not in index.keys
             for entry in entries
         ):
             raise InputFailure(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")

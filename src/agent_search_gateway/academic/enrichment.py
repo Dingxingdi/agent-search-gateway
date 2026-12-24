@@ -11,11 +11,13 @@ from ..contracts.execution import OAResolver
 from ..contracts.results import OAResolution, PaperRecord
 from ..errors import ExecutionFailure, ProtocolFailure
 from ..observability import log_event
+from ..observability.context import instance_context
 from ..observability.diagnostics import (
     best_effort_diagnostics,
     diagnostic_fields_from_failure,
     safe_failure_reason,
 )
+from .cached_resolver import CachedOAResolver
 from .normalization import normalize_doi
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,8 +40,10 @@ async def enrich_paper_records(
     batch = None
     cancelled = False
     try:
-        for doi in unique:
-            tasks.append(asyncio.create_task(_lookup(resolver, doi)))
+        key = resolver.key if isinstance(resolver, CachedOAResolver) else None
+        with instance_context(key, "resolve"):
+            for doi in unique:
+                tasks.append(asyncio.create_task(_lookup(resolver, doi)))
         batch = asyncio.gather(*tasks)
         # Only this owner should cancel children, once, even during repeated cancellation.
         outcomes = await asyncio.shield(batch)
@@ -130,7 +134,10 @@ async def _lookup(resolver: OAResolver, doi: str) -> OAResolution | None:
             ),
             error_type=type(exc).__name__,
             exc_info=False,
-            **diagnostic_fields_from_failure(exc),
+            **diagnostic_fields_from_failure(
+                exc,
+                private_options=isinstance(resolver, CachedOAResolver) and resolver.private_options,
+            ),
         )
         log_event(
             _LOGGER,

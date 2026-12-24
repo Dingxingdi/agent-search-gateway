@@ -556,8 +556,8 @@ async def test_non_execution_failure_propagates_without_switching(
 async def test_stage_and_shared_pool_skip_only_the_same_instance(
     stage: FetchLLMStage, strategy: str, member_count: int
 ) -> None:
-    first = LLMInvocation("local", "same", {"temperature": 0.1})
-    second = LLMInvocation("local", "same", {"temperature": 0.8})
+    first = LLMInvocation("local", "same", {"temperature": 0.1}, options_supplied=True)
+    second = LLMInvocation("local", "same", {"temperature": 0.8}, options_supplied=True)
     attempts: list[tuple[LLMInvocation, Sequence[ChatMessage]]] = []
 
     async def complete(

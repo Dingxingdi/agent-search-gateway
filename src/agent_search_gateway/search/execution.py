@@ -24,7 +24,7 @@ from ..observability.diagnostics import (
     diagnostic_fields_from_failure,
     safe_failure_reason,
 )
-from ..observability.request_ids import validate_request_id
+from ..observability.request_ids import bind_request_id
 from ..storage.result_writer import ResultWriter
 from ..storage.url_store import URLStore
 from ..url_normalization import NormalizedURL, normalize_url
@@ -586,22 +586,31 @@ class SearchExecutor(SearchPipeline[SearchCall, InstanceKey]):
             call.ordinal,
             instance=call.key.instance,
             position=call.position,
+            endpoint=self._search_view[call.key].resolved.endpoint,
         )
 
     async def search(self, request: SearchRequest, *, request_id: str) -> str:
-        validate_request_id(request_id)
-        plan = prepare_plan(request, self._search_view)
-        for item in plan.skipped:
-            with self._call_context(item):
+        with bind_request_id(request_id):
+            try:
+                plan = prepare_plan(request, self._search_view)
+            except InputFailure:
                 log_event(
                     self._logger,
                     logging.DEBUG,
-                    "search_call_skipped",
-                    reason="input_incompatible",
-                    exc_info=False,
+                    "search_preflight_rejected",
+                    reason="bad_request",
                 )
-        batches = await self._collect_calls(plan.require_calls())
-        return await self._publish(batches, request_id=request_id)
+                raise
+            for item in plan.skipped:
+                with self._call_context(item):
+                    log_event(
+                        self._logger,
+                        logging.DEBUG,
+                        "search_call_skipped",
+                        reason="input_incompatible",
+                    )
+            batches = await self._collect_calls(plan.require_calls())
+            return await self._publish(batches, request_id=request_id)
 
     async def _run_call(self, call: SearchCall) -> CallOutcome[InstanceKey]:
         """Only expected provider failures are isolated from sibling invocations."""

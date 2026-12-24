@@ -140,6 +140,7 @@ _FAILURE_REASONS = frozenset(
         "nonzero_exit",
         "terminal_status_failure",
         "invalid_json",
+        "upstream_protocol_error",
         "empty_response",
         "invalid_markdown",
         "timeout",

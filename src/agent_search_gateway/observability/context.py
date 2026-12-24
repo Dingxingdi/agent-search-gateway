@@ -59,6 +59,7 @@ class InvocationIdentity:
     instance: str | None
     ordinal: int | None = None
     position: int | None = None
+    endpoint: str | None = None
 
 
 _invocation: ContextVar[InvocationIdentity | None] = ContextVar("invocation", default=None)
@@ -84,9 +85,12 @@ def search_invocation_context(
     *,
     instance: str | None = None,
     position: int | None = None,
+    endpoint: str | None = None,
 ) -> AbstractContextManager[None]:
     """Bind the planner's identity to a scheduled task and its descendants."""
-    return invocation_context(InvocationIdentity(provider, interface, instance, ordinal, position))
+    return invocation_context(
+        InvocationIdentity(provider, interface, instance, ordinal, position, endpoint)
+    )
 
 
 def instance_context(key: object, interface: str) -> AbstractContextManager[None]:
@@ -126,6 +130,10 @@ def add_context_fields(fields: dict[str, object]) -> None:
         fields["interface"] = invocation.interface
         if invocation.instance is not None:
             fields["instance"] = invocation.instance
+            for name in ("request", "request_id", "ordinal", "position", "credential_index"):
+                fields.pop(name, None)
+            if invocation.endpoint is not None:
+                fields["endpoint"] = invocation.endpoint
         if invocation.ordinal is not None:
             fields["ordinal"] = invocation.ordinal
         if invocation.position is not None:
@@ -137,8 +145,11 @@ def add_context_fields(fields: dict[str, object]) -> None:
     if (
         identity is not None
         and fields.get("provider", identity.provider) == identity.provider
-        and fields.get("namespace", identity.namespace) == identity.namespace
+        and (
+            invocation is not None
+            or fields.get("namespace", identity.namespace) == identity.namespace
+        )
     ):
         fields.setdefault("provider", identity.provider)
-        fields.setdefault("namespace", identity.namespace)
-        fields.setdefault("credential_index", identity.index)
+        fields["namespace"] = identity.namespace
+        fields["credential_index"] = identity.index

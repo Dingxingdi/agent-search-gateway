@@ -6,6 +6,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 
 from ..contracts.execution import OAResolver
+from ..contracts.instances import InstanceKey
 from ..contracts.results import OAResolution
 from .normalization import normalize_doi
 
@@ -27,10 +28,19 @@ class _Lookup:
 class CachedOAResolver:
     """Share in-flight OA lookups and reuse completed resolutions until eviction."""
 
-    def __init__(self, resolver: OAResolver, *, capacity: int = 10_000) -> None:
+    def __init__(
+        self,
+        resolver: OAResolver,
+        *,
+        capacity: int = 10_000,
+        key: InstanceKey | None = None,
+        private_options: bool = False,
+    ) -> None:
         if capacity <= 0:
             raise ValueError("cache capacity must be positive")
         self.name = resolver.name
+        self.key = key
+        self.private_options = private_options
         self._resolver = resolver
         self._capacity = capacity
         self._results: OrderedDict[str, OAResolution | None] = OrderedDict()

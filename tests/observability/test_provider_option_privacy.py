@@ -68,6 +68,280 @@ def _assert_clean(value: object) -> None:
         assert "private%2Fname+%2B+value" not in value
 
 
+async def test_selection_privacy_distinguishes_public_and_private_siblings() -> None:
+    import tomllib
+    from contextlib import aclosing
+    from importlib.util import find_spec
+
+    from agent_search_gateway.config.resolve import resolve_config
+    from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, URLFetchRequest
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.runtime import build_bindings
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    credentials = [{"api_key_env": "KEY", "api_url": "https://source.test"}]
+    data["providers"].update(
+        tavily={
+            "credentials": credentials,
+            "search": [
+                {"name": "fast", "enabled": True},
+                {"name": "deep", "enabled": True, "extra_body": {"x": "private-default"}},
+            ],
+        },
+        valyu={
+            "credentials": credentials,
+            "search": [
+                {"name": "web", "enabled": True},
+                {"name": "papers", "interface": "academic", "enabled": True},
+            ],
+        },
+        unpaywall={
+            "credentials": [{"contact_email_env": "CONTACT"}],
+            "doi": [{"enabled": True, "extra_body": {"x": "private-oa"}}],
+        },
+    )
+    data["providers"]["local"]["instances"][0]["extra_body"] = {"x": "private-processing"}
+    config = resolve_config(
+        data,
+        builtin_definitions(),
+        {"KEY": "private-member", "POST_KEY": "private-llm", "CONTACT": "private-oa@test.org"},
+    )
+
+    async with aclosing(await build_bindings(config)) as bindings:
+        assert find_spec("agent_search_gateway.runtime.privacy") is not None
+        from agent_search_gateway.runtime.privacy import OptionPrivacy
+
+        privacy = OptionPrivacy.from_bindings(bindings, config.fetch_llm)
+        _assert_clean(repr(privacy))
+        fast = SearchEntry("fast")
+        deep = SearchEntry("deep")
+        web = SearchEntry("web")
+        papers = SearchEntry("papers")
+        for entries, include, expected in (
+            ({"tavily": (fast,)}, False, False),
+            ({"tavily": (deep,)}, False, True),
+            ({"tavily": (SearchEntry(),)}, False, True),
+            ({"tavily": (fast, deep)}, False, True),
+            ({"tavily": (SearchEntry("fast", {"x": "private-option"}),)}, False, True),
+            ({"tavily": (SearchEntry("private-unknown"),)}, False, True),
+            ({"valyu": (web,)}, False, False),
+            ({"valyu": (papers,)}, False, True),
+            ({"valyu": (web,)}, True, True),
+            ({"valyu": (web,), "tavily": (fast,)}, True, False),
+            (None, False, True),
+        ):
+            request = SearchRequest(question="Q", providers=entries, include_others=include)
+            assert privacy.is_private(request) is expected
+        assert privacy.is_private(SearchRequest(providers={"tavily": (deep,)}))
+        assert privacy.is_private(URLFetchRequest(_URL))
+        assert privacy.is_private(None)
+
+
+async def test_processing_private_defaults_cover_preparation_and_terminal_failure() -> None:
+    import tomllib
+
+    from agent_search_gateway.config.references import resolve_processing_pools
+    from agent_search_gateway.llm.stages import LLMStages
+    from agent_search_gateway.observability.context import current_invocation
+    from agent_search_gateway.runtime.bindings import BoundInstance, bind_processing
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, declare
+    from tests.support.llm_stages import pooled_test_llm
+
+    logger, stream = structured_test_logger("tests.options.private-processing")
+    events = _Events()
+    logger.addHandler(events)
+    original = ProtocolFailure(
+        ErrorCode.PROTOCOL_ERROR,
+        "private-error",
+        reason="private-reason",
+        diagnostics={"upstream_message": "private-response", "http_status": 503},
+    )
+    original.__cause__ = ValueError("private-chain")
+    client = FakeLLMClient("local", failure=original)
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["local"]["instances"][0]["extra_body"] = {"tag": "private-stage"}
+    declarations = declare(data)
+    [item] = declarations[0].instances
+    scheduler = bind_processing(
+        {item.key: BoundInstance(item, pooled_test_llm(client))},
+        resolve_processing_pools(data, declarations),
+        request_timeout_seconds=1,
+        logger=logger,
+    )
+    stages = LLMStages({}, fetch_scheduler=scheduler)
+    with pytest.raises(ProtocolFailure) as caught:
+        await stages.judge("private-body")
+    [(invocation, _)] = client.json_calls
+    assert invocation.private and invocation.extra_body == {"tag": "private-stage"}
+    _assert_private_failure(caught.value)
+    _assert_clean((events.events, stream.getvalue()))
+    [failed] = events.fields("llm_stage_failed")
+    assert (failed["instance"], failed["stage"], failed["http_status"]) == ("A", "judge", 503)
+    assert current_invocation() is None
+    assert original.__cause__ is not None
+
+
+async def test_bound_search_repeated_calls_keep_identity_and_request_id(tmp_path: Path) -> None:
+    import tomllib
+    from contextlib import aclosing
+
+    from agent_search_gateway.config.resolve import resolve_config
+    from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
+    from agent_search_gateway.observability.context import current_invocation
+    from agent_search_gateway.observability.request_ids import bind_request_id, current_request_id
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.runtime import build_bindings
+    from agent_search_gateway.search.execution import SearchExecutor
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+    logger, stream = structured_test_logger("tests.options.repeated-selection")
+    events = _Events()
+    logger.addHandler(events)
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["tavily"] = {
+        "credentials": [{"api_key_env": "KEY", "api_url": "https://source.test"}],
+        "search": [{"name": "deep", "enabled": True, "extra_body": {"x": "private-default"}}],
+    }
+    data["retry"] = {"max_attempts": 1}
+    config = resolve_config(
+        data, builtin_definitions(), {"KEY": "private-member", "POST_KEY": "private-llm"}
+    )
+    observed = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        observed.append((current_invocation(), current_request_id()))
+        return httpx.Response(502, json={"error": "private-response"})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    entry = SearchEntry("deep")
+    request = SearchRequest(keywords=("words",), providers={"tavily": (entry, entry)})
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        search = SearchExecutor(
+            search_view=bindings.search_view,
+            store=URLStore(),
+            result_writer=ResultWriter(tmp_path),
+            logger=logger,
+        )
+        with bind_request_id("bbbbbbbb"):
+            with pytest.raises(ExecutionFailure) as caught:
+                await search.search(request, request_id="aaaaaaaa")
+            assert current_request_id() == "bbbbbbbb"
+            assert current_invocation() is None
+    _assert_private_failure(caught.value)
+    assert len(observed) == 2 and all(request_id == "aaaaaaaa" for _, request_id in observed)
+    assert sorted(
+        (row["instance"], row["ordinal"], row["position"], row["endpoint"])
+        for row in events.fields("search_call_finished")
+    ) == [("deep", 0, 0, "search"), ("deep", 1, 1, "search")]
+    _assert_clean((events.events, stream.getvalue()))
+    assert "request=bbbbbbbb" not in stream.getvalue()
+
+
+def test_instance_fields_own_credential_and_request_identity() -> None:
+    from agent_search_gateway.contracts.instances import InstanceKey
+    from agent_search_gateway.observability import CredentialIdentity, credential_context, log_event
+    from agent_search_gateway.observability.context import fetch_stage_context, instance_context
+    from agent_search_gateway.observability.request_ids import bind_request_id
+
+    logger, stream = structured_test_logger("tests.options.credentials")
+    events = _Events()
+    logger.addHandler(events)
+    records: list[logging.LogRecord] = []
+
+    def capture(record: logging.LogRecord) -> bool:
+        records.append(record)
+        return True
+
+    logger.addFilter(capture)
+    with (
+        bind_request_id("12345678"),
+        fetch_stage_context("judge"),
+        instance_context(InstanceKey("shared", "judge"), "processing"),
+        credential_context(CredentialIdentity("llm", "shared", 1)),
+    ):
+        log_event(
+            logger,
+            logging.DEBUG,
+            "probe",
+            request="private-request",
+            request_id="private-id",
+            provider="private-provider",
+            instance="private-name",
+            interface="private-interface",
+            stage="private-stage",
+            namespace="private-namespace",
+            credential_index=42,
+            ordinal=23,
+            position=12,
+        )
+    [row] = events.fields("probe")
+    assert row == {
+        "provider": "shared",
+        "interface": "processing",
+        "instance": "judge",
+        "stage": "judge",
+        "credential_index": 1,
+        "namespace": "llm",
+    }
+    assert "request=12345678" in stream.getvalue()
+    with bind_request_id("ffffffff"):
+        assert "request=12345678" in logger.handlers[0].format(records[0])
+    _assert_clean((events.events, stream.getvalue()))
+
+
+async def test_oa_private_default_follows_resolver_into_shared_lookup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import tomllib
+    from contextlib import aclosing
+
+    from agent_search_gateway.academic.enrichment import enrich_paper_records
+    from agent_search_gateway.config.resolve import resolve_config
+    from agent_search_gateway.observability.context import current_invocation
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.runtime import build_bindings
+    from tests.academic.test_oa_enrichment import _record
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["retry"] = {"max_attempts": 1}
+    data["providers"]["unpaywall"] = {
+        "credentials": [{"contact_email_env": "CONTACT"}],
+        "doi": [{"enabled": True, "name": "lookup", "extra_body": {"x": "private-oa"}}],
+    }
+    config = resolve_config(
+        data,
+        builtin_definitions(),
+        {"POST_KEY": "private-llm", "CONTACT": "private-oa@test.org"},
+    )
+    sent = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.params["x"])
+        return httpx.Response(500, json={"error": "private-response"})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        papers = [_record(), _record()]
+        assert await enrich_paper_records(papers, bindings.resolver) == papers
+        assert current_invocation() is None
+    assert sent == ["private-oa"]
+    events = _Events()
+    for record in caplog.records:
+        if hasattr(record, "gateway_event"):
+            events.emit(record)
+    _assert_clean(events.events)
+    for event in ("provider_started", "credential_selected", "provider_failed"):
+        [row] = events.fields(event)
+        assert (row.get("instance"), row.get("interface")) == ("lookup", "resolve")
+
+
 class _Events(logging.Handler):
     def __init__(self) -> None:
         super().__init__()

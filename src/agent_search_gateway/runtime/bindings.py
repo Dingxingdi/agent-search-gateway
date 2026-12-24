@@ -3,7 +3,7 @@
 import logging
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 import httpx
@@ -95,6 +95,8 @@ def bind_processing(
                 or not isinstance(bound.target, PooledLLMClient)
             ):
                 raise TypeError("Expected an enabled processing instance")
+            if invocation.extra_body:
+                invocation = replace(invocation, options_supplied=True)
             entries.append(ProcessingCandidate(key, invocation, bound.target, index))
         return ProcessingPool(tuple(entries), pool.provider_strategy)
 
@@ -131,7 +133,10 @@ def _bind_instance(
         resolver = PooledOAResolver(
             shared.target, key=item.key, adapter_key=key, effective_options=options
         )
-        return BoundInstance(item, CachedOAResolver(resolver))
+        cached = CachedOAResolver(
+            resolver, key=item.key, private_options=options is not None and options.private
+        )
+        return BoundInstance(item, cached)
 
     operation = "fetch" if item.interface == "fetch" else "search"
     facade = PooledAcademicProvider if item.interface == "academic" else PooledWebProvider
