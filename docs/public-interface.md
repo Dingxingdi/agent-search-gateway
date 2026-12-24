@@ -27,7 +27,7 @@ Both executables provide `search [--keywords TERM ...] [--question TEXT] [--prov
 | Search field | Meaning |
 |---|---|
 | `keywords` | A nonempty list of nonblank strings. Trim each and join with one space to form one expression. alphaXiv discovery also receives the trimmed list in order. Preserve inner whitespace, case, operator text and literal quotes. Use `--keywords=-literal` for a leading dash. |
-| `question` | One trimmed, nonblank information need. Supply this, keywords, or both. |
+| `question` | Supply a nonblank question, keywords, or both. The current release trims the question. **Migration note** — The upcoming instance-based request format preserves leading and trailing whitespace in the question. |
 | `providers` | A nonempty map of exact provider names to nonempty arrays of entries. Omit it to run each eligible, enabled search interface once. |
 | `include_others` | Boolean. With explicit names the default is false. Set true to run eligible interfaces of providers whose names were omitted. |
 

@@ -170,6 +170,14 @@ def validate_native(value: object) -> NativeOptions:
     return _copy_object(value, 1)
 
 
+def validate_request_override(value: object) -> NativeOptions:
+    """Copy a request's extra_body without allowing a model override."""
+    fields = validate_native(value)
+    if "model" in fields:
+        raise OptionError("Select an instance instead of overriding the model")
+    return fields
+
+
 def validate_query_scalars(fields: NativeOptions) -> None:
     """Require one non-null scalar per field after native JSON validation."""
     if any(not isinstance(value, str | int | float | bool) for value in fields.values()):
