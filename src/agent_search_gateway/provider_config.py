@@ -7,9 +7,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Literal, cast
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import urlsplit
 
 from .contracts.execution import AgentInvocation, LLMInvocation
+from .contracts.instances import ProviderDefinition
 from .contracts.options import (
     NativeOptions,
     OperationPolicy,
@@ -19,7 +20,7 @@ from .contracts.options import (
     validate_native,
 )
 from .credentials.pool import CredentialStrategy
-from .credentials.quota import QuotaIndex, QuotaRef, instance_base
+from .credentials.quota import QuotaIndex, QuotaRef, instance_base, quota_policy
 from .credentials.rate_limit import ResolvedRatePolicy, ResolvedRateWindow
 from .errors import ConfigFailure, ErrorCode
 from .observability import SecretValue
@@ -56,11 +57,14 @@ class ResolvedCredential:
     max_concurrency: int | None = None
     rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
     quota_ref: QuotaRef = field(default_factory=QuotaRef, repr=False, compare=False)
+    transport_kind: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
 
-    def options_for(self, registration: NativeRegistration) -> dict[str, object]:
+    def options_for(
+        self, registration: NativeRegistration | ProviderDefinition
+    ) -> dict[str, object]:
         """Only pass settings accepted by this specific adapter factory."""
         return {k: v for k, v in self.options.items() if k in registration.allowed_config_keys}
 
@@ -474,15 +478,11 @@ def bind_endpoint_queries(
     for operation, policy in policies.items():
         if not policy.query_paths:
             continue
-        names: set[str] = set()
         for member in credentials:
             settings = member.options_for(registration)
             url = settings.get(f"{operation}_api_url", settings.get("api_url"))
-            if isinstance(url, str):
-                query = url.partition("#")[0].partition("?")[2]
-                names.update(key for key, _ in parse_qsl(query, keep_blank_values=True))
-        if names:
-            policies[operation] = replace(policy, endpoint_query_keys=frozenset(names))
+            policy = policy.bind_query(url)
+        policies[operation] = policy
     return policies
 
 
@@ -713,7 +713,9 @@ def _requirements(
 
 
 def _provider_options(
-    name: str, table: Mapping[str, object], registrations: tuple[NativeRegistration, ...]
+    name: str,
+    table: Mapping[str, object],
+    registrations: tuple[NativeRegistration | ProviderDefinition, ...],
 ) -> dict[str, object]:
     keys = {key for reg in registrations for key in reg.allowed_config_keys} - WEB_ENDPOINT_KEYS
     options = {key: table[key] for key in keys if key in table}
@@ -729,7 +731,7 @@ def _provider_options(
 
 
 def _validate_connection(
-    registration: NativeRegistration,
+    registration: NativeRegistration | ProviderDefinition,
     member: ResolvedCredential,
     path: str,
     active: bool,
@@ -738,17 +740,23 @@ def _validate_connection(
         return None
     options = member.options_for(registration)
     authenticated = member.api_key_env is not None
-    if not active and not registration.required_config_keys.issubset(options):
+    required = registration.required_config_keys
+    if (
+        not active
+        and not required.issubset(options)
+        and (not isinstance(registration, ProviderDefinition) or required.isdisjoint(options))
+    ):
         return None
     try:
         if registration.validate_config is not None:
             registration.validate_config(options, authenticated)
         if (
-            active
-            and isinstance(registration, WebProviderRegistration)
+            isinstance(registration, WebProviderRegistration | ProviderDefinition)
             and registration.transport_kind
+            and (active or (isinstance(registration, ProviderDefinition) and "api_url" in options))
         ):
-            return registration.transport_kind(options, authenticated)
+            kind = registration.transport_kind(options, authenticated)
+            return kind if active else None
         return None
     except (ConfigFailure, ValueError) as exc:
         # Only propagate known diagnostics, outside the handler. Callback errors
@@ -757,6 +765,8 @@ def _validate_connection(
     if message == "api_url requires an HTTPS URL without userinfo":
         raise _config_error(f"{path}.{message}")
     if registration.name == "youcom":
+        if not active and message == "You.com REST requires an API key":
+            return None
         if message in {
             "You.com REST requires an API key",
             "You.com free MCP does not accept an API key",
@@ -765,6 +775,9 @@ def _validate_connection(
         if message == "Unsupported You.com MCP endpoint":
             raise _config_error(f"{path}.api_url: {message}")
     fields = sorted(registration.credential_option_keys & WEB_ENDPOINT_KEYS)
+    for field_name in fields:
+        if message is not None and message.startswith(f"{field_name} "):
+            raise _config_error(f"{path}.{field_name} is invalid")
     fields.append("api_key_env")
     raise _config_error(f"{path} has incompatible settings for {', '.join(fields)}")
 
@@ -818,9 +831,7 @@ def _bind_interfaces(
 def _bind_quota(
     name: str, credential: ResolvedCredential, quotas: QuotaIndex, path: str
 ) -> ResolvedCredential:
-    rate = credential.rate_policy
-    windows = tuple(sorted((w.requests, w.period_seconds) for w in rate.windows))
-    policy = (windows, rate.min_interval_seconds, credential.max_concurrency)
+    policy = quota_policy(credential.rate_policy, credential.max_concurrency)
     if credential.api_key is not None:
         ref = quotas.match(("key", credential.api_key.reveal()), policy, path)
     elif name == "open_websearch":
@@ -839,29 +850,22 @@ def _bind_quota(
     return replace(credential, quota_ref=ref)
 
 
-def _resolve_credentials(
-    provider: ResolvedProvider,
+def _credential_members(
+    name: str,
+    active: bool,
     table: Mapping[str, object],
-    capabilities: Mapping[ProviderInterface, ProviderCapability],
+    registrations: tuple[NativeRegistration | ProviderDefinition, ...],
+    authentication: Requirement,
+    contact: Requirement,
     environ: Mapping[str, str],
     quotas: QuotaIndex,
-) -> ResolvedProvider:
-    if provider.kind == "agent":
-        return provider
-    label = f"providers.{provider.name}.credentials"
+) -> tuple[ResolvedCredential, ...]:
+    label = f"providers.{name}.credentials"
     members = table.get("credentials", [])
-    if not isinstance(members, list) or (provider.active and not members):
+    if not isinstance(members, list) or (active and not members):
         raise _config_error(f"{label} must be a non-empty array of tables when active")
 
-    # Web and Fetch can reference one factory. Validate that factory once per member.
-    registrations = tuple(
-        {
-            id(cap.registration): cap.registration
-            for key, cap in capabilities.items()
-            if cap.registration is not None and (not provider.active or key in provider.interfaces)
-        }.values()
-    )
-    options = _provider_options(provider.name, table, registrations)
+    options = _provider_options(name, table, registrations)
     allowed = {key for reg in registrations for key in reg.credential_option_keys}
     required = {
         key
@@ -869,18 +873,16 @@ def _resolve_credentials(
         if not isinstance(reg, OAResolverRegistration)
         for key in reg.required_config_keys
     }
-    if provider.kind == "llm":
+    if not registrations:
         allowed.add("api_url")
         required.add("api_url")
-    authentication, contact = _requirements(registrations)
     fields = allowed | _LIMIT_FIELDS
     if authentication != "none":
         fields.add("api_key_env")
     if contact != "none":
         fields.add("contact_email_env")
-    environment = environ if provider.active else None
+    environment = environ if active else None
     credentials: list[ResolvedCredential] = []
-    kinds: list[str] = []
     for index, raw in enumerate(members):
         path = f"{label}[{index}]"
         member = _require_mapping(raw, path)
@@ -891,7 +893,7 @@ def _resolve_credentials(
             effective[key] = _required_string(member, key, path)
             if key in WEB_ENDPOINT_KEYS:
                 _validate_http_url(effective[key], f"{path}.{key}")
-        if provider.active:
+        if active:
             for key in sorted(required):
                 _required_string(effective, key, path)
         auth_env, auth = _resolve_environment_value(
@@ -910,15 +912,43 @@ def _resolve_credentials(
             rate_policy=rate_policy,
         )
         for reg in registrations:
-            kind = _validate_connection(reg, credential, path, provider.active)
+            kind = _validate_connection(reg, credential, path, active)
             if kind is not None:
-                kinds.append(kind)
-        if provider.active:
-            credentials.append(_bind_quota(provider.name, credential, quotas, path))
+                credential = replace(credential, transport_kind=kind)
+        if active:
+            credentials.append(_bind_quota(name, credential, quotas, path))
+    return tuple(credentials)
+
+
+def _resolve_credentials(
+    provider: ResolvedProvider,
+    table: Mapping[str, object],
+    capabilities: Mapping[ProviderInterface, ProviderCapability],
+    environ: Mapping[str, str],
+    quotas: QuotaIndex,
+) -> ResolvedProvider:
+    if provider.kind == "agent":
+        return provider
+    # Web and Fetch can reference one factory. Validate that factory once per member.
+    registrations = tuple(
+        {
+            id(cap.registration): cap.registration
+            for key, cap in capabilities.items()
+            if cap.registration is not None and (not provider.active or key in provider.interfaces)
+        }.values()
+    )
+    resolved = _credential_members(
+        provider.name,
+        provider.active,
+        table,
+        registrations,
+        *_requirements(registrations),
+        environ,
+        quotas,
+    )
     if not provider.active:
         return provider
-    resolved = tuple(credentials)
-    transports = tuple(kinds)
+    transports = tuple(c.transport_kind for c in resolved if c.transport_kind is not None)
     return replace(
         provider,
         credentials=resolved,
@@ -963,8 +993,7 @@ def resolve_providers(
             raise _config_error(f"{path}.extra_body.{error}")
         referenced.add(item.provider)
     providers = tuple(replace(p, active=True) if p.name in referenced else p for p in providers)
-    quotas = QuotaIndex()
-    try:
+    with QuotaIndex() as quotas:
         resolved = tuple(
             _resolve_credentials(
                 provider,
@@ -975,6 +1004,4 @@ def resolve_providers(
             )
             for provider in providers
         )
-    finally:
-        quotas.clear()
     return ProviderSet(resolved, order, pools)

@@ -15,7 +15,7 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.academic.registry import AcademicProviderRegistry
 from agent_search_gateway.providers.defaults import build_default_registry
-from tests.support.instance_config import declare
+from tests.support.instance_config import connect, declare
 
 
 @pytest.mark.parametrize("second", [{}, {"interface": "academic"}, {"name": "search"}])
@@ -662,6 +662,35 @@ class _OnlyCommonKey(Mapping[str, str]):
         return "synthetic"
 
 
+def test_second_member_query_key_invalidates_only_the_named_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    http = Mock()
+    monkeypatch.setattr("httpx.AsyncClient", http)
+    first = {
+        "api_key_env": "SYNTHETIC",
+        "search_api_url": "https://one.test?region=PRIVATE",
+        "fetch_api_url": "https://one.test?other=PRIVATE",
+    }
+    second = {**first, "search_api_url": "https://two.test?ten%61nt=PRIVATE"}
+    table = {
+        "search": [
+            {"enabled": True, "name": "basic"},
+            {"enabled": True, "name": "custom", "extra_body": {"tenant": "PRIVATE"}},
+        ],
+        "credentials": [first, second],
+    }
+    data = {"providers": {"tinyfish": table}}
+    with pytest.raises(ConfigFailure) as failure:
+        connect(data, {"SYNTHETIC": "PRIVATE"})
+    assert failure.value.message == (
+        "Invalid provider options at providers.tinyfish.search[1].extra_body "
+        "for providers.tinyfish.credentials[1]"
+    )
+    assert failure.value.__context__ is None
+    http.assert_not_called()
+
+
 def test_invalid_second_credential_fails_before_any_client_is_created(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -915,3 +944,107 @@ def test_registered_factories_receive_only_their_own_options() -> None:
     validated.assert_called_once_with({"api_url": member["api_url"]}, True)
     assert credential.options_for(registration) == {"api_url": member["api_url"]}
     assert credential.options_for(web.require("brightdata")) == credential.options
+
+
+@pytest.mark.parametrize(
+    ("name", "endpoint", "member", "field"),
+    [
+        ("tinyfish", "search", {"search_api_url": "https://one.test"}, "fetch_api_url"),
+        ("apify", "web_fetch", {"fetch_api_url": "https://one.test"}, "search_api_url"),
+        ("crossref", "works", {"api_url": "http://PRIVATE"}, "api_url"),
+        ("unpaywall", "doi", {}, "contact_email_env"),
+        ("semantic_scholar", "paper_search", {"api_key_env": "EMPTY"}, "api_key_env"),
+        ("youcom", "search", {}, "api_key_env"),
+    ],
+)
+def test_instance_member_must_supply_all_active_requirements(
+    name: str, endpoint: str, member: dict[str, str], field: str
+) -> None:
+    table = {endpoint: [{"enabled": True}], "credentials": [member]}
+    with pytest.raises(ConfigFailure) as failure:
+        connect({"providers": {name: table}}, {"EMPTY": ""})
+    assert f"providers.{name}.credentials[0]" in failure.value.message
+    assert field in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+
+
+@pytest.mark.parametrize(
+    ("name", "member", "field"),
+    [
+        ("deepseek", {"api_url": "https://ai-gateway.vercel.sh/PRIVATE"}, "api_url"),
+        ("youcom", {"api_url": "https://api.you.com/mcp/PRIVATE"}, "api_url"),
+        ("arxiv", {"api_url": "http://PRIVATE"}, "api_url"),
+        ("valyu", {"rate_limits": [{"requests": False, "period_seconds": 1}]}, "requests"),
+        ("valyu", {"min_interval_seconds": float("nan")}, "min_interval_seconds"),
+        ("valyu", {"max_concurrency": True}, "max_concurrency"),
+        ("brightdata", {"fetch_zone": ""}, "fetch_zone"),
+    ],
+)
+def test_instance_disabled_provider_rejects_invalid_explicit_settings(
+    name: str, member: dict[str, object], field: str
+) -> None:
+    with pytest.raises(ConfigFailure) as failure:
+        connect({"providers": {name: {"credentials": [member]}}}, _OnlyCommonKey())
+    assert f"providers.{name}.credentials[0]" in failure.value.message
+    assert field in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+    assert failure.value.__context__ is None
+
+
+def test_instance_disabled_provider_defers_required_values_and_member_allocation() -> None:
+    disabled, missing, agent = connect(
+        {
+            "providers": {
+                "deepseek": {"search": [{}], "credentials": [{"api_key_env": "UNUSED"}]},
+                "youcom": {"credentials": [{}]},
+                "antigravity": {"instances": [{"enabled": True}]},
+            }
+        },
+        _OnlyCommonKey(),
+    )
+    assert not disabled.active and not disabled.credentials and not disabled.transport_kinds
+    assert not missing.active and not missing.credentials
+    assert agent.agent is not None and agent.active and not agent.credentials
+
+
+@pytest.mark.parametrize("field", ["search_api_url", "fetch_api_url"])
+def test_instance_apify_checks_partial_disabled_addresses(field: str) -> None:
+    member = {field: "https://test.example/actor", "api_key_env": "UNUSED"}
+    data = {"providers": {"apify": {"credentials": [member]}}}
+    (disabled,) = connect(data, _OnlyCommonKey())
+    assert not disabled.active and not disabled.credentials
+    member[field] += "#PRIVATE"
+    with pytest.raises(ConfigFailure) as failure:
+        connect(data, _OnlyCommonKey())
+    assert f"providers.apify.credentials[0].{field}" in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+    assert failure.value.__context__ is None
+
+
+def test_instance_factory_must_accept_member_auth_before_construction() -> None:
+    from typing import Never
+
+    from agent_search_gateway.config.connections import bind_connections
+    from agent_search_gateway.config.declarations import parse_declarations
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    def incompatible(*, api_url: str) -> Never:
+        raise AssertionError("factory must not be invoked")
+
+    tavily = builtin_definitions()["tavily"]
+    search = tavily.endpoints["search"]
+    binding = replace(search.bindings["web"], factory=incompatible)
+    endpoint = replace(search, bindings={"web": binding})
+    catalog = {"tavily": replace(tavily, endpoints={"search": endpoint})}
+    table = {
+        "search": [{"enabled": True}],
+        "credentials": [{"api_url": "https://PRIVATE.test", "api_key_env": "A"}],
+    }
+    data = {"providers": {"tavily": table}}
+    with pytest.raises(ConfigFailure) as failure:
+        bind_connections(data, parse_declarations(data, catalog), catalog, {"A": "PRIVATE"})
+    assert "providers.tavily.credentials[0]" in failure.value.message
+    assert "providers.tavily.search[0]" in failure.value.message
+    assert "api_key_env" in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+    assert failure.value.__context__ is None

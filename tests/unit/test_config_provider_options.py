@@ -561,3 +561,112 @@ async def test_invalid_defaults_stop_doctor_and_start_before_assembly(
         await ForegroundDaemon(paths, environ=environ).start()
     assert startup.value.message == invalid.value.message
     assert not paths.socket_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "search", "fetch", "first", "second", "extra", "kinds"),
+    [
+        (
+            "youcom",
+            "search",
+            "contents",
+            {"api_key_env": "A"},
+            {"api_url": "https://api.you.com/mcp/free"},
+            {"mcp-method": "PRIVATE"},
+            ("rest", "free_mcp"),
+        ),
+        (
+            "deepseek",
+            "search",
+            "fetch",
+            {"api_url": "https://direct.test", "api_key_env": "A"},
+            {"api_url": "https://ai-gateway.vercel.sh", "api_key_env": "B"},
+            {"custom": "PRIVATE"},
+            ("native", "vercel"),
+        ),
+        (
+            "zenrows",
+            "scrape",
+            "scrape",
+            {"api_url": "https://direct.test", "api_key_env": "A"},
+            {"api_url": "https://second.test?mode=auto", "api_key_env": "B"},
+            {"js_render": True},
+            ("plain", "automatic"),
+        ),
+    ],
+)
+def test_instance_transports_stay_indexed_by_member(
+    name: str,
+    search: str,
+    fetch: str,
+    first: dict[str, str],
+    second: dict[str, str],
+    extra: NativeOptions,
+    kinds: tuple[str, ...],
+) -> None:
+    from tests.support.instance_config import connect
+
+    fetch_row: NativeOptions = {"name": "body", "interface": "fetch", "enabled": True}
+    rows: dict[str, list[NativeOptions]] = {search: [{"name": "query", "enabled": True}]}
+    rows.setdefault(fetch, []).append(fetch_row)
+    data = {"providers": {name: {**rows, "credentials": [first, second]}}}
+    env = {"A": "PRIVATE", "B": "PRIVATE2"}
+    (provider,) = connect(data, env)
+    assert provider.transport_kinds == kinds
+    assert len(provider.credentials) == 2
+    fetch_row["extra_body"] = extra
+    with pytest.raises(ConfigFailure) as failure:
+        connect(data, env)
+    assert f"{fetch}[{int(search == fetch)}].extra_body" in failure.value.message
+    assert "credentials[1]" in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+    assert failure.value.__context__ is None
+
+
+def test_instance_query_keys_reserve_all_search_members_but_no_fetch_fields() -> None:
+    from tests.support.instance_config import connect
+
+    members = [
+        {
+            "api_key_env": "A",
+            "search_api_url": f"https://one.test?{query}",
+            "fetch_api_url": "https://fetch.test?other=sensitive",
+        }
+        for query in ("region=", "ten%61nt=sensitive")
+    ]
+    table = {
+        "search": [{"name": "a", "enabled": True}, {"name": "b", "enabled": True}],
+        "credentials": members,
+    }
+    (provider,) = connect({"providers": {"tinyfish": table}}, {"A": "PRIVATE"})
+    for instance in provider.instances:
+        policy = instance.policy
+        assert policy is not None and policy.endpoint_query_keys == {"region", "tenant"}
+        for key in ("region", "tenant"):
+            with pytest.raises(OptionError):
+                prepare_options(policy, {}, {key: "override"})
+        assert prepare_options(policy, {}, {"other": True}).values == {"other": True}
+    assert "sensitive" not in repr(provider) and "PRIVATE" not in repr(provider)
+
+
+def test_instance_resolver_validates_defaults_with_each_contact() -> None:
+    from tests.support.instance_config import connect
+
+    table = {
+        "doi": [{"enabled": True, "extra_body": {"custom": "value"}}],
+        "credentials": [{"contact_email_env": "A"}, {"contact_email_env": "B"}],
+    }
+    data = {"providers": {"unpaywall": table}}
+    env = {"A": "a@example.test", "B": "b@example.test"}
+    (provider,) = connect(data, env)
+    assert [c.contact_email.reveal() for c in provider.credentials if c.contact_email] == [
+        env["A"],
+        env["B"],
+    ]
+    env["B"] = "PRIVATE" * 10_000
+    with pytest.raises(ConfigFailure) as failure:
+        connect(data, env)
+    assert "providers.unpaywall.doi[0].extra_body" in failure.value.message
+    assert "credentials[1]" in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+    assert failure.value.__context__ is None

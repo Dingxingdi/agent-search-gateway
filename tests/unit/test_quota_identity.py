@@ -326,3 +326,84 @@ def test_agent_limits_belong_to_one_process_provider_outside_http_credentials() 
     assert agent.agent.max_concurrency == 2
     assert agent.agent.rate_policy.min_interval_seconds == 1
     assert judge.credentials[0].max_concurrency is None
+
+
+def test_instance_quota_matches_actual_key_across_processing_and_optional_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_search_gateway.credentials.quota import QuotaIndex
+    from tests.support.instance_config import connect
+
+    cleared = []
+    clear = QuotaIndex.clear
+
+    def record_clear(index: QuotaIndex) -> None:
+        clear(index)
+        cleared.append(index)
+
+    monkeypatch.setattr(QuotaIndex, "clear", record_clear)
+    member = {"api_key_env": "B", "api_url": _URL, **_POLICY}
+    data = {
+        "providers": {
+            "semantic_scholar": {
+                "paper_search": [{"enabled": True}],
+                "credentials": [{}, {}, {"api_key_env": "A", **_POLICY}, {"api_key_env": "C"}],
+            },
+            "reviewer": {
+                "type": "llm",
+                "protocol": "openai",
+                "api_endpoint": "responses",
+                "instances": [{"interface": "processing", "enabled": True, "model": "review"}],
+                "credentials": [member],
+            },
+        }
+    }
+    env = {"A": _KEY, "B": _KEY, "C": "different"}
+    native, llm = connect(data, env)
+    first, second, keyed, other = native.credentials
+    assert first.quota_ref is second.quota_ref
+    assert first.quota_ref is not keyed.quota_ref
+    assert keyed.quota_ref is llm.credentials[0].quota_ref
+    assert keyed.quota_ref is not other.quota_ref
+    assert len(cleared) == 1
+    member["max_concurrency"] = 3
+    with pytest.raises(ConfigFailure) as failure:
+        connect(data, env)
+    assert failure.value.message == (
+        "providers.semantic_scholar.credentials[2] and "
+        "providers.reviewer.credentials[0] disagree on max_concurrency"
+    )
+    assert len(cleared) == 2 and cleared[0] is not cleared[1]
+
+
+def test_instance_anonymous_quota_uses_normalized_open_websearch_base_only() -> None:
+    from tests.support.instance_config import connect
+
+    members = [
+        {"api_url": endpoint}
+        for endpoint in (
+            "https://FIRST.example:443/path/?token=PRIVATE",
+            "https://first.example/path",
+            "https://first.example/other",
+        )
+    ]
+    web, academic = connect(
+        {
+            "providers": {
+                "open_websearch": {"search": [{"enabled": True}], "credentials": members},
+                "arxiv": {
+                    "query": [{"enabled": True}],
+                    "query_fields": ["ti", "abs"],
+                    "credentials": [{}, {"api_url": _URL}],
+                },
+            }
+        },
+        {},
+    )
+    first, second, third = web.credentials
+    assert first.quota_ref is second.quota_ref
+    assert first.quota_ref is not third.quota_ref
+    left, right = academic.credentials
+    assert left.options["query_fields"] == ("ti", "abs")
+    assert left.quota_ref is right.quota_ref
+    assert left.quota_ref is not first.quota_ref

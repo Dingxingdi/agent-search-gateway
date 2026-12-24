@@ -3,10 +3,10 @@
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Protocol, TypeAlias, runtime_checkable
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode
 
 NativeOptions: TypeAlias = dict[str, object]
 OptionsMap: TypeAlias = dict[str, NativeOptions]
@@ -33,6 +33,16 @@ class OperationPolicy:
         object.__setattr__(
             self, "removed_config_keys", MappingProxyType(dict(self.removed_config_keys))
         )
+
+    def bind_query(self, url: object) -> "OperationPolicy":
+        """Reserve decoded query names without retaining the address or its values."""
+        if not self.query_paths or not isinstance(url, str):
+            return self
+        query = url.partition("#")[0].partition("?")[2]
+        names = frozenset(key for key, _ in parse_qsl(query, keep_blank_values=True))
+        if not names:
+            return self
+        return replace(self, endpoint_query_keys=self.endpoint_query_keys | names)
 
     def missing_default(self, configured: NativeOptions) -> str | None:
         for key in self.required_defaults:

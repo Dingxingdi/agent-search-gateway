@@ -25,25 +25,35 @@ _ACTOR_CONTROLS = (
 )
 
 
+def _validate_address(field: str, value: object) -> None:
+    message = f"{field} requires an absolute HTTP(S) URL"
+    if not isinstance(value, str) or value != value.strip():
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, message)
+    try:
+        normalize_url(value)
+        endpoint = httpx.URL(value)
+    except (InputFailure, httpx.InvalidURL, UnicodeError):
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, message) from None
+    if endpoint.scheme not in {"http", "https"} or not endpoint.raw_host:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, message)
+    if endpoint.userinfo:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"{field} must not contain userinfo")
+    if endpoint.fragment:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"{field} must not contain a fragment")
+
+
+def validate_supplied_addresses(options: Mapping[str, object], has_api_key: bool) -> None:
+    """The instance binder enforces both required keys only when active."""
+    for field in ("search_api_url", "fetch_api_url"):
+        if field in options:
+            _validate_address(field, options[field])
+
+
 class ApifyClient:
     @staticmethod
     def validate_config(options: Mapping[str, object], has_api_key: bool) -> None:
         for field in ("search_api_url", "fetch_api_url"):
-            value = options.get(field)
-            message = f"{field} requires an absolute HTTP(S) URL"
-            if not isinstance(value, str) or value != value.strip():
-                raise ConfigFailure(ErrorCode.CONFIG_ERROR, message)
-            try:
-                normalize_url(value)
-                endpoint = httpx.URL(value)
-            except (InputFailure, httpx.InvalidURL, UnicodeError):
-                raise ConfigFailure(ErrorCode.CONFIG_ERROR, message) from None
-            if endpoint.scheme not in {"http", "https"} or not endpoint.raw_host:
-                raise ConfigFailure(ErrorCode.CONFIG_ERROR, message)
-            if endpoint.userinfo:
-                raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"{field} must not contain userinfo")
-            if endpoint.fragment:
-                raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"{field} must not contain a fragment")
+            _validate_address(field, options.get(field))
 
     def __init__(
         self,

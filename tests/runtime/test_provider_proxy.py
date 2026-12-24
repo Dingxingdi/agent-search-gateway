@@ -757,3 +757,39 @@ async def test_provider_http_routing_uses_environment_or_direct_connection(
             finally:
                 await asyncio.wait_for(runtime.aclose(), timeout=3)
     assert all(os.environ.get(name) == value for name, value in original_environment.items())
+
+
+@pytest.mark.parametrize("setting", [{"use_proxy": 1}, {"credential_strategy": "bad"}])
+def test_instance_connection_settings_checked_even_if_disabled(setting: dict[str, object]) -> None:
+    from tests.support.instance_config import connect
+
+    with pytest.raises(ConfigFailure) as failure:
+        connect({"providers": {"tavily": setting}}, {})
+    assert f"providers.tavily.{next(iter(setting))}" in failure.value.message
+
+
+def test_instance_proxy_and_zone_overrides_are_shared_in_member_order() -> None:
+    from tests.support.instance_config import connect
+
+    first = {"api_url": "https://first.test", "api_key_env": "A", "fetch_zone": "custom"}
+    second = {"api_url": "https://second.test", "api_key_env": "B", "search_zone": "second"}
+    table = {
+        "use_proxy": False,
+        "credential_strategy": "fill_first",
+        "search_zone": "search",
+        "fetch_zone": "fetch",
+        "request": [
+            {"name": "query", "enabled": True},
+            {"name": "body", "interface": "fetch", "enabled": True},
+        ],
+        "credentials": [first, second],
+    }
+    data = {"providers": {"brightdata": table}}
+    (provider,) = connect(data, {"A": "synthetic", "B": "other"})
+    first.clear()
+    second.clear()
+    assert not provider.use_proxy and provider.credential_strategy == "fill_first"
+    assert [dict(c.options) for c in provider.credentials] == [
+        {"api_url": "https://first.test", "search_zone": "search", "fetch_zone": "custom"},
+        {"api_url": "https://second.test", "search_zone": "second", "fetch_zone": "fetch"},
+    ]

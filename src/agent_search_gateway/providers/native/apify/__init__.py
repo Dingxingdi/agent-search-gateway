@@ -8,6 +8,7 @@ from ....contracts.instances import (
     endpoint_map,
 )
 from ....contracts.results import KeywordSearchHit, URLFetchCandidate
+from .common import validate_supplied_addresses
 from .web_fetch import ApifyWebFetch
 from .web_search import ApifyWebSearch
 
@@ -38,5 +39,5 @@ DEFINITION = ProviderDefinition(
     ),
     allowed_config_keys=frozenset({"search_api_url", "fetch_api_url"}),
     required_config_keys=frozenset({"search_api_url", "fetch_api_url"}),
-    validate_config=ApifyWebSearch.validate_config,
+    validate_config=validate_supplied_addresses,
 )
