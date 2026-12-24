@@ -2,6 +2,7 @@ import asyncio
 import logging
 import ssl
 import sys
+from contextlib import aclosing
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -9,14 +10,20 @@ import httpx
 import pytest
 
 from agent_search_gateway import runtime
-from agent_search_gateway.config import resolve_config
-from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts.inputs import prefer_question
+from agent_search_gateway.contracts.instances import (
+    EndpointBinding,
+    EndpointDefinition,
+    ProviderDefinition,
+)
+from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ConfigFailure
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.registry import WebProviderRegistration
-from agent_search_gateway.runtime import _legacy, resources
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import assembly, resources
 from agent_search_gateway.storage.paths import RuntimePaths
+from tests.support.instance_gateway import CountingAsyncClient
 
 
 @pytest.mark.parametrize("use_proxy", [False, True], ids=["direct", "environment-proxy"])
@@ -142,11 +149,10 @@ async def test_resource_owner_preserves_primary_error_if_logging_fails(
 async def test_partial_build_and_startup_error_resources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    registry = build_default_registry()
     clients: list[AsyncMock] = []
     primary = ValueError("synthetic constructor failure")
 
-    def adapter(**kwargs: object) -> object:
+    def adapter(**kwargs: object) -> Mock:
         if len(clients) == 2 and failure in {"second-adapter", "close-failure", "cancelled-close"}:
             raise primary
         if len(clients) == 1 and failure == "cancel-build":
@@ -166,41 +172,48 @@ async def test_partial_build_and_startup_error_resources(
         clients.append(client)
         return client
 
-    registry.register(
-        WebProviderRegistration(
-            "mock", ProviderCapabilities(True, False), adapter, frozenset(), requires_api_key=False
-        )
+    definition = ProviderDefinition(
+        "mock",
+        {
+            "find": EndpointDefinition.single(
+                "web", EndpointBinding(adapter, None, KeywordSearchHit, bind_search=prefer_question)
+            )
+        },
+        authentication="none",
+        required_config_keys=frozenset(),
     )
+    stages = ("judge", "safety", "content_clean", "focus_summary")
     config = resolve_config(
         {
             "providers": {
-                "mock": {"web": {"enabled": True}, "credentials": [{}, {}]},
+                "mock": {"find": [{"enabled": True}], "credentials": [{}, {}]},
                 "local": {
                     "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
+                    "instances": [
+                        {"interface": "processing", "enabled": True, "model": stage, "name": stage}
+                        for stage in stages
+                    ],
                     "credentials": [{"api_url": "https://example.test", "api_key_env": "ENV_D"}],
                 },
             },
             "fetch_llm": {
-                stage: {"providers": [{"provider": "local", "model": stage}]}
-                for stage in ("judge", "safety", "content_clean", "focus_summary")
+                stage: {"providers": [{"provider": "local", "instance": stage}]} for stage in stages
             },
         },
-        registry,
+        {"mock": definition},
         {"ENV_D": "example"},
     )
     paths = RuntimePaths.from_home(tmp_path)
 
-    async def build() -> runtime.Runtime:
-        return await runtime.Runtime.build(
-            config, paths, registry=registry, http_client_factory=make_client
-        )
+    async def build() -> assembly.Runtime:
+        return await assembly.Runtime.build(config, paths, http_client_factory=make_client)
 
     if failure in {"bind-failure", "success"}:
         built = await build()
         if failure == "bind-failure":
-            daemon = ForegroundDaemon(paths, runtime_factory=lambda: built)
+            daemon = ForegroundDaemon(paths, runtime_factory=Mock(return_value=built))
             monkeypatch.setattr(
                 asyncio, "start_unix_server", AsyncMock(side_effect=OSError("synthetic bind error"))
             )
@@ -229,13 +242,23 @@ async def test_partial_build_and_startup_error_resources(
 
 @pytest.mark.parametrize(
     "failure",
-    ["last-client", "stage-assembly", "catalog", "build-cancel", "startup-cancel", "shutdown"],
+    [
+        "last-client",
+        "LLMStages",
+        "SearchExecutor",
+        "FetchWorkflow",
+        "public_inventory",
+        "build-cancel",
+        "startup-cancel",
+        "shutdown",
+    ],
 )
 async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     pending_before = asyncio.all_tasks()
     field = "api_" + "key_env"
+    stages = ("judge", "safety", "content_clean", "focus_summary")
     config = resolve_config(
         {
             "providers": {
@@ -243,10 +266,16 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
                     "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
-                    **(
-                        {"web": {"enabled": True, "model": "search"}}
+                    "instances": (
+                        [
+                            {"enabled": True, "model": "search"},
+                            {"interface": "processing", "enabled": True, "model": "public"},
+                        ]
                         if alias == "public_only"
-                        else {}
+                        else [
+                            {"interface": "processing", "name": s, "model": s, "enabled": True}
+                            for s in stages
+                        ]
                     ),
                     "credentials": [
                         {"api_url": f"https://{alias}-{index}.example.test", field: "SYNTHETIC"}
@@ -256,14 +285,14 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
                 for alias in ("public_only", "stage_only")
             },
             "fetch_llm": {
-                "providers": [{"provider": "public_only", "model": "public"}],
+                "providers": [{"provider": "public_only", "instance": "processing"}],
                 **{
-                    stage: {"providers": [{"provider": "stage_only", "model": stage}]}
-                    for stage in ("judge", "safety", "content_clean", "focus_summary")
+                    stage: {"providers": [{"provider": "stage_only", "instance": stage}]}
+                    for stage in stages
                 },
             },
         },
-        build_default_registry(),
+        builtin_definitions(),
         {"SYNTHETIC": "synthetic-value"},
     )
     clients: list[httpx.AsyncClient] = []
@@ -287,43 +316,47 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
         clients.append(client)
         return client
 
-    if failure in {"stage-assembly", "build-cancel"}:
-        error = primary if failure == "stage-assembly" else asyncio.CancelledError()
-        # The actual Fetch scheduler has already been assembled when stages are built.
-        monkeypatch.setattr(_legacy, "LLMStages", Mock(side_effect=error))
-    elif failure == "catalog":
-        monkeypatch.setattr(
-            "agent_search_gateway.orchestrators.search.build_catalog", Mock(side_effect=primary)
-        )
-    paths = RuntimePaths.from_home(tmp_path)
+    assembly_steps = {"LLMStages", "SearchExecutor", "FetchWorkflow", "public_inventory"}
+    with monkeypatch.context() as patch:
+        if failure == "build-cancel":
+            patch.setattr(assembly, "LLMStages", Mock(side_effect=asyncio.CancelledError()))
+        elif failure in assembly_steps:
+            patch.setattr(assembly, failure, Mock(side_effect=primary))
+        paths = RuntimePaths.from_home(tmp_path)
 
-    async def build() -> runtime.Runtime:
-        return await runtime.Runtime.build(config, paths, http_client_factory=factory)
+        async def build() -> assembly.Runtime:
+            return await assembly.Runtime.build(config, paths, http_client_factory=factory)
 
-    if failure in {"last-client", "stage-assembly", "catalog"}:
-        with pytest.raises(ValueError) as caught:
-            await build()
-        assert caught.value is primary
-    elif failure == "build-cancel":
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.create_task(build())
-    else:
-        built = await build()
-        if failure == "startup-cancel":
-            daemon = ForegroundDaemon(paths, runtime_factory=lambda: built)
-            monkeypatch.setattr(
-                asyncio, "start_unix_server", AsyncMock(side_effect=asyncio.CancelledError())
-            )
+        if failure == "last-client" or failure in assembly_steps:
+            with pytest.raises(ValueError) as caught:
+                await build()
+            assert caught.value is primary
+        elif failure == "build-cancel":
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.create_task(daemon.start())
-            assert not daemon.ready.is_set()
-            assert not paths.socket_file.exists()
-        await built.aclose()
-        await built.aclose()
+                await asyncio.create_task(build())
+        else:
+            built = await build()
+            if failure == "startup-cancel":
+                daemon = ForegroundDaemon(paths, runtime_factory=Mock(return_value=built))
+                patch.setattr(
+                    asyncio, "start_unix_server", AsyncMock(side_effect=asyncio.CancelledError())
+                )
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.create_task(daemon.start())
+                assert not daemon.ready.is_set()
+                assert not paths.socket_file.exists()
+            await built.aclose()
+            await built.aclose()
 
     assert len(clients) == (3 if failure == "last-client" else 4)
     assert close_counts == [1] * len(clients)
     assert all(client.is_closed for client in clients)
+    async with aclosing(
+        await assembly.Runtime.build(config, paths, http_client_factory=CountingAsyncClient)
+    ) as rebuilt:
+        assert len(rebuilt.bindings.directory) == 6
+        assert [p.name for p in rebuilt.public_providers] == ["public_only"]
+    assert close_counts == [1] * len(clients)
     assert asyncio.all_tasks() == pending_before
 
 

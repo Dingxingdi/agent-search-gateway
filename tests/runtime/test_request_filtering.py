@@ -21,8 +21,9 @@ from agent_search_gateway.runtime.bindings import BoundInstance
 from agent_search_gateway.search.selection import resolve_selection
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.runtime.conftest import configured_capacity
-from tests.runtime.test_runtime_assembly import _config, _environment
+from tests.runtime.test_runtime_assembly import _config
 from tests.support.http import recording_response_transport
+from tests.support.instance_config import runtime_environment as _environment
 
 
 def _instance_providers() -> dict[str, dict[str, object]]:

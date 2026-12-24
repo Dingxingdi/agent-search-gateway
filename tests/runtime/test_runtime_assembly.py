@@ -7,6 +7,7 @@ from contextlib import aclosing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -17,6 +18,9 @@ from agent_search_gateway.config.resolve import resolve_config as resolve_instan
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.instances import InstanceKey, ProviderCapabilities
+from agent_search_gateway.contracts.requests import SearchEntry as InstanceEntry
+from agent_search_gateway.contracts.requests import SearchRequest as InstanceSearch
+from agent_search_gateway.contracts.requests import URLFetchRequest, parse_fetch_request
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.prompts import (
@@ -51,6 +55,7 @@ from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdap
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.runtime import Runtime, build_bindings
+from agent_search_gateway.runtime.assembly import Runtime as InstanceRuntime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
@@ -58,24 +63,139 @@ from tests.support.academic_diagnostics import event_fields
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.alphaxiv import read_call, tool_response
-from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.http import llm_text_response
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, runtime_config
+from tests.support.instance_config import runtime_environment as _environment
+from tests.support.instance_gateway import CountingAsyncClient as _CountingAsyncClient
+from tests.support.instance_gateway import example_runtime
 from tests.support.logging import structured_test_logger
 from tests.support.provider_option_cases import CASES, PARALLEL_EXAMPLE_FETCH
 from tests.support.unified_quotas import QuotaClock, QuotaTraffic, quota_runtime
 
 
-class _CountingAsyncClient(httpx.AsyncClient):
-    def __init__(
-        self,
-        handler: Callable[[httpx.Request], httpx.Response] = lambda req: httpx.Response(500),
-        **kwargs: object,
-    ) -> None:
-        super().__init__(transport=httpx.MockTransport(handler))
-        self.close_calls = 0
+async def test_runtime_binds_ten_instances_without_any_upstream_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawn = AsyncMock(side_effect=AssertionError("unexpected Agent launch"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    requests: list[httpx.Request] = []
 
-    async def aclose(self) -> None:
-        self.close_calls += 1
-        await super().aclose()
+    def reject(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise AssertionError("unexpected upstream request")
+
+    async with example_runtime(tmp_path, reject) as runtime:
+        views = runtime.bindings
+        expected = (
+            InstanceKey("tavily", "fast"),
+            InstanceKey("tavily", "deep"),
+            InstanceKey("tavily", "basic"),
+            InstanceKey("tavily", "advanced"),
+            InstanceKey("valyu", "general"),
+            InstanceKey("valyu", "papers"),
+            InstanceKey("jina", "reader"),
+            InstanceKey("openai_main", "papers"),
+            InstanceKey("openai_main", "processor"),
+            InstanceKey("antigravity", "general"),
+        )
+        assert tuple(views.directory) == expected
+        assert tuple(views.search_view) == tuple(expected[i] for i in (0, 1, 4, 5, 7, 9))
+        assert tuple(views.fetch_view) == tuple(expected[i] for i in (2, 6, 3))
+        assert views.directory[expected[8]].resolved.interface == "processing"
+        assert views.directory[expected[8]].target is views.directory[expected[7]].target
+        assert len(runtime.public_providers) == 5
+        assert (
+            tuple(
+                InstanceKey(provider.name, item.name)
+                for provider in runtime.public_providers
+                for item in provider.instances
+            )
+            == expected[:8] + expected[9:]
+        )
+    assert not requests
+    spawn.assert_not_called()
+
+
+async def test_runtime_selects_one_search_and_processes_ordered_fetch_fallbacks(
+    tmp_path: Path,
+) -> None:
+    url = "https://example.org/article"
+    requests: list[httpx.Request] = []
+    replies = iter(['{"ok":false}', '{"ok":false}', '{"ok":true}', "clean body", '{"ok":true}'])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "openai.test":
+            return llm_text_response(request, next(replies))
+        if request.url.host == "jina.test":
+            return httpx.Response(200, text="second body")
+        if request.url.path == "/search":
+            return httpx.Response(200, json={"results": [{"url": url, "content": "snippet"}]})
+        return httpx.Response(200, json={"results": [{"url": url, "raw_content": "article"}]})
+
+    question = "Which studies evaluate retrieval?"
+    async with example_runtime(tmp_path, respond) as runtime:
+        for index, entry in enumerate(
+            (
+                InstanceEntry("deep", {"max_results": 5}),
+                InstanceEntry("fast"),
+                InstanceEntry("deep"),
+            )
+        ):
+            search = InstanceSearch(question=question, providers={"tavily": (entry,)})
+            assert runtime.option_privacy.is_private(search)
+            path = await runtime.search_orchestrator.search(search, request_id=f"{index:08d}")
+            assert json.loads(Path(path).read_text()) == {
+                "type": "web",
+                "url": url,
+                "abstract": "snippet",
+            }
+        assert [json.loads(request.content) for request in requests] == [
+            {"query": question, "search_depth": "advanced", "max_results": 5},
+            {"query": question, "search_depth": "basic"},
+            {"query": question, "search_depth": "advanced"},
+        ]
+        assert runtime.store.get(normalize_url(url)) is not None
+        fetch = parse_fetch_request(
+            {
+                "url": url,
+                "focus": None,
+                "options": {
+                    "tavily": {
+                        "extra_body": {"format": "markdown"},
+                        "instances": {"advanced": {"extra_body": {"format": "text"}}},
+                    }
+                },
+            }
+        )
+        assert runtime.option_privacy.is_private(fetch)
+        assert await runtime.fetch_orchestrator.url_fetch(fetch) == "clean body"
+        assert await runtime.fetch_orchestrator.url_fetch(URLFetchRequest(url)) == "clean body"
+    assert [(r.url.host, r.url.path) for r in requests[:3]] == [("tavily.test", "/search")] * 3
+    assert [r.url.host for r in requests[3:]] == [
+        "tavily.test",
+        "openai.test",
+        "jina.test",
+        "openai.test",
+        "tavily.test",
+        "openai.test",
+        "openai.test",
+        "openai.test",
+    ]
+    assert json.loads(requests[3].content) == {
+        "urls": [url],
+        "extract_depth": "basic",
+        "format": "markdown",
+    }
+    assert requests[5].method == "POST" and json.loads(requests[5].content) == {"url": url}
+    assert json.loads(requests[7].content) == {
+        "urls": [url],
+        "extract_depth": "advanced",
+        "format": "text",
+    }
+    assert [json.loads(r.content)["model"] for r in requests if r.url.host == "openai.test"] == [
+        "local_model"
+    ] * 5
 
 
 @pytest.mark.parametrize(
@@ -279,18 +399,6 @@ def _config(web: dict[str, object] | None = None) -> dict[str, object]:
     }
 
 
-def _environment() -> dict[str, str]:
-    return {
-        "ENV_A": "RUNTIME_CREDENTIAL_SENTINEL",
-        "PAPER_KEY": "paper-fixture",
-        "ENV_B": "value-ENV_B",
-        "ENV_C": "value-ENV_C",
-        "ENV_D": "value-ENV_D",
-        "ENV_E": "value-ENV_E",
-        "ENV_F": "PARALLEL_CREDENTIAL_SENTINEL",
-    }
-
-
 @pytest.mark.parametrize(
     "build_messages",
     [
@@ -305,7 +413,7 @@ async def test_runtime_llm_caps_each_stage_request(
     tmp_path: Path, build_messages: Callable[[str], tuple[ChatMessage, ...]]
 ) -> None:
     cap = 1400
-    raw = _config()
+    raw = runtime_config()
     raw["input_limits"] = {"llm_request_body_bytes": cap}
     requests: list[httpx.Request] = []
 
@@ -313,11 +421,10 @@ async def test_runtime_llm_caps_each_stage_request(
         requests.append(request)
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
-    registry = build_default_registry()
-    runtime = await Runtime.build(
-        resolve_config(raw, registry, _environment()),
+    registry = builtin_definitions()
+    runtime = await InstanceRuntime.build(
+        resolve_instances(raw, registry, _environment()),
         RuntimePaths.from_home(tmp_path),
-        registry=registry,
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     body = "HEAD" + "前🙂" * 2000 + "OMITTED" + "后" * 2000 + "TAIL"
@@ -325,7 +432,11 @@ async def test_runtime_llm_caps_each_stage_request(
     instruction, separator, _ = messages[1]["content"].partition(body)
     assert separator
     try:
-        for name, client in runtime.llm_clients.items():
+        for key, bound in runtime.bindings.directory.items():
+            client = bound.target
+            if not isinstance(client, PooledLLMClient):
+                continue
+            name = key.provider
             await client.complete_text(LLMInvocation(name, "model", {"temperature": 0.2}), messages)
     finally:
         await runtime.aclose()
@@ -360,13 +471,13 @@ async def test_physical_llm_client_prepares_chat_request(tmp_path: Path) -> None
         )
         assert prepared.content == expected.content
 
-    runtime = await Runtime.build(
-        resolve_config(_config(), build_default_registry(), _environment()),
+    runtime = await InstanceRuntime.build(
+        resolve_instances(runtime_config(), builtin_definitions(), _environment()),
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: _CountingAsyncClient(),
     )
     try:
-        client = runtime.llm_clients["primary"]
+        client = runtime.bindings.directory[InstanceKey("primary", "processing")].target
         assert isinstance(client, PooledLLMClient)
         first = await client.try_reserve()
         assert first is not None
@@ -377,8 +488,8 @@ async def test_physical_llm_client_prepares_chat_request(tmp_path: Path) -> None
 
 
 async def test_url_fetch_judge_rate_timeout_on_retry_and_pool_selection(tmp_path: Path) -> None:
-    raw = _config(
-        {"jina": {"fetch": {"enabled": True}, "credentials": [{"api_url": "https://jina.test"}]}}
+    raw = runtime_config(
+        {"jina": {"reader": [{"enabled": True}], "credentials": [{"api_url": "https://jina.test"}]}}
     )
     llm = raw["providers"]
     assert isinstance(llm, dict)
@@ -394,11 +505,10 @@ async def test_url_fetch_judge_rate_timeout_on_retry_and_pool_selection(tmp_path
         sends.append("judge")
         return httpx.Response(503)
 
-    registry = build_default_registry()
-    runtime = await Runtime.build(
-        resolve_config(raw, registry, _environment()),
+    registry = builtin_definitions()
+    runtime = await InstanceRuntime.build(
+        resolve_instances(raw, registry, _environment()),
         RuntimePaths.from_home(tmp_path),
-        registry=registry,
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     target = normalize_url("https://example.test/article")
@@ -407,7 +517,7 @@ async def test_url_fetch_judge_rate_timeout_on_retry_and_pool_selection(tmp_path
     try:
         for _ in range(2):
             with pytest.raises(ExecutionFailure) as caught:
-                await runtime.fetch_orchestrator.url_fetch(target)
+                await runtime.fetch_orchestrator.url_fetch(URLFetchRequest(target))
             errors.append((caught.value.code, caught.value.reason))
     finally:
         await runtime.aclose()
@@ -420,7 +530,7 @@ async def test_runtime_search_and_fetch_share_one_rate_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = QuotaClock(monkeypatch)
-    raw = _config()
+    raw = runtime_config()
     web = raw["providers"]
     assert isinstance(web, dict)
     web["tavily"]["credentials"][0]["rate_limits"] = [{"requests": 1, "period_seconds": 1}]
@@ -436,17 +546,19 @@ async def test_runtime_search_and_fetch_share_one_rate_gate(
             )
         return httpx.Response(200, json={"results": [], "web": {"results": []}})
 
-    registry = build_default_registry()
-    runtime = await Runtime.build(
-        resolve_config(raw, registry, _environment()),
+    registry = builtin_definitions()
+    runtime = await InstanceRuntime.build(
+        resolve_instances(raw, registry, _environment()),
         RuntimePaths.from_home(tmp_path),
-        registry=registry,
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        tavily, brave, _ = runtime.web_search_providers
+        tavily = runtime.bindings.search_view[InstanceKey("tavily", "search")].target
+        brave = runtime.bindings.search_view[InstanceKey("brave", "web_search")].target
+        assert isinstance(tavily, PooledWebProvider) and isinstance(brave, PooledWebProvider)
+        extract = runtime.bindings.fetch_view[InstanceKey("tavily", "extract")].fetch_provider()
         assert await tavily.search("query") == []
-        fetch = asyncio.create_task(runtime.web_fetch_providers[0].fetch(target))
+        fetch = asyncio.create_task(extract.fetch(target))
         try:
             await asyncio.wait_for(clock.wait_until_sleeping(1), 1)
             assert await brave.search("query") == []
@@ -751,9 +863,7 @@ async def test_runtime_exhausted_web_rate_allows_separate_llm_and_agent(tmp_path
         await runtime.aclose()
 
 
-async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_closes_clients(
-    tmp_path: Path,
-) -> None:
+def test_legacy_registry_capabilities() -> None:
     registry = build_default_registry()
     assert [
         (item.name, item.capabilities.search, item.capabilities.fetch)
@@ -796,8 +906,13 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
     parallel_registration = registry.get("parallel")
     assert parallel_registration is not None
     assert parallel_registration.allowed_config_keys == {"api_url"}
+
+
+async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_closes_clients(
+    tmp_path: Path,
+) -> None:
     environment = _environment()
-    resolved = resolve_config(_config(), registry, environment)
+    resolved = resolve_instances(runtime_config(), builtin_definitions(), environment)
     clients: list[_CountingAsyncClient] = []
 
     def client_factory(**kwargs: object) -> httpx.AsyncClient:
@@ -806,30 +921,33 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
         return client
 
     _logger, stream = structured_test_logger("agent_search_gateway.runtime")
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         resolved,
         RuntimePaths.from_home(tmp_path),
-        registry=registry,
         http_client_factory=client_factory,
     )
-    assert [provider.name for provider in runtime.web_search_providers] == [
+    views = runtime.bindings
+    assert [key.provider for key in views.search_view] == [
         "tavily",
         "brave",
         "parallel",
+        "secondary",
     ]
-    assert [provider.name for provider in runtime.web_fetch_providers] == [
-        "tavily",
-        "tinyfish",
-        "parallel",
-    ]
-    assert id(runtime.web_search_providers[0]) == id(runtime.web_fetch_providers[0])
-    parallel_search = runtime.web_search_providers[-1]
-    parallel_fetch = runtime.web_fetch_providers[-1]
-    assert isinstance(only_member(parallel_search).adapter.web, ParallelSearch)
-    assert id(parallel_search) == id(parallel_fetch)
-    assert set(runtime.llm_clients) == {"primary", "secondary"}
-    assert [configured_capacity(p).limit for p in runtime.web_fetch_providers] == [3, 4, 6]
-    assert [configured_capacity(p).limit for p in runtime.llm_clients.values()] == [2, 5]
+    assert [key.provider for key in views.fetch_view] == ["tavily", "tinyfish", "parallel"]
+    for name in ("tavily", "parallel"):
+        search = views.search_view[InstanceKey(name, "search")].target
+        fetch = views.fetch_view[InstanceKey(name, "extract")].target
+        assert only_member(search) is only_member(fetch)
+    parallel = views.search_view[InstanceKey("parallel", "search")].target
+    assert isinstance(only_member(parallel).adapter.require_web(("search", "web")), ParallelSearch)
+    clients_by_name = {
+        key.provider: bound.target
+        for key, bound in views.directory.items()
+        if isinstance(bound.target, PooledLLMClient)
+    }
+    assert set(clients_by_name) == {"primary", "secondary"}
+    assert [configured_capacity(v.target).limit for v in views.fetch_view.values()] == [3, 4, 6]
+    assert [configured_capacity(p).limit for p in clients_by_name.values()] == [2, 5]
     assert "RUNTIME_CREDENTIAL_SENTINEL" not in repr(runtime)
     assert "PARALLEL_CREDENTIAL_SENTINEL" not in repr(runtime)
 
@@ -848,14 +966,14 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
     assert len(clients) == 6
     assert all(client.close_calls == 1 for client in clients)
 
-    bad = _config()
+    bad = runtime_config()
     web = bad["providers"]
     assert isinstance(web, dict)
     brave = web["brave"]
     assert isinstance(brave, dict)
-    brave["fetch"] = {"enabled": True}
+    brave["extract"] = [{"enabled": True}]
     with pytest.raises(ConfigFailure):
-        resolve_config(bad, registry, environment)
+        resolve_instances(bad, builtin_definitions(), environment)
 
 
 @pytest.mark.parametrize(
@@ -1059,10 +1177,10 @@ async def test_runtime_maps_invalid_brightdata_zone_to_config_failure(
 
 
 async def test_linkup_pool_binds_depth_per_entry_before_dispatch(tmp_path: Path) -> None:
-    raw = _config(
+    raw = runtime_config(
         {
             "linkup": {
-                "web": {"enabled": True, "extra_body": {"depth": "standard"}},
+                "search": [{"enabled": True, "extra_body": {"depth": "standard"}}],
                 "credentials": [{"api_key_env": "ENV_A", "api_url": "https://linkup.example.test"}],
             }
         }
@@ -1081,27 +1199,27 @@ async def test_linkup_pool_binds_depth_per_entry_before_dispatch(tmp_path: Path)
         completed.append(body["depth"])
         return httpx.Response(200, json={"results": []})
 
-    config = resolve_config(raw, build_default_registry(), _environment())
-    runtime = await Runtime.build(
+    config = resolve_instances(raw, builtin_definitions(), _environment())
+    runtime = await InstanceRuntime.build(
         config,
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        [provider] = runtime.web_search_providers
+        provider = runtime.bindings.search_view[InstanceKey("linkup", "search")].target
         assert isinstance(provider, PooledWebProvider)
-        fast = SearchEntry(extra_body={"depth": "fast"})
-        deep = SearchEntry(extra_body={"depth": "deep"})
+        fast: dict[str, object] = {"depth": "fast"}
+        deep: dict[str, object] = {"depth": "deep"}
         question = SearchInputs(None, "question?")
-        assert provider.prepare_search(question, fast) is None
-        eligible = provider.prepare_search(question, deep)
+        assert provider.bind_search(question, fast) is None
+        eligible = provider.bind_search(question, deep)
         assert eligible is not None
         assert await provider.search(eligible.query, effective_options=eligible.options) == []
         assert requests == [{"q": "question?", "depth": "deep", "outputType": "searchResults"}]
 
         both = SearchInputs("terms", "question?")
-        first = provider.prepare_search(both, fast)
-        second = provider.prepare_search(both, deep)
+        first = provider.bind_search(both, fast)
+        second = provider.bind_search(both, deep)
         assert first is not None and second is not None
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             task = group.create_task(provider.search(first.query, effective_options=first.options))
@@ -1119,12 +1237,12 @@ async def test_linkup_pool_binds_depth_per_entry_before_dispatch(tmp_path: Path)
 
 
 def test_invalid_parallel_options_fail_before_runtime_assembly() -> None:
-    raw = _config()
+    raw = runtime_config()
     web = raw["providers"]
     assert isinstance(web, dict)
-    web["parallel"]["web"]["extra_body"]["mode"] = "invalid"
-    with pytest.raises(ConfigFailure, match="providers.parallel.web.extra_body"):
-        resolve_config(raw, build_default_registry(), _environment())
+    web["parallel"]["search"][0]["extra_body"]["mode"] = "invalid"
+    with pytest.raises(ConfigFailure, match=r"providers.parallel.search\[0\].extra_body"):
+        resolve_instances(raw, builtin_definitions(), _environment())
 
 
 async def test_parallel_pool_overrides_one_call_without_changing_defaults(tmp_path: Path) -> None:
@@ -1138,23 +1256,24 @@ async def test_parallel_pool_overrides_one_call_without_changing_defaults(tmp_pa
         result = {"url": str(target), "full_content": "body"}
         return httpx.Response(200, json={"results": [result], "errors": []})
 
-    config = resolve_config(_config(), build_default_registry(), _environment())
+    config = resolve_instances(runtime_config(), builtin_definitions(), _environment())
     parallel = next(provider for provider in config.providers if provider.name == "parallel")
-    assert set(parallel.interfaces) == {"web", "fetch"}
+    assert {item.interface for item in parallel.instances} == {"web", "fetch"}
     assert parallel.credentials[0].options == {"api_url": "https://parallel.example.test"}
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         config,
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: _CountingAsyncClient(respond),
     )
     try:
-        provider = runtime.web_search_providers[-1]
+        provider = runtime.bindings.search_view[InstanceKey("parallel", "search")].target
+        fetch = runtime.bindings.fetch_view[InstanceKey("parallel", "extract")].fetch_provider()
         assert isinstance(provider, PooledWebProvider)
         case = CASES["parallel", "search", "web"]
         options = provider.prepare_options("search", case.override.fields)
         assert await provider.search("retrieval", effective_options=options) == []
         assert await provider.search("retrieval") == []
-        assert (await provider.fetch(target)).content == "body"
+        assert (await fetch.fetch(target)).content == "body"
         assert [request.headers.get_list("x-api-key") for request in requests] == [
             ["PARALLEL_CREDENTIAL_SENTINEL"]
         ] * 3
@@ -1714,20 +1833,24 @@ async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
 async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
     tmp_path: Path, gate: str
 ) -> None:
-    raw = _config({})
+    raw = runtime_config({})
     llm = raw["providers"]
     assert isinstance(llm, dict)
     llm["primary"]["credentials"][0]["max_concurrency"] = 1
     if gate == "rate":
         llm["primary"]["credentials"][0]["rate_limits"] = [{"requests": 1, "period_seconds": 3600}]
+    llm["primary"]["instances"][0]["model"] = "public-a"
+    llm["secondary"]["instances"].append(
+        {"enabled": True, "interface": "processing", "model": "public-b"}
+    )
     raw["fetch_llm"] = {
         "providers": [
-            {"provider": "primary", "model": "public-a"},
-            {"provider": "secondary", "model": "public-b"},
+            {"provider": "primary", "instance": "processing"},
+            {"provider": "secondary", "instance": "processing"},
         ]
     }
     raw["retry"] = {"max_attempts": 1}
-    config = resolve_config(raw, build_default_registry(), _environment())
+    config = resolve_instances(raw, builtin_definitions(), _environment())
     paths = RuntimePaths.from_home(tmp_path)
     sends: list[tuple[int, str, str]] = []
 
@@ -1755,17 +1878,17 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
         clients.append(client)
         return client
 
-    first = await Runtime.build(config, paths, http_client_factory=factory)
-    rebuilt: Runtime | None = None
+    first = await InstanceRuntime.build(config, paths, http_client_factory=factory)
+    rebuilt: InstanceRuntime | None = None
     reservation = None
     try:
         with pytest.raises(ExecutionFailure) as failed_search:
             await first.search_orchestrator.search(
-                SearchRequest(question="find"), request_id="10101010"
+                InstanceSearch(question="find"), request_id="10101010"
             )
         assert failed_search.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         assert await first.fetch_orchestrator._stages.content_clean("body")
-        old_client = first.llm_clients["primary"]
+        old_client = first.bindings.directory[InstanceKey("primary", "processing")].target
         assert isinstance(old_client, PooledLLMClient)
         reservation = await old_client.try_reserve()
         if gate == "capacity":
@@ -1776,12 +1899,12 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
         assert not [path for path in tmp_path.rglob("*") if path.is_file()]
         await first.aclose()
 
-        rebuilt = await Runtime.build(config, paths, http_client_factory=factory)
+        rebuilt = await InstanceRuntime.build(config, paths, http_client_factory=factory)
         async with asyncio.timeout(1):
             assert await rebuilt.fetch_orchestrator._stages.content_clean("body")
             result = Path(
                 await rebuilt.search_orchestrator.search(
-                    SearchRequest(question="find"), request_id="20202020"
+                    InstanceSearch(question="find"), request_id="20202020"
                 )
             )
             assert await rebuilt.fetch_orchestrator._stages.focus_summary("body", "focus")
@@ -1963,7 +2086,7 @@ async def test_runtime_native_missing_api_url_fails_at_startup_and_closes_client
 
 
 async def test_runtime_builds_one_pool_per_logical_provider(tmp_path: Path) -> None:
-    raw = _config()
+    raw = runtime_config()
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers["tavily"]["credentials"].append(
@@ -1984,10 +2107,10 @@ async def test_runtime_builds_one_pool_per_logical_provider(tmp_path: Path) -> N
             return httpx.Response(200, json={"results": []})
         return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
 
-    registry = build_default_registry()
+    registry = builtin_definitions()
     env = {**_environment(), "SECOND": "example"}
-    resolved = resolve_config(raw, registry, env)
-    runtime = await Runtime.build(
+    resolved = resolve_instances(raw, registry, env)
+    runtime = await InstanceRuntime.build(
         resolved,
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **kwargs: httpx.AsyncClient(
@@ -1995,9 +2118,13 @@ async def test_runtime_builds_one_pool_per_logical_provider(tmp_path: Path) -> N
         ),
     )
     try:
-        await runtime.web_search_providers[0].search("query")
-        await runtime.web_fetch_providers[0].fetch(normalize_url("https://target.test/"))
-        client = runtime.llm_clients["primary"]
+        web = runtime.bindings.search_view[InstanceKey("tavily", "search")].target
+        assert isinstance(web, PooledWebProvider)
+        await web.search("query")
+        fetch = runtime.bindings.fetch_view[InstanceKey("tavily", "extract")].fetch_provider()
+        await fetch.fetch(normalize_url("https://target.test/"))
+        client = runtime.bindings.directory[InstanceKey("primary", "processing")].target
+        assert isinstance(client, PooledLLMClient)
         await client.complete_text(LLMInvocation("primary", "model-a"), [])
         await client.complete_json(LLMInvocation("primary", "model-b"), [])
         assert [request.url.host for request in requests] == [
@@ -2017,36 +2144,45 @@ async def test_runtime_builds_one_pool_per_logical_provider(tmp_path: Path) -> N
 
 
 async def test_runtime_sorts_fetch_only_without_changing_search_order(tmp_path: Path) -> None:
-    raw = _config()
+    raw = runtime_config()
     web = raw["providers"]
     assert isinstance(web, dict)
-    raw["fetch"] = {"order": ["firecrawl", "parallel"]}
-    registry = build_default_registry()
-    runtime = await Runtime.build(
-        resolve_config(raw, registry, _environment()),
+    raw["fetch"] = {"order": [{"provider": "parallel"}]}
+    registry = builtin_definitions()
+    runtime = await InstanceRuntime.build(
+        resolve_instances(raw, registry, _environment()),
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: _CountingAsyncClient(),
     )
     try:
-        assert [p.name for p in runtime.web_fetch_providers] == ["parallel", "tavily", "tinyfish"]
-        assert [p.name for p in runtime.web_search_providers] == ["tavily", "brave", "parallel"]
+        assert [key.provider for key in runtime.bindings.fetch_view] == [
+            "parallel",
+            "tavily",
+            "tinyfish",
+        ]
+        assert [key.provider for key in runtime.bindings.search_view] == [
+            "tavily",
+            "brave",
+            "parallel",
+            "secondary",
+        ]
     finally:
         await runtime.aclose()
 
 
 @pytest.mark.parametrize("visible", [True, False])
 async def test_runtime_public_interfaces(tmp_path: Path, visible: bool) -> None:
-    raw = _config(
+    raw = runtime_config(
         {
             "alphaxiv": {
-                "fetch": {"enabled": visible},
+                "get_paper_content": [{"enabled": visible}],
                 "credentials": [{"api_key_env": "PAPER_KEY", "api_url": "https://paper.test/mcp"}],
             },
             "unpaywall": {
-                "resolve": {"enabled": True},
+                "doi": [{"enabled": True}],
                 "credentials": [{"contact_email_env": "OA_CONTACT"}],
             },
-            "firecrawl": {"web": {"enabled": False}},
+            "firecrawl": {"search": [{"enabled": False}]},
         }
     )
     providers = raw["providers"]
@@ -2055,31 +2191,41 @@ async def test_runtime_public_interfaces(tmp_path: Path, visible: bool) -> None:
     if visible:
         model["credentials"].append({"api_url": "https://other.test", "api_key_env": "ENV_B"})
         providers["MyModel"] = {
-            "fetch": {"enabled": True, "model": "read"},
-            "academic": {"enabled": True, "model": "paper"},
             **model,
+            "instances": [
+                *model["instances"],
+                {"interface": "academic", "enabled": True, "model": "paper"},
+                {"interface": "fetch", "enabled": True, "model": "read"},
+                {"interface": "processing", "enabled": True, "model": "global"},
+            ],
         }
         raw["fetch_llm"] = {
             "providers": [
-                {"provider": "primary", "model": "global"},
-                {"provider": "MyModel", "model": "global"},
+                {"provider": "primary", "instance": "processing"},
+                {"provider": "MyModel", "instance": "processing"},
             ]
         }
-    config = resolve_config(
-        raw, build_default_registry(), {**_environment(), "OA_CONTACT": "tester@example.test"}
+    config = resolve_instances(
+        raw, builtin_definitions(), {**_environment(), "OA_CONTACT": "tester@example.test"}
     )
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         config,
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: _CountingAsyncClient(),
     )
     try:
         expected = (("alphaxiv", ("fetch",)), ("MyModel", ("web", "academic", "fetch")))
-        assert runtime.public_providers == (expected if visible else ())
+        assert tuple(
+            (provider.name, tuple(item.interface for item in provider.instances))
+            for provider in runtime.public_providers
+        ) == (expected if visible else ())
+        resolver = runtime.bindings.directory[InstanceKey("unpaywall", "doi")].target
+        assert runtime.search_orchestrator._paper_resolver is runtime.bindings.resolver is resolver
         assert "MyModel" not in repr(runtime)
         if runtime.public_providers:
-            with pytest.raises(TypeError):
-                runtime.public_providers[0][1][0] = "web"  # type: ignore[index]
+            with pytest.raises(AttributeError):
+                item = runtime.public_providers[0].instances[0]
+                item.interface = "web"  # type: ignore[misc]
         with pytest.raises(AttributeError):
             runtime.public_providers = ()  # type: ignore[misc]
     finally:

@@ -320,7 +320,8 @@ async def test_runtime_arxiv_options_reach_real_http_request(
     from agent_search_gateway.providers.defaults import build_default_registry
     from agent_search_gateway.runtime import Runtime
     from agent_search_gateway.storage.paths import RuntimePaths
-    from tests.runtime.test_runtime_assembly import _config, _environment
+    from tests.runtime.test_runtime_assembly import _config
+    from tests.support.instance_config import runtime_environment as _environment
 
     web_registry = build_default_registry()
     academic_registry = build_default_academic_registry()

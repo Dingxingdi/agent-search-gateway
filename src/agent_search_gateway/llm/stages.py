@@ -152,14 +152,14 @@ async def agent_search_markdown(
 class LLMStages:
     def __init__(
         self,
-        clients: Mapping[str, LLMClient],
+        clients: Mapping[str, LLMClient] | None = None,
         *,
         fetch_scheduler: StageScheduler,
         agent_runners: Mapping[str, AgentTextRunner] | None = None,
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._clients = dict(clients)
+        self._clients = dict(clients or {})
         self._agent_runners = dict(agent_runners or {})
         self._fetch_scheduler = fetch_scheduler
         self._logger = logger or logging.getLogger(__name__)

@@ -42,12 +42,13 @@ from agent_search_gateway.runtime import Runtime, build_bindings
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity
-from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient, _environment
-from tests.runtime.test_unified_provider_pools import _providers
+from tests.runtime.test_runtime_assembly import _config
 from tests.support.agent_cli import process_is_alive, wait_for_json, write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.controlled import ManualClock
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.instance_config import runtime_environment as _environment
+from tests.support.instance_gateway import CountingAsyncClient
 
 
 def _agent_instances(command: Path, **settings: object) -> ResolvedConfig:
@@ -55,11 +56,11 @@ def _agent_instances(command: Path, **settings: object) -> ResolvedConfig:
     data["providers"]["antigravity"] = {
         "command": str(command),
         "max_concurrency": 1,
-        **settings,
         "instances": [
             {"name": "default", "enabled": True},
             {"name": "pinned", "enabled": True, "model": "pin"},
         ],
+        **settings,
     }
     data["input_limits"] = {"agent_prompt_bytes": 4096}
     return resolve_instances(data, builtin_definitions(), {"POST_KEY": "synthetic"})
@@ -84,7 +85,7 @@ async def test_two_instances_share_a_single_antigravity_start_slot(
     )
     config = _agent_instances(command)
     async with aclosing(
-        await build_bindings(config, http_client_factory=_CountingAsyncClient)
+        await build_bindings(config, http_client_factory=CountingAsyncClient)
     ) as bindings:
         keys = tuple(InstanceKey("antigravity", name) for name in ("default", "pinned"))
         assert tuple(bindings.search_view) == keys
@@ -158,9 +159,7 @@ async def test_agent_instances_recover_after_one_charged_start(
     config = _agent_instances(command, timeout_seconds=1, min_interval_seconds=10)
     async with (
         asyncio.timeout(5),
-        aclosing(
-            await build_bindings(config, http_client_factory=_CountingAsyncClient)
-        ) as bindings,
+        aclosing(await build_bindings(config, http_client_factory=CountingAsyncClient)) as bindings,
     ):
         first, second = bindings.search_view.values()
         runner = first.target
@@ -274,7 +273,7 @@ async def test_runtime_applies_configured_agent_prompt_limit(tmp_path: Path) -> 
     runtime = await Runtime.build(
         resolve_config(raw, build_default_registry(), _environment()),
         RuntimePaths.from_home(tmp_path),
-        http_client_factory=_CountingAsyncClient,
+        http_client_factory=CountingAsyncClient,
     )
     try:
         await runtime.search_orchestrator.search(
@@ -360,7 +359,7 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
     runtime = await Runtime.build(
         resolve_config(raw, build_default_registry(), _environment()),
         RuntimePaths.from_home(tmp_path),
-        http_client_factory=_CountingAsyncClient,
+        http_client_factory=CountingAsyncClient,
     )
     try:
         with pytest.raises(InputFailure):
@@ -399,7 +398,7 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
     rebuilt = await Runtime.build(
         resolve_config(raw, build_default_registry(), _environment()),
         RuntimePaths.from_home(tmp_path),
-        http_client_factory=_CountingAsyncClient,
+        http_client_factory=CountingAsyncClient,
     )
     try:
         with pytest.raises(ExecutionFailure):
@@ -449,10 +448,10 @@ async def test_agent_rate_is_shared_by_models_with_configured_wait_budget(
 
 
 async def test_runtime_build_is_lazy_and_closes_only_http_resources_once(tmp_path: Path) -> None:
-    clients: list[_CountingAsyncClient] = []
+    clients: list[CountingAsyncClient] = []
 
     def factory(**kwargs: object) -> httpx.AsyncClient:
-        client = _CountingAsyncClient()
+        client = CountingAsyncClient()
         clients.append(client)
         return client
 
@@ -561,22 +560,19 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
         print(json.dumps({{"status": "SUCCESS", "response": text}}))
         """,
     )
-    declaration = _providers(
-        antigravity={
-            "command": str(command),
-            "max_concurrency": 1,
-            "min_interval_seconds": 3,
-            "timeout_seconds": 7,
-            "web": {"enabled": True},
-            "academic": {"enabled": True, "model": "papers"},
-            "fetch": {"enabled": True, "model": "body"},
-        }
+    declaration = _agent_instances(
+        command,
+        min_interval_seconds=3,
+        timeout_seconds=7,
+        instances=[
+            {"enabled": True},
+            {"enabled": True, "interface": "academic", "model": "papers"},
+            {"enabled": True, "interface": "fetch", "model": "body"},
+        ],
     ).providers[-1]
     config = declaration.agent
     assert config is not None
-    web = declaration.interfaces["web"].invocation
-    academic = declaration.interfaces["academic"].invocation
-    fetch = declaration.interfaces["fetch"].invocation
+    web, academic, fetch = (instance.invocation for instance in declaration.instances)
     assert isinstance(web, AgentInvocation)
     assert isinstance(academic, AgentInvocation)
     assert isinstance(fetch, AgentInvocation)
@@ -673,14 +669,12 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
 def _agent_fetch(
     command: Path, capacity: CapacityGate, *, limit: int = 4096, clock: ManualClock | None = None
 ) -> generated_fetch.AgentFetchProvider:
-    declaration = _providers(
-        antigravity={
-            "command": str(command),
-            "max_concurrency": capacity.limit,
-            "min_interval_seconds": 10,
-            "pass_env": ["INCLUDED"],
-            "fetch": {"enabled": True},
-        }
+    declaration = _agent_instances(
+        command,
+        max_concurrency=capacity.limit,
+        min_interval_seconds=10,
+        pass_env=["INCLUDED"],
+        instances=[{"interface": "fetch", "enabled": True}],
     ).providers[-1]
     config = declaration.agent
     assert config is not None

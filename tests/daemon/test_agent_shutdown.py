@@ -15,8 +15,9 @@ from agent_search_gateway.storage.paths import RuntimePaths
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.providers.agent.test_antigravity_lifecycle import assert_clean, hanging_cli
 from tests.runtime.test_agent_runtime_assembly import agent_config
-from tests.runtime.test_runtime_assembly import _CountingAsyncClient, _environment
 from tests.support.agent_cli import force_cleanup, wait_for_json
+from tests.support.instance_config import runtime_environment as _environment
+from tests.support.instance_gateway import CountingAsyncClient as _CountingAsyncClient
 
 
 async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(

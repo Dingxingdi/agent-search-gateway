@@ -32,7 +32,8 @@ from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.runtime.conftest import only_member
-from tests.runtime.test_runtime_assembly import _config, _environment
+from tests.runtime.test_runtime_assembly import _config
+from tests.support.instance_config import runtime_environment as _environment
 
 
 def _proxy_config(*direct: str, disabled_direct: bool = False) -> ResolvedConfig:

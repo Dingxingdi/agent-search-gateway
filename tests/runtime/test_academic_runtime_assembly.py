@@ -26,11 +26,13 @@ from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
-from tests.runtime.test_runtime_assembly import _config, _CountingAsyncClient, _environment
+from tests.runtime.test_runtime_assembly import _config
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.alphaxiv import AlphaXivRecorder, read_call
 from tests.support.controlled import ManualClock
+from tests.support.instance_config import runtime_environment as _environment
+from tests.support.instance_gateway import CountingAsyncClient as _CountingAsyncClient
 from tests.support.template_config import resolve_dblp_template
 from tests.support.unified_quotas import QuotaClock
 
