@@ -97,6 +97,33 @@ def _build(
     return FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
 
 
+async def test_encoded_fetch_target_is_checked_before_singleflight_without_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["zenrows"] = {
+        "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
+        "scrape": [{"name": "reader", "enabled": True}],
+    }
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})
+    store = URLStore()
+    stages = _stages(_CachedPathClient())
+    async with aclosing(await build_bindings(config)) as bindings:
+        flow = FetchWorkflow(
+            store=store,
+            scheduler=InstanceFetchScheduler(bindings.fetch_view, stages),
+            stages=stages,
+            fetch_view=bindings.fetch_view,
+        )
+        monkeypatch.setattr(flow, "_run", lambda *_: pytest.fail("reached singleflight"))
+        url = "https://example.com/" + "!" * 22_000
+        with pytest.raises(InputFailure) as caught:
+            await flow.url_fetch(URLFetchRequest(url))
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert caught.value.__context__ is None and "!" not in str(caught.value)
+        assert store.get(normalize_url(url)) is None
+
+
 async def test_invalid_tail_override_cannot_join_an_existing_fetch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

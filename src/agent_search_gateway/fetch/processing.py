@@ -261,8 +261,14 @@ class ProcessingScheduler(Generic[KeyT]):
                     except ExecutionFailure as failure:
                         if task is not None and task.cancelling():
                             await asyncio.sleep(0)
-                        primary = last_execution_failure = failure
-                        last_identity, last_phase, last_private = identity, phase, private
+                        primary = failure
+                        # A reserved candidate can still time out before the first send.
+                        if (
+                            last_execution_failure is None
+                            or failure.reason != "rate_limit_wait_timeout"
+                        ):
+                            last_execution_failure = failure
+                            last_identity, last_phase, last_private = identity, phase, private
                         self._failure_event(
                             "llm_invocation_failed",
                             stage,

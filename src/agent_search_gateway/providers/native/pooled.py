@@ -149,7 +149,7 @@ class _PooledProvider(ABC):
             instance_override=instance_override if instance_override is not None else {},
             transport_kinds=self._transport_kinds,
         )
-        if options.private and policy.query_paths and target is not None:
+        if policy.query_paths and target is not None:
             self._validate_target(operation, target, options)
         return options
 

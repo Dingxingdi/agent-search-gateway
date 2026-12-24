@@ -219,6 +219,15 @@ class CredentialPool(Generic[A]):
             raise TypeError("expected a credential reservation")
         if first._pool is not self:
             raise ValueError("reservation belongs to another pool")
+        owner = first._owner
+        if owner is not None and owner.instance is not None:
+            current = current_invocation()
+            if current is None or (current.provider, current.instance, current.interface) != (
+                owner.provider,
+                owner.instance,
+                owner.interface,
+            ):
+                raise ValueError("reservation belongs to another instance")
         return first
 
     async def invoke(

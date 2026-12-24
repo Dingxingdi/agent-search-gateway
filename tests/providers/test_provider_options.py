@@ -644,7 +644,9 @@ def test_private_query_size_includes_encoded_target(provider: str, operation: st
         fields = {"global_search": fields}
     target = ("https://example.test/" if operation == "fetch" else "") + "é" * 40
     assert gateway.prepare_options(operation, fields).private
-    assert not gateway.prepare_options(operation, {}, target="x" * 65_537).private
+    assert not gateway.prepare_options(operation, {}, target=target).private
+    with pytest.raises(provider_options.OptionError, match="too large"):
+        gateway.prepare_options(operation, {}, target="x" * 65_537)
     with pytest.raises(provider_options.OptionError, match="too large"):
         gateway.prepare_options(operation, fields, target=target)
     assert not http.requests

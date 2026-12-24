@@ -22,6 +22,7 @@ from agent_search_gateway.contracts.execution import (
     PreparedLLMClient,
     ReservableLLMClient,
 )
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import (
     KeywordSearchHit,
@@ -131,6 +132,37 @@ async def test_web_search_and_fetch_share_one_pool(limit: str) -> None:
         finally:
             release.set()
     assert result.raw_content == "B"
+
+
+@pytest.mark.parametrize("consume", [True, False])
+async def test_shared_fetch_pool_rejects_another_instances_reservation(consume: bool) -> None:
+    class Fetcher:
+        name = "web"
+
+        async def fetch(
+            self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
+        ) -> URLFetchCandidate:
+            return URLFetchCandidate("body")
+
+    gate = CapacityGate(1)
+    pool = CredentialPool[NativeAdapters](
+        "web", "web", [CredentialMember(NativeAdapters(web=Fetcher()), gate)]
+    )
+    owner = PooledWebProvider(pool, key=InstanceKey("web", "owner"))
+    other = PooledWebProvider(pool, key=InstanceKey("web", "other"))
+    url = normalize_url("https://example.test/")
+    first = await owner.try_reserve_fetch()
+    assert first is not None
+    try:
+        with pytest.raises(ValueError, match="another instance"):
+            await other.fetch_reserved(url, first, SelectionBudget(1))
+        assert gate.in_use == 1
+        if consume:
+            result = await owner.fetch_reserved(url, first, SelectionBudget(1))
+            assert result.raw_content == "body"
+    finally:
+        await first.release()
+    assert gate.in_use == 0
 
 
 async def test_web_fetch_consumes_first_reservation_and_budget() -> None:
