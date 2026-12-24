@@ -1,4 +1,5 @@
 import asyncio
+import json
 import socket
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agent_search_gateway import status
+from agent_search_gateway.contracts import inventory
 from agent_search_gateway.contracts.results import SuccessResponse
 from agent_search_gateway.errors import ProtocolFailure
 from agent_search_gateway.protocol import (
@@ -22,6 +24,88 @@ def _success_text(text: str) -> str:
     response = parse_response_frame(encode_response(SuccessResponse(text))[:-1])
     assert isinstance(response, SuccessResponse)
     return response.text
+
+
+def test_public_status_preserves_order_and_escapes_display_text() -> None:
+    text = (
+        r'{"running":true,"providers":{" 未知\n名 ":{"type":"native","instances":'
+        r'{" x:y\u001b":{"interface":"fetch","endpoint":"read"}}},'
+        r'"z":{"type":"llm","instances":{"P":{"interface":"academic","model":" \t模\n "}}},'
+        r'"A":{"type":"agent","instances":{"w":{"interface":"web","model":"chosen"},'
+        r'"W":{"interface":"web"}}}}}'
+    )
+    parsed = inventory.parse_inventory(_success_text(text))
+    assert parsed is not None
+    encoded = inventory.encode_inventory(parsed)
+    payload = json.loads(encoded)
+    assert payload == json.loads(text)
+    assert list(payload["providers"]) == [" 未知\n名 ", "z", "A"]
+    assert list(payload["providers"]["A"]["instances"]) == ["w", "W"]
+    assert "\n" not in encoded and "\x1b" not in encoded
+    assert inventory.parse_inventory('{"running":true,"providers":{}}') == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{",
+        "null",
+        '{"running":true}',
+        '{"running":false,"providers":{}}',
+        '{"running":1,"providers":{}}',
+        '{"running":true,"providers":[]}',
+        '{"running":true,"providers":{},"extra":true}',
+        r'{"running":true,"providers":{},"provid\u0065rs":{}}',
+        "[" * 2000 + "]" * 2000,
+    ],
+)
+def test_public_status_requires_a_running_daemon_snapshot(text: str) -> None:
+    assert inventory.parse_inventory(_success_text(text)) is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '"x":["web"]',
+        '"x":null',
+        '"x":{"instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"agent"}',
+        '"x":{"type":"agent","instances":[]}',
+        '"x":{"type":"agent","instances":{}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web"}},"command":"agy"}',
+        '"x":{"type":"agent","type":"agent","instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":[],"instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"other","instances":{"a":{"interface":"web"}}}',
+        '" ":{"type":"agent","instances":{"a":{"interface":"web"}}}',
+        '"x:y":{"type":"agent","instances":{"a":{"interface":"web"}}}',
+        r'"\u0041":{"type":"agent","instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"agent","instances":{" ":{"interface":"web"}}}',
+        r'"x":{"type":"agent","instances":{"a":{"interface":"web"},"\u0061":{"interface":"web"}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web","interface":"web"}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web"},"b":[]}}',
+        '"x":{"type":"agent","instances":{"a":{}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":[]}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"WEB"}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web","model":null}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web","model":" "}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web","endpoint":"run"}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"resolve","endpoint":"doi"}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":" "}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":false}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":"e","model":"m"}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"processing","model":"m"}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":{}}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":" "}}}',
+        r'"x":{"type":"llm","instances":{"a":{"interface":"web","model":"\udfff"}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":"m","options":{}}}}',
+    ],
+)
+def test_one_invalid_entry_discards_the_entire_public_inventory(bad: str) -> None:
+    valid = '"A":{"type":"agent","instances":{"a":{"interface":"web"}}}'
+    text = '{"running":true,"providers":{' + valid + "," + bad + "}}"
+    assert inventory.parse_inventory(_success_text(text)) is None
 
 
 def test_status_rejects_one_bad_row_after_a_valid_row() -> None:
