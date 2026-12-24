@@ -14,6 +14,7 @@ from ..contracts.execution import (
     LLMInvocation,
     PreparedLLMClient,
     ReservableLLMClient,
+    StageScheduler,
 )
 from ..contracts.results import StageDecision
 from ..credentials.pool import CredentialReservation
@@ -22,7 +23,6 @@ from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput
 from ..observability import agent_model_context, elapsed_ms, log_event
 from ..observability.diagnostics import diagnostic_fields_from_failure
-from ..scheduler.llm import FetchLLMScheduler
 from .prompts import (
     content_clean_messages,
     focus_summary_messages,
@@ -154,7 +154,7 @@ class LLMStages:
         self,
         clients: Mapping[str, LLMClient],
         *,
-        fetch_scheduler: FetchLLMScheduler,
+        fetch_scheduler: StageScheduler,
         agent_runners: Mapping[str, AgentTextRunner] | None = None,
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,

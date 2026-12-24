@@ -14,6 +14,7 @@ from agent_search_gateway.contracts.execution import (
     LLMInvocation,
     PreparedLLMClient,
     ReservableLLMClient,
+    StageScheduler,
 )
 from agent_search_gateway.credentials.pool import (
     CredentialMember,
@@ -33,6 +34,7 @@ from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.support.controlled import ControlledProvider
+from tests.support.llm_stages import same_model_scheduler
 
 
 def client(
@@ -100,7 +102,7 @@ def pool(
     )
 
 
-async def stage_result(router: FetchLLMScheduler, stage: FetchLLMStage) -> str:
+async def stage_result(router: StageScheduler, stage: FetchLLMStage) -> str:
     return await router.run_stage(
         stage, [{"role": "user", "content": "x"}], execute_text, str.lower, input_chars=1
     )
@@ -546,3 +548,47 @@ async def test_non_execution_failure_propagates_without_switching(
     assert caught.value is failure
     assert [i.provider for i in calls] == ["A"]
     assert gate.in_use == 0
+
+
+@pytest.mark.parametrize("stage", ["judge", "safety", "content_clean", "focus_summary"])
+@pytest.mark.parametrize("strategy", ["round_robin", "fill_first"])
+@pytest.mark.parametrize("member_count", [1, 2])
+async def test_stage_and_shared_pool_skip_only_the_same_instance(
+    stage: FetchLLMStage, strategy: str, member_count: int
+) -> None:
+    first = LLMInvocation("local", "same", {"temperature": 0.1})
+    second = LLMInvocation("local", "same", {"temperature": 0.8})
+    attempts: list[tuple[LLMInvocation, Sequence[ChatMessage]]] = []
+
+    async def complete(
+        invocation: LLMInvocation, messages: Sequence[ChatMessage], prepared: PreparedInput
+    ) -> str:
+        attempts.append((invocation, messages))
+        if invocation == first:
+            raise ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "members exhausted")
+        return "result"
+
+    members = [create_autospec(PreparedLLMClient, instance=True) for _ in range(member_count)]
+    for member in members:
+        member.complete_text_prepared.side_effect = complete
+    shared = CredentialPool[PreparedLLMClient](
+        "llm", "local", [CredentialMember(member) for member in members]
+    )
+    pooled = PooledLLMClient(shared, lambda invocation, messages: PreparedInput(b"{}", 2, False))
+    router = same_model_scheduler(pooled, stage, strategy)
+    messages = [{"role": "user", "content": "same input"}]
+    result = await router.run_stage(stage, messages, execute_text, str.lower, input_chars=10)
+    assert result == "result"
+    assert attempts == [(first, messages)] * member_count + [(second, messages)]
+    assert all(member.complete_text_prepared.await_count >= 1 for member in members)
+
+
+async def test_processing_defaults_are_owned_by_one_stage_call() -> None:
+    calls: list[LLMInvocation] = []
+    router = same_model_scheduler(client("local", calls), "judge", "fill_first")
+    assert await stage_result(router, "judge") == "local"
+    options = calls[0].extra_body
+    assert isinstance(options, dict)
+    options["temperature"] = 9
+    assert await stage_result(router, "judge") == "local"
+    assert calls[1].extra_body == {"temperature": 0.1}

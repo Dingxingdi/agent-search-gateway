@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from ..url_normalization import NormalizedURL
 from .results import KeywordSearchHit, OAResolution, PaperSearchHit, URLFetchCandidate
@@ -220,3 +220,34 @@ class ReservableLLMClient(LLMClient, Protocol):
         first: CredentialReservation[PreparedLLMClient],
         budget: SelectionBudget,
     ) -> Mapping[str, object]: ...
+
+
+FetchLLMStage = Literal["judge", "safety", "content_clean", "focus_summary"]
+RawT = TypeVar("RawT")
+ResultT = TypeVar("ResultT")
+StageExecutor = Callable[
+    [
+        ReservableLLMClient,
+        LLMInvocation,
+        Sequence[ChatMessage],
+        "PreparedInput",
+        "CredentialReservation[PreparedLLMClient]",
+        "SelectionBudget",
+    ],
+    Awaitable[RawT],
+]
+
+
+class StageScheduler(Protocol):
+    """Run one logical stage, including selection and validation of each attempt."""
+
+    async def run_stage(
+        self,
+        stage: FetchLLMStage,
+        messages: Sequence[ChatMessage],
+        execute: StageExecutor[RawT],
+        validate: Callable[[RawT], ResultT],
+        *,
+        input_chars: int,
+        focus_chars: int = 0,
+    ) -> ResultT: ...

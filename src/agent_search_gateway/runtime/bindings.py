@@ -1,6 +1,8 @@
 """Build the enabled instance directory and its ordered views without probing upstreams."""
 
-from collections.abc import Mapping
+import logging
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -9,11 +11,13 @@ import httpx
 from ..academic.cached_resolver import CachedOAResolver
 from ..config.connections import ResolvedProvider
 from ..config.declarations import ResolvedInstance
+from ..config.references import ResolvedFetchLLM, ResolvedProcessingPool
 from ..config.resolve import ResolvedConfig
 from ..contracts.execution import AgentInvocation, LLMInvocation, ReservableFetchProvider
 from ..contracts.instances import EndpointBinding, InstanceKey
 from ..contracts.options import prepare_options
 from ..fetch.generated import AgentFetchProvider, LLMFetchProvider
+from ..fetch.processing import ProcessingCandidate, ProcessingPool, ProcessingScheduler
 from ..providers.agent.runner import AntigravityRunner
 from ..providers.llm.pooled import PooledLLMClient
 from ..providers.native.pooled import PooledAcademicProvider, PooledOAResolver, PooledWebProvider
@@ -67,6 +71,45 @@ class RuntimeBindings:
 
     async def aclose(self) -> None:
         await self.resources.aclose()
+
+
+def bind_processing(
+    directory: Mapping[InstanceKey, BoundInstance],
+    fetch_llm: ResolvedFetchLLM,
+    *,
+    request_timeout_seconds: float,
+    monotonic: Callable[[], float] = time.monotonic,
+    logger: logging.Logger | None = None,
+) -> ProcessingScheduler[InstanceKey]:
+    """Bind references once, sharing the provider's existing credential pool."""
+
+    def bind(pool: ResolvedProcessingPool) -> ProcessingPool[InstanceKey]:
+        entries = []
+        for index, key in enumerate(pool.keys):
+            bound = directory[key]
+            invocation = bound.resolved.invocation
+            if (
+                bound.resolved.key != key
+                or bound.resolved.interface != "processing"
+                or not isinstance(invocation, LLMInvocation)
+                or not isinstance(bound.target, PooledLLMClient)
+            ):
+                raise TypeError("Expected an enabled processing instance")
+            entries.append(ProcessingCandidate(key, invocation, bound.target, index))
+        return ProcessingPool(tuple(entries), pool.provider_strategy)
+
+    return ProcessingScheduler(
+        public_pool=bind(fetch_llm.public_pool),
+        stage_pools={
+            "judge": bind(fetch_llm.judge),
+            "safety": bind(fetch_llm.safety),
+            "content_clean": bind(fetch_llm.content_clean),
+            "focus_summary": bind(fetch_llm.focus_summary),
+        },
+        request_timeout_seconds=request_timeout_seconds,
+        monotonic=monotonic,
+        logger=logger,
+    )
 
 
 def _bind_instance(

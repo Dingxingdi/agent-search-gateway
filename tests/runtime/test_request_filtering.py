@@ -11,6 +11,7 @@ from agent_search_gateway.config.resolve import resolve_config as resolve_instan
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.requests import parse_search_request
 from agent_search_gateway.errors import ErrorCode, InputFailure
+from agent_search_gateway.fetch.processing import ProcessingScheduler
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search_plan import SearchKey
 from agent_search_gateway.providers.defaults import build_default_registry
@@ -340,6 +341,7 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
     invocations = search._catalog.llms
     stages = search._stages
     scheduler = stages._fetch_scheduler
+    assert isinstance(scheduler, ProcessingScheduler)
     public_pool = scheduler._public_pool
     try:
         path = Path(
@@ -368,8 +370,9 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
         assert runtime.llm_clients is clients and runtime.quotas is quotas
         assert search._catalog.llms is invocations and search._stages is stages
         assert stages._fetch_scheduler is scheduler and scheduler._public_pool is public_pool
-        assert public_pool.config.invocations == resolved.fetch_llm.public_pool.invocations
-        assert [item.provider for item in public_pool.config.invocations] == ["primary"]
+        configured = tuple(entry.invocation for entry in public_pool.entries)
+        assert configured == resolved.fetch_llm.public_pool.invocations
+        assert [item.provider for item in configured] == ["primary"]
         await search.search(
             SearchRequest(
                 question="again",

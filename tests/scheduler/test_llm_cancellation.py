@@ -9,6 +9,7 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, CapacityLease
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.credentials.pool import (
     CredentialMember,
     CredentialPool,
@@ -21,6 +22,7 @@ from agent_search_gateway.credentials.rate_limit import (
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.fetch.processing import ProcessingScheduler
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
@@ -33,9 +35,11 @@ from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger
 
 
-def primary_and_backup(clock: ManualClock) -> tuple[Candidate, Candidate, FetchLLMScheduler]:
+def primary_and_backup(
+    clock: ManualClock,
+) -> tuple[Candidate, Candidate, ProcessingScheduler[InstanceKey]]:
     a, b = Candidate("A", clock), Candidate("B", clock)
-    return a, b, scheduler(clock, stage=(a,), public=(b,))
+    return a, b, scheduler(clock, stage=(a,), public=(a, b))
 
 
 def cancel_stage() -> None:
@@ -236,7 +240,7 @@ async def test_cleanup_diagnostic_logger_failure_preserves_primary(
     with monkeypatch.context() as patch:
         patch.setattr(a.capacity, "_release", release_then_fail)
         patch.setattr(
-            "agent_search_gateway.scheduler.llm.log_event",
+            "agent_search_gateway.fetch.processing.log_event",
             Mock(side_effect=RuntimeError("logger failed")),
         )
         with pytest.raises(ValueError) as caught:
@@ -366,7 +370,8 @@ async def test_repeated_cancellation_waits_for_first_release(
     prepare = Mock(side_effect=asyncio.CancelledError("preflight"))
     baseline = asyncio.all_tasks()
     with monkeypatch.context() as patch:
-        patch.setattr(a.capacity, "_release", hold_release)
+        release_once = AsyncMock(side_effect=hold_release)
+        patch.setattr(a.capacity, "_release", release_once)
         patch.setattr(a.client, "prepare_request", prepare)
         async with running(router) as task:
             try:
@@ -380,6 +385,7 @@ async def test_repeated_cancellation_waits_for_first_release(
                 finish.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
+    release_once.assert_awaited_once_with()
     assert asyncio.all_tasks() == baseline and a.capacity.in_use == 0
     a.adapter.complete_text_prepared.assert_not_awaited()
     b.adapter.complete_text_prepared.assert_not_awaited()

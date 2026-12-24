@@ -2,10 +2,12 @@
 
 import logging
 import time
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedLLMInvocationPool
+from agent_search_gateway.config import FetchLLMStage
+from agent_search_gateway.config.references import resolve_processing_pools
 from agent_search_gateway.contracts.execution import (
     AgentTextRunner,
     ChatMessage,
@@ -13,12 +15,19 @@ from agent_search_gateway.contracts.execution import (
     LLMInvocation,
     PreparedLLMClient,
 )
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.fetch.processing import (
+    ProcessingCandidate,
+    ProcessingPool,
+    ProcessingScheduler,
+)
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.runtime.bindings import BoundInstance, bind_processing
+from tests.support.instance_config import PROCESSOR_TOML, declare
 
 
 class _PreparedTestClient:
@@ -69,14 +78,25 @@ def make_llm_stages(
     logger: logging.Logger | None = None,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> LLMStages:
-    scheduler = FetchLLMScheduler(
-        {name: pooled_test_llm(client) for name, client in clients.items()},
-        public_pool=ResolvedLLMInvocationPool(),
+    pooled = {name: pooled_test_llm(client) for name, client in clients.items()}
+    calls: dict[FetchLLMStage, LLMInvocation] = {
+        "judge": judge,
+        "safety": safety,
+        "content_clean": content_clean,
+        "focus_summary": focus_summary,
+    }
+    scheduler = ProcessingScheduler(
+        public_pool=ProcessingPool[InstanceKey](),
         stage_pools={
-            "judge": ResolvedLLMInvocationPool((judge,)),
-            "safety": ResolvedLLMInvocationPool((safety,)),
-            "content_clean": ResolvedLLMInvocationPool((content_clean,)),
-            "focus_summary": ResolvedLLMInvocationPool((focus_summary,)),
+            stage: ProcessingPool(
+                (
+                    ProcessingCandidate(
+                        InstanceKey(call.provider, stage), call, pooled[call.provider], 0
+                    ),
+                )
+            )
+            for stage, call in calls.items()
+            if call.provider in pooled  # Search-only fixtures have no processing clients.
         },
         request_timeout_seconds=1,
         monotonic=monotonic,
@@ -87,5 +107,43 @@ def make_llm_stages(
         fetch_scheduler=scheduler,
         agent_runners=agent_runners,
         logger=logger,
+        monotonic=monotonic,
+    )
+
+
+def same_model_scheduler(
+    client: PooledLLMClient,
+    stage: FetchLLMStage,
+    strategy: str,
+    *,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> ProcessingScheduler[InstanceKey]:
+    """Use real references and a single pool shared by two named processing instances."""
+    data = tomllib.loads(
+        PROCESSOR_TOML
+        + """
+        extra_body = {temperature = 0.1}
+
+        [[providers.local.instances]]
+        name = "B"
+        enabled = true
+        interface = "processing"
+        model = "same"
+        extra_body = {temperature = 0.8}
+        """
+    )
+    a = {"provider": "local", "instance": "A"}
+    b = {"provider": "local", "instance": "B"}
+    data["fetch_llm"] = {
+        "providers": [a, b],
+        "provider_strategy": strategy,
+        stage: {"providers": [a], "provider_strategy": strategy},
+    }
+    declarations = declare(data)
+    directory = {item.key: BoundInstance(item, client) for item in declarations[0].instances}
+    return bind_processing(
+        directory,
+        resolve_processing_pools(data, declarations),
+        request_timeout_seconds=1,
         monotonic=monotonic,
     )

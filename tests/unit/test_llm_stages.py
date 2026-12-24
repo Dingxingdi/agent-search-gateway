@@ -410,7 +410,7 @@ async def test_terminal_log_cancellation_prevents_caller_from_committing_a_stage
             assert task is not None
             task.cancel()
 
-    monkeypatch.setattr("agent_search_gateway.scheduler.llm.log_event", cancel_on_terminal)
+    monkeypatch.setattr("agent_search_gateway.fetch.processing.log_event", cancel_on_terminal)
     first = FakeLLMClient(
         "first",
         failure=(
