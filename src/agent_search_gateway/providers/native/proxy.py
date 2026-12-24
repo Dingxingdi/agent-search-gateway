@@ -1,20 +1,13 @@
-"""ScraperAPI synchronous Google SERP and page scrape adapter."""
+"""Shared transport for synchronous Google search and plain-text scrape proxies."""
 
 import logging
+from abc import ABC, abstractmethod
 from functools import partial
 
-from ...contracts.options import (
-    OperationPolicy,
-    PreparedOptions,
-    compose_parameters,
-    prepare_options,
-    validate_encoded_query,
-)
+from ...contracts.options import PreparedOptions, compose_parameters, validate_encoded_query
 from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...observability import SecretValue
-from ...url_normalization import NormalizedURL
-from ..native.web_common import (
-    PROXY_CONTROLS,
+from .web_common import (
     HttpRequester,
     configured_string,
     endpoint,
@@ -26,20 +19,7 @@ from ..native.web_common import (
 )
 
 
-class ScraperAPIAdapter:
-    search_policy = OperationPolicy(
-        protected=(
-            ("api_key",),
-            ("autoparse",),
-            ("screenshot",),
-            ("js_scenario",),
-            ("keep_headers",),
-            *PROXY_CONTROLS,
-        ),
-        query_paths=((),),
-    )
-    fetch_policy = search_policy
-
+class ProxyClient(ABC):
     def __init__(
         self,
         *,
@@ -49,26 +29,24 @@ class ScraperAPIAdapter:
         http_executor: HttpRequester,
     ) -> None:
         self.name = name
-        self._api_url = endpoint(configured_string(api_url, "api_url"), "")
+        self._api_url = configured_string(api_url, "api_url")
         self._secret = secret
         self._http = http_executor
 
+    @abstractmethod
+    def _target(self, operation: str, target: str) -> tuple[str, dict[str, str]]:
+        """Return the provider path and fixed query fields for this operation."""
+
     def _request_url(self, operation: str, target: str, options: PreparedOptions) -> str:
-        if operation == "search":
-            url = endpoint(self._api_url, "/structured/google/search")
-            core = {"api_key": self._secret.reveal(), "query": target}
-        else:
-            url = self._api_url
-            core = {"api_key": self._secret.reveal(), "url": target}
-        return query_url(url, compose_parameters(core, options.values))
+        path, core = self._target(operation, target)
+        return query_url(endpoint(self._api_url, path), compose_parameters(core, options.values))
 
     def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
         validate_encoded_query(self._request_url(operation, target, options))
 
-    async def search(
-        self, query: str, *, effective_options: PreparedOptions | None = None
+    async def _organic_results(
+        self, query: str, options: PreparedOptions, logger: logging.Logger
     ) -> list[KeywordSearchHit]:
-        options = effective_options or prepare_options(self.search_policy, {}, {})
         payload = await self._http.request_json(
             "GET",
             self._request_url("search", query, options),
@@ -79,15 +57,12 @@ class ScraperAPIAdapter:
             ),
         )
         with parser_diagnostics(private_options=options.private):
-            return organic_search_hits(payload, self.name, logger=logging.getLogger(__name__))
+            return organic_search_hits(payload, self.name, logger=logger)
 
-    async def fetch(
-        self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
-    ) -> URLFetchCandidate:
-        options = effective_options or prepare_options(self.fetch_policy, {}, {})
+    async def _page_text(self, url: str, options: PreparedOptions) -> URLFetchCandidate:
         text = await self._http.request_text(
             "GET",
-            self._request_url("fetch", str(url), options),
+            self._request_url("fetch", url, options),
             stage="fetch",
             private_options=options.private,
         )

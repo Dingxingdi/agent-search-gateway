@@ -25,14 +25,14 @@ from agent_search_gateway.providers.native.exa.search import ExaSearch
 from agent_search_gateway.providers.native.firecrawl.search import FirecrawlSearch
 from agent_search_gateway.providers.native.linkup.search import LinkupSearch
 from agent_search_gateway.providers.native.parallel.search import ParallelSearch
+from agent_search_gateway.providers.native.scrape_do.google_search import ScrapeDoGoogleSearch
+from agent_search_gateway.providers.native.scrapegraphai.search import ScrapeGraphAISearch
+from agent_search_gateway.providers.native.scraperapi.google_search import ScraperAPIGoogleSearch
+from agent_search_gateway.providers.native.scrapingdog.google import ScrapingDogGoogle
+from agent_search_gateway.providers.native.serpapi.search import SerpApiAdapter
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.providers.native.tinyfish.search import TinyFishSearch
 from agent_search_gateway.providers.native.web_common import HttpRequester, JsonRequester
-from agent_search_gateway.providers.web.scrape_do import ScrapeDoAdapter
-from agent_search_gateway.providers.web.scrapegraphai import ScrapeGraphAIAdapter
-from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
-from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
-from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.provider_option_cases import linkup_search_options
@@ -308,7 +308,7 @@ def _brightdata(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _scrape_do(executor: HttpRequester) -> _SearchAdapter:
-    return ScrapeDoAdapter(
+    return ScrapeDoGoogleSearch(
         name="scrape_do",
         api_url="https://scrape-do.example.test",
         secret=SecretValue("x"),
@@ -335,7 +335,7 @@ def _zenrows(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _scrapingdog(executor: HttpRequester) -> _SearchAdapter:
-    return ScrapingDogAdapter(
+    return ScrapingDogGoogle(
         name="scrapingdog",
         api_url="https://scrapingdog.example.test",
         secret=SecretValue("x"),
@@ -344,7 +344,7 @@ def _scrapingdog(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _scrapegraphai(executor: JsonRequester) -> _SearchAdapter:
-    return ScrapeGraphAIAdapter(
+    return ScrapeGraphAISearch(
         name="scrapegraphai",
         api_url="https://scrapegraph.example.test",
         secret=SecretValue("x"),
@@ -353,7 +353,7 @@ def _scrapegraphai(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _scraperapi(executor: HttpRequester) -> _SearchAdapter:
-    return ScraperAPIAdapter(
+    return ScraperAPIGoogleSearch(
         name="scraperapi",
         api_url="https://scraperapi.example.test",
         secret=SecretValue("x"),

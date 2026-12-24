@@ -22,26 +22,26 @@ from agent_search_gateway.providers.defaults import (
     ApifyAdapter,
     BrightDataAdapter,
     DecodoAdapter,
+    ScrapeDoAdapter,
+    ScrapeGraphAIAdapter,
+    ScraperAPIAdapter,
+    ScrapingDogAdapter,
     ValyuAdapter,
     YouComAdapter,
     ZenRowsAdapter,
     build_default_registry,
 )
+from agent_search_gateway.providers.native.jina.reader import JinaReaderAdapter
+from agent_search_gateway.providers.native.scrapingant.markdown import ScrapingAntAdapter
+from agent_search_gateway.providers.native.serpapi.search import SerpApiAdapter
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
-from agent_search_gateway.providers.web.jina import JinaReaderAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
 from agent_search_gateway.providers.web.nimble import NimbleAdapter
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
-from agent_search_gateway.providers.web.scrape_do import ScrapeDoAdapter
-from agent_search_gateway.providers.web.scrapegraphai import ScrapeGraphAIAdapter
-from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
-from agent_search_gateway.providers.web.scrapingant import ScrapingAntAdapter
-from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
-from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
@@ -915,3 +915,84 @@ async def test_fetch_bindings_send_one_request_to_the_selected_endpoint(
     [request] = requests
     assert request.method == "POST" and str(request.url) == "https://api.test" + path
     assert json.loads(request.content) == body
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["scrape_do", "scraperapi", "scrapingant", "scrapingdog", "scrapegraphai", "serpapi", "jina"],
+)
+async def test_proxy_endpoint_bindings(name: str) -> None:
+    import httpx
+
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.contracts.inputs import SearchInputs, prefer_question
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.credentials.retry import RetryPolicy
+    from agent_search_gateway.observability import SecretValue
+    from agent_search_gateway.providers.http import HttpExecutor
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.url_normalization import normalize_url
+    from tests.support.endpoint_cases import ENDPOINT_CASES
+    from tests.support.http import recording_response_transport
+    from tests.support.provider_option_cases import CASES
+    from tests.support.search_input_cases import FIXTURES, assert_request
+
+    catalog = builtin_definitions()
+    assert name in catalog
+    provider = catalog[name]
+    assert provider.authentication == ("none" if name == "jina" else "required")
+    assert provider.contact == "none"
+    assert provider.allowed_config_keys == provider.required_config_keys == {"api_url"}
+    assert provider.credential_option_keys == {"api_url"}
+    assert {
+        operation: (endpoint.default_interface, tuple(endpoint.bindings))
+        for operation, endpoint in provider.endpoints.items()
+    } == {
+        case.endpoint: (case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == name
+    }
+
+    for endpoint in provider.endpoints.values():
+        binding = endpoint.bindings[endpoint.default_interface]
+        assert binding.policy is not None and binding.supports_url is None
+        search = endpoint.default_interface == "web"
+        case = CASES["web", name, "search" if search else "fetch"]
+        transport, requests = recording_response_transport(
+            200, case.response_bytes(FIXTURES / name)
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            credentials = {} if name == "jina" else {"secret": SecretValue("PRIVATE_AUTH")}
+            member = binding.factory(
+                name=name,
+                api_url=case.api_url,
+                http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name),
+                **credentials,
+            )
+            error = "Restricted" if name == "serpapi" else "Protected"
+            with pytest.raises(OptionError, match=error):
+                prepare_options(binding.policy, {}, case.protected)
+            if name == "serpapi":
+                with pytest.raises(OptionError, match="Protected"):
+                    prepare_options(binding.policy, {"engine": "other"}, {})
+            assert not requests
+            options = prepare_options(binding.policy, {}, {})
+            if search:
+                assert binding.result_type is KeywordSearchHit
+                assert binding.bind_search is prefer_question
+                assert isinstance(member, KeywordSearchProvider)
+                assert not isinstance(member, URLFetchProvider)
+                inputs = SearchInputs("other", case.target)
+                bound = binding.bind_search(inputs, options, binding.policy)
+                assert bound is not None and bound.query == case.target
+                assert (
+                    await member.search(bound.query, effective_options=bound.options) == case.result
+                )
+            else:
+                assert binding.result_type is URLFetchCandidate and binding.bind_search is None
+                assert isinstance(member, URLFetchProvider)
+                assert not isinstance(member, KeywordSearchProvider)
+                target = normalize_url(case.target)
+                assert await member.fetch(target, effective_options=options) == case.result
+        [request] = requests
+        assert_request(request, case, case.baseline)

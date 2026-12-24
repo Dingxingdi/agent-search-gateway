@@ -35,6 +35,7 @@ from agent_search_gateway.providers.defaults import (
     build_default_registry,
 )
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.jina.reader import JinaReaderAdapter
 from agent_search_gateway.providers.native.parallel.search import ParallelSearch
 from agent_search_gateway.providers.pooled import (
     PooledAcademicProvider,
@@ -43,7 +44,6 @@ from agent_search_gateway.providers.pooled import (
     PooledWebProvider,
 )
 from agent_search_gateway.providers.registry import WebProviderRegistration
-from agent_search_gateway.providers.web.jina import JinaReaderAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.runtime import Runtime

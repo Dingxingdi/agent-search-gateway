@@ -19,10 +19,17 @@ from .deepseek import DEFINITION as DEEPSEEK
 from .epochal import DEFINITION as EPOCHAL
 from .exa import DEFINITION as EXA
 from .firecrawl import DEFINITION as FIRECRAWL
+from .jina import DEFINITION as JINA
 from .linkup import DEFINITION as LINKUP
 from .openalex import DEFINITION as OPENALEX
 from .parallel import DEFINITION as PARALLEL
+from .scrape_do import DEFINITION as SCRAPE_DO
+from .scrapegraphai import DEFINITION as SCRAPEGRAPHAI
+from .scraperapi import DEFINITION as SCRAPERAPI
+from .scrapingant import DEFINITION as SCRAPINGANT
+from .scrapingdog import DEFINITION as SCRAPINGDOG
 from .semantic_scholar import DEFINITION as SEMANTIC_SCHOLAR
+from .serpapi import DEFINITION as SERPAPI
 from .tavily import DEFINITION as TAVILY
 from .tinyfish import DEFINITION as TINYFISH
 from .unpaywall import DEFINITION as UNPAYWALL
@@ -71,4 +78,11 @@ def builtin_definitions() -> Mapping[str, ProviderDefinition]:
         BRAVE,
         EPOCHAL,
         DECODO,
+        SCRAPE_DO,
+        SCRAPERAPI,
+        SCRAPINGANT,
+        SCRAPINGDOG,
+        SCRAPEGRAPHAI,
+        SERPAPI,
+        JINA,
     )

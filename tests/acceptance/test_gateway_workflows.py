@@ -34,11 +34,11 @@ from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.protocol import parse_response_frame, send_request
 from agent_search_gateway.providers.defaults import BrightDataAdapter, TavilyAdapter, YouComAdapter
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.scraperapi.google_search import ScraperAPIGoogleSearch
 from agent_search_gateway.providers.native.tavily.extract import TavilyExtract
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
-from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
@@ -1135,7 +1135,7 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
                     client, RetryPolicy(1, 0, 1, 0), provider_name="brightdata"
                 ),
             )
-            scraperapi = ScraperAPIAdapter(
+            scraperapi = ScraperAPIGoogleSearch(
                 name="scraperapi",
                 api_url="https://scraperapi.example.test",
                 secret=SecretValue("[REDACTED_SECRET]"),

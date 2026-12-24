@@ -21,12 +21,23 @@ from .native.exa.contents import ExaContents
 from .native.exa.search import ExaSearch
 from .native.firecrawl.scrape import FirecrawlScrape
 from .native.firecrawl.search import FirecrawlSearch
+from .native.jina.reader import JinaReaderAdapter
 from .native.linkup.fetch import LinkupFetch
 from .native.linkup.search import LinkupSearch
 from .native.linkup.search import bind_search as bind_linkup
 from .native.parallel.extract import ParallelExtract
 from .native.parallel.search import ParallelSearch
 from .native.parallel.search import bind_search as bind_parallel
+from .native.scrape_do.google_search import ScrapeDoGoogleSearch
+from .native.scrape_do.scrape import ScrapeDoScrape
+from .native.scrapegraphai.scrape import ScrapeGraphAIScrape
+from .native.scrapegraphai.search import ScrapeGraphAISearch
+from .native.scraperapi.google_search import ScraperAPIGoogleSearch
+from .native.scraperapi.scrape import ScraperAPIScrape
+from .native.scrapingant.markdown import ScrapingAntAdapter
+from .native.scrapingdog.google import ScrapingDogGoogle
+from .native.scrapingdog.scrape import ScrapingDogScrape
+from .native.serpapi.search import SerpApiAdapter
 from .native.tavily.extract import TavilyExtract
 from .native.tavily.search import TavilySearch
 from .native.tinyfish.fetch import TinyFishFetch
@@ -41,19 +52,28 @@ from .registry import ProviderRegistry, WebProviderRegistration
 from .web.baiduqianfan import BaiduQianfanAdapter
 from .web.context_dev import ContextDevAdapter
 from .web.doubao import DoubaoAdapter
-from .web.jina import JinaReaderAdapter
 from .web.keenable import KeenableAdapter
 from .web.langsearch import LangSearchAdapter
 from .web.nimble import NimbleAdapter
 from .web.open_websearch import OpenWebSearchAdapter
-from .web.scrape_do import ScrapeDoAdapter
-from .web.scrapegraphai import ScrapeGraphAIAdapter
-from .web.scraperapi import ScraperAPIAdapter
-from .web.scrapingant import ScrapingAntAdapter
-from .web.scrapingdog import ScrapingDogAdapter
-from .web.serpapi import SerpApiAdapter
 from .web.yuanbao import YuanbaoAdapter
 from .web.zhihu import ZhihuAdapter
+
+
+class ScrapeDoAdapter(ScrapeDoGoogleSearch, ScrapeDoScrape):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class ScraperAPIAdapter(ScraperAPIGoogleSearch, ScraperAPIScrape):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class ScrapingDogAdapter(ScrapingDogGoogle, ScrapingDogScrape):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class ScrapeGraphAIAdapter(ScrapeGraphAISearch, ScrapeGraphAIScrape):
+    """Combined factory for the legacy web registry until the instance cutover."""
 
 
 class FirecrawlAdapter(FirecrawlSearch, FirecrawlScrape):

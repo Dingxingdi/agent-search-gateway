@@ -5,7 +5,8 @@ import pytest
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.web.scrape_do import ScrapeDoAdapter
+from agent_search_gateway.providers.native.scrape_do.google_search import ScrapeDoGoogleSearch
+from agent_search_gateway.providers.native.scrape_do.scrape import ScrapeDoScrape
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 
@@ -20,7 +21,7 @@ async def test_scrape_do_search_builds_minimal_google_plugin_request() -> None:
             }
         ]
     )
-    adapter = ScrapeDoAdapter(
+    adapter = ScrapeDoGoogleSearch(
         name="scrape_do",
         api_url="https://api.scrape.test/",
         secret=SecretValue("secret"),
@@ -42,7 +43,7 @@ async def test_scrape_do_search_builds_minimal_google_plugin_request() -> None:
 
 async def test_scrape_do_fetch_requests_markdown_and_maps_text() -> None:
     executor = RecordingHttpExecutor(text_responses=["# page\nbody"])
-    adapter = ScrapeDoAdapter(
+    adapter = ScrapeDoScrape(
         name="scrape_do",
         api_url="https://api.scrape.test/",
         secret=SecretValue("secret"),
@@ -67,7 +68,7 @@ async def test_scrape_do_fetch_requests_markdown_and_maps_text() -> None:
 
 @pytest.mark.parametrize("body", ["", " \n"])
 async def test_scrape_do_fetch_rejects_empty_body(body: str) -> None:
-    adapter = ScrapeDoAdapter(
+    adapter = ScrapeDoScrape(
         name="scrape_do",
         api_url="https://api.scrape.test",
         secret=SecretValue("secret"),
@@ -80,7 +81,7 @@ async def test_scrape_do_fetch_rejects_empty_body(body: str) -> None:
 @pytest.mark.parametrize("api_url", ["", "   ", 1])
 def test_scrape_do_requires_non_empty_api_url(api_url: object) -> None:
     with pytest.raises(TypeError):
-        ScrapeDoAdapter(
+        ScrapeDoGoogleSearch(
             name="scrape_do",
             api_url=api_url,  # type: ignore[arg-type]
             secret=SecretValue("secret"),
@@ -104,7 +105,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_text_fetch_diagnostics(
         caplog,
         "scrape_do",
-        lambda executor: ScrapeDoAdapter(
+        lambda executor: ScrapeDoScrape(
             name="scrape_do",
             api_url="https://scrape_do.example.test",
             secret=SecretValue("PRIVATE_AUTH"),
@@ -113,4 +114,38 @@ async def test_fetch_reports_safe_response_diagnostics(
         body,
         status,
         semantic,
+    )
+
+
+async def test_google_search_rejects_overridden_destination() -> None:
+    from dataclasses import replace
+
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    catalog = builtin_definitions()
+    assert "scrape_do" in catalog
+    binding = catalog["scrape_do"].endpoints["google_search"].bindings["web"]
+    assert binding.policy is not None
+    executor = RecordingHttpExecutor(json_responses=[{"organic_results": []}])
+    member = binding.factory(
+        name="scrape_do",
+        api_url="https://api.scrape.test/base/?fixed=one&fixed=",
+        secret=SecretValue("fixture"),
+        http_executor=executor,
+    )
+    assert isinstance(member, KeywordSearchProvider)
+    policy = replace(binding.policy, endpoint_query_keys=frozenset({"fixed"}))
+    with pytest.raises(OptionError, match="Restricted"):
+        prepare_options(policy, {}, {"token": "other"})
+    for key in ("url", "targetUrl", "q", "playWithBrowser", "fixed"):
+        with pytest.raises(OptionError, match="Protected"):
+            prepare_options(policy, {}, {key: "https://other.test/"})
+    assert executor.requests == []
+    assert await member.search("雪 &+") == []
+    [request] = executor.requests
+    assert request.url == (
+        "https://api.scrape.test/base/plugin/google/search?fixed=one&fixed="
+        "&token=fixture&q=%E9%9B%AA+%26%2B"
     )
