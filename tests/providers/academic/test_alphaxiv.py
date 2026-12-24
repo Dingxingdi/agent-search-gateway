@@ -35,8 +35,8 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.alphaxiv.discover_papers import DiscoverPapers
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from agent_search_gateway.providers.pooled import PooledAcademicProvider
 from tests.support.academic_diagnostics import assert_candidate_counts, event_fields
 from tests.support.alphaxiv import AlphaXivRecorder, ToolCall, read_call, tool_response
 from tests.support.controlled import ManualClock

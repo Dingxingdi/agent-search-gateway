@@ -88,12 +88,12 @@ class QuotaClock(ManualClock):
         self._waiting: asyncio.Queue[float] = asyncio.Queue()
         for factory in (CredentialPool, HttpExecutor, make_rate_gate):
             monkeypatch.setattr(
-                f"agent_search_gateway.runtime.{factory.__name__}",
+                f"agent_search_gateway.runtime.resources.{factory.__name__}",
                 partial(factory, monotonic=self.monotonic, sleep=self.sleep),
             )
 
         monkeypatch.setattr(
-            "agent_search_gateway.runtime.FetchLLMScheduler",
+            "agent_search_gateway.runtime._legacy.FetchLLMScheduler",
             partial(FetchLLMScheduler, monotonic=self.monotonic),
         )
 

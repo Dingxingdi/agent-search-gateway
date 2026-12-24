@@ -37,13 +37,13 @@ from agent_search_gateway.providers.defaults import (
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.jina.reader import JinaReaderAdapter
 from agent_search_gateway.providers.native.parallel.search import ParallelSearch
-from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
-from agent_search_gateway.providers.pooled import (
+from agent_search_gateway.providers.native.pooled import (
     PooledAcademicProvider,
-    PooledLLMClient,
     PooledOAResolver,
     PooledWebProvider,
 )
+from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
+from agent_search_gateway.providers.pooled import PooledLLMClient
 from agent_search_gateway.providers.registry import WebProviderRegistration
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.runtime import Runtime

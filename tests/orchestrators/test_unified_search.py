@@ -38,7 +38,7 @@ from agent_search_gateway.orchestrators.search_plan import (
 )
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url

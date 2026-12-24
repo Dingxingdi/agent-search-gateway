@@ -15,6 +15,7 @@ from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import WebProviderRegistration
+from agent_search_gateway.runtime import _legacy, resources
 from agent_search_gateway.storage.paths import RuntimePaths
 
 
@@ -26,9 +27,9 @@ async def test_http_client_factory_has_unlimited_active_connections(
         monkeypatch.setenv(name, "http://127.0.0.1:3128")
     for name in ("no_proxy", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
-    context = runtime._prepare_direct_ssl_context()
+    context = resources._prepare_direct_ssl_context()
     factory = Mock(wraps=httpx.AsyncClient)
-    async with runtime._create_http_client(
+    async with resources._create_http_client(
         factory, use_proxy=use_proxy, direct_ssl_context=context, label="example"
     ) as client:
         kwargs = factory.call_args.kwargs
@@ -55,7 +56,7 @@ async def test_http_client_factory_has_unlimited_active_connections(
 def test_http_client_factory_never_retries_without_limits(use_proxy: bool) -> None:
     factory = Mock(side_effect=TypeError("constructor failure"))
     with pytest.raises((ConfigFailure, TypeError)):
-        runtime._create_http_client(
+        resources._create_http_client(
             factory,
             use_proxy=use_proxy,
             direct_ssl_context=ssl.create_default_context(),
@@ -66,7 +67,7 @@ def test_http_client_factory_never_retries_without_limits(use_proxy: bool) -> No
 
 
 async def test_resource_owner_closes_registered_clients_once() -> None:
-    owner = runtime._RuntimeResources()
+    owner = resources.RuntimeResources()
     first, second = (AsyncMock(spec=httpx.AsyncClient) for _ in range(2))
     assert owner.register(first) is first
     owner.register(second)
@@ -82,7 +83,7 @@ async def test_resource_owner_closes_registered_clients_once() -> None:
 async def test_resource_owner_continues_after_close_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    owner = runtime._RuntimeResources()
+    owner = resources.RuntimeResources()
     clients = [AsyncMock(spec=httpx.AsyncClient) for _ in range(3)]
     clients[1].aclose.side_effect = RuntimeError("secret-token-in-close-error")
     for client in clients:
@@ -104,7 +105,7 @@ async def test_resource_owner_continues_after_close_failure(
 async def test_resource_owner_preserves_primary_error_if_logging_fails(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    owner = runtime._RuntimeResources()
+    owner = resources.RuntimeResources()
     clients = [AsyncMock(spec=httpx.AsyncClient) for _ in range(3)]
     clients[1].aclose.side_effect = RuntimeError("close failure")
     for client in clients:
@@ -289,7 +290,7 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
     if failure in {"stage-assembly", "build-cancel"}:
         error = primary if failure == "stage-assembly" else asyncio.CancelledError()
         # The actual Fetch scheduler has already been assembled when stages are built.
-        monkeypatch.setattr(runtime, "LLMStages", Mock(side_effect=error))
+        monkeypatch.setattr(_legacy, "LLMStages", Mock(side_effect=error))
     elif failure == "catalog":
         monkeypatch.setattr(
             "agent_search_gateway.orchestrators.search.build_catalog", Mock(side_effect=primary)
@@ -327,7 +328,7 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
 
 
 async def test_resource_owner_joins_close_during_repeated_cancellation() -> None:
-    owner = runtime._RuntimeResources()
+    owner = resources.RuntimeResources()
     started, resume = asyncio.Event(), asyncio.Event()
     finished = []
 

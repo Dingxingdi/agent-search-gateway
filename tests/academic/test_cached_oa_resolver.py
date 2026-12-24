@@ -17,8 +17,8 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.pooled import PooledOAResolver
 from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
-from agent_search_gateway.providers.pooled import PooledOAResolver
 from tests.support.controlled import ControlledProvider, ManualClock
 
 

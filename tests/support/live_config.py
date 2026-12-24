@@ -22,7 +22,7 @@ from agent_search_gateway.providers.academic.registry import (
 )
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.registry import WebProviderRegistration
-from agent_search_gateway.runtime import _NativeFactories
+from agent_search_gateway.runtime._legacy import _NativeFactories
 from tests.support.native_config import resolve_with_postprocessor
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "config.example.toml"

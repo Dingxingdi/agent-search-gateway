@@ -15,7 +15,7 @@ from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
 from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.protocol import send_request
-from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus

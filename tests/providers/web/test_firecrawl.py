@@ -23,7 +23,7 @@ from agent_search_gateway.providers.defaults import FirecrawlAdapter, build_defa
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native.firecrawl.scrape import FirecrawlScrape
 from agent_search_gateway.providers.native.firecrawl.search import FirecrawlSearch
-from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
 from tests.support.http import RecordingJsonExecutor

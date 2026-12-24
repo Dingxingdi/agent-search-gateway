@@ -40,8 +40,8 @@ from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
-from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.storage.paths import RuntimePaths

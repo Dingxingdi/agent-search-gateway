@@ -33,6 +33,7 @@ class ProviderCapabilities:
 
 
 NativeInterface: TypeAlias = Literal["web", "academic", "fetch", "resolve"]
+AdapterKey: TypeAlias = tuple[str, NativeInterface]
 Requirement: TypeAlias = Literal["none", "optional", "required"]
 NativeAdapter: TypeAlias = WebAdapter | AcademicSearchProvider | OAResolverMember
 NativeResult: TypeAlias = KeywordSearchHit | PaperSearchHit | URLFetchCandidate | OAResolution

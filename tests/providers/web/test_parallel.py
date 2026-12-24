@@ -19,8 +19,8 @@ from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
 from agent_search_gateway.providers.native.parallel.search import ParallelSearch
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.native_config import resolve_with_postprocessor

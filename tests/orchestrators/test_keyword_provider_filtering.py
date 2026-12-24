@@ -16,7 +16,7 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailur
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.storage.result_writer import ResultWriter

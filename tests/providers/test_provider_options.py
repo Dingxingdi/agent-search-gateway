@@ -35,9 +35,9 @@ from agent_search_gateway.providers.academic.registry import (
 from agent_search_gateway.providers.catalog import ProviderInterface
 from agent_search_gateway.providers.defaults import TavilyAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.youcom import common as youcom
-from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths

@@ -12,7 +12,6 @@ from urllib.parse import quote, quote_plus
 import httpx
 import pytest
 
-from agent_search_gateway import runtime as runtime_module
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.daemon import ForegroundDaemon
@@ -22,8 +21,9 @@ from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.runtime import resources as runtime_module
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url

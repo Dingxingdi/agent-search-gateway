@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from ..url_normalization import NormalizedURL
 from .results import KeywordSearchHit, OAResolution, PaperSearchHit, URLFetchCandidate
@@ -13,6 +14,7 @@ if TYPE_CHECKING:
     from ..credentials.pool import CredentialReservation
     from ..credentials.rate_limit import SelectionBudget
     from ..input_limits import PreparedInput
+    from .instances import AdapterKey, NativeAdapter
     from .options import PreparedOptions
 
 ChatMessage = Mapping[str, str]
@@ -128,17 +130,28 @@ class NativeAdapters:
     academic: AcademicSearchProvider | None = None
     resolve: OAResolverMember | None = None
 
-    def require_web(self) -> WebAdapter:
+    endpoints: Mapping[AdapterKey, NativeAdapter] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "endpoints", MappingProxyType(dict(self.endpoints)))
+
+    def require_web(self, key: AdapterKey | None = None) -> WebAdapter:
+        if key is not None:
+            return cast(WebAdapter, self.endpoints[key])
         if self.web is None:
             raise TypeError("Missing web adapter")
         return self.web
 
-    def require_academic(self) -> AcademicSearchProvider:
+    def require_academic(self, key: AdapterKey | None = None) -> AcademicSearchProvider:
+        if key is not None:
+            return cast(AcademicSearchProvider, self.endpoints[key])
         if self.academic is None:
             raise TypeError("Missing academic adapter")
         return self.academic
 
-    def require_resolver(self) -> OAResolverMember:
+    def require_resolver(self, key: AdapterKey | None = None) -> OAResolverMember:
+        if key is not None:
+            return cast(OAResolverMember, self.endpoints[key])
         if self.resolve is None:
             raise TypeError("Missing OA resolver")
         return self.resolve

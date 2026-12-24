@@ -20,8 +20,8 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.native.valyu.search import ValyuProvider
-from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
@@ -964,11 +964,11 @@ async def test_oa_cache_bypasses_selection_and_rate_budget(
         await clock.sleep(delay)
 
     monkeypatch.setattr(
-        "agent_search_gateway.runtime.CredentialPool",
+        "agent_search_gateway.runtime.resources.CredentialPool",
         partial(CredentialPool, monotonic=clock.monotonic, sleep=sleep),
     )
     monkeypatch.setattr(
-        "agent_search_gateway.runtime.make_rate_gate",
+        "agent_search_gateway.runtime.resources.make_rate_gate",
         partial(make_rate_gate, monotonic=clock.monotonic, sleep=sleep),
     )
     sends: list[float] = []

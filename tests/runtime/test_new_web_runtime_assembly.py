@@ -30,7 +30,7 @@ from agent_search_gateway.providers.defaults import (
 )
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.langsearch.web_search import LangSearchAdapter
-from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
@@ -619,7 +619,7 @@ async def test_baiduqianfan_without_rate_limits_has_no_hidden_three_request_wind
     clock = ManualClock()
     sends: list[float] = []
     monkeypatch.setattr(
-        "agent_search_gateway.runtime.make_rate_gate",
+        "agent_search_gateway.runtime.resources.make_rate_gate",
         partial(make_rate_gate, monotonic=clock.monotonic, sleep=clock.sleep),
     )
 

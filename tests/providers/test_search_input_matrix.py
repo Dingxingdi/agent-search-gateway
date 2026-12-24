@@ -22,8 +22,8 @@ from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from agent_search_gateway.providers.pooled import PooledWebProvider
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.endpoint_cases import BINDING_KEYS, CaseKey
 from tests.support.http import recording_response_transport

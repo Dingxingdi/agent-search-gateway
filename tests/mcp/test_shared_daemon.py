@@ -19,7 +19,6 @@ import httpx
 import pytest
 from mcp.client import Client
 
-from agent_search_gateway import runtime as runtime_module
 from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.config import load_toml, resolve_config
 from agent_search_gateway.contracts.execution import (
@@ -47,6 +46,7 @@ from agent_search_gateway.protocol import parse_response_frame, send_request
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.runtime import resources as runtime_module
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus

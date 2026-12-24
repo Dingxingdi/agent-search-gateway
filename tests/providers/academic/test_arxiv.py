@@ -17,7 +17,7 @@ from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
-from agent_search_gateway.providers.pooled import PooledAcademicProvider
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_candidate_counts,

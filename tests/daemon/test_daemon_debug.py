@@ -28,7 +28,7 @@ from agent_search_gateway.observability import SecretValue, configure_debug_logg
 from agent_search_gateway.orchestrators.search_plan import SearchKey
 from agent_search_gateway.protocol import encode_request, parse_response_frame, send_request
 from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime import OptionPrivacy, Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
