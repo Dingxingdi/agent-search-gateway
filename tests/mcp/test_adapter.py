@@ -7,6 +7,7 @@ from typing import cast
 import pytest
 
 from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
+from agent_search_gateway.daemon.protocol import encode_response
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
     DaemonUnavailable,
@@ -22,7 +23,7 @@ from agent_search_gateway.models import (
     StatusRequest,
     URLFetchRequest,
 )
-from agent_search_gateway.protocol import decode_request_frame, encode_response
+from agent_search_gateway.protocol import decode_request_frame
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.mcp._support import RecordingClient, unix_peer
 

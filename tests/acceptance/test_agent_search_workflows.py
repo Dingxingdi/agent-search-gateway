@@ -19,7 +19,7 @@ from agent_search_gateway.config.resolve import resolve_config as resolve_instan
 from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage
 from agent_search_gateway.contracts.results import PaperSearchHit, SearchRecord
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure, ParserFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.providers.academic.defaults import build_default_academic_registry

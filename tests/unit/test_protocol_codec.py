@@ -3,16 +3,17 @@ import json
 import pytest
 
 from agent_search_gateway.contracts.execution import LLMInvocation
-from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import (
+from agent_search_gateway.contracts.requests import (
+    FetchInstanceOverride,
+    FetchOverrides,
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
     StatusRequest,
     URLFetchRequest,
 )
-from agent_search_gateway.protocol import (
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.daemon.protocol import (
     _MAX_REQUEST_FRAME_BYTES,
     _MAX_RESPONSE_FRAME_BYTES,
     NDJSONDecoder,
@@ -21,6 +22,7 @@ from agent_search_gateway.protocol import (
     encode_response,
     parse_response_frame,
 )
+from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 
 
 def test_search_frame_round_trips_entries_and_explicit_false() -> None:
@@ -28,7 +30,7 @@ def test_search_frame_round_trips_entries_and_explicit_false() -> None:
         b'{"type":"search","keywords":["GRPO","DAPO"],'
         b'"question":"Compare the published evidence on GRPO and DAPO",'
         b'"providers":{"tavily":[{"extra_body":{"max_results":8}}],'
-        b'"arxiv":[{"interface":"academic"}],"main":[{"model":"small","interface":"web"},{"model":"large","interface":"web"}]},'
+        b'"arxiv":[{"instance":"papers"}],"main":[{"instance":"fast"},{"instance":"deep"}]},'
         b'"include_others":false}\n'
     )
     request = SearchRequest(
@@ -36,10 +38,10 @@ def test_search_frame_round_trips_entries_and_explicit_false() -> None:
         question="Compare the published evidence on GRPO and DAPO",
         providers={
             "tavily": (SearchEntry(extra_body={"max_results": 8}),),
-            "arxiv": (SearchEntry(interface="academic"),),
+            "arxiv": (SearchEntry(instance="papers"),),
             "main": (
-                SearchEntry(model="small", interface="web"),
-                SearchEntry(model="large", interface="web"),
+                SearchEntry(instance="fast"),
+                SearchEntry(instance="deep"),
             ),
         },
         include_others=False,
@@ -71,10 +73,29 @@ def test_fetch_requires_nullable_focus_and_preserves_options() -> None:
     assert encode_request(omitted) == encode_request(explicit) == frame
 
     focused = b'{"type":"fetch","url":"x","focus":"summary","options":{"exa":{}}}\n'
-    request = URLFetchRequest("x", "summary", options={"exa": {}})
+    request = URLFetchRequest("x", "summary", options={"exa": FetchOverrides()})
     assert "options=" not in repr(request)
     assert decode_request_frame(focused) == request
     assert encode_request(request) == focused
+
+
+def test_fetch_preserves_shared_and_per_instance_overrides() -> None:
+    frame = (
+        b'{"type":"fetch","url":"x","focus":null,"options":{"p":{"extra_body":{"plain":false},'
+        b'"instances":{"basic":{},"deep":{"extra_body":{}}}},"q":{"instances":{}}}}\n'
+    )
+    request = URLFetchRequest(
+        "x",
+        options={
+            "p": FetchOverrides(
+                {"plain": False},
+                {"basic": FetchInstanceOverride(), "deep": FetchInstanceOverride({})},
+            ),
+            "q": FetchOverrides(instances={}),
+        },
+    )
+    assert encode_request(request) == frame
+    assert decode_request_frame(frame) == request
 
 
 def test_status_round_trips_one_exact_control_frame() -> None:
@@ -230,7 +251,7 @@ def test_ndjson_codec_buffers_partial_bytes_and_splits_multiple_requests() -> No
 
 
 @pytest.mark.parametrize(
-    ("selector", "model", "options"),
+    ("selector", "instance", "options"),
     [
         (
             "parallel",
@@ -247,16 +268,16 @@ def test_ndjson_codec_buffers_partial_bytes_and_splits_multiple_requests() -> No
     ],
 )
 def test_canonical_options_round_trip_without_rewrapping(
-    selector: str, model: str | None, options: dict[str, object]
+    selector: str, instance: str | None, options: dict[str, object]
 ) -> None:
-    entry = SearchEntry(model=model, extra_body=options)
+    entry = SearchEntry(instance=instance, extra_body=options)
     request = SearchRequest(
         keywords=("retrieval",), question="Find", providers={selector: (entry,)}
     )
     frame = encode_request(request)
     expected: dict[str, object] = {"extra_body": options}
-    if model is not None:
-        expected["model"] = model
+    if instance is not None:
+        expected["instance"] = instance
     assert json.loads(frame) == {
         "type": "search",
         "keywords": ["retrieval"],
@@ -283,11 +304,13 @@ def test_selector_codec_preserves_omitted_fields(
 
 
 @pytest.mark.parametrize("selector", ["chat", "main"])
-@pytest.mark.parametrize("model", [None, "pinned-model", "  active  "])
-def test_model_selector_codec(selector: str, model: str | None) -> None:
-    request = SearchRequest(question="topic", providers={selector: (SearchEntry(model),)})
+@pytest.mark.parametrize("instance", [None, "pinned-instance", "  active  "])
+def test_instance_selector_codec(selector: str, instance: str | None) -> None:
+    request = SearchRequest(question="topic", providers={selector: (SearchEntry(instance),)})
     frame = encode_request(request)
-    assert json.loads(frame)["providers"][selector] == [{} if model is None else {"model": model}]
+    assert json.loads(frame)["providers"][selector] == [
+        {} if instance is None else {"instance": instance}
+    ]
     assert decode_request_frame(frame) == request
 
 
@@ -317,6 +340,9 @@ def test_model_selector_codec(selector: str, model: str | None) -> None:
         {"providers": {"p": []}},
         {"providers": {"p": [None]}},
         {"providers": {"web:p": [{}]}},
+        {"providers": {"p": [{"model": "PRIVATE_MODEL"}]}},
+        {"providers": {"p": [{"interface": "web"}]}},
+        {"providers": {"p": [{"instance": None}]}},
         {"providers": {"p": [{"interface": None}]}},
         {"providers": {"p": [{"interface": "fetch"}]}},
         {"providers": {"p": [{"interface": []}]}},
@@ -351,6 +377,8 @@ def test_selector_codec_rejects_invalid_models(selector: str, value: object) -> 
 @pytest.mark.parametrize(
     "payload",
     [
+        {"type": "fetch", "url": "x", "focus": None, "options": {"p": {"instances": None}}},
+        {"type": "fetch", "url": "x", "focus": None, "options": {"p": {"format": "text"}}},
         {"type": "fetch", "url": "x", "focus": None, "options": {"p": False}},
         {"type": "fetch", "url": "x", "focus": None, "options": None},
         {"type": "fetch", "url": "x", "focus": None, "options": {" ": {}}},
@@ -366,10 +394,18 @@ def test_selector_codec_rejects_invalid_models(selector: str, value: object) -> 
 )
 def test_invalid_fields_do_not_relax_fetch_or_shutdown(payload: dict[str, object]) -> None:
     frame = json.dumps(payload).encode()
-    assert NDJSONDecoder().feed(frame + b'\n{"type":"search","keywords":["ok"]}\n') == [
-        ErrorResponse(ErrorCode.BAD_REQUEST, "Request fields do not match schema"),
-        SearchRequest(keywords=("ok",)),
-    ]
+    error, valid = NDJSONDecoder().feed(frame + b'\n{"type":"search","keywords":["ok"]}\n')
+    assert isinstance(error, ErrorResponse)
+    assert error.error is ErrorCode.BAD_REQUEST
+    if payload["type"] == "shutdown":
+        assert error.message == "Request fields do not match schema"
+    elif "options" in payload and {"url", "focus"} <= payload.keys():
+        assert error.message == (
+            "Invalid fetch options. Use extra_body or instances with names from 'asg status'."
+        )
+    else:
+        assert error.message == "Invalid fetch request"
+    assert valid == SearchRequest(keywords=("ok",))
 
 
 @pytest.mark.parametrize("delta", [-1, 0, 1])
@@ -383,11 +419,12 @@ def test_option_frame_limit_counts_utf8_bytes_before_newline(delta: int) -> None
     request = SearchRequest(question="q", providers={"p": (entry,)})
     frame = encode_request(request)
     assert len(frame) == size + 1 and frame.endswith(b"\n")
+    too_large = ErrorResponse(ErrorCode.BAD_REQUEST, "Request frame is too large")
+    assert decode_request_frame(frame) == (request if delta <= 0 else too_large)
     decoder = NDJSONDecoder()
     assert decoder.feed(frame[:64]) == []
     decoded = decoder.feed(frame[64:-1])
     decoded += decoder.feed(frame[-1:] + b'not-json\n{"type":"shutdown"}\n')
-    too_large = ErrorResponse(ErrorCode.BAD_REQUEST, "Request frame is too large")
     assert decoded == [
         request if delta <= 0 else too_large,
         ErrorResponse(ErrorCode.BAD_REQUEST, "Request must be valid UTF-8 JSON"),
@@ -410,7 +447,7 @@ def test_ndjson_decoder_rejects_oversized_frame_and_resynchronizes() -> None:
 def test_selector_frames_split_mid_character_and_recover_after_oversized_line() -> None:
     requests = [
         SearchRequest(keywords=("文",), providers={"exa": (SearchEntry(),)}),
-        SearchRequest(question="find", providers={"openai_main": (SearchEntry("gpt-5"),)}),
+        SearchRequest(question="find", providers={"openai_main": (SearchEntry("deep"),)}),
         SearchRequest(keywords=("papers",), providers={"arxiv": (SearchEntry(),)}),
     ]
     wire = b"".join(encode_request(request) for request in requests)
@@ -430,7 +467,8 @@ def test_selector_frames_split_mid_character_and_recover_after_oversized_line() 
     [
         rb'{"type":"search","question":"one","qu\u0065stion":"two"}',
         rb'{"type":"search","question":"x","providers":{"p":[{}],"\u0070":[{}]}}',
-        rb'{"type":"search","question":"x","providers":{"p":[{"model":"one","model":"two"}]}}',
+        rb'{"type":"search","question":"x","providers":'
+        rb'{"p":[{"instance":"one","instance":"two"}]}}',
         rb'{"type":"fetch","url":"x","focus":null,"options":{"p":{},"p":{}}}',
     ],
 )
@@ -462,3 +500,34 @@ def test_invalid_raw_options_reject_one_frame_before_schema_checks(document: byt
         ErrorResponse(ErrorCode.BAD_REQUEST, "Request must be valid UTF-8 JSON"),
         ShutdownRequest(),
     ]
+
+
+def test_instance_frames_recover_after_removed_selectors_and_oversize() -> None:
+    old = b'{"type":"search","question":"q","providers":{"p":[{"interface":"web"}]}}\n'
+    oversized = b'{"type":"search","question":"' + "文".encode() * 350_000 + b'"}\n'
+    valid = '{"type":"search","question":"文","providers":{"p":[{"instance":"deep"}]}}\n'.encode()
+    split = valid.index("文".encode()) + 1
+    decoder = NDJSONDecoder()
+    removed, too_large = decoder.feed(old + oversized + valid[:split])
+    assert isinstance(removed, ErrorResponse)
+    assert removed.error is ErrorCode.BAD_REQUEST
+    assert "instance" in removed.message
+    assert too_large == ErrorResponse(ErrorCode.BAD_REQUEST, "Request frame is too large")
+    (request,) = decoder.feed(valid[split:])
+    assert isinstance(request, SearchRequest)
+    assert encode_request(request) == valid
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_response_limit_counts_utf8_bytes_before_newline(delta: int) -> None:
+    prefix = b'{"ok":true,"text":"'
+    suffix = b'"}'
+    count, padding = divmod((8 << 20) + delta - len(prefix + suffix), 3)
+    value = "文" * count + "x" * padding
+    frame = prefix + value.encode() + suffix + b"\n"
+    if delta > 0:
+        with pytest.raises(ProtocolFailure, match="too large") as caught:
+            parse_response_frame(frame)
+        assert caught.value.code is ErrorCode.PROTOCOL_ERROR
+    else:
+        assert parse_response_frame(frame) == SuccessResponse(value)

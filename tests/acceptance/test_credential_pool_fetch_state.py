@@ -634,7 +634,7 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
 async def test_stop_releases_retry_lease_and_pending_fetch_selection(
     paths: RuntimePaths, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("agent_search_gateway.daemon._SHUTDOWN_GRACE_SECONDS", 0.01)
+    monkeypatch.setattr("agent_search_gateway.daemon.server._SHUTDOWN_GRACE_SECONDS", 0.01)
     caplog.set_level("DEBUG", logger="agent_search_gateway")
     urls = [f"{_TARGET}/{index}" for index in range(2)]
     sends: list[str] = []

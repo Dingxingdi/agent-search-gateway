@@ -5,8 +5,8 @@ import pytest
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OperationPolicy, prepare_options
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.daemon.protocol import encode_response, parse_response_frame
 from agent_search_gateway.errors import ErrorCode
-from agent_search_gateway.protocol import encode_response, parse_response_frame
 
 
 def test_same_provider_keeps_two_exact_instance_keys() -> None:

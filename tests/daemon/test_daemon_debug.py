@@ -15,7 +15,8 @@ from agent_search_gateway.contracts.options import OptionsMap, PreparedOptions
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.credentials.pool import CredentialPool
 from agent_search_gateway.credentials.rate_limit import RateGate
-from agent_search_gateway.daemon import ForegroundDaemon, _private_workflow
+from agent_search_gateway.daemon.protocol import parse_response_frame
+from agent_search_gateway.daemon.server import ForegroundDaemon, _private_workflow
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.models import (
     ProviderInventory,
@@ -26,7 +27,7 @@ from agent_search_gateway.models import (
 )
 from agent_search_gateway.observability import SecretValue, configure_debug_logging, log_event
 from agent_search_gateway.orchestrators.search_plan import SearchKey
-from agent_search_gateway.protocol import encode_request, parse_response_frame, send_request
+from agent_search_gateway.protocol import encode_request, send_request
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime import OptionPrivacy, Runtime
@@ -167,16 +168,18 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
     expected_resolver_registry = object()
     runtime = _Runtime()
 
-    monkeypatch.setattr("agent_search_gateway.daemon.build_default_registry", lambda: registry)
     monkeypatch.setattr(
-        "agent_search_gateway.daemon.build_default_academic_registry",
+        "agent_search_gateway.daemon.server.build_default_registry", lambda: registry
+    )
+    monkeypatch.setattr(
+        "agent_search_gateway.daemon.server.build_default_academic_registry",
         lambda: expected_academic_registry,
     )
     monkeypatch.setattr(
-        "agent_search_gateway.daemon.build_default_oa_resolver_registry",
+        "agent_search_gateway.daemon.server.build_default_oa_resolver_registry",
         lambda: expected_resolver_registry,
     )
-    monkeypatch.setattr("agent_search_gateway.daemon.load_toml", lambda path: {})
+    monkeypatch.setattr("agent_search_gateway.daemon.server.load_toml", lambda path: {})
 
     def fake_resolve(
         data: object,
@@ -191,7 +194,7 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
         assert oa_resolver_registry is expected_resolver_registry
         return config
 
-    monkeypatch.setattr("agent_search_gateway.daemon.resolve_config", fake_resolve)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.resolve_config", fake_resolve)
 
     async def fake_build(
         config_value: object,

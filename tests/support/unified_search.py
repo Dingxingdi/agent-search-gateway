@@ -25,10 +25,10 @@ from agent_search_gateway.contracts.inputs import (
 from agent_search_gateway.contracts.instances import ProviderCapabilities
 from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
 from agent_search_gateway.contracts.results import ErrorResponse, KeywordSearchHit, SuccessResponse
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.protocol import parse_response_frame
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability.request_ids import current_request_id
-from agent_search_gateway.protocol import parse_response_frame
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,

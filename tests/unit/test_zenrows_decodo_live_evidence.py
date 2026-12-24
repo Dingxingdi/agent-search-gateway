@@ -18,7 +18,7 @@ import pytest
 
 from agent_search_gateway import cli
 from agent_search_gateway.concurrency import join_cleanup
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus, URLStore

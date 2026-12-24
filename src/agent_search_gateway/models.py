@@ -8,6 +8,8 @@ from typing import Literal, TypeAlias
 
 from .contracts.instances import PublicInterface
 from .contracts.options import NativeOptions, OptionsMap
+from .contracts.requests import ShutdownRequest as ShutdownRequest
+from .contracts.requests import StatusRequest as StatusRequest
 
 ProviderInventory: TypeAlias = tuple[tuple[str, tuple[PublicInterface, ...]], ...]
 
@@ -32,16 +34,6 @@ class URLFetchRequest:
     url: str
     focus: str | None = None
     options: OptionsMap = field(default_factory=dict, repr=False)
-
-
-@dataclass(frozen=True, slots=True)
-class ShutdownRequest:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class StatusRequest:
-    pass
 
 
 Request: TypeAlias = SearchRequest | URLFetchRequest | ShutdownRequest | StatusRequest

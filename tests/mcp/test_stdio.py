@@ -9,10 +9,11 @@ from mcp import types
 from mcp.shared.exceptions import MCPError
 
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.protocol import encode_response
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.models import Request, SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.protocol import decode_request_frame, encode_response
+from agent_search_gateway.protocol import decode_request_frame
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _running_daemon
 from tests.mcp._support import (

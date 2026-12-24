@@ -19,7 +19,7 @@ from agent_search_gateway.cli import build_parser, run_command
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.observability import (
     DebugLoggingSession,
@@ -622,7 +622,8 @@ async def test_status_is_independent_of_invalid_configuration(
     config_kind: str,
     failure_prefix: str,
 ) -> None:
-    from agent_search_gateway import cli, config, daemon, doctor
+    from agent_search_gateway import cli, config, doctor
+    from agent_search_gateway.daemon import server as daemon
     from agent_search_gateway.runtime import Runtime
 
     paths = diagnostic_paths

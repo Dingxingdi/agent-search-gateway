@@ -18,7 +18,7 @@ from agent_search_gateway.contracts.instances import (
     ProviderDefinition,
 )
 from agent_search_gateway.contracts.results import KeywordSearchHit
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import assembly, resources

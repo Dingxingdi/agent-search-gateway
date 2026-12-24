@@ -3,28 +3,28 @@ from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.contracts.results import SuccessResponse
-from agent_search_gateway.errors import DaemonUnavailable, ErrorCode, ProtocolFailure
-from agent_search_gateway.models import (
+from agent_search_gateway.contracts.requests import (
     Request,
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
     URLFetchRequest,
 )
-from agent_search_gateway.protocol import (
+from agent_search_gateway.contracts.results import SuccessResponse
+from agent_search_gateway.daemon.protocol import (
     _MAX_RESPONSE_FRAME_BYTES,
     encode_request,
     encode_response,
     send_request,
 )
+from agent_search_gateway.errors import DaemonUnavailable, ErrorCode, ProtocolFailure
 
 _BUSINESS_REQUESTS: tuple[Request, ...] = (
-    SearchRequest(keywords=("q",), providers={"main": (SearchEntry(interface="web"),)}),
-    SearchRequest(keywords=("q",), providers={"main": (SearchEntry(interface="academic"),)}),
+    SearchRequest(keywords=("q",), providers={"main": (SearchEntry(instance="fast"),)}),
+    SearchRequest(keywords=("q",), providers={"main": (SearchEntry(instance="papers"),)}),
     URLFetchRequest("https://example.test"),
-    SearchRequest(question="q", providers={"main": (SearchEntry(interface="web"),)}),
-    SearchRequest(question="q", providers={"main": (SearchEntry(interface="web"),)}),
+    SearchRequest(question="q", providers={"main": (SearchEntry(),)}),
+    SearchRequest(question="q", providers={"main": (SearchEntry(instance="deep"),)}),
 )
 
 
@@ -59,12 +59,14 @@ async def test_socket_client_sends_one_line_and_accepts_first_complete_response(
     assert received == [b'{"type":"search","keywords":["hello"]}\n']
 
 
-async def test_socket_client_accepts_exact_response_limit_before_newline(
+@pytest.mark.parametrize("delta", [-1, 0])
+async def test_socket_client_accepts_response_at_or_below_limit_before_newline(
     tmp_path: Path,
+    delta: int,
 ) -> None:
     socket_path = tmp_path / "large.sock"
     received: list[bytes] = []
-    text = "x" * (_MAX_RESPONSE_FRAME_BYTES - len(b'{"ok":true,"text":""}'))
+    text = "x" * (_MAX_RESPONSE_FRAME_BYTES + delta - len(b'{"ok":true,"text":""}'))
     server = await _run_server(socket_path, encode_response(SuccessResponse(text)), received)
     try:
         response = await send_request(socket_path, SearchRequest(keywords=("hello",)))
@@ -142,17 +144,21 @@ async def test_socket_client_explicit_timeout_closes_writer(
         b'{"ok":false,"error":"unknown","message":"x"}\n',
     ],
 )
-async def test_socket_client_rejects_malformed_response(tmp_path: Path, response: bytes) -> None:
+@pytest.mark.parametrize("business", [SearchRequest(keywords=("hello",)), URLFetchRequest("url")])
+async def test_socket_client_rejects_malformed_response(
+    tmp_path: Path, response: bytes, business: Request
+) -> None:
     socket_path = tmp_path / "daemon.sock"
     received: list[bytes] = []
     server = await _run_server(socket_path, response, received)
     try:
         with pytest.raises(ProtocolFailure) as caught:
-            await send_request(socket_path, SearchRequest(keywords=("hello",)))
+            await send_request(socket_path, business)
     finally:
         server.close()
         await server.wait_closed()
 
+    assert received == [encode_request(business)]
     assert caught.value.code is ErrorCode.PROTOCOL_ERROR
 
 
@@ -175,13 +181,13 @@ async def test_socket_client_defaults_to_unbounded_wait_and_honors_override(
     from collections.abc import Awaitable
 
     requests: dict[str, Request] = {
-        "agent": SearchRequest(question="q", providers={"main": (SearchEntry(interface="web"),)}),
-        "llm": SearchRequest(question="q", providers={"main": (SearchEntry(interface="web"),)}),
+        "agent": SearchRequest(question="q", providers={"main": (SearchEntry(instance="deep"),)}),
+        "llm": SearchRequest(question="q", providers={"main": (SearchEntry(instance="deep"),)}),
         "keyword": SearchRequest(
-            keywords=("q",), providers={"main": (SearchEntry(interface="web"),)}
+            keywords=("q",), providers={"main": (SearchEntry(instance="fast"),)}
         ),
         "paper": SearchRequest(
-            keywords=("q",), providers={"main": (SearchEntry(interface="academic"),)}
+            keywords=("q",), providers={"main": (SearchEntry(instance="papers"),)}
         ),
         "fetch": URLFetchRequest("https://example.test"),
         "shutdown": ShutdownRequest(),

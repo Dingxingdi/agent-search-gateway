@@ -125,7 +125,7 @@ async def _check_daemon_commands(
     import httpx
 
     from agent_search_gateway.config import resolve_config
-    from agent_search_gateway.daemon import ForegroundDaemon
+    from agent_search_gateway.daemon.server import ForegroundDaemon
     from agent_search_gateway.providers.defaults import build_default_registry
     from agent_search_gateway.runtime import Runtime
     from agent_search_gateway.storage.paths import RuntimePaths

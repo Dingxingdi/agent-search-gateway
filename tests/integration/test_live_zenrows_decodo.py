@@ -23,7 +23,7 @@ from agent_search_gateway import cli
 from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.contracts.results import StageDecision
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.providers.http import _parse_retry_after
 from agent_search_gateway.providers.native.json_projection import (

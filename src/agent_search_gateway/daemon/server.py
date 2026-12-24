@@ -12,12 +12,12 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Protocol
 
-from .concurrency import join_cleanup
-from .config import load_toml, resolve_config
-from .contracts.options import OptionsMap
-from .contracts.results import ErrorResponse, Response, SuccessResponse
-from .errors import ConfigFailure, ErrorCode, GatewayError
-from .models import (
+from ..concurrency import join_cleanup
+from ..config import load_toml, resolve_config
+from ..contracts.options import OptionsMap
+from ..contracts.results import ErrorResponse, Response, SuccessResponse
+from ..errors import ConfigFailure, ErrorCode, GatewayError
+from ..models import (
     ProviderInventory,
     Request,
     SearchRequest,
@@ -25,22 +25,23 @@ from .models import (
     StatusRequest,
     URLFetchRequest,
 )
-from .observability import DebugLoggingSession, elapsed_ms, log_event
-from .observability.request_ids import (
+from ..observability import DebugLoggingSession, elapsed_ms, log_event
+from ..observability.request_ids import (
     RequestIdFactory,
     RequestIdRegistry,
     bind_request_id,
     generate_request_id,
 )
-from .protocol import NDJSONDecoder, encode_response, encode_status_response
-from .providers.academic.defaults import (
+from ..protocol import NDJSONDecoder
+from ..providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
-from .providers.defaults import build_default_registry
-from .runtime import OptionPrivacy, Runtime
+from ..providers.defaults import build_default_registry
+from ..runtime import OptionPrivacy, Runtime
+from ..storage.paths import RuntimePaths
+from .protocol import encode_response, encode_status_response
 from .socket_probe import SocketState, probe_unix_socket
-from .storage.paths import RuntimePaths
 
 _SHUTDOWN_GRACE_SECONDS = 10.0
 _SOCKET_PROBE_TIMEOUT_SECONDS = 2.0

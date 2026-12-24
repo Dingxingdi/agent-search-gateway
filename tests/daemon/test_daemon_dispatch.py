@@ -10,7 +10,12 @@ from _pytest.logging import LogCaptureFixture
 
 from agent_search_gateway.contracts.options import OptionsMap
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.protocol import (
+    _MAX_RESPONSE_FRAME_BYTES,
+    encode_response,
+    parse_response_frame,
+)
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import (
     ProviderInventory,
@@ -20,13 +25,7 @@ from agent_search_gateway.models import (
     URLFetchRequest,
 )
 from agent_search_gateway.observability.request_ids import current_request_id
-from agent_search_gateway.protocol import (
-    _MAX_RESPONSE_FRAME_BYTES,
-    encode_request,
-    encode_response,
-    parse_response_frame,
-    send_request,
-)
+from agent_search_gateway.protocol import encode_request, send_request
 from agent_search_gateway.runtime import OptionPrivacy
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
@@ -541,7 +540,7 @@ async def test_daemon_socket_probe_timeout_preserves_existing_socket(
         raise AssertionError("unreachable")
 
     monkeypatch.setattr(asyncio, "open_unix_connection", blocked_probe)
-    monkeypatch.setattr("agent_search_gateway.daemon._SOCKET_PROBE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr("agent_search_gateway.daemon.server._SOCKET_PROBE_TIMEOUT_SECONDS", 0.01)
     runtime = _FakeRuntime()
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
 

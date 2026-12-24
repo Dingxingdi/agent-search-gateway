@@ -12,12 +12,12 @@ from typing import TypeAlias
 
 from ..contracts.options import validate_options_map
 from ..contracts.results import ErrorResponse, Response, SuccessResponse
+from ..daemon.socket_probe import SocketState
 from ..errors import DaemonUnavailable, ErrorCode, GatewayError, InputFailure
 from ..models import Request, SearchRequest, URLFetchRequest
 from ..observability.request_ids import result_filename
 from ..protocol import send_request
 from ..search_request import parse_search_request
-from ..socket_probe import SocketState
 from ..status import read_status
 from ..storage.paths import RuntimePaths
 from ..url_normalization import normalize_url

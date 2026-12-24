@@ -14,7 +14,7 @@ import pytest
 
 from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest, ShutdownRequest, URLFetchRequest
 from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter, SecretRedactor

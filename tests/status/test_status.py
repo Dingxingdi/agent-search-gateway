@@ -16,11 +16,11 @@ from agent_search_gateway.contracts.inventory import (
     encode_inventory,
     parse_inventory,
 )
+from agent_search_gateway.daemon.socket_probe import SocketProbeResult, SocketState
 from agent_search_gateway.models import ProviderInventory
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.runtime.inventory import public_inventory
-from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
 from agent_search_gateway.status import StatusObservation, run_status
 from tests.support.http import recording_response_transport
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML

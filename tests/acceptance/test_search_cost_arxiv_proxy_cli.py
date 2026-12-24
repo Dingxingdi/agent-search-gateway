@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.fetch import workflow as fetch
 from agent_search_gateway.llm.stages import cheap_check
 from agent_search_gateway.models import SearchEntry, SearchRequest

@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
-from agent_search_gateway.socket_probe import SocketState, probe_unix_socket
+from agent_search_gateway.daemon.socket_probe import SocketState, probe_unix_socket
 
 
 async def test_socket_probe_disappearing_socket_is_missing() -> None:

@@ -12,7 +12,7 @@ from typing import Any, Never, Protocol, TextIO
 from . import __version__
 from .contracts.options import OptionError, strict_json_loads, validate_options_map
 from .contracts.results import ErrorResponse, Response, SuccessResponse
-from .daemon import ForegroundDaemon
+from .daemon.server import ForegroundDaemon
 from .doctor import DoctorReport, render_doctor, run_doctor
 from .errors import DaemonUnavailable, ErrorCode, GatewayError, InputFailure
 from .models import Request, ShutdownRequest, URLFetchRequest

@@ -7,7 +7,7 @@ import pytest
 
 from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.resolve import resolve_config
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor
 from agent_search_gateway.doctor import checks as doctor
 from agent_search_gateway.doctor import run_doctor as run_cli_doctor
@@ -39,7 +39,7 @@ async def test_doctor_and_start_reject_each_legacy_root_without_rewriting(
     before = paths.config_file.read_bytes()
     environ = {environment_name(): "private-marker"}
     build = AsyncMock(side_effect=AssertionError("unexpected runtime construction"))
-    monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
 
     launch = AsyncMock(side_effect=AssertionError("unexpected subprocess"))
     monkeypatch.setattr("asyncio.create_subprocess_exec", launch)
@@ -87,7 +87,7 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
     original = paths.config_file.read_bytes()
     environ = {environment_name(): "fixture"}
     build = AsyncMock(side_effect=AssertionError("unexpected runtime construction"))
-    monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
 
     report = await run_cli_doctor(paths, environ=environ)
     assert report.exit_code == 1
@@ -150,7 +150,7 @@ async def test_incomplete_defaults_prevent_startup(
         target.write(settings + "\n")
     original = paths.config_file.read_bytes()
     build = AsyncMock(side_effect=AssertionError("unexpected provider construction"))
-    monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
     environ = {environment_name(): "fixture"}
     daemon = ForegroundDaemon(paths, environ=environ)
     with pytest.raises(ConfigFailure) as caught:

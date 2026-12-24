@@ -23,7 +23,7 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, PaperSearch
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.models import SearchEntry, SearchRequest

@@ -9,11 +9,11 @@ from mcp.shared.exceptions import MCPError
 
 from agent_search_gateway.cli import _request_from_args, build_parser
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.daemon.protocol import encode_response
+from agent_search_gateway.daemon.socket_probe import SocketProbeResult, SocketState
 from agent_search_gateway.errors import DaemonUnavailable, ErrorCode
 from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.models import Request, SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.protocol import encode_response
-from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
 from agent_search_gateway.status import StatusObservation
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.mcp._support import RecordingClient, gateway_client, successful_response, unix_peer

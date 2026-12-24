@@ -1,10 +1,8 @@
 """Read-only Gateway socket status reporting."""
 
-import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -12,19 +10,11 @@ from typing import TextIO
 from .contracts.instances import PUBLIC_INTERFACES, PublicInterface
 from .contracts.options import OptionError, strict_json_loads
 from .contracts.results import SuccessResponse
-from .errors import ErrorCode, ProtocolFailure
-from .models import ProviderInventory, StatusRequest
+from .daemon.socket_probe import SocketProbeResult, SocketState
+from .daemon.status import _query_status
+from .errors import ErrorCode
+from .models import ProviderInventory
 from .observability import normalize_log_reason
-from .protocol import exchange_request, open_daemon_stream
-from .socket_probe import (
-    SOCKET_PROBE_TIMEOUT_SECONDS,
-    SocketProbeResult,
-    SocketState,
-    connect_checked,
-)
-
-_EXCHANGE_TIMEOUT_SECONDS = 2.0
-_CLOSE_TIMEOUT_SECONDS = 0.1
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,29 +49,11 @@ def parse_inventory(text: str) -> ProviderInventory | None:
 
 
 async def read_status(socket_file: Path) -> StatusObservation:
-    """Check liveness and request the inventory on the same connection."""
-    probe, streams = await connect_checked(
-        socket_file, timeout_seconds=SOCKET_PROBE_TIMEOUT_SECONDS, connector=open_daemon_stream
-    )
-    if streams is None:
-        return StatusObservation(probe, None)
-    reader, writer = streams
-    try:
-        async with asyncio.timeout(_EXCHANGE_TIMEOUT_SECONDS):
-            response = await exchange_request(
-                reader, writer, StatusRequest(), response_timeout_seconds=None
-            )
-    except (OSError, ProtocolFailure):
-        return StatusObservation(probe, None)
-    else:
-        if isinstance(response, SuccessResponse):
-            return StatusObservation(probe, parse_inventory(response.text))
-        return StatusObservation(probe, None, response.error is ErrorCode.DAEMON_SHUTTING_DOWN)
-    finally:
-        with suppress(Exception):
-            writer.close()
-            async with asyncio.timeout(_CLOSE_TIMEOUT_SECONDS):
-                await writer.wait_closed()
+    probe, response = await _query_status(socket_file)
+    if isinstance(response, SuccessResponse):
+        return StatusObservation(probe, parse_inventory(response.text))
+    shutting_down = response is not None and response.error is ErrorCode.DAEMON_SHUTTING_DOWN
+    return StatusObservation(probe, None, shutting_down)
 
 
 def _format_live_status(providers: ProviderInventory | None) -> str:

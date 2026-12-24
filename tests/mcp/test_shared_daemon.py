@@ -30,7 +30,8 @@ from agent_search_gateway.contracts.execution import (
 from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
 from agent_search_gateway.credentials.pool import CredentialPool, CredentialReservation
 from agent_search_gateway.credentials.rate_limit import RateGate, make_rate_gate
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.protocol import parse_response_frame
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
     ErrorCode,
@@ -42,7 +43,7 @@ from agent_search_gateway.mcp.server import create_http_app, create_server
 from agent_search_gateway.models import Request, SearchEntry, SearchRequest
 from agent_search_gateway.observability.request_ids import current_request_id
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.protocol import parse_response_frame, send_request
+from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.runtime import Runtime

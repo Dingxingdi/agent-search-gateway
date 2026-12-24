@@ -25,13 +25,14 @@ from agent_search_gateway.contracts.results import (
     URLFetchCandidate,
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.protocol import parse_response_frame
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.models import SearchEntry, SearchRequest, ShutdownRequest, URLFetchRequest
 from agent_search_gateway.observability import SecretValue, configure_debug_logging
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.protocol import parse_response_frame, send_request
+from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.defaults import (
     BrightDataAdapter,
     DoubaoAdapter,

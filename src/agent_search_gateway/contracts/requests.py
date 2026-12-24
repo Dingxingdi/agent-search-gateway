@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import TypeAlias
 
 from ..errors import ErrorCode, InputFailure
 from .options import NativeOptions, OptionError, validate_native, validate_request_override
@@ -207,3 +208,16 @@ def fetch_request_fields(request: URLFetchRequest) -> dict[str, object]:
             options[provider] = row
         fields["options"] = options
     return fields
+
+
+@dataclass(frozen=True, slots=True)
+class ShutdownRequest:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class StatusRequest:
+    pass
+
+
+Request: TypeAlias = SearchRequest | URLFetchRequest | ShutdownRequest | StatusRequest

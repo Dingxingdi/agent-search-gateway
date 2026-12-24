@@ -15,7 +15,7 @@ from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.observability import DiagnosticText, SecretValue

@@ -967,7 +967,8 @@ async def test_status_does_not_load_configuration_or_runtime(
     config_kind: str,
     environ_kind: str,
 ) -> None:
-    from agent_search_gateway import cli, config, daemon, doctor
+    from agent_search_gateway import cli, config, doctor
+    from agent_search_gateway.daemon import server as daemon
     from agent_search_gateway.runtime import Runtime
 
     paths = RuntimePaths.from_home(tmp_path)
@@ -1060,7 +1061,7 @@ async def test_status_internal_failure_is_concise(tmp_path: Path) -> None:
 
 
 async def test_status_unsupported_probe_state_is_an_internal_failure(tmp_path: Path) -> None:
-    from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
+    from agent_search_gateway.daemon.socket_probe import SocketProbeResult, SocketState
     from agent_search_gateway.status import StatusObservation, run_status
 
     paths = RuntimePaths.from_home(tmp_path)

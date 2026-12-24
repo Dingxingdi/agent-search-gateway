@@ -14,7 +14,7 @@ import pytest
 
 from agent_search_gateway.config import load_toml
 from agent_search_gateway.contracts.results import ErrorResponse
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
 from agent_search_gateway.input_limits import TRUNCATION_MARKER
 from agent_search_gateway.llm.prompts import (

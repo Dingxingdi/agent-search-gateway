@@ -8,7 +8,8 @@ import pytest
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.contracts.options import OptionsMap
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.protocol import parse_response_frame
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.models import (
     ProviderInventory,
@@ -17,7 +18,7 @@ from agent_search_gateway.models import (
     ShutdownRequest,
     StatusRequest,
 )
-from agent_search_gateway.protocol import encode_request, parse_response_frame, send_request
+from agent_search_gateway.protocol import encode_request, send_request
 from agent_search_gateway.runtime import OptionPrivacy
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.runtime.conftest import configured_capacity

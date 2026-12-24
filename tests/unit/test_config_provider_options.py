@@ -17,7 +17,7 @@ from agent_search_gateway.contracts.options import (
     prepare_options,
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.academic.defaults import (

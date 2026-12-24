@@ -3,7 +3,7 @@ from pathlib import Path
 
 from agent_search_gateway.contracts.options import OptionsMap
 from agent_search_gateway.contracts.results import SuccessResponse
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.models import (
     ProviderInventory,
     SearchRequest,
