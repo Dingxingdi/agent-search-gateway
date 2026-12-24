@@ -5,17 +5,16 @@ import logging
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 
 from ..concurrency import join_cleanup
 from ..contracts.execution import FetchReservation, ReservableFetchProvider
 from ..contracts.instances import InstanceKey
 from ..contracts.options import PreparedOptions
-from ..contracts.results import URLFetchCandidate
+from ..contracts.results import StageDecision, URLFetchCandidate
 from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure
 from ..llm.stages import LLMStages, cheap_check
-from ..models import FetchOutcome
 from ..observability.context import fetch_stage_context
 from ..observability.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 from ..observability.logging import elapsed_ms, log_event, seconds_to_ms
@@ -29,12 +28,39 @@ if TYPE_CHECKING:
 KeyT = TypeVar("KeyT", InstanceKey, str)
 
 
+@dataclass(frozen=True, slots=True)
+class FetchOutcome:
+    kind: Literal["accepted", "semantic_failure", "execution_failure"]
+    candidate: URLFetchCandidate | None = None
+    failures: tuple[ExecutionFailure, ...] = ()
+
+
 @dataclass(eq=False, slots=True)
 class FetchCandidate(Generic[KeyT]):
     key: KeyT
     provider: ReservableFetchProvider
     options: PreparedOptions | None
     budget: SelectionBudget
+
+
+async def judge_candidate(stages: LLMStages, candidate: str, *, cached: bool) -> StageDecision:
+    try:
+        return await stages.judge(candidate)
+    except ExecutionFailure as exc:
+        if cached:
+            raise ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "Judge LLM stage failed") from exc
+        raise ExecutionFailure(
+            exc.code,
+            exc.message,
+            reason=exc.reason or "judge_execution_failed",
+            diagnostics=diagnostic_fields_from_failure(exc),
+        ) from exc
+    except Exception:
+        # Raise outside the handler so a private exception cannot become the context.
+        pass
+    raise ExecutionFailure(
+        ErrorCode.LLM_STAGE_FAILED, "Judge LLM stage failed", reason="judge_execution_failed"
+    )
 
 
 class SourceSelection(Generic[KeyT]):
@@ -259,8 +285,8 @@ class SourceSelection(Generic[KeyT]):
             raise
 
         try:
-            decision = await self._stages.judge(validation_candidate)
-        except asyncio.CancelledError as exc:
+            decision = await judge_candidate(self._stages, validation_candidate, cached=False)
+        except (asyncio.CancelledError, ExecutionFailure) as exc:
             self._log_provider_failed(
                 provider.name,
                 url,
@@ -270,37 +296,6 @@ class SourceSelection(Generic[KeyT]):
                 dependency="fetch_llm.judge",
             )
             raise
-        except ExecutionFailure as exc:
-            failure = ExecutionFailure(
-                exc.code,
-                exc.message,
-                reason=exc.reason or "judge_execution_failed",
-                diagnostics=diagnostic_fields_from_failure(exc),
-            )
-            self._log_provider_failed(
-                provider.name,
-                url,
-                started,
-                failure,
-                failed_stage="judge",
-                dependency="fetch_llm.judge",
-            )
-            raise failure from exc
-        except Exception as exc:
-            failure = ExecutionFailure(
-                ErrorCode.LLM_STAGE_FAILED,
-                "Judge LLM stage failed",
-                reason="judge_execution_failed",
-            )
-            self._log_provider_failed(
-                provider.name,
-                url,
-                started,
-                failure,
-                failed_stage="judge",
-                dependency="fetch_llm.judge",
-            )
-            raise failure from exc
 
         if not decision.ok:
             self._log_body_rejected(provider.name, url, "judge_rejected")

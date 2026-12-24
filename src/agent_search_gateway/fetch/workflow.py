@@ -11,11 +11,11 @@ from ..contracts.options import PreparedOptions
 from ..contracts.requests import URLFetchRequest
 from ..errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from ..llm.stages import LLMStages, cheap_check
-from ..models import FetchOutcome
 from ..observability import elapsed_ms, log_event, target_url_for_log
 from ..storage.url_store import URLRecord, URLStatus, URLStore
 from ..url_normalization import NormalizedURL, normalize_url
 from .options import FetchPreflight
+from .sources import FetchOutcome, judge_candidate
 
 if TYPE_CHECKING:
     from ..runtime.bindings import BoundInstance
@@ -132,12 +132,7 @@ class ContentWorkflow:
         candidate = snapshot.content or snapshot.raw_content
         reason = "cheap_check"
         if cheap_check(candidate):
-            try:
-                decision = await self._stages.judge(candidate)
-            except ExecutionFailure as exc:
-                raise ExecutionFailure(
-                    ErrorCode.LLM_STAGE_FAILED, "Judge LLM stage failed"
-                ) from exc
+            decision = await judge_candidate(self._stages, candidate, cached=True)
             if decision.ok:
                 return self._store.accept_candidate(
                     snapshot.url, raw_content=snapshot.raw_content, content=snapshot.content

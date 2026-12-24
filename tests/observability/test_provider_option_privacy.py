@@ -283,7 +283,7 @@ async def test_private_stage_only_fault_is_safe_over_socket_without_fallback(
         finally:
             await daemon.stop_for_test()
             await task
-        assert response == ErrorResponse(ErrorCode.PROTOCOL_ERROR, "Internal daemon error")
+        assert response == ErrorResponse(ErrorCode.LLM_STAGE_FAILED, "Judge LLM stage failed")
         assert runtime.store.get(target) is before
         assert not list(paths.results_dir.iterdir())
         _assert_clean(repr(runtime.option_privacy))

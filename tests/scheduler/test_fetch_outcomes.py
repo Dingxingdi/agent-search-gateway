@@ -1,12 +1,20 @@
 import asyncio
 import logging
+import tomllib
 from collections.abc import Mapping, Sequence
+from unittest.mock import create_autospec
 
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, NativeAdapters
+from agent_search_gateway.contracts.execution import (
+    ChatMessage,
+    LLMClient,
+    LLMInvocation,
+    NativeAdapters,
+)
 from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
+from agent_search_gateway.contracts.requests import URLFetchRequest
 from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import (
@@ -15,15 +23,21 @@ from agent_search_gateway.credentials.rate_limit import (
     SelectionBudget,
     consume_initial_rate_budget,
 )
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
+from agent_search_gateway.fetch import sources
+from agent_search_gateway.fetch.workflow import FetchWorkflow
+from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import DiagnosticText
 from agent_search_gateway.observability.request_ids import bind_request_id
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
+from agent_search_gateway.runtime.bindings import BoundInstance
 from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
-from tests.support.llm_stages import make_llm_stages
+from tests.support.instance_config import PROCESSOR_TOML, declare
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm, same_model_scheduler
 from tests.support.logging import structured_test_logger
 
 
@@ -752,3 +766,175 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
         await next_reservation.release()
         assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
         assert first.options_calls[-1] == PreparedOptions({"nested": {"bound": 1}}, private=True)
+
+
+class _InstanceFlow:
+    """Three readers sharing one provider, with a separate two-instance Judge pool."""
+
+    def __init__(self) -> None:
+        self.store = URLStore()
+        self.url = normalize_url("https://example.org/article")
+        reader = create_autospec(LLMClient, instance=True)
+        reader.name = "reader"
+        self.read = reader.complete_text
+        judge = create_autospec(LLMClient, instance=True)
+        judge.name = "local"
+        self.decide = judge.complete_json
+
+        provider = tomllib.loads(PROCESSOR_TOML)["providers"]["local"]
+        provider["instances"] = [
+            {"name": name, "interface": "fetch", "model": name, "enabled": True}
+            for name in ("A", "B", "C")
+        ]
+        client = pooled_test_llm(reader)
+        view = {
+            item.key: BoundInstance(item, client, "openai", "responses")
+            for item in declare({"providers": {"reader": provider}})[0].instances
+        }
+        router = same_model_scheduler(pooled_test_llm(judge), "judge", "fill_first")
+        stages = LLMStages({}, fetch_scheduler=router)
+        self.workflow = FetchWorkflow(
+            store=self.store,
+            scheduler=sources.FetchScheduler(view, stages),
+            stages=stages,
+            fetch_view=view,
+        )
+
+    @property
+    def models(self) -> list[str]:
+        return [call.args[0].model for call in self.read.await_args_list]
+
+    async def fetch(self) -> str:
+        return await self.workflow.url_fetch(URLFetchRequest(str(self.url)))
+
+
+def test_fetch_outcome_belongs_to_source_selection() -> None:
+    assert sources.FetchOutcome.__module__ == sources.__name__
+
+
+async def test_second_instance_judge_protocol_error_stops_after_prior_rejection() -> None:
+    flow = _InstanceFlow()
+    store, url = flow.store, flow.url
+    flow.read.side_effect = ["## Unavailable", "## Content\nsecond", "## Content\nnew"]
+    flow.decide.side_effect = [
+        {"ok": "invalid"},
+        ExecutionFailure(
+            ErrorCode.PROTOCOL_ERROR,
+            "Invalid judge reply",
+            reason="upstream_protocol_error",
+            diagnostics={"http_status": 502, "stage": "PRIVATE"},
+        ),
+        {"ok": True},
+        {"ok": True},
+    ]
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await flow.fetch()
+    failure = caught.value
+    assert (failure.code, failure.message, failure.reason) == (
+        ErrorCode.PROTOCOL_ERROR,
+        "Invalid judge reply",
+        "upstream_protocol_error",
+    )
+    assert failure.diagnostics == {"http_status": 502}
+    assert store.get(url) == URLRecord(url)
+    assert flow.models == ["A", "B"]
+    attempts = flow.decide.await_args_list
+    assert [call.args[0].extra_body["temperature"] for call in attempts] == [0.1, 0.8]
+    assert all(call.args[1][-1]["content"].endswith("second") for call in attempts)
+
+    assert await flow.fetch() == "new"
+    assert flow.models == ["A", "B", "A"]
+    assert store.get(url) == URLRecord(url, "new", "new", status=URLStatus.READY)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+async def test_unexpected_judge_error_discards_private_exception_and_resumes(cached: bool) -> None:
+    flow = _InstanceFlow()
+    store, url = flow.store, flow.url
+    flow.read.side_effect = (
+        ["## Content\nnew"]
+        if cached
+        else ["## Unavailable", "## Content\nsecond", "## Content\nnew"]
+    )
+    responses: list[object] = [ValueError("PRIVATE_JUDGE_DATA")]
+    if cached:
+        await store.admit_candidate(url, "known", raw_content="original", content="cached")
+        responses.append({"ok": False})
+    flow.decide.side_effect = [*responses, {"ok": True}, {"ok": True}]
+
+    with pytest.raises(ExecutionFailure) as caught:
+        await flow.fetch()
+    failure = caught.value
+    assert (failure.code, failure.message) == (ErrorCode.LLM_STAGE_FAILED, "Judge LLM stage failed")
+    assert failure.__cause__ is failure.__context__ is None
+    assert failure.diagnostics == {}
+    expected = (
+        URLRecord(url, "original", "cached", "known", URLStatus.NEED_JUDGE)
+        if cached
+        else URLRecord(url)
+    )
+    assert store.get(url) == expected
+    initial = [] if cached else ["A", "B"]
+    assert flow.models == initial
+    flow.decide.assert_awaited_once()
+
+    assert await flow.fetch() == "new"
+    assert flow.models == [*initial, "A"]
+    if cached:
+        attempts = flow.decide.await_args_list
+        assert len(attempts) == 4
+        assert all(call.args[1][-1]["content"].endswith("cached") for call in attempts[:2])
+        assert attempts[2].args[1][-1]["content"].endswith("new")
+    assert store.get(url) == URLRecord(url, "new", "new", expected.abstract, URLStatus.READY)
+
+
+@pytest.mark.parametrize("rejection", [0, 2, None])
+async def test_instance_exhaustion_counts_only_explicit_rejection(rejection: int | None) -> None:
+    flow = _InstanceFlow()
+    store, url = flow.store, flow.url
+    timeout = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "timeout", reason="request_timeout")
+    marker = "## Unavailable" if rejection is not None else "## Unavailable\nexplanation"
+    replies = [marker, "## Content\n ", timeout]
+    if rejection == 2:
+        replies.reverse()
+    flow.read.side_effect = [*replies, "## Content\nnew"]
+    flow.decide.side_effect = [{"ok": True}, {"ok": True}]
+
+    if rejection is None:
+        with pytest.raises(ExecutionFailure) as caught:
+            await flow.fetch()
+        assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        assert store.get(url) == URLRecord(url)
+    else:
+        assert await flow.fetch() == UNAVAILABLE_MESSAGE
+        assert store.get(url) == URLRecord(url, status=URLStatus.UNAVAILABLE)
+    flow.decide.assert_not_awaited()
+    assert flow.models == ["A", "B", "C"]
+
+    if rejection is None:
+        assert await flow.fetch() == "new"
+        assert store.get(url) == URLRecord(url, "new", "new", status=URLStatus.READY)
+        assert flow.models == ["A", "B", "C", "A"]
+        assert flow.decide.await_count == 2
+    else:
+        assert await flow.fetch() == UNAVAILABLE_MESSAGE
+        assert flow.read.await_count == 3
+        flow.decide.assert_not_awaited()
+
+
+async def test_cancelled_judge_overrides_earlier_rejection() -> None:
+    flow = _InstanceFlow()
+    store, url = flow.store, flow.url
+    flow.read.side_effect = ["## Unavailable", "## Content\nsecond", "## Content\nnew"]
+    flow.decide.side_effect = [asyncio.CancelledError(), {"ok": True}, {"ok": True}]
+
+    with pytest.raises(asyncio.CancelledError):
+        await flow.fetch()
+    assert store.get(url) == URLRecord(url)
+    assert flow.models == ["A", "B"]
+    flow.decide.assert_awaited_once()
+
+    assert await flow.fetch() == "new"
+    assert flow.models == ["A", "B", "A"]
+    assert store.get(url) == URLRecord(url, "new", "new", status=URLStatus.READY)

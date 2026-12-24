@@ -24,10 +24,10 @@ from agent_search_gateway.errors import (
     ExecutionFailure,
     InputFailure,
 )
+from agent_search_gateway.fetch.sources import FetchOutcome
 from agent_search_gateway.fetch.sources import FetchScheduler as InstanceFetchScheduler
 from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import FetchOutcome
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.bindings import build_bindings

@@ -4,14 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 from .contracts.instances import PublicInterface
 from .contracts.options import NativeOptions, OptionsMap
-from .errors import ExecutionFailure
-
-if TYPE_CHECKING:
-    from .contracts.results import URLFetchCandidate
 
 ProviderInventory: TypeAlias = tuple[tuple[str, tuple[PublicInterface, ...]], ...]
 
@@ -49,10 +45,3 @@ class StatusRequest:
 
 
 Request: TypeAlias = SearchRequest | URLFetchRequest | ShutdownRequest | StatusRequest
-
-
-@dataclass(frozen=True, slots=True)
-class FetchOutcome:
-    kind: Literal["accepted", "semantic_failure", "execution_failure"]
-    candidate: URLFetchCandidate | None = None
-    failures: tuple[ExecutionFailure, ...] = ()

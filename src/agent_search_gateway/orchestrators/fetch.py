@@ -6,9 +6,9 @@ from collections.abc import Callable
 
 from ..contracts.options import OptionError, OptionsMap
 from ..errors import ErrorCode, ExecutionFailure, InputFailure
+from ..fetch.sources import FetchOutcome
 from ..fetch.workflow import ContentWorkflow, normalize_focus
 from ..llm.stages import LLMStages
-from ..models import FetchOutcome
 from ..scheduler.fetch import FetchScheduler
 from ..storage.url_store import URLStore
 from ..url_normalization import normalize_url

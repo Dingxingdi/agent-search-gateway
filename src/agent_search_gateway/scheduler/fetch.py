@@ -6,9 +6,8 @@ from collections.abc import Callable, Mapping, Sequence
 
 from ..contracts.execution import ReservableFetchProvider
 from ..contracts.options import OptionsMap, PreparedOptions, prepare_selected_options
-from ..fetch.sources import SourceSelection
+from ..fetch.sources import FetchOutcome, SourceSelection
 from ..llm.stages import LLMStages
-from ..models import FetchOutcome
 from ..observability.context import fetch_stage_context
 from ..url_normalization import NormalizedURL
 

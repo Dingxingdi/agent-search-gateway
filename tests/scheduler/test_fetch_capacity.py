@@ -35,8 +35,8 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.fetch import sources
 from agent_search_gateway.fetch.options import FetchPreflight
+from agent_search_gateway.fetch.sources import FetchOutcome
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import FetchOutcome
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
