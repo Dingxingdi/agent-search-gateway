@@ -10,7 +10,18 @@ from agent_search_gateway.providers.academic.registry import (
     OAResolverRegistry,
     Requirement,
 )
+from tests.support.instance_config import native
 from tests.support.native_config import resolve_with_postprocessor
+
+
+def test_native_declaration_alpha_requires_difficulty_only_for_active_discovery() -> None:
+    assert native("alphaxiv", "lookup_paper", enabled=True).active
+    assert not native("alphaxiv", "discover_papers").active
+    with pytest.raises(ConfigFailure, match=r"discover_papers\[0\]\.extra_body\.difficulty"):
+        native("alphaxiv", "discover_papers", enabled=True)
+    with pytest.raises(ConfigFailure):
+        native("alphaxiv", "discover_papers", extra_body={"difficulty": 0})
+    assert native("alphaxiv", "discover_papers", enabled=True, extra_body={"difficulty": 3}).active
 
 
 def _factory(**_kwargs: object) -> object:

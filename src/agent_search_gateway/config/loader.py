@@ -5,10 +5,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from .credentials.retry import RetryPolicy
-from .provider_config import AgentProviderConfig as AgentProviderConfig
-from .provider_config import FetchLLMStage as FetchLLMStage
-from .provider_config import (
+from ..credentials.retry import RetryPolicy
+from ..provider_config import AgentProviderConfig as AgentProviderConfig
+from ..provider_config import FetchLLMStage as FetchLLMStage
+from ..provider_config import (
     ProviderSet,
     _config_error,
     _positive_float,
@@ -16,15 +16,15 @@ from .provider_config import (
     _require_mapping,
     resolve_providers,
 )
-from .provider_config import ResolvedCredential as ResolvedCredential
-from .provider_config import ResolvedLLMInvocationPool as ResolvedLLMInvocationPool
-from .providers.academic.defaults import (
+from ..provider_config import ResolvedCredential as ResolvedCredential
+from ..provider_config import ResolvedLLMInvocationPool as ResolvedLLMInvocationPool
+from ..providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
-from .providers.academic.registry import AcademicProviderRegistry, OAResolverRegistry
-from .providers.llm.options import native_llm_option_error as native_llm_option_error
-from .providers.registry import ProviderRegistry
+from ..providers.academic.registry import AcademicProviderRegistry, OAResolverRegistry
+from ..providers.llm.options import native_llm_option_error as native_llm_option_error
+from ..providers.registry import ProviderRegistry
 
 _LEGACY_ROOTS = {
     "web_providers": "providers.<name>.web, providers.<name>.fetch and fetch.order",

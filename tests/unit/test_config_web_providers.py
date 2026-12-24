@@ -9,7 +9,39 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from tests.support.instance_config import native
 from tests.support.native_config import resolve_with_postprocessor
+
+
+def test_native_declaration_linkup_only_requires_depth_for_enabled_search() -> None:
+    assert not native("linkup", "search").active
+    assert native("linkup", "fetch", enabled=True).active
+    with pytest.raises(ConfigFailure, match=r"search\[0\]\.extra_body\.depth"):
+        native("linkup", "search", enabled=True)
+    assert native("linkup", "search", enabled=True, extra_body={"depth": "deep"}).active
+    with pytest.raises(ConfigFailure):
+        native("linkup", "search", extra_body={"depth": False})
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("enabled", 1),
+        ("name", " "),
+        ("name", 17),
+        ("interface", []),
+        ("interface", "fetch"),
+        ("credentials", []),
+        ("api_key_env", "private_env"),
+        ("model", "private_model"),
+        ("private_unknown", True),
+    ],
+)
+def test_native_declaration_rejects_invalid_disabled_fields(key: str, value: object) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        native("tavily", "search", **{key: value})
+    assert "providers.tavily.search[0]" in str(caught.value)
+    assert "private" not in str(caught.value)
 
 
 def test_enabled_linkup_requires_explicit_search_depth() -> None:

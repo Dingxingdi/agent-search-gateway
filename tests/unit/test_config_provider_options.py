@@ -36,8 +36,39 @@ from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
+from tests.support.instance_config import native
 from tests.support.native_config import resolve_with_postprocessor
 from tests.support.response_decoding import wire_decode_counts
+
+
+def test_native_declaration_owns_each_default_tree() -> None:
+    source = {"settings": {"tags": ["first"]}}
+    (instance,) = native("tavily", "search", extra_body=source).instances
+    source["settings"]["tags"].append("changed")
+    settings = instance.defaults["settings"]
+    assert isinstance(settings, dict)
+    settings["tags"].append("changed")
+    assert instance.defaults == {"settings": {"tags": ["first"]}}
+
+
+@pytest.mark.parametrize(
+    ("provider", "endpoint", "body"),
+    [
+        ("tavily", "search", {"query": "private"}),
+        ("tavily", "search", {"search": {"nested": "private"}}),
+        ("tavily", "search", {"nested": {"api_key_env": "private"}}),
+        ("tavily", "search", []),
+        ("zhihu", "global_search", {"zhihu_search": {}}),
+        ("baiduqianfan", "web_search", {"agentic_search": {}}),
+    ],
+)
+def test_native_declaration_checks_disabled_options(
+    provider: str, endpoint: str, body: object
+) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        native(provider, endpoint, extra_body=body)
+    assert f"providers.{provider}.{endpoint}[0].extra_body" in str(caught.value)
+    assert "private" not in str(caught.value)
 
 
 async def test_migrated_arxiv_sorting_preserves_compiled_query() -> None:

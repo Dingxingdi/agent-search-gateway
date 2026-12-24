@@ -1,6 +1,7 @@
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +15,112 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.academic.registry import AcademicProviderRegistry
 from agent_search_gateway.providers.defaults import build_default_registry
+from tests.support.instance_config import declare
+
+
+@pytest.mark.parametrize("second", [{}, {"interface": "academic"}, {"name": "search"}])
+def test_native_declaration_default_name_collisions(second: dict[str, object]) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {"valyu": {"search": [{}, second]}}})
+    assert "providers.valyu.search[0]" in str(caught.value)
+    assert "providers.valyu.search[1]" in str(caught.value)
+
+
+def test_native_declaration_keeps_exact_names_endpoint_order_and_binding() -> None:
+    from agent_search_gateway.contracts.instances import InstanceKey
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    valyu, tavily = declare(
+        tomllib.loads("""
+        [[providers.valyu.contents]]
+        [[providers.valyu.credentials]]
+        api_key_env = "UNSET"
+        [[providers.valyu.search]]
+        name = "Fast:/a.b"
+        [[providers.valyu.search]]
+        name = "fast:/a.b"
+        interface = "academic"
+        enabled = true
+        [[providers.tavily.extract]]
+        name = "fast:/a.b"
+    """)
+    )
+    assert [i.key for i in valyu.instances] == [
+        InstanceKey("valyu", "contents"),
+        InstanceKey("valyu", "Fast:/a.b"),
+        InstanceKey("valyu", "fast:/a.b"),
+    ]
+    assert [(i.order, i.interface, i.enabled) for i in valyu.instances] == [
+        (0, "fetch", False),
+        (1, "web", False),
+        (2, "academic", True),
+    ]
+    last = valyu.instances[-1]
+    expected = builtin_definitions()["valyu"].endpoints["search"].bindings["academic"]
+    assert last.binding is expected
+    assert last.policy is expected.policy
+    assert last.endpoint == "search"
+    assert last.path == "providers.valyu.search[1]"
+    assert last.model is None
+    assert tavily.instances[0].key == InstanceKey("tavily", "fast:/a.b")
+    assert valyu.active and not tavily.active
+
+
+@pytest.mark.parametrize(
+    ("data", "path", "hint"),
+    [
+        ("[web_providers]", "web_providers", "providers"),
+        ("[providers]\ndefault_max_concurrency=2", "default_max_concurrency", "credentials"),
+        ("[providers.tavily]\napi_key='private_key'", "providers.tavily.api_key", "api_key_env"),
+        ("[providers.tavily]\nsearch.enabled=true", "providers.tavily.search", "array"),
+        ("[providers.tavily]\nweb.enabled=false", "providers.tavily.web", "search"),
+        ("[providers.doubao.fetch]", "providers.doubao.fetch", "[[providers.doubao.fetch]]"),
+        ("[providers.arxiv.academic]", "providers.arxiv.academic", "query"),
+        ("[providers.unpaywall.resolve]", "providers.unpaywall.resolve", "doi"),
+        ("[providers.tavily]\ntype='llm'", "providers.tavily", "reserved"),
+        ("[providers.antigravity]\ntype='llm'", "providers.antigravity", "reserved"),
+        ("[[providers.tavily.private_unknown]]", "providers.tavily", "extract"),
+        ("[providers.tavily]\nsearch=[false]", "providers.tavily.search[0]", "table"),
+        ("[providers.tavily]\napi_url='private_url'", "providers.tavily.api_url", "credentials"),
+        ("[providers.firecrawl]\nsearch_limit=2", "search_limit", "search[].extra_body.limit"),
+    ],
+)
+def test_native_declaration_safe_migration(data: str, path: str, hint: str) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        declare(tomllib.loads(data))
+    message = str(caught.value)
+    assert path in message and hint in message
+    assert "private" not in message
+
+
+def test_native_declaration_duplicate_precedes_activation_requirements() -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {"linkup": {"search": [{"enabled": True}, {}]}}})
+    assert "providers.linkup.search[0]" in str(caught.value)
+    assert "providers.linkup.search[1]" in str(caught.value)
+
+
+def test_native_declaration_uses_only_the_injected_catalog() -> None:
+    from agent_search_gateway.config.declarations import parse_declarations
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    data: dict[str, object] = {"providers": {"tavily": {"search": [{}]}}}
+    with pytest.raises(ConfigFailure):
+        parse_declarations(data, {})
+    tavily = builtin_definitions()["tavily"]
+    search = tavily.endpoints["search"]
+    binding = replace(search.bindings["web"], policy=None)
+    endpoint = replace(search, bindings={"web": binding})
+    catalog = {"tavily": replace(tavily, endpoints={"search": endpoint})}
+    (provider,) = parse_declarations(data, catalog)
+    assert provider.instances[0].binding is binding
+    with pytest.raises(ConfigFailure, match="extra_body"):
+        parse_declarations({"providers": {"tavily": {"search": [{"extra_body": {}}]}}}, catalog)
+
+
+def test_native_declaration_endpoint_array_named_fetch_is_valid() -> None:
+    (doubao,) = declare(tomllib.loads("[[providers.doubao.fetch]]\nenabled = true"))
+    assert doubao.instances[0].interface == "fetch"
 
 
 def _resolve(data: dict[str, object], environ: Mapping[str, str] | None = None) -> ProviderSet:
@@ -44,6 +151,24 @@ def _with_common_pool(name: str, table: Mapping[str, object]) -> dict[str, objec
         },
         "fetch_llm": {"providers": [{"provider": "common", "model": "base"}]},
     }
+
+
+def test_disabled_explicit_name_collides_with_implicit_endpoint_name(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    original = b"""
+        [[providers.tavily.search]]
+        enabled = true
+        [[providers.tavily.extract]]
+        enabled = false
+        name = "search"
+    """
+    config.write_bytes(original)
+    with pytest.raises(ConfigFailure) as caught:
+        declare(tomllib.loads(config.read_text()))
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.tavily.search[0]" in str(caught.value)
+    assert "providers.tavily.extract[0]" in str(caught.value)
+    assert config.read_bytes() == original
 
 
 def test_valyu_defaults_are_owned_by_each_enabled_interface() -> None:

@@ -1,0 +1,14 @@
+"""Small in-memory instance declarations, independent of the user template."""
+
+from collections.abc import Mapping
+
+from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
+from agent_search_gateway.providers.native.registry import builtin_definitions
+
+
+def declare(data: Mapping[str, object]) -> tuple[ProviderDeclaration, ...]:
+    return parse_declarations(data, builtin_definitions())
+
+
+def native(provider: str, endpoint: str, **row: object) -> ProviderDeclaration:
+    return declare({"providers": {provider: {endpoint: [row]}}})[0]
