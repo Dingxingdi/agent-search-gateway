@@ -8,12 +8,18 @@ import pytest
 from mcp import types
 from mcp.shared.exceptions import MCPError
 
+from agent_search_gateway.contracts.requests import (
+    FetchInstanceOverride,
+    FetchOverrides,
+    Request,
+    SearchEntry,
+    SearchRequest,
+    URLFetchRequest,
+)
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.daemon.protocol import encode_response
+from agent_search_gateway.daemon.protocol import decode_request_frame, encode_response
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode
-from agent_search_gateway.models import Request, SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.protocol import decode_request_frame
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _running_daemon
 from tests.mcp._support import (
@@ -230,7 +236,7 @@ async def test_transport_recovery_and_handshake(
             assert len(runtime.fetch_provider.calls) == 1
 
 
-async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) -> None:
+async def test_transport_tool_call_contract(instance_frontend: Frontend, mcp_home: Path) -> None:
     paths = RuntimePaths.from_home(mcp_home)
     paths.socket_file.parent.mkdir(parents=True, exist_ok=True)
     large = '{"abstract":"雪' + "x" * (1024 * 1024) + '"}\r\n'
@@ -239,11 +245,11 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         "keywords": ["GRPO", "DAPO"],
         "question": "Compare the published evidence on GRPO and DAPO",
         "providers": {
-            "tavily": [{"interface": "web", "extra_body": {"max_results": 8}}],
-            "arxiv": [{"interface": "academic"}],
+            "tavily": [{"instance": "deep", "extra_body": {"max_results": 8}}],
+            "arxiv": [{"instance": "papers"}],
             "main": [
-                {"interface": "web", "model": "small"},
-                {"interface": "web", "model": "large"},
+                {"instance": "small"},
+                {"instance": "large"},
             ],
         },
         "include_others": False,
@@ -256,11 +262,11 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
                 ("GRPO", "DAPO"),
                 "Compare the published evidence on GRPO and DAPO",
                 {
-                    "tavily": (SearchEntry(extra_body={"max_results": 8}, interface="web"),),
-                    "arxiv": (SearchEntry(interface="academic"),),
+                    "tavily": (SearchEntry("deep", {"max_results": 8}),),
+                    "arxiv": (SearchEntry(instance="papers"),),
                     "main": (
-                        SearchEntry("small", interface="web"),
-                        SearchEntry("large", interface="web"),
+                        SearchEntry("small"),
+                        SearchEntry("large"),
                     ),
                 },
                 False,
@@ -269,31 +275,43 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         ),
         (
             "search",
-            {"keywords": [" papers "], "providers": {"core": [{"interface": "academic"}]}},
-            SearchRequest(("papers",), providers={"core": (SearchEntry(interface="academic"),)}),
+            {"keywords": [" papers "], "providers": {"core": [{"instance": "papers"}]}},
+            SearchRequest(("papers",), providers={"core": (SearchEntry(instance="papers"),)}),
             "",
         ),
         (
             "search",
             {
                 "question": " p ",
-                "providers": {"llm": [{"interface": "web", "model": "m", "extra_body": {}}]},
+                "providers": {"llm": [{"instance": "m", "extra_body": {}}]},
             },
-            SearchRequest(
-                question="p", providers={"llm": (SearchEntry("m", {}, interface="web"),)}
-            ),
+            SearchRequest(question=" p ", providers={"llm": (SearchEntry("m", {}),)}),
             ' {"abstract":"雪"}\r\n',
         ),
         (
             "search",
-            {"question": " a ", "providers": {"agent": [{"interface": "web", "model": "m2"}]}},
-            SearchRequest(question="a", providers={"agent": (SearchEntry("m2", interface="web"),)}),
+            {"question": " a ", "providers": {"agent": [{"instance": "m2"}]}},
+            SearchRequest(question=" a ", providers={"agent": (SearchEntry("m2"),)}),
             '{"type":"paper"}\n{"type":"web"}\n',
         ),
         (
             "fetch",
-            {"url": "https://example.org/", "focus": " focus "},
-            URLFetchRequest("https://example.org/", "focus"),
+            {
+                "url": "https://example.org/",
+                "focus": " focus ",
+                "options": {
+                    "tavily": {"instances": {"advanced": {"extra_body": {"format": "text"}}}}
+                },
+            },
+            URLFetchRequest(
+                "https://example.org/",
+                "focus",
+                options={
+                    "tavily": FetchOverrides(
+                        instances={"advanced": FetchInstanceOverride({"format": "text"})}
+                    )
+                },
+            ),
             " full text\r\nsecond line\n",
         ),
         (
@@ -306,9 +324,12 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
     async with (
         asyncio.timeout(25),
         socket_peer(paths.socket_file) as connections,
-        frontend("auto") as client,
+        instance_frontend("auto") as client,
     ):
-        _assert_schemas((await client.list_tools()).tools)
+        tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
+        assert set(tools) == {"search", "fetch", "status"}
+        assert "instance" in tools["search"]["properties"]["providers"]["examples"][0]["tavily"][0]
+        assert "instances" in tools["fetch"]["properties"]["options"]["examples"][0]["tavily"]
         assert connections.empty()
         # Bypass the SDK's typed CallToolRequestParams to send malformed wire values.
         for value in (None, False, 0, [], "", "private-marker", ["private-marker"]):
@@ -337,14 +358,27 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
             {"question": "q", "options": ["private-marker"]},
             {"question": "q", "include_others": 1},
             {"question": "q", "providers": None},
+            {"question": "q", "providers": {"P": [{"interface": "web"}]}},
+            {"question": "q", "providers": {"P": [{"model": "private-marker"}]}},
             {"question": "q", "providers": {"P": [{"extra_body": None}]}},
         ):
             with pytest.raises(MCPError) as rejected:
                 await client.call_tool("search", invalid)
             assert rejected.value.code == types.INVALID_PARAMS
-            assert rejected.value.message == "Invalid tool arguments."
+            assert rejected.value.message == (
+                "Invalid tool arguments."
+                " Use status to choose an instance. Model and interface are display fields only."
+            )
             assert rejected.value.data is None
             assert connections.empty()
+        bad_url = await client.call_tool("fetch", {"url": "https://example.test:private-marker/"})
+        assert _text(bad_url, error=True) == "invalid_url: URL must be a valid HTTP or HTTPS URL"
+        with pytest.raises(MCPError) as rejected:
+            await client.call_tool(
+                "fetch", {"url": "https://example.org/", "options": {"P": {"raw": True}}}
+            )
+        assert rejected.value.code == types.INVALID_PARAMS
+        assert connections.empty()
         for name, arguments, expected, text in cases:
             async with asyncio.TaskGroup() as tasks:
                 call = tasks.create_task(client.call_tool(name, arguments))
@@ -366,7 +400,8 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
             (SuccessResponse(str(result)), "Search result unavailable or invalid"),
             (
                 ErrorResponse(ErrorCode.BAD_REQUEST, "private-marker"),
-                "bad_request: Invalid request. Check the supplied selectors and options.",
+                "bad_request: Invalid request. Check the supplied selectors and options."
+                " Use status to choose an instance. Model and interface are display fields only.",
             ),
         ):
             async with asyncio.TaskGroup() as tasks:

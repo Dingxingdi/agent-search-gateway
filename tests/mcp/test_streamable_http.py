@@ -48,7 +48,11 @@ async def test_http_endpoint_discovers_tools_and_calls_without_daemon_probe(
                 with pytest.raises(MCPError) as rejected:
                     await client.call_tool(name, invalid)
                 assert rejected.value.code == types.INVALID_PARAMS
-                assert rejected.value.message == "Invalid tool arguments."
+                assert rejected.value.message == (
+                    "Invalid tool arguments."
+                    " Use status to choose an instance."
+                    " Model and interface are display fields only."
+                )
                 assert rejected.value.data is None and not rpc.calls
             result = await client.call_tool("fetch", {"url": "https://example.test/item"})
             assert not result.is_error

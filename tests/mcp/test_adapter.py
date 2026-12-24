@@ -6,8 +6,15 @@ from typing import cast
 
 import pytest
 
+from agent_search_gateway.contracts.requests import (
+    Request,
+    SearchEntry,
+    SearchRequest,
+    StatusRequest,
+    URLFetchRequest,
+)
 from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
-from agent_search_gateway.daemon.protocol import encode_response
+from agent_search_gateway.daemon.protocol import decode_request_frame, encode_response
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
     DaemonUnavailable,
@@ -16,14 +23,6 @@ from agent_search_gateway.errors import (
     InputFailure,
 )
 from agent_search_gateway.mcp.adapter import AdapterFailure, GatewayAdapter
-from agent_search_gateway.models import (
-    Request,
-    SearchEntry,
-    SearchRequest,
-    StatusRequest,
-    URLFetchRequest,
-)
-from agent_search_gateway.protocol import decode_request_frame
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.mcp._support import RecordingClient, unix_peer
 
@@ -58,27 +57,27 @@ async def assert_request(
     ("fields", "expected"),
     [
         ({"keywords": ["  two words\t"]}, SearchRequest(keywords=("two words",))),
-        ({"question": "  Keep  spacing\n"}, SearchRequest(question="Keep  spacing")),
+        ({"question": "  Keep  spacing\n"}, SearchRequest(question="  Keep  spacing\n")),
         (
             {
                 "keywords": [" a ", " b "],
                 "question": " p ",
                 "providers": {
-                    "AliasMixed": [{"interface": "web"}],
-                    "P": [{"interface": "academic", "extra_body": {}}],
-                    "X": [{"interface": "web"}, {"interface": "web", "model": " Model/Y "}],
-                    "Y": [{"interface": "web", "model": "Model/Z"}],
+                    "AliasMixed": [{"instance": "web"}],
+                    "P": [{"instance": "academic", "extra_body": {}}],
+                    "X": [{"instance": "web"}, {"instance": " Model/Y "}],
+                    "Y": [{"instance": "Model/Z"}],
                 },
                 "include_others": False,
             },
             SearchRequest(
                 ("a", "b"),
-                "p",
+                " p ",
                 {
-                    "AliasMixed": (SearchEntry(interface="web"),),
-                    "P": (SearchEntry(extra_body={}, interface="academic"),),
-                    "X": (SearchEntry(interface="web"), SearchEntry(" Model/Y ", interface="web")),
-                    "Y": (SearchEntry("Model/Z", interface="web"),),
+                    "AliasMixed": (SearchEntry(instance="web"),),
+                    "P": (SearchEntry(extra_body={}, instance="academic"),),
+                    "X": (SearchEntry(instance="web"), SearchEntry(" Model/Y ")),
+                    "Y": (SearchEntry("Model/Z"),),
                 },
                 False,
             ),

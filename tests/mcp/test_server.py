@@ -7,16 +7,23 @@ import pytest
 from mcp import types
 from mcp.shared.exceptions import MCPError
 
-from agent_search_gateway.cli import _request_from_args, build_parser
+from agent_search_gateway.cli.parser import build_parser, request_from_args
+from agent_search_gateway.contracts.requests import (
+    FetchInstanceOverride,
+    FetchOverrides,
+    Request,
+    SearchEntry,
+    SearchRequest,
+    URLFetchRequest,
+)
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.daemon.protocol import encode_response
 from agent_search_gateway.daemon.socket_probe import SocketProbeResult, SocketState
+from agent_search_gateway.daemon.status import StatusObservation
 from agent_search_gateway.errors import DaemonUnavailable, ErrorCode
 from agent_search_gateway.mcp.adapter import GatewayAdapter
-from agent_search_gateway.models import Request, SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.status import StatusObservation
 from agent_search_gateway.storage.paths import RuntimePaths
-from tests.mcp._support import RecordingClient, gateway_client, successful_response, unix_peer
+from tests.mcp._support import RecordingClient, instance_client, successful_response, unix_peer
 
 
 @pytest.fixture
@@ -27,7 +34,7 @@ def paths(tmp_path: Path) -> RuntimePaths:
 async def test_mcp_status_reports_missing_socket_without_starting_daemon(mcp_home: Path) -> None:
     paths = RuntimePaths.from_home(mcp_home)
     rpc = RecordingClient(AssertionError("unexpected business request"))
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         result = await client.call_tool("status", {})
 
     assert not result.is_error and result.structured_content is None
@@ -38,16 +45,66 @@ async def test_mcp_status_reports_missing_socket_without_starting_daemon(mcp_hom
     assert not list(mcp_home.iterdir())
 
 
-async def test_search_entry_schema_describes_interface_selection(paths: RuntimePaths) -> None:
-    async with gateway_client(paths, RecordingClient()) as client:
-        tools = (await client.list_tools()).tools
-    search = next(tool.input_schema for tool in tools if tool.name == "search")
-    entries = search["properties"]["providers"]["additionalProperties"]
-    entry = search["$defs"][entries["items"]["$ref"].split("/")[-1]]
-    assert entry["properties"]["interface"].get("description") == (
-        "Select web or academic for this entry. Leave it out to try both where enabled. "
-        "Check that any overrides apply to every selected interface."
-    )
+async def test_tool_examples_accept_instance_and_reject_retired_fields(paths: RuntimePaths) -> None:
+    rpc = RecordingClient(successful_response(paths, "search", "row"))
+    async with instance_client(paths, rpc) as client:
+        tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
+        assert set(tools) == {"search", "fetch", "status"}
+        providers = tools["search"]["properties"]["providers"]["examples"][0]
+        assert providers == {"tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}]}
+        search = {"question": "Which studies evaluate retrieval?", "providers": providers}
+        assert not (await client.call_tool("search", search)).is_error
+        rpc.response = SuccessResponse("page")
+        options = tools["fetch"]["properties"]["options"]["examples"][0]
+        assert options == {
+            "tavily": {
+                "extra_body": {"format": "markdown"},
+                "instances": {"advanced": {"extra_body": {"format": "text"}}},
+            }
+        }
+        url = "https://example.org/article"
+        assert not (await client.call_tool("fetch", {"url": url, "options": options})).is_error
+        for name, arguments in (
+            ("search", {"question": "q", "providers": {"P": [{"interface": "web"}]}}),
+            ("search", {"question": "q", "providers": {"P": [{"model": "private"}]}}),
+            ("fetch", {"url": url, "options": {"tavily": {"format": "text"}}}),
+        ):
+            with pytest.raises(MCPError) as rejected:
+                await client.call_tool(name, arguments)
+            assert rejected.value.code == types.INVALID_PARAMS
+            assert "status" in rejected.value.message and "instance" in rejected.value.message
+        assert rpc.calls == [
+            (
+                paths.socket_file,
+                SearchRequest(
+                    question="Which studies evaluate retrieval?",
+                    providers={"tavily": (SearchEntry("deep", {"max_results": 5}),)},
+                ),
+            ),
+            (
+                paths.socket_file,
+                URLFetchRequest(
+                    url,
+                    options={
+                        "tavily": FetchOverrides(
+                            {"format": "markdown"},
+                            {"advanced": FetchInstanceOverride({"format": "text"})},
+                        )
+                    },
+                ),
+            ),
+        ]
+
+        rpc.response = ErrorResponse(ErrorCode.BAD_REQUEST, "private")
+        unknown = {"question": "q", "providers": {"P": [{"instance": "private-instance"}]}}
+        result = await client.call_tool("search", unknown)
+        assert result.is_error and "bad_request" in str(result.content)
+        assert "private" not in str(result.content)
+        assert "instance" in str(result.content) and "status" in str(result.content)
+        assert len(rpc.calls) == 3
+        assert rpc.calls[-1][1] == SearchRequest(
+            question="q", providers={"P": (SearchEntry("private-instance"),)}
+        )
 
 
 @pytest.mark.parametrize("state", ["offline", "no-environment", "malformed-config"])
@@ -69,7 +126,7 @@ async def test_mcp_lists_three_tools_with_nonnullable_search_fields(
             side_effect=AssertionError("unexpected status query"),
         ) as reader,
     ):
-        async with gateway_client(paths, rpc) as client:
+        async with instance_client(paths, rpc) as client:
             tools = (await client.list_tools()).tools
 
     for spy in (opened, socket, send, reader):
@@ -86,32 +143,55 @@ async def test_mcp_lists_three_tools_with_nonnullable_search_fields(
         properties = schema["properties"]
         if tool.name == "status":
             assert schema == {"type": "object", "properties": {}, "additionalProperties": False}
-            assert tool.description == (
-                "Check the local gateway and list enabled provider names and interfaces. Takes no "
-                "arguments. Returns JSON text with running and providers. Use web and academic "
-                "for Search selection. The fetch label indicates Fetch support. The list reflects "
-                "the configuration loaded by the daemon. This read-only check makes no upstream "
-                "requests and cannot verify provider health or remaining quota."
-            )
+            for term in (
+                "read-only",
+                "no upstream",
+                "quota",
+                "restart",
+                "endpoint",
+                "model",
+                "instances",
+            ):
+                assert term in description
             continue
         assert "options" in description and "secrets" in description
         if tool.name == "fetch":
             assert "http(s) url directly" in description and "text" in description
             assert "cache" in description
-            assert "native or llm" in description and "provider name" in description
+            assert "native or llm" in properties["options"]["description"].lower()
+            for term in ("earlier candidate", "in-flight", "dependency failure", "unavailable"):
+                assert term in description
             assert schema["required"] == ["url"]
             assert set(properties) == {"url", "focus", "options"}
             assert properties["url"]["type"] == "string"
             assert properties["focus"]["default"] is None
             assert {item["type"] for item in properties["focus"]["anyOf"]} == {"string", "null"}
             assert properties["options"]["type"] == "object"
-            assert properties["options"]["additionalProperties"] is True
+            ref = properties["options"]["additionalProperties"]["$ref"]
+            provider = schema["$defs"][ref.split("/")[-1]]
+            assert provider["additionalProperties"] is False and not provider.get("required")
+            assert set(provider["properties"]) == {"extra_body", "instances"}
+            assert provider["properties"]["extra_body"]["type"] == "object"
+            instances = provider["properties"]["instances"]
+            assert "enum" not in instances and "propertyNames" not in instances
+            instance = schema["$defs"][instances["additionalProperties"]["$ref"].split("/")[-1]]
+            assert instance["additionalProperties"] is False and not instance.get("required")
+            assert set(instance["properties"]) == {"extra_body"}
+            assert instance["properties"]["extra_body"]["type"] == "object"
             continue
 
-        assert (
-            "jsonl" in description and "provider name" in description and "interface" in description
-        )
-        assert "omitting interface" in description and "costs" in description
+        for term in (
+            "jsonl",
+            "empty string",
+            "generated",
+            "instance",
+            "repeated",
+            "retry",
+            "cost",
+            "skips",
+        ):
+            assert term in description
+        assert "unlisted" in properties["include_others"]["description"]
         assert not schema.get("required")
         assert set(properties) == {"keywords", "question", "providers", "include_others"}
         terms = properties["keywords"]
@@ -126,10 +206,23 @@ async def test_mcp_lists_three_tools_with_nonnullable_search_fields(
         entry = schema["$defs"][calls["items"]["$ref"].split("/")[-1]]
         assert entry["type"] == "object" and entry["additionalProperties"] is False
         assert not entry.get("required")
-        assert set(entry["properties"]) == {"model", "extra_body", "interface"}
-        assert entry["properties"]["interface"]["enum"] == ["web", "academic"]
-        assert entry["properties"]["model"]["type"] == "string"
+        assert set(entry["properties"]) == {"instance", "extra_body"}
+        instance = entry["properties"]["instance"]
+        assert instance["type"] == "string" and "enum" not in instance
+        assert "Omit" in instance["description"] and "status" in instance["description"]
         assert entry["properties"]["extra_body"]["type"] == "object"
+
+
+_INVALID_FETCH_ROWS: tuple[object, ...] = (
+    {"extra_body": None},
+    {"extra_body": []},
+    {"instances": []},
+    {"instances": None},
+    {"instances": {"pilot": None}},
+    {"instances": {"pilot": {"extra_body": "private-marker"}}},
+    {"instances": {"pilot": {"model": "private-marker"}}},
+    {"instances": {" ": {}}},
+)
 
 
 _INVALID_CALLS: tuple[object, ...] = (
@@ -142,6 +235,9 @@ _INVALID_CALLS: tuple[object, ...] = (
     [{"interface": None}],
     [{"interface": "fetch"}],
     [{"interface": []}],
+    [{"instance": None}],
+    [{"instance": 1}],
+    [{"instance": " "}],
     [{"model": None}],
     [{"model": " "}],
     [{"model": 1}],
@@ -181,6 +277,10 @@ _INVALID_CALLS: tuple[object, ...] = (
         ("search", {"question": "q", "providers": {"llm:P": [{}]}}),
         *(("search", {"question": "q", "providers": {"P": calls}}) for calls in _INVALID_CALLS),
         ("fetch", {"url": "https://example.org/", "options": {"value": "private-marker"}}),
+        *(
+            ("fetch", {"url": "https://example.org/", "options": {"P": row}})
+            for row in _INVALID_FETCH_ROWS
+        ),
         ("fetch", {"url": "https://example.org/", "options": None}),
         ("fetch", {"url": "https://example.org/", "focus": False}),
         ("fetch", {"url": "https://example.org/", "provider": None}),
@@ -193,7 +293,7 @@ async def test_schema_rejects_invalid_calls_before_rpc(
     paths: RuntimePaths, name: str, arguments: dict[str, object]
 ) -> None:
     rpc = RecordingClient(SuccessResponse("recovered"))
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         with pytest.raises(MCPError) as rejected:
             await client.call_tool(name, arguments)
         assert rpc.calls == []
@@ -204,7 +304,10 @@ async def test_schema_rejects_invalid_calls_before_rpc(
     assert rejected.value.code == types.INVALID_PARAMS
     assert rejected.value.message == (
         "Invalid tool arguments."
-        if name in {"search", "fetch", "status"}
+        " Use status to choose an instance. Model and interface are display fields only."
+        if name in {"search", "fetch"}
+        else "Invalid tool arguments."
+        if name == "status"
         else "Unknown gateway tool."
     )
     assert "private-marker" not in rejected.value.message
@@ -222,10 +325,8 @@ async def test_schema_rejects_invalid_calls_before_rpc(
         ),
         (
             "search",
-            {"question": " p ", "providers": {"Alpha": [{"interface": "web", "model": " [] "}]}},
-            SearchRequest(
-                question="p", providers={"Alpha": (SearchEntry(" [] ", interface="web"),)}
-            ),
+            {"question": " p ", "providers": {"Alpha": [{"instance": " [] "}]}},
+            SearchRequest(question=" p ", providers={"Alpha": (SearchEntry(" [] "),)}),
         ),
         (
             "fetch",
@@ -244,7 +345,7 @@ async def test_literal_strings_and_exact_result_for_each_tool(
     paths: RuntimePaths, name: str, arguments: dict[str, object], expected: Request, text: str
 ) -> None:
     rpc = RecordingClient(successful_response(paths, name, text))
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         result = await client.call_tool(name, arguments)
 
     assert rpc.calls == [(paths.socket_file, expected)]
@@ -260,36 +361,34 @@ async def test_literal_strings_and_exact_result_for_each_tool(
     ("providers", "expected"),
     [
         (
-            {"P": [{"interface": "web", "extra_body": {"nested": {"flags": [False, 0, None]}}}]},
+            {"P": [{"instance": "web", "extra_body": {"nested": {"flags": [False, 0, None]}}}]},
             {
                 "P": (
-                    SearchEntry(
-                        extra_body={"nested": {"flags": [False, 0, None]}}, interface="web"
-                    ),
+                    SearchEntry(extra_body={"nested": {"flags": [False, 0, None]}}, instance="web"),
                 )
             },
         ),
         (
             {
-                "P": [{"interface": "academic", "extra_body": {"P": {"filter": "year"}}}],
-                "p": [{"interface": "academic"}],
+                "P": [{"instance": "academic", "extra_body": {"P": {"filter": "year"}}}],
+                "p": [{"instance": "academic"}],
             },
             {
-                "P": (SearchEntry(extra_body={"P": {"filter": "year"}}, interface="academic"),),
-                "p": (SearchEntry(interface="academic"),),
+                "P": (SearchEntry(extra_body={"P": {"filter": "year"}}, instance="academic"),),
+                "p": (SearchEntry(instance="academic"),),
             },
         ),
         (
             {
                 "P": [
-                    {"interface": "web", "model": "m", "extra_body": {"temperature": 0}},
-                    {"interface": "web", "extra_body": {}},
+                    {"instance": "m", "extra_body": {"temperature": 0}},
+                    {"instance": "web", "extra_body": {}},
                 ]
             },
             {
                 "P": (
-                    SearchEntry("m", {"temperature": 0}, interface="web"),
-                    SearchEntry(extra_body={}, interface="web"),
+                    SearchEntry("m", {"temperature": 0}),
+                    SearchEntry(extra_body={}, instance="web"),
                 )
             },
         ),
@@ -302,9 +401,9 @@ async def test_search_options_match_cli_request(
 ) -> None:
     argv = ["search", "--question", "q", "--providers", json.dumps(providers), "--include-others"]
     request = SearchRequest(question="q", providers=expected, include_others=True)
-    assert _request_from_args(build_parser().parse_args(argv)) == request
+    assert request_from_args(build_parser().parse_args(argv)) == request
     rpc = RecordingClient(successful_response(paths, "search", "ok"))
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         result = await client.call_tool(
             "search", {"question": "q", "providers": providers, "include_others": True}
         )
@@ -313,13 +412,25 @@ async def test_search_options_match_cli_request(
 
 
 async def test_fetch_options_match_cli_request(paths: RuntimePaths) -> None:
-    options: dict[str, dict[str, object]] = {"P": {"fields": ["x"]}}
+    options = {
+        "P": {
+            "extra_body": {"fields": ["x"]},
+            "instances": {"solo": {"extra_body": {"format": "text"}}},
+        }
+    }
     url = "https://example.org/"
     argv = ["fetch", url, "--options", json.dumps(options)]
-    expected = URLFetchRequest(url, options=options)
-    assert _request_from_args(build_parser().parse_args(argv)) == expected
+    expected = URLFetchRequest(
+        url,
+        options={
+            "P": FetchOverrides(
+                {"fields": ["x"]}, {"solo": FetchInstanceOverride({"format": "text"})}
+            )
+        },
+    )
+    assert request_from_args(build_parser().parse_args(argv)) == expected
     rpc = RecordingClient(SuccessResponse("ok"))
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         result = await client.call_tool("fetch", {"url": url, "options": options})
     assert not result.is_error
     assert rpc.calls == [(paths.socket_file, expected)]
@@ -327,8 +438,10 @@ async def test_fetch_options_match_cli_request(paths: RuntimePaths) -> None:
 
 async def test_empty_search_is_a_business_error(paths: RuntimePaths) -> None:
     rpc = RecordingClient()
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         result = await client.call_tool("search", {})
+        omitted = await client.call_tool("search")
+        assert omitted.is_error and omitted.content == result.content
     assert result.is_error
     assert result.content == [
         types.TextContent(type="text", text="empty_query: Provide keywords or a question")
@@ -341,17 +454,30 @@ _PRIVATE = "synthetic-secret /synthetic/private/path"
 
 @pytest.mark.parametrize(
     "providers",
-    [{}, {'  雪\n"\x1b[31m ': ["web", "academic", "fetch"], "Case": ["web"], "case": ["fetch"]}],
+    [
+        {},
+        {
+            '  雪\n"\x1b[31m ': {
+                "type": "native",
+                "instances": {"deep": {"interface": "web", "endpoint": "search"}},
+            },
+            "Case": {
+                "type": "llm",
+                "instances": {"papers": {"interface": "academic", "model": 'M\n"雪'}},
+            },
+            "case": {"type": "agent", "instances": {"default": {"interface": "fetch"}}},
+        },
+    ],
 )
 async def test_status_preserves_valid_inventory(
-    paths: RuntimePaths, providers: dict[str, list[str]]
+    paths: RuntimePaths, providers: dict[str, object]
 ) -> None:
     rpc = RecordingClient()
     payload = {"running": True, "providers": providers}
     async with (
         asyncio.timeout(5),
         unix_peer(paths) as (isolated, connections),
-        gateway_client(isolated, rpc) as client,
+        instance_client(isolated, rpc) as client,
         asyncio.TaskGroup() as tasks,
     ):
         call = tasks.create_task(client.call_tool("status"))
@@ -399,7 +525,7 @@ async def test_status_failure_and_subsequent_fetch(
 
     monkeypatch.setattr("agent_search_gateway.mcp.adapter.read_status", observe)
     rpc = RecordingClient(SuccessResponse("recovered"))
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         failure = await client.call_tool("status", {})
         assert failure.is_error and failure.structured_content is None
         assert failure.content == [types.TextContent(type="text", text=message)]
@@ -422,6 +548,34 @@ async def test_status_failure_and_subsequent_fetch(
             "daemon_shutting_down: The daemon is shutting down.",
         ),
         (encode_response(SuccessResponse(_PRIVATE)), _UNAVAILABLE),
+        (
+            encode_response(SuccessResponse('{"running":true,"providers":{"old":["web"]}}')),
+            _UNAVAILABLE,
+        ),
+        (
+            encode_response(
+                SuccessResponse(
+                    json.dumps(
+                        {
+                            "running": True,
+                            "providers": {
+                                "public": {
+                                    "type": "agent",
+                                    "instances": {"default": {"interface": "web"}},
+                                },
+                                "synthetic-secret": {
+                                    "type": "llm",
+                                    "instances": {
+                                        "hidden": {"interface": "processing", "model": "m"}
+                                    },
+                                },
+                            },
+                        }
+                    )
+                )
+            ),
+            _UNAVAILABLE,
+        ),
         (b"synthetic-secret\n", _UNAVAILABLE),
         (b"", _UNAVAILABLE),
     ],
@@ -437,7 +591,7 @@ async def test_status_peer_failure(
     async with (
         asyncio.timeout(5),
         unix_peer(paths) as (isolated, connections),
-        gateway_client(isolated, rpc) as client,
+        instance_client(isolated, rpc) as client,
         asyncio.TaskGroup() as tasks,
     ):
         call = tasks.create_task(client.call_tool("status", {}))
@@ -458,7 +612,7 @@ async def test_status_peer_failure(
 async def assert_failure_then_recovery(
     paths: RuntimePaths, rpc: RecordingClient, expected_message: str
 ) -> None:
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         result = await client.call_tool("search", {"question": _PRIVATE})
         rpc.response = SuccessResponse("recovered")
         recovered = await client.call_tool("fetch", {"url": "https://example.org/"})
@@ -541,7 +695,7 @@ async def test_unexpected_server_error_and_subsequent_call(
 
 async def test_cancelled_call_propagates_without_tool_result(paths: RuntimePaths) -> None:
     rpc = RecordingClient()
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(client.call_tool("search", {"question": "cancel"}), 5)
     assert len(rpc.calls) == 1
@@ -552,6 +706,13 @@ async def test_cancelled_call_propagates_without_tool_result(paths: RuntimePaths
     [
         ("search", {"question": "q", "providers": {"private-selector": [{"model": ["private"]}]}}),
         ("status", {"private-selector": ["private"]}),
+        (
+            "fetch",
+            {
+                "url": "https://example.org/",
+                "options": {"P": {"instances": {"private": {"raw": "private"}}}},
+            },
+        ),
     ],
 )
 async def test_validation_discards_private_input_before_sdk_serialization(
@@ -570,11 +731,16 @@ async def test_validation_discards_private_input_before_sdk_serialization(
 
     monkeypatch.setattr("agent_search_gateway.mcp.server.MCPError", capture)
     rpc = RecordingClient()
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         with pytest.raises(MCPError) as caught:
             await client.call_tool(name, arguments)
     assert not rpc.calls
-    assert caught.value.message == "Invalid tool arguments."
+    assert caught.value.message == (
+        "Invalid tool arguments."
+        if name == "status"
+        else "Invalid tool arguments."
+        " Use status to choose an instance. Model and interface are display fields only."
+    )
     (error,) = raised
     assert error.code == types.INVALID_PARAMS
     assert error.__cause__ is error.__context__ is None

@@ -38,8 +38,8 @@ from agent_search_gateway.errors import (
     ExecutionFailure,
     ProtocolFailure,
 )
-from agent_search_gateway.mcp.adapter import GatewayAdapter
-from agent_search_gateway.mcp.server import create_http_app, create_server
+from agent_search_gateway.mcp._legacy import create_server
+from agent_search_gateway.mcp.server import create_http_app
 from agent_search_gateway.models import Request, SearchEntry, SearchRequest
 from agent_search_gateway.observability.request_ids import current_request_id
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
@@ -1774,7 +1774,7 @@ async def test_http_concurrent_sessions_survive_call_error_and_session_close(
 ) -> None:
     paths = RuntimePaths.from_home(mcp_home)
     upstream = _SearchBarrier(["held"])
-    app = create_http_app(create_server(GatewayAdapter(paths)), "127.0.0.1")
+    app = create_http_app(create_server(paths), "127.0.0.1")
     async with (
         asyncio.timeout(25),
         _gateway(paths, httpx.MockTransport(upstream.respond), web=("firecrawl",)),

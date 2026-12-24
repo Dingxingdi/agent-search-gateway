@@ -566,11 +566,10 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
             pytest.importorskip("mcp")
             from mcp.client import Client
 
-            from agent_search_gateway.mcp.adapter import GatewayAdapter
-            from agent_search_gateway.mcp.server import create_server
+            from agent_search_gateway.mcp._legacy import create_server
             from tests.mcp.test_stdio import _text
 
-            async with Client(create_server(GatewayAdapter(paths)), cache=None) as client:
+            async with Client(create_server(paths), cache=None) as client:
                 arguments = {"question": "find"}
                 success = await client.call_tool("search", arguments)
                 assert json.loads(_text(success)) == expected
