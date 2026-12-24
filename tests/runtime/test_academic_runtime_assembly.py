@@ -18,9 +18,9 @@ from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
     build_default_oa_resolver_registry,
 )
-from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.valyu.search import ValyuProvider
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
@@ -503,8 +503,8 @@ async def test_valyu_interfaces_select_members_of_one_pool(
                 assert w.rate.next_available_in_seconds() > 0
                 assert a.rate.next_available_in_seconds() == 0
                 assert isinstance(a.adapter.academic, ValyuProvider)
-                assert isinstance(a.adapter.academic._executor, HttpExecutor)
-                assert a.adapter.academic._executor._rate_gate is a.rate
+                assert isinstance(a.adapter.academic._http, HttpExecutor)
+                assert a.adapter.academic._http._rate_gate is a.rate
                 reservation = await fetch.try_reserve_fetch()
                 assert reservation is not None
                 try:

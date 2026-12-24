@@ -788,7 +788,7 @@ async def test_valyu_member_fallback_and_physical_retry(
     case: str, expected_hosts: list[str], count: int
 ) -> None:
     from agent_search_gateway.credentials.rate_limit import ResolvedRateWindow
-    from agent_search_gateway.providers.web.valyu import ValyuAdapter
+    from agent_search_gateway.providers.defaults import ValyuAdapter
 
     async def unexpected_rate_wait(delay: float) -> None:
         pytest.fail(f"unexpected rate-gate wait of {delay} seconds")

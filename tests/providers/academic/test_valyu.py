@@ -11,8 +11,8 @@ from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.contracts.results import PaperSearchHit
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic import valyu
-from agent_search_gateway.providers.academic.valyu import ValyuProvider
+from agent_search_gateway.providers.native.valyu import search
+from agent_search_gateway.providers.native.valyu.search import ValyuProvider
 from agent_search_gateway.providers.response import ResponseContext
 from tests.support.academic_diagnostics import (
     academic_response,
@@ -340,7 +340,7 @@ async def test_diagnostic_extractor_failure(
     def broken_extractor(response: ResponseContext[object]) -> dict[str, object]:
         raise exception_type("PRIVATE_EXCEPTION")
 
-    monkeypatch.setattr(valyu, "_response_diagnostics", broken_extractor)
+    monkeypatch.setattr(search, "_academic_response_diagnostics", broken_extractor)
     caplog.set_level(logging.DEBUG)
     paper = {"source_type": "paper", "id": "native-id", "url": PAPER_URL, "title": "PRIVATE_TITLE"}
     async with academic_response(

@@ -10,8 +10,8 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.providers.defaults import BrightDataAdapter
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
-from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -1329,3 +1329,61 @@ async def test_fetch_reports_safe_response_diagnostics(
         status,
         semantic,
     )
+
+
+async def test_request_binds_serp_and_unlocker_to_their_own_zones() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    catalog = builtin_definitions()
+    assert "brightdata" in catalog
+    endpoint = catalog["brightdata"].endpoints["request"]
+    assert endpoint.default_interface == "web"
+    serp = endpoint.bindings[endpoint.default_interface]
+    unlocker = endpoint.bindings["fetch"]
+    for binding in (serp, unlocker):
+        assert binding.policy is not None
+        for key in ("zone", "search_zone", "fetch_zone", "url", "format", "data_format"):
+            with pytest.raises(OptionError, match="Protected"):
+                prepare_options(binding.policy, {key: "other"}, {})
+            with pytest.raises(OptionError, match="Protected"):
+                prepare_options(binding.policy, {}, {key: "other"})
+
+    target = normalize_url("https://example.test/article")
+    executor = RecordingHttpExecutor(
+        json_responses=[{"organic": [{"link": target}]}, {"organic": {}}],
+        text_responses=["# Body"],
+    )
+    settings = dict(
+        name="brightdata",
+        secret=SecretValue("synthetic"),
+        api_url="https://bright.test",
+        search_zone="serp",
+        fetch_zone="unlocker",
+        http_executor=executor,
+    )
+    web = serp.factory(**settings)
+    fetch = unlocker.factory(**settings)
+    assert isinstance(web, KeywordSearchProvider) and not isinstance(web, URLFetchProvider)
+    assert isinstance(fetch, URLFetchProvider) and not isinstance(fetch, KeywordSearchProvider)
+    assert await web.search("A & B") == [KeywordSearchHit(target)]
+    assert await fetch.fetch(target) == URLFetchCandidate("# Body", "# Body")
+    with pytest.raises(ExecutionFailure):
+        await web.search("invalid")
+    first, second, failed = executor.requests
+    assert first.url == second.url == "https://bright.test/request"
+    assert first.headers == second.headers == {"Authorization": "Bearer synthetic"}
+    assert first.json_body == {
+        "zone": "serp",
+        "url": "https://www.google.com/search?q=A+%26+B&brd_json=1",
+        "format": "raw",
+    }
+    assert second.json_body == {
+        "zone": "unlocker",
+        "url": target,
+        "format": "raw",
+        "data_format": "markdown",
+    }
+    assert first.response_mode == failed.response_mode == "json"
+    assert second.response_mode == "text"

@@ -15,10 +15,10 @@ from agent_search_gateway.observability import (
     SecretRedactor,
     SecretValue,
 )
+from agent_search_gateway.providers.defaults import ZenRowsAdapter
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native.web_common import HttpRequester
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 
@@ -564,7 +564,7 @@ async def test_zenrows_search_propagates_record_cancellation(
         raise cancellation
 
     monkeypatch.setattr(
-        "agent_search_gateway.providers.web.zenrows.optional_string", cancel_metadata
+        "agent_search_gateway.providers.native.zenrows.scrape.optional_string", cancel_metadata
     )
     executor = RecordingHttpExecutor(
         json_responses=[{"parsed": {"organic_results": [{"url": "/goto?url=CAESAA_bb-12"}]}}]
@@ -781,3 +781,62 @@ async def test_zenrows_search_diagnostic_cancellation_propagates(
         getattr(record, "gateway_event", None) in {"http_retrying", "provider_candidates_summary"}
         for record in caplog.records
     )
+
+
+async def test_scrape_binds_markdown_and_search_to_different_targets() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    catalog = builtin_definitions()
+    assert "zenrows" in catalog
+    provider = catalog["zenrows"]
+    endpoint = provider.endpoints["scrape"]
+    assert endpoint.default_interface == "fetch"
+    markdown = endpoint.bindings[endpoint.default_interface]
+    extract = endpoint.bindings["web"]
+    assert provider.transport_kind
+    automatic = provider.transport_kind({"api_url": "https://zen.test?mode=auto"}, True)
+    assert automatic == "automatic"
+    for binding in (markdown, extract):
+        assert binding.policy is not None
+        with pytest.raises(OptionError, match="Restricted"):
+            prepare_options(binding.policy, {}, {"apikey": "other"})
+        for key in ("url", "extract", "response_type", "js_instructions"):
+            with pytest.raises(OptionError, match="Protected"):
+                prepare_options(binding.policy, {}, {key: "other"})
+        with pytest.raises(OptionError, match="Incompatible"):
+            prepare_options(binding.policy, {}, {"js_render": True}, transport_kinds=(automatic,))
+
+    target = normalize_url("https://example.test/article?q=a&b=c")
+    executor = RecordingHttpExecutor(
+        json_responses=[{"parsed": {"organic_results": [{"url": target}]}}, {"organic": []}],
+        text_responses=["# Body"],
+    )
+    settings = dict(
+        name="zenrows",
+        api_url="https://zen.test",
+        secret=SecretValue("synthetic"),
+        http_executor=executor,
+    )
+    fetch = markdown.factory(**settings)
+    web = extract.factory(**settings)
+    assert isinstance(fetch, URLFetchProvider) and not isinstance(fetch, KeywordSearchProvider)
+    assert isinstance(web, KeywordSearchProvider) and not isinstance(web, URLFetchProvider)
+    assert await fetch.fetch(target) == URLFetchCandidate("# Body", "# Body")
+    assert await web.search("A & B") == [KeywordSearchHit(target)]
+    with pytest.raises(ExecutionFailure):
+        await web.search("invalid")
+    first, second, failed = executor.requests
+    assert first.method == second.method == "GET"
+    assert first.response_mode == "text" and second.response_mode == failed.response_mode == "json"
+    assert not second.preview_bodies and not failed.preview_bodies
+    assert parse_qs(urlparse(first.url).query) == {
+        "apikey": ["synthetic"],
+        "url": [target],
+        "response_type": ["markdown"],
+    }
+    assert parse_qs(urlparse(second.url).query) == {
+        "apikey": ["synthetic"],
+        "url": ["https://www.google.com/search?q=A+%26+B"],
+        "extract": ["auto"],
+    }

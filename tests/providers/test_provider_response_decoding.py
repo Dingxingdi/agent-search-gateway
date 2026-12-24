@@ -29,10 +29,10 @@ from agent_search_gateway.providers.academic.dblp import DblpProvider
 from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
 from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-from agent_search_gateway.providers.academic.valyu import ValyuProvider
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.native.valyu.search import ValyuProvider
 from agent_search_gateway.providers.web import youcom
 from agent_search_gateway.providers.web._youcom_mcp import decode_tool_response
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter

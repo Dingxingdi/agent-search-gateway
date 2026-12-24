@@ -4,14 +4,17 @@ from ..contracts.inputs import prefer_terms
 from ..contracts.instances import ProviderCapabilities
 from .http import validate_https_config
 from .native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
+from .native.brightdata.request import BrightDataFetch, BrightDataSearch
 from .native.tavily.extract import TavilyExtract
 from .native.tavily.search import TavilySearch
+from .native.valyu.contents import ValyuContents
+from .native.valyu.search import ValyuSearch
+from .native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from .registry import ProviderRegistry, WebProviderRegistration
 from .web.anysearch import AnySearchAdapter
 from .web.apify import ApifyAdapter
 from .web.baiduqianfan import BaiduQianfanAdapter
 from .web.brave import BraveAdapter
-from .web.brightdata import BrightDataAdapter
 from .web.context_dev import ContextDevAdapter
 from .web.decodo import DecodoAdapter
 from .web.deepseek import DeepSeekAdapter
@@ -33,14 +36,24 @@ from .web.scrapingant import ScrapingAntAdapter
 from .web.scrapingdog import ScrapingDogAdapter
 from .web.serpapi import SerpApiAdapter
 from .web.tinyfish import TinyFishAdapter
-from .web.valyu import ValyuAdapter
 from .web.youcom import YouComAdapter
 from .web.yuanbao import YuanbaoAdapter
-from .web.zenrows import ZenRowsAdapter
 from .web.zhihu import ZhihuAdapter
 
 
 class TavilyAdapter(TavilySearch, TavilyExtract):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class ValyuAdapter(ValyuSearch, ValyuContents):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class BrightDataAdapter(BrightDataSearch, BrightDataFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class ZenRowsAdapter(ZenRowsSearch, ZenRowsFetch):
     """Combined factory for the legacy web registry until the instance cutover."""
 
 

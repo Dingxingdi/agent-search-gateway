@@ -16,9 +16,9 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.valyu import contents, search
 from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web import valyu
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor, recording_response_transport
 from tests.support.logging import without_debug_body_previews
@@ -28,8 +28,14 @@ _SECRET = SecretValue("PRIVATE_AUTH")
 _FIXTURE = Path(__file__).parents[2] / "fixtures/providers/valyu/web_search.json"
 
 
-def _adapter(executor: JsonRequester, base: str = "https://valyu.test") -> valyu.ValyuAdapter:
-    return valyu.ValyuAdapter(name="valyu", api_url=base, secret=_SECRET, http_executor=executor)
+def _search(executor: JsonRequester, base: str = "https://valyu.test") -> search.ValyuSearch:
+    return search.ValyuSearch(name="valyu", api_url=base, secret=_SECRET, http_executor=executor)
+
+
+def _contents(executor: JsonRequester, base: str = "https://valyu.test") -> contents.ValyuContents:
+    return contents.ValyuContents(
+        name="valyu", api_url=base, secret=_SECRET, http_executor=executor
+    )
 
 
 @pytest.mark.parametrize(
@@ -42,7 +48,7 @@ def _adapter(executor: JsonRequester, base: str = "https://valyu.test") -> valyu
 )
 async def test_valyu_search_posts_web_only_request(base: str, route: str) -> None:
     executor = RecordingJsonExecutor([json.loads(_FIXTURE.read_text(encoding="utf-8"))])
-    adapter = _adapter(executor, base)
+    adapter = _search(executor, base)
     query = "  雪？ café & C++  "
     hits = await adapter.search(query)
 
@@ -81,7 +87,7 @@ async def test_valyu_search_posts_web_only_request(base: str, route: str) -> Non
 )
 async def test_search_requires_exact_success_and_results(payload: object) -> None:
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).search("q")
+        await _search(RecordingJsonExecutor([payload])).search("q")
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
 
 
@@ -114,7 +120,7 @@ async def test_search_reports_accepted_and_rejected_candidates(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     payload = {"success": True, "results": items}
-    assert await _adapter(RecordingJsonExecutor([payload])).search("q") == expected
+    assert await _search(RecordingJsonExecutor([payload])).search("q") == expected
     summaries = [
         vars(record)["gateway_fields"]
         for record in caplog.records
@@ -179,12 +185,12 @@ async def test_search_classifies_http_response(
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="valyu")
         if code is None:
-            assert await _adapter(executor).search("query") == [
+            assert await _search(executor).search("query") == [
                 KeywordSearchHit("https://ok.test", "", "")
             ]
         else:
             with pytest.raises(ExecutionFailure) as caught:
-                await _adapter(executor).search("query")
+                await _search(executor).search("query")
             assert caught.value.code == code
     diagnostic, _ = assert_safe_response_diagnostic(caplog, semantic)
     assert diagnostic["http_status"] == status
@@ -219,7 +225,7 @@ async def test_search_selects_only_scalar_business_error(
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="valyu")
         with pytest.raises(ExecutionFailure) as caught:
-            await _adapter(executor).search("PRIVATE_QUERY")
+            await _search(executor).search("PRIVATE_QUERY")
 
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     expected = {"upstream_message": DiagnosticText(error, 512)} if isinstance(error, str) else {}
@@ -251,16 +257,16 @@ async def test_search_diagnostic_exception_preserves_success_or_cancellation(
             raise cancellation
         raise ValueError("diagnostic unavailable")
 
-    monkeypatch.setattr(valyu, "_search_response_diagnostics", unavailable)
+    monkeypatch.setattr(search, "_search_response_diagnostics", unavailable)
     response = httpx.Response(200, json={"success": True, "results": [{"url": "https://ok.test"}]})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="valyu")
         if cancelled:
             with pytest.raises(asyncio.CancelledError) as caught:
-                await _adapter(executor).search("query")
+                await _search(executor).search("query")
             assert caught.value is cancellation
         else:
-            assert await _adapter(executor).search("query") == [
+            assert await _search(executor).search("query") == [
                 KeywordSearchHit("https://ok.test", "", "")
             ]
 
@@ -271,12 +277,12 @@ async def test_search_diagnostic_exception_preserves_business_failure(
     def unavailable(root: object) -> dict[str, object]:
         raise ValueError("diagnostic unavailable")
 
-    monkeypatch.setattr(valyu, "_business_failure_diagnostics", unavailable)
+    monkeypatch.setattr(search, "_business_failure_diagnostics", unavailable)
     response = httpx.Response(200, json={"success": False, "results": []})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="valyu")
         with pytest.raises(ExecutionFailure) as caught:
-            await _adapter(executor).search("query")
+            await _search(executor).search("query")
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.message == "valyu/search: provider reported unsuccessful search"
 
@@ -285,7 +291,7 @@ async def test_valyu_fetch_uses_matching_successful_contents_result() -> None:
     fixture = _FIXTURE.with_name("contents.json")
     executor = RecordingJsonExecutor([json.loads(fixture.read_text(encoding="utf-8"))])
     url = normalize_url("https://example.test/page")
-    candidate = await _adapter(executor, "https://valyu.test/proxy/").fetch(url)
+    candidate = await _contents(executor, "https://valyu.test/proxy/").fetch(url)
     [request] = executor.requests
     assert (request.method, request.url, request.stage) == (
         "POST",
@@ -317,7 +323,7 @@ def _contents_payload(**overrides: object) -> dict[str, object]:
 @pytest.mark.parametrize("success", [False, None, 0, 1, 1.0, "true", {}, []])
 async def test_fetch_requires_exact_root_success(success: object) -> None:
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([_contents_payload(success=success)])).fetch(
+        await _contents(RecordingJsonExecutor([_contents_payload(success=success)])).fetch(
             normalize_url("https://example.test/page")
         )
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
@@ -331,7 +337,7 @@ async def test_fetch_requires_successful_matching_status(status: object) -> None
         results=[{"url": "https://example.test/page", "status": status, "content": "Verified"}]
     )
     with pytest.raises(ExecutionFailure):
-        await _adapter(RecordingJsonExecutor([payload])).fetch(
+        await _contents(RecordingJsonExecutor([payload])).fetch(
             normalize_url("https://example.test/page")
         )
 
@@ -365,7 +371,7 @@ async def test_fetch_rejects_explicit_incompatible_final_url(final_url: object) 
         ]
     )
     with pytest.raises(ExecutionFailure):
-        await _adapter(RecordingJsonExecutor([payload])).fetch(
+        await _contents(RecordingJsonExecutor([payload])).fetch(
             normalize_url("https://example.test/page")
         )
 
@@ -382,7 +388,7 @@ async def test_fetch_ignores_malformed_unsolicited_entries() -> None:
             {"url": "https://example.test/page", "status": "success", "content": "Verified"},
         ]
     )
-    candidate = await _adapter(RecordingJsonExecutor([payload])).fetch(
+    candidate = await _contents(RecordingJsonExecutor([payload])).fetch(
         normalize_url("https://example.test/page")
     )
     assert candidate == URLFetchCandidate(raw_content="Verified", content="Verified")
@@ -391,7 +397,7 @@ async def test_fetch_ignores_malformed_unsolicited_entries() -> None:
 async def test_fetch_business_failure_retains_safe_diagnostics() -> None:
     payload = _contents_payload(success=False, error="Unable to extract")
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(
+        await _contents(RecordingJsonExecutor([payload])).fetch(
             normalize_url("https://example.test/page")
         )
     assert caught.value.diagnostics["category"] == "provider_response"
@@ -407,7 +413,7 @@ async def test_fetch_classifies_invalid_envelope_diagnostics(
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="valyu")
         with pytest.raises(ExecutionFailure) as caught:
-            await _adapter(executor).fetch(normalize_url("https://example.test/page"))
+            await _contents(executor).fetch(normalize_url("https://example.test/page"))
     assert caught.value.diagnostics["category"] == "invalid_envelope"
     diagnostic, _ = assert_safe_response_diagnostic(caplog, "error")
     assert diagnostic["category"] == "invalid_envelope"
@@ -461,12 +467,12 @@ async def test_fetch_classifies_http_response(
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="valyu")
         if code is None:
-            assert await _adapter(executor).fetch(
+            assert await _contents(executor).fetch(
                 normalize_url("https://example.test/page")
             ) == URLFetchCandidate("Verified", "Verified")
         else:
             with pytest.raises(ExecutionFailure) as caught:
-                await _adapter(executor).fetch(normalize_url("https://example.test/page"))
+                await _contents(executor).fetch(normalize_url("https://example.test/page"))
             assert caught.value.code == code
     assert len(requests) == 1
     diagnostic, _ = assert_safe_response_diagnostic(caplog, semantic)
@@ -491,7 +497,7 @@ async def test_fetch_item_failure_retains_business_diagnostics(status: str) -> N
         ]
     )
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(
+        await _contents(RecordingJsonExecutor([payload])).fetch(
             normalize_url("https://example.test/page")
         )
     assert caught.value.diagnostics["category"] == "provider_response"
@@ -524,7 +530,7 @@ async def test_fetch_item_failure_retains_business_diagnostics(status: str) -> N
 )
 async def test_fetch_rejects_invalid_or_async_envelope(payload: object) -> None:
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(
+        await _contents(RecordingJsonExecutor([payload])).fetch(
             normalize_url("https://example.test/page")
         )
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
@@ -563,7 +569,7 @@ async def test_fetch_rejects_invalid_matching_identity_or_text(field: str, value
     item[field] = value
     payload = _contents_payload(results=[item])
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(
+        await _contents(RecordingJsonExecutor([payload])).fetch(
             normalize_url("https://example.test/page")
         )
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
@@ -579,7 +585,7 @@ async def test_fetch_rejects_missing_required_result_field(missing: str) -> None
     }
     del item[missing]
     with pytest.raises(ExecutionFailure):
-        await _adapter(RecordingJsonExecutor([_contents_payload(results=[item])])).fetch(
+        await _contents(RecordingJsonExecutor([_contents_payload(results=[item])])).fetch(
             normalize_url("https://example.test/page")
         )
 
@@ -590,7 +596,7 @@ async def test_fetch_matches_root_path_for_result_and_final_url() -> None:
     payload = _contents_payload(
         results=[{"url": echoed, "final_url": echoed, "status": "success", "content": "Verified"}]
     )
-    candidate = await _adapter(RecordingJsonExecutor([payload])).fetch(target)
+    candidate = await _contents(RecordingJsonExecutor([payload])).fetch(target)
     assert candidate == URLFetchCandidate("Verified", "Verified")
 
 
@@ -606,7 +612,7 @@ async def test_fetch_accepts_existing_normalized_equivalence(final_url: str | No
             {"url": "https://last.test", "status": "success", "content": "Last"},
         ]
     )
-    assert await _adapter(RecordingJsonExecutor([payload])).fetch(
+    assert await _contents(RecordingJsonExecutor([payload])).fetch(
         normalize_url("https://example.test/page")
     ) == URLFetchCandidate("  Verified\n", "  Verified\n")
 
@@ -623,7 +629,7 @@ async def test_fetch_leaves_retry_to_http_executor(first_status: int) -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="valyu")
-        assert await _adapter(executor).fetch(
+        assert await _contents(executor).fetch(
             normalize_url("https://example.test/page")
         ) == URLFetchCandidate("Verified", "Verified")
     assert [(request.method, request.url.path) for request in requests] == [
@@ -646,16 +652,16 @@ async def test_fetch_diagnostic_exception_preserves_success_or_cancellation(
             raise cancellation
         raise ValueError("diagnostic unavailable")
 
-    monkeypatch.setattr(valyu, "fetch_response_diagnostics", unavailable)
+    monkeypatch.setattr(contents, "fetch_response_diagnostics", unavailable)
     response = httpx.Response(200, json=_contents_payload())
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="valyu")
         if cancelled:
             with pytest.raises(asyncio.CancelledError) as caught:
-                await _adapter(executor).fetch(normalize_url("https://example.test/page"))
+                await _contents(executor).fetch(normalize_url("https://example.test/page"))
             assert caught.value is cancellation
         else:
-            assert await _adapter(executor).fetch(
+            assert await _contents(executor).fetch(
                 normalize_url("https://example.test/page")
             ) == URLFetchCandidate("Verified", "Verified")
 
@@ -674,7 +680,7 @@ async def test_fetch_business_diagnostic_exception_preserves_failure_or_cancella
             raise cancellation
         raise ValueError("diagnostic unavailable")
 
-    monkeypatch.setattr(valyu, "_business_failure_diagnostics", unavailable)
+    monkeypatch.setattr(contents, "_business_failure_diagnostics", unavailable)
     payload = (
         _contents_payload(
             results=[{"url": "https://example.test/page", "status": "failed", "error": "blocked"}]
@@ -687,11 +693,11 @@ async def test_fetch_business_diagnostic_exception_preserves_failure_or_cancella
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="valyu")
         if cancelled:
             with pytest.raises(asyncio.CancelledError) as caught:
-                await _adapter(executor).fetch(normalize_url("https://example.test/page"))
+                await _contents(executor).fetch(normalize_url("https://example.test/page"))
             assert caught.value is cancellation
         else:
             with pytest.raises(ExecutionFailure) as failure:
-                await _adapter(executor).fetch(normalize_url("https://example.test/page"))
+                await _contents(executor).fetch(normalize_url("https://example.test/page"))
             reason = (
                 "provider reported unsuccessful contents result"
                 if item_failure
@@ -742,7 +748,7 @@ async def test_fetch_selects_only_safe_business_diagnostics(
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="valyu")
         with pytest.raises(ExecutionFailure) as caught:
-            await _adapter(executor).fetch(normalize_url("https://example.test/page"))
+            await _contents(executor).fetch(normalize_url("https://example.test/page"))
     expected = {"upstream_message": DiagnosticText(error, 512)} if isinstance(error, str) else {}
     if item_failure:
         expected["upstream_status"] = DiagnosticText("not_found", 128)

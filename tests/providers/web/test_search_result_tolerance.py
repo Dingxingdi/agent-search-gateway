@@ -12,12 +12,12 @@ from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
+from agent_search_gateway.providers.defaults import BrightDataAdapter, ZenRowsAdapter
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.providers.native.web_common import HttpRequester, JsonRequester
 from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
 from agent_search_gateway.providers.web.brave import BraveAdapter
-from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.exa import ExaAdapter
@@ -30,7 +30,6 @@ from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
 from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
 from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
 from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
-from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.provider_option_cases import linkup_search_options

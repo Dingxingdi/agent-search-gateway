@@ -4,23 +4,24 @@ import logging
 from collections.abc import Mapping
 from urllib.parse import urlencode
 
-from ...contracts.options import (
+from ....contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import KeywordSearchHit, URLFetchCandidate
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...observability.diagnostics import (
+from ....contracts.results import KeywordSearchHit, URLFetchCandidate
+from ....errors import ExecutionFailure
+from ....observability import SecretValue, log_event
+from ....observability.diagnostics import (
     CandidateCounts,
     best_effort_diagnostics,
     safe_diagnostic_fields,
 )
-from ...url_normalization import NormalizedURL
-from ..http import ProviderResponseFailure, is_retryable_http_status
-from ..native.web_common import (
+from ....url_normalization import NormalizedURL
+from ...http import ProviderResponseFailure, is_retryable_http_status
+from ...response import ResponseContext, ResponseHeaders
+from ..web_common import (
     PROXY_CONTROLS,
     HttpRequester,
     candidate_rejection_reason,
@@ -34,7 +35,6 @@ from ..native.web_common import (
     require_object,
     selected_error_fields,
 )
-from ..response import ResponseContext, ResponseHeaders
 
 _RECOVERABLE_SEARCH_CODES = frozenset({"captcha", "timeout", "expect_element", "expect_body"})
 _SAFE_REDIRECT_REASON = "redirect location was rejected"
@@ -97,7 +97,7 @@ def _search_body_diagnostics(response: ResponseContext[object]) -> Mapping[str, 
     return {"category": "invalid_envelope", "semantic_result": "unknown"}
 
 
-class BrightDataAdapter:
+class _BrightDataRequest:
     search_policy = OperationPolicy(
         protected=(
             ("zone",),
@@ -132,7 +132,14 @@ class BrightDataAdapter:
         self._fetch_zone = configured_string(fetch_zone, "fetch_zone")
         self._secret = secret
         self._http = http_executor
+        self._request_url = endpoint(self._api_url, "/request")
 
+    @property
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._secret.reveal()}"}
+
+
+class BrightDataSearch(_BrightDataRequest):
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
@@ -140,10 +147,10 @@ class BrightDataAdapter:
         google_url = "https://www.google.com/search?" + urlencode({"q": query, "brd_json": "1"})
         payload = await self._http.request_json(
             "POST",
-            endpoint(self._api_url, "/request"),
+            self._request_url,
             stage="search",
             private_options=options.private,
-            headers={"Authorization": f"Bearer {self._secret.reveal()}"},
+            headers=self._headers,
             json_body=compose_parameters(
                 {"zone": self._search_zone, "url": google_url, "format": "raw"}, options.values
             ),
@@ -261,16 +268,18 @@ class BrightDataAdapter:
             diagnostics=diagnostics,
         )
 
+
+class BrightDataFetch(_BrightDataRequest):
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
         options = effective_options or prepare_options(self.fetch_policy, {}, {})
         text = await self._http.request_text(
             "POST",
-            endpoint(self._api_url, "/request"),
+            self._request_url,
             stage="fetch",
             private_options=options.private,
-            headers={"Authorization": f"Bearer {self._secret.reveal()}"},
+            headers=self._headers,
             json_body=compose_parameters(
                 {
                     "zone": self._fetch_zone,

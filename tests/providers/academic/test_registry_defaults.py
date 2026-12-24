@@ -9,7 +9,7 @@ from agent_search_gateway.providers.academic.defaults import (
 from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
 from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-from agent_search_gateway.providers.academic.valyu import ValyuProvider
+from agent_search_gateway.providers.native.valyu.search import ValyuProvider
 
 
 def test_default_academic_registry_has_exact_order_factories_and_requirements() -> None:

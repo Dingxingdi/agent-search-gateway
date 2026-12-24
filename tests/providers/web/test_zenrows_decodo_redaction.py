@@ -10,9 +10,9 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.providers.defaults import ZenRowsAdapter
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
-from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 
@@ -47,7 +47,7 @@ async def test_native_redaction_with_registered_secret(
     credential = secret.reveal()
     logger, stream = structured_test_logger(f"tests.{provider}.native-redaction", secrets=[secret])
     monkeypatch.setattr(logger, "propagate", True)
-    monkeypatch.setattr(f"agent_search_gateway.providers.web.{provider}._LOGGER", logger)
+    monkeypatch.setattr(f"{adapter_type.search.__module__}._LOGGER", logger)
     caplog.set_level(logging.DEBUG)
     requests: list[httpx.Request] = []
     response_bodies: list[str] = []

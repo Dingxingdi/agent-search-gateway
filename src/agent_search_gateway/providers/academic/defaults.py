@@ -2,6 +2,7 @@
 
 from ...contracts.inputs import prefer_terms, require_terms
 from ..http import validate_https_config
+from ..native.valyu.search import ValyuProvider
 from .alphaxiv import AlphaXivProvider
 from .arxiv import ArxivProvider
 from .core import CoreProvider
@@ -16,7 +17,6 @@ from .registry import (
 )
 from .semantic_scholar import SemanticScholarProvider
 from .unpaywall import UnpaywallResolver
-from .valyu import ValyuProvider
 
 _ALLOWED_OPTIONS = frozenset({"api_url"})
 

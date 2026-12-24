@@ -132,7 +132,7 @@ async def test_valyu_and_semantic_scholar_merge_strong_ids_and_keep_sparse_resul
 ) -> None:
     from agent_search_gateway.observability import SecretValue
     from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
-    from agent_search_gateway.providers.academic.valyu import ValyuProvider
+    from agent_search_gateway.providers.native.valyu.search import ValyuProvider
     from tests.support.http import RecordingJsonExecutor
 
     doi, arxiv = "10.1000/tides", "2401.00001"

@@ -4,7 +4,7 @@ import logging
 from collections.abc import Mapping
 from urllib.parse import parse_qsl, urlencode
 
-from ...contracts.options import (
+from ....contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
@@ -13,12 +13,13 @@ from ...contracts.options import (
     prepare_options,
     validate_encoded_query,
 )
-from ...contracts.results import KeywordSearchHit, URLFetchCandidate
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...observability.diagnostics import CandidateCounts, safe_diagnostic_fields
-from ...url_normalization import NormalizedURL
-from ..native.web_common import (
+from ....contracts.results import KeywordSearchHit, URLFetchCandidate
+from ....errors import ExecutionFailure
+from ....observability import SecretValue, log_event
+from ....observability.diagnostics import CandidateCounts, safe_diagnostic_fields
+from ....url_normalization import NormalizedURL
+from ...response import ResponseContext
+from ..web_common import (
     PROXY_CONTROLS,
     HttpRequester,
     candidate_rejection_reason,
@@ -33,7 +34,6 @@ from ..native.web_common import (
     require_object,
     require_string,
 )
-from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -96,7 +96,7 @@ def _validate_transport(fields: NativeOptions, kind: str) -> None:
         raise OptionError("Incompatible ZenRows endpoint settings")
 
 
-class ZenRowsAdapter:
+class _ZenRowsScrape:
     search_policy = OperationPolicy(
         protected=(
             ("apikey",),
@@ -139,6 +139,30 @@ class ZenRowsAdapter:
         self._secret = secret
         self._http = http_executor
 
+    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
+        validate_encoded_query(self._request_url(operation, target, options))
+
+    def _request_url(self, operation: str, target: str, options: PreparedOptions) -> str:
+        if "?" in self._api_url:
+            kind, keys = _endpoint_settings(self._api_url)
+            if not keys.isdisjoint(options.values):
+                raise OptionError("Protected provider option")
+            _validate_transport(options.values, kind)
+
+        if operation == "search":
+            url = f"https://www.google.com/search?{urlencode({'q': target})}"
+            output = {"extract": "auto"}
+        else:
+            url = target
+            output = {"response_type": "markdown"}
+        parameters = compose_parameters(
+            {"apikey": self._secret.reveal(), "url": url, **output},
+            options.values,
+        )
+        return query_url(endpoint(self._api_url, "/v1/"), parameters)
+
+
+class ZenRowsSearch(_ZenRowsScrape):
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
@@ -183,6 +207,25 @@ class ZenRowsAdapter:
         )
         return hits
 
+    def _search_response_diagnostics(
+        self, response: ResponseContext[object]
+    ) -> Mapping[str, object]:
+        try:
+            payload = response.payload
+        except ValueError:
+            return {"category": "decode", "semantic_result": "unknown"}
+        try:
+            _search_results(payload, self.name)
+        except ExecutionFailure as exc:
+            return {
+                "category": "invalid_envelope",
+                "semantic_result": "unknown",
+                **exc.diagnostics,
+            }
+        return {"semantic_result": "success", "response_kind": "object"}
+
+
+class ZenRowsFetch(_ZenRowsScrape):
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
@@ -202,42 +245,3 @@ class ZenRowsAdapter:
                 diagnostics={"semantic_result": "empty", "response_kind": "text"},
             )
         return URLFetchCandidate(text, text)
-
-    def _search_response_diagnostics(
-        self, response: ResponseContext[object]
-    ) -> Mapping[str, object]:
-        try:
-            payload = response.payload
-        except ValueError:
-            return {"category": "decode", "semantic_result": "unknown"}
-        try:
-            _search_results(payload, self.name)
-        except ExecutionFailure as exc:
-            return {
-                "category": "invalid_envelope",
-                "semantic_result": "unknown",
-                **exc.diagnostics,
-            }
-        return {"semantic_result": "success", "response_kind": "object"}
-
-    def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
-        validate_encoded_query(self._request_url(operation, target, options))
-
-    def _request_url(self, operation: str, target: str, options: PreparedOptions) -> str:
-        if "?" in self._api_url:
-            kind, keys = _endpoint_settings(self._api_url)
-            if not keys.isdisjoint(options.values):
-                raise OptionError("Protected provider option")
-            _validate_transport(options.values, kind)
-
-        if operation == "search":
-            url = f"https://www.google.com/search?{urlencode({'q': target})}"
-            output = {"extract": "auto"}
-        else:
-            url = target
-            output = {"response_type": "markdown"}
-        parameters = compose_parameters(
-            {"apikey": self._secret.reveal(), "url": url, **output},
-            options.values,
-        )
-        return query_url(endpoint(self._api_url, "/v1/"), parameters)

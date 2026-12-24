@@ -16,7 +16,7 @@ from agent_search_gateway.config import resolve_config
 from agent_search_gateway.credentials.rate_limit import make_rate_gate
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.models import SearchRequest
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import ValyuAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.pooled import PooledWebProvider
 from agent_search_gateway.providers.web.apify import ApifyAdapter
@@ -27,7 +27,6 @@ from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
 from agent_search_gateway.providers.web.nimble import NimbleAdapter
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
-from agent_search_gateway.providers.web.valyu import ValyuAdapter
 from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths

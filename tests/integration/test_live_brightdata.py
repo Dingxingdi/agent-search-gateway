@@ -26,13 +26,13 @@ from agent_search_gateway.contracts.results import (
     URLFetchCandidate,
 )
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.providers.response import ResponseHeaders
-from agent_search_gateway.providers.web.brightdata import (
+from agent_search_gateway.providers.defaults import BrightDataAdapter
+from agent_search_gateway.providers.native.brightdata.request import (
     _RECOVERABLE_SEARCH_CODES,
-    BrightDataAdapter,
     _bounded_header,
     _search_upstream_status,
 )
+from agent_search_gateway.providers.response import ResponseHeaders
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search_result_urls import (
     InvalidSearchResultRedirect,

@@ -21,4 +21,8 @@ ENDPOINT_CASES = (
     EndpointCase("alphaxiv", "discover_papers", "academic", ("academic",)),
     EndpointCase("alphaxiv", "lookup_paper", "academic", ("academic",)),
     EndpointCase("alphaxiv", "get_paper_content", "fetch", ("fetch",)),
+    EndpointCase("valyu", "search", "web", ("web", "academic")),
+    EndpointCase("valyu", "contents", "fetch", ("fetch",)),
+    EndpointCase("brightdata", "request", "web", ("web", "fetch")),
+    EndpointCase("zenrows", "scrape", "fetch", ("web", "fetch")),
 )

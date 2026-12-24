@@ -6,7 +6,10 @@ from types import MappingProxyType
 from ...contracts.instances import ProviderDefinition
 from .alphaxiv import DEFINITION as ALPHAXIV
 from .baiduqianfan import DEFINITION as BAIDUQIANFAN
+from .brightdata import DEFINITION as BRIGHTDATA
 from .tavily import DEFINITION as TAVILY
+from .valyu import DEFINITION as VALYU
+from .zenrows import DEFINITION as ZENROWS
 from .zhihu import DEFINITION as ZHIHU
 
 
@@ -22,4 +25,4 @@ def definition_map(*providers: ProviderDefinition) -> Mapping[str, ProviderDefin
 
 
 def builtin_definitions() -> Mapping[str, ProviderDefinition]:
-    return definition_map(TAVILY, ZHIHU, BAIDUQIANFAN, ALPHAXIV)
+    return definition_map(TAVILY, ZHIHU, BAIDUQIANFAN, ALPHAXIV, VALYU, BRIGHTDATA, ZENROWS)

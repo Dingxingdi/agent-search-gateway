@@ -18,11 +18,15 @@ from agent_search_gateway.providers.catalog import (
     build_provider_catalog,
     validate_custom_llm,
 )
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import (
+    BrightDataAdapter,
+    ValyuAdapter,
+    ZenRowsAdapter,
+    build_default_registry,
+)
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
-from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
 from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
@@ -37,10 +41,8 @@ from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
 from agent_search_gateway.providers.web.scrapingant import ScrapingAntAdapter
 from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
 from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
-from agent_search_gateway.providers.web.valyu import ValyuAdapter
 from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
-from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
 
@@ -639,3 +641,145 @@ def test_native_binding_does_not_retain_mutable_policy_metadata() -> None:
     with pytest.raises(TypeError):
         binding.policy.removed_config_keys["extra"] = "key"  # type: ignore[index]
     assert binding.policy.removed_config_keys == {"old": "new"}
+
+
+async def test_valyu_search_uses_two_bindings_in_one_endpoint() -> None:
+    from agent_search_gateway.contracts.execution import (
+        AcademicSearchProvider,
+        KeywordSearchProvider,
+    )
+    from agent_search_gateway.contracts.inputs import SearchInputs, prefer_terms
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.contracts.results import PaperSearchHit
+    from agent_search_gateway.errors import ProtocolFailure
+    from agent_search_gateway.observability import SecretValue
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from tests.support.http import RecordingJsonExecutor
+
+    catalog = builtin_definitions()
+    assert "valyu" in catalog
+    endpoint = catalog["valyu"].endpoints["search"]
+    assert endpoint.default_interface == "web"
+    general = endpoint.bindings[endpoint.default_interface]
+    papers = endpoint.bindings["academic"]
+    assert general.result_type is KeywordSearchHit
+    assert papers.result_type is PaperSearchHit
+    for binding in (general, papers):
+        assert binding.bind_search is prefer_terms
+        assert binding.policy is not None
+        for key in (
+            "query",
+            "queries",
+            "search_type",
+            "sources",
+            "included_sources",
+            "excluded_sources",
+        ):
+            with pytest.raises(OptionError, match="Protected"):
+                prepare_options(binding.policy, {key: []}, {})
+            with pytest.raises(OptionError, match="Protected"):
+                prepare_options(binding.policy, {}, {key: []})
+
+    url = "https://example.test/paper"
+    paper = {"source_type": "paper", "id": "42", "title": "Study", "url": url}
+    executor = RecordingJsonExecutor(
+        [
+            {"success": True, "results": [{"url": url}]},
+            {"success": True, "results": [paper, {"url": url}]},
+            {"success": True, "results": {}},
+        ]
+    )
+    secret = SecretValue("synthetic")
+    api_url = "https://valyu.example.test"
+    web = general.factory(name="valyu", api_url=api_url, secret=secret, http_executor=executor)
+    academic = papers.factory(executor, api_url=api_url, api_key=secret)
+    assert isinstance(web, KeywordSearchProvider)
+    assert isinstance(academic, AcademicSearchProvider)
+    assert general.bind_search is not None and papers.bind_search is not None
+    terms = general.bind_search(SearchInputs("K", "Q"), None, general.policy)
+    question = papers.bind_search(SearchInputs(None, "Q"), None, papers.policy)
+    assert terms and question
+    assert await web.search(terms.query) == [KeywordSearchHit(url)]
+    assert await academic.search(question.query) == [
+        PaperSearchHit("valyu", "42", "Study", url=url)
+    ]
+    with pytest.raises(ProtocolFailure):
+        await academic.search("bad envelope")
+    first, second, failed = executor.requests
+    assert first.url == second.url == api_url + "/v1/search"
+    assert first.headers == second.headers == {"X-API-Key": "synthetic"}
+    assert first.stage == "search" and second.stage == failed.stage == "paper_search"
+    assert first.json_body == {"query": "K", "search_type": "web"}
+    assert second.json_body == {
+        "query": "Q",
+        "search_type": "proprietary",
+        "included_sources": ["academic"],
+    }
+
+
+@pytest.mark.parametrize("name", ["valyu", "brightdata", "zenrows"])
+def test_shared_native_endpoint_inventory(name: str) -> None:
+    from agent_search_gateway.contracts.inputs import prefer_question, prefer_terms
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from tests.support.endpoint_cases import ENDPOINT_CASES
+
+    catalog = builtin_definitions()
+    assert name in catalog
+    provider = catalog[name]
+    assert provider.authentication == "required" and provider.contact == "none"
+    keys = {"api_url"}
+    if name == "brightdata":
+        keys.update({"search_zone", "fetch_zone"})
+    assert provider.allowed_config_keys == provider.required_config_keys == keys
+    assert provider.credential_option_keys == keys
+    assert {
+        operation: (endpoint.default_interface, tuple(endpoint.bindings))
+        for operation, endpoint in provider.endpoints.items()
+    } == {
+        case.endpoint: (case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == name
+    }
+    for endpoint in provider.endpoints.values():
+        for interface, binding in endpoint.bindings.items():
+            assert binding.supports_url is None and binding.policy is not None
+            if interface == "fetch":
+                assert binding.result_type is URLFetchCandidate and binding.bind_search is None
+            else:
+                assert binding.bind_search is (prefer_terms if name == "valyu" else prefer_question)
+
+
+async def test_valyu_contents_only_accepts_synchronous_fetch() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.observability import SecretValue
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.url_normalization import normalize_url
+    from tests.support.http import RecordingJsonExecutor
+
+    provider = builtin_definitions()["valyu"]
+    assert "contents" in provider.endpoints
+    binding = provider.endpoints["contents"].bindings["fetch"]
+    assert binding.policy is not None
+    for key in ("urls", "url", "async", "summary", "screenshot"):
+        with pytest.raises(OptionError, match="Protected"):
+            prepare_options(binding.policy, {}, {key: True})
+    url = normalize_url("https://example.test/paper")
+    item = {"status": "success", "url": url, "content": "text"}
+    executor = RecordingJsonExecutor([{"success": True, "results": [item]}])
+    member = binding.factory(
+        name="valyu",
+        secret=SecretValue("synthetic"),
+        api_url="https://valyu.test",
+        http_executor=executor,
+    )
+    assert isinstance(member, URLFetchProvider) and not isinstance(member, KeywordSearchProvider)
+    assert await member.fetch(url) == URLFetchCandidate("text", "text")
+    (request,) = executor.requests
+    assert request.url == "https://valyu.test/v1/contents"
+    assert request.json_body == {
+        "urls": [url],
+        "summary": False,
+        "screenshot": False,
+        "async": False,
+    }
