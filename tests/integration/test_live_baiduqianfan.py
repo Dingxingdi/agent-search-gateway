@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.providers.native.baiduqianfan.common import QianfanClient
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from tests.support.live_config import build_live_config, direct_adapters
 
@@ -81,8 +82,8 @@ class _Evidence(logging.Handler):
 
 
 @contextmanager
-def _collect_evidence(evidence: _Evidence) -> Iterator[None]:
-    logger = logging.getLogger(BaiduQianfanAdapter.__module__)
+def _collect_evidence(evidence: _Evidence, module: str) -> Iterator[None]:
+    logger = logging.getLogger(module)
     level, disabled, propagate = logger.level, logger.disabled, logger.propagate
     logger.disabled = False
     logger.propagate = False
@@ -109,7 +110,10 @@ async def _run(env: Mapping[str, str], client_factory: Callable[[], httpx.AsyncC
             adapter = adapters.require_web()
             if not isinstance(adapter, BaiduQianfanAdapter):
                 raise TypeError("Expected the Baidu Qianfan adapter")
-            with _collect_evidence(evidence):
+            with (
+                _collect_evidence(evidence, BaiduQianfanAdapter.__module__),
+                _collect_evidence(evidence, QianfanClient.__module__),
+            ):
                 # Retry-After can exceed the local backoff limit.
                 async with asyncio.timeout(_BUDGET_SECONDS):
                     await adapter.search("Python 官方文档", effective_options=options)

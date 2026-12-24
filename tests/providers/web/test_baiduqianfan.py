@@ -6,12 +6,17 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import KeywordSearchProvider
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import OptionError, prepare_options
 from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
+from tests.support.endpoint_cases import ENDPOINT_CASES
 from tests.support.http import RecordingJsonExecutor
 from tests.support.response_decoding import wire_decode_counts
 
@@ -233,7 +238,7 @@ async def test_baiduqianfan_classifies_rejected_media_by_selected_url(
     adapter = BaiduQianfanAdapter(
         name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
     )
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
 
     assert await adapter.search("media") == []
 
@@ -277,15 +282,16 @@ async def _search_http_branch(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> list[KeywordSearchHit]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = BaiduQianfanAdapter(
+        binding = builtin_definitions()["baiduqianfan"].endpoints[stage].bindings["web"]
+        adapter = binding.factory(
             name="baiduqianfan",
             secret=SecretValue("fixture-key"),
             http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="baiduqianfan", sleep=sleep
             ),
         )
-        search = adapter._search_web if stage == "web_search" else adapter._search_agentic
-        return await search("branch response")
+        assert isinstance(adapter, KeywordSearchProvider)
+        return await adapter.search("branch response")
 
 
 @pytest.mark.parametrize(
@@ -384,7 +390,7 @@ async def test_baiduqianfan_accepts_empty_and_null_modalities(agentic: object) -
 async def test_baiduqianfan_logs_only_safe_branch_diagnostics(
     empty: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
     web = [] if empty else [{"url": "https://example.test/web"}, {}]
     images = [] if empty else [{"url": "https://example.test/image"}, None, {}]
     adapter = BaiduQianfanAdapter(
@@ -472,7 +478,13 @@ async def test_baiduqianfan_ordinary_exception_text_is_never_rendered(
     assert [hit.url for hit in hits] == [signed_url]
     events = [r for r in caplog.records if getattr(r, "gateway_event", None)]
     adapter_events = [
-        r for r in events if r.name == "agent_search_gateway.providers.web.baiduqianfan"
+        r
+        for r in events
+        if r.name
+        in {
+            "agent_search_gateway.providers.web.baiduqianfan",
+            "agent_search_gateway.providers.native.baiduqianfan.common",
+        }
     ]
     summary, partial = sorted(adapter_events, key=lambda r: vars(r)["gateway_event"])
     assert vars(summary)["gateway_event"] == "provider_candidates_summary"
@@ -519,7 +531,7 @@ async def test_baiduqianfan_keeps_page_with_null_cards(caplog: pytest.LogCapture
         fixtures = {_WEB: "web_empty.json", _AGENTIC: "agentic_null_cards.json"}
         return httpx.Response(200, json=_fixture(fixtures[request.url.path]))
 
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
     hits = await _search_both(httpx.MockTransport(respond))
 
     assert hits == [
@@ -558,7 +570,7 @@ async def test_baiduqianfan_accepts_card_only_response(
     adapter = BaiduQianfanAdapter(
         name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
     )
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
 
     assert await adapter.search("cards") == []
 
@@ -596,7 +608,7 @@ async def test_baiduqianfan_rejects_bad_agentic_candidates_without_losing_siblin
     adapter = BaiduQianfanAdapter(
         name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
     )
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
 
     hits = await adapter.search("mixed agentic candidates")
 
@@ -634,14 +646,16 @@ async def test_baiduqianfan_validates_present_agentic_containers(
     malformed: dict[str, object],
 ) -> None:
     payload = {"image_result": {"images": []}, **malformed}
-    adapter = BaiduQianfanAdapter(
+    binding = builtin_definitions()["baiduqianfan"].endpoints["agentic_search"].bindings["web"]
+    adapter = binding.factory(
         name="baiduqianfan",
         secret=SecretValue("fixture-key"),
         http_executor=RecordingJsonExecutor([payload]),
     )
 
+    assert isinstance(adapter, KeywordSearchProvider)
     with pytest.raises(ExecutionFailure):
-        await adapter._search_agentic("invalid modality")
+        await adapter.search("invalid modality")
 
 
 @pytest.mark.parametrize("stage", ["web_search", "agentic_search"])
@@ -1130,3 +1144,116 @@ async def test_baiduqianfan_aggregates_two_failures_using_fixed_first_branch(
         in {"provider_partial_failure", "provider_completed", "provider_failed"}
         for record in caplog.records
     )
+
+
+async def test_agentic_endpoint_never_posts_web_messages() -> None:
+    providers = builtin_definitions()
+    assert "baiduqianfan" in providers
+    binding = providers["baiduqianfan"].endpoints["agentic_search"].bindings["web"]
+    assert binding.policy and binding.bind_search
+    options = prepare_options(binding.policy, {}, {"count": 5})
+    bound = binding.bind_search(SearchInputs("K", "Q"), options, binding.policy)
+    assert bound
+    executor = RecordingJsonExecutor([_fixture("agentic_card_only.json")])
+    adapter = binding.factory(name="baiduqianfan", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    assert await adapter.search(bound.query, effective_options=bound.options) == []
+    [request] = executor.requests
+    assert request.method == "POST"
+    assert request.url == f"https://qianfan.baidubce.com{_AGENTIC}"
+    assert request.json_body == {"query": "Q", "count": 5}
+    assert request.private_options
+
+
+def test_qianfan_search_endpoint_contracts() -> None:
+    provider = builtin_definitions()["baiduqianfan"]
+    assert provider.authentication == "required"
+    assert provider.allowed_config_keys == provider.credential_option_keys == {"api_url"}
+    assert not provider.required_config_keys
+    assert [
+        (name, endpoint.default_interface, tuple(endpoint.bindings))
+        for name, endpoint in provider.endpoints.items()
+    ] == [
+        (case.endpoint, case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == "baiduqianfan"
+    ]
+    for endpoint in provider.endpoints.values():
+        binding = endpoint.bindings["web"]
+        assert binding.result_type is KeywordSearchHit
+        assert binding.supports_url is None
+
+
+@pytest.mark.parametrize("stage", ["web_search", "agentic_search"])
+@pytest.mark.parametrize(
+    ("terms", "question", "expected"),
+    [("K", "Q", "Q"), ("K", None, "K"), (None, "Q", "Q")],
+)
+async def test_qianfan_endpoint_request(
+    stage: str, terms: str | None, question: str | None, expected: str
+) -> None:
+    binding = builtin_definitions()["baiduqianfan"].endpoints[stage].bindings["web"]
+    assert binding.policy and binding.bind_search
+    bound = binding.bind_search(SearchInputs(terms, question), None, binding.policy)
+    assert bound
+    web = stage == "web_search"
+    executor = RecordingJsonExecutor(
+        [_fixture("web_success.json" if web else "agentic_success.json")]
+    )
+    adapter = binding.factory(name="baiduqianfan", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    hits = await adapter.search(bound.query, effective_options=bound.options)
+    [request] = executor.requests
+    assert request.method == "POST"
+    assert request.url == f"https://qianfan.baidubce.com/v2/ai_search/{stage}"
+    assert request.headers == {"Authorization": "Bearer x"}
+    assert request.stage == stage
+    assert not request.private_options
+    if web:
+        assert request.json_body == {
+            "messages": [{"role": "user", "content": expected}],
+            "search_source": "baidu_search_v2",
+        }
+        assert [hit.title for hit in hits] == ["Web title"]
+    else:
+        assert request.json_body == {"query": expected}
+        assert [hit.raw_content for hit in hits] == ["Original page text."]
+
+
+@pytest.mark.parametrize("stage", ["web_search", "agentic_search"])
+def test_qianfan_endpoint_rejects_old_wrappers_and_controls(stage: str) -> None:
+    policy = builtin_definitions()["baiduqianfan"].endpoints[stage].bindings["web"].policy
+    assert policy
+    for key in (
+        "web_search",
+        "agentic_search",
+        "query",
+        "queries",
+        "q",
+        "messages",
+        "search_source",
+        "stream",
+        "response_format",
+    ):
+        with pytest.raises(OptionError):
+            prepare_options(policy, {key: {}}, {})
+        with pytest.raises(OptionError):
+            prepare_options(policy, {}, {key: {}})
+
+
+async def test_qianfan_timeout_and_empty_batch_are_independent() -> None:
+    endpoints = builtin_definitions()["baiduqianfan"].endpoints
+    executor = RecordingJsonExecutor([TimeoutError(), {"card_result": {"cards": None}}])
+    web, agentic = (
+        endpoints[name]
+        .bindings["web"]
+        .factory(name="baiduqianfan", secret=SecretValue("x"), http_executor=executor)
+        for name in ("web_search", "agentic_search")
+    )
+    assert isinstance(web, KeywordSearchProvider)
+    assert isinstance(agentic, KeywordSearchProvider)
+    with pytest.raises(TimeoutError):
+        await web.search("K")
+    assert [request.stage for request in executor.requests] == ["web_search"]
+    assert await agentic.search("K") == []
+    assert [request.stage for request in executor.requests] == ["web_search", "agentic_search"]

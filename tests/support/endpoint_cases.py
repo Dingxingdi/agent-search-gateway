@@ -16,4 +16,6 @@ ENDPOINT_CASES = (
     EndpointCase("tavily", "extract", "fetch", ("fetch",)),
     EndpointCase("zhihu", "zhihu_search", "web", ("web",)),
     EndpointCase("zhihu", "global_search", "web", ("web",)),
+    EndpointCase("baiduqianfan", "web_search", "web", ("web",)),
+    EndpointCase("baiduqianfan", "agentic_search", "web", ("web",)),
 )
