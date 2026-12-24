@@ -5,23 +5,26 @@ import shlex
 from collections.abc import Iterator, Mapping
 from io import StringIO
 from pathlib import Path
-from typing import Literal, Never, TextIO, cast
+from typing import Never, TextIO, cast
 
 import httpx
 import pytest
 
 from agent_search_gateway import __version__
-from agent_search_gateway.cli import _request_from_args, build_parser, main, run_command
-from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
-from agent_search_gateway.doctor import DoctorCheck, DoctorReport, DoctorStatus
-from agent_search_gateway.errors import ConfigFailure, DaemonUnavailable, ErrorCode, ProtocolFailure
-from agent_search_gateway.models import (
+from agent_search_gateway.cli.commands import main, run_command
+from agent_search_gateway.cli.parser import build_parser, request_from_args
+from agent_search_gateway.contracts.requests import (
+    FetchInstanceOverride,
+    FetchOverrides,
     Request,
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
     URLFetchRequest,
 )
+from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
+from agent_search_gateway.doctor import DoctorCheck, DoctorReport, DoctorStatus
+from agent_search_gateway.errors import ConfigFailure, DaemonUnavailable, ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import DebugLoggingSession
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
@@ -135,7 +138,7 @@ def test_help_examples_build_documented_requests(capsys: pytest.CaptureFixture[s
             if line.strip().startswith("asg "):
                 argv = shlex.split(line)
                 assert argv[:2] == ["asg", command]
-                requests.append(_request_from_args(parser.parse_args(argv[1:])))
+                requests.append(request_from_args(parser.parse_args(argv[1:])))
 
     url = "https://example.org/"
     assert requests == [
@@ -144,19 +147,25 @@ def test_help_examples_build_documented_requests(capsys: pytest.CaptureFixture[s
             question="How do graph models predict molecular properties?",
         ),
         SearchRequest(
-            keywords=("databases",),
-            providers={"dblp": (SearchEntry(interface="academic", extra_body={"h": 5}),)},
+            question="Which studies evaluate retrieval?",
+            providers={"tavily": (SearchEntry(instance="deep", extra_body={"max_results": 5}),)},
         ),
         URLFetchRequest(url),
         URLFetchRequest(url, "What is this domain used for?"),
-        URLFetchRequest(url, options={"decodo": {"main_content": True}}),
+        URLFetchRequest(
+            "https://example.org/article",
+            options={
+                "tavily": FetchOverrides(
+                    extra_body={"format": "markdown"},
+                    instances={"advanced": FetchInstanceOverride({"format": "text"})},
+                )
+            },
+        ),
     ]
     search = requests[1]
     assert isinstance(search, SearchRequest) and search.providers is not None
-    extra = search.providers["dblp"][0].extra_body
-    assert extra is not None and type(extra["h"]) is int
-    assert isinstance(requests[-1], URLFetchRequest)
-    assert requests[-1].options["decodo"]["main_content"] is True
+    extra = search.providers["tavily"][0].extra_body
+    assert extra is not None and type(extra["max_results"]) is int
 
 
 def test_status_parser_accepts_standalone_command() -> None:
@@ -207,19 +216,19 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
         "--question",
         " Compare their evidence ",
         "--providers",
-        '{"tavily":[{"interface":"web","extra_body":{"max_results":8}}],"arxiv":[{"interface":"academic"}],'
-        '"main":[{"interface":"web","model":"small"},{"interface":"web","model":"large"}]}',
+        '{"tavily":[{"instance":"deep","extra_body":{"max_results":8}}],"arxiv":[{"instance":"papers"}],'
+        '"main":[{"instance":"small"},{"instance":"large"}]}',
         "--include-others",
     ]
     expected = SearchRequest(
         keywords=("GRPO", "DAPO"),
-        question="Compare their evidence",
+        question=" Compare their evidence ",
         providers={
-            "tavily": (SearchEntry(extra_body={"max_results": 8}, interface="web"),),
-            "arxiv": (SearchEntry(interface="academic"),),
+            "tavily": (SearchEntry(extra_body={"max_results": 8}, instance="deep"),),
+            "arxiv": (SearchEntry(instance="papers"),),
             "main": (
-                SearchEntry(model="small", interface="web"),
-                SearchEntry(model="large", interface="web"),
+                SearchEntry(instance="small"),
+                SearchEntry(instance="large"),
             ),
         },
         include_others=True,
@@ -233,20 +242,18 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
         (["--keywords=-literal"], SearchRequest(keywords=("-literal",))),
         (["--keywords", ' "exact phrase" '], SearchRequest(keywords=('"exact phrase"',))),
         (["--keywords", " one  expression "], SearchRequest(keywords=("one  expression",))),
-        (["--question", " question "], SearchRequest(question="question")),
+        (["--question", " question "], SearchRequest(question=" question ")),
         (
             [
                 "--providers",
-                '{"semantic_scholar":[{"interface":"academic","extra_body":{"limit":5}}]}',
+                '{"semantic_scholar":[{"instance":"papers","extra_body":{"limit":5}}]}',
                 "--keywords",
                 " topic ",
             ],
             SearchRequest(
                 keywords=("topic",),
                 providers={
-                    "semantic_scholar": (
-                        SearchEntry(extra_body={"limit": 5}, interface="academic"),
-                    )
+                    "semantic_scholar": (SearchEntry(extra_body={"limit": 5}, instance="papers"),)
                 },
             ),
         ),
@@ -254,17 +261,12 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
             [
                 "--question",
                 " topic ",
-                '--providers={"Main":[{"interface":"web","model":" Model ",'
-                '"extra_body":{"temperature":0.2}}]}',
+                '--providers={"Main":[{"instance":" Model ","extra_body":{"temperature":0.2}}]}',
             ],
             SearchRequest(
-                question="topic",
+                question=" topic ",
                 providers={
-                    "Main": (
-                        SearchEntry(
-                            model=" Model ", extra_body={"temperature": 0.2}, interface="web"
-                        ),
-                    )
+                    "Main": (SearchEntry(instance=" Model ", extra_body={"temperature": 0.2}),)
                 },
             ),
         ),
@@ -272,12 +274,12 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
             [
                 "--question",
                 "topic",
-                '--providers={"Main":[{"interface":"web","extra_body":{"Main":{"native":true}}}]}',
+                '--providers={"Main":[{"instance":"deep","extra_body":{"Main":{"native":true}}}]}',
             ],
             SearchRequest(
                 question="topic",
                 providers={
-                    "Main": (SearchEntry(extra_body={"Main": {"native": True}}, interface="web"),)
+                    "Main": (SearchEntry(extra_body={"Main": {"native": True}}, instance="deep"),)
                 },
             ),
         ),
@@ -286,14 +288,14 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
                 "--keywords",
                 "topic",
                 "--providers",
-                '{"parallel":[{"interface":"web","extra_body":{"mode":"fast"}}],'
-                '"tavily":[{"interface":"web","extra_body":{"max_results":5}}]}',
+                '{"parallel":[{"instance":"deep","extra_body":{"mode":"fast"}}],'
+                '"tavily":[{"instance":"deep","extra_body":{"max_results":5}}]}',
             ],
             SearchRequest(
                 keywords=("topic",),
                 providers={
-                    "parallel": (SearchEntry(extra_body={"mode": "fast"}, interface="web"),),
-                    "tavily": (SearchEntry(extra_body={"max_results": 5}, interface="web"),),
+                    "parallel": (SearchEntry(extra_body={"mode": "fast"}, instance="deep"),),
+                    "tavily": (SearchEntry(extra_body={"max_results": 5}, instance="deep"),),
                 },
             ),
         ),
@@ -301,11 +303,11 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
             [
                 "--keywords",
                 "topic",
-                '--providers={"parallel":[{"interface":"web","extra_body":{}}]}',
+                '--providers={"parallel":[{"instance":"deep","extra_body":{}}]}',
             ],
             SearchRequest(
                 keywords=("topic",),
-                providers={"parallel": (SearchEntry(extra_body={}, interface="web"),)},
+                providers={"parallel": (SearchEntry(extra_body={}, instance="deep"),)},
             ),
         ),
         (
@@ -313,13 +315,13 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
                 "--keywords",
                 "topic",
                 "--providers",
-                '{"parallel":[{"interface":"web","extra_body":{"settings":{"native":true}}}]}',
+                '{"parallel":[{"instance":"deep","extra_body":{"settings":{"native":true}}}]}',
             ],
             SearchRequest(
                 keywords=("topic",),
                 providers={
                     "parallel": (
-                        SearchEntry(extra_body={"settings": {"native": True}}, interface="web"),
+                        SearchEntry(extra_body={"settings": {"native": True}}, instance="deep"),
                     )
                 },
             ),
@@ -331,7 +333,7 @@ async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path:
         "expression",
         "question",
         "paper",
-        "model",
+        "instance",
         "wrapped",
         "multiple",
         "single",
@@ -349,6 +351,26 @@ async def test_options_preserve_selection_and_positionals(
     )
 
 
+async def test_fetch_override_only_for_one_instance_before_url(tmp_path: Path) -> None:
+    options = '{"tavily":{"instances":{"advanced":{"extra_body":{"format":"text"}}}}}'
+    url = "https://example.org/article"
+    code, _, stderr, calls = await _invoke_selector_cli(
+        tmp_path, ["fetch", "--options", options, url, "focus"]
+    )
+    assert (code, stderr) == (0, "")
+    assert calls == [
+        URLFetchRequest(
+            url,
+            "focus",
+            {
+                "tavily": FetchOverrides(
+                    instances={"advanced": FetchInstanceOverride({"format": "text"})}
+                )
+            },
+        )
+    ]
+
+
 async def test_fetch_focus_before_options(tmp_path: Path) -> None:
     assert await _invoke_selector_cli(
         tmp_path,
@@ -356,7 +378,7 @@ async def test_fetch_focus_before_options(tmp_path: Path) -> None:
             "fetch",
             " https://EXAMPLE.com/a ",
             " focus ",
-            '--options={"firecrawl":{"parsers":["pdf"]}}',
+            '--options={"firecrawl":{"extra_body":{"parsers":["pdf"]}}}',
         ],
     ) == (
         0,
@@ -364,7 +386,9 @@ async def test_fetch_focus_before_options(tmp_path: Path) -> None:
         "",
         [
             URLFetchRequest(
-                "https://example.com/a", "focus", options={"firecrawl": {"parsers": ["pdf"]}}
+                "https://example.com/a",
+                "focus",
+                options={"firecrawl": FetchOverrides({"parsers": ["pdf"]})},
             )
         ],
     )
@@ -387,7 +411,7 @@ async def test_fetch_options_after_url(
         0,
         "/tmp/result.jsonl\n",
         "",
-        [URLFetchRequest(url, focus, options={"firecrawl": {}})],
+        [URLFetchRequest(url, focus, options={"firecrawl": FetchOverrides()})],
     )
 
 
@@ -475,18 +499,20 @@ def test_status_usage_is_safe_before_runtime_access(
     "raw",
     [
         '{"private-marker":',
-        r'{"a":[{"interface":"web","extra_body":{"private-marker":0,"\u0070rivate-marker":1}}]}',
+        r'{"a":[{"instance":"deep","extra_body":{"private-marker":0,"\u0070rivate-marker":1}}]}',
         '{"a":[{"extra_body":{"private-marker":' + "[" * 32 + "]" * 32 + "}}]}",
-        r'{"a":[{"interface":"academic","extra_body":{"private-marker":"\ud800"}}]}',
+        r'{"a":[{"instance":"papers","extra_body":{"private-marker":"\ud800"}}]}',
         "null",
         '["private-marker"]',
         '{"a":{"private-marker":1}}',
         '{"a":"private-marker"}',
-        '{"a":[{"interface":"web"}],"private-marker":{}}',
-        '{"a":[{"interface":"web","extra_body":{"private-marker":1e999}}]}',
-        '{"a":[{"interface":"web","private-marker":1}]}',
-        '{"a":[{"interface":"web","extra_body":null}]}',
-        '{"a":[{"interface":"web","model":null}]}',
+        '{"a":[{"instance":"deep"}],"private-marker":{}}',
+        '{"a":[{"instance":"deep","extra_body":{"private-marker":1e999}}]}',
+        '{"a":[{"instance":"deep","private-marker":1}]}',
+        '{"a":[{"instance":"deep","extra_body":null}]}',
+        '{"a":[{"instance":null}]}',
+        '{"a":[{"interface":"web"}]}',
+        '{"a":[{"model":"private-marker"}]}',
         '{"a":[]}',
         '{"web:private-marker":[{}]}',
         '{"a":[{"interface":"fetch"}]}',
@@ -506,7 +532,9 @@ def test_status_usage_is_safe_before_runtime_access(
         "nonfinite",
         "entry-shorthand",
         "null-body",
-        "null-model",
+        "null-instance",
+        "legacy-interface",
+        "legacy-model",
         "empty-array",
         "old-prefix",
         "non-search-interface",
@@ -520,6 +548,8 @@ async def test_options_rejected_before_socket(tmp_path: Path, raw: str) -> None:
     )
     assert (code, stdout, calls) == (1, "", [])
     assert stderr.startswith("Invalid ")
+    if '"interface":' in raw or '"model":' in raw:
+        assert "asg status" in stderr and "instance" in stderr
     assert "private-marker" not in stderr
 
 
@@ -529,7 +559,10 @@ async def test_options_rejected_before_socket(tmp_path: Path, raw: str) -> None:
         '["private-marker"]',
         '{"objective":"private-marker"}',
         '{"private-marker":',
-        '{"a":{"private-marker":0,"private-marker":1}}',
+        '{"a":{"extra_body":{"private-marker":0,"private-marker":1}}}',
+        '{"x":{"instances":{"private-marker":{"extra_body":null}}}}',
+        '{"x":{"instances":{"private-marker":{"extra_body":{"limit":NaN}}}}}',
+        '{"x":{"format":"private-marker"}}',
     ],
 )
 async def test_fetch_options_rejected_before_socket(tmp_path: Path, raw: str) -> None:
@@ -537,7 +570,10 @@ async def test_fetch_options_rejected_before_socket(tmp_path: Path, raw: str) ->
         tmp_path, ["fetch", "https://example.com", "--options", raw]
     )
     assert (code, stdout, calls) == (1, "", [])
-    assert stderr.startswith("Invalid --options: ")
+    assert stderr in (
+        "Invalid --options JSON\n",
+        "Invalid fetch options. Use extra_body or instances with names from 'asg status'.\n",
+    )
     assert "private-marker" not in stderr
 
 
@@ -550,43 +586,61 @@ def test_options_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert caught.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "secrets" in help_text
+    assert "asg status" in help_text and "exact" in help_text
     if command == "fetch":
         assert "--options JSON" in help_text
-        assert '{"name":{"field":1}}' in help_text
+        assert "instances.<name>.extra_body" in help_text
         assert "native or LLM" in help_text and "provider name" in help_text
         assert "does not select providers" in help_text
-        assert "map only" in help_text
+        for phrase in (
+            "in-flight work",
+            "cached content",
+            "earlier candidate",
+            "priority",
+            "instance only",
+            "dependency failure",
+        ):
+            assert phrase in help_text
         assert "--provider" not in help_text
     else:
         for flag in ("--keywords", "--question", "--providers JSON", "--include-others"):
             assert flag in help_text
         assert "--options" not in help_text
-        assert '{"name":[{"interface":"web"}]}' in help_text
+        for phrase in (
+            "unlisted providers",
+            "Missing required input",
+            "Repeated entries",
+            "retry",
+            "Omit instance",
+        ):
+            assert phrase in help_text
+        assert '"interface":' not in help_text and '"model":' not in help_text
         assert "extra charges" in help_text
+        assert "case-sensitive" in help_text and "display fields only" in help_text
 
 
 @pytest.mark.parametrize(
-    ("selector", "interface", "model"),
+    ("selector", "instance"),
     [
-        ("MixedCase", "web", None),
-        ("MixedCase", "academic", None),
-        ("OpenAI_Main", "web", None),
-        ("AgY", "web", None),
-        ("OpenAI_Main", "web", "  Model-Name  "),
-        ("AgY", "web", "  Pinned-Model  "),
-        ("OpenAI_Main", "web", "new-model"),
-        ("AgY", "web", "new-model"),
+        ("MixedCase", None),
+        ("MixedCase", "deep"),
+        ("OpenAI_Main", "papers"),
+        ("AgY", "fast"),
+        ("OpenAI_Main", "  Model-Name  "),
+        ("AgY", "  Pinned-Model  "),
+        ("OpenAI_Main", "试\n:deep"),
+        ("AgY", "new-model"),
     ],
 )
 async def test_cli_selector_combinations(
-    tmp_path: Path, selector: str, interface: Literal["web", "academic"], model: str | None
+    tmp_path: Path, selector: str, instance: str | None
 ) -> None:
-    selection = {selector: [{"interface": interface, **({"model": model} if model else {})}]}
-    entry = SearchEntry(model=model, interface=interface)
+    selection = {selector: [{"instance": instance} if instance is not None else {}]}
+    entry = SearchEntry(instance=instance)
     argv = ["search", "--question", "  prompt  ", "--providers", json.dumps(selection)]
     code, stdout, stderr, calls = await _invoke_selector_cli(tmp_path, argv)
     assert (code, stdout, stderr) == (0, "/tmp/result.jsonl\n", "")
-    assert calls == [SearchRequest(question="prompt", providers={selector: (entry,)})]
+    assert calls == [SearchRequest(question="  prompt  ", providers={selector: (entry,)})]
 
 
 @pytest.mark.parametrize("selector", [None, "main", "helper"])
@@ -594,13 +648,14 @@ async def test_cli_selector_combinations(
 async def test_cli_rejects_blank_selector_before_socket(
     tmp_path: Path, selector: str | None, blank: str
 ) -> None:
-    raw = json.dumps({blank: [{}]} if selector is None else {selector: [{"model": blank}]})
+    raw = json.dumps({blank: [{}]} if selector is None else {selector: [{"instance": blank}]})
     assert await _invoke_selector_cli(
         tmp_path, ["search", "--question", "text", "--providers", raw]
     ) == (
         1,
         "",
-        "Invalid search providers\n",
+        "Invalid search providers. Entries accept only instance and extra_body. "
+        "Use 'asg status' to choose an instance.\n",
         [],
     )
 
@@ -738,7 +793,7 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
             "--keywords",
             "  papers  ",
             "--providers",
-            '{"arxiv":[{"interface":"academic"}]}',
+            '{"arxiv":[{"instance":"papers"}]}',
         ]
     ) == (
         0,
@@ -746,12 +801,12 @@ async def test_cli_renders_exact_stdout_stderr_and_exit_codes(tmp_path: Path) ->
         "",
     )
     assert calls[-1] == SearchRequest(
-        keywords=("papers",), providers={"arxiv": (SearchEntry(interface="academic"),)}
+        keywords=("papers",), providers={"arxiv": (SearchEntry(instance="papers"),)}
     )
 
     response = SuccessResponse("/tmp/model.jsonl")
     assert await invoke(["search", "--question", "  prompt  "]) == (0, "/tmp/model.jsonl\n", "")
-    assert calls[-1] == SearchRequest(question="prompt")
+    assert calls[-1] == SearchRequest(question="  prompt  ")
 
     response = SuccessResponse("content")
     assert await invoke(["fetch", " https://EXAMPLE.com/a ", "   "]) == (
@@ -967,8 +1022,10 @@ async def test_status_does_not_load_configuration_or_runtime(
     config_kind: str,
     environ_kind: str,
 ) -> None:
-    from agent_search_gateway import cli, config, doctor
+    from agent_search_gateway import config
+    from agent_search_gateway.cli import commands as cli
     from agent_search_gateway.daemon import server as daemon
+    from agent_search_gateway.doctor import checks as doctor
     from agent_search_gateway.runtime import Runtime
 
     paths = RuntimePaths.from_home(tmp_path)
@@ -1002,7 +1059,7 @@ async def test_status_does_not_load_configuration_or_runtime(
     else:
         environ = None
 
-    monkeypatch.setattr(cli, "_request_from_args", forbidden)
+    monkeypatch.setattr(cli, "request_from_args", forbidden)
     for module in (config, daemon, doctor):
         monkeypatch.setattr(module, "load_toml", forbidden)
         monkeypatch.setattr(module, "resolve_config", forbidden)
@@ -1061,8 +1118,9 @@ async def test_status_internal_failure_is_concise(tmp_path: Path) -> None:
 
 
 async def test_status_unsupported_probe_state_is_an_internal_failure(tmp_path: Path) -> None:
+    from agent_search_gateway.cli.commands import run_status
     from agent_search_gateway.daemon.socket_probe import SocketProbeResult, SocketState
-    from agent_search_gateway.status import StatusObservation, run_status
+    from agent_search_gateway.daemon.status import StatusObservation
 
     paths = RuntimePaths.from_home(tmp_path)
     calls: list[Path] = []
@@ -1224,3 +1282,142 @@ async def test_doctor_unexpected_internal_failure_is_concise(tmp_path: Path) -> 
     assert stdout.getvalue() == ""
     assert stderr.getvalue() == "[fail] doctor internal error\n"
     assert "sensitive internal detail" not in stderr.getvalue()
+
+
+async def test_help_example_selects_exactly_one_advertised_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agent_search_gateway.daemon.protocol import encode_request, encode_response
+
+    monkeypatch.setenv("COLUMNS", "38")
+    parser = build_parser()
+    examples = {}
+    for command, flag in (("search", "--providers"), ("fetch", "--options")):
+        with pytest.raises(SystemExit) as caught:
+            parser.parse_args([command, "--help"])
+        assert caught.value.code == 0
+        output = capsys.readouterr()
+        assert output.err == ""
+        lines = [line for line in output.out.splitlines() if line.strip().startswith("asg ")]
+        [argv] = [shlex.split(line) for line in lines if flag in line]
+        assert argv[:2] == ["asg", command]
+        examples[command] = argv[1:]
+    assert '"instance":"deep"' in examples["search"][-1]
+    assert '"advanced"' in examples["fetch"][-1]
+
+    name = '试\n"\x1b[2J'
+    inventory = {
+        "running": True,
+        "providers": {
+            "tavily": {
+                "type": "native",
+                "instances": {
+                    "fast": {"interface": "web", "endpoint": "search"},
+                    "deep": {"interface": "web", "endpoint": "search"},
+                    "advanced": {"interface": "fetch", "endpoint": "extract"},
+                },
+            },
+            name: {"type": "llm", "instances": {name: {"interface": "academic", "model": name}}},
+        },
+    }
+    received = []
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        received.append(json.loads(await reader.readline()))
+        writer.write(encode_response(SuccessResponse(json.dumps(inventory))))
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    paths = RuntimePaths(tmp_path / "config", tmp_path / "gateway.sock", tmp_path / "results")
+    stdout, stderr = StringIO(), StringIO()
+    async with await asyncio.start_unix_server(respond, path=paths.socket_file):
+        code = await run_command(parser.parse_args(["status"]), paths, stdout=stdout, stderr=stderr)
+    assert (code, stderr.getvalue(), received) == (0, "", [{"type": "status"}])
+    status = stdout.getvalue()
+    assert status.isascii() and "\x1b" not in status
+    assert status.count(json.dumps(name)) == 3
+    assert [line for line in status.splitlines() if 'provider="tavily"' in line] == [
+        '  provider="tavily" type=native instance="fast" interface=web endpoint="search"',
+        '  provider="tavily" type=native instance="deep" interface=web endpoint="search"',
+        '  provider="tavily" type=native instance="advanced" interface=fetch endpoint="extract"',
+    ]
+    for command, expected in (
+        (
+            "search",
+            {
+                "type": "search",
+                "question": "Which studies evaluate retrieval?",
+                "providers": {"tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}]},
+            },
+        ),
+        (
+            "fetch",
+            {
+                "type": "fetch",
+                "url": "https://example.org/article",
+                "focus": None,
+                "options": {
+                    "tavily": {
+                        "extra_body": {"format": "markdown"},
+                        "instances": {"advanced": {"extra_body": {"format": "text"}}},
+                    }
+                },
+            },
+        ),
+    ):
+        request = request_from_args(parser.parse_args(examples[command]))
+        assert json.loads(encode_request(request)) == expected
+
+
+@pytest.mark.parametrize(
+    ("argv", "response", "diagnostic"),
+    [
+        (["search", "--question", "q"], "relative/private-marker", "Invalid daemon response"),
+        (["search", "--question", "q"], "/result\nprivate-marker", "Invalid daemon response"),
+        (["search", "--question", "q"], "/result\x00private-marker", "Invalid daemon response"),
+        (["search", "--question", "q", "--providers", '{"x":[{}]}'], None, "asg status"),
+        (["fetch", "https://example.org", "--options", '{"x":{}}'], None, "asg status"),
+    ],
+)
+async def test_invalid_success_or_unknown_target_has_no_output(
+    tmp_path: Path, argv: list[str], response: str | None, diagnostic: str
+) -> None:
+    async def client(path: Path, request: Request) -> Response:
+        if response is None:
+            return ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid provider options")
+        return SuccessResponse(response)
+
+    stdout, stderr = StringIO(), StringIO()
+    code = await run_command(
+        build_parser().parse_args(argv),
+        RuntimePaths.from_home(tmp_path),
+        client=client,
+        stdout=stdout,
+        stderr=stderr,
+    )
+    assert (code, stdout.getvalue()) == (1, "")
+    assert diagnostic in stderr.getvalue()
+    assert "private-marker" not in stderr.getvalue()
+
+
+@pytest.mark.parametrize("argv", [["search", "--question", "q"], ["fetch", "https://example.org"]])
+async def test_cli_reports_connection_error_without_private_details(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    async def client(path: Path, request: Request) -> Response:
+        raise ConnectionResetError("private-marker")
+
+    stdout, stderr = StringIO(), StringIO()
+    code = await run_command(
+        build_parser().parse_args(argv),
+        RuntimePaths.from_home(tmp_path),
+        client=client,
+        stdout=stdout,
+        stderr=stderr,
+    )
+    assert (code, stdout.getvalue(), stderr.getvalue()) == (
+        1,
+        "",
+        "Unable to communicate with the daemon.\n",
+    )

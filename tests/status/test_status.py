@@ -10,20 +10,27 @@ from typing import cast
 import httpx
 import pytest
 
+from agent_search_gateway.cli.commands import run_status
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.inventory import (
+    PublicInstance,
     PublicInventory,
+    PublicProvider,
     encode_inventory,
     parse_inventory,
 )
 from agent_search_gateway.daemon.socket_probe import SocketProbeResult, SocketState
-from agent_search_gateway.models import ProviderInventory
+from agent_search_gateway.daemon.status import StatusObservation
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.runtime.inventory import public_inventory
-from agent_search_gateway.status import StatusObservation, run_status
 from tests.support.http import recording_response_transport
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+_NOTE = (
+    "Read-only snapshot. Restart after configuration changes. "
+    "This list does not indicate health or remaining quota.\n"
+)
 
 
 @pytest.mark.parametrize(
@@ -31,11 +38,29 @@ from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
     [
         (
             SocketState.LIVE,
-            (("A_1-.x", ("web", "academic", "fetch")),),
-            "[ok] daemon running\nEnabled providers:\n  A_1-.x  web, academic, fetch\n",
+            (
+                PublicProvider(
+                    "A_1-.x",
+                    "agent",
+                    (
+                        PublicInstance("default", "web"),
+                        PublicInstance("papers", "academic", model="chosen"),
+                        PublicInstance("page", "fetch"),
+                    ),
+                ),
+            ),
+            "[ok] daemon running\nEnabled public instances:\n"
+            '  provider="A_1-.x" type=agent instance="default" interface=web\n'
+            '  provider="A_1-.x" type=agent instance="papers" interface=academic model="chosen"\n'
+            '  provider="A_1-.x" type=agent instance="page" interface=fetch\n' + _NOTE,
             0,
         ),
-        (SocketState.LIVE, (), "[ok] daemon running\nEnabled providers: (none)\n", 0),
+        (
+            SocketState.LIVE,
+            (),
+            "[ok] daemon running\nEnabled public instances: (none)\n" + _NOTE,
+            0,
+        ),
         (
             SocketState.LIVE,
             None,
@@ -71,7 +96,7 @@ from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 )
 async def test_status_maps_classified_state_once(
     state: SocketState,
-    providers: ProviderInventory | None,
+    providers: PublicInventory | None,
     expected_output: str,
     expected_exit: int,
     capsys: pytest.CaptureFixture[str],
@@ -101,6 +126,20 @@ async def test_status_maps_classified_state_once(
             " \r\ndenied\t" + "x" * 301,
             "unable to inspect daemon socket: denied " + "x" * 292 + "…",
             id="reason-whitespace-and-300-character-bound",
+        ),
+        pytest.param(
+            SocketState.OS_ERROR,
+            Path("/tmp/gateway.sock"),
+            "denied\x1b[2J\u202e",
+            r"unable to inspect daemon socket: denied\x1b[2J\u202e",
+            id="reason-terminal-controls",
+        ),
+        pytest.param(
+            SocketState.REFUSED,
+            Path("/tmp/\x1b[31m"),
+            "",
+            r"daemon socket is stale or refusing connections: /tmp/\x1b[31m",
+            id="path-terminal-controls",
         ),
         pytest.param(
             SocketState.REFUSED,
@@ -193,16 +232,23 @@ async def test_status_unusual_alias_is_one_lossless_ascii_row(name: str) -> None
     stdout = StringIO()
 
     async def read(_path: Path) -> StatusObservation:
-        return StatusObservation(SocketProbeResult(SocketState.LIVE), ((name, ("web",)),))
+        return StatusObservation(
+            SocketProbeResult(SocketState.LIVE),
+            (PublicProvider(name, "native", (PublicInstance(name, "web", endpoint=name),)),),
+        )
 
     code = await run_status(Path("/tmp/gateway.sock"), stdout=stdout, status_reader=read)
 
     assert code == 0
+    quoted = json.dumps(name, ensure_ascii=True)
     assert stdout.getvalue() == (
-        f"[ok] daemon running\nEnabled providers:\n  {json.dumps(name, ensure_ascii=True)}  web\n"
+        "[ok] daemon running\nEnabled public instances:\n"
+        f"  provider={quoted} type=native instance={quoted} interface=web endpoint={quoted}\n"
+        + _NOTE
     )
+    assert stdout.getvalue().isascii()
     row = stdout.getvalue().splitlines()[2]
-    assert json.loads(row.removeprefix("  ").removesuffix("  web")) == name
+    assert json.loads(row.split(" endpoint=", 1)[1]) == name
 
 
 async def _snapshot(config: ResolvedConfig, *, enabled: int) -> PublicInventory:
