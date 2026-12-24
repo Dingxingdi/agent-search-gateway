@@ -1,4 +1,4 @@
-"""Strict search request fields, independent of runtime provider selection."""
+"""Strict Search and Fetch fields, independent of runtime provider selection."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -30,8 +30,8 @@ _INVALID_PROVIDERS = (
 _INVALID_TEXT = "Search text must be a nonblank UTF-8 string"
 
 
-def _require_text(value: object, message: str) -> str:
-    if isinstance(value, str) and value.strip():
+def _require_text(value: object, message: str, *, allow_blank: bool = False) -> str:
+    if isinstance(value, str) and (allow_blank or value.strip()):
         try:
             value.encode("utf-8")
             return value
@@ -47,19 +47,23 @@ def _normalize_keywords(value: object) -> tuple[str, ...]:
     return tuple(_require_text(term, _INVALID_TEXT).strip() for term in value)
 
 
+def _parse_extra_body(row: dict[str, object], message: str) -> NativeOptions | None:
+    if "extra_body" not in row:
+        return None
+    try:
+        return validate_request_override(row["extra_body"])
+    except OptionError:
+        pass
+    raise InputFailure(ErrorCode.BAD_REQUEST, message)
+
+
 def _parse_entry(value: object) -> SearchEntry:
     if not isinstance(value, dict) or value.keys() - _ENTRY_FIELDS:
         raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_PROVIDERS)
     instance = None
     if "instance" in value:
         instance = _require_text(value["instance"], _INVALID_PROVIDERS)
-    if "extra_body" not in value:
-        return SearchEntry(instance)
-    try:
-        return SearchEntry(instance, validate_request_override(value["extra_body"]))
-    except OptionError:
-        pass
-    raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_PROVIDERS)
+    return SearchEntry(instance, _parse_extra_body(value, _INVALID_PROVIDERS))
 
 
 def _parse_providers(value: object) -> dict[str, tuple[SearchEntry, ...]]:
@@ -98,12 +102,15 @@ def parse_search_request(fields: object) -> SearchRequest:
     )
 
 
+def _body_fields(body: NativeOptions | None) -> dict[str, object]:
+    return {} if body is None else {"extra_body": validate_native(body)}
+
+
 def _entry_fields(entry: SearchEntry) -> dict[str, object]:
     fields: dict[str, object] = {}
     if entry.instance is not None:
         fields["instance"] = entry.instance
-    if entry.extra_body is not None:
-        fields["extra_body"] = validate_native(entry.extra_body)
+    fields.update(_body_fields(entry.extra_body))
     return fields
 
 
@@ -121,4 +128,82 @@ def search_request_fields(request: SearchRequest) -> dict[str, object]:
         }
     if request.include_others is not None:
         fields["include_others"] = request.include_others
+    return fields
+
+
+@dataclass(frozen=True, slots=True)
+class FetchInstanceOverride:
+    extra_body: NativeOptions | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class FetchOverrides:
+    extra_body: NativeOptions | None = field(default=None, repr=False)
+    instances: Mapping[str, FetchInstanceOverride] | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class URLFetchRequest:
+    url: str = field(repr=False)
+    focus: str | None = field(default=None, repr=False)
+    options: Mapping[str, FetchOverrides] = field(default_factory=dict, repr=False)
+
+
+_FETCH_FIELDS = frozenset({"url", "focus", "options"})
+_INVALID_FETCH = "Invalid fetch options. Use extra_body or instances with names from 'asg status'."
+
+
+def _parse_fetch_overrides(row: object) -> FetchOverrides:
+    if not isinstance(row, dict) or row.keys() - {"extra_body", "instances"}:
+        raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_FETCH)
+    body = _parse_extra_body(row, _INVALID_FETCH)
+    if "instances" not in row:
+        return FetchOverrides(body)
+    entries = row["instances"]
+    if not isinstance(entries, dict):
+        raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_FETCH)
+    instances = {}
+    for key, entry in entries.items():
+        name = _require_text(key, _INVALID_FETCH)
+        if not isinstance(entry, dict) or entry.keys() - {"extra_body"}:
+            raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_FETCH)
+        instances[name] = FetchInstanceOverride(_parse_extra_body(entry, _INVALID_FETCH))
+    return FetchOverrides(body, instances)
+
+
+def parse_fetch_request(fields: object) -> URLFetchRequest:
+    """Decode a Fetch request without selecting instances or normalizing the URL."""
+    if not isinstance(fields, dict) or not {"url", "focus"} <= fields.keys() <= _FETCH_FIELDS:
+        raise InputFailure(ErrorCode.BAD_REQUEST, "Invalid fetch request")
+    url = _require_text(fields["url"], "Invalid fetch request", allow_blank=True)
+    focus = fields["focus"]
+    if focus is not None:
+        focus = _require_text(focus, "Invalid fetch request", allow_blank=True)
+    options = fields.get("options", {})
+    if not isinstance(options, dict):
+        raise InputFailure(ErrorCode.BAD_REQUEST, _INVALID_FETCH)
+    return URLFetchRequest(
+        url,
+        focus,
+        {
+            _require_text(name, _INVALID_FETCH): _parse_fetch_overrides(row)
+            for name, row in options.items()
+        },
+    )
+
+
+def fetch_request_fields(request: URLFetchRequest) -> dict[str, object]:
+    """Own the encoded JSON and preserve each explicitly named, even empty, target."""
+    fields: dict[str, object] = {"url": request.url, "focus": request.focus}
+    if request.options:
+        options = {}
+        for provider, override in request.options.items():
+            row = _body_fields(override.extra_body)
+            if override.instances is not None:
+                row["instances"] = {
+                    name: _body_fields(entry.extra_body)
+                    for name, entry in override.instances.items()
+                }
+            options[provider] = row
+        fields["options"] = options
     return fields

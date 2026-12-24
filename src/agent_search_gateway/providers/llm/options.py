@@ -5,7 +5,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 from ...contracts.execution import LLMInvocation
-from ...contracts.options import OperationPolicy, OptionError, merge_request_options
+from ...contracts.options import NativeOptions, OperationPolicy, OptionError, merge_request_options
 from ...models import SearchEntry
 
 CHAT_RESERVED_FIELDS = frozenset({"model", "messages"})
@@ -34,10 +34,17 @@ LLM_PROTOCOL_PAIRS = frozenset({_CHAT_PAIR, *_NATIVE_FORBIDDEN_FIELDS})
 
 def llm_policy(protocol: str, endpoint: str) -> OperationPolicy:
     """Use the same owned fields for configured instances and request overrides."""
+
+    def validate_layer(fields: NativeOptions) -> None:
+        error = native_llm_option_error(protocol, endpoint, fields, require_defaults=False)
+        if error is not None:
+            raise OptionError(error)
+
     pair = protocol, endpoint
     protected = CHAT_RESERVED_FIELDS if pair == _CHAT_PAIR else _NATIVE_FORBIDDEN_FIELDS[pair]
     return OperationPolicy(
         protected=tuple((name,) for name in protected),
+        validate_layer=validate_layer,
         required_defaults=("max_tokens",) if pair == ("anthropic", "messages") else (),
     )
 

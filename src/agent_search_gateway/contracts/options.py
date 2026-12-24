@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlencode
 NativeOptions: TypeAlias = dict[str, object]
 OptionsMap: TypeAlias = dict[str, NativeOptions]
 
+_OMITTED = object()
 _MAX_NATIVE_DEPTH = 32
 # HTTPX rejects a query component longer than 65,536 encoded bytes.
 _MAX_QUERY_BYTES = 65_536
@@ -28,6 +29,7 @@ class OperationPolicy:
     query_paths: tuple[tuple[str, ...], ...] = ()
     endpoint_query_keys: frozenset[str] = field(default=frozenset(), repr=False)
     required_defaults: tuple[str, ...] = ()
+    validate_layer: Callable[[NativeOptions], None] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -398,6 +400,13 @@ def _checked_layer(policy: OperationPolicy, value: object) -> NativeOptions:
             if index == len(path) - 1 or not isinstance(child, dict):
                 raise OptionError("Protected provider option")
             current = child
+    if policy.endpoint_query_keys:
+        for query in _query_objects(policy, fields):
+            if not policy.endpoint_query_keys.isdisjoint(query):
+                raise OptionError("Protected provider option")
+    if policy.validate_layer is not None:
+        # A validator must not mutate the checked tree before the overlay.
+        policy.validate_layer(validate_native(fields))
     return fields
 
 
@@ -429,22 +438,26 @@ def _validate_effective(policy: OperationPolicy, fields: NativeOptions) -> Nativ
     return _checked_layer(policy, fields)
 
 
-def resolve_options(policy: OperationPolicy, configured: object, override: object) -> NativeOptions:
-    """Resolve one operation without retaining references to any input."""
+def resolve_options(
+    policy: OperationPolicy,
+    configured: object,
+    override: object,
+    *,
+    instance_override: object = _OMITTED,
+) -> NativeOptions:
+    """Check each layer before merging, then validate the effective operation."""
     config = _checked_layer(policy, configured)
     request = _checked_layer(policy, override)
+    local = {} if instance_override is _OMITTED else _checked_layer(policy, instance_override)
     if policy.missing_default(config) is not None:
         raise OptionError("Missing required provider default")
-    if policy.endpoint_query_keys:
-        for layer in (config, request):
-            for query in _query_objects(policy, layer):
-                if not policy.endpoint_query_keys.isdisjoint(query):
-                    raise OptionError("Protected provider option")
-    if request:
-        # Validate configuration independently so a request cannot repair it.
+    if request or local:
+        # A request cannot repair an invalid configuration. The two partial
+        # overrides may, however, supply complementary fields.
         if policy.validate is not None or policy.query_paths:
             _validate_effective(policy, validate_native(config))
         _overlay(config, request)
+        _overlay(config, local)
     return _validate_effective(policy, config)
 
 
@@ -453,14 +466,18 @@ def prepare_options(
     configured: object,
     override: object,
     *,
+    instance_override: object = _OMITTED,
     transport_kinds: tuple[str, ...] = (),
 ) -> PreparedOptions:
     """Track privacy from explicit inputs independently of the resolved fields."""
-    values = resolve_options(policy, configured, override)
+    values = resolve_options(policy, configured, override, instance_override=instance_override)
     if policy.validate_transport is not None:
         for kind in transport_kinds:
             policy.validate_transport(validate_native(values), kind)
-    return PreparedOptions(values, private=bool(configured or override))
+    private = bool(
+        configured or override or (instance_override is not _OMITTED and instance_override)
+    )
+    return PreparedOptions(values, private=private)
 
 
 def compose_parameters(core: Mapping[str, object], native: Mapping[str, object]) -> NativeOptions:
