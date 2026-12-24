@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -6,8 +7,8 @@ from agent_search_gateway.doctor import (
     DoctorCheck,
     DoctorStatus,
     probe_directory_writable,
-    run_doctor,
 )
+from agent_search_gateway.doctor.checks import run_doctor
 from agent_search_gateway.storage.paths import RuntimePaths
 
 
@@ -115,3 +116,33 @@ def test_doctor_directory_probe_cleanup_failure_is_reported(
         for probe in owned_probes:
             original_unlink(probe, missing_ok=True)
     assert list(directory.iterdir()) == []
+
+
+def test_probe_leaves_replaced_entry_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = os.write
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"foreign file")
+
+    def replace_probe(fd: int, data: bytes) -> int:
+        (probe,) = tmp_path.glob(".agent-search-gateway-doctor-*")
+        replacement.replace(probe)
+        return write(fd, data)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(os, "write", replace_probe)
+        check = probe_directory_writable(tmp_path)
+    assert check.status is DoctorStatus.FAIL
+    (preserved,) = tmp_path.iterdir()
+    assert preserved.read_bytes() == b"foreign file"
+
+
+def test_probe_detects_failed_readback_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as guard:
+        guard.setattr(os, "read", lambda fd, size: b"")
+        check = probe_directory_writable(tmp_path)
+    assert check.status is DoctorStatus.FAIL
+    assert list(tmp_path.iterdir()) == []

@@ -5,19 +5,19 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agent_search_gateway import doctor
 from agent_search_gateway.config import load_toml
-from agent_search_gateway.doctor import run_doctor
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.doctor import checks as doctor
+from agent_search_gateway.doctor.checks import run_doctor
+from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
-from tests.doctor._support import environment_name, write_valid_config
+from tests.doctor._support import environment_name, write_instance_config
 
 
 async def test_enabled_deepseek_doctor_stays_local(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     data = load_toml(paths.config_file)
     providers = data["providers"]
     assert isinstance(providers, dict)
@@ -33,8 +33,8 @@ async def test_enabled_deepseek_doctor_stays_local(
     providers.update(
         {
             "deepseek": {
-                "web": {"enabled": True},
-                "fetch": {"enabled": True},
+                "search": [{"enabled": True}],
+                "fetch": [{"enabled": True}],
                 "credentials": [member],
             }
         }
