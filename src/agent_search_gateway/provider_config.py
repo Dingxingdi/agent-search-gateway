@@ -9,6 +9,8 @@ from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
+import httpx
+
 from .contracts.execution import AgentInvocation, LLMInvocation
 from .contracts.instances import ProviderDefinition
 from .contracts.options import (
@@ -272,9 +274,14 @@ def _validate_http_url(value: object, label: str) -> None:
     if isinstance(value, str) and value and not any(c.isspace() for c in value):
         try:
             parsed = urlsplit(value)
-            if parsed.scheme in {"http", "https"} and parsed.hostname and parsed.port != 0:
+            if (
+                parsed.scheme in {"http", "https"}
+                and parsed.hostname
+                and parsed.port != 0
+                and httpx.URL(value).host
+            ):
                 return
-        except ValueError:
+        except (ValueError, httpx.InvalidURL):
             pass
     raise _config_error(f"{label} must be a non-empty HTTP(S) URL")
 

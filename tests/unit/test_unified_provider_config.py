@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.provider_config import ProviderSet, resolve_providers
@@ -15,7 +16,8 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.academic.registry import AcademicProviderRegistry
 from agent_search_gateway.providers.defaults import build_default_registry
-from tests.support.instance_config import connect, declare
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, connect, declare
 
 
 @pytest.mark.parametrize("second", [{}, {"interface": "academic"}, {"name": "search"}])
@@ -660,6 +662,60 @@ class _OnlyCommonKey(Mapping[str, str]):
     def __getitem__(self, key: str) -> str:
         assert key == "KEY_C", "disabled provider read the environment"
         return "synthetic"
+
+
+def _resolve_with_processor(name: str, table: dict[str, object]) -> ResolvedConfig:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"][name] = table
+    return resolve_config(data, builtin_definitions(), {"KEY_C": "test", "POST_KEY": "post"})
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("interface", ["web", "processing"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"api_key": "PRIVATE"},
+        {"headers": {"custom": "PRIVATE"}},
+        {"authorization": "PRIVATE"},
+        {"api_url": "PRIVATE"},
+        {"tools": [{"X-Api-Key": "PRIVATE"}]},
+    ],
+)
+def test_llm_instance_rejects_protected_defaults(
+    enabled: bool, interface: str, body: dict[str, object]
+) -> None:
+    row = {"enabled": enabled, "interface": interface, "model": "same", "extra_body": body}
+    table = _llm("openai", "responses", instances=[{"name": "other"}, row])
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve_with_processor("primary", table)
+    assert "providers.primary.instances[1].extra_body" in failure.value.message
+    assert "PRIVATE" not in failure.value.message
+
+
+def test_processing_instance_preserves_nested_custom_fields() -> None:
+    body = {"tools": [{"enabled": True, "model": "custom", "strategy": "other"}]}
+    row = {"enabled": True, "interface": "processing", "model": "same", "extra_body": body}
+    table = _llm("openai", "responses", instances=[row])
+    result = _resolve_with_processor("primary", table)
+    assert result.providers[1].instances[0].invocation == LLMInvocation("primary", "same", body)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("name", ["primary", "tavily"])
+@pytest.mark.parametrize("host", ["例子..test", "999.999.999.999"])
+def test_instance_rejects_url_invalid_for_httpx(name: str, enabled: bool, host: str) -> None:
+    table: dict[str, object] = (
+        _llm("openai", "responses", instances=[{"enabled": enabled, "model": "same"}])
+        if name == "primary"
+        else {"search": [{"enabled": enabled}]}
+    )
+    table["credentials"] = [{"api_url": f"https://{host}/PRIVATE", "api_key_env": "KEY_C"}]
+    with pytest.raises(ConfigFailure) as failure:
+        _resolve_with_processor(name, table)
+    assert f"providers.{name}.credentials[0].api_url" in failure.value.message
+    assert host not in failure.value.message and "PRIVATE" not in failure.value.message
+    assert failure.value.__context__ is None
 
 
 def test_second_member_query_key_invalidates_only_the_named_declaration(

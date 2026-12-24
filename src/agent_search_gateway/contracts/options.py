@@ -388,9 +388,15 @@ def _check_controls(value: object, *, root: bool = False) -> None:
             _check_controls(item)
 
 
-def _checked_layer(policy: OperationPolicy, value: object) -> NativeOptions:
+def validate_provider_fields(value: object) -> NativeOptions:
+    """Copy native fields and reject gateway controls before protocol-specific checks."""
     fields = validate_native(value)
     _check_controls(fields, root=True)
+    return fields
+
+
+def _checked_layer(policy: OperationPolicy, value: object) -> NativeOptions:
+    fields = validate_provider_fields(value)
     for path in policy.protected:
         current = fields
         for index, key in enumerate(path):

@@ -13,7 +13,12 @@ from ..contracts.instances import (
     NativeInterface,
     ProviderDefinition,
 )
-from ..contracts.options import NativeOptions, OperationPolicy, OptionError, validate_native
+from ..contracts.options import (
+    NativeOptions,
+    OperationPolicy,
+    OptionError,
+    validate_provider_fields,
+)
 from ..provider_config import (
     AgentProviderConfig,
     ProviderKind,
@@ -144,7 +149,7 @@ def _native_declaration(
 
 def _llm_defaults(row: Mapping[str, object], path: str, pair: tuple[str, str]) -> NativeOptions:
     try:
-        defaults = validate_native(row.get("extra_body", {}))
+        defaults = validate_provider_fields(row.get("extra_body", {}))
     except OptionError:
         raise _config_error(f"Invalid provider options at {path}.extra_body") from None
     # Check supplied values now. Activation checks required fields after indexing every name.
