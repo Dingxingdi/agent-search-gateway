@@ -13,9 +13,9 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
+from agent_search_gateway.providers.defaults import ApifyAdapter
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native.web_common import JsonRequester
-from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger
@@ -33,6 +33,53 @@ def _adapter(executor: JsonRequester) -> ApifyAdapter:
         secret=SecretValue("member-token"),
         http_executor=executor,
     )
+
+
+async def test_registered_web_endpoints_use_separate_actor_addresses() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.contracts.inputs import SearchInputs
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.errors import ConfigFailure
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    catalog = builtin_definitions()
+    assert "apify" in catalog
+    definition = catalog["apify"]
+    assert tuple(definition.endpoints) == ("web_search", "web_fetch")
+    assert definition.authentication == "required"
+    addresses = {"search_api_url": _SEARCH_URL, "fetch_api_url": _FETCH_URL}
+    assert definition.required_config_keys == definition.credential_option_keys == set(addresses)
+    assert definition.validate_config is not None
+    definition.validate_config(addresses, True)
+    for field in addresses:
+        with pytest.raises(ConfigFailure):
+            definition.validate_config({**addresses, field: "relative"}, True)
+    search = definition.endpoints["web_search"].bindings["web"]
+    fetch = definition.endpoints["web_fetch"].bindings["fetch"]
+    assert search.policy is not None and search.bind_search is not None
+    assert fetch.policy is not None and fetch.supports_url is None
+    for policy in (search.policy, fetch.policy):
+        with pytest.raises(OptionError):
+            prepare_options(policy, {}, {"actorId": "other"})
+
+    target = "https://example.test/page"
+    executor = RecordingJsonExecutor(
+        [{"results": []}, {"url": target, "fetch": {"httpStatusCode": 200}, "markdown": "ok"}]
+    )
+    secret = SecretValue("member-token")
+    member = search.factory(name="apify", secret=secret, http_executor=executor, **addresses)
+    reader = fetch.factory(name="apify", secret=secret, http_executor=executor, **addresses)
+    assert isinstance(member, KeywordSearchProvider) and isinstance(reader, URLFetchProvider)
+    bound = search.bind_search(
+        SearchInputs("terms", "question"), prepare_options(search.policy, {}, {}), search.policy
+    )
+    assert bound is not None
+    assert await member.search(bound.query, effective_options=bound.options) == []
+    assert await reader.fetch(normalize_url(target)) == URLFetchCandidate("ok", "ok")
+    first, second = executor.requests
+    assert first.headers == second.headers == {"Authorization": "Bearer member-token"}
+    assert first.url == _SEARCH_URL and first.json_body == {"query": "question"}
+    assert second.url == _FETCH_URL and second.json_body == {"url": target, "formats": ["markdown"]}
 
 
 async def test_search_posts_query_only() -> None:
@@ -408,7 +455,8 @@ async def test_apify_http_diagnostics_extractor_failure(
         monkeypatch.setattr(ApifyAdapter, "_search_response_diagnostics", broken)
     else:
         monkeypatch.setattr(
-            "agent_search_gateway.providers.web.apify.fetch_response_diagnostics", broken
+            "agent_search_gateway.providers.native.apify.web_fetch.fetch_response_diagnostics",
+            broken,
         )
     payload = _valid_payload(stage)
     expected: list[KeywordSearchHit] | URLFetchCandidate = URLFetchCandidate(

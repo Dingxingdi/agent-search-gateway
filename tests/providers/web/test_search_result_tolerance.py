@@ -12,7 +12,11 @@ from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.providers.defaults import BrightDataAdapter, ZenRowsAdapter
+from agent_search_gateway.providers.defaults import (
+    BrightDataAdapter,
+    DeepSeekAdapter,
+    ZenRowsAdapter,
+)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.linkup.search import LinkupSearch
 from agent_search_gateway.providers.native.parallel.search import ParallelSearch
@@ -22,7 +26,6 @@ from agent_search_gateway.providers.native.web_common import HttpRequester, Json
 from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
 from agent_search_gateway.providers.web.brave import BraveAdapter
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
-from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.exa import ExaAdapter
 from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
 from agent_search_gateway.providers.web.scrape_do import ScrapeDoAdapter

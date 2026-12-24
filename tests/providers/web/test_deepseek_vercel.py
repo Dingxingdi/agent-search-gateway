@@ -27,10 +27,9 @@ from agent_search_gateway.credentials.rate_limit import (
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import SecretValue, configure_debug_logging
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import DeepSeekAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native.web_common import JsonRequester
-from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingJsonExecutor, recording_response_transport
@@ -104,6 +103,87 @@ def test_route_is_selected_per_member_without_probing(api_url: str, via_vercel: 
         assert _adapter(executor, api_url)._use_vercel is via_vercel
     reveal.assert_not_called()
     assert executor.requests == []
+
+
+@pytest.mark.parametrize("via_gateway", [False, True])
+@pytest.mark.parametrize("goal", ["question", "terms", "字" * 128, "字" * 129])
+async def test_transport_selected_inside_deepseek_endpoint(via_gateway: bool, goal: str) -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    catalog = builtin_definitions()
+    assert "deepseek" in catalog
+    definition = catalog["deepseek"]
+    assert tuple(definition.endpoints) == ("search", "fetch")
+    assert definition.authentication == "required"
+    assert definition.transport_kind is not None
+    url = _ORIGIN if via_gateway else "https://native.test"
+    kind = definition.transport_kind({"api_url": url}, True)
+    assert kind == ("vercel" if via_gateway else "native")
+    search = definition.endpoints["search"].bindings["web"]
+    fetch = definition.endpoints["fetch"].bindings["fetch"]
+    assert search.policy is not None and search.bind_search is not None
+    assert fetch.policy is not None and fetch.supports_url is None
+    options = prepare_options(search.policy, {"count": 1}, {"count": 2}, transport_kinds=(kind,))
+    bound = search.bind_search(SearchInputs("terms", goal), options, search.policy)
+    assert bound is not None and bound.query == "terms"
+    assert bound.options is not None and bound.options.values == {"count": 2}
+
+    executor = RecordingJsonExecutor(
+        [_search_response("terms"), {"content": list(_pair("fetch"))}]
+        if via_gateway
+        else [{"results": []}, {"content": "REAL"}]
+    )
+    member = search.factory(
+        name="deepseek", api_url=url, secret=SecretValue(_KEY), http_executor=executor
+    )
+    reader = fetch.factory(
+        name="deepseek", api_url=url, secret=SecretValue(_KEY), http_executor=executor
+    )
+    assert isinstance(member, KeywordSearchProvider) and isinstance(reader, URLFetchProvider)
+    hits = await member.search(bound.query, effective_options=bound.options)
+    assert hits == ([KeywordSearchHit("https://article.test/a", "", "REAL")] if via_gateway else [])
+    assert await reader.fetch(normalize_url(_URL)) == URLFetchCandidate("REAL", "REAL")
+    first, second = executor.requests
+    expected: dict[str, object] = {"query": "terms", "count": 2}
+    if goal != "terms" and len(goal) <= 128:
+        expected["oriQuestion" if via_gateway else "ori_question"] = goal
+    if via_gateway:
+        assert first.url == second.url == _ORIGIN + "/v4/ai/language-model"
+        assert isinstance(first.json_body, dict) and isinstance(second.json_body, dict)
+        assert first.json_body["tools"][0]["args"] == {**expected, "needContent": False}
+        assert second.json_body["tools"][0]["args"] == {"url": _URL}
+    else:
+        assert first.url == url + "/v1/tools/search" and first.json_body == expected
+        assert second.url == url + "/v1/tools/fetch" and second.json_body == {"url": _URL}
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "override"),
+    [
+        ("search", {"custom_filter": {"limit": 3}}),
+        ("search", {"count": True}),
+        ("search", {"count": 51}),
+        ("search", {"localization": "invalid"}),
+        ("fetch", {"count": 1}),
+    ],
+)
+def test_mixed_members_reject_incompatible_overrides_before_dispatch(
+    endpoint: str, override: dict[str, object]
+) -> None:
+    from agent_search_gateway.contracts.options import OptionError
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    definition = builtin_definitions()["deepseek"]
+    operation = definition.endpoints[endpoint]
+    policy = operation.bindings[operation.default_interface].policy
+    assert policy is not None and definition.transport_kind is not None
+    native = definition.transport_kind({"api_url": "https://native.test"}, True)
+    gateway = definition.transport_kind({"api_url": _ORIGIN}, True)
+    assert prepare_options(policy, {}, override, transport_kinds=(native,)).values == override
+    for kinds in ((native, gateway), (gateway, native)):
+        with pytest.raises(OptionError):
+            prepare_options(policy, {}, override, transport_kinds=kinds)
 
 
 def _search_response(query: str) -> dict[str, object]:
@@ -773,7 +853,7 @@ async def test_search_matches_native_hits_and_candidate_counts(
     expected: list[KeywordSearchHit],
     rejections: dict[str, int],
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.providers.web.deepseek")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.providers.native.deepseek")
     payload = {"results": rows}
     for origin, response in [
         ("https://native.test", payload),
@@ -811,7 +891,7 @@ async def test_fetch_preserves_native_content_without_echoed_url(
 @pytest.mark.parametrize("stage", ["search", "fetch"])
 async def test_tool_warning_delivery_preserves_failure_and_cancellation(stage: str) -> None:
     envelope = {"content": []} if stage == "search" else _paired_payload(stage, {})
-    logger = "agent_search_gateway.providers.web._deepseek_vercel.log_event"
+    logger = "agent_search_gateway.providers.native.deepseek.vercel.log_event"
     async with _single_response(envelope) as adapter:
         with (
             patch(logger, side_effect=RuntimeError("unavailable")),
@@ -867,7 +947,7 @@ def _model_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]
 async def test_backup_success_warns_for_primary_once(
     caplog: pytest.LogCaptureFixture, stage: str
 ) -> None:
-    for module in ("http", "web.deepseek", "web._deepseek_vercel"):
+    for module in ("http", "native.deepseek", "native.deepseek.vercel"):
         caplog.set_level(logging.DEBUG, logger=f"agent_search_gateway.providers.{module}")
     attempts = [
         {"canonicalSlug": _FLINT, "success": False, "providerAttempts": []},
@@ -1267,7 +1347,7 @@ async def test_gateway_diagnostics_cannot_change_transport_outcome(
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="deepseek")
         adapter = _adapter(executor)
         with patch(
-            f"agent_search_gateway.providers.web._deepseek_vercel.{point}", side_effect=fault
+            f"agent_search_gateway.providers.native.deepseek.vercel.{point}", side_effect=fault
         ) as broken:
             if outcome == "cancel":
                 with pytest.raises(asyncio.CancelledError) as cancelled:

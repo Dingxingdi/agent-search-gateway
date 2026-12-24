@@ -31,4 +31,10 @@ ENDPOINT_CASES = (
     EndpointCase("parallel", "extract", "fetch", ("fetch",)),
     EndpointCase("tinyfish", "search", "web", ("web",)),
     EndpointCase("tinyfish", "fetch", "fetch", ("fetch",)),
+    EndpointCase("youcom", "search", "web", ("web",)),
+    EndpointCase("youcom", "contents", "fetch", ("fetch",)),
+    EndpointCase("deepseek", "search", "web", ("web",)),
+    EndpointCase("deepseek", "fetch", "fetch", ("fetch",)),
+    EndpointCase("apify", "web_search", "web", ("web",)),
+    EndpointCase("apify", "web_fetch", "fetch", ("fetch",)),
 )

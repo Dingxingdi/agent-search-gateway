@@ -11,11 +11,11 @@ from typing import Literal
 
 import httpx
 
-from ...contracts.options import OptionError, strict_json_loads
-from ...errors import ConfigFailure, ErrorCode, ExecutionFailure
-from ...observability import SecretValue, log_event
-from ..native.web_common import JsonRequester, failure, parser_diagnostics
-from ..response import ResponseContext
+from ....contracts.options import OptionError, strict_json_loads
+from ....errors import ConfigFailure, ErrorCode, ExecutionFailure
+from ....observability import SecretValue, log_event
+from ...response import ResponseContext
+from ..web_common import JsonRequester, failure, parser_diagnostics
 
 Stage = Literal["search", "fetch"]
 
@@ -55,27 +55,41 @@ def _is_ip_address(value: object) -> bool:
     return True
 
 
-def _search_args(
-    parameters: Mapping[str, object], *, provider: str, query: str
-) -> dict[str, object]:
+def _search_error(parameters: Mapping[str, object]) -> str | None:
     if parameters.keys() - {"query", "ori_question", "count", "localization"}:
-        raise failure(provider, "search", "unsupported DeepSeek gateway parameters")
-    args: dict[str, object] = {"query": query, "needContent": False}
-    if "ori_question" in parameters:
-        question = parameters["ori_question"]
-        if not isinstance(question, str):
-            raise failure(provider, "search", "invalid DeepSeek gateway question")
-        args["oriQuestion"] = question
+        return "unsupported DeepSeek gateway parameters"
+    if "ori_question" in parameters and not isinstance(parameters["ori_question"], str):
+        return "invalid DeepSeek gateway question"
     if "count" in parameters:
         count = parameters["count"]
         if type(count) is not int or not 1 <= count <= 50:
-            raise failure(provider, "search", "invalid DeepSeek gateway count")
-        args["count"] = count
-    if "localization" in parameters:
-        localization = parameters["localization"]
-        if not _is_ip_address(localization):
-            raise failure(provider, "search", "invalid DeepSeek gateway localization")
-        args["localization"] = localization
+            return "invalid DeepSeek gateway count"
+    if "localization" in parameters and not _is_ip_address(parameters["localization"]):
+        return "invalid DeepSeek gateway localization"
+    return None
+
+
+def validate_search_options(fields: Mapping[str, object], kind: str) -> None:
+    if kind == "vercel" and (error := _search_error(fields)):
+        raise OptionError(error)
+
+
+def validate_fetch_options(fields: Mapping[str, object], kind: str) -> None:
+    if kind == "vercel" and fields:
+        raise OptionError("unsupported DeepSeek gateway parameters")
+
+
+def _search_args(
+    parameters: Mapping[str, object], *, provider: str, query: str
+) -> dict[str, object]:
+    if error := _search_error(parameters):
+        raise failure(provider, "search", error)
+    args: dict[str, object] = {"query": query, "needContent": False}
+    if "ori_question" in parameters:
+        args["oriQuestion"] = parameters["ori_question"]
+    for key in ("count", "localization"):
+        if key in parameters:
+            args[key] = parameters[key]
     return args
 
 

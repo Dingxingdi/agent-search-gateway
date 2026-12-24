@@ -29,13 +29,16 @@ from agent_search_gateway.providers.academic.dblp import DblpProvider
 from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
 from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
 from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import (
+    DeepSeekAdapter,
+    YouComAdapter,
+    build_default_registry,
+)
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.native.valyu.search import ValyuProvider
-from agent_search_gateway.providers.web import youcom
-from agent_search_gateway.providers.web._youcom_mcp import decode_tool_response
-from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
+from agent_search_gateway.providers.native.youcom import common as youcom
+from agent_search_gateway.providers.native.youcom.mcp import decode_tool_response
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import (
     assert_candidate_counts,
@@ -604,7 +607,7 @@ async def test_youcom_mcp_skips_standard_decode(
 
     monkeypatch.setattr(youcom, "decode_tool_response", track)
     async with provider_response("youcom", response) as executor:
-        adapter = youcom.YouComAdapter(name="youcom", api_url=endpoint, http_executor=executor)
+        adapter = YouComAdapter(name="youcom", api_url=endpoint, http_executor=executor)
         with json_decode_calls() as calls:
             if stage == "search":
                 hits = await adapter.search("neutral query")

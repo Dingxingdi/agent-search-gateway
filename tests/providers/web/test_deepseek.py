@@ -19,10 +19,9 @@ from agent_search_gateway.credentials.rate_limit import (
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import DeepSeekAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native.web_common import JsonRequester
-from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingJsonExecutor, json_response_context
@@ -965,7 +964,7 @@ def deepseek_log(
         "tests.deepseek.http",
         secrets=[SecretValue("DEEPSEEK_TEST_KEY"), SecretValue("PRIVATE_AUTH EXAMPLE+/%?")],
     )
-    adapter_logger = logging.getLogger("agent_search_gateway.providers.web.deepseek")
+    adapter_logger = logging.getLogger("agent_search_gateway.providers.native.deepseek")
     monkeypatch.setattr(adapter_logger, "handlers", logger.handlers)
     monkeypatch.setattr(adapter_logger, "propagate", True)
     monkeypatch.setattr(logger, "propagate", True)
@@ -1460,8 +1459,11 @@ async def test_deepseek_diagnostic_exceptions_preserve_outcomes(
 ) -> None:
     logger, stream = deepseek_log
     broken_diagnostic = Mock(side_effect=RuntimeError("PRIVATE_DIAGNOSTIC_FAILURE"))
+    module = stage if point == "callback" else "common"
     symbol = f"_{stage}_response_diagnostics" if point == "callback" else "_error_diagnostics"
-    monkeypatch.setattr(f"agent_search_gateway.providers.web.deepseek.{symbol}", broken_diagnostic)
+    monkeypatch.setattr(
+        f"agent_search_gateway.providers.native.deepseek.{module}.{symbol}", broken_diagnostic
+    )
     payload = _usable_payload()
     if outcome != "success":
         payload["error"] = False if outcome == "malformed-error" else {"code": 429}
@@ -1518,9 +1520,11 @@ async def test_deepseek_diagnostic_cancellation_is_not_caught(
 ) -> None:
     logger, _ = deepseek_log
     cancellation = asyncio.CancelledError()
+    module = stage if point == "callback" else "common"
     symbol = f"_{stage}_response_diagnostics" if point == "callback" else "_error_diagnostics"
     monkeypatch.setattr(
-        f"agent_search_gateway.providers.web.deepseek.{symbol}", Mock(side_effect=cancellation)
+        f"agent_search_gateway.providers.native.deepseek.{module}.{symbol}",
+        Mock(side_effect=cancellation),
     )
     requests: list[httpx.Request] = []
 

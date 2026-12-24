@@ -34,6 +34,7 @@ from agent_search_gateway.observability.diagnostics import (
     safe_diagnostic_fields,
     safe_failure_reason,
 )
+from agent_search_gateway.providers.defaults import YouComAdapter
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,
@@ -42,7 +43,6 @@ from agent_search_gateway.providers.http import (
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
-from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger

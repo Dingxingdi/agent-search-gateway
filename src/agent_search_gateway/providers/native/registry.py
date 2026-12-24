@@ -5,13 +5,16 @@ from types import MappingProxyType
 
 from ...contracts.instances import ProviderDefinition
 from .alphaxiv import DEFINITION as ALPHAXIV
+from .apify import DEFINITION as APIFY
 from .baiduqianfan import DEFINITION as BAIDUQIANFAN
 from .brightdata import DEFINITION as BRIGHTDATA
+from .deepseek import DEFINITION as DEEPSEEK
 from .linkup import DEFINITION as LINKUP
 from .parallel import DEFINITION as PARALLEL
 from .tavily import DEFINITION as TAVILY
 from .tinyfish import DEFINITION as TINYFISH
 from .valyu import DEFINITION as VALYU
+from .youcom import DEFINITION as YOUCOM
 from .zenrows import DEFINITION as ZENROWS
 from .zhihu import DEFINITION as ZHIHU
 
@@ -39,4 +42,7 @@ def builtin_definitions() -> Mapping[str, ProviderDefinition]:
         LINKUP,
         PARALLEL,
         TINYFISH,
+        YOUCOM,
+        DEEPSEEK,
+        APIFY,
     )

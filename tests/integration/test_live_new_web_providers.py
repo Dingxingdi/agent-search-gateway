@@ -11,12 +11,12 @@ import pytest
 from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.providers.defaults import YouComAdapter
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
-from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.live_config import build_live_config, direct_adapters, live_retry
 

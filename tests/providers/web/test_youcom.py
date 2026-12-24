@@ -13,14 +13,14 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
+from agent_search_gateway.providers.defaults import YouComAdapter
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
-from agent_search_gateway.providers.web import youcom
-from agent_search_gateway.providers.web._youcom_mcp import decode_tool_response
-from agent_search_gateway.providers.web.youcom import YouComAdapter
+from agent_search_gateway.providers.native.youcom import common as youcom
+from agent_search_gateway.providers.native.youcom.mcp import decode_tool_response
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.response_decoding import json_decode_calls
@@ -644,6 +644,131 @@ async def test_fetch_parser_rejects_safe_business_errors(payload: object, code: 
     assert isinstance(selected_code, DiagnosticText)
     assert selected_code.text == code
     assert "PRIVATE_" not in caught.value.message
+
+
+async def test_one_search_endpoint_supports_rest_and_free_mcp() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider
+    from agent_search_gateway.contracts.inputs import SearchInputs
+    from agent_search_gateway.contracts.instances import InstanceKey
+    from agent_search_gateway.contracts.options import prepare_options
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    key = InstanceKey("youcom", "general")
+    catalog = builtin_definitions()
+    assert key.provider in catalog
+    definition = catalog[key.provider]
+    assert tuple(definition.endpoints) == ("search", "contents")
+    assert definition.authentication == "optional"
+    assert definition.transport_kind is not None
+    binding = definition.endpoints["search"].bindings["web"]
+    assert binding.bind_search is not None and binding.policy is not None
+    rest_url, free_url = "https://ydc-index.io", "https://api.you.com/mcp/free"
+    kinds = (
+        definition.transport_kind({"api_url": rest_url}, True),
+        definition.transport_kind({"api_url": free_url}, False),
+    )
+    assert kinds == ("rest", "free_mcp")
+    options = prepare_options(binding.policy, {}, {"count": 1}, transport_kinds=kinds)
+    bound = binding.bind_search(SearchInputs("terms", "goal"), options, binding.policy)
+    assert bound is not None
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        result = {"results": {"web": [{"url": "https://example.test/page", "title": "Page"}]}}
+        if request.url.path == "/mcp/free":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": json.loads(request.content)["id"],
+                    "result": {"structuredContent": result, "content": []},
+                },
+            )
+        return httpx.Response(200, json=result)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=key.provider)
+        for url, secret in ((rest_url, SecretValue("synthetic")), (free_url, None)):
+            member = binding.factory(
+                name=key.provider, api_url=url, secret=secret, http_executor=executor
+            )
+            assert isinstance(member, KeywordSearchProvider)
+            assert member.name == key.provider
+            assert await member.search(bound.query, effective_options=bound.options) == [
+                KeywordSearchHit("https://example.test/page", "Page", "")
+            ]
+
+    rest, free = calls
+    assert rest.method == free.method == "POST"
+    assert str(rest.url) == rest_url + "/v1/search"
+    assert rest.headers["x-api-key"] == "synthetic"
+    arguments = {"query": "goal", "count": 1}
+    assert json.loads(rest.content) == arguments
+    assert str(free.url) == free_url
+    assert "x-api-key" not in free.headers
+    rpc = json.loads(free.content)
+    assert rpc["method"] == "tools/call"
+    assert rpc["params"]["name"] == "you-search"
+    assert rpc["params"]["arguments"] == arguments
+
+
+@pytest.mark.parametrize("endpoint", ["search", "contents"])
+def test_free_member_blocks_transport_controls_in_either_order(endpoint: str) -> None:
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    definition = builtin_definitions()["youcom"]
+    operation = definition.endpoints[endpoint]
+    policy = operation.bindings[operation.default_interface].policy
+    assert policy is not None and definition.transport_kind is not None
+    paid = definition.transport_kind({}, True)
+    free = definition.transport_kind({"api_url": "https://api.you.com/mcp/free"}, False)
+    override = {"mcp_session_id": "private"}
+    assert prepare_options(policy, {}, override, transport_kinds=(paid,)).values == override
+    for kinds in ((paid, free), (free, paid)):
+        with pytest.raises(OptionError, match="Protected MCP control"):
+            prepare_options(policy, {}, override, transport_kinds=kinds)
+
+
+@pytest.mark.parametrize("free", [False, True])
+async def test_registered_contents_selects_transport_per_member(free: bool) -> None:
+    from agent_search_gateway.contracts.execution import URLFetchProvider
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    binding = builtin_definitions()["youcom"].endpoints["contents"].bindings["fetch"]
+    assert binding.supports_url is None and binding.result_type is URLFetchCandidate
+    calls: list[httpx.Request] = []
+    target = normalize_url("https://example.test/page")
+    markdown = "  # Synthetic page\n\nSynthetic full page body.\n "
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if free:
+            return httpx.Response(
+                200, json=_mcp_fixture_reply(request, "mcp_fetch_structured.json")
+            )
+        return httpx.Response(200, json=[{"url": str(target), "markdown": markdown}])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom")
+        member = binding.factory(
+            name="youcom",
+            api_url="https://api.you.com/mcp/free" if free else "https://ydc-index.io",
+            secret=None if free else SecretValue("synthetic"),
+            http_executor=executor,
+        )
+        assert isinstance(member, URLFetchProvider)
+        assert await member.fetch(target) == URLFetchCandidate(markdown, markdown)
+    [request] = calls
+    body = json.loads(request.content)
+    if free:
+        assert request.url.path == "/mcp/free"
+        assert body["params"]["name"] == "you-extract"
+        assert body["params"]["arguments"] == {"url": str(target)}
+    else:
+        assert request.url.path == "/v1/contents"
+        assert body == {"urls": [str(target)], "formats": ["markdown"]}
 
 
 def _mcp_adapter(

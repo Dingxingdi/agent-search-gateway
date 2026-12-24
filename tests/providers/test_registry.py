@@ -19,13 +19,14 @@ from agent_search_gateway.providers.catalog import (
     validate_custom_llm,
 )
 from agent_search_gateway.providers.defaults import (
+    ApifyAdapter,
     BrightDataAdapter,
     ValyuAdapter,
+    YouComAdapter,
     ZenRowsAdapter,
     build_default_registry,
 )
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
-from agent_search_gateway.providers.web.apify import ApifyAdapter
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
 from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
@@ -41,7 +42,6 @@ from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
 from agent_search_gateway.providers.web.scrapingant import ScrapingAntAdapter
 from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
 from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
-from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
@@ -291,7 +291,7 @@ def test_deepseek_registration_contract() -> None:
     registration = registry.get("deepseek")
     assert registration is not None
 
-    from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
+    from agent_search_gateway.providers.defaults import DeepSeekAdapter
 
     names = [item.name for item in registry.list_in_registration_order()]
     assert names.count("deepseek") == 1

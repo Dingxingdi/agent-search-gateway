@@ -51,7 +51,11 @@ from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.orchestrators.search_plan import prepare_calls
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import (
+    ApifyAdapter,
+    DeepSeekAdapter,
+    build_default_registry,
+)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
@@ -68,8 +72,6 @@ from agent_search_gateway.providers.pooled import (
     PooledOAResolver,
     PooledWebProvider,
 )
-from agent_search_gateway.providers.web.apify import ApifyAdapter
-from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler

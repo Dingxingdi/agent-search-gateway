@@ -7,9 +7,9 @@ from typing import Never
 
 import httpx
 
-from ... import __version__
-from ...errors import ErrorCode, ProtocolFailure
-from ..http import ProviderResponseFailure
+from .... import __version__
+from ....errors import ErrorCode, ProtocolFailure
+from ...http import ProviderResponseFailure
 
 _PROTOCOL_VERSION = "2026-07-28"
 _FREE_ENDPOINT = "https://api.you.com/mcp/free"

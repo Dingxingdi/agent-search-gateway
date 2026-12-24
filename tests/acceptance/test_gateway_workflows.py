@@ -32,14 +32,13 @@ from agent_search_gateway.observability import SecretValue, configure_debug_logg
 from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.protocol import parse_response_frame, send_request
-from agent_search_gateway.providers.defaults import BrightDataAdapter, TavilyAdapter
+from agent_search_gateway.providers.defaults import BrightDataAdapter, TavilyAdapter, YouComAdapter
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.tavily.extract import TavilyExtract
 from agent_search_gateway.providers.web.doubao import DoubaoAdapter
 from agent_search_gateway.providers.web.keenable import KeenableAdapter
 from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
 from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
-from agent_search_gateway.providers.web.youcom import YouComAdapter
 from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from agent_search_gateway.scheduler.fetch import FetchScheduler

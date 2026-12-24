@@ -1,10 +1,16 @@
 """Built-in first-version web provider registrations."""
 
+from dataclasses import replace
+
 from ..contracts.inputs import prefer_terms
 from ..contracts.instances import ProviderCapabilities
 from .http import validate_https_config
 from .native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
+from .native.apify.web_fetch import ApifyWebFetch
+from .native.apify.web_search import ApifyWebSearch
 from .native.brightdata.request import BrightDataFetch, BrightDataSearch
+from .native.deepseek.fetch import DeepSeekFetch
+from .native.deepseek.search import DeepSeekSearch
 from .native.linkup.fetch import LinkupFetch
 from .native.linkup.search import LinkupSearch
 from .native.linkup.search import bind_search as bind_linkup
@@ -18,15 +24,15 @@ from .native.tinyfish.search import TinyFishSearch
 from .native.tinyfish.search import bind_search as bind_tinyfish
 from .native.valyu.contents import ValyuContents
 from .native.valyu.search import ValyuSearch
+from .native.youcom.contents import YouComContents
+from .native.youcom.search import YouComSearch
 from .native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from .registry import ProviderRegistry, WebProviderRegistration
 from .web.anysearch import AnySearchAdapter
-from .web.apify import ApifyAdapter
 from .web.baiduqianfan import BaiduQianfanAdapter
 from .web.brave import BraveAdapter
 from .web.context_dev import ContextDevAdapter
 from .web.decodo import DecodoAdapter
-from .web.deepseek import DeepSeekAdapter
 from .web.doubao import DoubaoAdapter
 from .web.epochal import EpochalAdapter
 from .web.exa import ExaAdapter
@@ -42,9 +48,24 @@ from .web.scraperapi import ScraperAPIAdapter
 from .web.scrapingant import ScrapingAntAdapter
 from .web.scrapingdog import ScrapingDogAdapter
 from .web.serpapi import SerpApiAdapter
-from .web.youcom import YouComAdapter
 from .web.yuanbao import YuanbaoAdapter
 from .web.zhihu import ZhihuAdapter
+
+
+class YouComAdapter(YouComSearch, YouComContents):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class DeepSeekAdapter(DeepSeekSearch, DeepSeekFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+    # Legacy pools can retry unsupported Vercel options on a native member.
+    search_policy = replace(DeepSeekSearch.search_policy, validate_transport=None)
+    fetch_policy = replace(DeepSeekFetch.fetch_policy, validate_transport=None)
+
+
+class ApifyAdapter(ApifyWebSearch, ApifyWebFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
 
 
 class LinkupAdapter(LinkupSearch, LinkupFetch):
