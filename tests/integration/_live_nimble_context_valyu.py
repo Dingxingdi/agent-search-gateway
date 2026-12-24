@@ -22,7 +22,7 @@ from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.models import Request
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )

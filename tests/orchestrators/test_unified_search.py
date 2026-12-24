@@ -1,7 +1,11 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
-from collections.abc import Sequence
+import tomllib
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, Mock
@@ -10,6 +14,8 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import (
     AgentInvocation,
     ChatMessage,
@@ -39,11 +45,17 @@ from agent_search_gateway.orchestrators.search_plan import (
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import build_bindings
+from agent_search_gateway.search import execution
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.alphaxiv import AlphaXivRecorder, read_call
 from tests.support.controlled import ControlledProvider
 from tests.support.fakes import FakeAcademicSearchProvider, FakeKeywordSearchProvider
+from tests.support.http import llm_text_response
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 
 _PAPER = (
@@ -52,6 +64,338 @@ _PAPER = (
     "Citations:\nOpen Access: unknown\nOA Status:\nLicense:"
 )
 _WEB = "## Result\nURL: https://a.test/web\nAbstract: Page"
+
+
+@asynccontextmanager
+async def _instance_search(
+    tmp_path: Path,
+    respond: Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
+    *,
+    provider: str = "tavily",
+    endpoints: Mapping[str, object] | None = None,
+) -> AsyncIterator[execution.SearchExecutor]:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["retry"] = {"max_attempts": 1}
+    if provider == "local":
+        data["providers"]["local"]["instances"].extend(
+            {"name": name, "interface": interface, "enabled": True, "model": name}
+            for name, interface in (("papers", "academic"), ("pages", "web"))
+        )
+    else:
+        credentials = {"api_key_env": "SEARCH_KEY"}
+        if provider not in {"zhihu", "baiduqianfan"}:
+            credentials["api_url"] = "https://search.test"
+        data["providers"][provider] = {
+            "credentials": [credentials],
+            **(endpoints or {"search": [{"enabled": True, "name": "fast"}]}),
+        }
+    config = resolve_instances(
+        data, builtin_definitions(), {"POST_KEY": "post", "SEARCH_KEY": "synthetic"}
+    )
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        yield execution.SearchExecutor(
+            search_view=bindings.search_view,
+            store=URLStore(),
+            result_writer=ResultWriter(tmp_path),
+        )
+
+
+def _twice() -> requests.SearchRequest:
+    return requests.parse_search_request(
+        {
+            "keywords": ["K"],
+            "providers": {
+                "tavily": [{"instance": "fast", "extra_body": {"max_results": n}} for n in (1, 2)]
+            },
+        }
+    )
+
+
+async def test_a_late_empty_success_survives_a_sibling_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger=execution.__name__)
+    first = ControlledProvider()
+    sent: list[int] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        count = json.loads(request.content)["max_results"]
+        sent.append(count)
+        if count == 1:
+            return await first.run(httpx.Response(200, json={"results": []}))
+        await first.entered.wait()
+        first.release.set()
+        return httpx.Response(400, json={"error": "bad"})
+
+    async with asyncio.timeout(3), _instance_search(tmp_path, respond) as executor:
+        path = await executor.search(_twice(), request_id="cc000027")
+    assert sorted(sent) == [1, 2]
+    assert Path(path).read_bytes() == b""
+    assert [
+        (e["instance"], e["ordinal"], e["position"], e["outcome"]) for e in _terminal_events(caplog)
+    ] == [("fast", 1, 1, "failure"), ("fast", 0, 0, "empty")]
+
+
+async def test_repeated_instance_returns_results_in_plan_order(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger=execution.__name__)
+    first = ControlledProvider()
+    sent: list[tuple[str, int]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        n = body["max_results"]
+        sent.append((body["query"], n))
+        row = {"url": f"https://example.org/{n}", "content": f"item {n}"}
+        response = httpx.Response(200, json={"results": [row]})
+        if n == 1:
+            return await first.run(response)
+        await first.entered.wait()
+        first.release.set()
+        return response
+
+    async with asyncio.timeout(3), _instance_search(tmp_path, respond) as executor:
+        path = await executor.search(_twice(), request_id="cc000028")
+    assert sorted(sent) == [("K", 1), ("K", 2)]
+    assert [e["position"] for e in _terminal_events(caplog)] == [1, 0]
+    assert [json.loads(line) for line in Path(path).read_text().splitlines()] == [
+        {"type": "web", "url": "https://example.org/1", "abstract": "item 1"},
+        {"type": "web", "url": "https://example.org/2", "abstract": "item 2"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider", "first", "second"),
+    [
+        ("zhihu", "zhihu_search", "global_search"),
+        ("baiduqianfan", "web_search", "agentic_search"),
+        ("alphaxiv", "discover_papers", "lookup_paper"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("enabled", "select_one", "timeout", "expected"),
+    [
+        ((0,), False, False, [0]),
+        ((1,), False, False, [1]),
+        ((0, 1), False, False, [0, 1]),
+        ((0, 1), True, False, [0]),
+        ((0, 1), False, True, [0, 1]),
+        ((0, 1), True, True, [0]),
+    ],
+)
+async def test_split_endpoints_send_only_selected_operations(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    provider: str,
+    first: str,
+    second: str,
+    enabled: tuple[int, ...],
+    select_one: bool,
+    timeout: bool,
+    expected: list[int],
+) -> None:
+    caplog.set_level("DEBUG", logger=execution.__name__)
+    names = (first, second)
+    alpha = AlphaXivRecorder()
+    sent: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        name = (
+            read_call(request).name
+            if provider == "alphaxiv"
+            else request.url.path.rsplit("/", 1)[-1]
+        )
+        sent.append(name)
+        if timeout and name == first:
+            raise httpx.ReadTimeout("timeout", request=request)
+        if provider == "alphaxiv":
+            return await alpha(request)
+        if provider == "zhihu":
+            return httpx.Response(200, json={"Code": 0, "Data": {"Items": []}})
+        if name == "web_search":
+            return httpx.Response(200, json={"references": []})
+        return httpx.Response(200, json={"card_result": {"cards": []}})
+
+    endpoints: dict[str, object] = {
+        name: [{"enabled": i in enabled}] for i, name in enumerate(names)
+    }
+    if provider == "alphaxiv":
+        endpoints[first] = [{"enabled": 0 in enabled, "extra_body": {"difficulty": 5}}]
+    fields: dict[str, object] = {"keywords": ["K"], "question": "Q"}
+    if select_one:
+        fields["providers"] = {provider: [{"instance": first}]}
+    request = requests.parse_search_request(fields)
+    async with _instance_search(
+        tmp_path, respond, provider=provider, endpoints=endpoints
+    ) as executor:
+        if select_one and timeout:
+            with pytest.raises(ExecutionFailure) as exc:
+                await executor.search(request, request_id="cc000029")
+            assert exc.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+            assert not list(tmp_path.glob("*.jsonl"))
+        else:
+            path = await executor.search(request, request_id="cc000029")
+            assert Path(path).is_file()
+    assert sorted(sent) == sorted(names[i] for i in expected)
+    events = sorted(_terminal_events(caplog), key=lambda event: cast(int, event["position"]))
+    success = "success" if provider == "alphaxiv" else "empty"
+    assert [(e["instance"], e["ordinal"], e["position"], e["outcome"]) for e in events] == [
+        (names[i], 0, pos, "failure" if timeout and i == 0 else success)
+        for pos, i in enumerate(expected)
+    ]
+
+
+async def test_valyu_bad_papers_leave_the_web_batch_intact(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger=execution.__name__)
+    sent: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        kind = json.loads(request.content)["search_type"]
+        sent.append(kind)
+        row = {"url": "https://example.org/web", "description": "web"}
+        results = [row] if kind == "web" else "invalid"
+        return httpx.Response(200, json={"success": True, "results": results})
+
+    endpoints = {
+        "search": [
+            {"name": "general", "enabled": True},
+            {"name": "papers", "interface": "academic", "enabled": True},
+        ]
+    }
+    async with _instance_search(
+        tmp_path, respond, provider="valyu", endpoints=endpoints
+    ) as executor:
+        path = await executor.search(requests.SearchRequest(keywords=("K",)), request_id="cc000030")
+    assert sorted(sent) == ["proprietary", "web"]
+    assert json.loads(Path(path).read_bytes()) == {
+        "type": "web",
+        "url": "https://example.org/web",
+        "abstract": "web",
+    }
+    assert sorted((str(e["instance"]), e["outcome"]) for e in _terminal_events(caplog)) == [
+        ("general", "success"),
+        ("papers", "failure"),
+    ]
+
+
+@pytest.mark.parametrize("defect", [True, False], ids=["defect", "cancel"])
+async def test_instance_collection_drains_cancelled_sibling_before_propagating(
+    defect: bool, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level("DEBUG", logger=execution.__name__)
+    started, cleanup = ControlledProvider(), ControlledProvider()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["max_results"] == 1:
+            try:
+                return await started.run(httpx.Response(200, json={"results": []}))
+            finally:
+                await cleanup.run(None)
+        await started.entered.wait()
+        return httpx.Response(200, json={"results": [{"url": "https://ok.test", "content": "x"}]})
+
+    async with asyncio.timeout(3), _instance_search(tmp_path, respond) as executor:
+        if defect:
+            monkeypatch.setattr(
+                executor, "_stage_keyword_hit", Mock(side_effect=RuntimeError("bug"))
+            )
+        task = asyncio.create_task(executor.search(_twice(), request_id="cc000031"))
+        await started.entered.wait()
+        if not defect:
+            task.cancel("initial")
+        await cleanup.entered.wait()
+        task.cancel("second")
+        await asyncio.sleep(0)
+        assert not task.done()
+        cleanup.release.set()
+        if defect:
+            with pytest.raises(RuntimeError, match="bug"):
+                await task
+        else:
+            with pytest.raises(asyncio.CancelledError, match="initial"):
+                await task
+    assert not list(tmp_path.glob("*.jsonl"))
+    assert cleanup.calls == 1 and cleanup.active == 0
+    events = _terminal_events(caplog)
+    assert sorted(cast(int, e["position"]) for e in events) == [0, 1]
+    assert next(e for e in events if e["position"] == 0)["outcome"] == "cancelled"
+
+
+async def test_bad_native_record_discards_the_entire_staged_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def unexpected(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("unexpected request")
+
+    bad = KeywordSearchHit("https://bad.test/", snippet="ignored", content="ignored")
+    valid = KeywordSearchHit("https://ok.test/", snippet="kept")
+    provider = AsyncMock(side_effect=[[bad, object()], [valid]])
+    monkeypatch.setattr(PooledWebProvider, "search", provider)
+    async with _instance_search(tmp_path, unexpected) as executor:
+        path = await executor.search(_twice(), request_id="cc000032")
+    assert provider.await_count == 2
+    assert json.loads(Path(path).read_bytes()) == {
+        "type": "web",
+        "url": "https://ok.test/",
+        "abstract": "kept",
+    }
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_generated_instances_are_staged_by_interface(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, malformed: bool
+) -> None:
+    caplog.set_level("DEBUG", logger=execution.__name__)
+    sent: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        sent.append(model)
+        return llm_text_response(request, _WEB if model == "pages" or malformed else _PAPER)
+
+    async with _instance_search(tmp_path, respond, provider="local") as executor:
+        path = await executor.search(requests.SearchRequest(question="Q"), request_id="cc000033")
+    assert sorted(sent) == ["pages", "papers"]
+    rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    assert [row["url"] for row in rows] == (
+        ["https://a.test/web"] if malformed else ["https://a.test/web", "https://a.test/paper"]
+    )
+    events = _terminal_events(caplog)
+    assert len(events) == 2
+    paper = next(event for event in events if event["instance"] == "papers")
+    assert paper["outcome"] == ("failure" if malformed else "success")
+    assert paper.get("reason") == ("invalid_markdown" if malformed else None)
+
+
+async def test_skipped_instance_keeps_its_position_without_a_terminal_event(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger=execution.__name__)
+    alpha = AlphaXivRecorder()
+    endpoints = {
+        "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
+        "lookup_paper": [{"enabled": True}],
+    }
+    async with _instance_search(
+        tmp_path, alpha, provider="alphaxiv", endpoints=endpoints
+    ) as executor:
+        await executor.search(requests.SearchRequest(keywords=("K",)), request_id="cc000034")
+    assert alpha.tool_names == ["lookup_paper"]
+    (finished,) = _terminal_events(caplog)
+    assert (finished["instance"], finished["position"]) == ("lookup_paper", 1)
+    (skipped,) = [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == "search_call_skipped"
+    ]
+    assert (skipped["instance"], skipped["position"]) == ("discover_papers", 0)
 
 
 @pytest.mark.parametrize("valid_paper", [True, False], ids=["paper", "wrong-format"])
@@ -311,8 +655,8 @@ async def test_invalid_web_batch_cannot_admit_an_earlier_valid_body(
     failed = await orchestrator._run_call(bad)
     completed = await orchestrator._run_call(good)
 
-    assert failed == search.CallFailure(bad.key, 3, "execution_failure")
-    assert isinstance(completed, search.WebBatch)
+    assert failed == execution.CallFailure(bad.key, 3, "execution_failure")
+    assert isinstance(completed, execution.WebBatch)
     assert (completed.key, completed.ordinal) == (good.key, 0)
     assert [(hit.url, hit.abstract) for hit in completed.hits] == [(second.url, "Second")]
     assert broken.calls == healthy.calls == ["query"]
@@ -336,7 +680,7 @@ async def test_academic_batch_preserves_paper_fields_and_prepared_binding(
     options = PreparedOptions({"size": 3}, private=True)
     call = AcademicCall(SearchKey("db", "academic"), 2, provider, BoundSearch("terms", options))
     batch = await orchestrator._run_call(call)
-    assert batch == search.PaperBatch(call.key, 2, (paper,))
+    assert batch == execution.PaperBatch(call.key, 2, (paper,))
     assert "private title" not in repr(batch)
     assert provider.calls == ["terms"]
     assert provider.options_calls == [options]
@@ -359,7 +703,7 @@ async def test_web_rejects_invalid_results(
     provider.name = "web"
     call = WebCall(SearchKey("web", "web"), 0, provider, BoundSearch("q", None))
     failed = await orchestrator._run_call(call)
-    assert failed == search.CallFailure(call.key, 0, "execution_failure")
+    assert failed == execution.CallFailure(call.key, 0, "execution_failure")
 
 
 @pytest.mark.parametrize(
@@ -376,7 +720,7 @@ async def test_academic_rejects_invalid_results(
     provider.name = "db"
     call = AcademicCall(SearchKey("db", "academic"), 0, provider, BoundSearch("q", None))
     failed = await orchestrator._run_call(call)
-    assert failed == search.CallFailure(call.key, 0, "execution_failure")
+    assert failed == execution.CallFailure(call.key, 0, "execution_failure")
 
 
 async def test_native_staging_keeps_usable_metadata_and_same_hit_bodies(
@@ -397,7 +741,7 @@ async def test_native_staging_keeps_usable_metadata_and_same_hit_bodies(
     options = PreparedOptions({"size": 2}, private=True)
     call = WebCall(SearchKey("web", "web"), 1, provider, BoundSearch("terms", options))
     batch = await orchestrator._run_call(call)
-    assert isinstance(batch, search.WebBatch)
+    assert isinstance(batch, execution.WebBatch)
     assert [(hit.url, hit.abstract, hit.raw_content, hit.content) for hit in batch.hits] == [
         (opaque, "title", "", ""),
         ("https://a.test/", "s", "raw", "clean"),
@@ -413,7 +757,7 @@ async def test_provider_failure_is_local_but_staging_defects_and_cancellation_pr
     provider.name = "web"
     call = WebCall(SearchKey("web", "web"), 0, provider, BoundSearch("q", None))
     failed = await orchestrator._run_call(call)
-    assert failed == search.CallFailure(call.key, 0, "execution_failure")
+    assert failed == execution.CallFailure(call.key, 0, "execution_failure")
     provider.search.side_effect = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         await orchestrator._run_call(call)
@@ -454,7 +798,7 @@ async def test_model_results_are_bodyless_web_hits_without_api_redirect_rewritin
         f"## Result\nURL: {doi}\nAbstract: A\n## Result\nURL: {wrapper}\nAbstract: B"
     )
     batch = await orchestrator._run_call(call)
-    assert isinstance(batch, search.WebBatch)
+    assert isinstance(batch, execution.WebBatch)
     assert (batch.key, batch.ordinal) == (call.key, 4)
     assert [(hit.url, hit.abstract, hit.raw_content, hit.content) for hit in batch.hits] == [
         (doi, "A", "", ""),
@@ -474,8 +818,8 @@ async def test_model_empty_success_and_malformed_batches_are_distinct(
         stages.llm_search_markdown if isinstance(call, LLMCall) else stages.agent_search_markdown
     )
     generate.return_value = "## Result\nURL: https://a.test/\nAbstract: "
-    assert await orchestrator._run_call(call) == search.WebBatch(call.key, 4, ())
-    invalid = search.CallFailure(call.key, 4, "invalid_markdown")
+    assert await orchestrator._run_call(call) == execution.WebBatch(call.key, 4, ())
+    invalid = execution.CallFailure(call.key, 4, "invalid_markdown")
     generate.return_value = "no heading"
     assert await orchestrator._run_call(call) == invalid
     generate.return_value = "## Result\nURL: https://a.test/\nAbstract: A\n## Result\nURL: missing"
@@ -500,7 +844,7 @@ async def test_model_failure_only_retains_safe_reason_and_diagnostics(
         diagnostics={"status": 408, "upstream_message": "secret"},
     )
     failed = await orchestrator._run_call(call)
-    assert failed == search.CallFailure(call.key, 4, "timeout")
+    assert failed == execution.CallFailure(call.key, 4, "timeout")
     fields = [vars(record)["gateway_fields"] for record in caplog.records]
     assert fields[-1]["status"] == 408
     assert fields[-1]["model"] == "-"
@@ -622,7 +966,7 @@ async def test_only_eligible_batches_count_as_completed(
     batches = await orchestrator._collect_calls(
         (WebCall(key, 0, empty, BoundSearch("q", None)), *calls)
     )
-    assert batches == (search.WebBatch(key, 0, ()),)
+    assert batches == (execution.WebBatch(key, 0, ()),)
     assert malformed.calls == ["q", "q"]
     assert failed.search.await_count == 2
 

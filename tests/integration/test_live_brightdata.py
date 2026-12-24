@@ -34,7 +34,7 @@ from agent_search_gateway.providers.native.brightdata.request import (
 )
 from agent_search_gateway.providers.response import ResponseHeaders
 from agent_search_gateway.runtime import Runtime
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )

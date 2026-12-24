@@ -27,7 +27,7 @@ from agent_search_gateway.config import ResolvedConfig
 from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.runtime import HttpClientFactory, Runtime
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )

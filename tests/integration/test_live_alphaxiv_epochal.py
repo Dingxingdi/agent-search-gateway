@@ -30,7 +30,7 @@ from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.alphaxiv import transport as mcp
 from agent_search_gateway.runtime import Runtime
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )

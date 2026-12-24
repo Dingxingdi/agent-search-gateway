@@ -1,12 +1,9 @@
 """Search workflow orchestration."""
 
-import asyncio
 import logging
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass, field
-from typing import TypeAlias, cast
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 
 from ..academic.aggregator import PaperAggregator
 from ..contracts.execution import (
@@ -16,24 +13,24 @@ from ..contracts.execution import (
     LLMInvocation,
     OAResolver,
 )
-from ..contracts.options import PreparedOptions
-from ..contracts.results import KeywordSearchHit, PaperSearchHit, SearchRecord
-from ..errors import ErrorCode, ExecutionFailure, InputFailure
+from ..errors import ExecutionFailure
 from ..llm.stages import LLMStages
 from ..models import SearchRequest
-from ..observability import elapsed_ms, log_event, search_invocation_context, target_url_for_log
-from ..observability.diagnostics import (
-    CandidateCounts,
-    diagnostic_fields_from_failure,
-    safe_failure_reason,
-)
+from ..observability import log_event, search_invocation_context
 from ..observability.request_ids import validate_request_id
-from ..search.execution import generate_records, search_failure_reason
-from ..search_result_urls import InvalidSearchResultRedirect, unwrap_search_result_url
+from ..search.execution import (
+    CallFailure,
+    CallOutcome,
+    PaperBatch,
+    SearchPipeline,
+    WebBatch,
+    generate_records,
+    generated_batch,
+    search_failure_reason,
+)
 from ..storage.result_writer import ResultWriter
 from ..storage.url_store import URLStore
-from ..url_normalization import NormalizedURL, normalize_url
-from .paper import finalize_paper_hits, run_academic_provider
+from .paper import run_academic_provider
 from .search_plan import (
     AcademicCall,
     AgentCall,
@@ -46,55 +43,7 @@ from .search_plan import (
 )
 
 
-@dataclass(frozen=True, slots=True, repr=False)
-class _StagedKeyword:
-    url: NormalizedURL
-    abstract: str
-    provider: str
-    raw_content: str = ""
-    content: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class WebBatch:
-    key: SearchKey
-    ordinal: int
-    hits: tuple[_StagedKeyword, ...] = field(repr=False)
-
-
-@dataclass(frozen=True, slots=True)
-class PaperBatch:
-    key: SearchKey
-    ordinal: int
-    hits: tuple[PaperSearchHit, ...] = field(repr=False)
-
-
-@dataclass(frozen=True, slots=True)
-class CallFailure:
-    key: SearchKey
-    ordinal: int
-    reason: str
-
-
-_CallOutcome: TypeAlias = WebBatch | PaperBatch | CallFailure
-
-
-class _InvalidKeywordHit(TypeError):
-    """A provider returned a hit outside the Web contract."""
-
-
-def _usable_keyword_body(text: str) -> str:
-    """Keep the original body only if Fetch can send it to the LLM."""
-    if not text.strip():
-        return ""
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return ""
-    return text
-
-
-class SearchOrchestrator:
+class SearchOrchestrator(SearchPipeline[SearchCall, SearchKey]):
     def __init__(
         self,
         *,
@@ -125,13 +74,18 @@ class SearchOrchestrator:
             llm_protocols=llm_protocols,
         )
         self._stages = stages
-        self._store = store
-        self._result_writer = result_writer
         academic_names = tuple(key.provider for key in self._catalog.academic)
-        self._paper_aggregator = paper_aggregator or PaperAggregator(academic_names)
-        self._paper_resolver = paper_resolver
-        self._logger = logger or logging.getLogger(__name__)
-        self._monotonic = monotonic
+        super().__init__(
+            store=store,
+            result_writer=result_writer,
+            paper_aggregator=paper_aggregator or PaperAggregator(academic_names),
+            paper_resolver=paper_resolver,
+            logger=logger or logging.getLogger(__name__),
+            monotonic=monotonic,
+        )
+
+    def _call_context(self, call: SearchCall) -> AbstractContextManager[None]:
+        return search_invocation_context(call.key.provider, call.key.interface, call.ordinal)
 
     async def search(self, request: SearchRequest, *, request_id: str) -> str:
         """Collect a validated request before admitting hits and publishing a single file."""
@@ -147,124 +101,9 @@ class SearchOrchestrator:
                     exc_info=False,
                 )
         batches = await self._collect_calls(plan.require_calls())
-        ordered_urls = await self._admit_web_hits(
-            hit for batch in batches if isinstance(batch, WebBatch) for hit in batch.hits
-        )
-        paper_hits = [
-            hit for batch in batches if isinstance(batch, PaperBatch) for hit in batch.hits
-        ]
-        papers = await finalize_paper_hits(
-            paper_hits,
-            aggregator=self._paper_aggregator,
-            resolver=self._paper_resolver,
-            store=self._store,
-        )
-        landings = {paper.url for paper in papers}
-        records = [self._record_from_store(url) for url in ordered_urls if url not in landings]
-        path = self._result_writer.write_mixed_results(records, papers, request_id=request_id)
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "results_written",
-            kind="search",
-            path=str(path),
-            results=len(records) + len(papers),
-        )
-        return str(path)
+        return await self._publish(batches, request_id=request_id)
 
-    async def _admit_web_hits(self, hits: Iterable[_StagedKeyword]) -> list[NormalizedURL]:
-        """A duplicate can still contribute the first usable body for Fetch."""
-        ordered_urls: list[NormalizedURL] = []
-        seen: set[NormalizedURL] = set()
-        for staged in hits:
-            if staged.raw_content or staged.content:
-                await self._store.admit_candidate(
-                    staged.url,
-                    staged.abstract,
-                    raw_content=staged.raw_content,
-                    content=staged.content,
-                )
-            else:
-                self._store.admit(staged.url, staged.abstract)
-            if staged.url not in seen:
-                seen.add(staged.url)
-                ordered_urls.append(staged.url)
-            else:
-                log_event(
-                    self._logger,
-                    logging.DEBUG,
-                    "candidate_rejected",
-                    provider=staged.provider,
-                    url=target_url_for_log(str(staged.url)),
-                    reason="duplicate",
-                )
-        return ordered_urls
-
-    async def _collect_calls(
-        self, calls: Sequence[SearchCall]
-    ) -> tuple[WebBatch | PaperBatch, ...]:
-        """Observe defects immediately, then reduce successful batches in plan order."""
-        tasks: list[asyncio.Task[_CallOutcome]] = []
-        try:
-            for call in calls:
-                tasks.append(self._schedule_call(call))
-            for completed in asyncio.as_completed(tasks):
-                await completed
-        except BaseException:
-            for task in tasks:
-                if not task.done() and not task.cancelling():
-                    task.cancel()
-            cleanup = asyncio.gather(*tasks, return_exceptions=True)
-            while not cleanup.done():
-                # A second cancellation must not interrupt provider cleanup or replace the cause.
-                with suppress(asyncio.CancelledError):
-                    await asyncio.shield(cleanup)
-            raise
-
-        outcomes = (task.result() for task in tasks)
-        batches = tuple(outcome for outcome in outcomes if not isinstance(outcome, CallFailure))
-        if not batches:
-            raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed")
-        return batches
-
-    def _schedule_call(self, call: SearchCall) -> asyncio.Task[_CallOutcome]:
-        # Task creation and callback registration each capture the current context.
-        with search_invocation_context(call.key.provider, call.key.interface, call.ordinal):
-            work = self._run_call(call)
-            try:
-                task = asyncio.create_task(work)
-            except BaseException:
-                work.close()
-                raise
-            task.add_done_callback(self._log_call_finished)
-            return task
-
-    def _log_call_finished(self, task: asyncio.Task[_CallOutcome]) -> None:
-        # A callback also covers a task cancelled before its coroutine first runs.
-        fields: dict[str, object] = {}
-        if task.cancelled():
-            outcome = "cancelled"
-        elif task.exception() is not None:
-            outcome = "failure"
-            fields["reason"] = "coordinator_error"
-        else:
-            result = task.result()
-            if isinstance(result, CallFailure):
-                outcome = "failure"
-                fields["reason"] = result.reason
-            else:
-                outcome = "success" if result.hits else "empty"
-                fields["results"] = len(result.hits)
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "search_call_finished",
-            exc_info=False,
-            outcome=outcome,
-            **fields,
-        )
-
-    async def _run_call(self, call: SearchCall) -> _CallOutcome:
+    async def _run_call(self, call: SearchCall) -> CallOutcome[SearchKey]:
         """Stage one complete invocation without admission, enrichment, or publication."""
         try:
             if isinstance(call, AcademicCall):
@@ -285,7 +124,9 @@ class SearchOrchestrator:
         except ExecutionFailure as exc:
             return CallFailure(call.key, call.ordinal, search_failure_reason(exc))
 
-    async def _run_text_pipeline(self, call: LLMCall | AgentCall) -> WebBatch | PaperBatch:
+    async def _run_text_pipeline(
+        self, call: LLMCall | AgentCall
+    ) -> WebBatch[SearchKey] | PaperBatch[SearchKey]:
         async def generate() -> str:
             if isinstance(call, LLMCall):
                 return await self._stages.llm_search_markdown(
@@ -302,186 +143,6 @@ class SearchOrchestrator:
             logger=self._logger,
             monotonic=self._monotonic,
         )
-        if call.key.interface == "academic":
-            return PaperBatch(call.key, call.ordinal, cast(tuple[PaperSearchHit, ...], records))
-        # Generated URLs are already normalized and do not use native redirect rules.
-        web = cast(tuple[SearchRecord, ...], records)
-        return WebBatch(
-            call.key,
-            call.ordinal,
-            tuple(_StagedKeyword(row.url, row.abstract, call.key.provider) for row in web),
+        return generated_batch(
+            call.key, call.ordinal, call.key.provider, call.key.interface, records
         )
-
-    async def _run_keyword_pipeline(
-        self,
-        provider: KeywordSearchProvider,
-        query: str,
-        effective_options: PreparedOptions | None,
-    ) -> list[_StagedKeyword]:
-        started = self._monotonic()
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "provider_started",
-            provider=provider.name,
-            stage="search",
-        )
-        private = effective_options is not None and effective_options.private
-        try:
-            if effective_options is None:
-                hits = await provider.search(query)
-            else:
-                hits = await provider.search(query, effective_options=effective_options)
-            if not isinstance(hits, list):
-                raise TypeError("provider search result must be a list")
-        except (asyncio.CancelledError, ExecutionFailure) as exc:
-            self._log_provider_failure(
-                provider.name, "search", started, exc, private_options=private
-            )
-            raise
-        except Exception as exc:
-            self._log_provider_failure(
-                provider.name, "search", started, exc, private_options=private
-            )
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                f"Keyword provider {provider.name} returned invalid data",
-            ) from exc
-
-        counts = CandidateCounts(len(hits))
-        staged: list[_StagedKeyword] = []
-        try:
-            for hit in hits:
-                staged_hit = self._stage_keyword_hit(hit, provider=provider.name, counts=counts)
-                if staged_hit is not None:
-                    counts.accept()
-                    staged.append(staged_hit)
-        except asyncio.CancelledError as exc:
-            self._log_provider_failure(
-                provider.name, "hit_staging", started, exc, private_options=private
-            )
-            raise
-        except (_InvalidKeywordHit, InputFailure) as exc:
-            self._log_provider_failure(
-                provider.name, "hit_staging", started, exc, private_options=private
-            )
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                f"Keyword provider {provider.name} returned invalid data",
-            ) from exc
-        finally:
-            log_event(
-                self._logger,
-                logging.DEBUG,
-                "provider_candidates_summary",
-                provider=provider.name,
-                phase="staging",
-                exc_info=False,
-                **counts.as_fields(),
-            )
-
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "provider_completed",
-            provider=provider.name,
-            stage="search",
-            hits=len(hits),
-            results=len(staged),
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-        )
-        return staged
-
-    def _stage_keyword_hit(
-        self,
-        hit: KeywordSearchHit,
-        *,
-        provider: str,
-        counts: CandidateCounts,
-    ) -> _StagedKeyword | None:
-        if not isinstance(hit, KeywordSearchHit):
-            counts.reject("invalid_record")
-            raise _InvalidKeywordHit("keyword hit has invalid type")
-        for value in (hit.url, hit.title, hit.snippet, hit.raw_content, hit.content):
-            if not isinstance(value, str):
-                counts.reject("invalid_record")
-                raise _InvalidKeywordHit("keyword hit fields must be strings")
-
-        try:
-            result_url = unwrap_search_result_url(hit.url)
-        except InvalidSearchResultRedirect:
-            counts.reject("recognized_invalid_redirect")
-            log_event(
-                self._logger,
-                logging.DEBUG,
-                "candidate_rejected",
-                provider=provider,
-                reason="recognized_invalid_redirect",
-            )
-            return None
-        if result_url != hit.url:
-            counts.record_rewrite()
-        abstract = hit.snippet.strip() or hit.title.strip()
-        if not abstract:
-            counts.reject("empty_abstract")
-            try:
-                logged_url = target_url_for_log(str(normalize_url(result_url)))
-            except InputFailure:
-                logged_url = target_url_for_log(result_url)
-            log_event(
-                self._logger,
-                logging.DEBUG,
-                "candidate_rejected",
-                provider=provider,
-                url=logged_url,
-                reason="empty_abstract",
-            )
-            return None
-        try:
-            url = normalize_url(result_url)
-        except InputFailure:
-            counts.reject("invalid_url")
-            raise
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "candidate_accepted",
-            provider=provider,
-            url=target_url_for_log(str(url)),
-            abstract_chars=len(abstract),
-        )
-        return _StagedKeyword(
-            url=url,
-            abstract=abstract,
-            provider=provider,
-            raw_content=_usable_keyword_body(hit.raw_content),
-            content=_usable_keyword_body(hit.content),
-        )
-
-    def _log_provider_failure(
-        self,
-        provider: str,
-        stage: str,
-        started: float,
-        exc: BaseException,
-        *,
-        private_options: bool,
-    ) -> None:
-        log_event(
-            self._logger,
-            logging.DEBUG,
-            "provider_failed",
-            provider=provider,
-            stage=stage,
-            error_type=type(exc).__name__,
-            elapsed_ms=elapsed_ms(self._monotonic, started),
-            reason=safe_failure_reason(exc),
-            exc_info=False,
-            **diagnostic_fields_from_failure(exc, private_options=private_options),
-        )
-
-    def _record_from_store(self, url: NormalizedURL) -> SearchRecord:
-        record = self._store.get(url)
-        if record is None:
-            raise RuntimeError("committed URL disappeared from store")
-        return SearchRecord(record.url, record.abstract)

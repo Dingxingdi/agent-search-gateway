@@ -50,15 +50,22 @@ def agent_model_is_private() -> bool:
     return _private_agent_model.get()
 
 
-_search_invocation: ContextVar[tuple[str, str, int] | None] = ContextVar(
+_search_invocation: ContextVar[tuple[str, str, int, str | None, int | None] | None] = ContextVar(
     "search_invocation", default=None
 )
 
 
 @contextmanager
-def search_invocation_context(provider: str, interface: str, ordinal: int) -> Iterator[None]:
+def search_invocation_context(
+    provider: str,
+    interface: str,
+    ordinal: int,
+    *,
+    instance: str | None = None,
+    position: int | None = None,
+) -> Iterator[None]:
     """Bind the planner's identity to a scheduled task and its descendants."""
-    previous = _search_invocation.set((provider, interface, ordinal))
+    previous = _search_invocation.set((provider, interface, ordinal, instance, position))
     try:
         yield
     finally:
@@ -83,7 +90,10 @@ def add_context_fields(fields: dict[str, object]) -> None:
     invocation = _search_invocation.get()
     if invocation is not None:
         # Never let fields originating downstream override the configured identity.
-        fields["provider"], fields["interface"], fields["ordinal"] = invocation
+        fields["provider"], fields["interface"], fields["ordinal"], instance, position = invocation
+        if instance is not None:
+            fields["instance"] = instance
+            fields["position"] = position
     stage = _fetch_stage.get()
     if stage is not None:
         fields["stage"] = stage
