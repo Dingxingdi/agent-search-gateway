@@ -229,6 +229,51 @@ def test_request_and_config_have_independent_validation_and_ownership(
         assert "marker" not in str(error.value)
 
 
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "defaults", "invalid"),
+    [
+        ("openai", "chat_completions", {}, {"model": "other", "messages": []}),
+        (
+            "openai",
+            "responses",
+            {"store": False},
+            {"input": [], "instructions": "", "stream": 0, "store": True, "background": 1},
+        ),
+        (
+            "anthropic",
+            "messages",
+            {"max_tokens": 1},
+            {"system": "", "messages": [], "stream": True, "max_tokens": True},
+        ),
+        (
+            "gemini",
+            "interactions",
+            {"background": False},
+            {"agent": "", "input": [], "store": 0, "background": True, "stream": "false"},
+        ),
+    ],
+)
+def test_processing_instance_and_request_enforce_same_protocol(
+    protocol: str, endpoint: str, defaults: dict[str, object], invalid: dict[str, object]
+) -> None:
+    from tests.support.instance_config import declare
+
+    row = {"interface": "processing", "enabled": True, "model": "fixed", "extra_body": defaults}
+    table = {"type": "llm", "protocol": protocol, "api_endpoint": endpoint, "instances": [row]}
+    data = {"providers": {"primary": table}}
+    (provider,) = declare(data)
+    item = provider.instances[0].invocation
+    assert isinstance(item, LLMInvocation)
+    assert prepare_llm_invocation(item, protocol, endpoint, {"temperature": 0}).model == "fixed"
+    for field, value in {"model": "fixed", **invalid}.items():
+        with pytest.raises(OptionError):
+            prepare_llm_invocation(item, protocol, endpoint, {field: value})
+        row.update(enabled=False, extra_body={**defaults, field: value})
+        with pytest.raises(ConfigFailure) as caught:
+            declare(data)
+        assert f"providers.primary.instances[0].extra_body.{field}" in str(caught.value)
+
+
 def test_native_depth_limit_applies_to_request_and_effective_body_only() -> None:
     deep: object = "leaf"
     for _ in range(32):

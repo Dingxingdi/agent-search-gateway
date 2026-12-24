@@ -32,6 +32,16 @@ _NATIVE_FORBIDDEN_FIELDS = {
 LLM_PROTOCOL_PAIRS = frozenset({_CHAT_PAIR, *_NATIVE_FORBIDDEN_FIELDS})
 
 
+def llm_policy(protocol: str, endpoint: str) -> OperationPolicy:
+    """Use the same owned fields for configured instances and request overrides."""
+    pair = protocol, endpoint
+    protected = CHAT_RESERVED_FIELDS if pair == _CHAT_PAIR else _NATIVE_FORBIDDEN_FIELDS[pair]
+    return OperationPolicy(
+        protected=tuple((name,) for name in protected),
+        required_defaults=("max_tokens",) if pair == ("anthropic", "messages") else (),
+    )
+
+
 def native_llm_option_error(
     protocol: str, endpoint: str, extra_body: Mapping[str, object], *, require_defaults: bool = True
 ) -> str | None:
@@ -88,9 +98,7 @@ def prepare_llm_invocation(
         if error is not None:
             raise OptionError(error)
     if override:
-        protected = CHAT_RESERVED_FIELDS if pair == _CHAT_PAIR else _NATIVE_FORBIDDEN_FIELDS[pair]
-        policy = OperationPolicy(protected=tuple((name,) for name in protected))
-        body = merge_request_options(policy, body, override)
+        body = merge_request_options(llm_policy(protocol, endpoint), body, override)
         error = native_llm_option_error(protocol, endpoint, body)
         if error is not None:
             raise OptionError(error)

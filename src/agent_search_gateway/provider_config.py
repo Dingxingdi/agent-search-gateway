@@ -529,31 +529,37 @@ def _native_interface(
 
 
 def _provider_kind(
-    name: str, table: Mapping[str, object], catalog: ProviderCatalog
+    name: str, table: Mapping[str, object], catalog: Mapping[str, object]
 ) -> ProviderKind:
+    if name == ANTIGRAVITY:
+        if "type" in table:
+            raise _config_error(f"providers.{name} is reserved for a built-in provider")
+        return "agent"
     if name not in catalog or "type" in table:
         try:
             validate_custom_llm(name, table.get("type"), catalog)
         except ValueError as exc:
             raise _config_error(str(exc)) from None
         return "llm"
-    return "agent" if name == ANTIGRAVITY else "native"
+    return "native"
+
+
+def _provider_settings(kind: ProviderKind) -> set[str]:
+    if kind == "agent":
+        return {"command", "timeout_seconds", "pass_env"} | _LIMIT_FIELDS
+    allowed = {"use_proxy", "credential_strategy", "credentials"}
+    if kind == "llm":
+        allowed.update({"type", "protocol", "api_endpoint"})
+    return allowed
 
 
 def _provider_keys(
     kind: ProviderKind, capabilities: Mapping[ProviderInterface, ProviderCapability]
 ) -> set[str]:
-    allowed = set[str](_INTERFACES)
-    if kind == "agent":
-        allowed.update({"command", "timeout_seconds", "pass_env"})
-        allowed.update({"max_concurrency", "rate_limits", "min_interval_seconds"})
-    else:
-        allowed.update({"use_proxy", "credential_strategy", "credentials"})
-        if kind == "llm":
-            allowed.update({"type", "protocol", "api_endpoint"})
-        for capability in capabilities.values():
-            if capability.registration is not None:
-                allowed.update(capability.registration.allowed_config_keys - WEB_ENDPOINT_KEYS)
+    allowed = _provider_settings(kind) | set(_INTERFACES)
+    for capability in capabilities.values():
+        if capability.registration is not None:
+            allowed.update(capability.registration.allowed_config_keys - WEB_ENDPOINT_KEYS)
     return allowed
 
 

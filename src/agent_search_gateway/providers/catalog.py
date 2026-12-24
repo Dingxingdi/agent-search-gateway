@@ -1,6 +1,6 @@
 """Read-only capability index for the provider configuration namespace."""
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, TypeAlias
@@ -64,7 +64,7 @@ def build_provider_catalog(
     )
 
 
-def validate_custom_llm(name: str, provider_type: object, catalog: ProviderCatalog) -> None:
+def validate_custom_llm(name: str, provider_type: object, catalog: Collection[str]) -> None:
     """Check a custom declaration against all reserved names, independent of enablement."""
     if not name.strip() or ":" in name:
         raise ValueError("Custom provider name must be non-empty and contain no colon")

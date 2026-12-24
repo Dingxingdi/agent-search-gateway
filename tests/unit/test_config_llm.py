@@ -13,6 +13,39 @@ from agent_search_gateway.providers.registry import ProviderRegistry
 from tests.support.native_config import resolve_with_postprocessor
 
 
+def test_same_model_has_separate_search_and_processing_defaults() -> None:
+    from tests.support.instance_config import declare
+
+    search_body = {"tools": [{"type": "web_search"}]}
+    rows = [
+        {"enabled": True, "model": "same", "extra_body": search_body},
+        {
+            "enabled": True,
+            "interface": "processing",
+            "model": "same",
+            "extra_body": {"tools": []},
+        },
+    ]
+    table = {"type": "llm", "protocol": "openai", "api_endpoint": "responses", "instances": rows}
+    (provider,) = declare({"providers": {"primary": table}})
+    assert provider.kind == "llm" and provider.active
+    assert (provider.protocol, provider.api_endpoint) == ("openai", "responses")
+    web, processing = provider.instances
+    assert [(i.order, i.key.instance, i.interface, i.model) for i in provider.instances] == [
+        (0, "web", "web", "same"),
+        (1, "processing", "processing", "same"),
+    ]
+    assert all(i.kind == "llm" and i.endpoint is None for i in provider.instances)
+    invocation = web.invocation
+    assert isinstance(invocation, LLMInvocation)
+    tools = invocation.extra_body["tools"]
+    assert isinstance(tools, list)
+    tools.append({"type": "request"})
+    search_body["tools"].clear()
+    assert web.defaults == {"tools": [{"type": "web_search"}]}
+    assert processing.defaults == {"tools": []}
+
+
 def _web_invocations(resolved: ResolvedConfig) -> tuple[LLMInvocation, ...]:
     return tuple(
         item

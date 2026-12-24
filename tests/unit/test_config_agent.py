@@ -41,6 +41,66 @@ def test_agent_alias_accepts_only_one_optional_safe_model(search: object, suffix
     assert "private-value" not in str(caught.value)
 
 
+def test_agent_instances_bind_optional_models_to_one_process_policy() -> None:
+    from tests.support.instance_config import declare
+
+    table = {
+        "command": "/opt/my tools/agy",
+        "timeout_seconds": 12,
+        "pass_env": ["ALLOWED"],
+        "max_concurrency": 2,
+        "instances": [
+            {"enabled": True},
+            {"enabled": True, "model": "same", "interface": "academic"},
+            {"enabled": True, "model": "same", "interface": "fetch"},
+            {"enabled": True, "model": "same", "name": "another"},
+        ],
+    }
+    (provider,) = declare({"providers": {"antigravity": table}})
+    assert provider.kind == "agent" and provider.active
+    assert provider.agent == AgentProviderConfig(
+        "antigravity", "antigravity", "/opt/my tools/agy", 2, 12, ("ALLOWED",)
+    )
+    assert [(i.key.instance, i.interface, i.model) for i in provider.instances] == [
+        ("web", "web", None),
+        ("academic", "academic", "same"),
+        ("fetch", "fetch", "same"),
+        ("another", "web", "same"),
+    ]
+    assert [i.invocation for i in provider.instances] == [
+        AgentInvocation("antigravity", model) for model in (None, "same", "same", "same")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("table", "path"),
+    [
+        ({"instances": [{"model": " --private"}]}, "instances[0].model"),
+        ({"instances": [{"model": "unsafe\x00private"}]}, "instances[0].model"),
+        ({"instances": [{"extra_body": {}}]}, "instances[0].extra_body"),
+        ({"instances": [{"interface": "processing"}]}, "instances[0].interface"),
+        ({"instances": [{"interface": "resolve"}]}, "instances[0].interface"),
+        ({"instances": [{"command": "agy"}]}, "instances[0].command"),
+        ({"command": "agy --private"}, "command"),
+        ({"command": "/opt/agy\x85private"}, "command"),
+        ({"pass_env": ["GOOD", "NAME=private"]}, "pass_env"),
+        ({"max_concurrency": True}, "max_concurrency"),
+        ({"timeout_seconds": float("inf")}, "timeout_seconds"),
+        ({"credentials": []}, "credentials"),
+        ({"harness": "private"}, "harness"),
+    ],
+)
+def test_agent_instance_configuration_checks_disabled_fields(
+    table: dict[str, object], path: str
+) -> None:
+    from tests.support.instance_config import declare
+
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {"antigravity": table}})
+    assert f"providers.antigravity.{path}" in str(caught.value)
+    assert "private" not in str(caught.value)
+
+
 def test_agent_interfaces_use_only_the_builtin_harness() -> None:
     data = _agent_data(web={"enabled": True, "model": " m "}, academic={"enabled": True})
     provider = resolve_config(data, ProviderRegistry(), _environment()).providers[-1]

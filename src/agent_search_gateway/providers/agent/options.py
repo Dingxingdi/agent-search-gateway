@@ -6,13 +6,15 @@ from ...contracts.execution import AgentInvocation
 from ...contracts.options import OptionError
 from ...models import SearchEntry
 
+_INVALID_ARGV = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+
 
 def is_safe_agent_command(command: str) -> bool:
     """Accept one executable name or path, without shell syntax or flags."""
     return not (
         not command
         or command != command.strip()
-        or any(ord(character) < 32 or ord(character) == 127 for character in command)
+        or _INVALID_ARGV.search(command)
         or any(character in command for character in "|&;<>`$()")
         or re.search(r"(?:^|\s)-", command)
         or ("/" not in command and any(character.isspace() for character in command))
@@ -24,7 +26,7 @@ def is_safe_agent_model(model: str) -> bool:
     return (
         bool(model.strip())
         and not model.lstrip().startswith("-")
-        and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", model)
+        and not _INVALID_ARGV.search(model)
     )
 
 

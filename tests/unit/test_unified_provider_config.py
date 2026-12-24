@@ -343,6 +343,101 @@ def test_custom_names_must_not_shadow_or_alias_builtin_providers(
     assert isinstance(table, dict)
     with pytest.raises(ConfigFailure):
         _resolve(_with_common_pool(name, table))
+    with pytest.raises(ConfigFailure):
+        declare({"providers": providers})
+
+
+@pytest.mark.parametrize("agent", [True, False])
+def test_generated_default_web_collision_includes_disabled_and_precedes_model(agent: bool) -> None:
+    name = "antigravity" if agent else "primary"
+    table = {} if agent else _llm("anthropic", "messages")
+    table["instances"] = [{"enabled": True}, {}]
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {name: table}})
+    for index in (0, 1):
+        assert f"providers.{name}.instances[{index}]" in str(caught.value)
+
+
+@pytest.mark.parametrize("agent", [True, False])
+@pytest.mark.parametrize("field", ["web", "academic", "fetch", "resolve"])
+def test_generated_legacy_tables_point_to_instance_arrays(agent: bool, field: str) -> None:
+    name = "antigravity" if agent else "primary"
+    table = {} if agent else _llm("openai", "responses")
+    table[field] = {"enabled": False}
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {name: table}})
+    assert f"providers.{name}.{field}" in str(caught.value)
+    assert f"[[providers.{name}.instances]]" in str(caught.value)
+
+
+@pytest.mark.parametrize("interface", ["web", "academic", "fetch", "processing"])
+def test_llm_activation_requires_its_own_model_and_budget(interface: str) -> None:
+    row: dict[str, object] = {"interface": interface}
+    table = _llm("anthropic", "messages", instances=[row])
+    data = {"providers": {"primary": table}}
+    (disabled,) = declare(data)
+    assert not disabled.active and disabled.instances[0].invocation is None
+    row["enabled"] = True
+    with pytest.raises(ConfigFailure) as caught:
+        declare(data)
+    assert "providers.primary.instances[0].model" in str(caught.value)
+    row["model"] = "same"
+    with pytest.raises(ConfigFailure) as caught:
+        declare(data)
+    assert "providers.primary.instances[0].extra_body.max_tokens" in str(caught.value)
+    row["extra_body"] = {"max_tokens": 1}
+    (enabled,) = declare(data)
+    assert enabled.instances[0].invocation == LLMInvocation("primary", "same", {"max_tokens": 1})
+
+
+@pytest.mark.parametrize(
+    ("fields", "path"),
+    [
+        ({"instances": {}}, "instances"),
+        ({"instances": [False]}, "instances[0]"),
+        ({"instances": [{"interface": "resolve"}]}, "instances[0].interface"),
+        ({"instances": [{"model": " "}]}, "instances[0].model"),
+        ({"instances": [{"protocol": "private"}]}, "instances[0].protocol"),
+        ({"instances": [{"credentials": []}]}, "instances[0].credentials"),
+        ({"instances": [{"extra_body": {"private": float("nan")}}]}, "instances[0].extra_body"),
+        ({"api_endpoint": "private"}, "api_endpoint"),
+        ({"protocol": "gemini"}, "protocol"),
+    ],
+)
+def test_llm_declaration_rejects_invalid_supplied_fields(
+    fields: dict[str, object], path: str
+) -> None:
+    table = _llm("openai", "responses") | fields
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {"primary": table}})
+    assert f"providers.primary.{path}" in str(caught.value)
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.parametrize("in_row", [False, True])
+def test_llm_connection_fields_point_to_credentials(in_row: bool) -> None:
+    misplaced = {"api_url": "private"}
+    table = _llm("openai", "responses")
+    table.update({"instances": [misplaced]} if in_row else misplaced)
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {"primary": table}})
+    path = "providers.primary.instances[0]" if in_row else "providers.primary"
+    assert f"{path}.api_url" in str(caught.value)
+    assert "providers.primary.credentials[].api_url" in str(caught.value)
+    assert "private" not in str(caught.value)
+
+
+def test_two_named_processing_instances_can_share_one_model() -> None:
+    rows = [
+        {"interface": "processing", "name": "A", "enabled": True, "model": "fixed"},
+        {"interface": "processing", "name": "a", "enabled": True, "model": "fixed"},
+    ]
+    table = _llm("openai", "responses", instances=rows)
+    (provider,) = declare({"providers": {"primary": table}})
+    assert [instance.key.instance for instance in provider.instances] == ["A", "a"]
+    first, second = (instance.invocation for instance in provider.instances)
+    assert first == second == LLMInvocation("primary", "fixed")
+    assert first is not second
 
 
 def test_stage_only_llm_loads_without_becoming_a_search_or_fetch_target() -> None:
