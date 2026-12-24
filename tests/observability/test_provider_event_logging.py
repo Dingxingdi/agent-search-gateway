@@ -40,8 +40,8 @@ from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from agent_search_gateway.storage.paths import RuntimePaths
@@ -206,7 +206,7 @@ async def test_provider_terminal_event_preserves_upstream_code_after_retries(
     session = configure_debug_logging(paths.debug_log_file, stderr=stderr)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         providers = [
-            TavilyAdapter(
+            TavilySearch(
                 name=name,
                 api_url=f"https://{name}.example.test",
                 secret=SecretValue("CREDENTIAL_SENTINEL"),

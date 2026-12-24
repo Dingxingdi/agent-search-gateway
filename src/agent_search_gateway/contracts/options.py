@@ -4,6 +4,7 @@ import json
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Protocol, TypeAlias, runtime_checkable
 from urllib.parse import urlencode
 
@@ -27,6 +28,11 @@ class OperationPolicy:
     query_paths: tuple[tuple[str, ...], ...] = ()
     endpoint_query_keys: frozenset[str] = field(default=frozenset(), repr=False)
     required_defaults: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "removed_config_keys", MappingProxyType(dict(self.removed_config_keys))
+        )
 
     def missing_default(self, configured: NativeOptions) -> str | None:
         for key in self.required_defaults:

@@ -23,9 +23,7 @@ from ...observability.diagnostics import (
     safe_diagnostic_fields,
 )
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from . import _deepseek_vercel
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -41,6 +39,8 @@ from .common import (
     require_object,
     require_string,
 )
+from ..response import ResponseContext
+from . import _deepseek_vercel
 
 _MAX_ORIGINAL_QUESTION_CHARS = 128
 

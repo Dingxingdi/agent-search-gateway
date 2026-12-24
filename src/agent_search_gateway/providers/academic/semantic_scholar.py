@@ -19,8 +19,7 @@ from ...observability.diagnostics import (
     safe_diagnostic_fields,
 )
 from ..http import validate_query_params
-from ..response import ResponseContext
-from .common import (
+from ..native.paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
@@ -32,6 +31,7 @@ from .common import (
     reject_item,
     text,
 )
+from ..response import ResponseContext
 
 _DEFAULT_API_URL = "https://api.semanticscholar.org/graph/v1"
 _FIELDS = (

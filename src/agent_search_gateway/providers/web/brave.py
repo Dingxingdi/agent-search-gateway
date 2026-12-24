@@ -14,8 +14,7 @@ from ...contracts.results import KeywordSearchHit
 from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...observability.diagnostics import CandidateCounts
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -27,6 +26,7 @@ from .common import (
     require_list,
     require_object,
 )
+from ..response import ResponseContext
 
 
 def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:

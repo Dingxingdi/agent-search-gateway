@@ -15,8 +15,7 @@ from ...contracts.options import (
 from ...contracts.results import PaperSearchHit
 from ...observability import SecretValue
 from ..http import validate_query_params
-from ..response import ResponseContext
-from .common import (
+from ..native.paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
@@ -29,6 +28,7 @@ from .common import (
     protocol_failure,
     text,
 )
+from ..response import ResponseContext
 
 _DEFAULT_API_URL = "https://api.openalex.org"
 

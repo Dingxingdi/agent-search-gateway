@@ -29,7 +29,7 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailu
 from agent_search_gateway.observability import SecretValue, configure_debug_logging
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
-from agent_search_gateway.providers.web.common import JsonRequester
+from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock

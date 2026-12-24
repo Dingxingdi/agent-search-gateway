@@ -20,8 +20,7 @@ from ...observability.diagnostics import (
 )
 from ...url_normalization import NormalizedURL
 from ..http import ProviderResponseFailure, is_retryable_http_status
-from ..response import ResponseContext, ResponseHeaders
-from .common import (
+from ..native.web_common import (
     PROXY_CONTROLS,
     HttpRequester,
     candidate_rejection_reason,
@@ -35,6 +34,7 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext, ResponseHeaders
 
 _RECOVERABLE_SEARCH_CODES = frozenset({"captcha", "timeout", "expect_element", "expect_body"})
 _SAFE_REDIRECT_REASON = "redirect location was rejected"

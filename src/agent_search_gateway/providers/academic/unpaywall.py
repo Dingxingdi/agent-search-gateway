@@ -20,8 +20,7 @@ from ...observability import SecretValue
 from ...observability.diagnostics import CandidateCounts
 from ...url_normalization import NormalizedURL, normalize_url
 from ..http import HttpStatusFailure, validate_query_params
-from ..response import ResponseContext
-from .common import (
+from ..native.paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
@@ -30,6 +29,7 @@ from .common import (
     protocol_failure,
     text,
 )
+from ..response import ResponseContext
 
 _DEFAULT_API_URL = "https://api.unpaywall.org/v2"
 

@@ -28,8 +28,7 @@ from ...observability.diagnostics import (
     safe_diagnostic_fields,
     safe_failure_reason,
 )
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     configured_string,
@@ -43,6 +42,7 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
 _BRANCHES = ("zhihu_search", "global_search")

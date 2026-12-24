@@ -13,7 +13,7 @@ from ...contracts.options import (
 from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...observability import SecretValue
 from ...url_normalization import NormalizedURL
-from .common import (
+from ..native.web_common import (
     PROXY_CONTROLS,
     HttpRequester,
     configured_string,

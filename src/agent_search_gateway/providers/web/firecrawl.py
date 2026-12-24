@@ -16,9 +16,7 @@ from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...observability.diagnostics import CandidateCounts, best_effort_diagnostics
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from ._firecrawl_pdf import has_pdf_signature as _has_pdf_signature
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -31,6 +29,8 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext
+from ._firecrawl_pdf import has_pdf_signature as _has_pdf_signature
 
 
 def _v2_endpoint(api_url: str, suffix: str) -> str:

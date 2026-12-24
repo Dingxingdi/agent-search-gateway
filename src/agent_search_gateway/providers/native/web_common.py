@@ -266,6 +266,8 @@ def keyword_hits_from_results(
     *,
     logger: logging.Logger,
     url_key: Literal["url", "link"] = "url",
+    snippet_key: str = "snippet",
+    raw_content_key: str | None = None,
 ) -> list[KeywordSearchHit]:
     """Parse shared keyword fields while preserving adapter-local count attribution."""
     counts = CandidateCounts(len(results))
@@ -280,7 +282,17 @@ def keyword_hits_from_results(
                     ),
                     title=optional_string(result.get("title"), provider, "search", "result.title"),
                     snippet=optional_string(
-                        result.get("snippet"), provider, "search", "result.snippet"
+                        result.get(snippet_key), provider, "search", f"result.{snippet_key}"
+                    ),
+                    raw_content=(
+                        optional_string(
+                            result.get(raw_content_key),
+                            provider,
+                            "search",
+                            f"result.{raw_content_key}",
+                        )
+                        if raw_content_key is not None
+                        else ""
                     ),
                 )
             )

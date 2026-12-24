@@ -19,9 +19,10 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native import json_projection
+from agent_search_gateway.providers.native.web_common import HttpRequester
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web import _json_projection, decodo
-from agent_search_gateway.providers.web.common import HttpRequester
+from agent_search_gateway.providers.web import decodo
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor, recording_response_transport
@@ -1261,7 +1262,7 @@ def test_shallow_json_projection_retains_large_unicode_by_slices() -> None:
     body = '{"deep":' + _DEEP_JSON_PAGE + ',"note":"' + note + '"}'
     tracemalloc.start()
     try:
-        projected = _json_projection.shallow_json_projection(body)
+        projected = json_projection.shallow_json_projection(body)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -1314,7 +1315,7 @@ async def test_decodo_fetch_giant_integer_preserves_native_contract(
     for force_limit in (False, True):
         if force_limit:
             # Keep this branch covered if the interpreter's global digit limit is disabled.
-            monkeypatch.setattr(_json_projection, "int", limited_integer, raising=False)
+            monkeypatch.setattr(json_projection, "int", limited_integer, raising=False)
         async with _fetch_http(body) as (executor, requests):
             adapter = _native_adapter(executor)
             if field == "ignored" and status == 200:

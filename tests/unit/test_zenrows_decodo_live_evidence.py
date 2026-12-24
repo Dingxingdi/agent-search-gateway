@@ -95,7 +95,7 @@ def _force_integer_conversion_limit(monkeypatch: pytest.MonkeyPatch, number: str
     # Keep the real neutral parser and its opaque fallback; only the target token
     # reaches a conversion limit, independently of process-wide Python settings.
     monkeypatch.setattr(
-        "agent_search_gateway.providers.web._json_projection.int", parse_integer, raising=False
+        "agent_search_gateway.providers.native.json_projection.int", parse_integer, raising=False
     )
 
 

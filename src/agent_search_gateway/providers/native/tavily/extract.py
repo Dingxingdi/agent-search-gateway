@@ -1,39 +1,29 @@
-"""Tavily search and extract adapter."""
+"""Tavily Extract."""
 
 import logging
 from collections.abc import Mapping
 
-from ...contracts.options import (
+from ....contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import KeywordSearchHit, URLFetchCandidate
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...observability.diagnostics import CandidateCounts, best_effort_diagnostics
-from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from .common import (
+from ....contracts.results import URLFetchCandidate
+from ....errors import ExecutionFailure
+from ....observability import log_event
+from ....observability.diagnostics import best_effort_diagnostics
+from ....url_normalization import NormalizedURL
+from ...response import ResponseContext
+from ..web_common import (
     OUT_OF_BAND_ACTIONS,
-    JsonRequester,
-    candidate_rejection_reason,
     endpoint,
     failure,
-    json_search_response_diagnostics,
-    non_empty_string,
     normalized_match,
-    optional_string,
     require_list,
     require_object,
 )
-
-
-def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
-    return json_search_response_diagnostics(
-        response, results_key="results", include_invalid_results_kind=False
-    )
+from .common import TavilyClient
 
 
 def _fetch_response_diagnostics(
@@ -65,80 +55,8 @@ def _fetch_payload_diagnostics(payload: object, target: NormalizedURL) -> Mappin
     return {"response_kind": "object", "semantic_result": "empty" if empty_match else "no_match"}
 
 
-class TavilyAdapter:
-    search_policy = OperationPolicy(protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS))
+class TavilyExtract(TavilyClient):
     fetch_policy = OperationPolicy(protected=(("urls",), ("url",), *OUT_OF_BAND_ACTIONS))
-
-    def __init__(
-        self,
-        *,
-        name: str,
-        api_url: str,
-        secret: SecretValue,
-        http_executor: JsonRequester,
-    ) -> None:
-        self.name = name
-        self._api_url = api_url
-        self._secret = secret
-        self._http = http_executor
-
-    @property
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._secret.reveal()}"}
-
-    async def search(
-        self, query: str, *, effective_options: PreparedOptions | None = None
-    ) -> list[KeywordSearchHit]:
-        options = effective_options or prepare_options(self.search_policy, {}, {})
-        payload = await self._http.request_json(
-            "POST",
-            endpoint(self._api_url, "/search"),
-            stage="search",
-            response_diagnostics=_search_response_diagnostics,
-            headers=self._headers,
-            json_body=compose_parameters({"query": query}, options.values),
-            private_options=options.private,
-        )
-        root = require_object(payload, self.name, "search", "response")
-        results = require_list(root.get("results"), self.name, "search", "results")
-        counts = CandidateCounts(len(results))
-        hits: list[KeywordSearchHit] = []
-        for item in results:
-            try:
-                result = require_object(item, self.name, "search", "result")
-                url = non_empty_string(result.get("url"), self.name, "search", "result.url")
-                hits.append(
-                    KeywordSearchHit(
-                        url=url,
-                        title=optional_string(
-                            result.get("title"), self.name, "search", "result.title"
-                        ),
-                        snippet=optional_string(
-                            result.get("content"), self.name, "search", "result.content"
-                        ),
-                        raw_content=optional_string(
-                            result.get("raw_content"),
-                            self.name,
-                            "search",
-                            "result.raw_content",
-                        ),
-                    )
-                )
-            except ExecutionFailure:
-                counts.reject(candidate_rejection_reason(item, "url"))
-                continue
-            counts.accept()
-        log_event(
-            logging.getLogger(__name__),
-            logging.DEBUG,
-            "provider_candidates_summary",
-            provider=self.name,
-            stage="search",
-            phase="adapter",
-            exc_info=False,
-            **counts.as_fields(),
-        )
-        return hits
 
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None

@@ -16,8 +16,8 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.web_common import HttpRequester
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web.common import HttpRequester
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor

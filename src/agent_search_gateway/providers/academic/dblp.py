@@ -20,13 +20,13 @@ from ...errors import ProtocolFailure
 from ...observability import log_event
 from ...observability.diagnostics import CandidateCounts
 from ..http import validate_query_params
-from ..response import ResponseContext
-from .common import (
+from ..native.paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     protocol_failure,
     reject_item,
 )
+from ..response import ResponseContext
 
 _DEFAULT_API_URL = "https://api.dblp.org/v1/search/publ/api"
 

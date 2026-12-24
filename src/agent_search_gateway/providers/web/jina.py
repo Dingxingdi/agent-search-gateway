@@ -8,7 +8,7 @@ from ...contracts.options import (
 )
 from ...contracts.results import URLFetchCandidate
 from ...url_normalization import NormalizedURL
-from .common import OUT_OF_BAND_ACTIONS, TextRequester, configured_string, failure
+from ..native.web_common import OUT_OF_BAND_ACTIONS, TextRequester, configured_string, failure
 
 
 class JinaReaderAdapter:

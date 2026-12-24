@@ -9,7 +9,7 @@ from ...url_normalization import NormalizedURL
 from .._alphaxiv_mcp import call_tool
 from .._alphaxiv_url import paper_id
 from ..http import HttpExecutor
-from .common import failure
+from ..native.web_common import failure
 
 _MISSING_PAPER = re.compile(r"Paper not found for ID: [0-9]{4}\.[0-9]{4,5}(?:v[1-9][0-9]*)?")
 

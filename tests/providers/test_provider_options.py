@@ -33,12 +33,11 @@ from agent_search_gateway.providers.academic.registry import (
     OAResolverRegistration,
 )
 from agent_search_gateway.providers.catalog import ProviderInterface
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.defaults import TavilyAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.providers.web import youcom
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url

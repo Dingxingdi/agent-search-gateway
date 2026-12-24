@@ -17,8 +17,7 @@ from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...observability.diagnostics import CandidateCounts, best_effort_diagnostics
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -31,6 +30,7 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext
 
 
 def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:

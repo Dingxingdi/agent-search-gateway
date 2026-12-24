@@ -18,8 +18,7 @@ from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
 from ...observability.diagnostics import CandidateCounts, safe_diagnostic_fields
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     PROXY_CONTROLS,
     HttpRequester,
     candidate_rejection_reason,
@@ -34,6 +33,7 @@ from .common import (
     require_object,
     require_string,
 )
+from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
 

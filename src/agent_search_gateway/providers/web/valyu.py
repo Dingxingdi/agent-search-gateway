@@ -18,8 +18,7 @@ from ...observability.diagnostics import (
     safe_diagnostic_fields,
 )
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -35,6 +34,7 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext
 
 
 def _business_failure_diagnostics(root: Mapping[str, object]) -> dict[str, object]:

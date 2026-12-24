@@ -17,8 +17,7 @@ from ...observability import SecretValue, log_event
 from ...observability.diagnostics import CandidateCounts, safe_diagnostic_fields
 from ...url_normalization import NormalizedURL, normalize_url
 from ..http import ProviderResponseFailure
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -34,6 +33,7 @@ from .common import (
     require_object,
     require_string,
 )
+from ..response import ResponseContext
 
 _KNOWN_ERROR_CODES = frozenset(
     {

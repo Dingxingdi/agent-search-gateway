@@ -6,7 +6,8 @@ import pytest
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
+from agent_search_gateway.providers.native.tavily.extract import TavilyExtract
+from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 
@@ -27,7 +28,7 @@ async def test_tavily_search_does_not_request_raw_body(raw_content: str | None) 
     if raw_content is not None:
         result["raw_content"] = raw_content
     executor = RecordingJsonExecutor([{"results": [result]}])
-    adapter = TavilyAdapter(
+    adapter = TavilySearch(
         name="tavily",
         api_url="https://tavily.example.test",
         secret=SecretValue("x"),
@@ -51,7 +52,7 @@ async def test_tavily_search_does_not_request_raw_body(raw_content: str | None) 
 
 async def test_tavily_adapter_conforms_to_registered_search_and_fetch_contracts() -> None:
     executor = RecordingJsonExecutor([_fixture("search.json"), _fixture("extract.json")])
-    adapter = TavilyAdapter(
+    adapter = TavilySearch(
         name="tavily",
         api_url="https://tavily.example.test/base/",
         secret=SecretValue("x"),
@@ -68,7 +69,13 @@ async def test_tavily_adapter_conforms_to_registered_search_and_fetch_contracts(
             content="",
         )
     ]
-    candidate = await adapter.fetch(normalize_url("https://example.com/a"))
+    extract = TavilyExtract(
+        name="tavily",
+        api_url="https://tavily.example.test/base/",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+    candidate = await extract.fetch(normalize_url("https://example.com/a"))
     assert candidate == URLFetchCandidate("Extracted raw body", "")
 
     search_request, fetch_request = executor.requests
@@ -79,7 +86,7 @@ async def test_tavily_adapter_conforms_to_registered_search_and_fetch_contracts(
     assert fetch_request.json_body == {"urls": ["https://example.com/a"]}
     assert "URLStore" not in str(adapter.search.__annotations__)
 
-    bad = TavilyAdapter(
+    bad = TavilyExtract(
         name="tavily",
         api_url="https://tavily.example.test",
         secret=SecretValue("x"),
@@ -90,7 +97,7 @@ async def test_tavily_adapter_conforms_to_registered_search_and_fetch_contracts(
 
 
 async def test_tavily_fetch_accepts_normalized_equivalent_url_after_malformed_results() -> None:
-    adapter = TavilyAdapter(
+    adapter = TavilyExtract(
         name="tavily",
         api_url="https://tavily.example.test",
         secret=SecretValue("x"),
@@ -139,7 +146,7 @@ async def test_tavily_fetch_classifies_unusable_extract_responses(
     payload: object,
     reason: str,
 ) -> None:
-    adapter = TavilyAdapter(
+    adapter = TavilyExtract(
         name="tavily",
         api_url="https://tavily.example.test",
         secret=SecretValue("x"),
@@ -197,7 +204,7 @@ async def test_fetch_reports_safe_response_diagnostics(
             lambda request: httpx.Response(200, json={"results": results})
         )
     ) as client:
-        adapter = TavilyAdapter(
+        adapter = TavilyExtract(
             name="tavily",
             api_url="https://tavily.example.test",
             secret=SecretValue("PRIVATE_AUTH"),

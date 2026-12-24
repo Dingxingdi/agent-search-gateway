@@ -3,6 +3,8 @@
 from ..contracts.inputs import prefer_terms
 from ..contracts.instances import ProviderCapabilities
 from .http import validate_https_config
+from .native.tavily.extract import TavilyExtract
+from .native.tavily.search import TavilySearch
 from .registry import ProviderRegistry, WebProviderRegistration
 from .web.alphaxiv import AlphaXivFetchAdapter
 from .web.anysearch import AnySearchAdapter
@@ -30,13 +32,16 @@ from .web.scraperapi import ScraperAPIAdapter
 from .web.scrapingant import ScrapingAntAdapter
 from .web.scrapingdog import ScrapingDogAdapter
 from .web.serpapi import SerpApiAdapter
-from .web.tavily import TavilyAdapter
 from .web.tinyfish import TinyFishAdapter
 from .web.valyu import ValyuAdapter
 from .web.youcom import YouComAdapter
 from .web.yuanbao import YuanbaoAdapter
 from .web.zenrows import ZenRowsAdapter
 from .web.zhihu import ZhihuAdapter
+
+
+class TavilyAdapter(TavilySearch, TavilyExtract):
+    """Combined factory for the legacy web registry until the instance cutover."""
 
 
 def build_default_registry() -> ProviderRegistry:

@@ -16,8 +16,7 @@ from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...observability import SecretValue
 from ...url_normalization import NormalizedURL
 from ..http import ResponseDiagnosticExtractor, require_https_endpoint
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     PROXY_CONTROLS,
     JsonRequester,
     endpoint,
@@ -30,6 +29,7 @@ from .common import (
     require_list,
     require_object,
 )
+from ..response import ResponseContext
 
 _PROTECTED = (
     *PROXY_CONTROLS,

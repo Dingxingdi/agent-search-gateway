@@ -17,8 +17,7 @@ from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...observability import SecretValue
 from ...observability.diagnostics import safe_diagnostic_fields
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     endpoint,
@@ -34,6 +33,7 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext
 
 _MAX_PURPOSE_CHARS = 2_000
 

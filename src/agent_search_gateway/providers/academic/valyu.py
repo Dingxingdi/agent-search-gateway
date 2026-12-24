@@ -13,8 +13,7 @@ from ...contracts.results import PaperSearchHit
 from ...errors import InputFailure
 from ...observability import SecretValue
 from ...url_normalization import normalize_url
-from ..response import ResponseContext
-from .common import (
+from ..native.paper_common import (
     SEARCH_RESPONSE_CONTROLS,
     AcademicHttpExecutor,
     as_list,
@@ -27,6 +26,7 @@ from .common import (
     string_tuple,
     text,
 )
+from ..response import ResponseContext
 
 
 def _results(payload: object) -> list[object] | None:

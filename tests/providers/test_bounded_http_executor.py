@@ -16,8 +16,8 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web.common import JsonRequester
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger

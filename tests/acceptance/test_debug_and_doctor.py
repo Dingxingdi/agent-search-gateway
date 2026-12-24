@@ -29,7 +29,7 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
+from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
@@ -969,7 +969,7 @@ async def test_concurrent_workflows_isolate_terminal_counts_and_private_rotated_
         session.add_secrets(credential)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         providers = [
-            TavilyAdapter(
+            TavilySearch(
                 name=name,
                 api_url=f"https://{name}.example.test",
                 secret=credential,
@@ -1131,7 +1131,7 @@ async def test_preview_fault_preserves_keyword_workflow_result_and_error_code(
         monkeypatch.setattr(KeyValueFormatter, "redact_for_preview", broken)
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            provider = TavilyAdapter(
+            provider = TavilySearch(
                 name="tavily",
                 api_url="https://tavily.test",
                 secret=SecretValue("offline"),

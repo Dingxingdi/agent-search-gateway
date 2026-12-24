@@ -15,9 +15,9 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import context_dev
-from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import without_debug_body_previews

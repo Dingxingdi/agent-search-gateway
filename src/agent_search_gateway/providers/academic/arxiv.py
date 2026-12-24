@@ -24,8 +24,13 @@ from ...errors import ProtocolFailure
 from ...observability import log_event
 from ...observability.diagnostics import CandidateCounts
 from ..http import validate_query_params
+from ..native.paper_common import (
+    AcademicHttpExecutor,
+    parse_iso_date,
+    protocol_failure,
+    reject_item,
+)
 from ..response import ResponseContext
-from .common import AcademicHttpExecutor, parse_iso_date, protocol_failure, reject_item
 
 _ATOM = "http://www.w3.org/2005/Atom"
 _ARXIV = "http://arxiv.org/schemas/atom"

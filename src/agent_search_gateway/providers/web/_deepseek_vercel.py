@@ -14,8 +14,8 @@ import httpx
 from ...contracts.options import OptionError, strict_json_loads
 from ...errors import ConfigFailure, ErrorCode, ExecutionFailure
 from ...observability import SecretValue, log_event
+from ..native.web_common import JsonRequester, failure, parser_diagnostics
 from ..response import ResponseContext
-from .common import JsonRequester, failure, parser_diagnostics
 
 Stage = Literal["search", "fetch"]
 

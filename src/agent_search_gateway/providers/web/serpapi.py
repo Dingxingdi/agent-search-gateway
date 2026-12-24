@@ -12,7 +12,7 @@ from ...contracts.options import (
 )
 from ...contracts.results import KeywordSearchHit
 from ...observability import SecretValue
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     configured_string,

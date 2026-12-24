@@ -25,8 +25,7 @@ from ...observability.diagnostics import (
 )
 from ...url_normalization import normalize_url
 from ..http import ProviderResponseFailure
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -39,6 +38,7 @@ from .common import (
     require_list,
     require_object,
 )
+from ..response import ResponseContext
 
 _SEARCH_CONTROLS = (
     ("messages",),

@@ -17,8 +17,7 @@ from ...observability.diagnostics import (
     best_effort_diagnostics,
     safe_diagnostic_fields,
 )
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -32,6 +31,7 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
 

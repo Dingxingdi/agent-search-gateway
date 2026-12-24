@@ -15,9 +15,8 @@ from ...errors import ExecutionFailure
 from ...observability import SecretValue
 from ...observability.diagnostics import best_effort_diagnostics
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from ._json_projection import parse_json_integer, shallow_json_projection
-from .common import (
+from ..native.json_projection import parse_json_integer, shallow_json_projection
+from ..native.web_common import (
     PROXY_CONTROLS,
     HttpRequester,
     configured_string,
@@ -30,6 +29,7 @@ from .common import (
     require_object,
     require_string,
 )
+from ..response import ResponseContext
 
 _LOGGER = logging.getLogger(__name__)
 

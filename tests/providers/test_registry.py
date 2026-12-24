@@ -1,6 +1,6 @@
 import pytest
 
-from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.instances import NativeInterface, ProviderCapabilities
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.academic.defaults import (
     build_default_academic_registry,
@@ -465,3 +465,175 @@ def test_catalog_is_a_read_only_snapshot_of_injected_registries() -> None:
         catalog["replacement"] = catalog["shared"]  # type: ignore[index]
     with pytest.raises(TypeError):
         catalog["shared"]["web"] = catalog["resolver"]["resolve"]  # type: ignore[index]
+
+
+async def test_tavily_exposes_only_search_and_extract() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.contracts.inputs import SearchInputs, prefer_question
+    from agent_search_gateway.contracts.options import prepare_options
+    from agent_search_gateway.observability import SecretValue
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.url_normalization import normalize_url
+    from tests.support.endpoint_cases import ENDPOINT_CASES
+    from tests.support.http import RecordingJsonExecutor
+
+    provider = builtin_definitions()["tavily"]
+    assert provider.name == "tavily"
+    assert provider.authentication == "required"
+    assert provider.contact == "none"
+    assert provider.allowed_config_keys == provider.credential_option_keys == {"api_url"}
+    assert provider.required_config_keys == {"api_url"}
+    assert {
+        name: (endpoint.default_interface, tuple(endpoint.bindings))
+        for name, endpoint in provider.endpoints.items()
+    } == {
+        case.endpoint: (case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == "tavily"
+    }
+    with pytest.raises(KeyError):
+        provider.endpoints["research"]
+
+    search = provider.endpoints["search"].bindings["web"]
+    extract = provider.endpoints["extract"].bindings["fetch"]
+    assert search.result_type is KeywordSearchHit
+    assert extract.result_type is URLFetchCandidate
+    assert search.bind_search is prefer_question
+    assert extract.bind_search is None and extract.supports_url is None
+    assert search.policy is not None and extract.policy is not None
+
+    target = normalize_url("https://example.test/article")
+    executor = RecordingJsonExecutor(
+        [
+            {"results": [{"url": target}]},
+            {"results": [{"url": "https://EXAMPLE.test/article", "raw_content": " body "}]},
+        ]
+    )
+    settings = dict(
+        name=provider.name,
+        api_url="https://tavily.example.test/",
+        secret=SecretValue("synthetic"),
+        http_executor=executor,
+    )
+    web = search.factory(**settings)
+    fetch = extract.factory(**settings)
+    assert isinstance(web, KeywordSearchProvider) and not isinstance(web, URLFetchProvider)
+    assert isinstance(fetch, URLFetchProvider) and not isinstance(fetch, KeywordSearchProvider)
+    bound = search.bind_search(
+        SearchInputs("keywords", "question"),
+        prepare_options(search.policy, {"search_depth": "advanced"}, {"max_results": 5}),
+        search.policy,
+    )
+    assert bound is not None
+    assert await web.search(bound.query, effective_options=bound.options) == [
+        KeywordSearchHit(target)
+    ]
+    assert len(executor.requests) == 1
+    options = prepare_options(extract.policy, {}, {"format": "text"})
+    assert await fetch.fetch(target, effective_options=options) == URLFetchCandidate(" body ")
+    first, second = executor.requests
+    assert first.method == second.method == "POST"
+    assert first.headers == second.headers == {"Authorization": "Bearer synthetic"}
+    assert first.url == "https://tavily.example.test/search"
+    assert first.json_body == {"query": "question", "search_depth": "advanced", "max_results": 5}
+    assert second.url == "https://tavily.example.test/extract"
+    assert second.json_body == {"urls": [target], "format": "text"}
+    assert first.private_options and second.private_options
+
+
+def test_native_definitions_are_read_only_and_open_to_injection() -> None:
+    from dataclasses import replace
+
+    from agent_search_gateway.contracts.instances import EndpointDefinition, ProviderDefinition
+    from agent_search_gateway.providers.native.registry import builtin_definitions, definition_map
+
+    builtins = builtin_definitions()
+    tavily = builtins["tavily"]
+    bindings = dict(tavily.endpoints["search"].bindings)
+    endpoints = {"lookup": EndpointDefinition("web", bindings)}
+    provider = ProviderDefinition("unfamiliar", endpoints)
+    catalog = definition_map(provider, tavily)
+    endpoints.clear()
+    bindings.clear()
+
+    assert list(catalog) == ["unfamiliar", "tavily"]
+    assert "unfamiliar" not in builtin_definitions()
+    lookup = catalog["unfamiliar"].endpoints["lookup"]
+    assert tuple(lookup.bindings) == ("web",)
+    with pytest.raises(TypeError):
+        builtins["other"] = provider  # type: ignore[index]
+    with pytest.raises(TypeError):
+        provider.endpoints["extra"] = lookup  # type: ignore[index]
+    with pytest.raises(TypeError):
+        lookup.bindings["web"] = lookup.bindings["web"]  # type: ignore[index]
+    with pytest.raises(ValueError, match="duplicate provider"):
+        definition_map(provider, replace(provider))
+    with pytest.raises(ValueError, match="reserved"):
+        definition_map(replace(provider, name="antigravity"))
+
+
+def test_native_endpoints_reject_empty_duplicate_and_inconsistent_bindings() -> None:
+    from dataclasses import replace
+
+    from agent_search_gateway.contracts.instances import (
+        EndpointDefinition,
+        ProviderDefinition,
+        endpoint_map,
+    )
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    endpoints = builtin_definitions()["tavily"].endpoints
+    web = endpoints["search"].bindings["web"]
+    with pytest.raises(ValueError, match="no endpoints"):
+        ProviderDefinition("empty", {})
+    with pytest.raises(ValueError, match="duplicate endpoint"):
+        endpoint_map(("lookup", endpoints["search"]), ("lookup", endpoints["extract"]))
+    with pytest.raises(ValueError, match="no bindings"):
+        EndpointDefinition("web", {})
+    with pytest.raises(ValueError, match="default interface"):
+        EndpointDefinition("fetch", {"web": web})
+    with pytest.raises(ValueError, match="result type"):
+        EndpointDefinition("fetch", {"fetch": web})
+    with pytest.raises(ValueError, match="search binder"):
+        EndpointDefinition("web", {"web": replace(web, bind_search=None)})
+    with pytest.raises(ValueError, match="URL predicate"):
+        EndpointDefinition("web", {"web": replace(web, supports_url=lambda url: True)})
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "interface", "keys"),
+    [
+        ("search", "web", ("query", "queries")),
+        ("extract", "fetch", ("url", "urls")),
+    ],
+)
+def test_tavily_both_option_layers_protect_input_and_callbacks(
+    endpoint: str, interface: NativeInterface, keys: tuple[str, ...]
+) -> None:
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    target = builtin_definitions()["tavily"].endpoints[endpoint]
+    policy = target.bindings[interface].policy
+    assert policy is not None
+    for key in (*keys, "callback", "actions", "webhook"):
+        with pytest.raises(OptionError, match="Protected"):
+            prepare_options(policy, {key: []}, {})
+        with pytest.raises(OptionError, match="Protected"):
+            prepare_options(policy, {}, {key: []})
+
+
+def test_native_binding_does_not_retain_mutable_policy_metadata() -> None:
+    from dataclasses import replace
+
+    from agent_search_gateway.contracts.options import OperationPolicy
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    search = builtin_definitions()["tavily"].endpoints["search"].bindings["web"]
+    keys = {"old": "new"}
+    binding = replace(search, policy=OperationPolicy(removed_config_keys=keys))
+    keys.clear()
+    assert binding.policy is not None
+    with pytest.raises(TypeError):
+        binding.policy.removed_config_keys["extra"] = "key"  # type: ignore[index]
+    assert binding.policy.removed_config_keys == {"old": "new"}

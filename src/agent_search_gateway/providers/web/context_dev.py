@@ -13,8 +13,7 @@ from ...contracts.results import KeywordSearchHit, URLFetchCandidate
 from ...observability import SecretValue
 from ...observability.diagnostics import best_effort_diagnostics
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     endpoint,
@@ -29,6 +28,7 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext
 
 
 def _error_fields(root: Mapping[str, object]) -> dict[str, object]:

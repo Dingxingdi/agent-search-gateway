@@ -29,7 +29,12 @@ from ...observability.diagnostics import (
 from .._alphaxiv_mcp import call_tool
 from .._alphaxiv_url import paper_id
 from ..http import HttpExecutor
-from .common import SEARCH_RESPONSE_CONTROLS, map_paper_candidates, parse_iso_date, protocol_failure
+from ..native.paper_common import (
+    SEARCH_RESPONSE_CONTROLS,
+    map_paper_candidates,
+    parse_iso_date,
+    protocol_failure,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _SearchTool = Literal["discover_papers", "lookup_paper"]

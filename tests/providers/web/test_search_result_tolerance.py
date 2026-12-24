@@ -13,10 +13,11 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.tavily.search import TavilySearch
+from agent_search_gateway.providers.native.web_common import HttpRequester, JsonRequester
 from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
 from agent_search_gateway.providers.web.brave import BraveAdapter
 from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
-from agent_search_gateway.providers.web.common import HttpRequester, JsonRequester
 from agent_search_gateway.providers.web.decodo import DecodoAdapter
 from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
 from agent_search_gateway.providers.web.exa import ExaAdapter
@@ -28,7 +29,6 @@ from agent_search_gateway.providers.web.scrapegraphai import ScrapeGraphAIAdapte
 from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
 from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
 from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
 from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
@@ -57,7 +57,7 @@ def _firecrawl(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _tavily(executor: JsonRequester) -> _SearchAdapter:
-    return TavilyAdapter(
+    return TavilySearch(
         name="tavily",
         api_url="https://tavily.example.test",
         secret=SecretValue("x"),

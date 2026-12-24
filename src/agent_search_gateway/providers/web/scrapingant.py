@@ -14,8 +14,7 @@ from ...errors import ExecutionFailure
 from ...observability import SecretValue
 from ...observability.diagnostics import best_effort_diagnostics
 from ...url_normalization import NormalizedURL
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     PROXY_CONTROLS,
     JsonRequester,
     configured_string,
@@ -27,6 +26,7 @@ from .common import (
     require_object,
     selected_error_fields,
 )
+from ..response import ResponseContext
 
 
 class ScrapingAntAdapter:

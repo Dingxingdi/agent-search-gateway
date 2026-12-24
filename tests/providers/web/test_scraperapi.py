@@ -9,7 +9,7 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.common import HttpRequester
+from agent_search_gateway.providers.native.web_common import HttpRequester
 from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
@@ -278,7 +278,9 @@ async def test_scraperapi_diagnostic_selection_failure_keeps_original_business_f
     def broken(error: object) -> dict[str, object]:
         raise ValueError("PRIVATE_DIAGNOSTIC_FAILURE")
 
-    monkeypatch.setattr("agent_search_gateway.providers.web.common.selected_error_fields", broken)
+    monkeypatch.setattr(
+        "agent_search_gateway.providers.native.web_common.selected_error_fields", broken
+    )
     with pytest.raises(ExecutionFailure) as caught:
         await _search_payload({"error": "Vendor failure", "organic_results": []})
 

@@ -26,7 +26,7 @@ from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.daemon import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
 from agent_search_gateway.providers.http import _parse_retry_after
-from agent_search_gateway.providers.web._json_projection import (
+from agent_search_gateway.providers.native.json_projection import (
     parse_json_integer,
     shallow_json_projection,
 )

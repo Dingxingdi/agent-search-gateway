@@ -17,8 +17,7 @@ from ...errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from ...observability import SecretValue
 from ...observability.diagnostics import safe_diagnostic_fields
 from ...url_normalization import NormalizedURL, normalize_url
-from ..response import ResponseContext
-from .common import (
+from ..native.web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     failure,
@@ -31,6 +30,7 @@ from .common import (
     require_list,
     require_object,
 )
+from ..response import ResponseContext
 
 _ACTOR_CONTROLS = (
     ("actor",),
