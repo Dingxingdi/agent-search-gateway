@@ -14,4 +14,6 @@ class EndpointCase:
 ENDPOINT_CASES = (
     EndpointCase("tavily", "search", "web", ("web",)),
     EndpointCase("tavily", "extract", "fetch", ("fetch",)),
+    EndpointCase("zhihu", "zhihu_search", "web", ("web",)),
+    EndpointCase("zhihu", "global_search", "web", ("web",)),
 )

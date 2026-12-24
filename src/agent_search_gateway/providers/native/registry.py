@@ -5,6 +5,7 @@ from types import MappingProxyType
 
 from ...contracts.instances import ProviderDefinition
 from .tavily import DEFINITION as TAVILY
+from .zhihu import DEFINITION as ZHIHU
 
 
 def definition_map(*providers: ProviderDefinition) -> Mapping[str, ProviderDefinition]:
@@ -19,4 +20,4 @@ def definition_map(*providers: ProviderDefinition) -> Mapping[str, ProviderDefin
 
 
 def builtin_definitions() -> Mapping[str, ProviderDefinition]:
-    return definition_map(TAVILY)
+    return definition_map(TAVILY, ZHIHU)

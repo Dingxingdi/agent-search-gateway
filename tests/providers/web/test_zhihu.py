@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -9,6 +10,12 @@ import httpx
 import pytest
 
 from agent_search_gateway.contracts.execution import KeywordSearchProvider
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import (
+    EncodedQueryTooLarge,
+    OptionError,
+    prepare_options,
+)
 from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
 from agent_search_gateway.credentials.retry import RetryPolicy
@@ -16,10 +23,13 @@ from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.native.zhihu import common
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.providers.web import zhihu
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from tests.support.controlled import ManualClock
+from tests.support.endpoint_cases import ENDPOINT_CASES
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.response_decoding import wire_decode_counts
@@ -102,9 +112,7 @@ async def test_zhihu_rate_gate_spaces_branches_and_refreshes_queued_timestamp(
     gate = RateGate(
         ResolvedRatePolicy(min_interval_seconds=2), monotonic=clock.monotonic, sleep=clock.sleep
     )
-    monkeypatch.setattr(
-        "agent_search_gateway.providers.web.zhihu.time.time", lambda: 1_800_000_000 + clock.now
-    )
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000 + clock.now)
     sends: list[tuple[str, float, int]] = []
     first = asyncio.Event()
 
@@ -406,7 +414,7 @@ async def test_zhihu_refreshes_timestamp_after_retry_after(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     now = [1_800_000_000.75]
-    monkeypatch.setattr("agent_search_gateway.providers.web.zhihu.time.time", lambda: now[0])
+    monkeypatch.setattr(time, "time", lambda: now[0])
     query = "中文 & original /?"
     attempts = dict.fromkeys(_BRANCHES, 0)
     timestamps: list[int] = []
@@ -451,7 +459,7 @@ async def test_zhihu_refreshes_timestamp_immediately_before_each_branch_and_sear
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [1_800_000_000.75]
-    monkeypatch.setattr("agent_search_gateway.providers.web.zhihu.time.time", lambda: now[0])
+    monkeypatch.setattr(time, "time", lambda: now[0])
     timestamps: list[tuple[str, str]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -861,7 +869,7 @@ async def test_zhihu_keeps_valid_siblings_and_counts_each_branch(
         if getattr(record, "gateway_event", None) == "provider_candidates_summary"
     ]
     assert len(summaries) == 2
-    assert all(record.name == "agent_search_gateway.providers.web.zhihu" for record in summaries)
+    assert all(record.name == common.__name__ for record in summaries)
     by_branch = {
         vars(record)["gateway_fields"]["stage"]: vars(record)["gateway_fields"]
         for record in summaries
@@ -962,6 +970,7 @@ async def test_zhihu_success_logs_omit_query_items_and_unaudited_fields(
     credential = SecretValue("synthetic-zhihu-success-credential")
     logger, stream = structured_test_logger("test.zhihu.success", secrets=[credential])
     monkeypatch.setattr(zhihu, "_LOGGER", logger)
+    monkeypatch.setattr(common, "_LOGGER", logger)
     query = "ZHIHU_QUERY_SENTINEL"
     body = "ZHIHU_ITEM_BODY_SENTINEL"
     payload = {
@@ -1007,6 +1016,7 @@ async def test_zhihu_partial_logs_redact_and_bound_selected_vendor_text(
     credential = SecretValue("synthetic-zhihu-partial-credential")
     logger, stream = structured_test_logger("test.zhihu.partial", secrets=[credential])
     monkeypatch.setattr(zhihu, "_LOGGER", logger)
+    monkeypatch.setattr(common, "_LOGGER", logger)
     payload = {
         "Code": 7,
         "Message": credential.reveal() + "界" * 513 + "MESSAGE_TAIL_SENTINEL",
@@ -1062,6 +1072,7 @@ async def test_zhihu_double_failure_logs_keep_safe_diagnostics(
     credential = SecretValue("synthetic-zhihu-double-credential")
     logger, stream = structured_test_logger("test.zhihu.double", secrets=[credential])
     monkeypatch.setattr(zhihu, "_LOGGER", logger)
+    monkeypatch.setattr(common, "_LOGGER", logger)
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/zhihu_search"):
@@ -1130,6 +1141,7 @@ async def test_zhihu_ordinary_failure_never_renders_arbitrary_exception_text(
     )
     logger, stream = structured_test_logger("test.zhihu.ordinary")
     monkeypatch.setattr(zhihu, "_LOGGER", logger)
+    monkeypatch.setattr(common, "_LOGGER", logger)
     adapter = ZhihuAdapter(name="zhihu", secret=SecretValue("x"), http_executor=executor)
     if both_fail:
         with pytest.raises(ExecutionFailure) as caught:
@@ -1164,7 +1176,7 @@ async def test_zhihu_diagnostic_callback_failure_does_not_change_success(
         calls.append(response)
         raise RuntimeError("synthetic diagnostic-only failure")
 
-    monkeypatch.setattr(zhihu, "_response_diagnostics", broken_diagnostics)
+    monkeypatch.setattr(common, "_response_diagnostics", broken_diagnostics)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json=_fixture(request.url.path.rsplit("/", 1)[-1]))
@@ -1186,3 +1198,107 @@ async def test_zhihu_diagnostic_callback_failure_does_not_change_success(
         )
         == 2
     )
+
+
+def test_zhihu_exposes_two_search_endpoints_with_an_optional_base_url() -> None:
+    provider = builtin_definitions()["zhihu"]
+    assert provider.authentication == "required"
+    assert provider.allowed_config_keys == provider.credential_option_keys == {"api_url"}
+    assert not provider.required_config_keys
+    assert [
+        (name, endpoint.default_interface, tuple(endpoint.bindings))
+        for name, endpoint in provider.endpoints.items()
+    ] == [
+        (case.endpoint, case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == "zhihu"
+    ]
+
+
+async def test_site_endpoint_sends_only_the_keyword_query() -> None:
+    binding = builtin_definitions()["zhihu"].endpoints["zhihu_search"].bindings["web"]
+    assert binding.policy and binding.bind_search
+    options = prepare_options(binding.policy, {"Count": 2}, {"Count": 5})
+    bound = binding.bind_search(SearchInputs("K", "Q"), options, binding.policy)
+    assert bound
+    executor = RecordingJsonExecutor([_fixture("zhihu_search")])
+    adapter = binding.factory(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    hits = await adapter.search(bound.query, effective_options=bound.options)
+    [request] = executor.requests
+    assert request.method == "GET"
+    assert request.url == "https://developer.zhihu.com/api/v1/content/zhihu_search?Query=K&Count=5"
+    assert request.private_options
+    assert [hit.title for hit in hits] == ["示例标题"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "terms", "question", "expected"),
+    [
+        ("global_search", "K", "Q", "Q"),
+        ("global_search", "K", None, "K"),
+        ("zhihu_search", None, "Q", "Q"),
+    ],
+)
+async def test_endpoint_selects_and_falls_back_to_available_input(
+    endpoint: str, terms: str | None, question: str | None, expected: str
+) -> None:
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    assert binding.policy and binding.bind_search
+    bound = binding.bind_search(SearchInputs(terms, question), None, binding.policy)
+    assert bound
+    data = _fixture(endpoint)["Data"]
+    assert isinstance(data, dict)
+    executor = RecordingJsonExecutor([{"Code": 0, "Data": {"Items": [None, {}, *data["Items"]]}}])
+    adapter = binding.factory(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    [hit] = await adapter.search(bound.query, effective_options=bound.options)
+    assert hit.title == ("示例标题" if endpoint == "zhihu_search" else "全网示例标题")
+    [request] = executor.requests
+    assert request.method == "GET"
+    assert request.url == f"https://developer.zhihu.com/api/v1/content/{endpoint}?Query={expected}"
+    assert request.stage == endpoint
+    assert not request.private_options
+
+
+@pytest.mark.parametrize("endpoint", _BRANCHES)
+def test_endpoint_rejects_wrappers_and_protected_query_parameters(endpoint: str) -> None:
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    assert binding.policy
+    policy = replace(binding.policy, endpoint_query_keys=frozenset({"tenant"}))
+    for fields in (
+        {"Query": "other"},
+        {"tenant": "other"},
+        {endpoint: {"Count": 5}},
+        {"zhihu_search": 2},
+        {"global_search": 3},
+        {"Count": [1, 2]},
+    ):
+        with pytest.raises(OptionError):
+            prepare_options(policy, {}, fields)
+        with pytest.raises(OptionError):
+            prepare_options(policy, fields, {})
+
+
+@pytest.mark.parametrize("endpoint", _BRANCHES)
+async def test_endpoint_failure_does_not_trigger_another_request(endpoint: str) -> None:
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    executor = RecordingJsonExecutor([{"Code": 1}])
+    adapter = binding.factory(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    with pytest.raises(ExecutionFailure) as caught:
+        await adapter.search("K")
+    assert caught.value.message == f"zhihu/{endpoint}: provider reported failure"
+    assert [request.stage for request in executor.requests] == [endpoint]
+
+
+@pytest.mark.parametrize("endpoint", _BRANCHES)
+def test_endpoint_checks_encoded_length_before_dispatch(endpoint: str) -> None:
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    assert binding.policy
+    executor = RecordingJsonExecutor([])
+    adapter = binding.factory(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    assert hasattr(adapter, "validate_query")
+    with pytest.raises(EncodedQueryTooLarge):
+        adapter.validate_query("search", "中" * 8000, prepare_options(binding.policy, {}, {}))
+    assert executor.requests == []

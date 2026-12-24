@@ -420,7 +420,7 @@ async def test_zhihu_preflights_the_two_queries_it_actually_sends() -> None:
         entry = SearchEntry(
             extra_body={"zhihu_search": {"limit": 3}, "global_search": {"region": "east"}}
         )
-        module = "agent_search_gateway.providers.web.zhihu"
+        module = "agent_search_gateway.providers.native.zhihu.common"
         with patch(f"{module}.validate_encoded_query", wraps=validate_encoded_query) as check:
             binding = provider.prepare_search(inputs, entry)
         assert binding is not None

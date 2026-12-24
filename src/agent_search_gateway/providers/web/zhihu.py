@@ -1,8 +1,7 @@
-"""Zhihu dual-endpoint keyword search adapter."""
+"""Combined Zhihu entry point for the legacy provider registry."""
 
 import asyncio
 import logging
-import time
 from contextlib import suppress
 from dataclasses import replace
 
@@ -12,96 +11,31 @@ from ...contracts.options import (
     OperationPolicy,
     OptionError,
     PreparedOptions,
-    compose_parameters,
     prepare_options,
     resolve_options,
-    validate_encoded_query,
     validate_native,
 )
 from ...contracts.results import KeywordSearchHit
-from ...errors import ExecutionFailure
 from ...observability import SecretValue, log_event
-from ...observability.diagnostics import (
-    CandidateCounts,
-    best_effort_diagnostics,
-    diagnostic_fields_from_failure,
-    safe_diagnostic_fields,
-    safe_failure_reason,
-)
-from ..native.web_common import (
-    OUT_OF_BAND_ACTIONS,
-    JsonRequester,
-    configured_string,
-    endpoint,
-    failure,
-    non_empty_string,
-    optional_string,
-    parser_diagnostics,
-    query_url,
-    require_list,
-    require_object,
-    selected_error_fields,
-)
-from ..response import ResponseContext
+from ...observability.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
+from ..native.web_common import JsonRequester, configured_string, failure
+from ..native.zhihu.common import SEARCH_POLICY, Operation
+from ..native.zhihu.global_search import GlobalSearch
+from ..native.zhihu.zhihu_search import ZhihuSearch
 
 _LOGGER = logging.getLogger(__name__)
-_BRANCHES = ("zhihu_search", "global_search")
-_BRANCH_POLICY = OperationPolicy(
-    protected=(
-        ("Query",),
-        ("query",),
-        ("queries",),
-        ("q",),
-        ("X-Request-Timestamp",),
-        ("x-request-timestamp",),
-        ("Content-Type",),
-        ("content-type",),
-        ("format",),
-        ("output",),
-        *OUT_OF_BAND_ACTIONS,
-    ),
-)
+_BRANCHES: tuple[Operation, Operation] = (ZhihuSearch.operation, GlobalSearch.operation)
 
 
 def _validate_branches(fields: NativeOptions) -> None:
     if fields.keys() - set(_BRANCHES):
         raise OptionError("Unknown search branch")
     for branch in _BRANCHES:
-        fields[branch] = resolve_options(_BRANCH_POLICY, {}, fields.get(branch, {}))
+        fields[branch] = resolve_options(SEARCH_POLICY, {}, fields.get(branch, {}))
 
 
 def _branch_query(target: str, branch: str, options: PreparedOptions) -> str:
     return dict(options.branch_queries).get(branch, target)
-
-
-def _error_diagnostics(root: dict[str, object]) -> dict[str, object]:
-    return best_effort_diagnostics(
-        lambda: selected_error_fields({"code": root.get("Code"), "message": root.get("Message")})
-    )
-
-
-def _response_diagnostics(response: ResponseContext[object]) -> dict[str, object]:
-    """Classify known envelope fields without parsing hits or changing retry handling."""
-    try:
-        payload = response.payload
-    except ValueError:
-        return safe_diagnostic_fields({"category": "decode", "semantic_result": "unknown"})
-    invalid_envelope = {"category": "invalid_envelope", "semantic_result": "unknown"}
-    if not isinstance(payload, dict) or type(payload.get("Code")) is not int:
-        return safe_diagnostic_fields(invalid_envelope)
-    if payload["Code"] != 0:
-        return safe_diagnostic_fields(
-            {
-                "category": "provider_response",
-                "semantic_result": "error",
-                "response_kind": "object",
-                **_error_diagnostics(payload),
-            }
-        )
-    data = payload.get("Data")
-    if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
-        return safe_diagnostic_fields(invalid_envelope)
-    return safe_diagnostic_fields({"semantic_result": "success", "response_kind": "object"})
 
 
 class ZhihuAdapter:
@@ -133,8 +67,13 @@ class ZhihuAdapter:
     ) -> None:
         self.name = name
         self._api_url = configured_string(api_url, "api_url")
-        self._secret = secret
         self._http = http_executor
+        self._clients = {
+            client.operation: client(
+                name=name, secret=secret, http_executor=self._http, api_url=self._api_url
+            )
+            for client in (ZhihuSearch, GlobalSearch)
+        }
 
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
@@ -143,13 +82,13 @@ class ZhihuAdapter:
         site_fields, global_fields = (validate_native(options.values[key]) for key in _BRANCHES)
 
         async def run_branch(
-            branch: str, fields: NativeOptions
+            branch: Operation, fields: NativeOptions
         ) -> list[KeywordSearchHit] | Exception:
             try:
-                with parser_diagnostics(private_options=options.private):
-                    branch_query = _branch_query(query, branch, options)
-                    branch_options = PreparedOptions(fields, options.private)
-                    return await self._search_branch(branch_query, branch, branch_options)
+                return await self._clients[branch].search(
+                    _branch_query(query, branch, options),
+                    effective_options=PreparedOptions(fields, options.private),
+                )
             except Exception as exc:
                 return exc
 
@@ -198,73 +137,10 @@ class ZhihuAdapter:
                 hits.extend(result)
         return hits
 
-    def _branch_url(self, query: str, branch: str, fields: NativeOptions) -> str:
-        url = endpoint(self._api_url, f"/api/v1/content/{branch}")
-        return query_url(url, compose_parameters({"Query": query}, fields))
-
     def validate_query(self, operation: str, target: str, options: PreparedOptions) -> None:
         for branch in _BRANCHES:
             fields = validate_native(options.values[branch])
             query = _branch_query(target, branch, options)
-            validate_encoded_query(self._branch_url(query, branch, fields))
-
-    async def _search_branch(
-        self, query: str, branch: str, options: PreparedOptions
-    ) -> list[KeywordSearchHit]:
-        def request_headers() -> dict[str, str]:
-            return {
-                "Authorization": f"Bearer {self._secret.reveal()}",
-                "X-Request-Timestamp": str(int(time.time())),
-                "Content-Type": "application/json",
-            }
-
-        payload = await self._http.request_json(
-            "GET",
-            self._branch_url(query, branch, options.values),
-            stage=branch,
-            private_options=options.private,
-            headers=request_headers,
-            response_diagnostics=_response_diagnostics,
-        )
-        root = require_object(payload, self.name, branch, "response")
-        code = root.get("Code")
-        if type(code) is not int or code != 0:
-            raise failure(
-                self.name, branch, "provider reported failure", diagnostics=_error_diagnostics(root)
+            self._clients[branch].validate_query(
+                operation, query, PreparedOptions(fields, options.private)
             )
-        data = require_object(root.get("Data"), self.name, branch, "Data")
-        items = require_list(data.get("Items"), self.name, branch, "Data.Items")
-        counts = CandidateCounts(len(items))
-        hits: list[KeywordSearchHit] = []
-        for item in items:
-            if not isinstance(item, dict):
-                counts.reject("invalid_record_shape")
-                continue
-            try:
-                hit = KeywordSearchHit(
-                    url=non_empty_string(item.get("Url"), self.name, branch, "item.Url"),
-                    title=optional_string(item.get("Title"), self.name, branch, "item.Title"),
-                    snippet=optional_string(
-                        item.get("ContentText"), self.name, branch, "item.ContentText"
-                    ),
-                )
-            except ExecutionFailure:
-                url_value = item.get("Url")
-                missing_url = url_value is None or (
-                    isinstance(url_value, str) and not url_value.strip()
-                )
-                counts.reject("missing_url" if missing_url else "invalid_record")
-                continue
-            hits.append(hit)
-            counts.accept()
-        log_event(
-            _LOGGER,
-            logging.DEBUG,
-            "provider_candidates_summary",
-            provider=self.name,
-            stage=branch,
-            phase="adapter",
-            exc_info=False,
-            **counts.as_fields(),
-        )
-        return hits
