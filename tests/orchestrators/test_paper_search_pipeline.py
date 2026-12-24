@@ -252,6 +252,103 @@ _PDF = "https://publisher.test/paper.pdf"
 _QUERY = SearchRequest(keywords=("topic",), question="topic")
 
 
+@pytest.mark.parametrize("with_resolver", [False, True])
+async def test_two_bound_instances_contribute_to_one_source(
+    tmp_path: Path, with_resolver: bool
+) -> None:
+    import tomllib
+    from contextlib import aclosing
+
+    import httpx
+
+    from agent_search_gateway.config.resolve import resolve_config
+    from agent_search_gateway.contracts import requests
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.runtime import build_bindings
+    from agent_search_gateway.search.execution import SearchExecutor
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+    providers = """
+        [providers.openalex]
+        credentials = [{api_key_env = "SEARCH_KEY"}]
+        works = [
+            {enabled = true, name = "first", extra_body = {page = 1}},
+            {enabled = true, name = "second", extra_body = {page = 2}},
+        ]
+        [providers.semantic_scholar]
+        credentials = [{api_key_env = "SEARCH_KEY"}]
+        paper_search = [{enabled = true}]
+        [providers.tavily]
+        credentials = [{api_key_env = "SEARCH_KEY", api_url = "https://web.test"}]
+        search = [{enabled = true}]
+    """
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML + providers)
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "p", "SEARCH_KEY": "s"})
+    calls: list[str] = []
+    page = "https://example.test/web"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/works":
+            number = request.url.params["page"]
+            calls.append("works" + number)
+            hit: dict[str, object] = {"id": "W1", "title": "Primary", "doi": _DOI}
+            if number == "1":
+                hit["primary_location"] = {"landing_page_url": _LANDING}
+            else:
+                hit["abstract_inverted_index"] = {"Supplement": [0]}
+            return httpx.Response(200, json={"results": [hit]})
+        if request.url.path.endswith("/paper/search"):
+            calls.append("scholar")
+            paper = {
+                "paperId": "ABCDEF44",
+                "title": "Secondary",
+                "url": "https://other.test/work",
+                "externalIds": {"DOI": _DOI.upper()},
+                "citationCount": 11,
+            }
+            return httpx.Response(200, json={"data": [paper]})
+        if request.url.path == "/search":
+            calls.append("web")
+            rows = [
+                {"url": page, "content": "First"},
+                {"url": _LANDING, "content": "Landing"},
+                {"url": "https://EXAMPLE.test/web", "content": "Later", "raw_content": "Body"},
+            ]
+            return httpx.Response(200, json={"results": rows})
+        pytest.fail(f"unexpected endpoint {request.url.path}")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    store = URLStore()
+    upstream = FakeOAResolver(OAResolution(None, None, True))
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        executor = SearchExecutor(
+            search_view=bindings.search_view,
+            store=store,
+            result_writer=ResultWriter(tmp_path),
+            paper_resolver=CachedOAResolver(upstream) if with_resolver else None,
+        )
+        request = requests.parse_search_request({"keywords": ["K"]})
+        first = await executor.search(request, request_id="ac002801")
+        second = await executor.search(request, request_id="ac002802")
+
+    assert sorted(calls) == sorted(["works1", "works2", "scholar", "web"] * 2)
+    assert upstream.calls == ([_DOI] if with_resolver else [])
+    assert Path(first).read_bytes() == Path(second).read_bytes()
+    rows = [json.loads(line) for line in Path(first).read_bytes().splitlines()]
+    assert [row["type"] for row in rows] == ["web", "paper"]
+    web, paper = rows
+    assert web == {"type": "web", "url": page, "abstract": "First"}
+    assert paper["type"] == "paper" and paper["sources"] == ["openalex", "semantic_scholar"]
+    assert paper["title"] == "Primary" and paper["abstract"] == "Supplement"
+    assert paper["url"] == _LANDING and paper["citation_counts"] == {"semantic_scholar": 11}
+    assert paper["is_open_access"] is (True if with_resolver else None)
+    assert "instance" not in paper
+    record = store.get(normalize_url(page))
+    assert record is not None and record.raw_content == "Body"
+
+
 def _generated(title: str = "Generated", doi: str = _DOI, url: str = _LANDING) -> str:
     return (
         f"## Paper\nTitle: {title}\nAuthors: Model\nAbstract: Summary\nDOI: {doi}\narXiv:\n"
@@ -499,11 +596,11 @@ async def test_generated_publication_failure_keeps_committed_url_and_doi(
     if failure == "collision":
         target.write_text("winner")
     elif failure in {"write", "close"}:
-        handle = target.open("x", encoding="utf-8")
+        handle = target.open("xb")
         write, close = handle.write, handle.close
 
-        def fail_paper(line: str) -> int:
-            if '"type":"paper"' in line:
+        def fail_paper(line: bytes) -> int:
+            if b'"type":"paper"' in line:
                 raise OSError("write")
             return write(line)
 

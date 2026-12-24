@@ -2,13 +2,14 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 import httpx
 import pytest
 
-from agent_search_gateway.academic.cached_resolver import CachedOAResolver, _SharedOALookupCancelled
+from agent_search_gateway.academic.cached_resolver import CachedOAResolver
+from agent_search_gateway.academic.normalization import normalize_doi
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import OAResolution
@@ -63,6 +64,18 @@ class RecordingResolver:
     async def resolve(self, doi: str) -> OAResolution | None:
         self.calls.append(doi)
         return self.response
+
+
+async def test_invalid_resolution_is_not_cached_as_a_match_or_miss() -> None:
+    underlying = RecordingResolver()
+    underlying.response = object()  # type: ignore[assignment]
+    resolver = CachedOAResolver(underlying)
+    with pytest.raises(TypeError, match="invalid resolution"):
+        await resolver.resolve("10.1000/example")
+    underlying.response = None
+    assert await resolver.resolve("10.1000/example") is None
+    assert await resolver.resolve("10.1000/example") is None
+    assert underlying.calls == ["10.1000/example", "10.1000/example"]
 
 
 async def test_canonical_doi_variants_reuse_the_exact_closed_resolution() -> None:
@@ -359,111 +372,56 @@ async def _lookups(
 
 
 @pytest.mark.parametrize("response", [OAResolution(None, None, False), None])
-async def test_new_leader_rechecks_cache_after_previous_leader_commits(
-    monkeypatch: pytest.MonkeyPatch, response: OAResolution | None
+async def test_completed_lookup_is_reused_before_the_next_caller_dispatches(
+    response: OAResolution | None,
 ) -> None:
     underlying = _GatedResolver()
     underlying.response = response
     gate = underlying.gates[_DOI]
     resolver = CachedOAResolver(underlying)
-    do = resolver._singleflight.do
-    missed = asyncio.Event()
-    resume = asyncio.Event()
-    leaders = 0
-
-    async def pause_after_miss(
-        key: str,
-        factory: Callable[[], Awaitable[OAResolution | None]],
-        *,
-        on_leader: Callable[[], None] | None = None,
-        on_follower: Callable[[], None] | None = None,
-    ) -> OAResolution | None:
-        def record_leader() -> None:
-            nonlocal leaders
-            leaders += 1
-            if on_leader:
-                on_leader()
-
-        if leaders:
-            missed.set()
-            await resume.wait()
-        return await do(key, factory, on_leader=record_leader, on_follower=on_follower)
-
-    monkeypatch.setattr(resolver._singleflight, "do", pause_after_miss)
     async with _lookups(underlying, resolver) as start:
         first = start(_DOI)
         await gate.entered.wait()
-        second = start(_DOI)
-        try:
-            await missed.wait()
-            gate.release.set()
-            assert await first is response
-            assert not resolver._singleflight._inflight
-        finally:
-            resume.set()
-        assert await second is response
-        assert leaders == 2
+        gate.release.set()
+        assert await first is response
+        assert not resolver._inflight
+        assert await start(_DOI) is response
         assert gate.calls == 1
 
 
 def _watch_followers(resolver: CachedOAResolver, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
     joined = asyncio.Event()
-    do = resolver._singleflight.do
+    resolve = resolver.resolve
 
-    async def observe(
-        key: str,
-        factory: Callable[[], Awaitable[OAResolution | None]],
-        *,
-        on_leader: Callable[[], None] | None = None,
-        on_follower: Callable[[], None] | None = None,
-    ) -> OAResolution | None:
-        def record_follower() -> None:
-            if on_follower:
-                on_follower()
+    async def observe(doi: str) -> OAResolution | None:
+        if normalize_doi(doi) in resolver._inflight:
             joined.set()
+        return await resolve(doi)
 
-        return await do(key, factory, on_leader=on_leader, on_follower=record_follower)
-
-    monkeypatch.setattr(resolver._singleflight, "do", observe)
+    monkeypatch.setattr(resolver, "resolve", observe)
     return joined
 
 
-async def test_leader_cancellation_fails_only_the_shared_lookup_for_live_follower(
+async def test_first_waiter_can_leave_without_interrupting_the_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     underlying = _GatedResolver()
-    gate, other = underlying.gates[_DOI], underlying.gates[_OTHER]
+    gate = underlying.gates[_DOI]
     resolver = CachedOAResolver(underlying)
     joined = _watch_followers(resolver, monkeypatch)
     async with _lookups(underlying, resolver) as start:
-        leader = start(_DOI)
+        first = start(_DOI)
         await gate.entered.wait()
-        follower = start(_DOI)
+        second = start(_DOI)
         await joined.wait()
-        independent = start(_OTHER)
-        await other.entered.wait()
-
-        leader.cancel("caller detail")
+        first.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await leader
-        with pytest.raises(
-            _SharedOALookupCancelled, match="^Shared OA lookup was cancelled$"
-        ) as caught:
-            await follower
-        assert isinstance(caught.value, RuntimeError)
-        assert caught.value.__suppress_context__
-        assert not follower.cancelled()
-        assert gate.active == 0
-        assert gate.calls == 1
-        assert _DOI not in resolver._singleflight._inflight
-        assert not independent.done()
-        other.release.set()
-        assert await independent is underlying.response
-
+            await first
+        assert gate.active == 1
         gate.release.set()
+        assert await second is underlying.response
         assert await resolver.resolve(_DOI) is underlying.response
-        assert gate.calls == 2
-        assert not resolver._singleflight._inflight
+        assert gate.calls == 1
 
 
 async def test_follower_cancellation_spares_other_callers_and_completed_writes(
@@ -506,10 +464,10 @@ async def test_follower_cancellation_spares_other_callers_and_completed_writes(
         other.release.set()
         assert await resolver.resolve(_OTHER) is underlying.response
         assert other.calls == 2
-        assert not resolver._singleflight._inflight
+        assert not resolver._inflight
 
 
-async def test_own_follower_cancellation_wins_race_with_shared_cancellation(
+async def test_last_waiter_cancellation_joins_shared_task_and_allows_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     underlying = _GatedResolver()
@@ -521,17 +479,16 @@ async def test_own_follower_cancellation_wins_race_with_shared_cancellation(
         await gate.entered.wait()
         follower = start(_DOI)
         await joined.wait()
-        # Run after the shared future is cancelled, before the shielded waiter resumes.
-        shared = resolver._singleflight._inflight[_DOI]
-        shared.add_done_callback(lambda _: follower.cancel())
+        shared = resolver._inflight[_DOI].task
         leader.cancel()
+        follower.cancel()
         with pytest.raises(asyncio.CancelledError):
             await leader
         with pytest.raises(asyncio.CancelledError):
             await follower
         assert shared.cancelled()
         assert follower.cancelling() == 1
-        assert not resolver._singleflight._inflight
+        assert not resolver._inflight
         assert gate.active == 0
         gate.release.set()
         assert await resolver.resolve(_DOI) is underlying.response

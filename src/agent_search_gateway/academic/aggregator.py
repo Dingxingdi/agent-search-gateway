@@ -93,10 +93,11 @@ class PaperAggregator:
     """Normalize candidates, resolve identity, and merge fields deterministically."""
 
     def __init__(self, provider_priority: Iterable[str]) -> None:
-        normalized_priority = tuple(normalize_source_name(source) for source in provider_priority)
-        self._priority = {
-            source: index for index, source in enumerate(normalized_priority) if source
-        }
+        self._priority: dict[str, int] = {}
+        for provider in provider_priority:
+            source = normalize_source_name(provider)
+            if source:
+                self._priority.setdefault(source, len(self._priority))
         self._fallback_rank = len(self._priority)
 
     def aggregate(self, hits: Iterable[PaperSearchHit]) -> list[PaperRecord]:
@@ -356,7 +357,8 @@ class PaperAggregator:
         return len(dois) > 1 or len(arxiv_ids) > 1
 
     def _merge_cluster(self, cluster: _Cluster) -> PaperRecord:
-        candidates = sorted(cluster.candidates, key=lambda candidate: candidate.precedence)
+        # A cluster prepends new hits. Resolve exact source/id ties in discovery order.
+        candidates = sorted(cluster.candidates, key=lambda hit: (hit.precedence, hit.origin_rank))
         title = candidates[0].title
         authors = next((candidate.authors for candidate in candidates if candidate.authors), ())
         abstract = next(

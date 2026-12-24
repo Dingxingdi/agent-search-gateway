@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, cast
 
 from ..academic.aggregator import PaperAggregator
+from ..academic.pipeline import finalize_paper_hits, run_academic_provider
 from ..contracts.execution import AgentInvocation, KeywordSearchProvider, LLMInvocation, OAResolver
 from ..contracts.instances import InstanceKey
 from ..contracts.options import PreparedOptions
@@ -24,7 +25,6 @@ from ..observability.diagnostics import (
     safe_failure_reason,
 )
 from ..observability.request_ids import validate_request_id
-from ..orchestrators.paper import finalize_paper_hits, run_academic_provider
 from ..storage.result_writer import ResultWriter
 from ..storage.url_store import URLStore
 from ..url_normalization import NormalizedURL, normalize_url

@@ -323,7 +323,7 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
     assert isinstance(resolver, CachedOAResolver)
     capacity = configured_capacity(resolver)
     clients = list(runtime._resources._clients.values())
-    inflight = resolver._singleflight._inflight
+    inflight = resolver._inflight
     close = runtime.aclose
     snapshots: list[tuple[int, int, int, bool]] = []
 

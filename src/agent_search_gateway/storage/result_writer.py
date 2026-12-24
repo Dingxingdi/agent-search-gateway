@@ -5,6 +5,7 @@ import os
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from datetime import date
+from itertools import chain
 from pathlib import Path
 
 from ..contracts.results import PaperRecord, SearchRecord
@@ -138,28 +139,33 @@ class ResultWriter:
         request_id: str,
     ) -> Path:
         filename = result_filename(request_id)
-        serialized_web = tuple(_serialize_mixed_web(record) for record in web_records)
-        serialized_paper = tuple(_serialize_mixed_paper(record) for record in paper_records)
-        return self._write_serialized(filename, (*serialized_web, *serialized_paper))
+        rows = chain(
+            map(_serialize_mixed_web, web_records), map(_serialize_mixed_paper, paper_records)
+        )
+        return self._write_serialized(filename, rows)
 
     def _write_serialized(self, filename: str, serialized: Iterable[str]) -> Path:
+        rows = tuple((line + "\n").encode("utf-8") for line in serialized)
         self._results_dir.mkdir(parents=True, exist_ok=True)
         target = self._results_dir / filename
-        handle = target.open("x", encoding="utf-8", newline="\n")
+        handle = target.open("xb")
         created = None
         try:
             try:
                 created = os.fstat(handle.fileno())
-                for line in serialized:
-                    handle.write(line)
-                    handle.write("\n")
+                for row in rows:
+                    if handle.write(row) != len(row):
+                        raise OSError("incomplete search result write")
             except BaseException:
                 # A second failure flushing buffered data must not mask the first.
                 with suppress(OSError):
                     handle.close()
                 raise
             handle.close()
-            return target.resolve()
+            published = target.resolve()
+            if not os.path.samestat(created, target.lstat()):
+                raise OSError("search result replaced before publication")
+            return published
         except BaseException:
             with suppress(OSError):
                 if created is not None and os.path.samestat(created, target.lstat()):

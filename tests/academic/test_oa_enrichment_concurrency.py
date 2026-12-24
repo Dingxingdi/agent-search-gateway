@@ -152,25 +152,28 @@ async def test_cancellation_stays_local_across_enrichments(
                 await cancelled
             assert not live.done()
             assert shared.calls == other.calls == 1
-            assert shared.active == (0 if cancel_leader else 1)
+            assert shared.active == 1
             assert other.active == (1 if cancel_leader else 0)
 
             shared.release.set()
             other.release.set()
             if cancel_leader:
-                assert await live == [duplicate, replace(second, is_open_access=True)]
+                assert await live == [
+                    replace(duplicate, is_open_access=True),
+                    replace(second, is_open_access=True),
+                ]
             else:
                 assert await live == [replace(first, is_open_access=True)]
 
-            assert not resolver._singleflight._inflight
+            assert not resolver._inflight
             assert await enrich_paper_records([first, second], resolver) == [
                 replace(first, is_open_access=True),
                 replace(second, is_open_access=True),
             ]
-            assert shared.calls == (2 if cancel_leader else 1)
+            assert shared.calls == 1
             assert other.calls == (1 if cancel_leader else 2)
             events = [getattr(record, "gateway_event", "") for record in caplog.records]
-            assert events.count("paper_enrichment_failed") == int(cancel_leader)
+            assert "paper_enrichment_failed" not in events
             assert "http_attempt_completed" not in events
     finally:
         shared.release.set()

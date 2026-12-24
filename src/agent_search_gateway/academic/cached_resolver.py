@@ -2,15 +2,26 @@
 
 import asyncio
 from collections import OrderedDict
+from contextlib import suppress
+from dataclasses import dataclass
 
-from ..concurrency import SingleflightGroup
 from ..contracts.execution import OAResolver
 from ..contracts.results import OAResolution
 from .normalization import normalize_doi
 
 
-class _SharedOALookupCancelled(RuntimeError):
-    """Another caller cancelled the lookup shared with a live follower."""
+@dataclass(slots=True)
+class _Lookup:
+    task: asyncio.Task[OAResolution | None]
+    waiters: int = 0
+
+    async def cancel_and_wait(self) -> None:
+        """The final waiter must drain the request even under repeated cancellation."""
+        self.task.cancel()
+        cleanup = asyncio.gather(self.task, return_exceptions=True)
+        while not cleanup.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(cleanup)
 
 
 class CachedOAResolver:
@@ -23,7 +34,7 @@ class CachedOAResolver:
         self._resolver = resolver
         self._capacity = capacity
         self._results: OrderedDict[str, OAResolution | None] = OrderedDict()
-        self._singleflight = SingleflightGroup[str, OAResolution | None]()
+        self._inflight: dict[str, _Lookup] = {}
 
     async def resolve(self, doi: str) -> OAResolution | None:
         canonical = normalize_doi(doi)
@@ -33,39 +44,26 @@ class CachedOAResolver:
             self._results.move_to_end(canonical)
             return self._results[canonical]
 
-        role = "unknown"
-
-        def on_leader() -> None:
-            nonlocal role
-            role = "leader"
-
-        def on_follower() -> None:
-            nonlocal role
-            role = "follower"
-
+        # Register each waiter before yielding. No caller owns the shared request.
+        lookup = self._inflight.get(canonical)
+        if lookup is None:
+            lookup = _Lookup(asyncio.create_task(self._resolver.resolve(canonical)))
+            self._inflight[canonical] = lookup
+        lookup.waiters += 1
         try:
-            return await self._singleflight.do(
-                canonical,
-                lambda: self._resolve_leader(canonical),
-                on_leader=on_leader,
-                on_follower=on_follower,
-            )
-        except asyncio.CancelledError:
-            # A shielded follower can also wake because the leader cancelled its future.
-            task = asyncio.current_task()
-            if role == "follower" and task is not None and task.cancelling() == 0:
-                raise _SharedOALookupCancelled("Shared OA lookup was cancelled") from None
-            raise
-
-    async def _resolve_leader(self, canonical: str) -> OAResolution | None:
-        # A prior leader may have committed since the caller's initial miss.
-        if canonical in self._results:
-            self._results.move_to_end(canonical)
-            return self._results[canonical]
-
-        result = await self._resolver.resolve(canonical)
-        self._results[canonical] = result
-        self._results.move_to_end(canonical)
-        if len(self._results) > self._capacity:
-            self._results.popitem(last=False)
-        return result
+            result = await asyncio.shield(lookup.task)
+            if result is not None and not isinstance(result, OAResolution):
+                raise TypeError("OA resolver returned an invalid resolution")
+            # Commit once, even if more waiters wake after this entry has been evicted.
+            if self._inflight.get(canonical) is lookup:
+                del self._inflight[canonical]
+                self._results[canonical] = result
+                if len(self._results) > self._capacity:
+                    self._results.popitem(last=False)
+            return result
+        finally:
+            lookup.waiters -= 1
+            if not lookup.waiters and self._inflight.get(canonical) is lookup:
+                del self._inflight[canonical]
+                if not lookup.task.done():
+                    await lookup.cancel_and_wait()

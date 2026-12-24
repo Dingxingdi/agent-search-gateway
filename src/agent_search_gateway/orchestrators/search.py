@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 
 from ..academic.aggregator import PaperAggregator
+from ..academic.pipeline import run_academic_provider
 from ..contracts.execution import (
     AcademicSearchProvider,
     AgentInvocation,
@@ -30,7 +31,6 @@ from ..search.execution import (
 )
 from ..storage.result_writer import ResultWriter
 from ..storage.url_store import URLStore
-from .paper import run_academic_provider
 from .search_plan import (
     AcademicCall,
     AgentCall,
