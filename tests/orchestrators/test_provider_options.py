@@ -1,8 +1,9 @@
 import asyncio
 import json
 import logging
+import tomllib
 from collections.abc import AsyncIterator, Callable, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,9 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
+from agent_search_gateway.contracts import requests
+from agent_search_gateway.credentials.pool import CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.orchestrators.search_plan import AcademicCall, WebCall, prepare_calls
@@ -19,10 +23,110 @@ from agent_search_gateway.providers.academic.defaults import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import Runtime, RuntimeBindings, build_bindings
+from agent_search_gateway.search import plan
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.http import recording_response_transport
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+
+@asynccontextmanager
+async def _idle_bindings(
+    data: dict[str, object], environ: dict[str, str]
+) -> AsyncIterator[RuntimeBindings]:
+    config = resolve_instances(data, builtin_definitions(), {"POST_KEY": "post", **environ})
+    transport, sent = recording_response_transport(500, b"")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        yield bindings
+    assert sent == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_instance_options_check_every_transport_before_reserving(
+    reverse: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credentials = [
+        {"api_url": "https://native.test", "api_key_env": "DIRECT"},
+        {"api_url": "https://ai-gateway.vercel.sh", "api_key_env": "GATEWAY"},
+    ]
+    if reverse:
+        credentials.reverse()
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["deepseek"] = {
+        "credentials": credentials,
+        "search": [{"enabled": True}],
+    }
+    reserve = AsyncMock()
+    monkeypatch.setattr(CredentialPool, "try_reserve", reserve)
+    async with _idle_bindings(data, {"DIRECT": "one", "GATEWAY": "two"}) as bindings:
+
+        def prepare(override: dict[str, object]) -> plan.SearchPlan:
+            request = requests.parse_search_request(
+                {"keywords": ["K"], "providers": {"deepseek": [{}, {"extra_body": override}]}}
+            )
+            return plan.prepare_plan(request, bindings.search_view)
+
+        assert len(prepare({"count": 3}).calls) == 2
+        with pytest.raises(InputFailure) as caught:
+            prepare({"custom_filter": {"limit": 3}})
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert caught.value.__context__ is None
+        reserve.assert_not_called()
+
+
+async def test_instance_query_limit_uses_longest_member_and_only_drops_auto_context() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    longest = "https://longer.test/search?ten%61nt=west"
+    data["providers"]["tinyfish"] = {
+        "search": [{"enabled": True}],
+        "credentials": [
+            {"search_api_url": url, "fetch_api_url": "https://fetch.test", "api_key_env": name}
+            for url, name in (("https://a.test/search", "SHORT"), (longest, "LONG"))
+        ],
+    }
+    data["providers"]["arxiv"] = {
+        "query": [{"enabled": True}],
+        "credentials": [{"api_url": "https://paper.test?tenant=west"}],
+    }
+    async with _idle_bindings(data, {"SHORT": "one", "LONG": "two"}) as bindings:
+
+        def prepare(body: dict[str, str]) -> plan.WebCall:
+            request = requests.parse_search_request(
+                {
+                    "keywords": ["é"],
+                    "question": "Q",
+                    "providers": {"tinyfish": [{"extra_body": body}]},
+                }
+            )
+            [call] = plan.prepare_plan(request, bindings.search_view).require_calls()
+            assert isinstance(call, plan.WebCall)
+            return call
+
+        pad = "x" * (65_536 - len(longest + "&query=%C3%A9&pad="))
+        fits = prepare({"pad": pad}).binding.options
+        assert fits is not None and fits.goal is None and fits.values == {"pad": pad}
+        shorter = prepare({"pad": pad[:-10]}).binding.options
+        assert shorter is not None and shorter.goal == "Q"
+        for body in ({"pad": pad + "x"}, {"pad": pad, "purpose": "Q"}, {"tenant": "custom"}):
+            with pytest.raises(InputFailure) as caught:
+                prepare(body)
+            assert caught.value.code is ErrorCode.BAD_REQUEST
+            assert caught.value.__context__ is None
+        skipped = requests.parse_search_request(
+            {"question": "Q", "providers": {"arxiv": [{"extra_body": {"tenant": "custom"}}]}}
+        )
+        with pytest.raises(InputFailure) as caught:
+            plan.prepare_plan(skipped, bindings.search_view)
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        compiled = plan.prepare_plan(requests.SearchRequest(keywords=('""',)), bindings.search_view)
+        assert [call.key.provider for call in compiled.calls] == ["tinyfish", "arxiv"]
 
 
 def _members(host: str, count: int = 2, **fields: str) -> list[dict[str, object]]:

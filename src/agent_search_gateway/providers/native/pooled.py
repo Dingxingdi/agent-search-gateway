@@ -68,15 +68,27 @@ class _PooledProvider(ABC):
     def bind_search(
         self, inputs: SearchInputs, override: NativeOptions | None
     ) -> BoundSearch | None:
+        return self.bind_prepared_search(inputs, self.prepare_search_options(override))
+
+    def prepare_search_options(self, override: NativeOptions | None) -> PreparedOptions | None:
+        """Validate every member's static constraints before any input binding."""
         if self._bind_search is None:
             raise OptionError("Unsupported provider operation")
-        policy = self._policies.get("search")
-        if policy is None:
+        if not self.supports_options("search"):
             if override is not None:
                 raise OptionError("Unsupported provider operation")
-            return self._bind_search(inputs, None, None)
+            return None
+        return self.prepare_options("search", override or {})
 
-        options = self.prepare_options("search", override or {})
+    def bind_prepared_search(
+        self, inputs: SearchInputs, options: PreparedOptions | None
+    ) -> BoundSearch | None:
+        """Apply the endpoint's input policy and validate its complete encoded target."""
+        assert self._bind_search is not None
+        policy = self._policies.get("search")
+        if policy is None:
+            return self._bind_search(inputs, None, None)
+        assert options is not None
         binding = self._bind_search(inputs, options, policy)
         if binding is None or binding.options is None or not policy.query_paths:
             return binding

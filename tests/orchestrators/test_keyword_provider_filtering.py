@@ -1,10 +1,15 @@
 import json
+import tomllib
 from collections.abc import Sequence
+from contextlib import aclosing
 from pathlib import Path
 
+import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import (
     KeywordSearchProvider,
     LLMInvocation,
@@ -17,14 +22,93 @@ from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
+from agent_search_gateway.runtime import build_bindings
+from agent_search_gateway.search import plan
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
 from tests.support.http import RecordingJsonExecutor
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages
+
+
+async def test_instance_overrides_apply_only_to_selected_eligible_calls() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["alphaxiv"] = {
+        "credentials": [{"api_url": "https://alpha.test/mcp", "api_key_env": "KEY"}],
+        "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
+        "lookup_paper": [{"enabled": True}],
+    }
+    data["providers"]["linkup"] = {
+        "credentials": [{"api_url": "https://linkup.test", "api_key_env": "KEY"}],
+        "search": [
+            {"name": "fast", "enabled": True, "extra_body": {"depth": "fast"}},
+            {"name": "deep", "enabled": True, "extra_body": {"depth": "deep"}},
+        ],
+    }
+    config = resolve_instances(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "offline"})
+    alpha = AlphaXivRecorder()
+    linkup: list[dict[str, object]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "alpha.test":
+            return await alpha(request)
+        assert request.url.host == "linkup.test"
+        linkup.append(json.loads(request.content))
+        return httpx.Response(200, json={"results": []})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+
+        def papers(*entries: dict[str, object]) -> plan.SearchPlan:
+            request = requests.parse_search_request(
+                {"keywords": ["  a b ", "c  "], "providers": {"alphaxiv": list(entries)}}
+            )
+            return plan.prepare_plan(request, bindings.search_view)
+
+        with pytest.raises(InputFailure) as invalid:
+            papers({"extra_body": {"difficulty": 3}})
+        assert invalid.value.code is ErrorCode.BAD_REQUEST
+        discover: dict[str, object] = {
+            "instance": "discover_papers",
+            "extra_body": {"difficulty": 3},
+        }
+        with pytest.raises(ExecutionFailure) as skipped:
+            papers(discover).require_calls()
+        assert skipped.value.code is ErrorCode.NO_SEARCH_PROVIDERS
+        mixed = papers(discover, {"instance": "lookup_paper"})
+        [missing] = mixed.skipped
+        assert missing.key.instance == "discover_papers"
+        assert (missing.ordinal, missing.position) == (0, 0)
+        [lookup] = mixed.require_calls()
+        assert isinstance(lookup, plan.AcademicCall)
+        assert (lookup.key.instance, lookup.ordinal, lookup.position) == ("lookup_paper", 1, 1)
+        assert alpha.calls == []
+        await lookup.provider.search(lookup.binding.query, effective_options=lookup.binding.options)
+        assert alpha.tool_names == ["lookup_paper"]
+        assert alpha.calls[0].arguments == {"query": "a b c"}
+
+        baseline = requests.parse_search_request({"question": " Q ", "providers": {"linkup": [{}]}})
+        override = requests.parse_search_request(
+            {"question": " Q ", "providers": {"linkup": [{"extra_body": {"depth": "standard"}}]}}
+        )
+        for req, count in ((baseline, 1), (override, 2), (baseline, 1)):
+            calls = plan.prepare_plan(req, bindings.search_view).require_calls()
+            assert len(calls) == count
+            for call in calls:
+                assert isinstance(call, plan.WebCall)
+                await call.provider.search(
+                    call.binding.query, effective_options=call.binding.options
+                )
+        assert [body["depth"] for body in linkup] == ["deep", "standard", "standard", "deep"]
+        assert [body["q"] for body in linkup] == [" Q "] * 4
 
 
 def _build(

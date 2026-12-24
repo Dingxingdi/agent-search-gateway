@@ -34,13 +34,150 @@ from agent_search_gateway.providers.native.pooled import (
 )
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime, build_bindings
-from agent_search_gateway.search import selection
+from agent_search_gateway.search import plan, selection
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.fakes import FakeKeywordSearchProvider, pooled_web
 from tests.support.http import recording_response_transport
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.search_input_cases import YOU_FREE
+
+
+async def test_invalid_ineligible_final_instance_prevents_every_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    credentials = [{"api_url": "https://search.test", "api_key_env": "SEARCH_KEY"}]
+    data["providers"] = {
+        "tavily": {"credentials": credentials, "search": [{"enabled": True}]},
+        **data["providers"],
+        "antigravity": {"instances": [{"enabled": True}]},
+        "unpaywall": {
+            "credentials": [{"contact_email_env": "OA"}],
+            "doi": [{"enabled": True}],
+        },
+        "alphaxiv": {
+            "credentials": credentials,
+            "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
+        },
+    }
+    data["providers"]["local"]["instances"].append({"model": "same", "enabled": True})
+    config = resolve_instances(
+        data,
+        builtin_definitions(),
+        {"POST_KEY": "model", "SEARCH_KEY": "synthetic", "OA": "oa@example.test"},
+    )
+    transport, sent = recording_response_transport(500, b"")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = RuntimePaths.from_home(tmp_path)
+    request = requests.parse_search_request(
+        {
+            "keywords": ["K"],
+            "providers": {
+                "tavily": [{}],
+                "alphaxiv": [
+                    {"instance": "discover_papers", "extra_body": {"question": "PRIVATE"}}
+                ],
+            },
+            "include_others": True,
+        }
+    )
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        reserve, launch, resolve, complete = AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()
+        monkeypatch.setattr(CredentialPool, "try_reserve", reserve)
+        monkeypatch.setattr("asyncio.create_subprocess_exec", launch)
+        assert bindings.resolver is not None
+        monkeypatch.setattr(bindings.resolver, "resolve", resolve)
+        monkeypatch.setattr(PooledLLMClient, "complete_text", complete)
+
+        bind = Mock(side_effect=AssertionError("binding preceded static option validation"))
+        monkeypatch.setattr(PooledWebProvider, "bind_prepared_search", bind)
+        with pytest.raises(InputFailure) as caught:
+            plan.prepare_plan(request, bindings.search_view)
+        bind.assert_not_called()
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert caught.value.message == "Invalid provider options"
+        assert caught.value.__context__ is caught.value.__cause__ is None
+        for probe in reserve, launch, resolve, complete:
+            probe.assert_not_called()
+        assert sent == []
+        assert not list(paths.results_dir.glob("*"))
+
+
+async def test_generated_instances_validate_without_question_and_own_their_defaults() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["local"]["instances"].append(
+        {
+            "interface": "academic",
+            "model": "fixed",
+            "enabled": True,
+            "extra_body": {"meta": {"fields": [0, 1], "keep": True}},
+        }
+    )
+    data["providers"]["antigravity"] = {"instances": [{"enabled": True}]}
+    config = resolve_instances(data, builtin_definitions(), {"POST_KEY": "model"})
+    transport, sent = recording_response_transport(500, b"")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        view = bindings.search_view
+        for name, override in (("local", {"input": "PRIVATE"}), ("antigravity", {})):
+            invalid = requests.parse_search_request(
+                {"keywords": ["K"], "providers": {name: [{"extra_body": override}]}}
+            )
+            with pytest.raises(InputFailure) as caught:
+                plan.prepare_plan(invalid, view)
+            assert caught.value.code is ErrorCode.BAD_REQUEST
+            assert caught.value.__context__ is None
+
+        skipped = plan.prepare_plan(requests.SearchRequest(keywords=("K",)), view)
+        assert not skipped.calls and [item.position for item in skipped.skipped] == [0, 1]
+        entry = {"extra_body": {"meta": {"fields": [2]}}}
+        request = requests.parse_search_request(
+            {
+                "question": " PRIVATE ",
+                "providers": {"local": [entry, entry, {}]},
+                "include_others": True,
+            }
+        )
+        first, second, default, agent = plan.prepare_plan(request, view).require_calls()
+        assert isinstance(first, plan.LLMCall) and isinstance(second, plan.LLMCall)
+        assert isinstance(default, plan.LLMCall) and isinstance(agent, plan.AgentCall)
+        assert first.interface == "academic" and first.invocation.model == "fixed"
+        assert first.client is view[InstanceKey("local", "academic")].target
+        assert first.invocation.private and first.invocation.search_prepared
+        assert agent.interface == "web" and agent.invocation.model is None
+        assert agent.runner is view[InstanceKey("antigravity", "web")].target
+        assert first.question == agent.question == " PRIVATE "
+        assert "PRIVATE" not in repr((first, agent))
+        meta = first.invocation.extra_body["meta"]
+        assert isinstance(meta, dict)
+        meta["fields"].append(3)
+        assert second.invocation.extra_body == {"meta": {"fields": [2], "keep": True}}
+        assert default.invocation.extra_body == {"meta": {"fields": [0, 1], "keep": True}}
+        assert (first.ordinal, second.ordinal, default.ordinal, agent.ordinal) == (0, 1, 2, 0)
+
+        oversized = requests.parse_search_request(
+            {
+                "question": "Q",
+                "providers": {"local": [{"extra_body": {"meta": {"value": "x" * 131_073}}}]},
+                "include_others": True,
+            }
+        )
+        large, sibling = plan.prepare_plan(oversized, view).require_calls()
+        assert isinstance(large, plan.LLMCall) and isinstance(sibling, plan.AgentCall)
+        with pytest.raises(ExecutionFailure) as budget:
+            await large.client.complete_text(
+                large.invocation, prompts.llm_search_messages(large.question)
+            )
+        assert budget.value.reason == "input_budget_unfit"
+    assert sent == []
 
 
 async def test_explicit_instance_claims_provider_even_when_input_is_missing() -> None:
