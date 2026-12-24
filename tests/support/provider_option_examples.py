@@ -21,43 +21,44 @@ from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.alphaxiv import AlphaXivRecorder
-from tests.support.provider_option_cases import CASES, CaseKey
+from tests.support.endpoint_cases import CaseKey
+from tests.support.provider_option_cases import CASES, OperationCase, operation_keys
 from tests.support.search_input_cases import FIXTURES, assert_request
 from tests.support.template_config import stub_environment
 
 # Each value is the complete native change. GET values become strings on the wire.
 EXAMPLES: list[tuple[CaseKey, str, object]] = [
-    (("web", "firecrawl", "fetch"), "parsers", []),
-    (("web", "firecrawl", "search"), "limit", 10),
-    (("web", "tavily", "search"), "search_depth", "advanced"),
-    (("web", "tavily", "search"), "max_results", 5),
-    (("web", "tavily", "fetch"), "extract_depth", "advanced"),
-    (("web", "exa", "search"), "type", "lite"),
-    (("web", "exa", "search"), "numResults", 5),
-    (("web", "linkup", "search"), "maxResults", 10),
-    (("web", "linkup", "fetch"), "mode", "pro"),
-    (("web", "linkup", "fetch"), "renderJs", True),
-    (("web", "brave", "search"), "count", 10),
-    (("web", "anysearch", "search"), "max_results", 5),
-    (("web", "parallel", "search"), "mode", "turbo"),
-    (("web", "parallel", "search"), "advanced_settings.max_results", 10),
-    (("web", "scrape_do", "fetch"), "render", True),
-    (("web", "zenrows", "search"), "mode", "auto"),
-    (("web", "zenrows", "fetch"), "mode", "auto"),
-    (("web", "decodo", "search"), "limit", 20),
-    (("web", "decodo", "fetch"), "proxy_pool", "standard"),
-    (("web", "decodo", "fetch"), "headless", "html"),
-    (("web", "decodo", "fetch"), "main_content", True),
-    (("web", "scraperapi", "fetch"), "render", True),
-    (("web", "scrapingant", "fetch"), "browser", False),
-    (("web", "youcom", "search"), "count", 10),
-    (("web", "keenable", "search"), "max_results", 5),
-    (("web", "keenable", "search"), "mode", "realtime"),
-    (("web", "open_websearch", "search"), "engines", ["bing", "duckduckgo"]),
-    (("web", "open_websearch", "search"), "limit", 50),
-    (("web", "baiduqianfan", "search"), "web_search.edition", "standard"),
+    (("firecrawl", "scrape", "fetch"), "parsers", []),
+    (("firecrawl", "search", "web"), "limit", 10),
+    (("tavily", "search", "web"), "search_depth", "advanced"),
+    (("tavily", "search", "web"), "max_results", 5),
+    (("tavily", "extract", "fetch"), "extract_depth", "advanced"),
+    (("exa", "search", "web"), "type", "lite"),
+    (("exa", "search", "web"), "numResults", 5),
+    (("linkup", "search", "web"), "maxResults", 10),
+    (("linkup", "fetch", "fetch"), "mode", "pro"),
+    (("linkup", "fetch", "fetch"), "renderJs", True),
+    (("brave", "web_search", "web"), "count", 10),
+    (("anysearch", "search", "web"), "max_results", 5),
+    (("parallel", "search", "web"), "mode", "turbo"),
+    (("parallel", "search", "web"), "advanced_settings.max_results", 10),
+    (("scrape_do", "scrape", "fetch"), "render", True),
+    (("zenrows", "scrape", "web"), "mode", "auto"),
+    (("zenrows", "scrape", "fetch"), "mode", "auto"),
+    (("decodo", "search", "web"), "limit", 20),
+    (("decodo", "scrape", "fetch"), "proxy_pool", "standard"),
+    (("decodo", "scrape", "fetch"), "headless", "html"),
+    (("decodo", "scrape", "fetch"), "main_content", True),
+    (("scraperapi", "scrape", "fetch"), "render", True),
+    (("scrapingant", "markdown", "fetch"), "browser", False),
+    (("youcom", "search", "web"), "count", 10),
+    (("keenable", "search", "web"), "max_results", 5),
+    (("keenable", "search", "web"), "mode", "realtime"),
+    (("open_websearch", "search", "web"), "engines", ["bing", "duckduckgo"]),
+    (("open_websearch", "search", "web"), "limit", 50),
+    (("baiduqianfan", "web_search", "web"), "web_search.edition", "standard"),
     (
-        ("web", "baiduqianfan", "search"),
+        ("baiduqianfan", "web_search", "web"),
         "web_search.resource_type_filter",
         [
             {"type": "web", "top_k": 20},
@@ -65,25 +66,25 @@ EXAMPLES: list[tuple[CaseKey, str, object]] = [
             {"type": "video", "top_k": 10},
         ],
     ),
-    (("web", "baiduqianfan", "search"), "agentic_search.count", 10),
-    (("web", "langsearch", "search"), "count", 10),
-    (("web", "nimble", "search"), "search_depth", "lite"),
-    (("web", "nimble", "search"), "max_results", 10),
-    (("web", "nimble", "fetch"), "driver", "auto"),
-    (("web", "context_dev", "search"), "numResults", 10),
-    (("web", "valyu", "search"), "max_num_results", 10),
-    (("web", "valyu", "fetch"), "extract_effort", "normal"),
-    (("web", "deepseek", "search"), "count", 5),
-    (("web", "epochal", "search"), "num_results", 10),
-    (("web", "epochal", "search"), "max_snippet_characters", 1000),
-    (("web", "epochal", "fetch"), "max_characters", 100000),
-    (("academic", "arxiv", "search"), "max_results", 10),
-    (("academic", "semantic_scholar", "search"), "limit", 10),
-    (("academic", "openalex", "search"), "per_page", 10),
-    (("academic", "dblp", "search"), "h", 10),
-    (("academic", "crossref", "search"), "rows", 10),
-    (("academic", "valyu", "search"), "max_num_results", 10),
-    (("academic", "alphaxiv", "search"), "prioritize", "recency"),
+    (("baiduqianfan", "agentic_search", "web"), "agentic_search.count", 10),
+    (("langsearch", "web_search", "web"), "count", 10),
+    (("nimble", "search", "web"), "search_depth", "lite"),
+    (("nimble", "search", "web"), "max_results", 10),
+    (("nimble", "extract", "fetch"), "driver", "auto"),
+    (("context_dev", "web_search", "web"), "numResults", 10),
+    (("valyu", "search", "web"), "max_num_results", 10),
+    (("valyu", "contents", "fetch"), "extract_effort", "normal"),
+    (("deepseek", "search", "web"), "count", 5),
+    (("epochal", "search", "web"), "num_results", 10),
+    (("epochal", "search", "web"), "max_snippet_characters", 1000),
+    (("epochal", "fetch", "fetch"), "max_characters", 100000),
+    (("arxiv", "query", "academic"), "max_results", 10),
+    (("semantic_scholar", "paper_search", "academic"), "limit", 10),
+    (("openalex", "works", "academic"), "per_page", 10),
+    (("dblp", "search_publ", "academic"), "h", 10),
+    (("crossref", "works", "academic"), "rows", 10),
+    (("valyu", "search", "academic"), "max_num_results", 10),
+    (("alphaxiv", "discover_papers", "academic"), "prioritize", "recency"),
 ]
 
 
@@ -118,10 +119,10 @@ async def check_example_request(
     override: dict[str, object] | None = None,
 ) -> None:
     """Check one operation on the full template, using only synthetic credentials."""
-    family, name, operation = key
+    name, _, interface = key
+    operation = "search" if interface in {"web", "academic"} else interface
     data = deepcopy(raw)
     table = data["providers"][name]
-    interface = family if operation == "search" else operation
     table[interface]["enabled"] = True
     [member] = table["credentials"]
     endpoint = httpx.URL(member["api_url"])
@@ -137,7 +138,7 @@ async def check_example_request(
     )
 
     if name == "alphaxiv":
-        assert key == ("academic", "alphaxiv", "search")
+        assert key == ("alphaxiv", "discover_papers", "academic")
         recorder = AlphaXivRecorder()
         transport = httpx.MockTransport(recorder)
         runtime = await Runtime.build(
@@ -169,12 +170,15 @@ async def check_example_request(
         return
 
     case = CASES[key]
-    if key == ("academic", "dblp", "search"):
+    if key == ("dblp", "search_publ", "academic"):
         assert origin == "https://api.dblp.org"
         case = replace(case, path="/v1/search/publ/api")
-    second = case.second_branch
-    branches = (case,) if second is None else (case, second)
-    directory = FIXTURES / "academic" if family == "academic" and name != "valyu" else FIXTURES
+    # The old template still enables both Qianfan searches at once.
+    branches: tuple[OperationCase, ...] = (case,)
+    if name == "baiduqianfan":
+        branches = tuple(CASES[k] for k in operation_keys(name, interface))
+        assert len(branches) == 2
+    directory = FIXTURES / "academic" if interface == "academic" and name != "valyu" else FIXTURES
     # Proxy fixtures exercise a custom path prefix. Template origins omit it.
     routes = {}
     for branch in branches:
@@ -207,7 +211,7 @@ async def check_example_request(
         else:
             providers = (
                 runtime.academic_search_providers
-                if family == "academic"
+                if interface == "academic"
                 else runtime.web_search_providers
             )
             [search] = [item for item in providers if item.name == name]
@@ -225,7 +229,7 @@ async def check_example_request(
         if name == "semantic_scholar":
             branch = replace(branch, headers={})
         fields = expected
-        if second is not None:
+        if len(branches) > 1:
             child = expected.get(path.rsplit("/", 1)[1], {})
             assert isinstance(child, dict)
             fields = child

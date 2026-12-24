@@ -1051,7 +1051,7 @@ async def test_parallel_pool_overrides_one_call_without_changing_defaults(tmp_pa
     try:
         provider = runtime.web_search_providers[-1]
         assert isinstance(provider, PooledWebProvider)
-        case = CASES[("web", "parallel", "search")]
+        case = CASES["parallel", "search", "web"]
         options = provider.prepare_options("search", case.override.fields)
         assert await provider.search("retrieval", effective_options=options) == []
         assert await provider.search("retrieval") == []

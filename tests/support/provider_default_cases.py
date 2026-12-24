@@ -2,12 +2,23 @@
 
 from dataclasses import dataclass
 
-from tests.support.provider_option_cases import CaseKey
+from tests.support.provider_option_cases import CASES, OperationCase, operation_keys
+
+# The historical recipe is indexed by configuration section.
+V9Key = tuple[str, str, str]
+
+
+def v9_cases(key: V9Key) -> tuple[OperationCase, ...]:
+    family, provider, operation = key
+    interface = family if operation == "search" else operation
+    samples = tuple(CASES[k] for k in operation_keys(provider, interface))
+    assert len(samples) == (2 if provider == "baiduqianfan" else 1)
+    return samples
 
 
 @dataclass(frozen=True)
 class V9Field:
-    key: CaseKey
+    key: V9Key
     path: tuple[str, ...]
     former: object
     override: object

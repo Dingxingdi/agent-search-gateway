@@ -33,11 +33,12 @@ from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.alphaxiv import AlphaXivRecorder
+from tests.support.endpoint_cases import CaseKey
 from tests.support.provider_default_cases import V9_FIELDS
 from tests.support.provider_option_cases import (
     PARALLEL_EXAMPLE_FETCH,
     PARALLEL_EXAMPLE_SEARCH,
-    CaseKey,
+    operation_keys,
 )
 from tests.support.provider_option_examples import (
     EXAMPLES,
@@ -179,7 +180,9 @@ def test_disabled_templates_preserve_existing_provider_settings() -> None:
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 async def test_epochal_omits_optional_fields(tmp_path: Path, operation: str) -> None:
     raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
-    await check_example_request(tmp_path, raw, ("web", "epochal", operation), {})
+    await check_example_request(
+        tmp_path, raw, ("epochal", operation, "web" if operation == "search" else "fetch"), {}
+    )
 
 
 async def test_alphaxiv_template_requires_explicit_discovery_effort(tmp_path: Path) -> None:
@@ -190,7 +193,7 @@ async def test_alphaxiv_template_requires_explicit_discovery_effort(tmp_path: Pa
     table = raw["providers"]["alphaxiv"]["academic"]
     assert table["extra_body"] == {"difficulty": 8}
     await check_example_request(
-        tmp_path, raw, ("academic", "alphaxiv", "search"), {"difficulty": 8}
+        tmp_path, raw, ("alphaxiv", "discover_papers", "academic"), {"difficulty": 8}
     )
 
     table["enabled"] = True
@@ -222,9 +225,13 @@ def _native_options(source: str) -> dict[tuple[CaseKey, str], int]:
         )
         assert provider and assignment, (header, line)
         interface, path = assignment.groups()
-        family = {"fetch": "web", "resolve": "oa"}.get(interface, interface)
-        operation = "search" if interface in ("academic", "web") else interface
-        key = (family, provider[1], operation), path
+        keys = operation_keys(provider[1], interface)
+        if provider[1] == "baiduqianfan":
+            keys = tuple(key for key in keys if key[1] == path.split(".", 1)[0])
+        elif provider[1] == "alphaxiv" and interface == "academic":
+            keys = (("alphaxiv", "discover_papers", "academic"),)
+        [binding] = keys
+        key = binding, path
         assert key not in lines, key
         lines[key] = index
     return lines
@@ -267,9 +274,8 @@ async def test_uncommented_option_reaches_only_its_operation(
 ) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     raw = tomllib.loads(_uncomment(source, key, path))
-    family, name, operation = key
+    name, _, interface = key
     expected = tomllib.loads(source)
-    interface = family if operation == "search" else operation
     fields = expected["providers"][name][interface].setdefault("extra_body", {})
     parts = path.split(".")
     delta = {parts[-1]: value}
@@ -278,7 +284,7 @@ async def test_uncommented_option_reaches_only_its_operation(
     fields.update(delta)
     # Include all credential tables and sibling operations, distinguishing false from zero.
     assert json.dumps(raw, sort_keys=True) == json.dumps(expected, sort_keys=True)
-    if key == ("academic", "dblp", "search"):
+    if key == ("dblp", "search_publ", "academic"):
         delta = {"app": "agent-search-gateway_" + agent_search_gateway.__version__, **delta}
     await check_example_request(tmp_path, raw, key, delta)
 
@@ -287,7 +293,11 @@ async def test_uncommented_option_reaches_only_its_operation(
 @pytest.mark.parametrize("flag", ["js_render", "premium_proxy"])
 def test_template_rejects_zenrows_auto_and_manual_options(operation: str, flag: str) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
-    raw = tomllib.loads(_uncomment(source, ("web", "zenrows", operation), "mode"))
+    raw = tomllib.loads(
+        _uncomment(
+            source, ("zenrows", "scrape", "web" if operation == "search" else "fetch"), "mode"
+        )
+    )
     table = raw["providers"]["zenrows"]
     interface = "web" if operation == "search" else operation
     table[interface]["enabled"] = True
@@ -1314,7 +1324,7 @@ async def test_provider_default_migration_reproduces_v9_requests(tmp_path: Path)
     assert json.dumps(pins, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
     template = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
-    engines = ("web", "open_websearch", "search")
+    engines: CaseKey = ("open_websearch", "search", "web")
     await check_example_request(tmp_path, template, engines, {})
     for name, table in pins["providers"].items():
         for interface, defaults in table.items():
@@ -1324,7 +1334,9 @@ async def test_provider_default_migration_reproduces_v9_requests(tmp_path: Path)
         family, name, operation = field_key
         interface = family if operation == "search" else operation
         fields = expected["providers"][name][interface]["extra_body"]
-        await check_example_request(tmp_path, template, field_key, fields)
+        # The v9 recipe still dispatches both Qianfan operations together.
+        key = operation_keys(name, interface)[0]
+        await check_example_request(tmp_path, template, key, fields)
 
     (command,) = re.findall(r"^asg (.+)$", section, re.M)
     request = _request_from_args(build_parser().parse_args(shlex.split(command)))

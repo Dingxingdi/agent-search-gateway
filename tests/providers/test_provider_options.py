@@ -20,7 +20,7 @@ from agent_search_gateway.contracts.execution import (
     URLFetchProvider,
 )
 from agent_search_gateway.contracts.inputs import SearchInputs
-from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.instances import EndpointBinding, ProviderCapabilities
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
@@ -35,6 +35,7 @@ from agent_search_gateway.providers.academic.registry import (
 from agent_search_gateway.providers.catalog import ProviderInterface
 from agent_search_gateway.providers.defaults import TavilyAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.youcom import common as youcom
 from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
@@ -44,6 +45,7 @@ from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.controlled import ManualClock
+from tests.support.endpoint_cases import CaseKey
 from tests.support.http import (
     RecordingJsonExecutor,
     provider_response,
@@ -51,7 +53,7 @@ from tests.support.http import (
 )
 from tests.support.logging import structured_test_logger
 from tests.support.native_config import resolve_with_postprocessor
-from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
+from tests.support.provider_option_cases import CASES, OperationCase, operation_keys
 from tests.support.response_decoding import wire_decode_counts
 from tests.support.search_input_cases import FIXTURES as _FIXTURES
 from tests.support.search_input_cases import REFLECTION as _REFLECTION
@@ -60,6 +62,7 @@ from tests.support.search_input_cases import YOU_HITS as _YOU_HITS
 from tests.support.search_input_cases import academic_adapter as _academic_adapter
 from tests.support.search_input_cases import assert_request as _assert_request
 from tests.support.search_input_cases import assert_youcom_rpc as _assert_youcom_rpc
+from tests.support.search_input_cases import native_adapter
 from tests.support.search_input_cases import unique_fields as _unique_fields
 from tests.support.search_input_cases import web_adapter as _web_adapter
 from tests.support.search_input_cases import youcom_reply as _youcom_reply
@@ -202,7 +205,7 @@ async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
         if not free_first:
             return httpx.Response(200, json={"error": {"message": _REFLECTION}})
         if operation == "search":
-            case = CASES["web", "youcom", operation]
+            case = _web_case("youcom", operation)
             return httpx.Response(200, content=case.response_bytes(_FIXTURES / "youcom"))
         return httpx.Response(200, json=[{"url": "https://example.test/page", "markdown": "ok"}])
 
@@ -224,7 +227,7 @@ async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
         target = normalize_url("https://example.test/page")
         if operation == "search":
             hits = await provider.search("graph", effective_options=prepared)
-            assert hits == (CASES["web", "youcom", operation].result if free_first else _YOU_HITS)
+            assert hits == (_web_case("youcom", operation).result if free_first else _YOU_HITS)
             tool = "you-search"
             arguments = {"query": "graph", **fields}
             expected = arguments
@@ -270,7 +273,7 @@ async def test_youcom_private_tool_arguments_and_plain_followup(
     registration = registry.require("youcom")
     assert operation in registration.operation_policies
     policy = registration.operation_policies[operation]
-    case = CASES["web", "youcom", operation]
+    case = _web_case("youcom", operation)
     expected: list[KeywordSearchHit] | URLFetchCandidate
     baseline: dict[str, object]
     if operation == "search":
@@ -554,7 +557,7 @@ async def test_private_academic_parser_failure(provider: str, pooled: bool) -> N
     )
     registration = build_default_academic_registry().require(provider)
     assert "search" in registration.operation_policies
-    adapter = _academic_adapter(registration, executor, CASES["academic", provider, "search"])
+    adapter = _academic_adapter(registration, executor, _academic_case(provider))
     with pytest.raises(ProtocolFailure) as caught:
         if pooled:
             source = PooledAcademicProvider(
@@ -589,7 +592,7 @@ async def test_academic_options_share_one_decode(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     registration = build_default_academic_registry().require(provider)
-    case = CASES["academic", provider, "search"]
+    case = _academic_case(provider)
     directory = _FIXTURES if provider == "valyu" else _FIXTURES / "academic"
     response = httpx.Response(200, content=case.response_bytes(directory / provider))
     options, _ = _prepare_probe(case, registration.operation_policies["search"], "override")
@@ -620,7 +623,7 @@ def test_private_query_size_includes_encoded_target(provider: str, operation: st
     gateway: PooledWebProvider | PooledAcademicProvider
     if provider in _ACADEMIC_QUERY_PROVIDERS:
         academic = build_default_academic_registry().require(provider)
-        paper = _academic_adapter(academic, http, CASES["academic", provider, operation])
+        paper = _academic_adapter(academic, http, _academic_case(provider))
         gateway = PooledAcademicProvider(
             CredentialPool(
                 "academic", provider, [CredentialMember(NativeAdapters(academic=paper))]
@@ -629,7 +632,7 @@ def test_private_query_size_includes_encoded_target(provider: str, operation: st
         )
     else:
         web = build_default_registry().require(provider)
-        adapter = _web_adapter(web, http, CASES["web", provider, operation])
+        adapter = _web_adapter(web, http, _web_case(provider, operation))
         assert isinstance(adapter, KeywordSearchProvider | URLFetchProvider)
         gateway = PooledWebProvider(
             CredentialPool("web", provider, [CredentialMember(NativeAdapters(web=adapter))]),
@@ -655,7 +658,7 @@ async def test_deepseek_native_fields_preserve_metadata_and_private_previews(
     registration = build_default_registry().require("deepseek")
     assert operation in registration.operation_policies
     marker = f"private-{operation}-value"
-    case = CASES["web", "deepseek", operation]
+    case = _web_case("deepseek", operation)
     options, expected = _prepare_probe(
         case, registration.operation_policies[operation], "synthetic"
     )
@@ -696,7 +699,7 @@ async def test_private_json_payload_decodes_once(
     caplog.set_level(logging.DEBUG)
     registration = build_default_registry().require(provider)
     assert operation in registration.operation_policies
-    case = CASES["web", provider, operation]
+    case = _web_case(provider, operation)
     options, _ = _prepare_probe(case, registration.operation_policies[operation], "override")
     if malformed:
         response = httpx.Response(200, content=b'{"results":')
@@ -752,7 +755,7 @@ async def test_decodo_private_native_fetch_error_retains_classification(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     registration = build_default_registry().require("decodo")
-    case = CASES["web", "decodo", "fetch"]
+    case = CASES["decodo", "scrape", "fetch"]
     target = normalize_url(case.target)
     fields: dict[str, object] = {"future": _REFLECTION}
     response = httpx.Response(
@@ -793,7 +796,7 @@ async def test_private_jina_fetch_retains_json_looking_text(
     caplog.set_level(logging.DEBUG)
     registration = build_default_registry().require("jina")
     assert set(registration.operation_policies) == {"fetch"}
-    case = CASES["web", "jina", "fetch"]
+    case = CASES["jina", "reader", "fetch"]
     response = httpx.Response(
         200,
         content=case.response_bytes(_FIXTURES / "jina"),
@@ -892,7 +895,7 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
     registration = build_default_registry().require(provider)
     assert operation in registration.operation_policies
     http = RecordingJsonExecutor([_WEB_PARSER_ERRORS[provider, operation]])
-    case = CASES["web", provider, operation]
+    case = _web_case(provider, operation)
     adapter = _web_adapter(registration, http, case)
     assert isinstance(adapter, KeywordSearchProvider | URLFetchProvider)
     target = normalize_url(case.target) if operation == "fetch" else case.target
@@ -1096,7 +1099,7 @@ async def test_private_proxy_failure_hides_echoes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registration = build_default_registry().require(provider)
-    case = CASES["web", provider, operation]
+    case = _web_case(provider, operation)
     options = provider_options.prepare_options(
         registration.operation_policies[operation], {}, {"future": _REFLECTION}
     )
@@ -1146,7 +1149,7 @@ async def test_private_fetch_has_no_reflected_url_cause(
         registration.operation_policies["fetch"], {}, {"future": _REFLECTION}
     )
     http = RecordingJsonExecutor([payload])
-    adapter = _web_adapter(registration, http, CASES["web", provider, "fetch"])
+    adapter = _web_adapter(registration, http, _web_case(provider, "fetch"))
     assert isinstance(adapter, URLFetchProvider)
     if pooled:
         adapter = PooledWebProvider(
@@ -1172,7 +1175,7 @@ async def test_private_fetch_has_no_reflected_url_cause(
     ],
 )
 async def test_concurrent_web_fetch_preserves_nested_options(configured: dict[str, object]) -> None:
-    case = CASES["web", "context_dev", "fetch"]
+    case = CASES["context_dev", "web_scrape", "fetch"]
     registration = build_default_registry().require("context_dev")
     original = deepcopy(configured)
     siblings = original.get("sharedParams", {})
@@ -1241,9 +1244,9 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
     academic = build_default_academic_registry().require("valyu")
     assert set(web.operation_policies) == {"search", "fetch"}
     assert set(academic.operation_policies) == {"search"}
-    search = CASES["web", "valyu", "search"]
-    paper = CASES["academic", "valyu", "search"]
-    fetch = CASES["web", "valyu", "fetch"]
+    search = CASES["valyu", "search", "web"]
+    paper = CASES["valyu", "search", "academic"]
+    fetch = CASES["valyu", "contents", "fetch"]
     responses = [
         json.loads(case.response_bytes(_FIXTURES / "valyu")) for case in (search, paper, fetch)
     ]
@@ -1370,6 +1373,18 @@ async def test_zhihu_branches_receive_only_their_own_fields() -> None:
         http.requests.clear()
 
 
+def _academic_case(provider: str) -> OperationCase:
+    [key] = operation_keys(provider, "academic")
+    return CASES[key]
+
+
+def _web_case(provider: str, operation: str) -> OperationCase:
+    if provider == "zhihu" and operation == "search":
+        return CASES["zhihu", "global_search", "web"]
+    [key] = operation_keys(provider, "web" if operation == "search" else operation)
+    return CASES[key]
+
+
 _DUAL_SEARCH = {
     "baiduqianfan": ("web_search", "agentic_search"),
     "zhihu": ("zhihu_search", "global_search"),
@@ -1381,7 +1396,7 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
     first, second = _DUAL_SEARCH[provider]
     registration = build_default_registry().require(provider)
     http = RecordingJsonExecutor([])
-    adapter = _web_adapter(registration, http, CASES["web", provider, "search"])
+    adapter = _web_adapter(registration, http, CASES[provider, first, "web"])
     assert isinstance(adapter, KeywordSearchProvider)
     gateway = PooledWebProvider(
         CredentialPool(
@@ -1436,9 +1451,8 @@ async def test_private_branch_failures_keep_only_safe_diagnostics(
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     first, second = _DUAL_SEARCH[provider]
     registration = build_default_registry().require(provider)
-    case = CASES["web", provider, "search"]
-    sibling = case.second_branch
-    assert sibling is not None
+    case = CASES[provider, first, "web"]
+    sibling = CASES[provider, second, "web"]
     success = sibling.response_bytes(_FIXTURES / provider)
     fields: dict[str, object] = {first: {"marker": _REFLECTION}}
     requests: list[str] = []
@@ -1496,7 +1510,7 @@ async def test_private_branch_failures_keep_only_safe_diagnostics(
 async def test_cancelling_private_search_waits_for_both_branch_finalizers(provider: str) -> None:
     first, second = _DUAL_SEARCH[provider]
     registration = build_default_registry().require(provider)
-    case = CASES["web", provider, "search"]
+    case = CASES[provider, first, "web"]
     policy = registration.operation_policies["search"]
     prepared = provider_options.prepare_options(policy, {}, {first: {"marker": _REFLECTION}})
     pending: set[str] = set()
@@ -1591,7 +1605,7 @@ def test_operation_cases_equal_registered_capabilities() -> None:
     assert sum(item.capabilities.fetch for item in web) == 26
     assert len(academic) == 8
 
-    expected: set[CaseKey] = set()
+    expected: set[tuple[str, str, str]] = set()
     for item in web:
         supported = set()
         if item.capabilities.search:
@@ -1622,24 +1636,11 @@ def test_operation_cases_equal_registered_capabilities() -> None:
                 )
 
     assert len(expected) == 64
-    assert set(CASES) == expected
-    branches = {
-        (key, case.path, case.second_branch.path)
-        for key, case in CASES.items()
-        if case.second_branch is not None
-    }
-    assert branches == {
-        (
-            ("web", "baiduqianfan", "search"),
-            "/v2/ai_search/web_search",
-            "/v2/ai_search/agentic_search",
-        ),
-        (
-            ("web", "zhihu", "search"),
-            "/api/v1/content/zhihu_search",
-            "/api/v1/content/global_search",
-        ),
-    }
+    assert {
+        ("web", name, "fetch") if interface == "fetch" else (interface, name, "search")
+        for name, _, interface in CASES
+        if interface != "resolve"
+    } == expected
     you = registry.require("youcom")
     classify = you.transport_kind
     assert classify is not None
@@ -1724,56 +1725,58 @@ def _prepare_probe(
 _PROXY_OPTION_BYTES = b"&future=%E9%9B%AA+%2B%25%26&blank=&futureFlag=False"
 _PROXY_URL_BYTES = b"url=https%3A%2F%2Fexample.test%2Fpage%3Ftag%3D%E9%9B%AA%2B%2525%26tag%3D"
 _SYNTHETIC_QUERY_BYTES = {
-    ("web", "scrape_do", "search"): b"token=PRIVATE_AUTH&q=%E9%9B%AA+%2B%25%26"
+    ("scrape_do", "google_search", "web"): b"token=PRIVATE_AUTH&q=%E9%9B%AA+%2B%25%26"
     + _PROXY_OPTION_BYTES,
-    ("web", "scrape_do", "fetch"): b"token=PRIVATE_AUTH&"
+    ("scrape_do", "scrape", "fetch"): b"token=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + b"&output=markdown"
     + _PROXY_OPTION_BYTES,
-    ("web", "zenrows", "search"): (
+    ("zenrows", "scrape", "web"): (
         b"apikey=PRIVATE_AUTH&url=https%3A%2F%2Fwww.google.com%2Fsearch%3F"
         b"q%3D%25E9%259B%25AA%2B%252B%2525%2526&extract=auto"
     )
     + _PROXY_OPTION_BYTES,
-    ("web", "zenrows", "fetch"): b"apikey=PRIVATE_AUTH&"
+    ("zenrows", "scrape", "fetch"): b"apikey=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + b"&response_type=markdown"
     + _PROXY_OPTION_BYTES,
-    ("web", "scrapingdog", "search"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
+    ("scrapingdog", "google", "web"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
     + _PROXY_OPTION_BYTES,
-    ("web", "scrapingdog", "fetch"): b"api_key=PRIVATE_AUTH&"
+    ("scrapingdog", "scrape", "fetch"): b"api_key=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + _PROXY_OPTION_BYTES,
-    ("web", "scraperapi", "search"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
+    ("scraperapi", "google_search", "web"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
     + _PROXY_OPTION_BYTES,
-    ("web", "scraperapi", "fetch"): b"api_key=PRIVATE_AUTH&"
+    ("scraperapi", "scrape", "fetch"): b"api_key=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + _PROXY_OPTION_BYTES,
-    ("web", "scrapingant", "fetch"): _PROXY_URL_BYTES
+    ("scrapingant", "markdown", "fetch"): _PROXY_URL_BYTES
     + b"&x-api-key=PRIVATE_AUTH"
     + _PROXY_OPTION_BYTES,
-    ("web", "serpapi", "search"): (
+    ("serpapi", "search", "web"): (
         b"engine=google&q=%E9%9B%AA+%2B%25%26&api_key=PRIVATE_AUTH"
         b"&futureSearch=%E9%9B%AA+%2B%25%26&blank="
     ),
-    ("web", "tinyfish", "search"): (
+    ("tinyfish", "search", "web"): (
         b"query=%E9%9B%AA+%2B%25%26&futureSearch=%E9%9B%AA+%2B%25%26&blank=&futureFlag=False"
     ),
-    ("web", "keenable", "fetch"): (
+    ("keenable", "fetch", "fetch"): (
         b"url=https%3A%2F%2Fexample.com%2Ffinal%3Ftag%3D%E9%9B%AA%2B%2525%26tag%3D"
         b"&futureFetch=%E9%9B%AA+%2B%25%26&blank=&futureFlag=True"
     ),
 }
 
 
-async def _check_search_branches(
-    registration: WebProviderRegistration,
-    first: OperationCase,
-    second: OperationCase,
+@pytest.mark.parametrize("provider", _DUAL_SEARCH)
+@pytest.mark.parametrize("probe", ["omitted", "configured", "override", "synthetic", "protected"])
+async def test_legacy_search_branches(
+    provider: str,
     probe: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    provider = registration.name
+    caplog.set_level(logging.DEBUG)
+    registration = build_default_registry().require(provider)
+    first, second = (CASES[provider, endpoint, "web"] for endpoint in _DUAL_SEARCH[provider])
     policy = registration.operation_policies["search"]
     branches = {case.path.rsplit("/", 1)[1]: case for case in (first, second)}
     assert first.target == second.target
@@ -1842,52 +1845,53 @@ async def _check_search_branches(
 
 
 async def _check_alphaxiv_options(
-    registration: AcademicProviderRegistration | WebProviderRegistration,
+    key: CaseKey,
+    binding: EndpointBinding,
     case: OperationCase,
     probe: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     recorder = AlphaXivRecorder()
-    academic = isinstance(registration, AcademicProviderRegistration)
-    policy = registration.operation_policies["search" if academic else "fetch"]
+    _, endpoint, interface = key
+    policy = binding.policy
+    assert policy is not None
     async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
+
+        adapter = native_adapter(key, binding, executor, case)
 
         async def check(
             options: provider_options.PreparedOptions, expected: dict[str, object]
         ) -> None:
             start = len(recorder.calls)
-            if isinstance(registration, AcademicProviderRegistration):
-                provider = _academic_adapter(registration, executor, case)
-                binding = registration.bind_search(
+            if interface == "academic":
+                assert isinstance(adapter, AcademicSearchProvider)
+                assert binding.bind_search is not None
+                bound = binding.bind_search(
                     SearchInputs(case.target, "Which graphs?", (case.target,)), options, policy
                 )
-                assert binding is not None
+                assert bound is not None
                 assert (
-                    await provider.search(binding.query, effective_options=binding.options)
+                    await adapter.search(bound.query, effective_options=bound.options)
                     == case.result
                 )
-                tools = {"lookup_paper": {"query": case.target}, "discover_papers": expected}
             else:
-                fetch = _web_adapter(registration, executor, case)
-                assert isinstance(fetch, URLFetchProvider)
+                assert isinstance(adapter, URLFetchProvider)
                 assert (
-                    await fetch.fetch(normalize_url(case.target), effective_options=options)
+                    await adapter.fetch(normalize_url(case.target), effective_options=options)
                     == case.result
                 )
-                tools = {"get_paper_content": expected}
-            calls = recorder.calls[start:]
-            assert len(calls) == len(tools)
-            assert len({call.id for call in recorder.calls}) == len(recorder.calls)
-            for call in calls:
-                assert call.request.method == case.method and str(call.request.url) == case.api_url
-                for name, value in case.headers.items():
-                    assert call.request.headers.get_list(name) == [value]
-            assert json.dumps({c.name: c.arguments for c in calls}, sort_keys=True) == json.dumps(
-                tools, sort_keys=True
+            [call] = recorder.calls[start:]
+            assert len({item.id for item in recorder.calls}) == len(recorder.calls)
+            assert call.request.method == case.method and str(call.request.url) == case.api_url
+            for name, value in case.headers.items():
+                assert call.request.headers.get_list(name) == [value]
+            assert call.name == endpoint
+            assert json.dumps(call.arguments, sort_keys=True) == json.dumps(
+                expected, sort_keys=True
             )
 
-        if probe == "protected" or (not academic and probe != "omitted"):
+        if probe == "protected" or (endpoint != "discover_papers" and probe != "omitted"):
             fields = case.protected if probe == "protected" else getattr(case, probe).fields
             with pytest.raises(provider_options.OptionError):
                 provider_options.prepare_options(policy, case.required_defaults, fields)
@@ -1915,34 +1919,25 @@ async def test_operation_options(
     key: CaseKey, probe: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    category, provider, operation = key
+    provider, endpoint, interface = key
     case = CASES[key]
-    registration: AcademicProviderRegistration | WebProviderRegistration
-    if category == "academic":
-        registration = build_default_academic_registry().require(provider)
-        directory = _FIXTURES if provider == "valyu" else _FIXTURES / "academic"
-    else:
-        assert category == "web"
-        registration = build_default_registry().require(provider)
-        directory = _FIXTURES
-    assert operation in registration.operation_policies
-    policy = registration.operation_policies[operation]
+    binding = builtin_definitions()[provider].endpoints[endpoint].bindings[interface]
+    policy = binding.policy
+    assert policy is not None
     if provider == "alphaxiv":
-        await _check_alphaxiv_options(registration, case, probe, caplog)
+        await _check_alphaxiv_options(key, binding, case, probe, caplog)
         return
-    if case.second_branch is not None:
-        assert isinstance(registration, WebProviderRegistration) and operation == "search"
-        await _check_search_branches(registration, case, case.second_branch, probe, caplog)
-        return
+    operation = "search" if interface in ("academic", "web") else interface
+    directory = (
+        _FIXTURES / "academic"
+        if interface in ("academic", "resolve") and provider != "valyu"
+        else _FIXTURES
+    )
     fixture = case.response_bytes(directory / provider)
     transport, requests = recording_response_transport(200, fixture)
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
-        adapter: object
-        if isinstance(registration, AcademicProviderRegistration):
-            adapter = _academic_adapter(registration, executor, case)
-        else:
-            adapter = _web_adapter(registration, executor, case)
+        adapter = native_adapter(key, binding, executor, case)
         invoke = getattr(adapter, operation)
         target = normalize_url(case.target) if operation == "fetch" else case.target
 
@@ -1981,11 +1976,11 @@ async def test_operation_options(
         assert await baseline() == case.result
         [normal] = requests
         _assert_request(normal, case, case.baseline)
-        endpoint = event_fields(caplog.records, "http_attempt_completed")[-1].get("endpoint")
+        logged_endpoint = event_fields(caplog.records, "http_attempt_completed")[-1].get("endpoint")
         if case.required_defaults or provider == "epochal":
-            assert endpoint is None
+            assert logged_endpoint is None
         else:
-            assert endpoint
+            assert logged_endpoint
 
 
 @pytest.mark.parametrize(

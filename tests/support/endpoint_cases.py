@@ -2,13 +2,17 @@
 
 from dataclasses import dataclass
 
+from agent_search_gateway.contracts.instances import NativeInterface
+
+CaseKey = tuple[str, str, NativeInterface]
+
 
 @dataclass(frozen=True)
 class EndpointCase:
     provider: str
     endpoint: str
-    default_interface: str
-    interfaces: tuple[str, ...]
+    default_interface: NativeInterface
+    interfaces: tuple[NativeInterface, ...]
 
 
 ENDPOINT_CASES = (
@@ -77,4 +81,10 @@ ENDPOINT_CASES = (
     EndpointCase("open_websearch", "search", "web", ("web",)),
     EndpointCase("open_websearch", "fetch_web", "fetch", ("fetch",)),
     EndpointCase("yuanbao", "search_pro", "web", ("web",)),
+)
+
+BINDING_KEYS = tuple(
+    (case.provider, case.endpoint, interface)
+    for case in ENDPOINT_CASES
+    for interface in case.interfaces
 )

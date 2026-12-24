@@ -971,11 +971,11 @@ async def test_web_endpoint_requests_match_fixtures(name: str) -> None:
         if case.provider == name
     }
 
-    for endpoint in provider.endpoints.values():
+    for operation, endpoint in provider.endpoints.items():
         binding = endpoint.bindings[endpoint.default_interface]
         assert binding.policy is not None and binding.supports_url is None
         search = endpoint.default_interface == "web"
-        case = CASES["web", name, "search" if search else "fetch"]
+        case = CASES[name, operation, endpoint.default_interface]
         transport, requests = recording_response_transport(
             200, case.response_bytes(FIXTURES / name)
         )
@@ -1014,3 +1014,37 @@ async def test_web_endpoint_requests_match_fixtures(name: str) -> None:
                 assert await member.fetch(target, effective_options=options) == case.result
         [request] = requests
         assert_request(request, case, case.baseline)
+
+
+def test_native_bindings_match_handwritten_inventory_and_wire_cases() -> None:
+    from collections import Counter
+
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from tests.support.endpoint_cases import BINDING_KEYS, ENDPOINT_CASES
+    from tests.support.provider_option_cases import CASES
+
+    catalog = builtin_definitions()
+    assert len(catalog) == 40
+    assert (
+        len({(case.provider, case.endpoint) for case in ENDPOINT_CASES})
+        == len(ENDPOINT_CASES)
+        == 65
+    )
+    assert len(set(BINDING_KEYS)) == len(BINDING_KEYS) == 68
+    assert Counter(interface for _, _, interface in BINDING_KEYS) == {
+        "web": 32,
+        "academic": 9,
+        "fetch": 26,
+        "resolve": 1,
+    }
+    registered = {
+        (name, operation, interface)
+        for name, provider in catalog.items()
+        for operation, endpoint in provider.endpoints.items()
+        for interface in endpoint.bindings
+    }
+    assert set(BINDING_KEYS) == registered == set(CASES)
+    for case in ENDPOINT_CASES:
+        endpoint = catalog[case.provider].endpoints[case.endpoint]
+        assert endpoint.default_interface == case.default_interface
+        assert set(endpoint.bindings) == set(case.interfaces)

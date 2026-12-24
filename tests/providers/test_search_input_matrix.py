@@ -1,22 +1,31 @@
+import json
 from dataclasses import replace
-from unittest.mock import patch
 
 import httpx
 import pytest
 
-from agent_search_gateway.contracts.execution import KeywordSearchProvider, NativeAdapters
+from agent_search_gateway.contracts.execution import (
+    AcademicSearchProvider,
+    KeywordSearchProvider,
+    NativeAdapters,
+)
 from agent_search_gateway.contracts.inputs import SearchInputs
-from agent_search_gateway.contracts.options import OptionError
+from agent_search_gateway.contracts.options import (
+    EncodedQueryTooLarge,
+    OptionError,
+    prepare_options,
+)
 from agent_search_gateway.contracts.results import KeywordSearchHit, PaperSearchHit
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.models import SearchEntry
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.pooled import PooledWebProvider
 from tests.support.alphaxiv import AlphaXivRecorder
+from tests.support.endpoint_cases import BINDING_KEYS, CaseKey
 from tests.support.http import recording_response_transport
 from tests.support.provider_option_cases import CASES, OperationCase
 from tests.support.search_input_cases import (
@@ -26,14 +35,14 @@ from tests.support.search_input_cases import (
     WEB_CASES,
     YOU_FREE,
     YOU_HITS,
-    Expected,
     Fields,
     InputCase,
     K,
     Q,
-    academic_adapter,
     assert_request,
     assert_youcom_rpc,
+    native_adapter,
+    unique_fields,
     web_adapter,
     youcom_reply,
 )
@@ -45,74 +54,108 @@ _MODES = {
 }
 
 
-async def _check_web(
-    name: str,
+_ROWS = (*WEB_CASES, *ACADEMIC_CASES)
+
+
+def test_three_inputs_cover_each_native_search_binding_once() -> None:
+    expected = {key for key in BINDING_KEYS if key[2] in {"web", "academic"}}
+    rows = [row.key for row in _ROWS]
+    assert len(rows) == len(set(rows))
+    assert set(rows) == expected == {key for key in CASES if key[2] in {"web", "academic"}}
+    assert set(_MODES) == {"terms", "question", "both"}
+    assert len(rows) * len(_MODES) == 123
+    assert {
+        (row.key, mode) for row in _ROWS for mode in _MODES if row.expectation(mode) == (None, None)
+    } == {
+        (("parallel", "search", "web"), "question"),
+        (("arxiv", "query", "academic"), "question"),
+        (("alphaxiv", "lookup_paper", "academic"), "question"),
+        (("alphaxiv", "discover_papers", "academic"), "terms"),
+        (("alphaxiv", "discover_papers", "academic"), "question"),
+    }
+
+
+async def _check_search(
+    key: CaseKey,
     inputs: SearchInputs,
-    expected: Expected,
+    query: str | None,
+    expected: Fields | None,
     override: Fields | None = None,
     *,
     case: OperationCase | None = None,
 ) -> None:
-    registration = build_default_registry().require(name)
-    case = case or CASES["web", name, "search"]
-    branches = (case,) if case.second_branch is None else (case, case.second_branch)
-    responses = {branch.path: branch.response_bytes(FIXTURES / name) for branch in branches}
+    name, endpoint, interface = key
+    binding = builtin_definitions()[name].endpoints[endpoint].bindings[interface]
+    assert binding.bind_search is not None and binding.policy is not None
+    hit_type = KeywordSearchHit if interface == "web" else PaperSearchHit
+    assert binding.result_type is hit_type
+    case = case or CASES[key]
+    directory = (
+        FIXTURES / "academic"
+        if interface == "academic" and name not in {"valyu", "alphaxiv"}
+        else FIXTURES
+    )
+    fixture = case.response_bytes(directory / name)
+    rpc = (
+        AlphaXivRecorder({endpoint: json.loads(fixture)["success"]}) if name == "alphaxiv" else None
+    )
     requests: list[httpx.Request] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, content=responses[request.url.path])
+        if rpc is not None:
+            return await rpc(request)
+        return httpx.Response(200, content=fixture)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name)
-        adapter = web_adapter(registration, executor, case)
-        assert isinstance(adapter, KeywordSearchProvider)
-        pool = CredentialPool[NativeAdapters](
-            "web", name, [CredentialMember(NativeAdapters(web=adapter))]
-        )
-        provider = PooledWebProvider(
-            pool,
-            policies=registration.operation_policies,
-            extra_body={"search": case.required_defaults},
-            bind_search=registration.bind_search,
-        )
-        with patch.object(pool, "try_reserve", wraps=pool.try_reserve) as reserve:
-            bound = provider.prepare_search(inputs, SearchEntry(extra_body=override))
-            reserve.assert_not_called()
-            if expected is None:
-                assert bound is None
-                assert not requests
-                return
-            assert bound is not None
-            hits = await provider.search(bound.query, effective_options=bound.options)
-            reserve.assert_awaited_once()
+        if key == ("valyu", "search", "academic"):
+            case = replace(case, headers={"X-API-Key": "ACADEMIC_AUTH"})
+            adapter = native_adapter(key, binding, executor, case, api_key="ACADEMIC_AUTH")
+        else:
+            adapter = native_adapter(key, binding, executor, case)
+        assert isinstance(adapter, KeywordSearchProvider | AcademicSearchProvider)
+        options = prepare_options(binding.policy, case.required_defaults, override or {})
+        bound = binding.bind_search(inputs, options, binding.policy)
+        assert not requests
+        if expected is None:
+            assert query is None and bound is None
+            return
+        assert bound is not None and bound.query == query
+        hits = await adapter.search(bound.query, effective_options=bound.options)
 
-    fields = expected if isinstance(expected, tuple) else (expected,)
-    by_path = {request.url.path: request for request in requests}
-    assert len(by_path) == len(requests) == len(branches)
-    expected_hits: list[KeywordSearchHit] = []
-    for branch, changes in zip(branches, fields, strict=True):
-        assert_request(by_path[branch.path], branch, {**branch.baseline, **changes})
-        assert isinstance(branch.result, list)
-        for hit in branch.result:
-            assert isinstance(hit, KeywordSearchHit)
-            expected_hits.append(hit)
-    assert hits == expected_hits
+    [request] = requests
+    fields = case.baseline | expected
+    if rpc is None:
+        assert_request(request, case, fields)
+    else:
+        [call] = rpc.calls
+        assert request.method == case.method and str(request.url) == case.api_url
+        for header, value in case.headers.items():
+            assert request.headers.get_list(header) == [value]
+        assert call.id and call.name == endpoint
+        body = json.loads(request.content, object_pairs_hook=unique_fields)
+        assert body["jsonrpc"] == "2.0" and body["method"] == "tools/call"
+        assert json.dumps(call.arguments, sort_keys=True) == json.dumps(fields, sort_keys=True)
+    assert hits and all(isinstance(hit, hit_type) for hit in hits)
+    assert hits == case.result
+
+
+@pytest.mark.parametrize("row", _ROWS, ids=lambda row: "-".join(row.key))
+@pytest.mark.parametrize("mode", _MODES)
+async def test_native_search_inputs(row: InputCase, mode: str) -> None:
+    query, fields = row.expectation(mode)
+    await _check_search(row.key, _MODES[mode], query, fields, row.override)
 
 
 async def test_web_valyu_prefers_terms_with_both_inputs() -> None:
-    await _check_web(
-        "valyu",
+    await _check_search(
+        ("valyu", "search", "web"),
         SearchInputs(K, Q),
+        K,
         {"query": K, "search_type": "web", "max_num_results": 6},
         {"max_num_results": 6},
     )
-
-
-@pytest.mark.parametrize("row", WEB_CASES, ids=lambda row: row.name)
-@pytest.mark.parametrize("mode", _MODES)
-async def test_web_search_inputs(row: InputCase, mode: str) -> None:
-    await _check_web(row.name, _MODES[mode], row.expected(mode), row.override)
 
 
 @pytest.mark.parametrize(
@@ -131,7 +174,7 @@ async def test_linkup_depth_override(
     fields: Fields | None = None
     if text is not None:
         fields = {"q": text, "depth": depth, "outputType": "searchResults"}
-    await _check_web("linkup", _MODES[mode], fields, {"depth": depth})
+    await _check_search(("linkup", "search", "web"), _MODES[mode], text, fields, {"depth": depth})
 
 
 @pytest.mark.parametrize(
@@ -148,33 +191,49 @@ async def test_linkup_depth_override(
     ],
 )
 async def test_explicit_native_fields(name: str, override: Fields, expected: Fields) -> None:
-    await _check_web(name, SearchInputs(K, Q), expected, override)
+    await _check_search(
+        (name, "web_search" if name == "doubao" else "search", "web"),
+        SearchInputs(K, Q),
+        Q,
+        expected,
+        override,
+    )
 
 
 async def test_decodo_accepts_organic_array() -> None:
-    case = CASES["web", "decodo", "search"]
+    case = CASES["decodo", "search", "web"]
     assert isinstance(case.fixture, bytes)
     organic = case.fixture.replace(b'"search_results"', b'"organic"')
     assert organic != case.fixture
-    await _check_web(
-        "decodo", SearchInputs(K, Q), {"query": Q}, case=replace(case, fixture=organic)
+    await _check_search(
+        ("decodo", "search", "web"),
+        SearchInputs(K, Q),
+        Q,
+        {"query": Q},
+        case=replace(case, fixture=organic),
     )
 
 
 async def test_deepseek_preserves_returned_content() -> None:
     case = replace(
-        CASES["web", "deepseek", "search"],
+        CASES["deepseek", "search", "web"],
         fixture=b'{"results":[{"url":"https://example.org/a","summary":"Intro","content":"Body"}]}',
         result=[KeywordSearchHit("https://example.org/a", snippet="Intro", raw_content="Body")],
     )
-    await _check_web("deepseek", SearchInputs(K, Q), {"query": K, "ori_question": Q}, case=case)
+    await _check_search(
+        ("deepseek", "search", "web"),
+        SearchInputs(K, Q),
+        K,
+        {"query": K, "ori_question": Q},
+        case=case,
+    )
 
 
 @pytest.mark.parametrize("mode,query", [("terms", K), ("question", Q), ("both", Q)])
 @pytest.mark.parametrize("wire", ["json", "sse", "wrong_id"])
 async def test_youcom_preserves_input_on_keyless_fallback(mode: str, query: str, wire: str) -> None:
     registration = build_default_registry().require("youcom")
-    case = CASES["web", "youcom", "search"]
+    case = CASES["youcom", "search", "web"]
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -223,92 +282,39 @@ async def test_youcom_preserves_input_on_keyless_fallback(mode: str, query: str,
     assert_youcom_rpc(keyless, "you-search", expected)
 
 
-async def _check_academic(
-    name: str,
-    inputs: SearchInputs,
-    expected: Expected,
-    override: Fields | None = None,
-) -> None:
-    registration = build_default_academic_registry().require(name)
-    case = CASES["academic", name, "search"]
-    recorder = AlphaXivRecorder()
-    if name == "alphaxiv":
-        transport = httpx.MockTransport(recorder)
-        requests: list[httpx.Request] = []
-    else:
-        directory = FIXTURES if name == "valyu" else FIXTURES / "academic"
-        transport, requests = recording_response_transport(
-            200, case.response_bytes(directory / name)
-        )
-    async with httpx.AsyncClient(transport=transport) as client:
-        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name)
-        if name == "valyu":
-            academic_key = "ACADEMIC_AUTH"
-            adapter = academic_adapter(registration, executor, case, api_key=academic_key)
-            case = replace(case, headers={"X-API-Key": academic_key})
-        else:
-            adapter = academic_adapter(registration, executor, case)
-        pool = CredentialPool(
-            "academic", name, [CredentialMember(NativeAdapters(academic=adapter))]
-        )
-        provider = PooledAcademicProvider(
-            pool,
-            policies=registration.operation_policies,
-            extra_body={"search": case.required_defaults},
-            bind_search=registration.bind_search,
-        )
-        with patch.object(pool, "try_reserve", wraps=pool.try_reserve) as reserve:
-            bound = provider.prepare_search(inputs, SearchEntry(extra_body=override))
-            reserve.assert_not_called()
-            if expected is None:
-                assert bound is None
-                assert not requests
-                return
-            assert bound is not None
-            hits = await provider.search(bound.query, effective_options=bound.options)
-            reserve.assert_awaited_once()
-
-    if name == "alphaxiv":
-        tools = {"lookup_paper": expected}
-        if isinstance(expected, tuple):
-            tools = {"lookup_paper": expected[0], "discover_papers": expected[1]}
-        assert len(recorder.calls) == len(tools)
-        assert {call.name: call.arguments for call in recorder.calls} == tools
-        assert len({call.id for call in recorder.calls}) == len(tools)
-        assert isinstance(case.result, list)
-        assert hits == case.result[-len(tools) :]
-        return
-    (request,) = requests
-    assert isinstance(expected, dict)
-    assert_request(request, case, {**case.baseline, **expected})
-    assert isinstance(case.result, list)
-    assert all(isinstance(hit, PaperSearchHit) for hit in case.result)
-    assert hits == case.result
-
-
 async def test_openalex_uses_literal_terms_on_the_existing_search_parameter() -> None:
-    await _check_academic("openalex", SearchInputs(K, Q), {"search": K})
+    await _check_search(("openalex", "works", "academic"), SearchInputs(K, Q), K, {"search": K})
 
 
-@pytest.mark.parametrize("row", ACADEMIC_CASES, ids=lambda row: row.name)
-@pytest.mark.parametrize("mode", _MODES)
-async def test_academic_search_inputs(row: InputCase, mode: str) -> None:
-    await _check_academic(row.name, _MODES[mode], row.expected(mode), row.override)
+@pytest.mark.parametrize(
+    ("name", "fields"),
+    [("parallel", {"search_queries": [K]}), ("tinyfish", {"query": K}), ("deepseek", {"query": K})],
+)
+async def test_same_text_omits_redundant_context(name: str, fields: Fields) -> None:
+    await _check_search((name, "search", "web"), SearchInputs(K, K, keywords=TERMS), K, fields)
 
 
-def test_search_inputs_cover_registered_operations_once() -> None:
-    web = build_default_registry()
-    registered_web = web.for_stage("search")
-    registered_academic = build_default_academic_registry().list_in_registration_order()
-    assert (len(registered_web), len(registered_academic)) == (30, 8)
-    registered = [("web", item.name) for item in registered_web]
-    registered.extend(("academic", item.name) for item in registered_academic)
-    rows = [(row.family, row.name) for row in (*WEB_CASES, *ACADEMIC_CASES)]
-    operations = [(family, name) for family, name, op in CASES if op == "search"]
-    assert len(rows) == len(set(rows))
-    assert len(registered) == len(set(registered))
-    assert set(rows) == set(registered) == set(operations)
-    assert len(rows) * len(_MODES) == 114
-    fetch = {(family, name) for family, name, op in CASES if op == "fetch"}
-    assert fetch == {("web", item.name) for item in web.for_stage("fetch")}
-    assert len(fetch) == 26
+@pytest.mark.parametrize("endpoint", ["zhihu_search", "global_search"])
+async def test_zhihu_encoded_limit_includes_address_and_query(endpoint: str) -> None:
+    key: CaseKey = ("zhihu", endpoint, "web")
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    assert binding.policy is not None and binding.bind_search is not None
+    case = CASES[key]
+    transport, requests = recording_response_transport(200, case.response_bytes(FIXTURES / "zhihu"))
+    prefix = "https://api.example.test" + case.path + "?Query=%E9%9B%AA"
+    exact = "雪" + "x" * (65_536 - len(prefix))
+    async with httpx.AsyncClient(transport=transport) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu")
+        adapter = native_adapter(key, binding, executor, case)
+        assert isinstance(adapter, KeywordSearchProvider) and hasattr(adapter, "validate_query")
+        options = prepare_options(binding.policy, {}, {})
+        with pytest.raises(EncodedQueryTooLarge):
+            adapter.validate_query("search", exact + "x", options)
+        assert not requests
+        bound = binding.bind_search(SearchInputs(exact, None), options, binding.policy)
+        assert bound is not None and bound.query == exact
+        adapter.validate_query("search", bound.query, bound.options)
+        assert await adapter.search(bound.query, effective_options=bound.options) == case.result
+    [request] = requests
+    assert len(str(request.url)) == 65_536
+    assert_request(request, case, {"Query": exact})

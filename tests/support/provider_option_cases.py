@@ -4,19 +4,20 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+from agent_search_gateway.contracts.instances import NativeInterface
 from agent_search_gateway.contracts.options import PreparedOptions, prepare_options
 from agent_search_gateway.contracts.results import (
     KeywordSearchHit,
+    OAResolution,
     PaperSearchHit,
     URLFetchCandidate,
 )
 from agent_search_gateway.providers.native.linkup.search import LinkupSearch
-
-CaseKey = tuple[str, str, str]
+from tests.support.endpoint_cases import CaseKey
 
 
 def linkup_search_options() -> PreparedOptions:
-    defaults = CASES["web", "linkup", "search"].required_defaults
+    defaults = CASES["linkup", "search", "web"].required_defaults
     return prepare_options(LinkupSearch.search_policy, defaults, {})
 
 
@@ -134,7 +135,7 @@ class Probe:
 class OperationCase:
     target: str
     fixture: str | bytes
-    result: list[KeywordSearchHit] | list[PaperSearchHit] | URLFetchCandidate
+    result: list[KeywordSearchHit] | list[PaperSearchHit] | URLFetchCandidate | OAResolution
     method: str
     path: str
     headers: dict[str, str]
@@ -145,7 +146,6 @@ class OperationCase:
     protected: dict[str, object]
     required_defaults: dict[str, object] = field(default_factory=dict)
     api_url: str = "https://api.example.test"
-    second_branch: "OperationCase | None" = None
 
     def response_bytes(self, directory: Path) -> bytes:
         if isinstance(self.fixture, bytes):
@@ -263,9 +263,9 @@ _BRANCH_HEADERS = {"Authorization": "Bearer PRIVATE_AUTH", "Content-Type": "appl
 _DECLARED_KEYS: set[CaseKey] = set()
 
 
-def _case_key(category: str, provider: str, operation: str) -> CaseKey:
+def _case_key(provider: str, endpoint: str, interface: NativeInterface) -> CaseKey:
     # A dict literal alone would silently discard an earlier fixture with the same key.
-    key = (category, provider, operation)
+    key = (provider, endpoint, interface)
     if key in _DECLARED_KEYS:
         raise AssertionError(f"Duplicate provider option case {key}")
     _DECLARED_KEYS.add(key)
@@ -284,10 +284,25 @@ _EPOCHAL_URL = "https://example.org/article"
 _FUTURE: dict[str, object] = {"future": {"choices": ["a", False]}}
 
 
+_CONTACT = {"email": "contact@example.test"}
+
 CASES: dict[CaseKey, OperationCase] = {
-    _case_key("academic", "alphaxiv", "search"): OperationCase(
+    _case_key("unpaywall", "doi", "resolve"): OperationCase(
+        target="10.1234/graph",
+        fixture=b'{"is_oa":false,"oa_status":"closed"}',
+        result=OAResolution(None, None, False, "closed"),
+        method="GET",
+        path="/10.1234%2Fgraph",
+        headers={},
+        baseline={**_CONTACT},
+        configured=Probe({"extra": 5}, {**_CONTACT, "extra": "5"}),
+        override=Probe({"extra": 3}, {**_CONTACT, "extra": "3"}),
+        synthetic=Probe({"future": "雪 +%&"}, {**_CONTACT, "future": "雪 +%&"}),
+        protected={"doi": "other"},
+    ),
+    _case_key("alphaxiv", "discover_papers", "academic"): OperationCase(
         target="graph",
-        fixture="lookup.json",
+        fixture="discovery.json",
         result=[
             PaperSearchHit(
                 "alphaxiv",
@@ -296,13 +311,6 @@ CASES: dict[CaseKey, OperationCase] = {
                 arxiv_id="2402.12345",
                 url="https://www.alphaxiv.org/abs/2402.12345",
                 published_date=date(2024, 2, 1),
-            ),
-            PaperSearchHit(
-                "alphaxiv",
-                "2401.12345",
-                "Example lookup",
-                arxiv_id="2401.12345",
-                url="https://www.alphaxiv.org/abs/2401.12345",
             ),
         ],
         method="POST",
@@ -319,7 +327,29 @@ CASES: dict[CaseKey, OperationCase] = {
         synthetic=Probe(_FUTURE, {**_DISCOVERY, **_FUTURE}),
         protected={"keywords": ["other"]},
     ),
-    _case_key("web", "alphaxiv", "fetch"): OperationCase(
+    _case_key("alphaxiv", "lookup_paper", "academic"): OperationCase(
+        target="graph",
+        fixture="lookup.json",
+        result=[
+            PaperSearchHit(
+                "alphaxiv",
+                "2401.12345",
+                "Example lookup",
+                arxiv_id="2401.12345",
+                url="https://www.alphaxiv.org/abs/2401.12345",
+            ),
+        ],
+        method="POST",
+        api_url=_ALPHA_ENDPOINT,
+        path="/mcp/v1",
+        headers=_BRANCH_HEADERS,
+        baseline={"query": "graph"},
+        configured=Probe({"difficulty": 5}, {}),
+        override=Probe({"prioritize": "recency"}, {}),
+        synthetic=Probe(_FUTURE, {}),
+        protected={"query": "other"},
+    ),
+    _case_key("alphaxiv", "get_paper_content", "fetch"): OperationCase(
         target=_PAPER_URL,
         fixture="content.json",
         result=URLFetchCandidate("Synthetic paper text.", "Synthetic paper text."),
@@ -333,7 +363,7 @@ CASES: dict[CaseKey, OperationCase] = {
         synthetic=Probe(_FUTURE, {}),
         protected={"fullText": True},
     ),
-    _case_key("web", "epochal", "search"): OperationCase(
+    _case_key("epochal", "search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -352,7 +382,7 @@ CASES: dict[CaseKey, OperationCase] = {
         synthetic=Probe(_FUTURE, {"query": "graph", **_FUTURE}),
         protected={"include_text": False},
     ),
-    _case_key("web", "epochal", "fetch"): OperationCase(
+    _case_key("epochal", "fetch", "fetch"): OperationCase(
         target=_EPOCHAL_URL,
         fixture="fetch.json",
         result=URLFetchCandidate(
@@ -367,7 +397,7 @@ CASES: dict[CaseKey, OperationCase] = {
         synthetic=Probe(_FUTURE, {"url": _EPOCHAL_URL, **_FUTURE}),
         protected={"url": _EPOCHAL_URL},
     ),
-    _case_key("web", "baiduqianfan", "search"): OperationCase(
+    _case_key("baiduqianfan", "web_search", "web"): OperationCase(
         target="graph",
         fixture="web_success.json",
         result=[KeywordSearchHit("https://example.test/web", "Web title", "Web snippet")],
@@ -392,30 +422,28 @@ CASES: dict[CaseKey, OperationCase] = {
             {**_BAIDU_WEB, "future": {"web": [1, False, None]}},
         ),
         protected={"messages": []},
-        second_branch=OperationCase(
-            target="graph",
-            fixture="agentic_success.json",
-            result=[
-                KeywordSearchHit(
-                    "https://example.test/agentic",
-                    "Agentic title",
-                    "Agentic snippet",
-                    raw_content="Original page text.",
-                )
-            ],
-            method="POST",
-            path="/v2/ai_search/agentic_search",
-            headers=_BRANCH_HEADERS,
-            baseline=_BAIDU_AGENTIC,
-            configured=Probe(
-                {"count": 4, "offset": 2}, {"query": "graph", "count": 4, "offset": 2}
-            ),
-            override=Probe({"count": 7}, {"query": "graph", "count": 7, "offset": 2}),
-            synthetic=Probe({"future": ["agentic"]}, {**_BAIDU_AGENTIC, "future": ["agentic"]}),
-            protected={"query": "graph"},
-        ),
     ),
-    _case_key("web", "zhihu", "search"): OperationCase(
+    _case_key("baiduqianfan", "agentic_search", "web"): OperationCase(
+        target="graph",
+        fixture="agentic_success.json",
+        result=[
+            KeywordSearchHit(
+                "https://example.test/agentic",
+                "Agentic title",
+                "Agentic snippet",
+                raw_content="Original page text.",
+            )
+        ],
+        method="POST",
+        path="/v2/ai_search/agentic_search",
+        headers=_BRANCH_HEADERS,
+        baseline=_BAIDU_AGENTIC,
+        configured=Probe({"count": 4, "offset": 2}, {"query": "graph", "count": 4, "offset": 2}),
+        override=Probe({"count": 7}, {"query": "graph", "count": 7, "offset": 2}),
+        synthetic=Probe({"future": ["agentic"]}, {**_BAIDU_AGENTIC, "future": ["agentic"]}),
+        protected={"query": "graph"},
+    ),
+    _case_key("zhihu", "zhihu_search", "web"): OperationCase(
         target="雪 +%&",
         fixture="zhihu_search.json",
         result=[
@@ -433,29 +461,27 @@ CASES: dict[CaseKey, OperationCase] = {
         override=Probe({"Count": 6}, {**_ZHIHU_QUERY, "Count": "6", "Offset": "2"}),
         synthetic=Probe({"future": "站 +%&"}, {**_ZHIHU_QUERY, "future": "站 +%&"}),
         protected={"Query": "other"},
-        second_branch=OperationCase(
-            target="雪 +%&",
-            fixture="global_search.json",
-            result=[
-                KeywordSearchHit(
-                    "https://example.org/global-result?utm_medium=openapi_platform&utm_source=fixture",
-                    "全网示例标题",
-                    "包含 <em>关键词</em> 的摘要",
-                )
-            ],
-            method="GET",
-            path="/api/v1/content/global_search",
-            headers=_BRANCH_HEADERS,
-            baseline=_ZHIHU_QUERY,
-            configured=Probe(
-                {"Count": 3, "Offset": 9}, {**_ZHIHU_QUERY, "Count": "3", "Offset": "9"}
-            ),
-            override=Probe({"Offset": 1}, {**_ZHIHU_QUERY, "Count": "3", "Offset": "1"}),
-            synthetic=Probe({"future": "网 +%&"}, {**_ZHIHU_QUERY, "future": "网 +%&"}),
-            protected={"Query": "other"},
-        ),
     ),
-    _case_key("web", "youcom", "search"): OperationCase(
+    _case_key("zhihu", "global_search", "web"): OperationCase(
+        target="雪 +%&",
+        fixture="global_search.json",
+        result=[
+            KeywordSearchHit(
+                "https://example.org/global-result?utm_medium=openapi_platform&utm_source=fixture",
+                "全网示例标题",
+                "包含 <em>关键词</em> 的摘要",
+            )
+        ],
+        method="GET",
+        path="/api/v1/content/global_search",
+        headers=_BRANCH_HEADERS,
+        baseline=_ZHIHU_QUERY,
+        configured=Probe({"Count": 3, "Offset": 9}, {**_ZHIHU_QUERY, "Count": "3", "Offset": "9"}),
+        override=Probe({"Offset": 1}, {**_ZHIHU_QUERY, "Count": "3", "Offset": "1"}),
+        synthetic=Probe({"future": "网 +%&"}, {**_ZHIHU_QUERY, "future": "网 +%&"}),
+        protected={"Query": "other"},
+    ),
+    _case_key("youcom", "search", "web"): OperationCase(
         target="graph",
         fixture="search_success.json",
         result=[
@@ -476,7 +502,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"queries": ["graph"]},
     ),
-    _case_key("web", "youcom", "fetch"): OperationCase(
+    _case_key("youcom", "contents", "fetch"): OperationCase(
         target="https://example.com/page",
         fixture="fetch_success.json",
         result=URLFetchCandidate("  # Page\n\nSelected body.\n", "  # Page\n\nSelected body.\n"),
@@ -494,7 +520,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"url": "https://example.com/page"},
     ),
-    _case_key("web", "brightdata", "search"): _proxy_json_case(
+    _case_key("brightdata", "request", "web"): _proxy_json_case(
         "/request",
         {
             "zone": "search-zone",
@@ -508,7 +534,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         result=[_PROXY_HIT],
     ),
-    _case_key("web", "brightdata", "fetch"): _proxy_json_case(
+    _case_key("brightdata", "request", "fetch"): _proxy_json_case(
         "/request",
         {"zone": "fetch-zone", "url": _PROXY_URL, "format": "raw", "data_format": "markdown"},
         {"data_format": "other"},
@@ -516,7 +542,7 @@ CASES: dict[CaseKey, OperationCase] = {
         fixture=_PROXY_TEXT.encode(),
         result=_PROXY_PAGE,
     ),
-    _case_key("web", "decodo", "search"): _proxy_json_case(
+    _case_key("decodo", "search", "web"): _proxy_json_case(
         "/v1/search",
         {"query": _PROXY_QUERY},
         {"query": "other"},
@@ -528,7 +554,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         result=[KeywordSearchHit("https://example.com/b", "B", "Snippet B"), _PROXY_HIT],
     ),
-    _case_key("web", "decodo", "fetch"): _proxy_json_case(
+    _case_key("decodo", "scrape", "fetch"): _proxy_json_case(
         "/v1/scrape",
         {"url": _PROXY_URL, "markdown": True},
         {"markdown": False},
@@ -538,7 +564,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         result=URLFetchCandidate("# Extracted body\n", "# Extracted body\n"),
     ),
-    _case_key("web", "scrape_do", "search"): _proxy_query_case(
+    _case_key("scrape_do", "google_search", "web"): _proxy_query_case(
         "/plugin/google/search",
         {"token": "PRIVATE_AUTH", "q": _PROXY_QUERY},
         {"q": "other"},
@@ -546,12 +572,12 @@ CASES: dict[CaseKey, OperationCase] = {
         fixture=_PROXY_ORGANIC,
         result=[_PROXY_HIT],
     ),
-    _case_key("web", "scrape_do", "fetch"): _proxy_query_case(
+    _case_key("scrape_do", "scrape", "fetch"): _proxy_query_case(
         "",
         {"token": "PRIVATE_AUTH", "url": _PROXY_URL, "output": "markdown"},
         {"output": "other"},
     ),
-    _case_key("web", "zenrows", "search"): _proxy_query_case(
+    _case_key("zenrows", "scrape", "web"): _proxy_query_case(
         "/v1/",
         {
             "apikey": "PRIVATE_AUTH",
@@ -566,12 +592,12 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         result=[KeywordSearchHit("https://example.com/asyncio", "Asyncio", "First result")],
     ),
-    _case_key("web", "zenrows", "fetch"): _proxy_query_case(
+    _case_key("zenrows", "scrape", "fetch"): _proxy_query_case(
         "/v1/",
         {"apikey": "PRIVATE_AUTH", "url": _PROXY_URL, "response_type": "markdown"},
         {"response_type": "other"},
     ),
-    _case_key("web", "scrapingdog", "search"): _proxy_query_case(
+    _case_key("scrapingdog", "google", "web"): _proxy_query_case(
         "/google",
         {"api_key": "PRIVATE_AUTH", "query": _PROXY_QUERY},
         {"query": "other"},
@@ -579,10 +605,10 @@ CASES: dict[CaseKey, OperationCase] = {
         fixture=_PROXY_ORGANIC,
         result=[_PROXY_HIT],
     ),
-    _case_key("web", "scrapingdog", "fetch"): _proxy_query_case(
+    _case_key("scrapingdog", "scrape", "fetch"): _proxy_query_case(
         "/scrape", {"api_key": "PRIVATE_AUTH", "url": _PROXY_URL}, {"url": "other"}
     ),
-    _case_key("web", "scraperapi", "search"): _proxy_query_case(
+    _case_key("scraperapi", "google_search", "web"): _proxy_query_case(
         "/structured/google/search",
         {"api_key": "PRIVATE_AUTH", "query": _PROXY_QUERY},
         {"query": "other"},
@@ -590,17 +616,17 @@ CASES: dict[CaseKey, OperationCase] = {
         fixture=_PROXY_ORGANIC,
         result=[_PROXY_HIT],
     ),
-    _case_key("web", "scraperapi", "fetch"): _proxy_query_case(
+    _case_key("scraperapi", "scrape", "fetch"): _proxy_query_case(
         "", {"api_key": "PRIVATE_AUTH", "url": _PROXY_URL}, {"url": "other"}
     ),
-    _case_key("web", "scrapingant", "fetch"): _proxy_query_case(
+    _case_key("scrapingant", "markdown", "fetch"): _proxy_query_case(
         "/v2/markdown",
         {"url": _PROXY_URL, "x-api-key": "PRIVATE_AUTH"},
         {"url": "other"},
         fixture=b'{"url":"https://example.test/page","markdown":"# page\\nbody"}',
         result=URLFetchCandidate("# page\nbody", "# page\nbody"),
     ),
-    _case_key("web", "keenable", "fetch"): OperationCase(
+    _case_key("keenable", "fetch", "fetch"): OperationCase(
         target=_KEENABLE_URL,
         fixture="fetch_success.json",
         result=URLFetchCandidate(
@@ -621,7 +647,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"url": "https://other.test/"},
     ),
-    _case_key("web", "keenable", "search"): OperationCase(
+    _case_key("keenable", "search", "web"): OperationCase(
         target="graph",
         fixture="search_success.json",
         result=[
@@ -646,7 +672,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"query": "other"},
     ),
-    _case_key("web", "tinyfish", "fetch"): OperationCase(
+    _case_key("tinyfish", "fetch", "fetch"): OperationCase(
         target="https://example.com/tiny",
         fixture="fetch.json",
         result=URLFetchCandidate("TinyFish fetched markdown", "TinyFish fetched markdown"),
@@ -668,7 +694,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"format": "html"},
     ),
-    _case_key("web", "tinyfish", "search"): OperationCase(
+    _case_key("tinyfish", "search", "web"): OperationCase(
         target="雪 +%&",
         fixture="search.json",
         result=[
@@ -689,7 +715,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"query": "other"},
     ),
-    _case_key("web", "serpapi", "search"): OperationCase(
+    _case_key("serpapi", "search", "web"): OperationCase(
         target="雪 +%&",
         fixture=(
             b'{"organic_results":[{"link":"https://example.com/a","title":"A",'
@@ -708,7 +734,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"api_key": "other"},
     ),
-    _case_key("web", "brave", "search"): OperationCase(
+    _case_key("brave", "web_search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[KeywordSearchHit("https://example.com/brave", "Brave result", "Brave snippet")],
@@ -727,7 +753,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"q": "graph"},
     ),
-    _case_key("web", "deepseek", "search"): OperationCase(
+    _case_key("deepseek", "search", "web"): OperationCase(
         target="graph",
         fixture=(
             b'{"results":[{"url":"https://example.org/article",'
@@ -752,7 +778,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"query": "graph"},
     ),
-    _case_key("web", "deepseek", "fetch"): OperationCase(
+    _case_key("deepseek", "fetch", "fetch"): OperationCase(
         target="https://example.org/article",
         fixture=b'{"content":"# Native Markdown"}',
         result=URLFetchCandidate("# Native Markdown", "# Native Markdown"),
@@ -774,7 +800,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"url": "https://example.org/article"},
     ),
-    _case_key("web", "apify", "search"): OperationCase(
+    _case_key("apify", "web_search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -799,7 +825,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"query": "graph"},
     ),
-    _case_key("web", "apify", "fetch"): OperationCase(
+    _case_key("apify", "web_fetch", "fetch"): OperationCase(
         target="https://origin.test/page",
         fixture="fetch.json",
         result=URLFetchCandidate("  # Article\n\n正文。\n", "  # Article\n\n正文。\n"),
@@ -835,7 +861,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"formats": ["markdown"]},
     ),
-    _case_key("web", "scrapegraphai", "search"): OperationCase(
+    _case_key("scrapegraphai", "search", "web"): OperationCase(
         target="graph",
         fixture=(
             b'{"id":"search-id","results":[{"url":"https://example.com/a",'
@@ -864,7 +890,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"query": "graph"},
     ),
-    _case_key("web", "scrapegraphai", "fetch"): OperationCase(
+    _case_key("scrapegraphai", "scrape", "fetch"): OperationCase(
         target="https://example.com/path",
         fixture=b'{"id":"scrape-id","results":{"markdown":{"data":["# page\\nbody"]}}}',
         result=URLFetchCandidate("# page\nbody", "# page\nbody"),
@@ -900,7 +926,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"formats": [{"type": "markdown"}]},
     ),
-    _case_key("web", "jina", "fetch"): OperationCase(
+    _case_key("jina", "reader", "fetch"): OperationCase(
         target="https://example.com/path",
         fixture=b'{"page": "unchanged"}\n',
         result=URLFetchCandidate('{"page": "unchanged"}\n', '{"page": "unchanged"}\n'),
@@ -923,7 +949,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"url": "https://example.com/path"},
     ),
-    _case_key("web", "exa", "search"): OperationCase(
+    _case_key("exa", "search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -953,7 +979,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"contents": {"highlights": True}},
     ),
-    _case_key("web", "exa", "fetch"): OperationCase(
+    _case_key("exa", "contents", "fetch"): OperationCase(
         target="https://example.com/exa",
         fixture="contents.json",
         result=URLFetchCandidate("Fetched Exa text", "Fetched Exa text"),
@@ -975,7 +1001,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"text": False},
     ),
-    _case_key("web", "linkup", "search"): OperationCase(
+    _case_key("linkup", "search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1000,7 +1026,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"outputType": "searchResults"},
     ),
-    _case_key("web", "linkup", "fetch"): OperationCase(
+    _case_key("linkup", "fetch", "fetch"): OperationCase(
         target="https://example.com/linkup",
         fixture="fetch.json",
         result=URLFetchCandidate("<article>Linkup raw</article>", "Linkup markdown"),
@@ -1039,7 +1065,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"includeRawContent": False},
     ),
-    _case_key("web", "anysearch", "search"): OperationCase(
+    _case_key("anysearch", "search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1067,7 +1093,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"format": "json"},
     ),
-    _case_key("web", "yuanbao", "search"): OperationCase(
+    _case_key("yuanbao", "search_pro", "web"): OperationCase(
         target="示例查询",
         fixture="search.json",
         result=[
@@ -1092,7 +1118,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"Query": "示例查询"},
     ),
-    _case_key("web", "doubao", "search"): OperationCase(
+    _case_key("doubao", "web_search", "web"): OperationCase(
         target="graph",
         fixture="search_success.json",
         result=[
@@ -1117,7 +1143,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"SearchType": "web"},
     ),
-    _case_key("web", "doubao", "fetch"): OperationCase(
+    _case_key("doubao", "fetch", "fetch"): OperationCase(
         target="https://example.com/article?q=synthetic",
         fixture="fetch_success.json",
         result=URLFetchCandidate(
@@ -1142,7 +1168,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"Url": "https://example.com/article?q=synthetic"},
     ),
-    _case_key("web", "langsearch", "search"): OperationCase(
+    _case_key("langsearch", "web_search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1167,7 +1193,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"query": "other"},
     ),
-    _case_key("web", "nimble", "search"): OperationCase(
+    _case_key("nimble", "search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1192,7 +1218,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"full_content": True},
     ),
-    _case_key("web", "nimble", "fetch"): OperationCase(
+    _case_key("nimble", "extract", "fetch"): OperationCase(
         target="https://example.test/guide",
         fixture="extract.json",
         result=URLFetchCandidate("# Guide\n\n  Example code.\n", "# Guide\n\n  Example code.\n"),
@@ -1224,7 +1250,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"formats": ["markdown"]},
     ),
-    _case_key("web", "context_dev", "search"): OperationCase(
+    _case_key("context_dev", "web_search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1249,7 +1275,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"query": "graph"},
     ),
-    _case_key("web", "context_dev", "fetch"): OperationCase(
+    _case_key("context_dev", "web_scrape", "fetch"): OperationCase(
         target="https://example.test/guide",
         fixture="scrape.json",
         result=URLFetchCandidate(
@@ -1287,7 +1313,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"formats": {"markdown": True}},
     ),
-    _case_key("web", "valyu", "search"): OperationCase(
+    _case_key("valyu", "search", "web"): OperationCase(
         target="graph",
         fixture="web_search.json",
         result=[
@@ -1315,7 +1341,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"search_type": "web"},
     ),
-    _case_key("web", "valyu", "fetch"): OperationCase(
+    _case_key("valyu", "contents", "fetch"): OperationCase(
         target="https://example.test/page",
         fixture="contents.json",
         result=URLFetchCandidate(
@@ -1342,7 +1368,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"async": False},
     ),
-    _case_key("academic", "semantic_scholar", "search"): OperationCase(
+    _case_key("semantic_scholar", "paper_search", "academic"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1390,7 +1416,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"fields": "title"},
     ),
-    _case_key("academic", "arxiv", "search"): OperationCase(
+    _case_key("arxiv", "query", "academic"): OperationCase(
         target="graph",
         fixture="search.xml",
         result=[
@@ -1445,7 +1471,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"search_query": "(ti:graph OR abs:graph)"},
     ),
-    _case_key("academic", "crossref", "search"): OperationCase(
+    _case_key("crossref", "works", "academic"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1494,7 +1520,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"mailto": "contact@example.test"},
     ),
-    _case_key("academic", "openalex", "search"): OperationCase(
+    _case_key("openalex", "works", "academic"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1541,7 +1567,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"search": "graph"},
     ),
-    _case_key("academic", "core", "search"): OperationCase(
+    _case_key("core", "search_works", "academic"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1588,7 +1614,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"q": "graph"},
     ),
-    _case_key("academic", "dblp", "search"): OperationCase(
+    _case_key("dblp", "search_publ", "academic"): OperationCase(
         target="graph",
         fixture="search.xml",
         result=[
@@ -1622,7 +1648,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"format": "xml"},
     ),
-    _case_key("academic", "valyu", "search"): OperationCase(
+    _case_key("valyu", "search", "academic"): OperationCase(
         target="graph",
         fixture="paper_search.json",
         result=[
@@ -1655,7 +1681,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"included_sources": ["academic"]},
     ),
-    _case_key("web", "tavily", "search"): OperationCase(
+    _case_key("tavily", "search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1681,7 +1707,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"queries": ["redirected"]},
     ),
-    _case_key("web", "tavily", "fetch"): OperationCase(
+    _case_key("tavily", "extract", "fetch"): OperationCase(
         target="https://example.com/a",
         fixture="extract.json",
         result=URLFetchCandidate("Extracted raw body"),
@@ -1707,7 +1733,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"url": "https://other.test/"},
     ),
-    _case_key("web", "firecrawl", "search"): OperationCase(
+    _case_key("firecrawl", "search", "web"): OperationCase(
         target="query",
         fixture="search.json",
         result=[
@@ -1735,7 +1761,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"sources": ["web"]},
     ),
-    _case_key("web", "firecrawl", "fetch"): OperationCase(
+    _case_key("firecrawl", "scrape", "fetch"): OperationCase(
         target="https://example.com/fire",
         fixture="scrape.json",
         result=URLFetchCandidate("<article>Fetched raw</article>", "Fetched markdown"),
@@ -1768,7 +1794,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"url": "https://example.com/fire"},
     ),
-    _case_key("web", "parallel", "search"): OperationCase(
+    _case_key("parallel", "search", "web"): OperationCase(
         target="retrieval",
         fixture="search.json",
         result=[
@@ -1831,7 +1857,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"search_queries": ["retrieval"]},
     ),
-    _case_key("web", "parallel", "fetch"): OperationCase(
+    _case_key("parallel", "extract", "fetch"): OperationCase(
         target="https://example.com/parallel",
         fixture="extract.json",
         result=URLFetchCandidate(
@@ -1880,7 +1906,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"advanced_settings": {"full_content": True}},
     ),
-    _case_key("web", "open_websearch", "search"): OperationCase(
+    _case_key("open_websearch", "search", "web"): OperationCase(
         target="query",
         fixture="search_success.json",
         result=[
@@ -1905,7 +1931,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"query": "query"},
     ),
-    _case_key("web", "open_websearch", "fetch"): OperationCase(
+    _case_key("open_websearch", "fetch_web", "fetch"): OperationCase(
         target="https://example.com/page",
         fixture="fetch_success.json",
         result=URLFetchCandidate(
@@ -1930,3 +1956,8 @@ CASES: dict[CaseKey, OperationCase] = {
         protected={"urls": ["https://example.com/other"]},
     ),
 }
+
+
+def operation_keys(provider: str, interface: str) -> tuple[CaseKey, ...]:
+    """All wire samples behind a pre-instance configuration section."""
+    return tuple(key for key in CASES if key[0] == provider and key[2] == interface)

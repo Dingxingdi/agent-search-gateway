@@ -31,8 +31,14 @@ from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search_request import parse_search_request
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.provider_default_cases import OPEN_WEBSEARCH_ENGINES, V9_FIELDS, V9Field
-from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
+from tests.support.provider_default_cases import (
+    OPEN_WEBSEARCH_ENGINES,
+    V9_FIELDS,
+    V9Field,
+    V9Key,
+    v9_cases,
+)
+from tests.support.provider_option_cases import OperationCase
 from tests.support.search_input_cases import FIXTURES, assert_request
 
 _INERT_STAGES = """
@@ -86,9 +92,9 @@ def _check_snapshot(options: PreparedOptions, *inputs: object) -> Iterator[None]
     assert options == before
 
 
-async def _send(runtime: Runtime, key: CaseKey, supplied: NativeOptions) -> object:
+async def _send(runtime: Runtime, key: V9Key, supplied: NativeOptions) -> object:
     family, name, operation = key
-    target = CASES[key].target
+    target = v9_cases(key)[0].target
     if operation == "fetch":
         [fetch] = runtime.web_fetch_providers
         assert isinstance(fetch, PooledWebProvider)
@@ -124,10 +130,11 @@ async def _send(runtime: Runtime, key: CaseKey, supplied: NativeOptions) -> obje
 
 @asynccontextmanager
 async def _runtime(
-    home: Path, key: CaseKey, pins: tuple[V9Field, ...]
+    home: Path, key: V9Key, pins: tuple[V9Field, ...]
 ) -> AsyncIterator[tuple[Runtime, list[httpx.Request]]]:
     family, name, operation = key
-    case = CASES[key]
+    branches = v9_cases(key)
+    case = branches[0]
     web = ProviderRegistry()
     academic = AcademicProviderRegistry()
     oa = build_default_oa_resolver_registry()
@@ -183,7 +190,6 @@ async def _runtime(
     assert next(iter(provider.interfaces.values())).extra_body == configured
 
     directory = FIXTURES / "academic" if family == "academic" and name != "valyu" else FIXTURES
-    branches = (case,) if case.second_branch is None else (case, case.second_branch)
     responses = {branch.path: branch.response_bytes(directory / name) for branch in branches}
     requests: list[httpx.Request] = []
 
@@ -213,16 +219,15 @@ async def _runtime(
 
 async def _exercise(
     home: Path,
-    key: CaseKey,
+    key: V9Key,
     pins: tuple[V9Field, ...],
     overrides: tuple[NativeOptions, ...],
 ) -> None:
-    case = CASES[key]
     configured = _fields(pins)
-    second = case.second_branch
-    branches = (case,) if second is None else (case, second)
-    result = case.result
-    if second is not None:
+    branches = v9_cases(key)
+    result = branches[0].result
+    if len(branches) == 2:
+        _, second = branches
         assert isinstance(result, list) and isinstance(second.result, list)
         result = [*result, *second.result]
     async with _runtime(home, key, pins) as (runtime, requests):
@@ -235,7 +240,7 @@ async def _exercise(
             assert len(by_path) == len(requests) == len(branches)
             for branch in branches:
                 explicit = {**configured, **snapshot}
-                if second is not None:
+                if len(branches) == 2:
                     name = branch.path.rsplit("/", 1)[1]
                     fields = explicit.get(name, {})
                     assert isinstance(fields, dict)
@@ -285,7 +290,8 @@ def test_provider_default_inventory() -> None:
     assert len(ordinary) == 20 and sum(ordinary.values()) == 31
     assert counts == ordinary | additional
     assert len(counts) == 24
-    assert counts.keys() <= CASES.keys()
+    for key in counts:
+        assert v9_cases(key)
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
@@ -294,7 +300,7 @@ async def test_zenrows_manual_options_and_conflicts(
     tmp_path: Path, operation: str, flag: str
 ) -> None:
     key = ("web", "zenrows", operation)
-    case = CASES[key]
+    case = v9_cases(key)[0]
     auto = next(row for row in V9_FIELDS if row.key == key)
     manual = V9Field(key, (flag,), False, True, "false")
     await _exercise(tmp_path / "manual", key, (), ({flag: True}, {flag: False}))
@@ -329,7 +335,7 @@ async def test_provider_default_path(tmp_path: Path, row: V9Field) -> None:
 
 
 @pytest.mark.parametrize("key", dict.fromkeys(row.key for row in V9_FIELDS), ids="-".join)
-async def test_complete_v9_request(tmp_path: Path, key: CaseKey) -> None:
+async def test_complete_v9_request(tmp_path: Path, key: V9Key) -> None:
     rows = tuple(row for row in V9_FIELDS if row.key == key)
     if key == OPEN_WEBSEARCH_ENGINES.key:
         rows = (OPEN_WEBSEARCH_ENGINES, *rows)
