@@ -13,9 +13,12 @@ from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.yuanbao import search_pro as yuanbao
+from agent_search_gateway.providers.native.yuanbao.search_pro import (
+    YuanbaoAdapter,
+    _response_diagnostics,
+)
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web import yuanbao
-from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter, _response_diagnostics
 from tests.support.http import RecordingJsonExecutor, json_response_context
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 
@@ -322,7 +325,7 @@ async def test_yuanbao_keeps_valid_pages_and_counts_rejections(
         if getattr(record, "gateway_event", None) == "provider_candidates_summary"
     ]
     assert len(summaries) == 1
-    assert summaries[0].name == "agent_search_gateway.providers.web.yuanbao"
+    assert summaries[0].name == "agent_search_gateway.providers.native.yuanbao.search_pro"
     assert vars(summaries[0])["gateway_fields"] == {
         "provider": "yuanbao",
         "stage": "search",

@@ -3,17 +3,18 @@
 import logging
 from collections.abc import Mapping
 
-from ...contracts.options import (
+from ....contracts.options import (
     OperationPolicy,
     PreparedOptions,
     compose_parameters,
     prepare_options,
 )
-from ...contracts.results import KeywordSearchHit
-from ...errors import ExecutionFailure
-from ...observability import SecretValue, log_event
-from ...observability.diagnostics import CandidateCounts, best_effort_diagnostics
-from ..native.web_common import (
+from ....contracts.results import KeywordSearchHit
+from ....errors import ExecutionFailure
+from ....observability import SecretValue, log_event
+from ....observability.diagnostics import CandidateCounts, best_effort_diagnostics
+from ...response import ResponseContext
+from ..web_common import (
     OUT_OF_BAND_ACTIONS,
     JsonRequester,
     candidate_rejection_reason,
@@ -26,7 +27,6 @@ from ..native.web_common import (
     require_object,
     selected_error_fields,
 )
-from ..response import ResponseContext
 
 
 def _is_success_code(code: object) -> bool:

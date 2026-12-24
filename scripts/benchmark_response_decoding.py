@@ -115,8 +115,8 @@ def operation(case: Workload, executor: HttpExecutor) -> Operation:
     from agent_search_gateway.observability import SecretValue
     from agent_search_gateway.providers.defaults import DeepSeekAdapter
     from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
+    from agent_search_gateway.providers.native.keenable.search import KeenableSearch
     from agent_search_gateway.providers.native.tavily.search import TavilySearch
-    from agent_search_gateway.providers.web.keenable import KeenableAdapter
     from agent_search_gateway.url_normalization import normalize_url
 
     if case.provider == "arxiv":
@@ -129,7 +129,7 @@ def operation(case: Workload, executor: HttpExecutor) -> Operation:
         )
         target = normalize_url(TARGET)
         return lambda: deepseek.fetch(target)
-    adapter = (KeenableAdapter if case.provider == "keenable" else TavilySearch)(
+    adapter = (KeenableSearch if case.provider == "keenable" else TavilySearch)(
         name=case.provider, api_url=ORIGIN, secret=secret, http_executor=executor
     )
     return lambda: adapter.search("graph")

@@ -17,8 +17,8 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.langsearch import web_search as langsearch
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web import langsearch
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import without_debug_body_previews
 from tests.support.web_diagnostics import assert_safe_response_diagnostic

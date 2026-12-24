@@ -13,8 +13,10 @@ from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
+from agent_search_gateway.providers.defaults import DoubaoAdapter
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
-from agent_search_gateway.providers.web.doubao import DoubaoAdapter
+from agent_search_gateway.providers.native.doubao.fetch import DoubaoFetch
+from agent_search_gateway.providers.native.doubao.web_search import DoubaoWebSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -120,7 +122,9 @@ async def test_absent_or_null_metadata_error_preserves_success(
 
 async def test_search_maps_web_results() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoWebSearch(
+        name="doubao", secret=SecretValue("synthetic-key"), http_executor=http
+    )
     hits = await adapter.search("合成查询")
     assert hits == [
         KeywordSearchHit("https://EXAMPLE.com/one#section", "First page", "First summary"),
@@ -132,7 +136,7 @@ async def test_search_maps_web_results() -> None:
 async def test_search_sends_minimal_custom_request() -> None:
     for root in ("https://example.com/api", "https://example.com/api/"):
         http = RecordingJsonExecutor([_fixture("search_success.json")])
-        adapter = DoubaoAdapter(
+        adapter = DoubaoWebSearch(
             name="doubao", api_url=root, secret=SecretValue("synthetic-key"), http_executor=http
         )
         await adapter.search("合成查询")
@@ -150,7 +154,9 @@ async def test_search_sends_minimal_custom_request() -> None:
 
 async def test_search_returns_empty_for_valid_empty_results() -> None:
     http = RecordingJsonExecutor([_fixture("search_empty.json")])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoWebSearch(
+        name="doubao", secret=SecretValue("synthetic-key"), http_executor=http
+    )
     assert await adapter.search("合成查询") == []
     assert len(http.requests) == 1
 
@@ -158,7 +164,9 @@ async def test_search_returns_empty_for_valid_empty_results() -> None:
 async def test_search_rejects_only_invalid_records(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     http = RecordingJsonExecutor([_fixture("search_partial.json")])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoWebSearch(
+        name="doubao", secret=SecretValue("synthetic-key"), http_executor=http
+    )
     assert await adapter.search("合成查询") == [
         KeywordSearchHit("https://example.com/good", "Good", "Summary")
     ]
@@ -200,7 +208,9 @@ async def test_search_rejects_only_invalid_records(caplog: pytest.LogCaptureFixt
 )
 async def test_search_fails_on_invalid_envelope(payload: object) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoWebSearch(
+        name="doubao", secret=SecretValue("synthetic-key"), http_executor=http
+    )
     with pytest.raises(ExecutionFailure):
         await adapter.search("合成查询")
 
@@ -219,7 +229,7 @@ async def test_search_retries_documented_business_codes(error: dict[str, object]
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
-        adapter = DoubaoAdapter(
+        adapter = DoubaoWebSearch(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
         hits = await adapter.search("合成查询")
@@ -260,7 +270,7 @@ async def test_search_does_not_retry_permanent_or_unknown_business_error(error: 
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
-        adapter = DoubaoAdapter(
+        adapter = DoubaoWebSearch(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -293,7 +303,7 @@ async def test_search_emits_safe_response_diagnostics(
         executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="doubao", logger=logger
         )
-        adapter = DoubaoAdapter(
+        adapter = DoubaoWebSearch(
             name="doubao", secret=SecretValue("PRIVATE_KEY"), http_executor=executor
         )
         if fixture_name == "search_success.json":
@@ -319,7 +329,9 @@ async def test_search_emits_safe_response_diagnostics(
 
 async def test_search_rejects_metadata_error_before_parsing_empty_results() -> None:
     http = RecordingJsonExecutor([_fixture("search_error.json")])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoWebSearch(
+        name="doubao", secret=SecretValue("synthetic-key"), http_executor=http
+    )
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.search("合成查询")
     assert "PRIVATE_" not in str(caught.value) + str(caught.value.diagnostics)
@@ -342,7 +354,9 @@ async def test_search_falls_back_only_for_absent_or_empty_summary(summary: objec
             }
         ]
     )
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoWebSearch(
+        name="doubao", secret=SecretValue("synthetic-key"), http_executor=http
+    )
     assert await adapter.search("合成查询") == [
         KeywordSearchHit("https://example.com/fallback", "", "Fallback")
     ]
@@ -353,7 +367,7 @@ async def test_fetch_maps_content_text() -> None:
     target = normalize_url("https://EXAMPLE.com/article?q=synthetic#section")
     for root in ("https://example.com/api", "https://example.com/api/"):
         http = RecordingJsonExecutor([_fixture("fetch_success.json")])
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", api_url=root, secret=SecretValue("synthetic-key"), http_executor=http
         )
         candidate = await adapter.fetch(target)
@@ -391,7 +405,7 @@ async def test_fetch_rejects_failed_origin_status(status_code: int) -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
         with pytest.raises(ExecutionFailure):
@@ -412,7 +426,7 @@ async def test_fetch_rejects_failed_origin_status(status_code: int) -> None:
 )
 async def test_fetch_rejects_invalid_status_code(data: dict[str, object]) -> None:
     http = RecordingJsonExecutor([{"Result": {"Data": data}}])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoFetch(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics["category"] == "invalid_envelope"
@@ -429,7 +443,7 @@ async def test_fetch_rejects_invalid_status_code(data: dict[str, object]) -> Non
 )
 async def test_fetch_rejects_empty_content(data: dict[str, object]) -> None:
     http = RecordingJsonExecutor([{"Result": {"Data": data}}])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoFetch(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics.get("semantic_result") == "empty"
@@ -440,7 +454,7 @@ async def test_fetch_rejects_invalid_content_type(content: object) -> None:
     http = RecordingJsonExecutor(
         [{"Result": {"Data": {"StatusCode": 200, "ContentText": content}}}]
     )
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoFetch(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics.get("category") == "invalid_envelope"
@@ -461,7 +475,7 @@ async def test_fetch_retries_documented_temporary_errors(error: dict[str, object
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
         candidate = await adapter.fetch(normalize_url("https://example.com/article"))
@@ -489,7 +503,7 @@ async def test_fetch_rejects_subscription_key_error_without_retry(error: dict[st
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -513,7 +527,7 @@ async def test_fetch_business_retries_share_http_attempt_budget() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="doubao")
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -524,7 +538,7 @@ async def test_fetch_business_retries_share_http_attempt_budget() -> None:
 
 async def test_fetch_rejects_metadata_error_before_parsing_content() -> None:
     http = RecordingJsonExecutor([_fixture("fetch_error.json")])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoFetch(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics.get("category") == "provider_response"
@@ -555,7 +569,7 @@ async def test_fetch_rejects_metadata_error_before_parsing_content() -> None:
 )
 async def test_fetch_rejects_invalid_envelope(payload: object) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = DoubaoFetch(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics.get("category") == "invalid_envelope"
@@ -574,7 +588,7 @@ async def test_fetch_response_diagnostics_match_parser(
 ) -> None:
     payload = _fixture(fixture_name)
     parser_http = RecordingJsonExecutor([payload])
-    parser_adapter = DoubaoAdapter(
+    parser_adapter = DoubaoFetch(
         name="doubao", secret=SecretValue("PRIVATE_KEY"), http_executor=parser_http
     )
     target = normalize_url("https://example.com/PRIVATE_URL")
@@ -592,7 +606,7 @@ async def test_fetch_response_diagnostics_match_parser(
         executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="doubao", logger=logger
         )
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", secret=SecretValue("PRIVATE_KEY"), http_executor=executor
         )
         if semantic == "success":
@@ -649,7 +663,7 @@ async def test_fetch_does_not_retry_unknown_business_errors(error: object) -> No
         executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="doubao", logger=logger
         )
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", secret=SecretValue("PRIVATE_KEY"), http_executor=executor
         )
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -682,7 +696,7 @@ async def test_fetch_invalid_json_uses_shared_decode_failure() -> None:
         executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="doubao", logger=logger
         )
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", secret=SecretValue("PRIVATE_KEY"), http_executor=executor
         )
         with pytest.raises(ProtocolFailure):
@@ -702,7 +716,7 @@ async def test_fetch_propagates_cancellation_without_retry() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="doubao")
-        adapter = DoubaoAdapter(
+        adapter = DoubaoFetch(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
         with pytest.raises(asyncio.CancelledError):

@@ -14,8 +14,10 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText
+from agent_search_gateway.providers.defaults import OpenWebSearchAdapter
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
-from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
+from agent_search_gateway.providers.native.open_websearch.fetch_web import OpenWebFetch
+from agent_search_gateway.providers.native.open_websearch.search import OpenWebSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.fakes import pooled_web
 from tests.support.http import RecordingJsonExecutor
@@ -28,9 +30,38 @@ def _fixture(name: str) -> object:
     return json.loads((_FIXTURES / name).read_text())
 
 
+async def test_fetch_web_binding_does_not_inherit_engine_options() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    catalog = builtin_definitions()
+    assert "open_websearch" in catalog
+    provider = catalog["open_websearch"]
+    assert provider.authentication == "none"
+    assert not provider.required_config_keys
+    search = provider.endpoints["search"].bindings["web"]
+    fetch = provider.endpoints["fetch_web"].bindings["fetch"]
+    assert search.policy is not None and fetch.policy is not None
+    http = RecordingJsonExecutor([_fixture("search_empty.json"), _fixture("fetch_success.json")])
+    base = "http://127.0.0.1:4567/local"
+    reader = fetch.factory(name=provider.name, api_url=base, http_executor=http)
+    finder = search.factory(name=provider.name, api_url=base, http_executor=http)
+    assert isinstance(finder, KeywordSearchProvider) and isinstance(reader, URLFetchProvider)
+    assert not http.requests
+    engines = prepare_options(search.policy, {"engines": ["bing"]}, {})
+    assert await finder.search("query", effective_options=engines) == []
+    target = normalize_url("https://example.com/page")
+    result = await reader.fetch(target, effective_options=prepare_options(fetch.policy, {}, {}))
+    assert result.raw_content == "  # Synthetic page\n\nNeutral content.\n"
+    assert [(r.method, r.url, r.headers, r.json_body) for r in http.requests] == [
+        ("POST", f"{base}/search", None, {"query": "query", "engines": ["bing"]}),
+        ("POST", f"{base}/fetch-web", None, {"url": str(target)}),
+    ]
+
+
 async def test_search_omits_engines_when_not_configured() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     await adapter.search("合成查询")
     assert len(http.requests) == 1
     request = http.requests[0]
@@ -45,12 +76,12 @@ async def test_search_omits_engines_when_not_configured() -> None:
 
 
 def _search_options(**fields: object) -> PreparedOptions:
-    return prepare_options(OpenWebSearchAdapter.search_policy, {}, fields)
+    return prepare_options(OpenWebSearch.search_policy, {}, fields)
 
 
 async def test_search_sends_engines_without_implicit_limit() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     options = _search_options(engines=["bing", "duckduckgo"])
     await adapter.search("query", effective_options=options)
     assert len(http.requests) == 1
@@ -65,22 +96,20 @@ async def test_search_sends_engines_without_implicit_limit() -> None:
 )
 def test_engines_rejects_invalid_override(engines: object) -> None:
     with pytest.raises(OptionError, match="engines"):
-        prepare_options(
-            OpenWebSearchAdapter.search_policy, {"engines": ["bing"]}, {"engines": engines}
-        )
+        prepare_options(OpenWebSearch.search_policy, {"engines": ["bing"]}, {"engines": engines})
 
 
 async def test_search_preserves_opaque_engine_names_order_and_duplicates() -> None:
     engines = ["custom_z", "custom_a", "custom_z", "all", " custom_b "]
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     await adapter.search("query", effective_options=_search_options(engines=engines))
     assert http.requests[0].json_body == {"query": "query", "engines": engines}
 
 
 async def test_search_sends_limit_alone_without_adding_engines() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     await adapter.search("query", effective_options=_search_options(limit=7))
     assert http.requests[0].json_body == {"query": "query", "limit": 7}
 
@@ -88,7 +117,7 @@ async def test_search_sends_limit_alone_without_adding_engines() -> None:
 async def test_engines_snapshot_ignores_later_input_mutation() -> None:
     engines = ["bing", "duckduckgo"]
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     options = _search_options(engines=engines)
     engines[0] = "changed"
     engines.append("extra")
@@ -101,7 +130,7 @@ async def test_engines_snapshot_ignores_later_input_mutation() -> None:
 
 async def test_search_builds_a_fresh_engines_list_each_time() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json"), _fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     options = _search_options(engines=["bing", "duckduckgo"])
     await adapter.search("first", effective_options=options)
     body = http.requests[0].json_body
@@ -119,7 +148,7 @@ async def test_search_builds_a_fresh_engines_list_each_time() -> None:
 
 async def test_search_maps_result_description() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     assert await adapter.search("query") == [
         KeywordSearchHit("https://EXAMPLE.com/one#section", "First page", "first"),
         KeywordSearchHit("https://example.com/two", "Second page", "second"),
@@ -129,7 +158,7 @@ async def test_search_maps_result_description() -> None:
 
 async def test_search_accepts_empty_results() -> None:
     http = RecordingJsonExecutor([_fixture("search_empty.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     assert await adapter.search("query") == []
 
 
@@ -138,7 +167,7 @@ async def test_search_preserves_valid_records_and_counts_rejections(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     http = RecordingJsonExecutor([_fixture("search_partial.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     assert await adapter.search("query") == [
         KeywordSearchHit("https://EXAMPLE.com/good#x", "Good", "kept")
     ]
@@ -177,7 +206,7 @@ async def test_search_preserves_valid_records_and_counts_rejections(
 )
 async def test_search_rejects_invalid_containers(payload: object) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.search("query")
     assert caught.value.diagnostics["category"] == "invalid_envelope"
@@ -185,7 +214,7 @@ async def test_search_rejects_invalid_containers(payload: object) -> None:
 
 async def test_search_rejects_malformed_fixture() -> None:
     http = RecordingJsonExecutor([_fixture("search_malformed.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure, match="data.results must be an array"):
         await adapter.search("query")
 
@@ -201,7 +230,7 @@ async def _search_response(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        adapter = OpenWebSearch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
@@ -317,7 +346,7 @@ async def test_search_rejects_error_status_even_with_results() -> None:
             }
         ]
     )
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure, match="provider reported failure") as caught:
         await adapter.search("PRIVATE_QUERY")
     assert caught.value.diagnostics["semantic_result"] == "error"
@@ -330,7 +359,7 @@ async def test_search_rejects_unknown_status(status: object) -> None:
     if status is not None:
         payload["status"] = status
     http = RecordingJsonExecutor([payload])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebSearch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.search("PRIVATE_QUERY")
     assert caught.value.diagnostics["category"] == "invalid_envelope"
@@ -374,7 +403,7 @@ async def test_search_does_not_retry_unknown_daemon_error(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        adapter = OpenWebSearch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
@@ -401,13 +430,13 @@ async def test_search_does_not_retry_unknown_daemon_error(
 def test_api_url_rejects_invalid_configuration(api_url: object) -> None:
     http = RecordingJsonExecutor([])
     with pytest.raises(TypeError, match="^api_url must be a non-empty string$"):
-        OpenWebSearchAdapter(name="open_websearch", api_url=cast(str, api_url), http_executor=http)
+        OpenWebSearch(name="open_websearch", api_url=cast(str, api_url), http_executor=http)
     assert http.requests == []
 
 
 async def test_search_uses_configured_base_url() -> None:
     http = RecordingJsonExecutor([_fixture("search_empty.json")])
-    adapter = OpenWebSearchAdapter(
+    adapter = OpenWebSearch(
         name="open_websearch", api_url=" https://daemon.example.test/base/ ", http_executor=http
     )
     await adapter.search("query")
@@ -439,7 +468,7 @@ async def test_search_failure_fixtures_use_executor(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        adapter = OpenWebSearch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
@@ -461,7 +490,7 @@ async def test_search_leaves_non_200_error_to_http_executor() -> None:
         return httpx.Response(200, json=_fixture("search_empty.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        adapter = OpenWebSearch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="open_websearch"
@@ -478,7 +507,7 @@ async def test_search_leaves_non_200_error_to_http_executor() -> None:
 
 async def test_fetch_maps_daemon_content() -> None:
     http = RecordingJsonExecutor([_fixture("fetch_success.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebFetch(name="open_websearch", http_executor=http)
     target = normalize_url("https://example.com/page?key=value#section")
     candidate = await adapter.fetch(target)
     content = "  # Synthetic page\n\nNeutral content.\n"
@@ -548,7 +577,7 @@ async def test_private_parser_drops_even_known_reflected_codes(
 )
 async def test_fetch_rejects_empty_content(data: dict[str, object]) -> None:
     http = RecordingJsonExecutor([{"status": "ok", "data": data}])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebFetch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/page"))
     assert caught.value.diagnostics["semantic_result"] == "empty"
@@ -557,7 +586,7 @@ async def test_fetch_rejects_empty_content(data: dict[str, object]) -> None:
 @pytest.mark.parametrize("content", [1, True, [], {}])
 async def test_fetch_rejects_non_string_content(content: object) -> None:
     http = RecordingJsonExecutor([{"status": "ok", "data": {"content": content}}])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebFetch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/page"))
     assert caught.value.diagnostics["category"] == "invalid_envelope"
@@ -578,7 +607,7 @@ async def test_fetch_rejects_non_string_content(content: object) -> None:
 )
 async def test_fetch_rejects_invalid_envelopes(payload: object) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebFetch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/page"))
     assert caught.value.diagnostics["category"] == "invalid_envelope"
@@ -617,7 +646,7 @@ async def test_fetch_browser_unavailable_is_terminal_and_redacts_details(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        adapter = OpenWebFetch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
@@ -651,7 +680,7 @@ async def test_fetch_reports_response_diagnostics(
         return httpx.Response(200, json=_fixture(fixture))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        adapter = OpenWebFetch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
@@ -710,7 +739,7 @@ async def test_fetch_cancellation_propagates() -> None:
         raise cancelled
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        adapter = OpenWebFetch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="open_websearch"
@@ -732,7 +761,7 @@ async def test_fetch_cancellation_propagates() -> None:
 
 async def test_fetch_rejects_error_status_even_with_content() -> None:
     http = RecordingJsonExecutor([_fixture("fetch_error.json")])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
+    adapter = OpenWebFetch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/page"))
     assert caught.value.diagnostics["semantic_result"] == "error"
@@ -749,7 +778,7 @@ async def test_fetch_leaves_non_200_error_to_http_executor() -> None:
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        adapter = OpenWebFetch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="open_websearch"

@@ -21,7 +21,12 @@ from agent_search_gateway.providers.catalog import (
 from agent_search_gateway.providers.defaults import (
     ApifyAdapter,
     BrightDataAdapter,
+    ContextDevAdapter,
     DecodoAdapter,
+    DoubaoAdapter,
+    KeenableAdapter,
+    NimbleAdapter,
+    OpenWebSearchAdapter,
     ScrapeDoAdapter,
     ScrapeGraphAIAdapter,
     ScraperAPIAdapter,
@@ -32,17 +37,12 @@ from agent_search_gateway.providers.defaults import (
     build_default_registry,
 )
 from agent_search_gateway.providers.native.jina.reader import JinaReaderAdapter
+from agent_search_gateway.providers.native.langsearch.web_search import LangSearchAdapter
 from agent_search_gateway.providers.native.scrapingant.markdown import ScrapingAntAdapter
 from agent_search_gateway.providers.native.serpapi.search import SerpApiAdapter
+from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
 from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
 from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
-from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
-from agent_search_gateway.providers.web.doubao import DoubaoAdapter
-from agent_search_gateway.providers.web.keenable import KeenableAdapter
-from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
-from agent_search_gateway.providers.web.nimble import NimbleAdapter
-from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
-from agent_search_gateway.providers.web.yuanbao import YuanbaoAdapter
 from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
 from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
 
@@ -919,9 +919,24 @@ async def test_fetch_bindings_send_one_request_to_the_selected_endpoint(
 
 @pytest.mark.parametrize(
     "name",
-    ["scrape_do", "scraperapi", "scrapingant", "scrapingdog", "scrapegraphai", "serpapi", "jina"],
+    [
+        "scrape_do",
+        "scraperapi",
+        "scrapingant",
+        "scrapingdog",
+        "scrapegraphai",
+        "serpapi",
+        "jina",
+        "context_dev",
+        "doubao",
+        "keenable",
+        "langsearch",
+        "nimble",
+        "open_websearch",
+        "yuanbao",
+    ],
 )
-async def test_proxy_endpoint_bindings(name: str) -> None:
+async def test_web_endpoint_requests_match_fixtures(name: str) -> None:
     import httpx
 
     from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
@@ -940,9 +955,12 @@ async def test_proxy_endpoint_bindings(name: str) -> None:
     catalog = builtin_definitions()
     assert name in catalog
     provider = catalog[name]
-    assert provider.authentication == ("none" if name == "jina" else "required")
+    anonymous = name in {"jina", "open_websearch"}
+    optional_url = name in {"doubao", "keenable", "open_websearch", "yuanbao"}
+    assert provider.authentication == ("none" if anonymous else "required")
     assert provider.contact == "none"
-    assert provider.allowed_config_keys == provider.required_config_keys == {"api_url"}
+    assert provider.allowed_config_keys == {"api_url"}
+    assert provider.required_config_keys == (set() if optional_url else {"api_url"})
     assert provider.credential_option_keys == {"api_url"}
     assert {
         operation: (endpoint.default_interface, tuple(endpoint.bindings))
@@ -962,7 +980,7 @@ async def test_proxy_endpoint_bindings(name: str) -> None:
             200, case.response_bytes(FIXTURES / name)
         )
         async with httpx.AsyncClient(transport=transport) as client:
-            credentials = {} if name == "jina" else {"secret": SecretValue("PRIVATE_AUTH")}
+            credentials = {} if anonymous else {"secret": SecretValue("PRIVATE_AUTH")}
             member = binding.factory(
                 name=name,
                 api_url=case.api_url,

@@ -711,7 +711,8 @@ def test_standard_callbacks_do_not_parse_the_wire_body() -> None:
     # nested Yuanbao pages, model output, preview scanning and event observers
     # operate on other representations outside these functions.
     root = Path(__file__).parents[2] / "src" / "agent_search_gateway" / "providers"
-    for group in ("web", "native", "llm"):
+    # The remaining legacy web wrappers only dispatch to native callbacks.
+    for group in ("native", "llm"):
         checked = 0
         for path in (root / group).rglob("*.py"):
             module = ast.parse(path.read_text(encoding="utf-8"))

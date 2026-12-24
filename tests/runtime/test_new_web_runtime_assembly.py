@@ -18,19 +18,19 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.providers.defaults import (
     ApifyAdapter,
+    ContextDevAdapter,
     DeepSeekAdapter,
+    DoubaoAdapter,
+    KeenableAdapter,
+    NimbleAdapter,
+    OpenWebSearchAdapter,
     ValyuAdapter,
     YouComAdapter,
     build_default_registry,
 )
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.langsearch.web_search import LangSearchAdapter
 from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
-from agent_search_gateway.providers.web.doubao import DoubaoAdapter
-from agent_search_gateway.providers.web.keenable import KeenableAdapter
-from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
-from agent_search_gateway.providers.web.nimble import NimbleAdapter
-from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url

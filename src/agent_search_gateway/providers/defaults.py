@@ -11,10 +11,14 @@ from .native.apify.web_fetch import ApifyWebFetch
 from .native.apify.web_search import ApifyWebSearch
 from .native.brave.web_search import BraveWebSearch
 from .native.brightdata.request import BrightDataFetch, BrightDataSearch
+from .native.context_dev.web_scrape import ContextDevWebScrape
+from .native.context_dev.web_search import ContextDevWebSearch
 from .native.decodo.scrape import DecodoScrape
 from .native.decodo.search import DecodoSearch
 from .native.deepseek.fetch import DeepSeekFetch
 from .native.deepseek.search import DeepSeekSearch
+from .native.doubao.fetch import DoubaoFetch
+from .native.doubao.web_search import DoubaoWebSearch
 from .native.epochal.fetch import EpochalFetch
 from .native.epochal.search import EpochalSearch
 from .native.exa.contents import ExaContents
@@ -22,9 +26,16 @@ from .native.exa.search import ExaSearch
 from .native.firecrawl.scrape import FirecrawlScrape
 from .native.firecrawl.search import FirecrawlSearch
 from .native.jina.reader import JinaReaderAdapter
+from .native.keenable.fetch import KeenableFetch
+from .native.keenable.search import KeenableSearch
+from .native.langsearch.web_search import LangSearchAdapter
 from .native.linkup.fetch import LinkupFetch
 from .native.linkup.search import LinkupSearch
 from .native.linkup.search import bind_search as bind_linkup
+from .native.nimble.extract import NimbleExtract
+from .native.nimble.search import NimbleSearch
+from .native.open_websearch.fetch_web import OpenWebFetch
+from .native.open_websearch.search import OpenWebSearch
 from .native.parallel.extract import ParallelExtract
 from .native.parallel.search import ParallelSearch
 from .native.parallel.search import bind_search as bind_parallel
@@ -47,17 +58,31 @@ from .native.valyu.contents import ValyuContents
 from .native.valyu.search import ValyuSearch
 from .native.youcom.contents import YouComContents
 from .native.youcom.search import YouComSearch
+from .native.yuanbao.search_pro import YuanbaoAdapter
 from .native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from .registry import ProviderRegistry, WebProviderRegistration
 from .web.baiduqianfan import BaiduQianfanAdapter
-from .web.context_dev import ContextDevAdapter
-from .web.doubao import DoubaoAdapter
-from .web.keenable import KeenableAdapter
-from .web.langsearch import LangSearchAdapter
-from .web.nimble import NimbleAdapter
-from .web.open_websearch import OpenWebSearchAdapter
-from .web.yuanbao import YuanbaoAdapter
 from .web.zhihu import ZhihuAdapter
+
+
+class ContextDevAdapter(ContextDevWebSearch, ContextDevWebScrape):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class DoubaoAdapter(DoubaoWebSearch, DoubaoFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class KeenableAdapter(KeenableSearch, KeenableFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class NimbleAdapter(NimbleSearch, NimbleExtract):
+    """Combined factory for the legacy web registry until the instance cutover."""
+
+
+class OpenWebSearchAdapter(OpenWebSearch, OpenWebFetch):
+    """Combined factory for the legacy web registry until the instance cutover."""
 
 
 class ScrapeDoAdapter(ScrapeDoGoogleSearch, ScrapeDoScrape):

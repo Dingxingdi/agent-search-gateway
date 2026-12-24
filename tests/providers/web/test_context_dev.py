@@ -15,9 +15,9 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.context_dev import web_scrape, web_search
 from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web import context_dev
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import without_debug_body_previews
@@ -28,10 +28,18 @@ _SCRAPE_FIXTURE = _FIXTURE.with_name("scrape.json")
 _TARGET = normalize_url("https://example.test/guide")
 
 
-def _adapter(
+def _search_adapter(
     executor: JsonRequester, base: str = "https://api.test"
-) -> context_dev.ContextDevAdapter:
-    return context_dev.ContextDevAdapter(
+) -> web_search.ContextDevWebSearch:
+    return web_search.ContextDevWebSearch(
+        name="context_dev", api_url=base, secret=SecretValue("PRIVATE_AUTH"), http_executor=executor
+    )
+
+
+def _fetch_adapter(
+    executor: JsonRequester, base: str = "https://api.test"
+) -> web_scrape.ContextDevWebScrape:
+    return web_scrape.ContextDevWebScrape(
         name="context_dev", api_url=base, secret=SecretValue("PRIVATE_AUTH"), http_executor=executor
     )
 
@@ -41,7 +49,7 @@ def _adapter(
 )
 async def test_context_dev_search_posts_metadata_only_request(base: str) -> None:
     executor = RecordingJsonExecutor([json.loads(_FIXTURE.read_text(encoding="utf-8"))])
-    adapter = _adapter(executor, base)
+    adapter = _search_adapter(executor, base)
     query = "  雪 • café?!  "
     hits = await adapter.search(query)
 
@@ -67,7 +75,7 @@ async def test_context_dev_search_posts_metadata_only_request(base: str) -> None
 async def test_context_dev_search_rejects_out_of_range_query_before_http(query: str) -> None:
     executor = RecordingJsonExecutor([{"results": []}])
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).search(query)
+        await _search_adapter(executor).search(query)
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     assert executor.requests == []
 
@@ -76,7 +84,7 @@ async def test_context_dev_search_rejects_out_of_range_query_before_http(query: 
 async def test_context_dev_search_passes_boundary_query_unchanged(size: int) -> None:
     executor = RecordingJsonExecutor([{"results": []}])
     query = "雪" * size
-    assert await _adapter(executor).search(query) == []
+    assert await _search_adapter(executor).search(query) == []
     [request] = executor.requests
     assert request.json_body == {"query": query}
 
@@ -84,7 +92,7 @@ async def test_context_dev_search_passes_boundary_query_unchanged(size: int) -> 
 @pytest.mark.parametrize("payload", [[], {}, {"results": None}, {"results": {}}])
 async def test_context_dev_search_requires_results_array(payload: object) -> None:
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).search("q")
+        await _search_adapter(RecordingJsonExecutor([payload])).search("q")
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
 
 
@@ -121,7 +129,7 @@ async def test_context_dev_search_preserves_partial_hits_and_counts(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     payload = {"partial": True, "results": items}
-    assert await _adapter(RecordingJsonExecutor([payload])).search("q") == hits
+    assert await _search_adapter(RecordingJsonExecutor([payload])).search("q") == hits
     summaries = [
         vars(record)["gateway_fields"]
         for record in caplog.records
@@ -157,7 +165,7 @@ async def test_context_dev_search_rejects_explicit_business_error(
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         with pytest.raises(ExecutionFailure) as caught:
-            await _adapter(executor).search("PRIVATE_QUERY")
+            await _search_adapter(executor).search("PRIVATE_QUERY")
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     code = caught.value.diagnostics["upstream_code"]
     assert isinstance(code, DiagnosticText)
@@ -199,10 +207,10 @@ async def test_context_dev_search_classifies_http_response(
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         if code is None:
-            assert await _adapter(executor).search("q") == []
+            assert await _search_adapter(executor).search("q") == []
         else:
             with pytest.raises(ExecutionFailure) as caught:
-                await _adapter(executor).search("q")
+                await _search_adapter(executor).search("q")
             assert caught.value.code == code
     diagnostic, _ = assert_safe_response_diagnostic(caplog, semantic)
     assert diagnostic["http_status"] == status
@@ -222,12 +230,12 @@ async def test_context_dev_search_diagnostic_exception_preserves_success(
     def unavailable(response: ResponseContext[object]) -> dict[str, object]:
         raise ValueError("diagnostics unavailable")
 
-    monkeypatch.setattr(context_dev, "_search_response_diagnostics", unavailable)
+    monkeypatch.setattr(web_search, "_search_response_diagnostics", unavailable)
     url = "https://example.test/"
     response = httpx.Response(200, json={"results": [{"url": url}]})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
-        assert await _adapter(executor).search("q") == [KeywordSearchHit(url, "", "")]
+        assert await _search_adapter(executor).search("q") == [KeywordSearchHit(url, "", "")]
 
 
 async def test_context_dev_search_diagnostic_exception_preserves_business_failure(
@@ -236,18 +244,18 @@ async def test_context_dev_search_diagnostic_exception_preserves_business_failur
     def unavailable(root: object) -> dict[str, object]:
         raise ValueError("diagnostics unavailable")
 
-    monkeypatch.setattr(context_dev, "_error_fields", unavailable)
+    monkeypatch.setattr(web_search, "_error_fields", unavailable)
     response = httpx.Response(200, json={"error_code": "INVALID_INPUT", "message": "wrong input"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         with pytest.raises(ExecutionFailure) as caught:
-            await _adapter(executor).search("q")
+            await _search_adapter(executor).search("q")
     assert caught.value.message == "context_dev/search: provider reported failure"
 
 
 async def test_context_dev_fetch_requires_markdown_success() -> None:
     executor = RecordingJsonExecutor([json.loads(_SCRAPE_FIXTURE.read_text(encoding="utf-8"))])
-    candidate = await _adapter(executor, "https://api.test/prefix/").fetch(_TARGET)
+    candidate = await _fetch_adapter(executor, "https://api.test/prefix/").fetch(_TARGET)
     [request] = executor.requests
     assert (request.method, request.url, request.stage) == (
         "POST",
@@ -273,7 +281,9 @@ async def test_context_dev_fetch_requires_markdown_success() -> None:
 )
 async def test_context_dev_fetch_accepts_equivalent_root_paths(requested: str, echoed: str) -> None:
     payload = {"url": echoed, "markdown": {"success": True, "data": "Guide"}}
-    candidate = await _adapter(RecordingJsonExecutor([payload])).fetch(normalize_url(requested))
+    candidate = await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(
+        normalize_url(requested)
+    )
     assert candidate == URLFetchCandidate("Guide", "Guide")
 
 
@@ -291,7 +301,7 @@ async def test_context_dev_fetch_preserves_other_root_url_components(echoed: str
     target = normalize_url("https://example.test?q=1#top")
     payload = {"url": echoed, "markdown": {"success": True, "data": "Unrelated body"}}
     with pytest.raises(ExecutionFailure):
-        await _adapter(RecordingJsonExecutor([payload])).fetch(target)
+        await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(target)
 
 
 @pytest.mark.parametrize(
@@ -316,7 +326,7 @@ async def test_context_dev_fetch_requires_boolean_markdown_success(
     }
     executor = RecordingJsonExecutor([payload])
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(_TARGET)
+        await _fetch_adapter(executor).fetch(_TARGET)
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     assert len(executor.requests) == 1
 
@@ -336,7 +346,7 @@ async def test_context_dev_fetch_requires_boolean_markdown_success(
 async def test_context_dev_fetch_checks_final_url(identity: dict[str, object]) -> None:
     payload = {**identity, "markdown": {"success": True, "data": "unrelated body"}}
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
+        await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
 
 
@@ -359,7 +369,7 @@ async def test_context_dev_fetch_checks_final_url(identity: dict[str, object]) -
 )
 async def test_context_dev_fetch_classifies_invalid_envelopes(payload: object) -> None:
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
+        await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
     assert caught.value.diagnostics == {"category": "invalid_envelope", "semantic_result": "error"}
 
 
@@ -383,7 +393,7 @@ async def test_context_dev_fetch_classifies_only_documented_business_errors(
         }
     )
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
+        await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
     fields = caught.value.diagnostics
     assert fields["category"] == "provider_response"
     assert fields["semantic_result"] == "error"
@@ -434,11 +444,11 @@ async def test_context_dev_fetch_classifies_http_response(
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         if code is None:
             assert (
-                await _adapter(executor).fetch(_TARGET)
+                await _fetch_adapter(executor).fetch(_TARGET)
             ).content == "# Guide\n\n  Context example.\n"
         else:
             with pytest.raises(ExecutionFailure) as caught:
-                await _adapter(executor).fetch(_TARGET)
+                await _fetch_adapter(executor).fetch(_TARGET)
             assert caught.value.code == code
     fields, _ = assert_safe_response_diagnostic(caplog, semantic)
     assert fields["http_status"] == status
@@ -459,7 +469,7 @@ async def test_context_dev_fetch_accepts_markdown_when_another_format_fails() ->
         "markdown": {"success": True, "data": "verified body"},
         "html": {"success": False, "error_code": "FAILED", "message": "HTML unavailable"},
     }
-    candidate = await _adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
+    candidate = await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
     assert candidate == URLFetchCandidate("verified body", "verified body")
 
 
@@ -473,22 +483,22 @@ async def test_context_dev_fetch_diagnostic_exception_preserves_outcome(
     payload = json.loads(_SCRAPE_FIXTURE.read_text(encoding="utf-8"))
     if invalid:
         payload["markdown"] = {"success": False, "message": "target blocked"}
-        monkeypatch.setattr(context_dev, "_error_fields", unavailable)
+        monkeypatch.setattr(web_scrape, "_error_fields", unavailable)
     else:
-        monkeypatch.setattr(context_dev, "fetch_response_diagnostics", unavailable)
+        monkeypatch.setattr(web_scrape, "fetch_response_diagnostics", unavailable)
     response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")
         if invalid:
             with pytest.raises(ExecutionFailure) as caught:
-                await _adapter(executor).fetch(_TARGET)
+                await _fetch_adapter(executor).fetch(_TARGET)
             assert (
                 caught.value.message
                 == "context_dev/fetch: provider reported unsuccessful Markdown scrape"
             )
         else:
             assert (
-                await _adapter(executor).fetch(_TARGET)
+                await _fetch_adapter(executor).fetch(_TARGET)
             ).content == "# Guide\n\n  Context example.\n"
 
 
@@ -502,7 +512,7 @@ async def test_context_dev_fetch_leaves_retry_to_http_executor() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(unavailable)) as client:
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="context_dev")
         with pytest.raises(ExecutionFailure) as caught:
-            await _adapter(executor).fetch(_TARGET)
+            await _fetch_adapter(executor).fetch(_TARGET)
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     assert [(request.method, request.url.path) for request in requests] == [
         ("POST", "/v1/web/scrape"),

@@ -819,7 +819,7 @@ def _bind_quota(
         ref = quotas.match(("key", credential.api_key.reveal()), policy, path)
     elif name == "open_websearch":
         # The adapter imports HTTP runtime code that depends on configuration.
-        from .providers.web.open_websearch import DEFAULT_API_URL
+        from .providers.native.open_websearch.common import DEFAULT_API_URL
 
         url = cast(str, credential.options.get("api_url", DEFAULT_API_URL))
         base = instance_base(url)
