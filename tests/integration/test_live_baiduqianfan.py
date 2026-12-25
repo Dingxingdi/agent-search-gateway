@@ -115,7 +115,8 @@ async def _run(
             async def run_stage(stage: str) -> None:
                 adapters, options = direct_adapters(configs[stage], client, rate_gate=gate)
                 adapter = adapters.require_web((stage, "web"))
-                assert isinstance(adapter, QianfanClient) and adapter.operation == stage
+                if not isinstance(adapter, QianfanClient) or adapter.operation != stage:
+                    raise TypeError("Expected the matching Baidu search adapter")
                 try:
                     await adapter.search("Python 官方文档", effective_options=options)
                 except Exception as exc:

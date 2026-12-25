@@ -322,7 +322,8 @@ async def _run_youcom_mcp(query: str, transport: httpx.AsyncBaseTransport | None
         ) as client:
             adapters, options = direct_adapters(search, client)
             searcher = adapters.require_web(("search", "web"))
-            assert isinstance(searcher, KeywordSearchProvider)
+            if not isinstance(searcher, KeywordSearchProvider):
+                raise TypeError("Expected a search adapter")
             hits = await searcher.search(query, effective_options=options)
             if hits:
                 target = normalize_url(hits[0].url)
@@ -338,7 +339,8 @@ async def _run_youcom_mcp(query: str, transport: httpx.AsyncBaseTransport | None
                 )
                 adapters, options = direct_adapters(extract, client)
                 fetcher = adapters.require_web(("contents", "fetch"))
-                assert isinstance(fetcher, URLFetchProvider)
+                if not isinstance(fetcher, URLFetchProvider):
+                    raise TypeError("Expected a fetch adapter")
                 candidate = await fetcher.fetch(target, effective_options=options)
                 size = len(candidate.raw_content)
                 if candidate.raw_content.strip() and candidate.raw_content == candidate.content:
