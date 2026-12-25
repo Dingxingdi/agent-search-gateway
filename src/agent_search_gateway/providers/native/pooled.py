@@ -28,7 +28,6 @@ from ...contracts.options import (
 from ...contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit, URLFetchCandidate
 from ...credentials.pool import CredentialPool, CredentialReservation
 from ...credentials.rate_limit import SelectionBudget
-from ...models import SearchEntry
 from ...observability.context import instance_context
 from ...observability.logging import log_event, seconds_to_ms
 from ...url_normalization import NormalizedURL
@@ -44,8 +43,8 @@ class _PooledProvider(ABC):
         self,
         pool: CredentialPool[NativeAdapters],
         *,
-        key: InstanceKey | None = None,
-        adapter_key: AdapterKey | None = None,
+        key: InstanceKey,
+        adapter_key: AdapterKey,
         policies: Mapping[str, OperationPolicy] | None = None,
         extra_body: Mapping[str, NativeOptions] | None = None,
         transport_kinds: tuple[str, ...] = (),
@@ -61,17 +60,6 @@ class _PooledProvider(ABC):
         self._transport_kinds = transport_kinds
         self._bind_search = bind_search
         self._supports_url = supports_url
-
-    def prepare_search(self, inputs: SearchInputs, entry: SearchEntry) -> BoundSearch | None:
-        """Validate static settings even when the selected input will be ineligible."""
-        if entry.model is not None:
-            raise OptionError("Unsupported search entry field")
-        return self.bind_search(inputs, entry.extra_body)
-
-    def bind_search(
-        self, inputs: SearchInputs, override: NativeOptions | None
-    ) -> BoundSearch | None:
-        return self.bind_prepared_search(inputs, self.prepare_search_options(override))
 
     def prepare_search_options(self, override: NativeOptions | None) -> PreparedOptions | None:
         """Validate every member's static constraints before any input binding."""
@@ -267,8 +255,8 @@ class PooledOAResolver:
         self,
         pool: CredentialPool[NativeAdapters],
         *,
-        key: InstanceKey | None = None,
-        adapter_key: AdapterKey | None = None,
+        key: InstanceKey,
+        adapter_key: AdapterKey,
         effective_options: PreparedOptions | None = None,
     ) -> None:
         self.name = pool.name

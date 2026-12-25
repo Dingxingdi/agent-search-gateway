@@ -11,8 +11,8 @@ from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.yuanbao import search_pro as yuanbao
 from agent_search_gateway.providers.native.yuanbao.search_pro import (
     YuanbaoAdapter,
@@ -39,7 +39,7 @@ async def test_yuanbao_search_uses_service_key_and_maps_pages() -> None:
         return httpx.Response(200, json=json.loads(_FIXTURE.read_text(encoding="utf-8")))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        registration = build_default_registry().require("yuanbao")
+        registration = builtin_definitions()["yuanbao"].endpoints["search_pro"].bindings["web"]
         adapter = registration.factory(
             name="yuanbao",
             secret=SecretValue("service-key"),

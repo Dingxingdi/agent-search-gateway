@@ -1,10 +1,6 @@
-"""Validate Agent arguments and bind search overrides."""
+"""Validate the configured Agent command and model argument."""
 
 import re
-
-from ...contracts.execution import AgentInvocation
-from ...contracts.options import OptionError
-from ...models import SearchEntry
 
 _INVALID_ARGV = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
@@ -27,19 +23,4 @@ def is_safe_agent_model(model: str) -> bool:
         bool(model.strip())
         and not model.lstrip().startswith("-")
         and not _INVALID_ARGV.search(model)
-    )
-
-
-def prepare_search_agent_invocation(
-    invocation: AgentInvocation, entry: SearchEntry
-) -> AgentInvocation:
-    if entry.extra_body is not None:
-        raise OptionError("Agent search does not accept extra_body")
-    model = invocation.model if entry.model is None else entry.model
-    if model is not None and not is_safe_agent_model(model):
-        raise OptionError("Invalid Agent model argument")
-    return AgentInvocation(
-        invocation.provider,
-        model,
-        model_supplied=invocation.model_supplied or entry.model is not None,
     )

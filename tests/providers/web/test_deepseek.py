@@ -19,20 +19,22 @@ from agent_search_gateway.credentials.rate_limit import (
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.defaults import DeepSeekAdapter, build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.deepseek.fetch import DeepSeekFetch
+from agent_search_gateway.providers.native.deepseek.search import DeepSeekSearch
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingJsonExecutor, json_response_context
 from tests.support.logging import structured_test_logger
 from tests.support.response_decoding import json_decode_calls
-from tests.support.web_diagnostics import assert_safe_response_diagnostic
+from tests.support.web_diagnostics import WebEndpoints, assert_safe_response_diagnostic
 
 
 @pytest.mark.parametrize("api_url", ["https://deepseek.test", "https://deepseek.test/"])
 async def test_deepseek_search_uses_native_query_only(api_url: str) -> None:
-    registration = build_default_registry().get("deepseek")
+    registration = builtin_definitions()["deepseek"].endpoints["search"].bindings["web"]
     assert registration is not None
     summary = (
         "  A detailed overview of retrieval in multilingual systems, including the "
@@ -111,7 +113,7 @@ async def test_deepseek_search_uses_native_query_only(api_url: str) -> None:
 
 @pytest.mark.parametrize("api_url", ["https://deepseek.test", "https://deepseek.test/"])
 async def test_deepseek_fetch_uses_native_markdown(api_url: str) -> None:
-    registration = build_default_registry().get("deepseek")
+    registration = builtin_definitions()["deepseek"].endpoints["fetch"].bindings["fetch"]
     assert registration is not None
     markdown = " \n# Native café 文档\n\n  Keep **Markdown** and [links](https://example.test/).\n"
     executor = RecordingJsonExecutor([{"title": "Native page", "content": markdown}])
@@ -153,14 +155,15 @@ async def test_deepseek_fetch_uses_native_markdown(api_url: str) -> None:
 async def test_deepseek_binds_original_question_only_when_eligible(
     terms: str | None, question: str | None, query: str, goal: str | None
 ) -> None:
-    registration = build_default_registry().require("deepseek")
-    policy = registration.operation_policies["search"]
+    registration = builtin_definitions()["deepseek"].endpoints["search"].bindings["web"]
+    policy = registration.policy
+    assert policy is not None and registration.bind_search is not None
     options = prepare_options(policy, {}, {})
     bound = registration.bind_search(SearchInputs(terms, question), options, policy)
     assert bound is not None and bound.options is not None
     assert bound.options.values == {}
     executor = RecordingJsonExecutor([{"results": []}])
-    assert await _adapter(executor).search(bound.query, effective_options=bound.options) == []
+    assert await _adapter(executor).web.search(bound.query, effective_options=bound.options) == []
     [request] = executor.requests
     expected = {"query": query}
     if goal is not None:
@@ -170,12 +173,20 @@ async def test_deepseek_binds_original_question_only_when_eligible(
     assert request.preview_bodies is False
 
 
-def _adapter(executor: JsonRequester) -> DeepSeekAdapter:
-    return DeepSeekAdapter(
-        name="deepseek",
-        api_url="https://deepseek.test",
-        secret=SecretValue("DEEPSEEK_TEST_KEY"),
-        http_executor=executor,
+def _adapter(executor: JsonRequester) -> WebEndpoints[DeepSeekSearch, DeepSeekFetch]:
+    return WebEndpoints(
+        DeepSeekSearch(
+            name="deepseek",
+            api_url="https://deepseek.test",
+            secret=SecretValue("DEEPSEEK_TEST_KEY"),
+            http_executor=executor,
+        ),
+        DeepSeekFetch(
+            name="deepseek",
+            api_url="https://deepseek.test",
+            secret=SecretValue("DEEPSEEK_TEST_KEY"),
+            http_executor=executor,
+        ),
     )
 
 
@@ -197,12 +208,12 @@ async def test_deepseek_search_validates_query_before_http(query: str, valid: bo
     adapter = _adapter(executor)
 
     if valid:
-        assert await adapter.search(query) == []
+        assert await adapter.web.search(query) == []
         [request] = executor.requests
         assert request.json_body == {"query": query}
     else:
         with pytest.raises(ExecutionFailure) as caught:
-            await adapter.search(query)
+            await adapter.web.search(query)
         assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         assert caught.value.message == (
             "deepseek/search: query must contain 1 to 128 characters and be nonblank"
@@ -231,7 +242,7 @@ async def test_deepseek_search_prefers_nonblank_summary(
         [{"results": [{"url": "https://example.test/article", "title": "Title", **fields}]}]
     )
 
-    assert await _adapter(executor).search("query") == [
+    assert await _adapter(executor).web.search("query") == [
         KeywordSearchHit("https://example.test/article", "Title", expected)
     ]
     assert len(executor.requests) == 1
@@ -264,7 +275,7 @@ async def test_deepseek_search_validates_all_mapped_text_fields(field: str, valu
         ]
     )
 
-    assert await _adapter(executor).search("query") == [
+    assert await _adapter(executor).web.search("query") == [
         KeywordSearchHit("https://example.test/missing"),
         KeywordSearchHit("https://example.test/null"),
     ]
@@ -304,7 +315,7 @@ async def test_deepseek_search_does_not_promote_abstract_to_body(
         ]
     )
 
-    assert await _adapter(executor).search("query") == [
+    assert await _adapter(executor).web.search("query") == [
         KeywordSearchHit("https://example.test/article", snippet=summary, raw_content=expected_raw)
     ]
     [request] = executor.requests
@@ -353,7 +364,7 @@ async def test_deepseek_search_preserves_valid_siblings_and_counts(
     ]
     executor = RecordingJsonExecutor([{"results": results}])
 
-    assert await _adapter(executor).search("query") == [
+    assert await _adapter(executor).web.search("query") == [
         KeywordSearchHit(wrapper, "First", "  First summary\n"),
         KeywordSearchHit("/relative?query=unchanged", "Relative"),
         KeywordSearchHit("https://example.test/last", "Last", "Last summary"),
@@ -392,7 +403,7 @@ async def test_deepseek_search_empty_and_all_rejected_are_success(
     caplog.set_level(logging.DEBUG)
     executor = RecordingJsonExecutor([{"results": results}])
 
-    assert await _adapter(executor).search("query") == []
+    assert await _adapter(executor).web.search("query") == []
     [request] = executor.requests
     assert request.url == "https://deepseek.test/v1/tools/search"
     assert _candidate_summaries(caplog) == [
@@ -426,7 +437,7 @@ async def test_deepseek_search_rejects_invalid_projected_unicode(
         [{"results": [malformed, {"url": "https://example.test/good", "title": "Good"}]}]
     )
 
-    assert await _adapter(executor).search("query") == [
+    assert await _adapter(executor).web.search("query") == [
         KeywordSearchHit("https://example.test/good", "Good")
     ]
     assert len(executor.requests) == 1
@@ -467,7 +478,7 @@ async def test_deepseek_search_leaves_body_unicode_to_staging(
         ]
     )
 
-    assert await _adapter(executor).search("query") == [
+    assert await _adapter(executor).web.search("query") == [
         KeywordSearchHit(
             "https://example.test/article", "Title", "Selected summary", raw_content=body
         )
@@ -525,7 +536,7 @@ async def test_deepseek_search_rejects_invalid_envelope(
     executor = RecordingJsonExecutor([payload])
 
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).search("PRIVATE_QUERY")
+        await _adapter(executor).web.search("PRIVATE_QUERY")
 
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.diagnostics["category"] == "invalid_envelope"
@@ -578,7 +589,7 @@ async def test_deepseek_search_error_takes_precedence(
     executor = RecordingJsonExecutor([{"error": error, **result_fields}])
 
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).search("PRIVATE_QUERY")
+        await _adapter(executor).web.search("PRIVATE_QUERY")
 
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.diagnostics["category"] == category
@@ -600,7 +611,7 @@ async def test_deepseek_search_allows_missing_or_null_error(
         [{"results": [{"url": "https://example.test/usable"}], **error_fields}]
     )
 
-    assert await _adapter(executor).search("query") == [
+    assert await _adapter(executor).web.search("query") == [
         KeywordSearchHit("https://example.test/usable")
     ]
     assert len(executor.requests) == 1
@@ -615,14 +626,14 @@ async def test_deepseek_fetch_enforces_url_character_limit(length: int) -> None:
     adapter = _adapter(executor)
 
     if length == 8192:
-        assert await adapter.fetch(target) == URLFetchCandidate(
+        assert await adapter.reader.fetch(target) == URLFetchCandidate(
             raw_content="# Native Markdown", content="# Native Markdown"
         )
         [request] = executor.requests
         assert request.json_body == {"url": str(target)}
     else:
         with pytest.raises(ExecutionFailure) as caught:
-            await adapter.fetch(target)
+            await adapter.reader.fetch(target)
         assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
         assert caught.value.message == "deepseek/fetch: URL must contain at most 8192 characters"
         assert str(target) not in str(caught.value)
@@ -658,7 +669,7 @@ async def test_deepseek_fetch_rejects_all_userinfo_forms(authority: str) -> None
     executor = RecordingJsonExecutor([{"content": "# Native Markdown"}])
 
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(target)
+        await _adapter(executor).reader.fetch(target)
 
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.message == "deepseek/fetch: URL must not contain userinfo"
@@ -684,7 +695,7 @@ async def test_deepseek_fetch_allows_at_in_path_or_query(target_text: str) -> No
     target = normalize_url(target_text)
     executor = RecordingJsonExecutor([{"content": "# Native Markdown"}])
 
-    assert await _adapter(executor).fetch(target) == URLFetchCandidate(
+    assert await _adapter(executor).reader.fetch(target) == URLFetchCandidate(
         raw_content="# Native Markdown", content="# Native Markdown"
     )
     [request] = executor.requests
@@ -715,7 +726,7 @@ async def test_deepseek_fetch_accepts_markdown_without_response_url(
     )
     target = normalize_url("https://example.test/original-target")
 
-    assert await _adapter(executor).fetch(target) == URLFetchCandidate(
+    assert await _adapter(executor).reader.fetch(target) == URLFetchCandidate(
         raw_content=markdown, content=markdown
     )
     [request] = executor.requests
@@ -756,7 +767,7 @@ async def test_deepseek_fetch_requires_string_content(payload: object) -> None:
     executor = RecordingJsonExecutor([payload])
 
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(normalize_url("https://example.test/PRIVATE_TARGET"))
+        await _adapter(executor).reader.fetch(normalize_url("https://example.test/PRIVATE_TARGET"))
 
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.diagnostics["category"] == "invalid_envelope"
@@ -771,7 +782,7 @@ async def test_deepseek_fetch_distinguishes_empty_content(markdown: str) -> None
     executor = RecordingJsonExecutor([{"content": markdown}])
 
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(normalize_url("https://example.test/article"))
+        await _adapter(executor).reader.fetch(normalize_url("https://example.test/article"))
 
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.message == "deepseek/fetch: content must be non-empty"
@@ -788,7 +799,7 @@ async def test_deepseek_fetch_rejects_unencodable_markdown(invalid: str) -> None
     executor = RecordingJsonExecutor([{"content": markdown}])
 
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(normalize_url("https://example.test/article"))
+        await _adapter(executor).reader.fetch(normalize_url("https://example.test/article"))
 
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.message == "deepseek/fetch: content must be valid UTF-8"
@@ -844,7 +855,7 @@ async def test_deepseek_fetch_error_takes_precedence(
     executor = RecordingJsonExecutor([{"error": error, **content_fields}])
 
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(normalize_url("https://example.test/PRIVATE_TARGET"))
+        await _adapter(executor).reader.fetch(normalize_url("https://example.test/PRIVATE_TARGET"))
 
     assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.diagnostics["category"] == category
@@ -867,7 +878,7 @@ async def test_deepseek_fetch_allows_missing_or_null_error(
     markdown = "# Native Markdown\n"
     executor = RecordingJsonExecutor([{"content": markdown, **error_fields}])
 
-    assert await _adapter(executor).fetch(
+    assert await _adapter(executor).reader.fetch(
         normalize_url("https://example.test/article")
     ) == URLFetchCandidate(raw_content=markdown, content=markdown)
     assert len(executor.requests) == 1
@@ -887,7 +898,7 @@ async def test_deepseek_fetch_preserves_original_markdown() -> None:
     executor = RecordingJsonExecutor([{"title": "Page title", "content": markdown}])
     target = normalize_url("https://example.test/original-target?keep=1")
 
-    assert await _adapter(executor).fetch(target) == URLFetchCandidate(
+    assert await _adapter(executor).reader.fetch(target) == URLFetchCandidate(
         raw_content=markdown, content=markdown
     )
     [request] = executor.requests
@@ -937,7 +948,7 @@ async def test_deepseek_fetch_attaches_parser_diagnostics_without_body_previews(
     monkeypatch.setattr(executor, "request_json", request_json)
     target = normalize_url("https://example.test/article")
 
-    assert await _adapter(executor).fetch(target) == URLFetchCandidate(
+    assert await _adapter(executor).reader.fetch(target) == URLFetchCandidate(
         raw_content="# Native Markdown", content="# Native Markdown"
     )
 
@@ -974,15 +985,15 @@ def deepseek_log(
 
 
 async def _invoke_stage(
-    adapter: DeepSeekAdapter,
+    adapter: WebEndpoints[DeepSeekSearch, DeepSeekFetch],
     stage: str,
     *,
     query: str = "query",
     target: str = "https://example.test/article",
 ) -> list[KeywordSearchHit] | URLFetchCandidate:
     if stage == "search":
-        return await adapter.search(query)
-    return await adapter.fetch(normalize_url(target))
+        return await adapter.web.search(query)
+    return await adapter.reader.fetch(normalize_url(target))
 
 
 def _usable_payload() -> dict[str, object]:
@@ -1423,7 +1434,7 @@ async def test_deepseek_search_diagnostics_emit_one_candidate_summary(
         adapter = _adapter(
             HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="deepseek", logger=logger)
         )
-        assert await adapter.search("query") == (
+        assert await adapter.web.search("query") == (
             [KeywordSearchHit("https://example.test/article", "Article")] if accepted else []
         )
 
@@ -1600,12 +1611,21 @@ async def test_deepseek_redaction_and_disabled_previews_cover_complete_debug_log
 
     surfaced = ""
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = DeepSeekAdapter(
-            name="deepseek",
-            api_url="https://deepseek.test",
-            secret=secret,
-            http_executor=HttpExecutor(
-                client, RetryPolicy(1, 0, 0, 5), provider_name="deepseek", logger=logger
+        executor = HttpExecutor(
+            client, RetryPolicy(1, 0, 0, 5), provider_name="deepseek", logger=logger
+        )
+        adapter = WebEndpoints(
+            DeepSeekSearch(
+                name="deepseek",
+                api_url="https://deepseek.test",
+                secret=secret,
+                http_executor=executor,
+            ),
+            DeepSeekFetch(
+                name="deepseek",
+                api_url="https://deepseek.test",
+                secret=secret,
+                http_executor=executor,
             ),
         )
 

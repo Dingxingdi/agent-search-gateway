@@ -7,10 +7,10 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.requests import URLFetchRequest
 from agent_search_gateway.contracts.results import ErrorResponse
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
-from agent_search_gateway.models import URLFetchRequest
-from agent_search_gateway.protocol import send_request
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
@@ -136,7 +136,7 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths) -> None:
     async with _gateway(
         paths, upstream, web=("firecrawl", "apify"), web_options=_OPTIONS, fetch_order=["apify"]
     ) as runtime:
-        results = await _search_rows(paths, "--providers", '{"apify":[{"interface":"web"}]}')
+        results = await _search_rows(paths, "--providers", '{"apify":[{"instance":"web"}]}')
         assert results == [
             {"type": "web", "url": _TARGET, "abstract": "Article abstract"},
             {"type": "web", "url": "https://article.test/other", "abstract": "Fallback title"},
@@ -337,7 +337,7 @@ async def test_only_selected_search_runs(paths: RuntimePaths, enabled: bool) -> 
     async with _gateway(
         paths, upstream, web=("apify", "firecrawl"), web_options=options
     ) as runtime:
-        selector = ["--providers", '{"firecrawl":[{"interface":"web"}]}'] if enabled else []
+        selector = ["--providers", '{"firecrawl":[{"instance":"web"}]}'] if enabled else []
         assert await _search_rows(paths, *selector) == [
             {"type": "web", "url": _TARGET, "abstract": "Firecrawl abstract"}
         ]
@@ -354,7 +354,7 @@ async def test_disabled_fetch_makes_no_requests(paths: RuntimePaths) -> None:
         assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
             1,
             "",
-            "No URL fetch providers are enabled\n",
+            "No fetch provider supports this URL\n",
         )
         _assert_record(runtime, URLStatus.NEED_FETCH)
         assert calls == []

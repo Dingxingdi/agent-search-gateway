@@ -113,9 +113,10 @@ else:
     raise AssertionError("accepted a legacy template")
 """
     tool.run(tool.python, "-I", "-c", check)
-    assert not list(config.parent.iterdir())
+    assert not config.parent.exists() or not list(config.parent.iterdir())
     # A manually installed historical template must still survive uninstall.
     expected = tool.tag_template("7.1.0")
+    config.parent.mkdir(parents=True, exist_ok=True)
     config.write_bytes(expected)
     tool.uninstall()
     assert config.read_bytes() == expected

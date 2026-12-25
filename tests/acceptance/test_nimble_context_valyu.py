@@ -10,8 +10,7 @@ import pytest
 
 from agent_search_gateway.config import load_toml, resolve_config
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
@@ -21,7 +20,7 @@ from tests.acceptance.test_gateway_workflows import (
     _running_daemon,
     _successful_path,
 )
-from tests.runtime.test_new_web_runtime_assembly import _config
+from tests.acceptance.test_search_cost_arxiv_proxy_cli import native_case, processing_instances
 
 _NAMES = ("nimble", "context_dev", "valyu")
 _URL = "https://article.test/story"
@@ -73,10 +72,24 @@ async def _gateway(
     fetch_order: tuple[str, ...] = (),
 ) -> AsyncIterator[tuple[RuntimePaths, Runtime, list[str]]]:
     paths = RuntimePaths.from_home(tmp_path)
-    config = _config(web)
-    config["fetch"] = {"order": list(fetch_order)}
+    config: dict[str, object] = {
+        "providers": {
+            **{n: native_case(n, v) for n, v in web.items() if isinstance(v, dict)},
+            "primary": {
+                "type": "llm",
+                "protocol": "openai",
+                "api_endpoint": "chat_completions",
+                "credentials": [
+                    {"api_key_env": "TEST_LLM", "api_url": "https://primary.example.test"}
+                ],
+                "instances": processing_instances(),
+            },
+        },
+        "retry": {"max_attempts": 1},
+    }
+    config["fetch"] = {"order": [{"provider": n} for n in fetch_order]}
     config["fetch_llm"] = {
-        stage: {"providers": [{"provider": "primary", "model": stage}]}
+        stage: {"providers": [{"provider": "primary", "instance": stage}]}
         for stage in ("judge", "safety", "content_clean", "focus_summary")
     }
     stages: list[str] = []
@@ -97,9 +110,8 @@ async def _gateway(
 
     resolved = resolve_config(
         config,
-        build_default_registry(),
+        builtin_definitions(),
         {"TEST_WEB": "fixture", "TEST_LLM": "fixture-llm"},
-        academic_registry=build_default_academic_registry(),
     )
     runtime = await Runtime.build(
         resolved,
@@ -120,23 +132,26 @@ async def _gateway(
 async def test_doctor_checks_rest_credentials_without_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool
 ) -> None:
-    from agent_search_gateway import doctor
-    from tests.doctor._support import environment_name, write_valid_config
+    from agent_search_gateway.doctor import checks as doctor
+    from tests.doctor._support import environment_name, write_instance_config
 
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     data = load_toml(paths.config_file)
     providers = data["providers"]
     assert isinstance(providers, dict)
     data["providers"] = {
         **providers,
         **{
-            n: {
-                "web": {"enabled": True},
-                "fetch": {"enabled": True},
-                **({"academic": {"enabled": True}} if n == "valyu" else {}),
-                "credentials": [_member(n)],
-            }
+            n: native_case(
+                n,
+                {
+                    "web": {"enabled": True},
+                    "fetch": {"enabled": True},
+                    **({"academic": {"enabled": True}} if n == "valyu" else {}),
+                    "credentials": [_member(n)],
+                },
+            )
             for n in _NAMES
         },
     }
@@ -158,9 +173,11 @@ async def test_doctor_checks_rest_credentials_without_network(
     if available:
         messages = [check.message for check in report.checks]
         assert messages.count("providers.valyu.credentials[0]: configuration valid") == 1
-        assert any(
-            "providers.valyu: interfaces=web, academic, fetch" in message for message in messages
-        )
+        assert {
+            "providers.valyu.search[0]: interface=web",
+            "providers.valyu.search[1]: interface=academic",
+            "providers.valyu.contents[0]: interface=fetch",
+        } <= set(messages)
 
 
 def _search_result(name: str) -> dict[str, object]:
@@ -223,7 +240,7 @@ async def test_selected_keyword_search_and_explicit_fetch(
                     "--keywords",
                     _QUERY,
                     "--providers",
-                    json.dumps({name: [{"interface": "web"}]}),
+                    json.dumps({name: [{"instance": "web"}]}),
                 ],
             )
         )
@@ -360,7 +377,7 @@ async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) ->
         )
 
     async with _gateway(tmp_path, providers, respond) as (paths, runtime, stages):
-        assert runtime.oa_resolver is None
+        assert runtime.bindings.resolver is None
         path = _successful_path(
             await _filtering_cli(
                 paths,
@@ -369,7 +386,7 @@ async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) ->
                     "--keywords",
                     _QUERY,
                     "--providers",
-                    '{"valyu":[{"interface":"academic"}]}',
+                    '{"valyu":[{"instance":"academic"}]}',
                 ],
             )
         )
@@ -416,7 +433,7 @@ async def test_invalid_first_extraction_falls_back_and_cleans_raw_body(tmp_path:
         _successful_path(
             await _filtering_cli(
                 paths,
-                ["search", "--keywords", _QUERY, "--providers", '{"valyu":[{"interface":"web"}]}'],
+                ["search", "--keywords", _QUERY, "--providers", '{"valyu":[{"instance":"web"}]}'],
             )
         )
         assert await _filtering_cli(paths, ["fetch", _URL]) == (0, "Clean article\n", "")

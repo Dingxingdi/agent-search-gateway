@@ -3,11 +3,10 @@
 import asyncio
 import logging
 import time
-from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
 from ..academic.aggregator import PaperAggregator
 from ..academic.pipeline import finalize_paper_hits, run_academic_provider
@@ -44,8 +43,6 @@ from .web_parser import parse_search_markdown
 if TYPE_CHECKING:
     from ..runtime.bindings import BoundInstance
 
-KeyT = TypeVar("KeyT")
-CallT = TypeVar("CallT")
 _LOGGER = logging.getLogger(__name__)
 GeneratedRecords: TypeAlias = tuple[SearchRecord, ...] | tuple[PaperSearchHit, ...]
 
@@ -98,11 +95,7 @@ async def generate_records(
     }
 
     def failed(exc: BaseException) -> None:
-        private = (
-            invocation.private
-            if isinstance(invocation, LLMInvocation)
-            else invocation.model_supplied
-        )
+        private = isinstance(invocation, LLMInvocation) and invocation.private
         log_event(
             logger,
             logging.DEBUG,
@@ -166,41 +159,41 @@ class StagedKeyword:
 
 
 @dataclass(frozen=True, slots=True)
-class WebBatch(Generic[KeyT]):
-    key: KeyT
+class WebBatch:
+    key: InstanceKey
     ordinal: int
     hits: tuple[StagedKeyword, ...] = field(repr=False)
     position: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class PaperBatch(Generic[KeyT]):
-    key: KeyT
+class PaperBatch:
+    key: InstanceKey
     ordinal: int
     hits: tuple[PaperSearchHit, ...] = field(repr=False)
     position: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class CallFailure(Generic[KeyT]):
-    key: KeyT
+class CallFailure:
+    key: InstanceKey
     ordinal: int
     reason: str
     position: int | None = None
 
 
-CallOutcome: TypeAlias = WebBatch[KeyT] | PaperBatch[KeyT] | CallFailure[KeyT]
+CallOutcome: TypeAlias = WebBatch | PaperBatch | CallFailure
 
 
 def generated_batch(
-    key: KeyT,
+    key: InstanceKey,
     ordinal: int,
     provider: str,
     interface: Literal["web", "academic"],
     records: GeneratedRecords,
     *,
     position: int | None = None,
-) -> WebBatch[KeyT] | PaperBatch[KeyT]:
+) -> WebBatch | PaperBatch:
     """Preserve the parser selected for this call, even for an empty batch."""
     if interface == "academic":
         return PaperBatch(key, ordinal, cast(tuple[PaperSearchHit, ...], records), position)
@@ -229,35 +222,97 @@ def _usable_keyword_body(text: str) -> str:
     return text
 
 
-class SearchPipeline(ABC, Generic[CallT, KeyT]):
-    """Share staging, dispatch, cleanup and publication across both planning entry points."""
+class SearchExecutor:
+    """Run eligible calls against their bound targets and publish one result file."""
 
     def __init__(
         self,
         *,
+        search_view: Mapping[InstanceKey, "BoundInstance"],
         store: URLStore,
         result_writer: ResultWriter,
-        paper_aggregator: PaperAggregator,
-        paper_resolver: OAResolver | None,
-        logger: logging.Logger,
-        monotonic: Callable[[], float],
+        paper_aggregator: PaperAggregator | None = None,
+        paper_resolver: OAResolver | None = None,
+        logger: logging.Logger = _LOGGER,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        self._search_view = search_view
+        academic_names = tuple(
+            key.provider
+            for key, bound in search_view.items()
+            if bound.resolved.interface == "academic"
+        )
         self._store = store
         self._result_writer = result_writer
-        self._paper_aggregator = paper_aggregator
+        self._paper_aggregator = paper_aggregator or PaperAggregator(academic_names)
         self._paper_resolver = paper_resolver
         self._logger = logger
         self._monotonic = monotonic
 
-    @abstractmethod
-    def _call_context(self, call: CallT) -> AbstractContextManager[None]: ...
+    def _call_context(self, call: SearchPosition) -> AbstractContextManager[None]:
+        return search_invocation_context(
+            call.key.provider,
+            call.interface,
+            call.ordinal,
+            instance=call.key.instance,
+            position=call.position,
+            endpoint=self._search_view[call.key].resolved.endpoint,
+        )
 
-    @abstractmethod
-    async def _run_call(self, call: CallT) -> CallOutcome[KeyT]: ...
+    async def search(self, request: SearchRequest, *, request_id: str) -> str:
+        with bind_request_id(request_id):
+            try:
+                plan = prepare_plan(request, self._search_view)
+            except InputFailure:
+                log_event(
+                    self._logger,
+                    logging.DEBUG,
+                    "search_preflight_rejected",
+                    reason="bad_request",
+                )
+                raise
+            for item in plan.skipped:
+                with self._call_context(item):
+                    log_event(
+                        self._logger,
+                        logging.DEBUG,
+                        "search_call_skipped",
+                        reason="input_incompatible",
+                    )
+            batches = await self._collect_calls(plan.require_calls())
+            return await self._publish(batches, request_id=request_id)
 
-    async def _publish(
-        self, batches: Sequence[WebBatch[KeyT] | PaperBatch[KeyT]], *, request_id: str
-    ) -> str:
+    async def _run_call(self, call: SearchCall) -> CallOutcome:
+        """Only expected provider failures are isolated from sibling invocations."""
+        identity = (call.key, call.ordinal)
+        try:
+            if isinstance(call, WebCall):
+                hits = await self._run_keyword_pipeline(
+                    call.provider, call.binding.query, call.binding.options
+                )
+                return WebBatch(*identity, tuple(hits), call.position)
+            if isinstance(call, AcademicCall):
+                papers = await run_academic_provider(
+                    call.provider,
+                    call.binding.query,
+                    call.binding.options,
+                    logger=self._logger,
+                    monotonic=self._monotonic,
+                )
+                return PaperBatch(*identity, tuple(papers), call.position)
+            records = await run_generated(call, logger=self._logger, monotonic=self._monotonic)
+        except ExecutionFailure as exc:
+            return CallFailure(*identity, search_failure_reason(exc), call.position)
+        return generated_batch(
+            call.key,
+            call.ordinal,
+            call.key.provider,
+            call.interface,
+            records,
+            position=call.position,
+        )
+
+    async def _publish(self, batches: Sequence[WebBatch | PaperBatch], *, request_id: str) -> str:
         ordered_urls = await self._admit_web_hits(
             hit for batch in batches if isinstance(batch, WebBatch) for hit in batch.hits
         )
@@ -312,10 +367,10 @@ class SearchPipeline(ABC, Generic[CallT, KeyT]):
         return ordered_urls
 
     async def _collect_calls(
-        self, calls: Sequence[CallT]
-    ) -> tuple[WebBatch[KeyT] | PaperBatch[KeyT], ...]:
+        self, calls: Sequence[SearchCall]
+    ) -> tuple[WebBatch | PaperBatch, ...]:
         """Observe defects immediately, then reduce successful batches in plan order."""
-        tasks: list[asyncio.Task[CallOutcome[KeyT]]] = []
+        tasks: list[asyncio.Task[CallOutcome]] = []
         try:
             for call in calls:
                 tasks.append(self._schedule_call(call))
@@ -338,7 +393,7 @@ class SearchPipeline(ABC, Generic[CallT, KeyT]):
             raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "All search providers failed")
         return batches
 
-    def _schedule_call(self, call: CallT) -> asyncio.Task[CallOutcome[KeyT]]:
+    def _schedule_call(self, call: SearchCall) -> asyncio.Task[CallOutcome]:
         # Task creation and callback registration each capture the current context.
         with self._call_context(call):
             work = self._run_call(call)
@@ -350,7 +405,7 @@ class SearchPipeline(ABC, Generic[CallT, KeyT]):
             task.add_done_callback(self._log_call_finished)
             return task
 
-    def _log_call_finished(self, task: asyncio.Task[CallOutcome[KeyT]]) -> None:
+    def _log_call_finished(self, task: asyncio.Task[CallOutcome]) -> None:
         # A callback also covers a task cancelled before its coroutine first runs.
         fields: dict[str, object] = {}
         if task.cancelled():
@@ -548,96 +603,3 @@ class SearchPipeline(ABC, Generic[CallT, KeyT]):
         if record is None:
             raise RuntimeError("committed URL disappeared from store")
         return SearchRecord(record.url, record.abstract)
-
-
-class SearchExecutor(SearchPipeline[SearchCall, InstanceKey]):
-    """Run eligible calls against their bound targets and publish one result file."""
-
-    def __init__(
-        self,
-        *,
-        search_view: Mapping[InstanceKey, "BoundInstance"],
-        store: URLStore,
-        result_writer: ResultWriter,
-        paper_aggregator: PaperAggregator | None = None,
-        paper_resolver: OAResolver | None = None,
-        logger: logging.Logger = _LOGGER,
-        monotonic: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._search_view = search_view
-        academic_names = tuple(
-            key.provider
-            for key, bound in search_view.items()
-            if bound.resolved.interface == "academic"
-        )
-        super().__init__(
-            store=store,
-            result_writer=result_writer,
-            paper_aggregator=paper_aggregator or PaperAggregator(academic_names),
-            paper_resolver=paper_resolver,
-            logger=logger,
-            monotonic=monotonic,
-        )
-
-    def _call_context(self, call: SearchPosition) -> AbstractContextManager[None]:
-        return search_invocation_context(
-            call.key.provider,
-            call.interface,
-            call.ordinal,
-            instance=call.key.instance,
-            position=call.position,
-            endpoint=self._search_view[call.key].resolved.endpoint,
-        )
-
-    async def search(self, request: SearchRequest, *, request_id: str) -> str:
-        with bind_request_id(request_id):
-            try:
-                plan = prepare_plan(request, self._search_view)
-            except InputFailure:
-                log_event(
-                    self._logger,
-                    logging.DEBUG,
-                    "search_preflight_rejected",
-                    reason="bad_request",
-                )
-                raise
-            for item in plan.skipped:
-                with self._call_context(item):
-                    log_event(
-                        self._logger,
-                        logging.DEBUG,
-                        "search_call_skipped",
-                        reason="input_incompatible",
-                    )
-            batches = await self._collect_calls(plan.require_calls())
-            return await self._publish(batches, request_id=request_id)
-
-    async def _run_call(self, call: SearchCall) -> CallOutcome[InstanceKey]:
-        """Only expected provider failures are isolated from sibling invocations."""
-        identity = (call.key, call.ordinal)
-        try:
-            if isinstance(call, WebCall):
-                hits = await self._run_keyword_pipeline(
-                    call.provider, call.binding.query, call.binding.options
-                )
-                return WebBatch(*identity, tuple(hits), call.position)
-            if isinstance(call, AcademicCall):
-                papers = await run_academic_provider(
-                    call.provider,
-                    call.binding.query,
-                    call.binding.options,
-                    logger=self._logger,
-                    monotonic=self._monotonic,
-                )
-                return PaperBatch(*identity, tuple(papers), call.position)
-            records = await run_generated(call, logger=self._logger, monotonic=self._monotonic)
-        except ExecutionFailure as exc:
-            return CallFailure(*identity, search_failure_reason(exc), call.position)
-        return generated_batch(
-            call.key,
-            call.ordinal,
-            call.key.provider,
-            call.interface,
-            records,
-            position=call.position,
-        )

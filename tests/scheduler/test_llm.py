@@ -1,21 +1,22 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 from unittest.mock import create_autospec
 
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import FetchLLMStage, ResolvedLLMInvocationPool
 from agent_search_gateway.contracts.execution import (
     ChatMessage,
+    FetchLLMStage,
     LLMInvocation,
     PreparedLLMClient,
     ReservableLLMClient,
     StageScheduler,
 )
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.credentials.pool import (
     CredentialMember,
     CredentialPool,
@@ -29,12 +30,12 @@ from agent_search_gateway.errors import (
     InputFailure,
     ProtocolFailure,
 )
+from agent_search_gateway.fetch.processing import ProcessingPool, ProcessingScheduler
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.support.controlled import ControlledProvider
-from tests.support.llm_stages import same_model_scheduler
+from tests.support.llm_stages import processing_pool, same_model_scheduler
 
 
 def client(
@@ -79,10 +80,10 @@ async def execute_text(
 async def test_stage_pool_precedes_ready_public_pool() -> None:
     stage, public, second = [LLMInvocation(alias, "model") for alias in ("S1", "G1", "G2")]
     calls: list[LLMInvocation] = []
-    router = FetchLLMScheduler(
-        {i.provider: client(i.provider, calls) for i in (stage, public, second)},
-        public_pool=ResolvedLLMInvocationPool((public, second)),
-        stage_pools={"judge": ResolvedLLMInvocationPool((stage,))},
+    clients = {i.provider: client(i.provider, calls) for i in (stage, public, second)}
+    router = ProcessingScheduler(
+        public_pool=processing_pool(clients, ("processor", public), ("processor", second)),
+        stage_pools={"judge": processing_pool(clients, ("processor", stage))},
         request_timeout_seconds=1,
     )
     messages = [{"role": "user", "content": "x"}]
@@ -95,10 +96,12 @@ async def test_stage_pool_precedes_ready_public_pool() -> None:
 
 
 def pool(
-    *names: str, strategy: Literal["round_robin", "fill_first"] = "round_robin"
-) -> ResolvedLLMInvocationPool:
-    return ResolvedLLMInvocationPool(
-        tuple(LLMInvocation(name, "model") for name in names), strategy
+    clients: Mapping[str, PooledLLMClient],
+    *names: str,
+    strategy: Literal["round_robin", "fill_first"] = "round_robin",
+) -> ProcessingPool[InstanceKey]:
+    return processing_pool(
+        clients, *(("processor", LLMInvocation(name, "model")) for name in names), strategy=strategy
     )
 
 
@@ -110,9 +113,9 @@ async def stage_result(router: StageScheduler, stage: FetchLLMStage) -> str:
 
 async def test_public_round_robin_shared_by_all_stages() -> None:
     calls: list[LLMInvocation] = []
-    router = FetchLLMScheduler(
-        {name: client(name, calls) for name in ("G1", "G2")},
-        public_pool=pool("G1", "G2"),
+    clients = {name: client(name, calls) for name in ("G1", "G2")}
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "G1", "G2"),
         stage_pools={},
         request_timeout_seconds=1,
     )
@@ -124,10 +127,10 @@ async def test_public_round_robin_shared_by_all_stages() -> None:
 async def test_fill_first_allows_two_calls_on_unlimited_first_member(tier: str) -> None:
     calls: list[LLMInvocation] = []
     first = ControlledProvider()
-    candidates = pool("A", "B", strategy="fill_first")
-    router = FetchLLMScheduler(
-        {"A": client("A", calls, hold_first=first), "B": client("B", calls)},
-        public_pool=candidates if tier == "public" else pool(),
+    clients = {"A": client("A", calls, hold_first=first), "B": client("B", calls)}
+    candidates = pool(clients, "A", "B", strategy="fill_first")
+    router = ProcessingScheduler(
+        public_pool=candidates if tier == "public" else ProcessingPool(),
         stage_pools={"judge": candidates} if tier == "stage" else {},
         request_timeout_seconds=1,
     )
@@ -136,7 +139,7 @@ async def test_fill_first_allows_two_calls_on_unlimited_first_member(tier: str) 
         await first.entered.wait()
         try:
             assert await stage_result(router, "judge") == "a"
-            assert calls == [candidates.invocations[0]] * 2
+            assert calls == [candidates.entries[0].invocation] * 2
             assert not pending.done()
         finally:
             first.release.set()
@@ -146,10 +149,9 @@ async def test_fill_first_allows_two_calls_on_unlimited_first_member(tier: str) 
 async def test_blocked_stage_members_yield_to_the_next_ready_member() -> None:
     calls: list[LLMInvocation] = []
     clients = {name: client(name, calls, CapacityGate(1)) for name in ("S1", "S2", "G1")}
-    router = FetchLLMScheduler(
-        clients,
-        public_pool=pool("G1"),
-        stage_pools={"judge": pool("S1", "S2")},
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "G1"),
+        stage_pools={"judge": pool(clients, "S1", "S2")},
         request_timeout_seconds=1,
     )
     first = await clients["S1"].try_reserve()
@@ -169,14 +171,12 @@ async def test_blocked_stage_members_yield_to_the_next_ready_member() -> None:
 
 async def test_stage_default_strategy_is_independent_of_public_fill_first() -> None:
     calls: list[LLMInvocation] = []
-    router = FetchLLMScheduler(
-        {name: client(name, calls) for name in ("S1", "S2", "G1", "G2")},
-        public_pool=pool("G1", "G2", strategy="fill_first"),
+    clients = {name: client(name, calls) for name in ("S1", "S2", "G1", "G2")}
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "G1", "G2", strategy="fill_first"),
         stage_pools={
-            "judge": ResolvedLLMInvocationPool(
-                (LLMInvocation("S1", "model"), LLMInvocation("S2", "model"))
-            ),
-            "safety": ResolvedLLMInvocationPool(),
+            "judge": pool(clients, "S1", "S2"),
+            "safety": ProcessingPool(),
         },
         request_timeout_seconds=1,
     )
@@ -188,10 +188,9 @@ async def test_public_round_robin_uses_original_indices_when_entries_are_skipped
     calls: list[LLMInvocation] = []
     names = ("A", "B", "C", "D")
     clients = {name: client(name, calls, CapacityGate(1)) for name in names}
-    router = FetchLLMScheduler(
-        clients,
-        public_pool=pool(*names),
-        stage_pools={"judge": pool("B")},
+    router = ProcessingScheduler(
+        public_pool=pool(clients, *names),
+        stage_pools={"judge": pool(clients, "B")},
         request_timeout_seconds=1,
     )
     assert await stage_result(router, "safety") == "a"
@@ -213,20 +212,26 @@ async def test_public_round_robin_uses_original_indices_when_entries_are_skipped
 
 
 @pytest.mark.parametrize(
-    ("alternate_alias", "alternate_model"), [("ALIAS", "model"), ("alias", "MODEL")]
+    ("alternate_alias", "alternate_model", "instance"),
+    [
+        ("ALIAS", "model", "processor"),
+        ("alias", "MODEL", "alternate"),
+        ("alias", "model", "alternate"),
+    ],
 )
 async def test_stage_identity_shadows_public_even_if_capacity_returns_during_scan(
-    alternate_alias: str, alternate_model: str, monkeypatch: pytest.MonkeyPatch
+    alternate_alias: str, alternate_model: str, instance: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stage = LLMInvocation("alias", "model", {"temperature": 0.1})
     shadowed = LLMInvocation("alias", "model", {"temperature": 0.8})
     alternate = LLMInvocation(alternate_alias, alternate_model)
     calls: list[LLMInvocation] = []
     clients = {name: client(name, calls, CapacityGate(1)) for name in {"alias", alternate_alias}}
-    router = FetchLLMScheduler(
-        clients,
-        public_pool=ResolvedLLMInvocationPool((shadowed, alternate), "fill_first"),
-        stage_pools={"judge": ResolvedLLMInvocationPool((stage,))},
+    router = ProcessingScheduler(
+        public_pool=processing_pool(
+            clients, ("processor", shadowed), (instance, alternate), strategy="fill_first"
+        ),
+        stage_pools={"judge": processing_pool(clients, ("processor", stage))},
         request_timeout_seconds=1,
     )
     await stage_result(router, "judge")
@@ -253,18 +258,20 @@ async def test_stage_identity_shadows_public_even_if_capacity_returns_during_sca
 async def test_concurrent_stages_advance_cursors_at_reservation(tier: str) -> None:
     first = ControlledProvider()
     calls: list[LLMInvocation] = []
-    candidates = pool("A", "B")
-    router = FetchLLMScheduler(
-        {"A": client("A", calls, hold_first=first), "B": client("B", calls)},
-        public_pool=candidates if tier == "public" else pool(),
-        stage_pools={} if tier == "public" else {"judge": candidates, "safety": candidates},
+    clients = {"A": client("A", calls, hold_first=first), "B": client("B", calls)}
+    candidates = pool(clients, "A", "B")
+    router = ProcessingScheduler(
+        public_pool=candidates if tier == "public" else ProcessingPool(),
+        stage_pools={}
+        if tier == "public"
+        else {"judge": candidates, "safety": pool(clients, "A", "B")},
         request_timeout_seconds=1,
     )
     async with asyncio.timeout(2), asyncio.TaskGroup() as group:
         pending = group.create_task(stage_result(router, "judge"))
         await first.entered.wait()
         try:
-            assert calls == [candidates.invocations[0]]
+            assert calls == [candidates.entries[0].invocation]
             assert await stage_result(router, "safety") == ("b" if tier == "public" else "a")
             assert await stage_result(router, "judge") == ("a" if tier == "public" else "b")
             assert not pending.done()
@@ -277,9 +284,9 @@ async def test_concurrent_stages_advance_cursors_at_reservation(tier: str) -> No
 async def test_independent_calls_have_fresh_candidate_budgets() -> None:
     calls: list[LLMInvocation] = []
     budgets: list[SelectionBudget] = []
-    router = FetchLLMScheduler(
-        {"A": client("A", calls)},
-        public_pool=pool("A"),
+    clients = {"A": client("A", calls)}
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "A"),
         stage_pools={},
         request_timeout_seconds=3,
     )
@@ -307,9 +314,8 @@ async def test_overlapping_probes_share_one_atomic_public_cursor(
 ) -> None:
     calls: list[LLMInvocation] = []
     clients = {name: client(name, calls) for name in ("A", "B")}
-    router = FetchLLMScheduler(
-        clients,
-        public_pool=pool("A", "B"),
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "A", "B"),
         stage_pools={},
         request_timeout_seconds=1,
     )
@@ -348,13 +354,13 @@ async def test_candidate_failure_tries_next_identity_once() -> None:
         assert gate.in_use == 0
         return "public result"
 
-    router = FetchLLMScheduler(
-        {
-            "S1": client("S1", calls, gate, respond=respond),
-            "G1": client("G1", calls, respond=respond),
-        },
-        public_pool=pool("G1"),
-        stage_pools={"judge": pool("S1")},
+    clients = {
+        "S1": client("S1", calls, gate, respond=respond),
+        "G1": client("G1", calls, respond=respond),
+    }
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "G1"),
+        stage_pools={"judge": pool(clients, "S1")},
         request_timeout_seconds=1,
     )
     assert await stage_result(router, "judge") == "public result"
@@ -369,10 +375,9 @@ async def test_fallback_rescans_stage_priority_when_a_stage_member_becomes_ready
         "S2": client("S2", calls, hold_first=current),
         "G1": client("G1", calls),
     }
-    router = FetchLLMScheduler(
-        clients,
-        public_pool=pool("G1"),
-        stage_pools={"judge": pool("S1", "S2")},
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "G1"),
+        stage_pools={"judge": pool(clients, "S1", "S2")},
         request_timeout_seconds=1,
     )
 
@@ -424,9 +429,9 @@ async def test_last_actual_failure_preserved_and_next_request_retries_first(
             raise final from cause
         return raw
 
-    router = FetchLLMScheduler(
-        {name: client(name, calls, respond=respond) for name in ("A", "B")},
-        public_pool=pool("A", "B", strategy="fill_first"),
+    clients = {name: client(name, calls, respond=respond) for name in ("A", "B")}
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "A", "B", strategy="fill_first"),
         stage_pools={},
         request_timeout_seconds=1,
     )
@@ -444,12 +449,12 @@ async def test_text_stage_normalizes_first_valid_response(
     stage: FetchLLMStage, primary: str, expected: list[str]
 ) -> None:
     calls: list[LLMInvocation] = []
-    router = FetchLLMScheduler(
-        {
-            "A": client("A", calls, respond=lambda _: primary),
-            "B": client("B", calls, respond=lambda _: " clean\t"),
-        },
-        public_pool=pool("A", "B", strategy="fill_first"),
+    clients = {
+        "A": client("A", calls, respond=lambda _: primary),
+        "B": client("B", calls, respond=lambda _: " clean\t"),
+    }
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "A", "B", strategy="fill_first"),
         stage_pools={},
         request_timeout_seconds=1,
     )
@@ -471,10 +476,12 @@ async def test_failed_stage_model_keeps_shadow_and_allows_another_model_of_same_
             raise ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "model failed")
         return invocation.model
 
-    router = FetchLLMScheduler(
-        {"A": client("A", calls, CapacityGate(1), respond=respond)},
-        public_pool=ResolvedLLMInvocationPool((shadowed, alternate), "fill_first"),
-        stage_pools={"judge": ResolvedLLMInvocationPool((stage,))},
+    clients = {"A": client("A", calls, CapacityGate(1), respond=respond)}
+    router = ProcessingScheduler(
+        public_pool=processing_pool(
+            clients, ("processor", shadowed), ("alternate", alternate), strategy="fill_first"
+        ),
+        stage_pools={"judge": processing_pool(clients, ("processor", stage))},
         request_timeout_seconds=1,
     )
     assert await stage_result(router, "judge") == "m2"
@@ -502,8 +509,8 @@ async def test_local_preflight_stops_after_upstream_failure(
         "C": client("C", calls),
     }
     monkeypatch.setattr(clients["B"], "prepare_request", preflight)
-    router = FetchLLMScheduler(
-        clients, public_pool=pool("A", "B", "C"), stage_pools={}, request_timeout_seconds=1
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "A", "B", "C"), stage_pools={}, request_timeout_seconds=1
     )
     with pytest.raises(ExecutionFailure) as caught:
         await stage_result(router, "safety")
@@ -537,9 +544,9 @@ async def test_non_execution_failure_propagates_without_switching(
     def validate(raw: str) -> str:
         raise failure
 
-    router = FetchLLMScheduler(
-        {"A": client("A", calls, gate, respond=respond), "B": client("B", calls)},
-        public_pool=pool("A", "B"),
+    clients = {"A": client("A", calls, gate, respond=respond), "B": client("B", calls)}
+    router = ProcessingScheduler(
+        public_pool=pool(clients, "A", "B"),
         stage_pools={},
         request_timeout_seconds=1,
     )

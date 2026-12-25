@@ -22,20 +22,19 @@ from agent_search_gateway.contracts.inputs import (
     prefer_question,
     require_terms,
 )
-from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.instances import (
+    EndpointBinding,
+    EndpointDefinition,
+    ProviderDefinition,
+)
 from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
 from agent_search_gateway.contracts.results import ErrorResponse, KeywordSearchHit, SuccessResponse
 from agent_search_gateway.daemon.protocol import parse_response_frame
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability.request_ids import current_request_id
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
@@ -121,12 +120,33 @@ class _Web:
         self.name = name
         self.http = http_executor
 
-    async def search(self, query: str) -> list[KeywordSearchHit]:
+    async def search(
+        self, query: str, *, effective_options: PreparedOptions | None = None
+    ) -> list[KeywordSearchHit]:
+        assert effective_options is None
         rows = await self.http.request_json(
             "POST", f"https://{self.name}.test/search", stage="search", json_body={"query": query}
         )
         assert isinstance(rows, list)
         return [KeywordSearchHit(**row) for row in rows]
+
+
+def _processing() -> list[dict[str, object]]:
+    return [
+        {"interface": "processing", "enabled": True, "model": stage, "name": stage}
+        for stage in ("judge", "safety", "content_clean", "focus_summary")
+    ]
+
+
+def _standalone(name: str) -> ProviderDefinition:
+    binding = EndpointBinding(_Web, None, KeywordSearchHit, prefer_question)
+    return ProviderDefinition(
+        name,
+        {"search": EndpointDefinition.single("web", binding)},
+        authentication="none",
+        allowed_config_keys=frozenset(),
+        required_config_keys=frozenset(),
+    )
 
 
 def _config(command: Path, slots: int) -> dict[str, object]:
@@ -142,29 +162,26 @@ def _config(command: Path, slots: int) -> dict[str, object]:
     return {
         "providers": {
             "first": {
-                "web": {"enabled": True},
-                "fetch": {"enabled": False},
+                "search": [{"enabled": True}],
                 "credentials": member(),
             },
             "late": {
-                "web": {"enabled": True},
-                "fetch": {"enabled": False},
+                "search": [{"enabled": True}],
                 "credentials": member(),
             },
             "jina": {
-                "web": {"enabled": False},
-                "fetch": {"enabled": True},
+                "reader": [{"enabled": True}],
                 "credentials": member(api_url="https://fetch.test"),
             },
             **{
                 name: {
-                    "academic": {"enabled": True},
+                    ("works" if name == "openalex" else "search_works"): [{"enabled": True}],
                     "credentials": member(api_url=f"https://{name}.test", api_key_env=name.upper()),
                 }
                 for name in ("openalex", "core")
             },
             "unpaywall": {
-                "resolve": {"enabled": True},
+                "doi": [{"enabled": True}],
                 "credentials": member(api_url="https://oa.test", contact_email_env="CONTACT"),
             },
             "main": {
@@ -174,17 +191,23 @@ def _config(command: Path, slots: int) -> dict[str, object]:
                 "credentials": member(
                     api_url="https://main.test", api_key_env="KEY", max_concurrency=slots
                 ),
-                "web": {"enabled": True, "model": "configured-default"},
+                "instances": [
+                    *(
+                        {"interface": "web", "name": model, "enabled": True, "model": model}
+                        for model in ("small", "large")
+                    ),
+                    *_processing(),
+                ],
             },
             "antigravity": {
                 "command": str(command),
                 "max_concurrency": 1,
                 "timeout_seconds": 20,
-                "web": {"enabled": True, "model": "assistant"},
+                "instances": [{"enabled": True, "interface": "web", "model": "assistant"}],
             },
         },
         "fetch_llm": {
-            stage: {"providers": [{"provider": "main", "model": stage}]}
+            stage: {"providers": [{"provider": "main", "instance": stage}]}
             for stage in ("judge", "safety", "content_clean", "focus_summary")
         },
         "retry": {"max_attempts": 1},
@@ -231,9 +254,7 @@ class Scenario:
         self.home = home
         self.paths = RuntimePaths.from_home(home)
         self.runtime: Runtime
-        providers = {
-            "main": [{"interface": "web", "model": "small"}, {"interface": "web", "model": "large"}]
-        }
+        providers = {"main": [{"instance": "small"}, {"instance": "large"}]}
         self.request: dict[str, object] = {
             "keywords": ["graph", "sampling"],
             "question": QUESTION,
@@ -487,7 +508,7 @@ async def unified_gateway(home: Path | None = None, *, slots: int = 2) -> AsyncI
             home = Path(stack.enter_context(TemporaryDirectory(dir="/tmp")))
         scenario = Scenario(home, slots)
         socket = home / "agent.sock"
-        resolved, registry = _settings(home, socket, slots)
+        resolved = _settings(home, socket, slots)
         logger = logging.getLogger("agent_search_gateway")
         stack.callback(scenario.events.close)
         stack.callback(logger.setLevel, logger.level)
@@ -504,14 +525,17 @@ async def unified_gateway(home: Path | None = None, *, slots: int = 2) -> AsyncI
         scenario.runtime = await Runtime.build(
             resolved,
             scenario.paths,
-            registry=registry,
             http_client_factory=lambda **kw: httpx.AsyncClient(
                 transport=httpx.MockTransport(scenario.upstream), **kw
             ),
         )
         daemon = ForegroundDaemon(scenario.paths, runtime_factory=lambda: scenario.runtime)
         await stack.enter_async_context(_running_daemon(daemon))
-        assert [p.name for p in scenario.runtime.academic_search_providers] == ["openalex", "core"]
+        assert [
+            k.provider
+            for k, b in scenario.runtime.bindings.search_view.items()
+            if b.resolved.interface == "academic"
+        ] == ["openalex", "core"]
         try:
             yield scenario
         finally:
@@ -519,7 +543,7 @@ async def unified_gateway(home: Path | None = None, *, slots: int = 2) -> AsyncI
                 call.release.set()
 
 
-def _settings(home: Path, socket: Path, slots: int) -> tuple[ResolvedConfig, ProviderRegistry]:
+def _settings(home: Path, socket: Path, slots: int) -> ResolvedConfig:
     command = write_fake_cli(
         home,
         f"""
@@ -532,17 +556,9 @@ def _settings(home: Path, socket: Path, slots: int) -> tuple[ResolvedConfig, Pro
         print(json.dumps({{"status": "SUCCESS", "response": response}}))
         """,
     )
-    registry = build_default_registry()
+    registry = dict(builtin_definitions())
     for name in ("first", "late"):
-        registry.register(
-            WebProviderRegistration(
-                name,
-                ProviderCapabilities(search=True, fetch=False),
-                _Web,
-                frozenset(),
-                requires_api_key=False,
-            )
-        )
+        registry[name] = _standalone(name)
     config = resolve_config(
         _config(command, slots),
         registry,
@@ -552,10 +568,8 @@ def _settings(home: Path, socket: Path, slots: int) -> tuple[ResolvedConfig, Pro
             "CORE": "offline-core",
             "CONTACT": "test@example.org",
         },
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
     )
-    return config, registry
+    return config
 
 
 def _bind_ochre(
@@ -573,8 +587,9 @@ class _Ochre:
         self.endpoint = api_url
 
     async def search(
-        self, query: str, *, effective_options: PreparedOptions
+        self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
+        assert effective_options is not None
         fields = effective_options.values
         try:
             rows = await self.http.request_json(
@@ -598,24 +613,18 @@ class _Ochre:
 async def extension_gateway(
     home: Path, upstream: Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
 ) -> AsyncIterator[Runtime]:
-    registry = build_default_registry()
+    registry = dict(builtin_definitions())
     policy = OperationPolicy(protected=(("query",),))
-    registry.register(
-        WebProviderRegistration(
-            "ochre",
-            ProviderCapabilities(True, False),
-            _Ochre,
-            frozenset({"api_url"}),
-            requires_api_key=False,
-            operation_policies={"search": policy},
-            bind_search=_bind_ochre,
-        )
+    registry["ochre"] = ProviderDefinition(
+        "ochre",
+        {
+            "search": EndpointDefinition.single(
+                "web", EndpointBinding(_Ochre, policy, KeywordSearchHit, _bind_ochre)
+            )
+        },
+        authentication="none",
     )
-    registry.register(
-        WebProviderRegistration(
-            "first", ProviderCapabilities(True, False), _Web, frozenset(), requires_api_key=False
-        )
-    )
+    registry["first"] = _standalone("first")
     credentials = [
         {
             "api_url": f"https://{member}.test/search",
@@ -626,22 +635,25 @@ async def extension_gateway(
     settings: dict[str, object] = {
         "providers": {
             "ochre": {
-                "web": {
-                    "enabled": True,
-                    "extra_body": {"mode": "flexible", "filters": {"region": "all"}},
-                },
+                "search": [
+                    {
+                        "enabled": True,
+                        "extra_body": {"mode": "flexible", "filters": {"region": "all"}},
+                    }
+                ],
                 "credentials": credentials,
             },
-            "first": {"web": {"enabled": True}, "credentials": [{}]},
+            "first": {"search": [{"enabled": True}], "credentials": [{}]},
             "main": {
                 "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
+                "instances": _processing(),
                 "credentials": [{"api_url": "https://main.test", "api_key_env": "KEY"}],
             },
         },
         "fetch_llm": {
-            stage: {"providers": [{"provider": "main", "model": stage}]}
+            stage: {"providers": [{"provider": "main", "instance": stage}]}
             for stage in ("judge", "safety", "content_clean", "focus_summary")
         },
         "retry": {"max_attempts": 2, "base_delay_seconds": 0.001},
@@ -658,8 +670,18 @@ async def model_gateway(
     providers = settings["providers"]
     assert isinstance(providers, dict)
     settings["providers"] = {name: providers[name] for name in ("main", "antigravity")}
+    providers["main"]["instances"] = [
+        {"name": "private", "enabled": True, "interface": "web", "model": "private-model"},
+        {"name": "web", "enabled": True, "interface": "web", "model": "configured-default"},
+        *_processing(),
+    ]
+    providers["antigravity"]["instances"].append(
+        {"name": "private", "enabled": True, "interface": "web", "model": "private-agent"}
+    )
     settings["retry"] = {"max_attempts": 2, "base_delay_seconds": 0.001}
-    async with _registered_gateway(home, settings, build_default_registry(), upstream) as runtime:
+    async with _registered_gateway(
+        home, settings, dict(builtin_definitions()), upstream
+    ) as runtime:
         yield runtime
 
 
@@ -667,15 +689,13 @@ async def model_gateway(
 async def _registered_gateway(
     home: Path,
     settings: dict[str, object],
-    registry: ProviderRegistry,
+    registry: dict[str, ProviderDefinition],
     upstream: Callable[[httpx.Request], httpx.Response]
     | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
     *,
     environment: dict[str, str] | None = None,
 ) -> AsyncIterator[Runtime]:
     paths = RuntimePaths.from_home(home)
-    academic = build_default_academic_registry()
-    resolvers = build_default_oa_resolver_registry()
     environment = environment or {
         "KEY": "private-credential",
         "CONTACT": "test@example.org",
@@ -686,15 +706,10 @@ async def _registered_gateway(
         settings,
         registry,
         environment,
-        academic_registry=academic,
-        oa_resolver_registry=resolvers,
     )
     runtime = await Runtime.build(
         config,
         paths,
-        registry=registry,
-        academic_registry=academic,
-        oa_resolver_registry=resolvers,
         http_client_factory=lambda **kw: httpx.AsyncClient(
             transport=httpx.MockTransport(upstream), **kw
         ),
@@ -783,7 +798,7 @@ async def interface_gateway(
 ) -> AsyncIterator[Runtime]:
     settings["providers"]["antigravity"]["command"] = str(traffic.command)
     async with _registered_gateway(
-        home, settings, build_default_registry(), traffic.respond, environment=MIGRATION_ENV
+        home, settings, dict(builtin_definitions()), traffic.respond, environment=MIGRATION_ENV
     ) as runtime:
         yield runtime
 
@@ -913,19 +928,20 @@ async def alphaxiv_gateway() -> AsyncIterator[AlphaXivScenario]:
         assert isinstance(providers, dict)
         settings["providers"] = {
             "arxiv": {
-                "academic": {"enabled": True},
+                "query": [{"enabled": True}],
                 "credentials": [{"api_url": "https://arxiv.test/query"}],
             },
             "alphaxiv": {
-                "academic": {"enabled": True, "extra_body": {"difficulty": 5}},
-                "fetch": {"enabled": True},
+                "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
+                "lookup_paper": [{"enabled": True}],
+                "get_paper_content": [{"enabled": True}],
                 "credentials": [
                     {"api_url": "https://alphaxiv.test/mcp/v1", "api_key_env": "ALPHAXIV"}
                 ],
             },
             "epochal": {
-                "web": {"enabled": True},
-                "fetch": {"enabled": True},
+                "search": [{"enabled": True}],
+                "fetch": [{"enabled": True}],
                 "credentials": [{"api_url": "https://epochal.test", "api_key_env": "EPOCHAL"}],
             },
             "unpaywall": providers["unpaywall"],
@@ -934,7 +950,7 @@ async def alphaxiv_gateway() -> AsyncIterator[AlphaXivScenario]:
         async with (
             asyncio.timeout(20),
             _registered_gateway(
-                home, settings, build_default_registry(), scenario.upstream
+                home, settings, dict(builtin_definitions()), scenario.upstream
             ) as runtime,
         ):
             scenario.runtime = runtime

@@ -10,9 +10,9 @@ from tempfile import TemporaryDirectory
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.requests import parse_search_request
 from agent_search_gateway.errors import ErrorCode, GatewayError
-from agent_search_gateway.orchestrators.search_plan import prepare_plan
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.search.plan import prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from tests.docs.test_installation_contract import mcp_request_examples
@@ -49,8 +49,283 @@ _LLM = (("deepseek_llm", "web", 0), ("deepseek_llm", "academic", 0))
 _AGENT = (("antigravity", "web", 0), ("antigravity", "academic", 0))
 _WEB = ("valyu", "web", 0)
 _PAPER = ("valyu", "academic", 0)
-_WEB_ONLY = {"valyu": [{"interface": "web"}]}
+_WEB_ONLY = {"valyu": [{"instance": "web"}]}
 _INVALID_INTERFACE = {"valyu": [{}, {"interface": "fetch"}]}
+
+
+async def test_documented_search_expansion_across_shared_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("mcp")
+    from unittest.mock import AsyncMock
+
+    from agent_search_gateway.daemon.server import ForegroundDaemon
+    from agent_search_gateway.observability.context import current_invocation
+    from tests.acceptance.test_gateway_workflows import _running_daemon
+    from tests.mcp._support import http_frontend
+    from tests.mcp.test_stdio import _text
+    from tests.support.http import llm_text_response
+    from tests.support.instance_gateway import example_runtime
+    from tests.support.search_markdown import VALID_BLOCK, web_markdown
+
+    question = "有哪些公开的检索评测方法？"
+    keywords = ["retrieval", "evaluation"]
+    selected = {
+        "tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}],
+        "valyu": [{"instance": "papers"}],
+    }
+    partial = [("tavily", "deep"), ("valyu", "papers")]
+    generated = [("openai_main", "papers"), ("antigravity", "general")]
+    all_search = [("tavily", "fast"), partial[0], ("valyu", "general"), partial[1], *generated]
+    sends: list[tuple[int, str, str, dict[str, object]]] = []
+    agent = AsyncMock(return_value=web_markdown())
+    monkeypatch.setattr("agent_search_gateway.providers.agent.runner.run_antigravity", agent)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        call = current_invocation()
+        assert call and call.instance and call.position is not None and call.ordinal == 0
+        body = json.loads(request.content)
+        sends.append((call.position, call.provider, call.instance, body))
+        if request.url.host == "openai.test":
+            assert question in body["messages"][-1]["content"]
+            return llm_text_response(request, VALID_BLOCK)
+        if request.url.host == "valyu.test":
+            if call.instance == "papers":
+                assert body["query"] == "retrieval evaluation"
+                paper = {
+                    "id": "v",
+                    "source_type": "paper",
+                    "title": "Valyu",
+                    "url": "https://v.test/p",
+                }
+                return httpx.Response(200, json={"success": True, "results": [paper]})
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "results": [{"url": "https://v.test/web", "description": "Web"}],
+                },
+            )
+        assert request.url.host == "tavily.test" and body["query"] == question
+        hit = {"url": f"https://example.org/{call.instance}", "content": call.instance}
+        return httpx.Response(200, json={"results": [hit]})
+
+    with TemporaryDirectory(dir="/tmp") as directory:
+        home = Path(directory)
+        paths = RuntimePaths.from_home(home)
+        async with (
+            asyncio.timeout(25),
+            example_runtime(home, respond) as runtime,
+            _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)),
+            http_frontend(home) as client,
+        ):
+            status = json.loads(_text(await client.call_tool("status", {})))["providers"]
+            public = [
+                (provider, instance)
+                for provider, row in status.items()
+                for instance in row["instances"]
+            ]
+            assert public == [
+                ("tavily", "fast"),
+                ("tavily", "deep"),
+                ("tavily", "basic"),
+                ("tavily", "advanced"),
+                ("valyu", "general"),
+                ("valyu", "papers"),
+                ("jina", "reader"),
+                *generated,
+            ]
+            lines = (await cli(home, "asg", "status")).splitlines()
+            assert len(lines[2:-1]) == 9
+            for line, (name, instance) in zip(lines[2:-1], public, strict=True):
+                assert f'provider="{name}"' in line and f'instance="{instance}"' in line
+            assert not sends and not agent.called
+            for extra, expected in (
+                ({"providers": selected}, partial),
+                ({"providers": selected, "include_others": True}, partial + generated),
+                ({}, all_search),
+            ):
+                fields = {"question": question, "keywords": keywords, **extra}
+                argv = ["search", "--question", question, "--keywords", *keywords]
+                if extra:
+                    argv.extend(["--providers", json.dumps(selected)])
+                if "include_others" in extra:
+                    argv.append("--include-others")
+                outputs = []
+                for frontend in ("cli", "socket", "mcp"):
+                    agent.reset_mock()
+                    sends.clear()
+                    if frontend == "mcp":
+                        data = _text(await client.call_tool("search", fields))
+                    else:
+                        path = (
+                            await cli(home, "asg", *argv)
+                            if frontend == "cli"
+                            else await frame(paths, "search", fields)
+                        )
+                        data = Path(path).read_text(encoding="utf-8")
+                    outputs.append(data)
+                    assert len(data.splitlines()) == len(expected)
+                    assert [(i, p, n) for i, p, n, _ in sorted(sends)] == [
+                        (i, p, n) for i, (p, n) in enumerate(expected) if p != "antigravity"
+                    ]
+                    assert agent.await_count == int(len(expected) > 2)
+                    if agent.await_args is not None:
+                        assert question in agent.await_args.args[1][-1]["content"]
+                    for _, provider, name, body in sends:
+                        if provider == "tavily":
+                            assert body.get("max_results") == (5 if extra else None)
+                            assert body["search_depth"] == (
+                                "basic" if name == "fast" else "advanced"
+                            )
+                assert outputs[0] == outputs[1] == outputs[2]
+
+
+async def test_parallel_deep_overrides_do_not_leak_across_requests() -> None:
+    from agent_search_gateway.daemon.server import ForegroundDaemon
+    from tests.acceptance.test_gateway_workflows import _running_daemon
+    from tests.support.instance_gateway import example_runtime
+
+    sends: list[dict[str, object]] = []
+    both = asyncio.Event()
+    question = "Same question"
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sends.append(body)
+        if len(sends) == 2:
+            both.set()
+        await both.wait()
+        # The URL store keeps the first abstract for a URL across requests.
+        label = str(body.get("max_results", "default"))
+        hit = {"url": f"https://example.org/answer/{label}", "content": label}
+        return httpx.Response(200, json={"results": [hit]})
+
+    with TemporaryDirectory(dir="/tmp") as directory:
+        home = Path(directory)
+        paths = RuntimePaths.from_home(home)
+        async with (
+            asyncio.timeout(10),
+            example_runtime(home, respond) as runtime,
+            _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)),
+        ):
+
+            async def search(name: str, limit: int | None = None) -> str:
+                entry: dict[str, object] = {"instance": name}
+                if limit is not None:
+                    entry["extra_body"] = {"max_results": limit}
+                path = await frame(
+                    paths, "search", {"question": question, "providers": {"tavily": [entry]}}
+                )
+                return str(json.loads(Path(path).read_text())["abstract"])
+
+            first, second = await asyncio.gather(search("deep", 3), search("deep", 7))
+            assert (first, second) == ("3", "7")
+            assert await search("fast") == "default"
+            assert await search("deep") == "default"
+            assert len(sends) == 4 and all(body["query"] == question for body in sends)
+            assert {body["max_results"] for body in sends[:2]} == {3, 7}
+            assert [body["search_depth"] for body in sends] == [
+                "advanced",
+                "advanced",
+                "basic",
+                "advanced",
+            ]
+            assert all("max_results" not in body for body in sends[2:])
+
+
+async def test_deep_override_costs_one_call_across_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("mcp")
+    from collections.abc import Mapping
+    from unittest.mock import AsyncMock
+
+    from agent_search_gateway.contracts.instances import InstanceKey
+    from agent_search_gateway.contracts.requests import SearchRequest
+    from agent_search_gateway.daemon.server import ForegroundDaemon
+    from agent_search_gateway.observability.request_ids import current_request_id
+    from agent_search_gateway.runtime.bindings import BoundInstance
+    from agent_search_gateway.search import execution
+    from agent_search_gateway.search.plan import SearchPlan, WebCall
+    from tests.acceptance.test_gateway_workflows import _running_daemon
+    from tests.mcp._support import captured_stdio, http_frontend
+    from tests.mcp.test_stdio import _text
+    from tests.support.instance_gateway import example_runtime
+
+    question = "Which studies evaluate retrieval?"
+    providers = {"tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}]}
+    fields = {"question": question, "providers": providers}
+    argv = ["search", "--question", question, "--providers", json.dumps(providers)]
+    plans: list[tuple[str | None, SearchPlan]] = []
+    sends: list[tuple[str | None, str, str, bytes]] = []
+    original = prepare_plan
+
+    def record_plan(
+        request: SearchRequest, search_view: Mapping[InstanceKey, BoundInstance]
+    ) -> SearchPlan:
+        plan = original(request, search_view)
+        plans.append((current_request_id(), plan))
+        return plan
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append((current_request_id(), request.method, str(request.url), request.content))
+        hit = {"url": "https://example.org/deep", "content": "Deep result"}
+        return httpx.Response(200, json={"results": [hit]})
+
+    monkeypatch.setattr(execution, "prepare_plan", record_plan)
+    with TemporaryDirectory(dir="/tmp") as directory:
+        home = Path(directory)
+        paths = RuntimePaths.from_home(home)
+        agent = AsyncMock(side_effect=AssertionError("Unexpected Agent invocation"))
+        monkeypatch.setattr("agent_search_gateway.providers.agent.runner.run_antigravity", agent)
+        async with (
+            asyncio.timeout(25),
+            example_runtime(home, respond) as runtime,
+            _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)),
+        ):
+            previous: str | None = None
+            for frontend in ("asg", "agent-search-gateway", "stdio", "http"):
+                plans.clear()
+                sends.clear()
+                before = set(paths.results_dir.glob("search-*.jsonl"))
+                if frontend == "stdio":
+                    with captured_stdio(home) as capture:
+                        async with capture.client as client:
+                            result = _text(await client.call_tool("search", fields))
+                elif frontend == "http":
+                    async with http_frontend(home) as client:
+                        result = _text(await client.call_tool("search", fields))
+                else:
+                    result = await cli(home, frontend, *argv)
+
+                ((request_id, plan),) = plans
+                assert request_id and not plan.skipped
+                (call,) = plan.calls
+                assert isinstance(call, WebCall)
+                assert call.key == InstanceKey("tavily", "deep")
+                assert (call.interface, call.ordinal, call.position) == ("web", 0, 0)
+                assert call.binding.query == question
+                ((sent_id, method, url, body),) = sends
+                assert (sent_id, method, url) == (request_id, "POST", "https://tavily.test/search")
+                assert json.loads(body) == {
+                    "query": question,
+                    "search_depth": "advanced",
+                    "max_results": 5,
+                }
+                agent.assert_not_called()
+
+                path = paths.results_dir / f"search-{request_id}.jsonl"
+                assert set(paths.results_dir.glob("search-*.jsonl")) - before == {path}
+                data = path.read_text(encoding="utf-8")
+                assert result == (data if frontend in {"stdio", "http"} else str(path.resolve()))
+                assert previous is None or previous == data
+                previous = data
+                assert json.loads(data) == {
+                    "type": "web",
+                    "url": "https://example.org/deep",
+                    "abstract": "Deep result",
+                }
 
 
 @pytest.mark.parametrize(
@@ -70,7 +345,7 @@ _INVALID_INTERFACE = {"valyu": [{}, {"interface": "fetch"}]}
             id="include",
         ),
         pytest.param(
-            {"providers": {"valyu": [{}, {"interface": "web"}]}},
+            {"providers": {"valyu": [{}, {"instance": "web"}]}},
             False,
             (_WEB, _PAPER, ("valyu", "web", 1)),
             None,
@@ -84,7 +359,7 @@ _INVALID_INTERFACE = {"valyu": [{}, {"interface": "fetch"}]}
             id="skip-all",
         ),
         pytest.param(
-            {"providers": {"deepseek_llm": [{"interface": "web"}]}, "include_others": True},
+            {"providers": {"deepseek_llm": [{"instance": "web"}]}, "include_others": True},
             True,
             (_DEEPSEEK, _WEB, _PAPER),
             None,
@@ -92,7 +367,7 @@ _INVALID_INTERFACE = {"valyu": [{}, {"interface": "fetch"}]}
         ),
         pytest.param(
             {
-                "providers": {"valyu": [{}], "deepseek": [{}, {"interface": "academic"}]},
+                "providers": {"valyu": [{}], "deepseek": [{}, {"instance": "academic"}]},
                 "include_others": True,
             },
             False,
@@ -146,7 +421,7 @@ async def test_interface_matrix_matches_cli_and_mcp_for_the_same_toml(
     if fields.get("include_others"):
         argv.append("--include-others")
 
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     clock = QuotaClock(monkeypatch)
     with TemporaryDirectory(dir="/tmp") as directory:
         home = Path(directory)
@@ -165,14 +440,14 @@ async def test_interface_matrix_matches_cli_and_mcp_for_the_same_toml(
             Client(stdio_client(params), cache=None) as stdio,
             http_frontend(home) as http,
         ):
-            catalog = runtime.search_orchestrator._catalog
+            catalog = runtime.bindings.search_view
             if error:
                 with pytest.raises(GatewayError) as failed:
                     prepare_plan(parse_search_request(fields), catalog).require_calls()
                 assert failed.value.code is error
             else:
                 calls = prepare_plan(parse_search_request(fields), catalog).require_calls()
-                actual = tuple((c.key.provider, c.key.interface, c.ordinal) for c in calls)
+                actual = tuple((c.key.provider, c.interface, c.ordinal) for c in calls)
                 assert actual == expected
 
             previous: str | None = None
@@ -245,11 +520,11 @@ async def test_mcp_discovery_examples_reach_eligible_interfaces(
     from tests.mcp._support import http_frontend
     from tests.mcp.test_stdio import _text
 
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     settings, _ = migration_example()
     for name in ("arxiv", "dblp"):
         settings["providers"][name] = {
-            "academic": {"enabled": True},
+            ("query" if name == "arxiv" else "search_publ"): [{"enabled": True}],
             "credentials": [{"api_url": f"https://{name}.test/query"}],
         }
     clock = QuotaClock(monkeypatch)
@@ -259,7 +534,7 @@ async def test_mcp_discovery_examples_reach_eligible_interfaces(
     question = {"question": both["question"]}
     assert terms["keywords"] == ["graph neural networks", "molecular properties"]
     assert question["question"] == "How do graph neural networks predict molecular properties?"
-    academic = {"providers": {"valyu": [{"interface": "academic"}]}}
+    academic = {"providers": {"valyu": [{"instance": "academic"}]}}
     arxiv = ("arxiv", "academic", 0)
     dblp = ("dblp", "academic", 0)
     all_calls = (_DEEPSEEK, *_LLM, _WEB, _PAPER, *_AGENT, arxiv, dblp)
@@ -299,9 +574,9 @@ async def test_mcp_discovery_examples_reach_eligible_interfaces(
 
             invalid_providers: list[dict[str, object]] = [
                 {"Valyu": [{}]},
-                {"valyu": [{"model": "private-marker"}]},
+                {"valyu": [{"instance": "private-marker"}]},
                 {"antigravity": [{"extra_body": {"private": "private-marker"}}]},
-                {"deepseek": [{"interface": "academic"}]},
+                {"deepseek": [{"instance": "academic"}]},
             ]
             for invalid in invalid_providers:
                 args = {**terms, "providers": invalid}
@@ -372,7 +647,7 @@ async def test_unfamiliar_registration_routes_without_shared_code_changes() -> N
         return httpx.Response(200, json=[row])
 
     fields = {"keywords": ["graph", "sampling"], "question": "Which graphs?"}
-    index = {"ochre": [{"interface": "web", "extra_body": {"mode": "index"}}]}
+    index = {"ochre": [{"instance": "search", "extra_body": {"mode": "index"}}]}
     argv = ["search", "--keywords", "graph", "sampling", "--question", "Which graphs?"]
     with TemporaryDirectory(dir="/tmp") as directory:
         home = Path(directory)
@@ -383,14 +658,18 @@ async def test_unfamiliar_registration_routes_without_shared_code_changes() -> N
             http_frontend(home) as client,
         ):
             invalid = {
-                "first": [{"interface": "web"}],
+                "first": [{"instance": "search"}],
                 "ochre": [
-                    {"interface": "web", "extra_body": {"mode": "index", "query": "private-marker"}}
+                    {
+                        "instance": "search",
+                        "extra_body": {"mode": "index", "query": "private-marker"},
+                    }
                 ],
             }
             result = await client.call_tool("search", {"question": "q", "providers": invalid})
             assert _text(result, error=True) == (
                 "bad_request: Invalid request. Check the supplied selectors and options."
+                " Use status to choose an instance. Model and interface are display fields only."
             )
             assert not sends and not runtime.store._records
             assert not list(paths.results_dir.glob("*"))
@@ -455,9 +734,9 @@ async def _mixed_search(
 ) -> bytes:
     error = scenario.mode == "failure"
     providers: dict[str, object] = {
-        "epochal": [{"interface": "web"}],
-        "arxiv": [{"interface": "academic"}],
-        "alphaxiv": [{"interface": "academic"}],
+        "epochal": [{"instance": "search"}],
+        "arxiv": [{"instance": "query"}],
+        "alphaxiv": [{}],
     }
     keywords = ["graph", "search sampling"]
     before = set(scenario.paths.results_dir.glob("*"))

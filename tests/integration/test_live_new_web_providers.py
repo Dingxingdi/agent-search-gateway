@@ -9,23 +9,27 @@ import httpx
 import pytest
 
 from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.providers.defaults import YouComAdapter
 from agent_search_gateway.providers.http import (
-    HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.live_config import build_live_config, direct_adapters, live_retry
+from tests.support.live_config import build_live_config, direct_adapters, direct_client
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
     reason="live provider integration tests are opt-in",
 )
 
-_PROVIDERS = ("doubao", "youcom", "keenable", "open_websearch")
+_PROVIDERS = {
+    "doubao": {"search": "web_search", "fetch": "fetch"},
+    "youcom": {"search": "search", "fetch": "contents"},
+    "keenable": {"search": "search", "fetch": "fetch"},
+    "open_websearch": {"search": "search", "fetch": "fetch_web"},
+}
 _ENGINES = ("bing", "duckduckgo")
 _KNOWN_CODES = frozenset(
     {
@@ -143,9 +147,9 @@ async def _run(provider: str, stage: str) -> None:
         credential = {"api_url": root}
         if stage == "search":
             extra = {"engines": list(_ENGINES)}
+    endpoint = _PROVIDERS[provider][stage]
     config = build_live_config(
-        provider,
-        "web" if stage == "search" else "fetch",
+        InstanceKey(provider, endpoint),
         os.environ,
         timeout=30,
         credential=credential,
@@ -162,12 +166,12 @@ async def _run(provider: str, stage: str) -> None:
     started = time.monotonic()
     failed = False
     try:
-        async with httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=None),
+        async with direct_client(
+            config,
             event_hooks={"request": [observed.request], "response": [observed.response]},
         ) as client:
             adapters, options = direct_adapters(config, client)
-            adapter = adapters.require_web()
+            adapter = adapters.require_web((endpoint, "web" if stage == "search" else "fetch"))
             if stage == "search":
                 if not isinstance(adapter, KeywordSearchProvider):
                     raise TypeError("Expected a search adapter")
@@ -219,12 +223,12 @@ async def _run(provider: str, stage: str) -> None:
         pytest.fail(f"{provider}/{stage}: {metrics['category']}", pytrace=False)
 
 
-@pytest.mark.parametrize("provider", _PROVIDERS, ids=_PROVIDERS)
+@pytest.mark.parametrize("provider", _PROVIDERS, ids=list(_PROVIDERS))
 async def test_live_search_returns_valid_urls(provider: str) -> None:
     await _run(provider, "search")
 
 
-@pytest.mark.parametrize("provider", _PROVIDERS, ids=_PROVIDERS)
+@pytest.mark.parametrize("provider", _PROVIDERS, ids=list(_PROVIDERS))
 async def test_live_fetch_returns_nonempty_content(provider: str) -> None:
     await _run(provider, "fetch")
 
@@ -304,25 +308,38 @@ async def _run_youcom_mcp(query: str, transport: httpx.AsyncBaseTransport | None
         )
 
     try:
-        async with httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=None),
-            transport=transport,
-            follow_redirects=False,
-            event_hooks={"request": [guard]},
+        credential = {"api_url": _MCP_ENDPOINT}
+        search = build_live_config(
+            InstanceKey("youcom", "search"),
+            {},
+            attempts=1,
+            timeout=30,
+            credential=credential,
+            anonymous=True,
+        )
+        async with direct_client(
+            search, transport=transport, event_hooks={"request": [guard]}
         ) as client:
-            # This intentionally keyless MCP route is separate from the REST template.
-            executor = HttpExecutor(
-                client, live_retry(timeout=30, attempts=1), provider_name="youcom"
-            )
-            adapter = YouComAdapter(
-                name="youcom", api_url=_MCP_ENDPOINT, secret=None, http_executor=executor
-            )
-            hits = await adapter.search(query)
+            adapters, options = direct_adapters(search, client)
+            searcher = adapters.require_web(("search", "web"))
+            assert isinstance(searcher, KeywordSearchProvider)
+            hits = await searcher.search(query, effective_options=options)
             if hits:
                 target = normalize_url(hits[0].url)
                 report("PASS", "success", hits=len(hits))
                 stage, count, started = "extract", 0, time.monotonic()
-                candidate = await adapter.fetch(target)
+                extract = build_live_config(
+                    InstanceKey("youcom", "contents"),
+                    {},
+                    attempts=1,
+                    timeout=30,
+                    credential=credential,
+                    anonymous=True,
+                )
+                adapters, options = direct_adapters(extract, client)
+                fetcher = adapters.require_web(("contents", "fetch"))
+                assert isinstance(fetcher, URLFetchProvider)
+                candidate = await fetcher.fetch(target, effective_options=options)
                 size = len(candidate.raw_content)
                 if candidate.raw_content.strip() and candidate.raw_content == candidate.content:
                     report("PASS", "success", content_length=size)

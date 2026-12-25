@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -16,23 +17,32 @@ from agent_search_gateway.contracts.execution import (
     OAResolver,
 )
 from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import (
+    SearchRequest,
+    URLFetchRequest,
+    parse_search_request,
+)
 from agent_search_gateway.contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import SearchRequest
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from tests.orchestrators.test_keyword_search_pipeline import _stages
 from tests.support.fakes import (
     FakeAcademicSearchProvider,
     FakeKeywordSearchProvider,
     FakeLLMClient,
     FakeOAResolver,
 )
-from tests.support.llm_stages import make_llm_stages
+from tests.support.llm_stages import pooled_test_llm
 from tests.support.logging import structured_test_logger
+from tests.support.search_view import (
+    agent_instance,
+    llm_instance,
+    paper_instance,
+    search_view,
+    web_instance,
+)
 
 PRIORITY = ("arxiv", "semantic_scholar", "openalex", "dblp", "crossref", "core")
 
@@ -61,22 +71,19 @@ def _hit(
 
 def _orchestrator(
     tmp_path: Path,
-    providers: list[object],
+    providers: Sequence[AcademicSearchProvider],
     *,
-    resolver: object | None = None,
+    resolver: OAResolver | None = None,
     store: URLStore | None = None,
-    logger: object | None = None,
-) -> SearchOrchestrator:
-    return SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=(),
-        stages=_stages(),
-        academic_providers=providers,  # type: ignore[arg-type]
+    logger: logging.Logger | None = None,
+) -> SearchExecutor:
+    return SearchExecutor(
+        search_view=search_view(*(paper_instance(p) for p in providers)),
         paper_aggregator=PaperAggregator(PRIORITY),
-        paper_resolver=resolver,  # type: ignore[arg-type]
+        paper_resolver=resolver,
         store=store or URLStore(),
         result_writer=ResultWriter(tmp_path),
-        logger=logger,  # type: ignore[arg-type]
+        logger=logger or logging.getLogger("agent_search_gateway.search.execution"),
     )
 
 
@@ -182,7 +189,7 @@ async def test_valyu_and_semantic_scholar_merge_strong_ids_and_keep_sparse_resul
             }
         ]
     )
-    providers = [
+    providers: list[AcademicSearchProvider] = [
         SemanticScholarProvider(scholar_http),
         ValyuProvider(valyu_http, api_key=SecretValue("fixture")),
     ]
@@ -366,31 +373,34 @@ def _generated_search(
     native: Sequence[AcademicSearchProvider] = (),
     web: Sequence[FakeKeywordSearchProvider] = (),
     resolver: OAResolver | None = None,
-) -> SearchOrchestrator:
+) -> SearchExecutor:
     papers = LLMInvocation("custom", "papers")
-    agents = (AgentInvocation("antigravity", "papers"),) if runner else ()
-    stages = make_llm_stages(
-        {"custom": FakeLLMClient("custom", text_result=markdown)},
-        judge=papers,
-        safety=papers,
-        content_clean=papers,
-        focus_summary=papers,
-        agent_runners={"antigravity": runner} if runner else {},
+    client = pooled_test_llm(FakeLLMClient("custom", text_result=markdown))
+    agents = (
+        [
+            agent_instance(
+                runner,
+                AgentInvocation("antigravity", "papers"),
+                instance="papers",
+                interface="academic",
+            )
+        ]
+        if runner
+        else []
     )
-    return SearchOrchestrator(
-        keyword_providers=web,
-        academic_providers=native,
-        llm_invocations=(),
-        academic_llm_invocations=(papers,),
-        llm_protocols={"custom": ("openai", "chat_completions")},
-        academic_agent_invocations=agents,
-        provider_order=(
-            "custom",
-            *(agent.provider for agent in agents),
-            *(provider.name for provider in web),
-            *(provider.name for provider in native),
+    return SearchExecutor(
+        search_view=search_view(
+            llm_instance(
+                client,
+                papers,
+                instance="papers",
+                interface="academic",
+                api_endpoint="chat_completions",
+            ),
+            *agents,
+            *(web_instance(p) for p in web),
+            *(paper_instance(p) for p in native),
         ),
-        stages=stages,
         paper_resolver=resolver,
         store=store,
         result_writer=ResultWriter(tmp_path),
@@ -722,7 +732,7 @@ async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetc
     )
     client = _FlowClient()
     fetch = build_fetch(store, client, [web])
-    assert await fetch.url_fetch(landing) == "landing body"
+    assert await fetch.url_fetch(URLFetchRequest(landing)) == "landing body"
 
     path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac001812"))
     row = json.loads(path.read_text())
@@ -739,7 +749,7 @@ async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetc
     assert store.get(pdf) is None and web.calls == [landing]
 
     web.result = URLFetchCandidate(raw_content="PDF extracted text")
-    assert await fetch.url_fetch(pdf) == client.clean_output
+    assert await fetch.url_fetch(URLFetchRequest(pdf)) == client.clean_output
     assert store.get(pdf) == URLRecord(
         pdf, "PDF extracted text", client.clean_output, "", URLStatus.READY
     )
@@ -834,7 +844,7 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
         def executor(name: str) -> HttpExecutor:
             return HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name)
 
-        providers: list[object] = [
+        providers: list[AcademicSearchProvider] = [
             CrossrefProvider(executor("crossref"), api_url="https://crossref.test"),
             OpenAlexProvider(
                 executor("openalex"),

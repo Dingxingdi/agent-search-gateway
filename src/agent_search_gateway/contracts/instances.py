@@ -26,12 +26,6 @@ class InstanceKey:
     instance: str
 
 
-@dataclass(frozen=True, slots=True)
-class ProviderCapabilities:
-    search: bool
-    fetch: bool
-
-
 NativeInterface: TypeAlias = Literal["web", "academic", "fetch", "resolve"]
 AdapterKey: TypeAlias = tuple[str, NativeInterface]
 Requirement: TypeAlias = Literal["none", "optional", "required"]

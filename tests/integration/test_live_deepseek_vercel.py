@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpStatusFailure
 from agent_search_gateway.url_normalization import normalize_url
@@ -340,17 +341,16 @@ async def _probe(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _TOTAL_TIMEOUT
     config = live_config.build_live_config(
-        "deepseek",
-        "web" if stage == "search" else "fetch",
+        InstanceKey("deepseek", stage),
         {_KEY_REF: key},
         attempts=1,
         credential={"api_url": _ORIGIN, "api_key_env": _KEY_REF},
     )
     (provider,) = (p for p in config.providers if p.kind == "native")
-    (interface,) = provider.interfaces.values()
+    (instance,) = provider.instances
     report = report or _Report()
     report.simulated = transport is not None
-    guard = _Guard(_headers(key), _expected_body(stage, interface.extra_body), report)
+    guard = _Guard(_headers(key), _expected_body(stage, instance.defaults), report)
     async with (
         asyncio.timeout_at(deadline),
         _ProbeClient(
@@ -363,7 +363,9 @@ async def _probe(
         ) as client,
     ):
         adapters, options = live_config.direct_adapters(config, client)
-        adapter = adapters.require_web()
+        adapter = adapters.require_web(
+            ("search", "web") if stage == "search" else ("fetch", "fetch")
+        )
         output: list[KeywordSearchHit] | URLFetchCandidate
         if stage == "search" and isinstance(adapter, KeywordSearchProvider):
             output = await adapter.search(_QUERY, effective_options=options)
@@ -792,7 +794,7 @@ async def test_probe_sends_once_and_closes(stage: _Stage) -> None:
 
 async def test_probe_checks_resolved_search_options() -> None:
     template = live_config.provider_template("deepseek")
-    template["web"]["extra_body"] = {"count": 5, "localization": "192.0.2.1"}
+    template["search"][0]["extra_body"] = {"count": 5, "localization": "192.0.2.1"}
     transport = _MockTransport(lambda _: httpx.Response(200, json=_pair("search")))
     with patch.object(live_config, "provider_template", return_value=template):
         await _probe("search", _ENV, transport=transport)

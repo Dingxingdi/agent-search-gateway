@@ -10,26 +10,25 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from agent_search_gateway.llm import stages as stage_module
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import SearchEntry, SearchRequest
-from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.observability.request_ids import bind_request_id
-from agent_search_gateway.orchestrators import search as search_module
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
+from agent_search_gateway.search import execution as search_module
+from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.orchestrators.test_keyword_provider_filtering import _build as _build_keyword
-from tests.orchestrators.test_keyword_search_pipeline import _orchestrator, _stages
+from tests.orchestrators.test_keyword_search_pipeline import _orchestrator
 from tests.orchestrators.test_url_fetch_flow import _build as _build_fetch
 from tests.orchestrators.test_url_fetch_flow import _FlowClient
 from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger
+from tests.support.search_view import search_view, web_instance
 
 
 async def test_baiduqianfan_results_use_existing_url_normalization_and_dedup(
@@ -61,10 +60,7 @@ async def test_baiduqianfan_results_use_existing_url_normalization_and_dedup(
             },
         ]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("sample"), http_executor=http
-    )
-    orchestrator, store, _, _ = _build_keyword(tmp_path, [adapter])
+    orchestrator, store, _ = _build_keyword(tmp_path, [], qianfan=http)
 
     path = Path(
         await orchestrator.search(SearchRequest(keywords=("query",)), request_id="13131313")
@@ -92,7 +88,7 @@ async def test_baiduqianfan_results_use_existing_url_normalization_and_dedup(
     [("  \t ", URLStatus.NEED_FETCH), ("Original article.", URLStatus.NEED_JUDGE)],
 )
 async def test_baiduqianfan_admits_natural_body_and_abstract(
-    tmp_path: Path, raw_content: str, status: URLStatus
+    tmp_path: Path, raw_content: str, status: URLStatus, no_body_stages: None
 ) -> None:
     http = RecordingJsonExecutor(
         [
@@ -110,11 +106,7 @@ async def test_baiduqianfan_admits_natural_body_and_abstract(
             },
         ]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("sample"), http_executor=http
-    )
-    orchestrator, store, client, _ = _build_keyword(tmp_path, [adapter])
-    client.json_result = {"ok": False}
+    orchestrator, store, _ = _build_keyword(tmp_path, [], qianfan=http)
 
     path = Path(
         await orchestrator.search(SearchRequest(keywords=("query",)), request_id="14141414")
@@ -129,13 +121,13 @@ async def test_baiduqianfan_admits_natural_body_and_abstract(
     assert snapshot is not None and snapshot.status is status
     assert snapshot.abstract == "Retained abstract"
     assert (snapshot.raw_content, snapshot.content) == (raw_content.strip(), "")
-    assert client.json_calls == client.text_calls == []
 
 
 @pytest.mark.parametrize("with_title", [False, True], ids=["url-only", "title-only"])
 async def test_baiduqianfan_media_preserves_abstract_without_body_processing(
     tmp_path: Path,
     with_title: bool,
+    no_body_stages: None,
 ) -> None:
     def media(source: str, kind: str) -> dict[str, object]:
         url = f"https://example.com/{source}-{kind}"
@@ -160,10 +152,7 @@ async def test_baiduqianfan_media_preserves_abstract_without_body_processing(
             },
         ]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("sample"), http_executor=http
-    )
-    orchestrator, store, client, _ = _build_keyword(tmp_path, [adapter])
+    orchestrator, store, _ = _build_keyword(tmp_path, [], qianfan=http)
 
     path = Path(
         await orchestrator.search(SearchRequest(keywords=("query",)), request_id="15151515")
@@ -182,15 +171,13 @@ async def test_baiduqianfan_media_preserves_abstract_without_body_processing(
         snapshot = store.get(normalize_url(f"https://example.com/{suffix}"))
         assert snapshot is not None and snapshot.abstract == label
         assert (snapshot.raw_content, snapshot.content) == ("", "")
-    assert client.json_calls == []
-    assert client.text_calls == []
     assert len(http.requests) == 2
 
 
 @pytest.mark.parametrize(
     ("web_fails", "agentic_fails"), [(True, False), (False, True), (True, True)]
 )
-async def test_baiduqianfan_emits_one_logical_provider_terminal_event(
+async def test_baiduqianfan_emits_one_terminal_event_per_instance(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     web_fails: bool,
@@ -214,10 +201,7 @@ async def test_baiduqianfan_emits_one_logical_provider_terminal_event(
             },
         ]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("sample"), http_executor=http
-    )
-    orchestrator, _, _, _ = _build_keyword(tmp_path, [adapter])
+    orchestrator, _, _ = _build_keyword(tmp_path, [], qianfan=http)
 
     if web_fails and agentic_fails:
         with pytest.raises(ExecutionFailure) as error:
@@ -231,14 +215,16 @@ async def test_baiduqianfan_emits_one_logical_provider_terminal_event(
         assert json.loads(path.read_text())["url"] == f"https://example.com/{branch}"
 
     events = [
-        vars(record)["gateway_event"]
+        (vars(record)["gateway_fields"]["endpoint"], vars(record)["gateway_event"])
         for record in caplog.records
         if getattr(record, "gateway_fields", {}).get("provider") == "baiduqianfan"
+        and getattr(record, "gateway_event", None)
+        in {"provider_failed", "provider_completed", "provider_partial_failure"}
     ]
-    both_failed = web_fails and agentic_fails
-    assert events.count("provider_completed") == (0 if both_failed else 1)
-    assert events.count("provider_failed") == (1 if both_failed else 0)
-    assert events.count("provider_partial_failure") == (0 if both_failed else 1)
+    assert sorted(events) == [
+        ("agentic_search", "provider_failed" if agentic_fails else "provider_completed"),
+        ("web_search", "provider_failed" if web_fails else "provider_completed"),
+    ]
     assert len(http.requests) == 2
 
 
@@ -267,7 +253,7 @@ async def test_keyword_search_caches_natural_body_without_body_stages(
     provider = FakeKeywordSearchProvider(
         "web", [KeywordSearchHit(url, title=" Title ", raw_content=raw, content=content)]
     )
-    orchestrator, store, _, _ = _build_keyword(tmp_path, [provider])
+    orchestrator, store, _ = _build_keyword(tmp_path, [provider])
 
     path = Path(
         await orchestrator.search(SearchRequest(keywords=("query",)), request_id="ac000001")
@@ -287,7 +273,7 @@ async def test_keyword_search_admits_metadata_without_a_candidate(
     provider = FakeKeywordSearchProvider(
         "web", [KeywordSearchHit(url, snippet="Summary", raw_content=raw, content=content)]
     )
-    orchestrator, store, _, _ = _build_keyword(tmp_path, [provider])
+    orchestrator, store, _ = _build_keyword(tmp_path, [provider])
     # Metadata admission must complete even when Fetch owns this URL's body lock.
     async with store.serialization(url), asyncio.timeout(1):
         path = Path(
@@ -316,7 +302,7 @@ async def test_keyword_search_with_invalid_utf8_body_can_be_fetched(
     provider = FakeKeywordSearchProvider(
         "web", [KeywordSearchHit(url, title="Title", raw_content=raw, content=content)]
     )
-    search, store, search_client, _ = _build_keyword(tmp_path, [provider])
+    search, store, _ = _build_keyword(tmp_path, [provider])
     path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac000003"))
     cached = store.get(url)
 
@@ -325,10 +311,9 @@ async def test_keyword_search_with_invalid_utf8_body_can_be_fetched(
     )
     client = _FlowClient()
     fetch = _build_fetch(store, client, [fetch_provider])
-    fetched = await fetch.url_fetch(str(url))
+    fetched = await fetch.url_fetch(URLFetchRequest(url))
 
     assert json.loads(path.read_text()) == {"type": "web", "url": url, "abstract": "Title"}
-    assert search_client.json_calls == search_client.text_calls == []
     assert cached is not None
     assert (cached.raw_content, cached.content) == cached_pair
     assert cached.status is (URLStatus.NEED_JUDGE if any(cached_pair) else URLStatus.NEED_FETCH)
@@ -386,7 +371,7 @@ async def test_keyword_admission_uses_declared_provider_order(tmp_path: Path) ->
         [KeywordSearchHit(url, snippet="Second abstract", content="second clean")],
         signal=release_first,
     )
-    orchestrator, store, _, _ = _build_keyword(tmp_path, [first, second])
+    orchestrator, store, _ = _build_keyword(tmp_path, [first, second])
 
     async with asyncio.timeout(1):
         path = Path(
@@ -452,7 +437,7 @@ async def test_search_body_waits_then_rereads_committed_fetch_state(
     entered, release = client.pause(paused_model)
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-        fetching = tasks.create_task(fetch.url_fetch(str(url)))
+        fetching = tasks.create_task(fetch.url_fetch(URLFetchRequest(url)))
         await entered.wait()
         if replace_cached:
             # Let Judge reject the cached pair, then pause Judge on the replacement.
@@ -512,24 +497,20 @@ async def test_two_searches_wait_for_same_url_while_other_url_completes(tmp_path
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks, store.serialization(url):
         first = tasks.create_task(
             search.search(
-                SearchRequest(
-                    keywords=("a",), providers={"first": (SearchEntry(interface="web"),)}
-                ),
+                SearchRequest(keywords=("a",), providers={"first": (SearchEntry(),)}),
                 request_id="ac001802",
             )
         )
         await store.started["A"].wait()
         second = tasks.create_task(
             search.search(
-                SearchRequest(
-                    keywords=("b",), providers={"second": (SearchEntry(interface="web"),)}
-                ),
+                SearchRequest(keywords=("b",), providers={"second": (SearchEntry(),)}),
                 request_id="ac001803",
             )
         )
         await store.started["B"].wait()
         await search.search(
-            SearchRequest(keywords=("c",), providers={"other": (SearchEntry(interface="web"),)}),
+            SearchRequest(keywords=("c",), providers={"other": (SearchEntry(),)}),
             request_id="ac001804",
         )
         independent = store.get(other)
@@ -557,7 +538,7 @@ async def test_keyword_search_preserves_terminal_snapshot(
     provider = FakeKeywordSearchProvider(
         "web", [KeywordSearchHit(url, snippet="New abstract", raw_content="new body")]
     )
-    orchestrator, store, _, _ = _build_keyword(tmp_path, [provider])
+    orchestrator, store, _ = _build_keyword(tmp_path, [provider])
     store.admit(url, "Stored abstract")
     async with store.serialization(url):
         store.accept_candidate(url, content="stored content")
@@ -606,7 +587,7 @@ async def test_metadata_search_completes_during_direct_fetch(
 ) -> None:
     url = normalize_url("https://example.org/in-flight")
     provider = FakeKeywordSearchProvider("web", [KeywordSearchHit(url, snippet="A")])
-    search, store, _, _ = _build_keyword(tmp_path, [provider])
+    search, store, _ = _build_keyword(tmp_path, [provider])
     client = _FlowClient()
     web = _PausedFetchProvider(URLFetchCandidate(raw_content="direct raw"))
     fetch = _build_fetch(store, client, [web])
@@ -617,7 +598,7 @@ async def test_metadata_search_completes_during_direct_fetch(
         entered, release = client.pause(pause_at)
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-        fetching = tasks.create_task(fetch.url_fetch(url))
+        fetching = tasks.create_task(fetch.url_fetch(URLFetchRequest(url)))
         await entered.wait()
         before = store.get(url)
         assert before is not None and before.status is pending and before.abstract == ""
@@ -645,7 +626,7 @@ async def test_search_backfills_direct_fetch_after_execution_failure(
     url = normalize_url("https://example.org/retry")
     # Even a natural candidate cannot replace the pair already accepted for Clean or Safety.
     hit = KeywordSearchHit(url, snippet="A", raw_content="" if failure == "provider" else "later")
-    search, store, _, _ = _build_keyword(tmp_path, [FakeKeywordSearchProvider("web", [hit])])
+    search, store, _ = _build_keyword(tmp_path, [FakeKeywordSearchProvider("web", [hit])])
     web = FakeURLFetchProvider("fetch", URLFetchCandidate(raw_content="direct raw"))
     client = _FlowClient()
     if failure == "provider":
@@ -654,7 +635,7 @@ async def test_search_backfills_direct_fetch_after_execution_failure(
         client.fail_model = failure
     fetch = _build_fetch(store, client, [web])
     with pytest.raises(ExecutionFailure) as caught:
-        await fetch.url_fetch(url)
+        await fetch.url_fetch(URLFetchRequest(url))
     assert caught.value.code is (
         ErrorCode.ALL_PROVIDERS_FAILED if failure == "provider" else ErrorCode.LLM_STAGE_FAILED
     )
@@ -678,7 +659,7 @@ async def test_natural_candidate_queued_first_is_judged_by_waiting_fetch(tmp_pat
 
     async def request_fetch() -> str:
         fetch_started.set()
-        return await fetch.url_fetch(url)
+        return await fetch.url_fetch(URLFetchRequest(url))
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         async with store.serialization(url):
@@ -725,10 +706,10 @@ async def test_natural_candidate_waits_for_direct_fetch_outcome(
     async def direct_fetch() -> str | None:
         if failed:
             with pytest.raises(ExecutionFailure) as caught:
-                await fetch.url_fetch(url)
+                await fetch.url_fetch(URLFetchRequest(url))
             assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
             return None
-        return await fetch.url_fetch(url)
+        return await fetch.url_fetch(URLFetchRequest(url))
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         fetching = tasks.create_task(direct_fetch())
@@ -758,7 +739,7 @@ async def test_natural_candidate_waits_for_direct_fetch_outcome(
         else:
             expected, expected_raw = search_body, "search raw"
             judged = [search_body]
-        assert await fetch.url_fetch(url) == expected
+        assert await fetch.url_fetch(URLFetchRequest(url)) == expected
         assert [model for model, _ in client.calls] == ["judge-model"] * len(judged) + [
             "safety-model"
         ]
@@ -771,7 +752,7 @@ async def test_natural_candidate_waits_for_direct_fetch_outcome(
         status = URLStatus.READY if outcome == "ready" else URLStatus.UNAVAILABLE
         assert fetching.result() == expected
         assert store.get(url) == URLRecord(url, "direct raw", "direct body", "A", status)
-        assert await fetch.url_fetch(url) == expected
+        assert await fetch.url_fetch(URLFetchRequest(url)) == expected
         assert web.calls == [url]
         assert [model for model, _ in client.calls] == ["judge-model", "safety-model"]
 
@@ -790,18 +771,18 @@ async def test_keyword_backfills_direct_terminal_record(
         content="search body" if natural_body else "",
     )
     provider = FakeKeywordSearchProvider("web", [hit, hit])
-    search, store, search_client, _ = _build_keyword(tmp_path, [provider])
+    search, store, _ = _build_keyword(tmp_path, [provider])
     web = FakeURLFetchProvider(
         "fetch", URLFetchCandidate(raw_content="other raw", content="other body")
     )
     client = _FlowClient()
     fetch = _build_fetch(store, client, [web])
-    assert await fetch.url_fetch(other) == "other body"
+    assert await fetch.url_fetch(URLFetchRequest(other)) == "other body"
     content = "semantic-reject" if outcome == "semantic-rejection" else "direct body"
     web.result = URLFetchCandidate(raw_content="direct raw", content=content)
     client.safety_ok = outcome != "safety-rejection"
     expected = content if outcome == "ready" else UNAVAILABLE_MESSAGE
-    assert await fetch.url_fetch(url) == expected
+    assert await fetch.url_fetch(URLFetchRequest(url)) == expected
     snapshot = store.get(url)
     assert snapshot is not None and snapshot.abstract == ""
     assert snapshot.status is (URLStatus.READY if outcome == "ready" else URLStatus.UNAVAILABLE)
@@ -814,10 +795,9 @@ async def test_keyword_backfills_direct_terminal_record(
         "abstract": "Search abstract",
     }
     assert store.get(url) == replace(snapshot, abstract="Search abstract")
-    assert await fetch.url_fetch(url) == expected
+    assert await fetch.url_fetch(URLFetchRequest(url)) == expected
     assert web.calls == [other, url] and client.calls == calls
     assert provider.calls == ["query"]
-    assert search_client.json_calls == search_client.text_calls == []
 
 
 async def test_keyword_search_debug_events_cover_provider_candidate_body_and_persistence(
@@ -860,10 +840,8 @@ async def test_keyword_search_debug_events_cover_provider_candidate_body_and_per
             ),
         ],
     )
-    orchestrator = SearchOrchestrator(
-        keyword_providers=[failed, success],
-        llm_invocations=(),
-        stages=_stages(),
+    orchestrator = SearchExecutor(
+        search_view=search_view(web_instance(failed), web_instance(success)),
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "debug-results"),
         logger=logger,
@@ -925,9 +903,9 @@ async def test_keyword_search_debug_events_cover_provider_candidate_body_and_per
 
 
 async def test_keyword_search_unavailable_body_stage_does_not_drop_hits(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     url = normalize_url("https://example.org/body")
     valid = FakeKeywordSearchProvider(
         "valid",
@@ -937,8 +915,9 @@ async def test_keyword_search_unavailable_body_stage_does_not_drop_hits(
         ],
     )
     invalid = FakeKeywordSearchProvider("invalid", [KeywordSearchHit(cast(str, 1), title="Bad")])
-    orchestrator, store, client, _ = _build_keyword(tmp_path, [valid, invalid])
-    client.failure = ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "stage unavailable")
+    orchestrator, store, _ = _build_keyword(tmp_path, [valid, invalid])
+    judge = AsyncMock(side_effect=ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "stage unavailable"))
+    monkeypatch.setattr(LLMStages, "judge", judge)
 
     path = Path(
         await orchestrator.search(SearchRequest(keywords=("query",)), request_id="aa000001")
@@ -948,7 +927,7 @@ async def test_keyword_search_unavailable_body_stage_does_not_drop_hits(
         "Metadata",
         "Body hit",
     ]
-    assert client.json_calls == client.text_calls == []
+    judge.assert_not_called()
     record = store.get(url)
     assert record is not None and record.status is URLStatus.NEED_JUDGE
     terminals = [
@@ -970,7 +949,7 @@ async def test_keyword_search_unavailable_body_stage_does_not_drop_hits(
 async def test_keyword_cancellation_during_provider_search_skips_admission(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     entered = asyncio.Event()
     url = normalize_url("https://example.org/pending")
     waiting = _OrderedProvider(
@@ -979,7 +958,7 @@ async def test_keyword_cancellation_during_provider_search_skips_admission(
         wait_for=asyncio.Event(),
         signal=entered,
     )
-    orchestrator, store, _, _ = _build_keyword(tmp_path, [waiting])
+    orchestrator, store, _ = _build_keyword(tmp_path, [waiting])
     task = asyncio.create_task(
         orchestrator.search(SearchRequest(keywords=("query",)), request_id="aa000002")
     )

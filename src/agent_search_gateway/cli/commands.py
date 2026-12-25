@@ -89,32 +89,6 @@ async def run_command(
             )
         return response
 
-    return await _dispatch(
-        args,
-        paths,
-        send,
-        daemon_factory,
-        logging_configurer,
-        doctor_runner,
-        status_runner,
-        environ,
-        stdout,
-        stderr,
-    )
-
-
-async def _dispatch(
-    args: argparse.Namespace,
-    paths: RuntimePaths,
-    send: Callable[[], Awaitable[Response]],
-    daemon_factory: DaemonFactory,
-    logging_configurer: LoggingConfigurer,
-    doctor_runner: DoctorRunner,
-    status_runner: StatusRunner,
-    environ: Mapping[str, str] | None,
-    stdout: TextIO,
-    stderr: TextIO,
-) -> int:
     if args.command == "start":
         loop = asyncio.get_running_loop()
         current_task = asyncio.current_task()

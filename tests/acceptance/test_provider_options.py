@@ -13,15 +13,21 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
+    SearchEntry,
+    SearchRequest,
+    ShutdownRequest,
+    URLFetchRequest,
+)
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import SearchEntry, SearchRequest, ShutdownRequest, URLFetchRequest
 from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter, SecretRedactor
-from agent_search_gateway.protocol import send_request
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.runtime import resources as runtime_module
 from agent_search_gateway.storage.paths import RuntimePaths
@@ -122,7 +128,7 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
     native: dict[str, object] = {"nested": {_KEY: _VALUE, "items": [_ITEM, _QUERY]}}
     private = SearchRequest(
         keywords=("initial",),
-        providers={"tavily": (SearchEntry(extra_body=deepcopy(native), interface="web"),)},
+        providers={"tavily": (SearchEntry(extra_body=deepcopy(native), instance="web"),)},
     )
     _assert_clean(repr(private))
 
@@ -185,7 +191,7 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
                 for gate in gates.values():
                     gate.release.set()
         last = await send_request(paths.socket_file, SearchRequest(keywords=("after",)))
-        assert private.providers == {"tavily": (SearchEntry(extra_body=native, interface="web"),)}
+        assert private.providers == {"tavily": (SearchEntry(extra_body=native, instance="web"),)}
         expected = {"query": "initial", **native}
         assert attempts == [
             (0, "Bearer synthetic-first", expected),
@@ -194,7 +200,7 @@ async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
             (2, "Bearer synthetic-second", expected),
             (2, "Bearer synthetic-first", {"query": "after"}),
         ]
-        [provider] = runtime.web_search_providers
+        [provider] = [b.target for b in runtime.bindings.search_view.values()]
         assert isinstance(provider, PooledWebProvider)
         for member, count in zip(provider._pool._members, (3, 2), strict=True):
             assert member.capacity is not None and member.capacity.in_use == 0
@@ -308,7 +314,7 @@ async def test_zenrows_explicit_auto_survives_retry_and_fallback(
                 "url": "https://hit.test/",
                 "abstract": "Genuine text",
             }
-        [provider] = runtime.web_search_providers
+        [provider] = [b.target for b in runtime.bindings.search_view.values()]
         assert isinstance(provider, PooledWebProvider)
         for member, count in zip(provider._pool._members, (3, 2), strict=True):
             assert member.capacity is not None and member.capacity.in_use == 0
@@ -330,7 +336,8 @@ async def test_zenrows_explicit_auto_survives_retry_and_fallback(
     [retry] = records.fields("http_retrying")
     assert retry["status"] == 429 and retry["delay_source"] == "retry_after"
     previews = records.fields("upstream_body_preview")
-    assert [row["endpoint"] is None for row in previews] == [False, True, True, True, False]
+    assert len(previews) == 5
+    assert all(row["endpoint"] == "scrape" and row["instance"] == "web" for row in previews)
     assert all(row["response_body_preview"] is None for row in previews)
 
 
@@ -349,7 +356,9 @@ async def test_zenrows_conflict_cannot_join_or_reuse_valid_fetch(
         return httpx.Response(200, text="Genuine page content")
 
     target = "https://page.test/"
-    invalid = URLFetchRequest(target, options={"zenrows": {"mode": "auto"}})
+    invalid = URLFetchRequest(
+        target, options={"zenrows": FetchOverrides(extra_body={"mode": "auto"})}
+    )
     expected = ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid provider options")
     async with _gateway(
         paths,
@@ -360,9 +369,21 @@ async def test_zenrows_conflict_cannot_join_or_reuse_valid_fetch(
     ) as runtime:
         fetch = runtime.fetch_orchestrator.url_fetch
         async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            leader = tasks.create_task(fetch(target, options={"zenrows": {_KEY: _VALUE}}))
+            leader = tasks.create_task(
+                fetch(
+                    URLFetchRequest(
+                        target, options={"zenrows": FetchOverrides(extra_body={_KEY: _VALUE})}
+                    )
+                )
+            )
             await gate.entered.wait()
-            follower = tasks.create_task(fetch(target, options={"zenrows": {_KEY: _QUERY}}))
+            follower = tasks.create_task(
+                fetch(
+                    URLFetchRequest(
+                        target, options={"zenrows": FetchOverrides(extra_body={_KEY: _QUERY})}
+                    )
+                )
+            )
             while not records.fields("singleflight_joined"):
                 await asyncio.sleep(0)
             pending = runtime.store.get(normalize_url(target))
@@ -377,7 +398,7 @@ async def test_zenrows_conflict_cannot_join_or_reuse_valid_fetch(
         assert ready is not None and ready.status is URLStatus.READY
         assert await send_request(paths.socket_file, invalid) == expected
         assert runtime.store.get(normalize_url(target)) is ready
-        assert await fetch(target) == "Genuine page content"
+        assert await fetch(URLFetchRequest(target)) == "Genuine page content"
     [query] = queries
     assert query.endswith(f"&response_type=markdown&{_KEY}={_VALUE}".encode())
 
@@ -407,7 +428,12 @@ async def test_cancelled_zenrows_fetch_releases_member_without_replay(
         fetch = runtime.fetch_orchestrator.url_fetch
         async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
             task = tasks.create_task(
-                fetch("https://page.test/", options={"zenrows": {"mode": "auto"}})
+                fetch(
+                    URLFetchRequest(
+                        "https://page.test/",
+                        options={"zenrows": FetchOverrides(extra_body={"mode": "auto"})},
+                    )
+                )
             )
             await entered.wait()
             task.cancel()
@@ -418,7 +444,7 @@ async def test_cancelled_zenrows_fetch_releases_member_without_replay(
         assert not runtime.store._locks._entries
         assert not records.fields("http_retrying") and not records.fields("credential_fallback")
         assert not records.fields("llm_stage_started")
-        [provider] = runtime.web_fetch_providers
+        [provider] = [b.target for b in runtime.bindings.fetch_view.values()]
         assert isinstance(provider, PooledWebProvider)
         for member, count in zip(provider._pool._members, (1, 0), strict=True):
             assert member.capacity is not None and member.capacity.in_use == 0
@@ -471,7 +497,7 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
             "abstract": "Useful result",
         }
         assert defaults == before
-        [provider] = runtime.web_search_providers
+        [provider] = [b.target for b in runtime.bindings.search_view.values()]
         assert isinstance(provider, PooledWebProvider)
         assert provider._configured == {"search": before}
 
@@ -483,7 +509,7 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
     assert [row["status"] for row in diagnostics] == [400, 200, 200]
     assert diagnostics[1]["category"] == "invalid_envelope"
     assert diagnostics[2]["semantic_result"] == "success"
-    assert all(row["endpoint"] is None for row in diagnostics)
+    assert all(row["endpoint"] == "web_search" and row["instance"] == "web" for row in diagnostics)
 
 
 async def test_shutdown_cancels_private_backoff_follower_and_capacity_waiter(
@@ -499,20 +525,21 @@ async def test_shutdown_cancels_private_backoff_follower_and_capacity_waiter(
         {
             "providers": {
                 "jina": {
-                    "fetch": {"enabled": True},
+                    "reader": [{"enabled": True}],
                     "credentials": [{"api_url": "https://jina.test", "max_concurrency": 1}],
                 },
                 "chat": {
                     "type": "llm",
+                    "instances": [{"interface": "processing", "enabled": True, "model": "offline"}],
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "credentials": [{"api_url": "https://llm.test", "api_key_env": "FIRST"}],
                 },
             },
-            "fetch_llm": {"providers": [{"provider": "chat", "model": "offline"}]},
+            "fetch_llm": {"providers": [{"provider": "chat", "instance": "processing"}]},
             "retry": {"max_attempts": 2, "base_delay_seconds": 5, "max_delay_seconds": 5},
         },
-        build_default_registry(),
+        builtin_definitions(),
         _AUTH,
     )
     attempts: list[object] = []
@@ -527,7 +554,7 @@ async def test_shutdown_cancels_private_backoff_follower_and_capacity_waiter(
         raise TimeoutError
 
     async def fetch(url: str, marker: str) -> None:
-        request = URLFetchRequest(url, options={"jina": {_KEY: marker}})
+        request = URLFetchRequest(url, options={"jina": FetchOverrides(extra_body={_KEY: marker})})
         _assert_clean(repr(request))
         with pytest.raises(ProtocolFailure) as caught:
             await send_request(paths.socket_file, request)
@@ -564,7 +591,8 @@ async def test_shutdown_cancels_private_backoff_follower_and_capacity_waiter(
     assert not runtime.store._locks._entries
     assert len(records.fields("workflow_cancelled")) == 3
     assert not records.fields("credential_fallback") and not records.fields("llm_stage_started")
-    [provider] = runtime.web_fetch_providers
+    [provider] = [b.target for b in runtime.bindings.fetch_view.values()]
+    assert isinstance(provider, PooledWebProvider)
     reservation = await provider.try_reserve_fetch()
     assert reservation is not None
     await reservation.release()

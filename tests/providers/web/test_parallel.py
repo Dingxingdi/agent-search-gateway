@@ -7,15 +7,13 @@ import pytest
 
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OptionError, prepare_options
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
-from agent_search_gateway.models import SearchEntry
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.catalog import ProviderInterface
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
 from agent_search_gateway.providers.native.parallel.search import ParallelSearch
@@ -33,20 +31,21 @@ def _fixture(name: str) -> object:
 
 
 def test_parallel_requires_terms_after_option_validation() -> None:
-    registration = build_default_registry().require("parallel")
+    registration = builtin_definitions()["parallel"].endpoints["search"].bindings["web"]
+    assert registration.policy is not None
     provider = PooledWebProvider(
         CredentialPool[NativeAdapters]("web", "parallel", []),
-        policies=registration.operation_policies,
+        key=InstanceKey("parallel", "search"),
+        adapter_key=("search", "web"),
+        policies={"search": registration.policy},
         bind_search=registration.bind_search,
     )
     question = SearchInputs(None, "question?")
     with pytest.raises(OptionError, match="mode"):
-        provider.prepare_search(question, SearchEntry(extra_body={"mode": "invalid"}))
+        provider.prepare_search_options({"mode": "invalid"})
     with pytest.raises(OptionError, match="fetch_policy"):
-        provider.prepare_search(
-            question, SearchEntry(extra_body={"advanced_settings": {"fetch_policy": []}})
-        )
-    assert provider.prepare_search(question, SearchEntry()) is None
+        provider.prepare_search_options({"advanced_settings": {"fetch_policy": []}})
+    assert provider.bind_prepared_search(question, provider.prepare_search_options(None)) is None
 
 
 @pytest.mark.parametrize(
@@ -82,14 +81,16 @@ async def test_parallel_preserves_primary_and_explicit_objective(
     )
     provider = PooledWebProvider(
         CredentialPool[NativeAdapters](
-            "web", "parallel", [CredentialMember(NativeAdapters(web=adapter))]
+            "web", "parallel", [CredentialMember(NativeAdapters({("search", "web"): adapter}))]
         ),
+        key=InstanceKey("parallel", "search"),
+        adapter_key=("search", "web"),
         policies={"search": endpoint.policy},
         extra_body={"search": {"mode": "fast", **configured}},
         bind_search=endpoint.bind_search,
     )
-    binding = provider.prepare_search(
-        SearchInputs("graph", question), SearchEntry(extra_body=override)
+    binding = provider.bind_prepared_search(
+        SearchInputs("graph", question), provider.prepare_search_options(override)
     )
     assert binding is not None and binding.options is not None
     assert binding.options.values == {"mode": "fast", **configured, **override}
@@ -145,13 +146,11 @@ async def test_parallel_search_includes_configured_mode(mode: str) -> None:
     )
     fields = {"mode": mode}
     table = {
-        "web": {"enabled": True, "extra_body": fields},
+        "search": [{"enabled": True, "extra_body": fields}],
         "credentials": [{"api_key_env": "KEY", "api_url": "https://parallel.test"}],
     }
-    resolved = resolve_with_postprocessor(
-        {"providers": {"parallel": table}}, {"KEY": "fixture"}, registry=build_default_registry()
-    )
-    assert resolved.providers[0].interfaces["web"].extra_body == fields
+    resolved = resolve_with_postprocessor({"providers": {"parallel": table}}, {"KEY": "fixture"})
+    assert resolved.providers[0].instances[0].defaults == fields
     options = prepare_options(adapter.search_policy, {}, fields)
     await adapter.search("hello world", effective_options=options)
 
@@ -606,12 +605,13 @@ def test_parallel_protects_inputs(operation: str, native: dict[str, object]) -> 
 
 
 def _assert_invalid_options(operation: str, native: dict[str, object]) -> None:
-    registry = build_default_registry()
-    policy = registry.require("parallel").operation_policies[operation]
-    interface: ProviderInterface = "web" if operation == "search" else "fetch"
-    table = {interface: {"extra_body": native}}
-    with pytest.raises(ConfigFailure, match=f"providers.parallel.{interface}.extra_body"):
-        resolve_with_postprocessor({"providers": {"parallel": table}}, {}, registry=registry)
+    endpoint = "search" if operation == "search" else "extract"
+    entry = builtin_definitions()["parallel"].endpoints[endpoint]
+    policy = entry.bindings[entry.default_interface].policy
+    assert policy is not None
+    table = {endpoint: [{"extra_body": native}]}
+    with pytest.raises(ConfigFailure, match=rf"providers\.parallel\.{endpoint}\[0\]\.extra_body"):
+        resolve_with_postprocessor({"providers": {"parallel": table}}, {})
     with pytest.raises(OptionError) as caught:
         prepare_options(policy, {}, native)
     assert "private-marker" not in repr(caught.value)
@@ -635,18 +635,17 @@ def _assert_invalid_options(operation: str, native: dict[str, object]) -> None:
 def test_parallel_policy_validation_accepts_valid_fields(
     operation: str, policy: dict[str, object]
 ) -> None:
-    registry = build_default_registry()
     fields = {"advanced_settings": {"fetch_policy": policy}}
-    interface: ProviderInterface = "web" if operation == "search" else "fetch"
+    endpoint = "search" if operation == "search" else "extract"
     table = {
-        interface: {"enabled": True, "extra_body": fields},
+        endpoint: [{"enabled": True, "extra_body": fields}],
         "credentials": [{"api_key_env": "KEY", "api_url": "https://parallel.test"}],
     }
-    resolved = resolve_with_postprocessor(
-        {"providers": {"parallel": table}}, {"KEY": "fixture"}, registry=registry
-    )
-    assert resolved.providers[0].interfaces[interface].extra_body == fields
-    operation_policy = registry.require("parallel").operation_policies[operation]
+    resolved = resolve_with_postprocessor({"providers": {"parallel": table}}, {"KEY": "fixture"})
+    assert resolved.providers[0].instances[0].defaults == fields
+    entry = builtin_definitions()["parallel"].endpoints[endpoint]
+    operation_policy = entry.bindings[entry.default_interface].policy
+    assert operation_policy is not None
     assert prepare_options(operation_policy, {}, fields).values == fields
 
 
@@ -734,10 +733,14 @@ async def test_parallel_private_extract_error_never_exposes_echoes(
         with pytest.raises(ExecutionFailure) as caught:
             if pooled:
                 pool = CredentialPool[NativeAdapters](
-                    "web", "parallel", [CredentialMember(NativeAdapters(web=adapter))]
+                    "web",
+                    "parallel",
+                    [CredentialMember(NativeAdapters({("extract", "fetch"): adapter}))],
                 )
                 provider = PooledWebProvider(
                     pool,
+                    key=InstanceKey("parallel", "extract"),
+                    adapter_key=("extract", "fetch"),
                     policies={"fetch": adapter.fetch_policy},
                     extra_body={"fetch": native},
                 )

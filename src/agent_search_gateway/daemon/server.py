@@ -1,30 +1,30 @@
 """Foreground Unix-socket daemon and graceful shutdown lifecycle."""
 
 import asyncio
-import json
 import logging
 import os
+import socket
 import stat
+import sys
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from pathlib import Path
 from typing import Protocol
 
 from ..concurrency import join_cleanup
-from ..config import load_toml, resolve_config
-from ..contracts.options import OptionsMap
-from ..contracts.results import ErrorResponse, Response, SuccessResponse
-from ..errors import ConfigFailure, ErrorCode, GatewayError
-from ..models import (
-    ProviderInventory,
+from ..config.loader import load_toml
+from ..config.resolve import resolve_config
+from ..contracts.inventory import PublicInventory, encode_inventory
+from ..contracts.requests import (
     Request,
     SearchRequest,
     ShutdownRequest,
     StatusRequest,
     URLFetchRequest,
 )
+from ..contracts.results import ErrorResponse, Response, SuccessResponse
+from ..errors import ConfigFailure, ErrorCode, GatewayError
 from ..observability import DebugLoggingSession, elapsed_ms, log_event
 from ..observability.request_ids import (
     RequestIdFactory,
@@ -32,18 +32,15 @@ from ..observability.request_ids import (
     bind_request_id,
     generate_request_id,
 )
-from ..protocol import NDJSONDecoder
-from ..providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from ..providers.defaults import build_default_registry
-from ..runtime import OptionPrivacy, Runtime
+from ..providers.native.registry import builtin_definitions
+from ..runtime.assembly import Runtime
+from ..runtime.privacy import OptionPrivacy
 from ..storage.paths import RuntimePaths
-from .protocol import encode_response, encode_status_response
+from .protocol import NDJSONDecoder, encode_daemon_response
 from .socket_probe import SocketState, probe_unix_socket
 
 _SHUTDOWN_GRACE_SECONDS = 10.0
+_RESPONSE_DRAIN_SECONDS = 1.0
 _SOCKET_PROBE_TIMEOUT_SECONDS = 2.0
 
 
@@ -52,14 +49,12 @@ class _SearchOrchestratorLike(Protocol):
 
 
 class _FetchOrchestratorLike(Protocol):
-    async def url_fetch(
-        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
-    ) -> str: ...
+    async def url_fetch(self, request: URLFetchRequest) -> str: ...
 
 
 class RuntimeLike(Protocol):
     @property
-    def public_providers(self) -> ProviderInventory: ...
+    def public_providers(self) -> PublicInventory: ...
 
     @property
     def option_privacy(self) -> OptionPrivacy: ...
@@ -87,28 +82,6 @@ async def _default_shutdown_waiter(
     _, pending = await asyncio.wait(tasks, timeout=timeout)
     if pending:
         raise TimeoutError
-
-
-def _private_workflow(request: SearchRequest | URLFetchRequest, defaults: OptionPrivacy) -> bool:
-    if isinstance(request, URLFetchRequest):
-        return bool(request.options) or defaults.fetch
-    # Inspect the decoded request before binding. A failed plan cannot tell us
-    # which defaults or overrides the failing code may already have seen.
-    if defaults.search:
-        if request.providers is None:
-            return True
-        for key in defaults.search:
-            entries = request.providers.get(key.provider)
-            if entries is None:
-                if request.include_others:
-                    return True
-            elif any(entry.interface in (None, key.interface) for entry in entries):
-                return True
-    return any(
-        entry.extra_body is not None or entry.model is not None
-        for entries in (request.providers or {}).values()
-        for entry in entries
-    )
 
 
 class ForegroundDaemon:
@@ -146,22 +119,26 @@ class ForegroundDaemon:
         self._shutdown_task: asyncio.Task[None] | None = None
         self._shutdown_response_ready = asyncio.Event()
         self._active_workflows: set[asyncio.Task[object]] = set()
+        self._connections: dict[asyncio.Task[object], asyncio.StreamWriter] = {}
+        self._idle_writers: set[asyncio.StreamWriter] = set()
 
     @property
     def shutting_down(self) -> bool:
         return self._shutting_down
 
     async def start(self) -> None:
-        self.paths.socket_file.parent.mkdir(parents=True, exist_ok=True)
-        self.paths.results_dir.mkdir(parents=True, exist_ok=True)
+        for directory in (self.paths.socket_file.parent, self.paths.results_dir):
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise ConfigFailure(
+                    ErrorCode.CONFIG_ERROR, f"Failed to prepare daemon directory: {directory}"
+                ) from None
         try:
             await self._prepare_socket_path()
             self._runtime = await self._create_runtime()
             try:
-                self._server = await asyncio.start_unix_server(
-                    self._handle_connection,
-                    path=self.paths.socket_file,
-                )
+                self._server = await self._bind_socket()
             except BaseException as exc:
                 with suppress(asyncio.CancelledError):
                     await join_cleanup(
@@ -173,8 +150,6 @@ class ForegroundDaemon:
                         f"Failed to bind daemon socket: {self.paths.socket_file}",
                     ) from exc
                 raise
-            socket_stat = self.paths.socket_file.stat()
-            self._socket_identity = (socket_stat.st_dev, socket_stat.st_ino)
             if self._debug:
                 log_event(
                     self._logger,
@@ -188,6 +163,27 @@ class ForegroundDaemon:
             await self.stopped.wait()
         except (asyncio.CancelledError, KeyboardInterrupt):
             await self.stop_for_test()
+            raise
+
+    async def _bind_socket(self) -> asyncio.AbstractServer:
+        # Passing a path to asyncio can unlink a different listener created after the probe.
+        # Bind without replacement and retain responsibility for path cleanup.
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            path = self.paths.socket_file
+            listener.bind(os.fspath(path))
+            info = path.lstat()
+            if not stat.S_ISSOCK(info.st_mode):
+                raise OSError("Daemon socket changed during startup")
+            self._socket_identity = (info.st_dev, info.st_ino)
+            if sys.version_info >= (3, 13):
+                return await asyncio.start_unix_server(
+                    self._handle_connection, sock=listener, cleanup_socket=False
+                )
+            return await asyncio.start_unix_server(self._handle_connection, sock=listener)
+        except BaseException:
+            listener.close()
+            self._unlink_owned_socket()
             raise
 
     async def _prepare_socket_path(self) -> None:
@@ -227,6 +223,10 @@ class ForegroundDaemon:
             current = path.lstat()
         except FileNotFoundError:
             return
+        except OSError:
+            raise ConfigFailure(
+                ErrorCode.CONFIG_ERROR, f"Unable to inspect daemon socket: {path}"
+            ) from None
         if not stat.S_ISSOCK(current.st_mode) or (current.st_dev, current.st_ino) != identity:
             raise ConfigFailure(
                 ErrorCode.CONFIG_ERROR,
@@ -246,17 +246,8 @@ class ForegroundDaemon:
         try:
             if self._runtime_factory is not None:
                 return self._runtime_factory()
-            registry = build_default_registry()
-            academic_registry = build_default_academic_registry()
-            resolver_registry = build_default_oa_resolver_registry()
             data = load_toml(self.paths.config_file)
-            config = resolve_config(
-                data,
-                registry,
-                self._environ,
-                academic_registry=academic_registry,
-                oa_resolver_registry=resolver_registry,
-            )
+            config = resolve_config(data, builtin_definitions(), self._environ)
             if self._logging_session is not None:
                 self._logging_session.add_secrets(
                     secret
@@ -266,13 +257,7 @@ class ForegroundDaemon:
                     for secret in (credential.api_key, credential.contact_email)
                     if secret is not None
                 )
-            return await Runtime.build(
-                config,
-                self.paths,
-                registry=registry,
-                academic_registry=academic_registry,
-                oa_resolver_registry=resolver_registry,
-            )
+            return await Runtime.build(config, self.paths)
         except ConfigFailure:
             raise
         except Exception as exc:
@@ -297,25 +282,48 @@ class ForegroundDaemon:
         writer: asyncio.StreamWriter,
     ) -> None:
         decoder = NDJSONDecoder()
+        current = asyncio.current_task()
+        assert current is not None
+        self._connections[current] = writer
         try:
-            while data := await reader.read(4096):
+            while not self._shutdown_response_ready.is_set():
+                self._idle_writers.add(writer)
+                data = await reader.read(4096)
+                self._idle_writers.discard(writer)
+                if not data:
+                    break
                 for decoded in decoder.feed(data):
                     if isinstance(decoded, ErrorResponse):
                         response: Response = decoded
                     else:
                         # Drain one request at shutdown, even if its socket stays open.
-                        response = await asyncio.create_task(self._dispatch(decoded))
-                    if isinstance(decoded, StatusRequest):
-                        writer.write(encode_status_response(response))
-                    else:
-                        writer.write(encode_response(response))
+                        try:
+                            response = await asyncio.create_task(self._dispatch(decoded))
+                        except Exception:
+                            # Reservation or snapshot failures precede workflow privacy checks.
+                            log_event(
+                                self._logger,
+                                logging.ERROR,
+                                "daemon_dispatch_failed",
+                                exc_info=False,
+                            )
+                            response = ErrorResponse(
+                                ErrorCode.PROTOCOL_ERROR, "Internal daemon error"
+                            )
+                    writer.write(
+                        encode_daemon_response(response, status=isinstance(decoded, StatusRequest))
+                    )
                     await writer.drain()
         except (ConnectionError, BrokenPipeError):
             return
         finally:
+            self._idle_writers.discard(writer)
             writer.close()
-            with suppress(ConnectionError, BrokenPipeError):
-                await writer.wait_closed()
+            try:
+                with suppress(ConnectionError, BrokenPipeError):
+                    await writer.wait_closed()
+            finally:
+                self._connections.pop(current)
 
     async def _dispatch(self, request: Request) -> Response:
         if isinstance(request, ShutdownRequest):
@@ -327,12 +335,7 @@ class ForegroundDaemon:
                 if self._shutting_down:
                     return ErrorResponse(ErrorCode.DAEMON_SHUTTING_DOWN, "Daemon is shutting down")
                 providers = self._require_runtime().public_providers
-            text = json.dumps(
-                {"running": True, "providers": dict(providers)},
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            return SuccessResponse(text)
+            return SuccessResponse(encode_inventory(providers))
         if not isinstance(request, (SearchRequest, URLFetchRequest)):
             return ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown request type")
 
@@ -375,13 +378,11 @@ class ForegroundDaemon:
         private = True
         try:
             runtime = self._require_runtime()
-            private = _private_workflow(request, runtime.option_privacy)
+            private = runtime.option_privacy.is_private(request)
             if isinstance(request, SearchRequest):
                 text = await runtime.search_orchestrator.search(request, request_id=request_id)
             else:
-                text = await runtime.fetch_orchestrator.url_fetch(
-                    request.url, request.focus, options=request.options
-                )
+                text = await runtime.fetch_orchestrator.url_fetch(request)
         except asyncio.CancelledError:
             log_event(
                 self._logger,
@@ -480,6 +481,7 @@ class ForegroundDaemon:
                     await asyncio.gather(*active, return_exceptions=True)
             server = await self._cleanup_before_response()
             self._shutdown_response_ready.set()
+            await self._close_connections()
             if server is not None:
                 try:
                     await server.wait_closed()
@@ -488,6 +490,21 @@ class ForegroundDaemon:
         finally:
             self._shutdown_response_ready.set()
             self.stopped.set()
+
+    async def _close_connections(self) -> None:
+        # No more requests can arrive once the listener closes. Wake idle readers
+        # immediately, but let in-flight replies (including shutdown) flush first.
+        for writer in self._idle_writers:
+            writer.close()
+        if not self._connections:
+            return
+        _, pending = await asyncio.wait(self._connections, timeout=_RESPONSE_DRAIN_SECONDS)
+        for task in pending:
+            # close() alone can hang forever when the peer stops reading.
+            self._connections[task].transport.abort()
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _cleanup_before_response(self) -> asyncio.AbstractServer | None:
         self._emit_session_stopped()
@@ -507,13 +524,7 @@ class ForegroundDaemon:
             except Exception:
                 self._logger.error("daemon socket server close failed")
 
-        if self._owns_socket(self.paths.socket_file):
-            try:
-                self.paths.socket_file.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                self._logger.error("daemon socket unlink failed")
+        self._unlink_owned_socket()
         return server
 
     def _emit_session_stopped(self) -> None:
@@ -528,15 +539,20 @@ class ForegroundDaemon:
             debug=self._debug,
         )
 
-    def _owns_socket(self, path: Path) -> bool:
+    def _unlink_owned_socket(self) -> None:
         identity = self._socket_identity
+        self._socket_identity = None
         if identity is None:
-            return False
+            return
+        path = self.paths.socket_file
         try:
-            stat = path.stat()
+            info = path.lstat()
+            if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == identity:
+                path.unlink()
         except FileNotFoundError:
-            return False
-        return (stat.st_dev, stat.st_ino) == identity
+            pass
+        except OSError:
+            self._logger.error("daemon socket unlink failed")
 
     async def stop_for_test(self) -> None:
         task = await self._begin_shutdown()

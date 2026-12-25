@@ -2,9 +2,9 @@
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from ipaddress import ip_address
-from typing import Annotated, Any
+from typing import Annotated
 
 from mcp import types
 from mcp.server import Server
@@ -192,24 +192,12 @@ def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
             return await adapter.status()
         raise RuntimeError("Unimplemented gateway tool.")
 
-    return _create_server(
-        _TOOLS,
-        dispatch,
-        selector_hint=(
-            " Use status to choose an instance. Model and interface are display fields only."
-        ),
+    selector_hint = (
+        " Use status to choose an instance. Model and interface are display fields only."
     )
-
-
-def _create_server(
-    definitions: Mapping[str, tuple[dict[str, Any], str]],
-    dispatch: Callable[[str, object], Awaitable[str]],
-    *,
-    selector_hint: str = "",
-) -> Server[dict[str, object]]:
     tools = {
         name: types.Tool(name=name, description=description, input_schema=schema)
-        for name, (schema, description) in definitions.items()
+        for name, (schema, description) in _TOOLS.items()
     }
 
     async def list_tools(
@@ -291,9 +279,7 @@ def _is_loopback(host: str) -> bool:
 
 def run_server(*, paths: RuntimePaths, transport: str, host: str | None, port: int | None) -> None:
     """Run the selected MCP transport against the existing gateway daemon."""
-    from . import _legacy
-
-    server = _legacy.create_server(paths)
+    server = create_server(GatewayAdapter(paths))
     if transport == "stdio":
         asyncio.run(_run_stdio(server))
     elif transport == "streamable-http" and host is not None and port is not None:

@@ -15,12 +15,13 @@ from agent_search_gateway.observability import (
     SecretRedactor,
     SecretValue,
 )
-from agent_search_gateway.providers.defaults import ZenRowsAdapter
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native.web_common import HttpRequester
+from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
+from tests.support.web_diagnostics import WebEndpoints
 
 
 @pytest.mark.parametrize("stage", ["search", "fetch"])
@@ -42,18 +43,26 @@ async def test_zenrows_direct_request_checks_fixed_query(
     executor = RecordingHttpExecutor(
         json_responses=[{"parsed": {"organic_results": []}}], text_responses=["article"]
     )
-    adapter = ZenRowsAdapter(
+    web = ZenRowsSearch(
         name="zenrows",
         api_url=f"https://zenrows.test?{query}",
         secret=SecretValue("secret"),
         http_executor=executor,
     )
-    options = prepare_options(adapter.search_policy, {}, fields)
+    reader = ZenRowsFetch(
+        name="zenrows",
+        api_url=f"https://zenrows.test?{query}",
+        secret=SecretValue("secret"),
+        http_executor=executor,
+    )
+    options = prepare_options(
+        web.search_policy if stage == "search" else reader.fetch_policy, {}, fields
+    )
     with pytest.raises(OptionError) as error:
         if stage == "search":
-            await adapter.search("topic", effective_options=options)
+            await web.search("topic", effective_options=options)
         else:
-            await adapter.fetch(normalize_url("https://page.test"), effective_options=options)
+            await reader.fetch(normalize_url("https://page.test"), effective_options=options)
     assert "private-marker" not in str(error.value)
     assert not executor.requests
 
@@ -86,7 +95,7 @@ async def test_zenrows_search_uses_native_extract(api_url: str, query: str) -> N
             }
         ]
     )
-    adapter = ZenRowsAdapter(
+    adapter = ZenRowsSearch(
         name="zenrows",
         api_url=api_url,
         secret=SecretValue("secret"),
@@ -132,7 +141,7 @@ async def test_zenrows_search_uses_native_extract(api_url: str, query: str) -> N
 async def test_zenrows_fetch_uses_native_markdown(api_url: str, raw_url: str) -> None:
     markdown = "\n# page\n\nbody **with formatting**  \n\n"
     executor = RecordingHttpExecutor(text_responses=[markdown])
-    adapter = ZenRowsAdapter(
+    adapter = ZenRowsFetch(
         name="zenrows",
         api_url=api_url,
         secret=SecretValue("secret"),
@@ -168,7 +177,7 @@ async def test_zenrows_fetch_rejects_empty_body(body: str, status: int) -> None:
         return httpx.Response(status, text=body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        adapter = ZenRowsAdapter(
+        adapter = ZenRowsFetch(
             name="zenrows",
             api_url="https://zenrows.example.test",
             secret=SecretValue("synthetic-native-key"),
@@ -184,7 +193,7 @@ async def test_zenrows_fetch_rejects_empty_body(body: str, status: int) -> None:
 @pytest.mark.parametrize("api_url", ["", "   ", 1])
 def test_zenrows_requires_non_empty_api_url(api_url: object) -> None:
     with pytest.raises(TypeError):
-        ZenRowsAdapter(
+        ZenRowsSearch(
             name="zenrows",
             api_url=api_url,  # type: ignore[arg-type]
             secret=SecretValue("secret"),
@@ -211,7 +220,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_text_fetch_diagnostics(
         caplog,
         "zenrows",
-        lambda executor: ZenRowsAdapter(
+        lambda executor: ZenRowsFetch(
             name="zenrows",
             api_url="https://zenrows.example.test",
             secret=SecretValue("PRIVATE_AUTH"),
@@ -237,7 +246,7 @@ async def test_zenrows_search_absolutizes_only_exact_relative_goto() -> None:
     records = [{"url": url, "title": f"Result {index}"} for index, url in enumerate(urls)]
     original_records = [dict(record) for record in records]
     executor = RecordingHttpExecutor(json_responses=[{"parsed": {"organic_results": records}}])
-    adapter = ZenRowsAdapter(
+    adapter = ZenRowsSearch(
         name="zenrows",
         api_url="https://api.zenrows.test",
         secret=SecretValue("secret"),
@@ -278,7 +287,7 @@ async def test_zenrows_search_absolutizes_only_exact_relative_goto() -> None:
 )
 async def test_zenrows_search_rejects_malformed_envelope(payload: object, reason: str) -> None:
     executor = RecordingHttpExecutor(json_responses=[payload])
-    adapter = ZenRowsAdapter(
+    adapter = ZenRowsSearch(
         name="zenrows",
         api_url="https://api.zenrows.test",
         secret=SecretValue("secret"),
@@ -320,7 +329,7 @@ async def test_zenrows_search_returns_metadata_only() -> None:
             "related_questions": [{"url": "https://questions.example.com/"}],
         },
     }
-    adapter = ZenRowsAdapter(
+    adapter = ZenRowsSearch(
         name="zenrows",
         api_url="https://api.zenrows.test",
         secret=SecretValue("secret"),
@@ -362,7 +371,7 @@ async def test_zenrows_search_preserves_valid_records_and_counts(
     elif mode == "all-rejected":
         records = rejected
     executor = RecordingHttpExecutor(json_responses=[{"parsed": {"organic_results": records}}])
-    adapter = ZenRowsAdapter(
+    adapter = ZenRowsSearch(
         name="zenrows",
         api_url="https://api.zenrows.test",
         secret=SecretValue("secret"),
@@ -420,7 +429,7 @@ async def test_zenrows_search_reports_documented_failure(code: str, with_results
     if with_results:
         payload["parsed"] = {"organic_results": []}
     executor = RecordingHttpExecutor(json_responses=[payload])
-    adapter = ZenRowsAdapter(
+    adapter = ZenRowsSearch(
         name="zenrows",
         api_url="https://api.zenrows.test",
         secret=SecretValue("secret"),
@@ -472,7 +481,7 @@ async def test_zenrows_search_reports_safe_documented_failure_diagnostics(
         return response
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        adapter = ZenRowsAdapter(
+        adapter = ZenRowsSearch(
             name="zenrows",
             api_url="https://api.zenrows.test",
             secret=SecretValue("secret"),
@@ -527,15 +536,15 @@ async def test_zenrows_search_keeps_validation_when_diagnostics_fail(
     callbacks: list[ResponseContext[object]] = []
 
     def broken_diagnostics(
-        _self: ZenRowsAdapter, response: ResponseContext[object]
+        _self: ZenRowsSearch, response: ResponseContext[object]
     ) -> dict[str, object]:
         callbacks.append(response)
         raise RuntimeError("diagnostic-only failure")
 
-    monkeypatch.setattr(ZenRowsAdapter, "_search_response_diagnostics", broken_diagnostics)
+    monkeypatch.setattr(ZenRowsSearch, "_search_response_diagnostics", broken_diagnostics)
     response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        adapter = ZenRowsAdapter(
+        adapter = ZenRowsSearch(
             name="zenrows",
             api_url="https://api.zenrows.test",
             secret=SecretValue("secret"),
@@ -569,7 +578,7 @@ async def test_zenrows_search_propagates_record_cancellation(
     executor = RecordingHttpExecutor(
         json_responses=[{"parsed": {"organic_results": [{"url": "/goto?url=CAESAA_bb-12"}]}}]
     )
-    adapter = ZenRowsAdapter(
+    adapter = ZenRowsSearch(
         name="zenrows",
         api_url="https://api.zenrows.test",
         secret=SecretValue("secret"),
@@ -587,12 +596,22 @@ async def test_zenrows_search_propagates_record_cancellation(
     )
 
 
-def _native_adapter(executor: HttpRequester, secret: SecretValue | None = None) -> ZenRowsAdapter:
-    return ZenRowsAdapter(
-        name="zenrows",
-        api_url="https://zenrows.example.test",
-        secret=secret if secret is not None else SecretValue("synthetic-native-key"),
-        http_executor=executor,
+def _native_adapter(
+    executor: HttpRequester, secret: SecretValue | None = None
+) -> WebEndpoints[ZenRowsSearch, ZenRowsFetch]:
+    return WebEndpoints(
+        ZenRowsSearch(
+            name="zenrows",
+            api_url="https://zenrows.example.test",
+            secret=secret if secret is not None else SecretValue("synthetic-native-key"),
+            http_executor=executor,
+        ),
+        ZenRowsFetch(
+            name="zenrows",
+            api_url="https://zenrows.example.test",
+            secret=secret if secret is not None else SecretValue("synthetic-native-key"),
+            http_executor=executor,
+        ),
     )
 
 
@@ -610,11 +629,11 @@ def _native_response(stage: str, status: int = 200) -> httpx.Response:
 
 
 async def _native_call(
-    adapter: ZenRowsAdapter, stage: str
+    adapter: WebEndpoints[ZenRowsSearch, ZenRowsFetch], stage: str
 ) -> list[KeywordSearchHit] | URLFetchCandidate:
     if stage == "search":
-        return await adapter.search("PRIVATE_QUERY")
-    return await adapter.fetch(normalize_url("https://example.com/page?query=PRIVATE_QUERY"))
+        return await adapter.web.search("PRIVATE_QUERY")
+    return await adapter.reader.fetch(normalize_url("https://example.com/page?query=PRIVATE_QUERY"))
 
 
 @pytest.mark.parametrize("stage", ["search", "fetch"])
@@ -761,7 +780,7 @@ async def test_zenrows_search_diagnostic_cancellation_propagates(
     requests: list[httpx.Request] = []
 
     def cancel_diagnostics(
-        _self: ZenRowsAdapter, _response: ResponseContext[object]
+        _self: ZenRowsSearch, _response: ResponseContext[object]
     ) -> dict[str, object]:
         raise cancellation
 
@@ -769,11 +788,11 @@ async def test_zenrows_search_diagnostic_cancellation_propagates(
         requests.append(request)
         return _native_response("search")
 
-    monkeypatch.setattr(ZenRowsAdapter, "_search_response_diagnostics", cancel_diagnostics)
+    monkeypatch.setattr(ZenRowsSearch, "_search_response_diagnostics", cancel_diagnostics)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zenrows")
         with pytest.raises(asyncio.CancelledError) as caught:
-            await _native_adapter(executor).search("PRIVATE_QUERY")
+            await _native_adapter(executor).web.search("PRIVATE_QUERY")
 
     assert caught.value is cancellation
     assert len(requests) == 1

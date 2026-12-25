@@ -13,8 +13,9 @@ from agent_search_gateway.contracts.execution import (
     LLMInvocation,
     NativeAdapters,
 )
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OperationPolicy, PreparedOptions
-from agent_search_gateway.contracts.requests import URLFetchRequest
+from agent_search_gateway.contracts.requests import FetchOverrides, URLFetchRequest
 from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import (
@@ -25,17 +26,19 @@ from agent_search_gateway.credentials.rate_limit import (
 )
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode, ExecutionFailure
 from agent_search_gateway.fetch import sources
+from agent_search_gateway.fetch.options import FetchPreflight
+from agent_search_gateway.fetch.sources import FetchScheduler
 from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import DiagnosticText
 from agent_search_gateway.observability.request_ids import bind_request_id
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime.bindings import BoundInstance
-from agent_search_gateway.scheduler.fetch import FetchScheduler
 from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
+from tests.support.fetch_view import fetch_view
 from tests.support.instance_config import PROCESSOR_TOML, declare
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm, same_model_scheduler
 from tests.support.logging import structured_test_logger
@@ -84,11 +87,19 @@ def _scheduler(
         content_clean=invocation,
         focus_summary=invocation,
     )
-    return FetchScheduler(
-        [
-            pooled_web(p, (capacities or {}).get(p.name), (rates or {}).get(p.name))
+    view = fetch_view(
+        *(
+            pooled_web(
+                p,
+                (capacities or {}).get(p.name),
+                (rates or {}).get(p.name),
+                adapter_key=("fetch", "fetch"),
+            )
             for p in providers
-        ],
+        )
+    )
+    return FetchScheduler(
+        view,
         stages,
         logger=logger,
         request_timeout_seconds=timeout,
@@ -119,12 +130,18 @@ async def test_generated_fetch_rejection_skips_judge_and_allows_fallback(
             return parse_fetch_markdown(result.raw_content)
 
     adapter = FakeURLFetchProvider("generated", URLFetchCandidate(response))
-    member = CredentialMember(NativeAdapters(web=adapter), None, None)
-    generated = GeneratedProvider(CredentialPool("web", adapter.name, [member]))
+    member = CredentialMember(NativeAdapters({("fetch", "fetch"): adapter}), None, None)
+    generated = GeneratedProvider(
+        CredentialPool("web", adapter.name, [member]),
+        key=InstanceKey(adapter.name, "fetch"),
+        adapter_key=("fetch", "fetch"),
+    )
     providers: list[PooledWebProvider] = [generated]
     later = URLFetchCandidate("later body")
     if with_fallback:
-        providers.append(pooled_web(FakeURLFetchProvider("later", later)))
+        providers.append(
+            pooled_web(FakeURLFetchProvider("later", later), adapter_key=("fetch", "fetch"))
+        )
     judge = FakeLLMClient("judge")
     invocation = LLMInvocation("judge", "model", {})
     stages = make_llm_stages(
@@ -134,8 +151,10 @@ async def test_generated_fetch_rejection_skips_judge_and_allows_fallback(
         content_clean=invocation,
         focus_summary=invocation,
     )
-    scheduler = FetchScheduler(providers, stages)
-    outcome = await scheduler.fetch_until_accepted(normalize_url("https://example.org"))
+    scheduler = FetchScheduler(fetch_view(*providers), stages)
+    outcome = await scheduler.fetch_until_accepted(
+        normalize_url("https://example.org"), prepared={}
+    )
     if response == "## Unavailable":
         assert not outcome.failures
         assert outcome.kind == ("accepted" if with_fallback else "semantic_failure")
@@ -160,7 +179,7 @@ async def test_fetch_scheduler_classifies_execution_semantic_and_accepted_outcom
         "accepted",
         URLFetchCandidate(raw_content="raw", content="clean"),
     )
-    result = await _scheduler([failed, accepted]).fetch_until_accepted(url)
+    result = await _scheduler([failed, accepted]).fetch_until_accepted(url, prepared={})
     assert result.kind == "accepted"
     assert result.candidate == URLFetchCandidate("raw", "clean")
     assert len(result.failures) == 1
@@ -168,19 +187,19 @@ async def test_fetch_scheduler_classifies_execution_semantic_and_accepted_outcom
     assert accepted.calls == [url]
 
     malformed = FakeURLFetchProvider("malformed", URLFetchCandidate(raw_content=""))
-    malformed_result = await _scheduler([malformed]).fetch_until_accepted(url)
+    malformed_result = await _scheduler([malformed]).fetch_until_accepted(url, prepared={})
     assert malformed_result.kind == "execution_failure"
     assert len(malformed_result.failures) == 1
 
     cheap_semantic = FakeURLFetchProvider("cheap", URLFetchCandidate(raw_content="   "))
-    semantic_result = await _scheduler([cheap_semantic]).fetch_until_accepted(url)
+    semantic_result = await _scheduler([cheap_semantic]).fetch_until_accepted(url, prepared={})
     assert semantic_result.kind == "semantic_failure"
 
     judge_semantic = FakeURLFetchProvider(
         "judge-semantic",
         URLFetchCandidate(raw_content="judge-reject"),
     )
-    semantic_result = await _scheduler([judge_semantic]).fetch_until_accepted(url)
+    semantic_result = await _scheduler([judge_semantic]).fetch_until_accepted(url, prepared={})
     assert semantic_result.kind == "semantic_failure"
 
     judge_execution = FakeURLFetchProvider(
@@ -189,7 +208,7 @@ async def test_fetch_scheduler_classifies_execution_semantic_and_accepted_outcom
     )
     later_success = FakeURLFetchProvider("later", URLFetchCandidate(raw_content="later-success"))
     with pytest.raises(ExecutionFailure) as caught:
-        await _scheduler([judge_execution, later_success]).fetch_until_accepted(url)
+        await _scheduler([judge_execution, later_success]).fetch_until_accepted(url, prepared={})
     assert caught.value.message == "judge failed"
     assert later_success.calls == []
 
@@ -200,12 +219,12 @@ async def test_fetch_scheduler_classifies_execution_semantic_and_accepted_outcom
             ),
             FakeURLFetchProvider("semantic", URLFetchCandidate(raw_content="judge-reject")),
         ]
-    ).fetch_until_accepted(url)
+    ).fetch_until_accepted(url, prepared={})
     assert mixed.kind == "semantic_failure"
 
     first_success = FakeURLFetchProvider("first", URLFetchCandidate(raw_content="first"))
     never_called = FakeURLFetchProvider("never", URLFetchCandidate(raw_content="second"))
-    stopped = await _scheduler([first_success, never_called]).fetch_until_accepted(url)
+    stopped = await _scheduler([first_success, never_called]).fetch_until_accepted(url, prepared={})
     assert stopped.kind == "accepted"
     assert never_called.calls == []
 
@@ -227,13 +246,16 @@ async def test_fetch_scheduler_attributes_judge_dependency_failure_and_stops_fal
     )
     later = FakeURLFetchProvider("later", URLFetchCandidate(raw_content="later-success"))
     scheduler = FetchScheduler(
-        [pooled_web(failed_judge), pooled_web(later)],
+        fetch_view(
+            pooled_web(failed_judge, adapter_key=("fetch", "fetch")),
+            pooled_web(later, adapter_key=("fetch", "fetch")),
+        ),
         stages,
         logger=logger,
     )
 
     with pytest.raises(ExecutionFailure):
-        await scheduler.fetch_until_accepted(normalize_url("https://example.com"))
+        await scheduler.fetch_until_accepted(normalize_url("https://example.com"), prepared={})
 
     assert later.calls == []
     assert any(
@@ -276,11 +298,12 @@ async def test_fetch_scheduler_debug_events_cover_fallback_semantics_and_accepta
             ),
         ),
     ]
-    scheduler = FetchScheduler([pooled_web(p) for p in providers], stages, logger=logger)
+    view = fetch_view(*(pooled_web(p, adapter_key=("fetch", "fetch")) for p in providers))
+    scheduler = FetchScheduler(view, stages, logger=logger)
     url = normalize_url("https://example.com/fetch?id=42&mode=test")
 
     with bind_request_id("0badc0de"):
-        outcome = await scheduler.fetch_until_accepted(url)
+        outcome = await scheduler.fetch_until_accepted(url, prepared={})
 
     assert outcome.kind == "accepted"
     assert outcome.candidate == URLFetchCandidate(
@@ -359,7 +382,9 @@ async def test_fetch_failure_terminal_preserves_diagnostics_before_successful_fa
     failed = FakeURLFetchProvider("failed", failure=failure)
     accepted = FakeURLFetchProvider("accepted", URLFetchCandidate("body"))
     scheduler = _scheduler([failed, accepted], logger=logger)
-    outcome = await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+    outcome = await scheduler.fetch_until_accepted(
+        normalize_url("https://example.test"), prepared={}
+    )
     assert outcome.kind == "accepted"
     assert outcome.failures == (failure,)
     assert len(failed.calls) == len(accepted.calls) == 1
@@ -403,13 +428,18 @@ async def test_fetch_private_diagnostics_apply_only_to_selected_attempt() -> Non
         focus_summary=invocation,
     )
     policies = {"fetch": OperationPolicy()}
-    scheduler = FetchScheduler(
-        [pooled_web(p, policies=policies) for p in (private, plain)], stages, logger=logger
+    view = fetch_view(
+        *(
+            pooled_web(p, policies=policies, adapter_key=("fetch", "fetch"))
+            for p in (private, plain)
+        )
     )
-    prepared = scheduler.prepare_fetch_options({"first": {"objective": "private-marker"}})
-    outcome = await scheduler.fetch_until_accepted(
-        normalize_url("https://example.test"), prepared=prepared
+    scheduler = FetchScheduler(view, stages, logger=logger)
+    url = normalize_url("https://example.test")
+    prepared = FetchPreflight(view).prepare_fetch_options(
+        {"first": FetchOverrides(extra_body={"objective": "private-marker"})}, url=url
     )
+    outcome = await scheduler.fetch_until_accepted(url, prepared=prepared)
     assert outcome.kind == "execution_failure"
     assert "private-marker" not in stream.getvalue()
     assert "plain_code" in stream.getvalue()
@@ -434,7 +464,9 @@ async def test_all_failed_fetch_attempts_each_own_one_terminal() -> None:
         FakeURLFetchProvider(f"fetch-{i}", failure=failure) for i, failure in enumerate(failures)
     ]
     scheduler = _scheduler(providers, logger=logger)
-    outcome = await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+    outcome = await scheduler.fetch_until_accepted(
+        normalize_url("https://example.test"), prepared={}
+    )
     assert outcome.kind == "execution_failure"
     assert outcome.failures == tuple(failures)
     logged = stream.getvalue()
@@ -461,7 +493,9 @@ async def test_semantic_fetch_rejection_completes_once_before_fallback(body: str
         FakeURLFetchProvider("accepted", URLFetchCandidate("body")),
     ]
     scheduler = _scheduler(providers, logger=logger)
-    outcome = await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+    outcome = await scheduler.fetch_until_accepted(
+        normalize_url("https://example.test"), prepared={}
+    )
     assert outcome.kind == "accepted"
     assert outcome.failures == ()
     logged = stream.getvalue()
@@ -515,12 +549,15 @@ async def test_judge_failure_keeps_diagnostics_and_public_failure_without_fallba
     first = FakeURLFetchProvider("first", URLFetchCandidate("body"))
     later = FakeURLFetchProvider("later")
     scheduler = FetchScheduler(
-        [pooled_web(first), pooled_web(later)],
+        fetch_view(
+            pooled_web(first, adapter_key=("fetch", "fetch")),
+            pooled_web(later, adapter_key=("fetch", "fetch")),
+        ),
         stages,
         logger=logger,
     )
     with pytest.raises(ExecutionFailure) as caught:
-        await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+        await scheduler.fetch_until_accepted(normalize_url("https://example.test"), prepared={})
     assert caught.value.code == original.code
     assert caught.value.message == original.message
     expected_reason = reason or "judge_execution_failed"
@@ -589,10 +626,15 @@ async def test_fetch_cancellation_records_one_terminal_and_never_falls_back(phas
     later = FakeURLFetchProvider("later")
     capacity = CapacityGate(1)
     scheduler = FetchScheduler(
-        [pooled_web(BlockingProvider("first"), capacity), pooled_web(later)], stages, logger=logger
+        fetch_view(
+            pooled_web(BlockingProvider("first"), capacity, adapter_key=("fetch", "fetch")),
+            pooled_web(later, adapter_key=("fetch", "fetch")),
+        ),
+        stages,
+        logger=logger,
     )
     task = asyncio.create_task(
-        scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+        scheduler.fetch_until_accepted(normalize_url("https://example.test"), prepared={})
     )
     async with asyncio.timeout(1):
         await entered.wait()
@@ -627,7 +669,7 @@ async def test_unexpected_fetch_validation_error_logs_once_without_changing_prop
     later = FakeURLFetchProvider("later")
     scheduler = _scheduler([first, later], logger=logger)
     with pytest.raises(ValueError) as caught:
-        await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+        await scheduler.fetch_until_accepted(normalize_url("https://example.test"), prepared={})
     assert caught.value is unexpected
     assert later.calls == []
     logged = stream.getvalue()
@@ -648,7 +690,9 @@ async def test_semantic_rejection_precedes_exhaustion_of_rate_limited_fallbacks(
     gate = RateGate(ResolvedRatePolicy(min_interval_seconds=3600))
     await gate.permit(timeout_seconds=0)
     scheduler = _scheduler([rejected, limited], rates={"limited": gate}, timeout=0)
-    outcome = await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+    outcome = await scheduler.fetch_until_accepted(
+        normalize_url("https://example.test"), prepared={}
+    )
     assert outcome.kind == "semantic_failure"
     assert [f.reason for f in outcome.failures] == ["rate_limit_wait_timeout"]
     assert not limited.calls
@@ -699,7 +743,9 @@ async def test_other_providers_fetch_and_judge_do_not_spend_a_blocked_candidates
         judge=SlowJudge(),
         timeout=0.5,
     )
-    outcome = await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+    outcome = await scheduler.fetch_until_accepted(
+        normalize_url("https://example.test"), prepared={}
+    )
     assert outcome.kind == "accepted"
     assert outcome.failures == ((failure,) if phase == "provider" else ())
     assert budgets == [SelectionBudget(0.5, 0)]
@@ -724,12 +770,14 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
             "web",
             "a",
             [
-                CredentialMember(NativeAdapters(web=first), CapacityGate(1)),
-                CredentialMember(NativeAdapters(web=second), CapacityGate(1)),
+                CredentialMember(NativeAdapters({("fetch", "fetch"): first}), CapacityGate(1)),
+                CredentialMember(NativeAdapters({("fetch", "fetch"): second}), CapacityGate(1)),
             ],
         ),
         policies={"fetch": OperationPolicy()},
         extra_body={"fetch": {"nested": {"bound": 1}}},
+        key=InstanceKey("a", "fetch"),
+        adapter_key=("fetch", "fetch"),
     )
     invocation = LLMInvocation("judge", "model", {})
     stages = make_llm_stages(
@@ -739,13 +787,20 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
         content_clean=invocation,
         focus_summary=invocation,
     )
-    scheduler = FetchScheduler(
-        [pool, pooled_web(later, policies={"fetch": OperationPolicy()})], stages
+    view = fetch_view(
+        pool,
+        pooled_web(later, policies={"fetch": OperationPolicy()}, adapter_key=("fetch", "fetch")),
     )
-    prepared = scheduler.prepare_fetch_options(
-        {"a": {"nested": {"override": 2}}, "b": {"other": True}}
-    )
+    scheduler = FetchScheduler(view, stages)
     url = normalize_url("https://example.test")
+    preflight = FetchPreflight(view)
+    prepared = preflight.prepare_fetch_options(
+        {
+            "a": FetchOverrides(extra_body={"nested": {"override": 2}}),
+            "b": FetchOverrides(extra_body={"other": True}),
+        },
+        url=url,
+    )
     async with asyncio.timeout(1):
         outcome = await scheduler.fetch_until_accepted(url, prepared=prepared)
     assert outcome.kind == "accepted" and first.calls == [url]
@@ -762,9 +817,10 @@ async def test_first_reservation_and_credential_fallback_stay_in_logical_provide
     if first_result == "accepted":
         next_reservation = await pool.try_reserve_fetch()
         assert next_reservation is not None
-        assert next_reservation.member.adapter.web is second
+        assert next_reservation.member.adapter.require_web(("fetch", "fetch")) is second
         await next_reservation.release()
-        assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
+        fresh = preflight.prepare_fetch_options({}, url=url)
+        assert (await scheduler.fetch_until_accepted(url, prepared=fresh)).kind == "accepted"
         assert first.options_calls[-1] == PreparedOptions({"nested": {"bound": 1}}, private=True)
 
 
@@ -792,10 +848,10 @@ class _InstanceFlow:
             for item in declare({"providers": {"reader": provider}})[0].instances
         }
         router = same_model_scheduler(pooled_test_llm(judge), "judge", "fill_first")
-        stages = LLMStages({}, fetch_scheduler=router)
+        stages = LLMStages(fetch_scheduler=router)
         self.workflow = FetchWorkflow(
             store=self.store,
-            scheduler=sources.FetchScheduler(view, stages),
+            scheduler=FetchScheduler(view, stages),
             stages=stages,
             fetch_view=view,
         )

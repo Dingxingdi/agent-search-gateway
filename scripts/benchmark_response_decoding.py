@@ -113,8 +113,8 @@ def workloads() -> list[Workload]:
 
 def operation(case: Workload, executor: HttpExecutor) -> Operation:
     from agent_search_gateway.observability import SecretValue
-    from agent_search_gateway.providers.defaults import DeepSeekAdapter
     from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
+    from agent_search_gateway.providers.native.deepseek.fetch import DeepSeekFetch
     from agent_search_gateway.providers.native.keenable.search import KeenableSearch
     from agent_search_gateway.providers.native.tavily.search import TavilySearch
     from agent_search_gateway.url_normalization import normalize_url
@@ -124,7 +124,7 @@ def operation(case: Workload, executor: HttpExecutor) -> Operation:
         return lambda: arxiv.search("graph")
     secret = SecretValue("synthetic")
     if case.provider == "deepseek":
-        deepseek = DeepSeekAdapter(
+        deepseek = DeepSeekFetch(
             name="deepseek", api_url=ORIGIN, secret=secret, http_executor=executor
         )
         target = normalize_url(TARGET)

@@ -5,11 +5,11 @@ from dataclasses import dataclass
 
 from ..contracts.instances import InstanceKey, ProviderDefinition
 from ..credentials.retry import RetryPolicy
-from ..provider_config import _config_error
 from .connections import ResolvedProvider, bind_connections
 from .declarations import parse_declarations
 from .loader import ResolvedInputLimits, resolve_input_limits, resolve_retry_policy
 from .references import ResolvedFetchLLM, resolve_fetch_order, resolve_processing_pools
+from .validation import _config_error
 
 
 @dataclass(frozen=True, slots=True)

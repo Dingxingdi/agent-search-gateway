@@ -24,10 +24,8 @@ from starlette.applications import Starlette
 
 from agent_search_gateway.contracts.requests import Request
 from agent_search_gateway.contracts.results import Response, SuccessResponse
-from agent_search_gateway.mcp import _legacy
 from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.mcp.server import create_http_app, create_server
-from agent_search_gateway.models import Request as LegacyRequest
 from agent_search_gateway.storage.paths import RuntimePaths
 
 
@@ -35,10 +33,10 @@ class RecordingClient:
     """Record each RPC, then deliver its configured outcome."""
 
     def __init__(self, response: Response | Exception | None = None) -> None:
-        self.calls: list[tuple[Path, Request | LegacyRequest]] = []
+        self.calls: list[tuple[Path, Request]] = []
         self.response = response
 
-    async def __call__(self, socket_path: Path, request: Request | LegacyRequest, /) -> Response:
+    async def __call__(self, socket_path: Path, request: Request, /) -> Response:
         self.calls.append((socket_path, request))
         if self.response is None:
             raise asyncio.CancelledError
@@ -55,11 +53,6 @@ def successful_response(paths: RuntimePaths, tool_name: str, text: str) -> Succe
     result = paths.results_dir / "search-1234abcd.jsonl"
     result.write_bytes(text.encode("utf-8"))
     return SuccessResponse(str(result))
-
-
-def gateway_client(paths: RuntimePaths, rpc: RecordingClient) -> Client:
-    """Exercise the public README examples against the baseline server until cutover."""
-    return Client(_legacy.create_server(paths, rpc), cache=None)
 
 
 def instance_client(paths: RuntimePaths, rpc: RecordingClient) -> Client:
@@ -151,23 +144,11 @@ class CapturedStdio:
 
 
 @contextmanager
-def captured_stdio(
-    home: Path, *args: str, mode: ClientMode = "auto", instances: bool = False
-) -> Iterator[CapturedStdio]:
+def captured_stdio(home: Path, *args: str, mode: ClientMode = "auto") -> Iterator[CapturedStdio]:
     """Observe the SDK-owned child at the OS pipe, including bytes during teardown."""
-    entry = ["-m", "agent_search_gateway.mcp"]
-    if instances:
-        entry = [
-            "-c",
-            "import asyncio\n"
-            "from agent_search_gateway.mcp.server import create_server, _run_stdio\n"
-            "from agent_search_gateway.mcp.adapter import GatewayAdapter\n"
-            "from agent_search_gateway.storage.paths import RuntimePaths\n"
-            "asyncio.run(_run_stdio(create_server(GatewayAdapter(RuntimePaths.default()))))",
-        ]
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-I", "-B", *entry, *args],
+        args=["-I", "-B", "-m", "agent_search_gateway.mcp", *args],
         cwd=home,
         env={"HOME": str(home)},
     )
@@ -234,11 +215,9 @@ async def http_session(url: str, mode: ClientMode = "auto") -> AsyncIterator[Cli
 
 
 @asynccontextmanager
-async def http_frontend(
-    home: Path, mode: ClientMode = "auto", *, instances: bool = False
-) -> AsyncIterator[Client]:
+async def http_frontend(home: Path, mode: ClientMode = "auto") -> AsyncIterator[Client]:
     paths = RuntimePaths.from_home(home)
-    server = create_server(GatewayAdapter(paths)) if instances else _legacy.create_server(paths)
+    server = create_server(GatewayAdapter(paths))
     async with (
         running_http(create_http_app(server, "127.0.0.1")) as url,
         http_session(url, mode) as client,

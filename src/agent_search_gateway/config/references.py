@@ -5,10 +5,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..contracts.instances import InstanceKey, ProviderDefinition
-from ..provider_config import _config_error, _require_mapping
-from ..providers.catalog import ANTIGRAVITY
-from .declarations import ProviderDeclaration
+from .declarations import ANTIGRAVITY, ProviderDeclaration
 from .migration import check_fetch_reference, check_processing_fields
+from .validation import _config_error, _require_mapping
 
 
 def _reference_name(value: object, path: str) -> str:

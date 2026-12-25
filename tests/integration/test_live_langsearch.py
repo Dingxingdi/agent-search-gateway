@@ -14,10 +14,13 @@ from typing import Any
 import httpx
 import pytest
 
-from agent_search_gateway import cli
-from agent_search_gateway.config import ResolvedConfig
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.cli.parser import build_parser
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.runtime import HttpClientFactory, Runtime
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.runtime.resources import HttpClientFactory
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
@@ -35,7 +38,9 @@ _QUERIES = ("Python documentation asyncio", "NASA Mars exploration")
 
 
 def _config(key: str) -> ResolvedConfig:
-    return build_live_config("langsearch", "web", {_KEY_ENV: key}, attempts=2, timeout=15)
+    return build_live_config(
+        InstanceKey("langsearch", "web_search"), {_KEY_ENV: key}, attempts=2, timeout=15
+    )
 
 
 @dataclass
@@ -75,13 +80,13 @@ class _Evidence:
                 pass
 
 
-def _search_argv(provider: str, query: str, interface: str = "web") -> list[str]:
+def _search_argv(provider: str, query: str, instance: str) -> list[str]:
     return [
         "search",
         "--keywords",
         query,
         "--providers",
-        json.dumps({provider: [{"interface": interface}]}),
+        json.dumps({provider: [{"instance": instance}]}),
     ]
 
 
@@ -135,7 +140,7 @@ async def _run(
         async with aclosing(runtime), _running_daemon(daemon), asyncio.timeout(budget):
             for query in _QUERIES:
                 stdout, stderr = io.StringIO(), io.StringIO()
-                args = cli.build_parser().parse_args(_search_argv("langsearch", query))
+                args = build_parser().parse_args(_search_argv("langsearch", query, "web_search"))
                 evidence.queries += 1
                 evidence.http_status = evidence.received = None
                 code = await cli.run_command(args, paths, stdout=stdout, stderr=stderr)

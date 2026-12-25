@@ -17,11 +17,9 @@ from agent_search_gateway.contracts.results import OAResolution, PaperSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.alphaxiv.discover_papers import DiscoverPapers
+from agent_search_gateway.providers.native.alphaxiv.lookup_paper import LookupPaper
 from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
 from agent_search_gateway.providers.native.core.search_works import CoreProvider
 from agent_search_gateway.providers.native.crossref.works import CrossrefProvider
@@ -38,54 +36,48 @@ from tests.support.http import RecordingJsonExecutor
 
 
 def test_default_academic_registry_has_exact_order_factories_and_requirements() -> None:
-    registrations = build_default_academic_registry().list_in_registration_order()
-    assert "valyu" in [item.name for item in registrations], "missing academic valyu registration"
-    assert [item.name for item in registrations] == [
-        "arxiv",
-        "semantic_scholar",
-        "openalex",
-        "dblp",
-        "crossref",
-        "core",
-        "valyu",
-        "alphaxiv",
+    registrations = [
+        (provider, name, endpoint.bindings["academic"])
+        for provider in builtin_definitions().values()
+        for name, endpoint in provider.endpoints.items()
+        if "academic" in endpoint.bindings
     ]
-    from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
-
-    assert registrations[-1].bind_search is AlphaXivProvider.bind_search
-    assert registrations[-1].operation_policies == {"search": AlphaXivProvider.search_policy}
-    assert [item.factory for item in registrations] == [
-        ArxivProvider,
-        SemanticScholarProvider,
-        OpenAlexProvider,
-        DblpProvider,
-        CrossrefProvider,
-        CoreProvider,
-        ValyuProvider,
-        AlphaXivProvider,
+    assert [
+        (item.name, endpoint, binding.factory, item.authentication, item.contact)
+        for item, endpoint, binding in registrations
+    ] == [
+        ("alphaxiv", "discover_papers", DiscoverPapers, "required", "none"),
+        ("alphaxiv", "lookup_paper", LookupPaper, "required", "none"),
+        ("valyu", "search", ValyuProvider, "required", "none"),
+        ("arxiv", "query", ArxivProvider, "none", "none"),
+        ("semantic_scholar", "paper_search", SemanticScholarProvider, "optional", "none"),
+        ("openalex", "works", OpenAlexProvider, "required", "optional"),
+        ("dblp", "search_publ", DblpProvider, "none", "none"),
+        ("crossref", "works", CrossrefProvider, "none", "optional"),
+        ("core", "search_works", CoreProvider, "required", "none"),
     ]
-    assert [(item.authentication, item.contact) for item in registrations] == [
-        ("none", "none"),
-        ("optional", "none"),
-        ("required", "optional"),
-        ("none", "none"),
-        ("none", "optional"),
-        ("required", "none"),
-        ("required", "none"),
-        ("required", "none"),
-    ]
-    assert registrations[0].allowed_config_keys == frozenset({"api_url", "query_fields"})
-    assert set(registrations[0].operation_policies) == {"search"}
-    assert all(item.allowed_config_keys == frozenset({"api_url"}) for item in registrations[1:])
-    assert all(item.credential_option_keys == frozenset({"api_url"}) for item in registrations)
+    discover = registrations[0][2]
+    lookup = registrations[1][2]
+    assert discover.bind_search is DiscoverPapers.bind_search
+    assert discover.policy == DiscoverPapers.search_policy
+    assert lookup.bind_search is require_terms
+    assert lookup.policy == LookupPaper.search_policy
+    for item, _, binding in registrations:
+        assert binding.policy is not None
+        expected = {"api_url", "query_fields"} if item.name == "arxiv" else {"api_url"}
+        assert item.allowed_config_keys == expected
+        assert item.credential_option_keys == {"api_url"}
 
 
 def test_default_oa_registry_registers_unpaywall_with_required_contact() -> None:
-    registrations = build_default_oa_resolver_registry().list_in_registration_order()
-    assert len(registrations) == 1
-    item = registrations[0]
-    assert item.name == "unpaywall"
-    assert item.factory is UnpaywallResolver
+    [(item, name, binding)] = [
+        (provider, name, endpoint.bindings["resolve"])
+        for provider in builtin_definitions().values()
+        for name, endpoint in provider.endpoints.items()
+        if "resolve" in endpoint.bindings
+    ]
+    assert (item.name, name) == ("unpaywall", "doi")
+    assert binding.factory is UnpaywallResolver
     assert item.authentication == "none"
     assert item.contact == "required"
     assert item.allowed_config_keys == frozenset({"api_url"})

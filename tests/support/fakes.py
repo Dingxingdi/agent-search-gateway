@@ -12,6 +12,7 @@ from agent_search_gateway.contracts.execution import (
     NativeAdapters,
     WebAdapter,
 )
+from agent_search_gateway.contracts.instances import AdapterKey, InstanceKey
 from agent_search_gateway.contracts.options import NativeOptions, OperationPolicy, PreparedOptions
 from agent_search_gateway.contracts.results import (
     KeywordSearchHit,
@@ -160,6 +161,7 @@ def pooled_web(
     capacity: CapacityGate | None = None,
     rate: RateGate | None = None,
     *,
+    adapter_key: AdapterKey,
     policies: Mapping[str, OperationPolicy] | None = None,
     extra_body: Mapping[str, NativeOptions] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
@@ -169,10 +171,12 @@ def pooled_web(
         CredentialPool(
             "web",
             adapter.name,
-            [CredentialMember(NativeAdapters(web=adapter), capacity, rate)],
+            [CredentialMember(NativeAdapters({adapter_key: adapter}), capacity, rate)],
             monotonic=monotonic,
             sleep=sleep,
         ),
+        key=InstanceKey(adapter.name, adapter_key[0]),
+        adapter_key=adapter_key,
         policies=policies,
         extra_body=extra_body,
     )

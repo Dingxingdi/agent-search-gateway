@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
@@ -21,7 +20,7 @@ from ..credentials.pool import CredentialReservation
 from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ..input_limits import PreparedInput
-from ..observability import agent_model_context, elapsed_ms, log_event
+from ..observability import elapsed_ms, log_event
 from ..observability.diagnostics import diagnostic_fields_from_failure
 from .prompts import (
     content_clean_messages,
@@ -140,8 +139,7 @@ async def agent_search_markdown(
     prompt: str,
     interface: Literal["web", "academic"],
 ) -> str:
-    with agent_model_context(supplied=invocation.model_supplied):
-        text = await runner(invocation.model, _search_messages(prompt, interface))
+    text = await runner(invocation.model, _search_messages(prompt, interface))
     if not isinstance(text, str) or not text.strip():
         raise ExecutionFailure(
             ErrorCode.ALL_PROVIDERS_FAILED, "Agent returned empty text", reason="empty_response"
@@ -150,20 +148,8 @@ async def agent_search_markdown(
 
 
 class LLMStages:
-    def __init__(
-        self,
-        clients: Mapping[str, LLMClient] | None = None,
-        *,
-        fetch_scheduler: StageScheduler,
-        agent_runners: Mapping[str, AgentTextRunner] | None = None,
-        logger: logging.Logger | None = None,
-        monotonic: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._clients = dict(clients or {})
-        self._agent_runners = dict(agent_runners or {})
+    def __init__(self, *, fetch_scheduler: StageScheduler) -> None:
         self._fetch_scheduler = fetch_scheduler
-        self._logger = logger or logging.getLogger(__name__)
-        self._monotonic = monotonic
 
     async def judge(self, candidate: str) -> StageDecision:
         return await self._fetch_scheduler.run_stage(
@@ -204,45 +190,6 @@ class LLMStages:
             input_chars=len(content),
             focus_chars=len(normalized_focus),
         )
-
-    async def llm_search_markdown(
-        self,
-        invocation: LLMInvocation,
-        prompt: str,
-        interface: Literal["web", "academic"] = "web",
-    ) -> str:
-        return await llm_search_markdown(
-            self._client(invocation.provider),
-            invocation,
-            prompt,
-            interface,
-            logger=self._logger,
-            monotonic=self._monotonic,
-        )
-
-    async def agent_search_markdown(
-        self,
-        invocation: AgentInvocation,
-        prompt: str,
-        interface: Literal["web", "academic"] = "web",
-    ) -> str:
-        runner = self._agent_runners.get(invocation.provider)
-        if runner is None:
-            raise ExecutionFailure(
-                ErrorCode.ALL_PROVIDERS_FAILED,
-                "Agent provider is not initialized",
-                reason="execution_failure",
-            )
-        return await agent_search_markdown(runner, invocation, prompt, interface)
-
-    def _client(self, provider: str) -> LLMClient:
-        client = self._clients.get(provider)
-        if client is None:
-            raise ExecutionFailure(
-                ErrorCode.LLM_STAGE_FAILED,
-                f"LLM provider is not initialized: {provider}",
-            )
-        return client
 
     @staticmethod
     def _require_non_empty(text: str, stage: str) -> str:

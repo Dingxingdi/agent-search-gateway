@@ -11,22 +11,24 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedLLMInvocationPool
 from agent_search_gateway.contracts.execution import (
     AgentInvocation,
     ChatMessage,
     LLMInvocation,
-    NativeAdapters,
 )
 from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.contracts.results import KeywordSearchHit, PaperSearchHit, SuccessResponse
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
 from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.fetch.processing import ProcessingScheduler
+from agent_search_gateway.fetch.sources import FetchScheduler
+from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import SearchEntry, SearchRequest
 from agent_search_gateway.observability import (
     CredentialIdentity,
     SecretValue,
@@ -35,15 +37,10 @@ from agent_search_gateway.observability import (
     log_event,
 )
 from agent_search_gateway.observability.request_ids import bind_request_id
-from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
-from agent_search_gateway.scheduler.fetch import FetchScheduler
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
@@ -56,8 +53,15 @@ from tests.support.fakes import (
     FakeLLMClient,
     FakeOAResolver,
 )
-from tests.support.llm_stages import make_llm_stages, pooled_test_llm
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm, processing_pool
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.search_view import (
+    agent_instance,
+    llm_instance,
+    paper_instance,
+    search_view,
+    web_instance,
+)
 
 
 async def test_paper_workflow_logs_lifecycle_rejection_and_enrichment_without_payloads(
@@ -216,19 +220,10 @@ async def test_provider_terminal_event_preserves_upstream_code_after_retries(
             )
             for name in ("a", "b", "c")
         ]
-        invocation = LLMInvocation("judge", "model", {})
         runtime = AcceptanceRuntime(paths)
-        runtime.search_orchestrator = SearchOrchestrator(
-            keyword_providers=providers,
-            llm_invocations=(),
-            stages=make_llm_stages(
-                {"judge": FakeLLMClient("judge")},
-                judge=invocation,
-                safety=invocation,
-                content_clean=invocation,
-                focus_summary=invocation,
-            ),
-            store=URLStore(),
+        runtime.search_orchestrator = SearchExecutor(
+            search_view=search_view(*(web_instance(provider) for provider in providers)),
+            store=runtime.store,
             result_writer=ResultWriter(paths.results_dir),
         )
         daemon = ForegroundDaemon(
@@ -384,20 +379,14 @@ async def test_repeated_text_invocations_own_each_terminal(
         assert model is not None
         return await client.complete_text(LLMInvocation("same", model), messages)
 
-    stages = make_llm_stages(
-        {"same": client},
-        judge=invocation,
-        safety=invocation,
-        content_clean=invocation,
-        focus_summary=invocation,
-        agent_runners={"helper": runner},
-    )
-    search = SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=(invocation,),
-        llm_protocols={"same": ("openai", "chat_completions")},
-        agent_invocations=(AgentInvocation("helper", "model"),),
-        stages=stages,
+    pooled = pooled_test_llm(client)
+    search = SearchExecutor(
+        search_view=search_view(
+            llm_instance(pooled, invocation),
+            llm_instance(pooled, LLMInvocation("same", "alternate"), instance="alternate"),
+            agent_instance(runner, AgentInvocation("helper", "model")),
+            agent_instance(runner, AgentInvocation("helper", "alternate"), instance="alternate"),
+        ),
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
     )
@@ -405,8 +394,8 @@ async def test_repeated_text_invocations_own_each_terminal(
     session = configure_debug_logging(tmp_path / "text.log", stderr=stderr)
     try:
         entries = (
-            SearchEntry(interface="web"),
-            SearchEntry(model="OVERRIDE_SENTINEL", interface="web"),
+            SearchEntry(instance="web"),
+            SearchEntry(instance="alternate"),
         ) * 2
         provider = "same" if kind == "llm" else "helper"
         request = SearchRequest(question="PROMPT_SENTINEL", providers={provider: entries})
@@ -422,7 +411,12 @@ async def test_repeated_text_invocations_own_each_terminal(
         completed = [line for line in lines if "event=provider_completed " in line]
         failed = [line for line in lines if "event=provider_failed " in line]
         assert len(completed) == len(failed) == 4
-        assert all(f"stage={kind}_search " in line and "model=-" in line for line in completed)
+        assert all(
+            f"stage={kind}_search " in line
+            and "model=alternate" in line
+            and "instance=alternate" in line
+            for line in completed
+        )
         assert all(f"stage={kind}_search " in line for line in failed)
         for terminal in failed:
             assert "model=model" in terminal
@@ -488,31 +482,14 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
         safety=invocation,
         content_clean=invocation,
         focus_summary=invocation,
-        agent_runners={"local": runner},
     )
-    search = SearchOrchestrator(
-        keyword_providers=[
-            PooledWebProvider(
-                CredentialPool(
-                    "web",
-                    "native",
-                    [CredentialMember(NativeAdapters(web=Keyword("native")), web_gate)],
-                )
-            )
-        ],
-        academic_providers=[
-            PooledAcademicProvider(
-                CredentialPool(
-                    "academic",
-                    "native",
-                    [CredentialMember(NativeAdapters(academic=Academic("native")), academic_gate)],
-                )
-            )
-        ],
-        llm_invocations=[invocation],
-        llm_protocols={"owner": ("openai", "chat_completions")},
-        agent_invocations=[AgentInvocation("local", "model")],
-        stages=stages,
+    search = SearchExecutor(
+        search_view=search_view(
+            web_instance(Keyword("native"), instance="web", capacity=web_gate),
+            paper_instance(Academic("native"), instance="academic", capacity=academic_gate),
+            llm_instance(pooled_test_llm(Client("owner")), invocation),
+            agent_instance(runner, AgentInvocation("local", "model")),
+        ),
         store=store,
         result_writer=ResultWriter(tmp_path),
     )
@@ -522,9 +499,7 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
     request = SearchRequest(
         keywords=("prompt",),
         question="prompt",
-        providers={
-            provider: (SearchEntry(interface="academic" if phase == "academic" else "web"),)
-        },
+        providers={provider: (SearchEntry(instance="academic" if phase == "academic" else "web"),)},
     )
     if phase == "fetch_judge":
         async with asyncio.timeout(1):
@@ -535,10 +510,10 @@ async def test_search_cancellation_closes_started_owner_once(tmp_path: Path, pha
     session = configure_debug_logging(tmp_path / "cancel.log", stderr=stderr)
     try:
         if phase == "fetch_judge":
-            fetch = FetchOrchestrator(
-                store=store, scheduler=FetchScheduler((), stages), stages=stages
+            fetch = FetchWorkflow(
+                store=store, scheduler=FetchScheduler({}, stages), stages=stages, fetch_view={}
             )
-            operation = fetch.url_fetch(url)
+            operation = fetch.url_fetch(URLFetchRequest(url))
         else:
             operation = search.search(request, request_id="12345678")
         task = asyncio.create_task(operation)
@@ -780,7 +755,7 @@ async def test_concurrent_url_judges_attribute_failed_and_completed_invocations(
         {
             "private": "EXTRA_BODY_SENTINEL",
             "headers": {"Authorization": "KEY_SENTINEL"},
-            "url": str(httpx.URL("https://example.test", params={"token": "AUTH_URL_SENTINEL"})),
+            "url": str(httpx.URL("https://example.test", params={"token": "SENTINEL"})),
         },
     )
     backup = LLMInvocation("backup", "second")
@@ -789,26 +764,27 @@ async def test_concurrent_url_judges_attribute_failed_and_completed_invocations(
         backup.provider: pooled_test_llm(FakeLLMClient("backup", json_result={"ok": True})),
     }
     logger, stream = structured_test_logger("tests.fetch.concurrent-judge")
-    scheduler = FetchLLMScheduler(
-        clients,
-        public_pool=ResolvedLLMInvocationPool((backup,)),
-        stage_pools={"judge": ResolvedLLMInvocationPool((primary,))},
+    scheduler = ProcessingScheduler(
+        public_pool=processing_pool(clients, ("secondary", backup)),
+        stage_pools={"judge": processing_pool(clients, ("primary", primary))},
         request_timeout_seconds=1,
         logger=logger,
     )
-    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    stages = LLMStages(fetch_scheduler=scheduler)
     store = URLStore()
-    fetch = FetchOrchestrator(store=store, scheduler=FetchScheduler((), stages), stages=stages)
+    fetch = FetchWorkflow(
+        store=store, scheduler=FetchScheduler({}, stages), stages=stages, fetch_view={}
+    )
     first, second = (normalize_url(f"https://example.test/{n}") for n in (1, 2))
     await store.admit_candidate(first, "abstract", content="BODY_SENTINEL")
     await store.admit_candidate(second, "abstract", content="PROMPT_SENTINEL")
     async with asyncio.timeout(2), asyncio.TaskGroup() as group:
         with bind_request_id("11111111"):
-            pending = group.create_task(fetch.url_fetch(first))
+            pending = group.create_task(fetch.url_fetch(URLFetchRequest(first)))
         try:
             await entered.wait()
             with bind_request_id("22222222"):
-                assert await fetch.url_fetch(second) == "PROMPT_SENTINEL"
+                assert await fetch.url_fetch(URLFetchRequest(second)) == "PROMPT_SENTINEL"
         finally:
             release.set()
     assert pending.result() == "BODY_SENTINEL"
@@ -854,14 +830,13 @@ async def test_wait_only_stage_logs_have_no_invocation_or_credential(
     monkeypatch.setattr(client, "wait_available", observe)
     logger, stream = structured_test_logger("tests.fetch.wait-only")
     clients = {"busy": client}
-    scheduler = FetchLLMScheduler(
-        clients,
-        public_pool=ResolvedLLMInvocationPool((LLMInvocation("busy", "model"),)),
+    scheduler = ProcessingScheduler(
+        public_pool=processing_pool(clients, ("busy", LLMInvocation("busy", "model"))),
         stage_pools={},
         request_timeout_seconds=2 if cancel else 0.01,
         logger=logger,
     )
-    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    stages = LLMStages(fetch_scheduler=scheduler)
     try:
         with bind_request_id("feed1234"), credential_context(CredentialIdentity("web", "owner", 1)):
             pending = asyncio.create_task(stages.judge("BODY_SENTINEL"))

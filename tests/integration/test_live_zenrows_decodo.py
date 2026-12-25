@@ -19,9 +19,11 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 import pytest
 
-from agent_search_gateway import cli
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.cli.parser import build_parser
 from agent_search_gateway.concurrency import join_cleanup
-from agent_search_gateway.config import ResolvedConfig
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
@@ -30,7 +32,8 @@ from agent_search_gateway.providers.native.json_projection import (
     parse_json_integer,
     shallow_json_projection,
 )
-from agent_search_gateway.runtime import HttpClientFactory, Runtime
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.runtime.resources import HttpClientFactory
 from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
@@ -504,9 +507,12 @@ def _verified_output(
 def _resolved(provider: str, stage: str, key: str) -> ResolvedConfig:
     # Google requires adaptive access. Keep the additional cost confined to this probe.
     adaptive = provider == "zenrows" and stage == "search"
+    if provider == "zenrows":
+        instance = "web" if stage == "search" else "fetch"
+    else:
+        instance = "search" if stage == "search" else "scrape"
     return build_live_config(
-        provider,
-        "web" if stage == "search" else "fetch",
+        InstanceKey(provider, instance),
         {_KEYS[provider]: key},
         attempts=1,
         timeout=_REQUEST_TIMEOUT[provider],
@@ -781,14 +787,16 @@ async def _run_case(
                                     )
                         if category != "preexisting_record":
                             argv = (
-                                _search_argv(provider, _QUERY)
+                                _search_argv(
+                                    provider, _QUERY, "web" if provider == "zenrows" else "search"
+                                )
                                 if stage == "search"
                                 else ["fetch", _TARGET]
                             )
                             stdout, stderr = io.StringIO(), io.StringIO()
                             commands += 1
                             code = await cli.run_command(
-                                cli.build_parser().parse_args(argv),
+                                build_parser().parse_args(argv),
                                 paths,
                                 stdout=stdout,
                                 stderr=stderr,

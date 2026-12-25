@@ -3,6 +3,7 @@ import logging
 import ssl
 import sys
 from contextlib import aclosing
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -19,10 +20,11 @@ from agent_search_gateway.contracts.instances import (
 )
 from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.errors import ConfigFailure
+from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import assembly, resources
 from agent_search_gateway.storage.paths import RuntimePaths
+from tests.support.instance_config import runtime_config, runtime_environment
 from tests.support.instance_gateway import CountingAsyncClient
 
 
@@ -387,3 +389,45 @@ async def test_resource_owner_joins_close_during_repeated_cancellation() -> None
         await task
     assert finished == [True]
     client.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("provider", "endpoint", "reserved_key"),
+    [
+        ("brave", "web_search", "name"),
+        ("jina", "reader", "http_executor"),
+        ("jina", "reader", "secret"),
+        ("semantic_scholar", "paper_search", "api_key"),
+        ("crossref", "works", "contact_email"),
+        ("unpaywall", "doi", "executor"),
+        ("unpaywall", "doi", "contact_email"),
+    ],
+)
+async def test_native_options_cannot_replace_runtime_arguments(
+    tmp_path: Path, provider: str, endpoint: str, reserved_key: str
+) -> None:
+    # Guard optional parameters even when an anonymous member omits them.
+    credential: dict[str, object] = {"api_url": "https://native.test"}
+    if provider == "unpaywall":
+        credential["contact_email_env"] = "CONTACT"
+    if provider == "brave":
+        credential["api_key_env"] = "BRAVE"
+    config = resolve_config(
+        runtime_config({provider: {endpoint: [{"enabled": True}], "credentials": [credential]}}),
+        builtin_definitions(),
+        {**runtime_environment(), "CONTACT": "tester@example.test", "BRAVE": "fixture"},
+    )
+    first, *rest = config.providers
+    (member,) = first.credentials
+    options = {**member.options, reserved_key: "PRIVATE_OVERRIDE"}
+    broken = replace(first, credentials=(replace(member, options=options),))
+    client = CountingAsyncClient()
+    with pytest.raises(ConfigFailure, match="Reserved config key") as caught:
+        await assembly.Runtime.build(
+            replace(config, providers=(broken, *rest)),
+            RuntimePaths.from_home(tmp_path),
+            http_client_factory=lambda **_: client,
+        )
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert "PRIVATE_OVERRIDE" not in str(caught.value)
+    assert client.is_closed and client.close_calls == 1

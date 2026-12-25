@@ -512,18 +512,19 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
     import httpx
 
     from agent_search_gateway.concurrency import CapacityGate
-    from agent_search_gateway.contracts.execution import LLMInvocation, PreparedLLMClient
+    from agent_search_gateway.contracts.execution import PreparedLLMClient
+    from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
     from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
     from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ExecutionFailure
-    from agent_search_gateway.models import SearchEntry
     from agent_search_gateway.observability import SecretValue
     from agent_search_gateway.providers.http import HttpExecutor
     from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-    from agent_search_gateway.providers.llm.options import prepare_search_llm_invocation
     from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+    from agent_search_gateway.runtime.bindings import BoundInstance
+    from agent_search_gateway.search.plan import LLMCall, prepare_plan
+    from tests.support.instance_config import declare
 
-    default = LLMInvocation("main", "m")
     model = 'new/中"'
     messages = prompts.llm_search_messages("x" * 64)
     minimum = {
@@ -537,11 +538,22 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
         attempts.append(request.content)
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
-    def prepare(value: str) -> LLMInvocation:
-        return prepare_search_llm_invocation(
-            default, "openai", "chat_completions", SearchEntry(value)
-        )
-
+    (main,) = declare(
+        {
+            "providers": {
+                "main": {
+                    "type": "llm",
+                    "protocol": "openai",
+                    "api_endpoint": "chat_completions",
+                    "instances": [
+                        {"name": "default", "enabled": True, "model": "m"},
+                        {"name": "exact", "enabled": True, "model": model},
+                        {"name": "oversized", "enabled": True, "model": model + "x"},
+                    ],
+                }
+            }
+        }
+    )
     gate = CapacityGate(1)
     policy = RetryPolicy(1, 0, 0, 1)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
@@ -555,10 +567,20 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
         )
         pool = CredentialPool[PreparedLLMClient]("llm", "main", [CredentialMember(client, gate)])
         provider = PooledLLMClient(pool, client.prepare_request)
+        view = {
+            item.key: BoundInstance(item, provider, main.protocol, main.api_endpoint)
+            for item in main.instances
+        }
+        request = SearchRequest(
+            question="x" * 64, providers={"main": (SearchEntry("oversized"), SearchEntry("exact"))}
+        )
+        oversized, exact = prepare_plan(request, view).calls
+        assert isinstance(oversized, LLMCall) and isinstance(exact, LLMCall)
+        assert oversized.invocation.model == model + "x" and exact.invocation.model == model
         with pytest.raises(ExecutionFailure) as failure:
-            await provider.complete_text(prepare(model + "x"), messages)
+            await provider.complete_text(oversized.invocation, messages)
         assert failure.value.reason == "input_budget_unfit"
         assert not attempts and gate.max_observed_in_use == 0
-        assert await provider.complete_text(prepare(model), messages) == "ok"
+        assert await provider.complete_text(exact.invocation, messages) == "ok"
     assert attempts == [expected]
     assert gate.in_use == 0

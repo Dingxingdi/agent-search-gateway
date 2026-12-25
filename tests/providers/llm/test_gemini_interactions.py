@@ -5,15 +5,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.llm.gemini_interactions import GeminiInteractionsClient
-from agent_search_gateway.runtime import Runtime
-from agent_search_gateway.storage.paths import RuntimePaths
-from tests.support.native_llm import NativeContract
+from tests.support.native_llm import NativeContract, native_web_call
 
 
 def _text(value: object) -> dict[str, object]:
@@ -30,24 +26,6 @@ def _interaction(*steps: object, **fields: object) -> dict[str, object]:
 
 async def test_interactions_returns_last_contiguous_model_output(tmp_path: Path) -> None:
     options = {"tools": [{"type": "google_search"}]}
-    provider = {"provider": "proxy", "model": "m", "extra_body": options}
-    config = resolve_config(
-        {
-            "providers": {
-                "proxy": {
-                    "type": "llm",
-                    "protocol": "gemini",
-                    "api_endpoint": "interactions",
-                    "web": {"enabled": True, "model": "m", "extra_body": options},
-                    "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
-                }
-            },
-            "fetch_llm": {"providers": [provider]},
-            "retry": {"max_attempts": 1},
-        },
-        build_default_registry(),
-        {"TEST_TOKEN": "fixture"},
-    )
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -72,18 +50,11 @@ async def test_interactions_returns_last_contiguous_model_output(tmp_path: Path)
             ),
         )
 
-    runtime = await Runtime.build(
-        config,
-        RuntimePaths.from_home(tmp_path),
-        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
-    )
-    try:
-        result = await runtime.llm_clients["proxy"].complete_text(
-            LLMInvocation("proxy", "m", options),
+    async with native_web_call(tmp_path, "gemini", "interactions", options, respond) as call:
+        result = await call.client.complete_text(
+            call.invocation,
             [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
         )
-    finally:
-        await runtime.aclose()
 
     assert result == " first part second\n"
     (request,) = requests

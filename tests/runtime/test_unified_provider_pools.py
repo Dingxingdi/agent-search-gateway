@@ -342,7 +342,7 @@ async def test_alphaxiv_shares_paper_and_content_cursor_without_web_search() -> 
         url = normalize_url("https://arxiv.org/abs/2401.12345")
         assert fetch.supports_url(url) and not fetch.supports_url(normalize_url("https://test.org"))
         assert (await fetch.fetch(url)).raw_content == "Synthetic paper text."
-        bound = discover.bind_search(inputs, None)
+        bound = discover.bind_prepared_search(inputs, discover.prepare_search_options(None))
         assert bound is not None
         assert len(await discover.search(bound.query, effective_options=bound.options)) == 1
     assert [(call.request.url.host, call.name) for call in recorder.calls] == [
@@ -819,7 +819,7 @@ async def test_retries_precede_member_and_instance_fallback(
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
         processing = bind_processing(views.directory, config.fetch_llm, request_timeout_seconds=1)
-        scheduler = FetchScheduler(views.fetch_view, LLMStages({}, fetch_scheduler=processing))
+        scheduler = FetchScheduler(views.fetch_view, LLMStages(fetch_scheduler=processing))
         async with asyncio.timeout(3):
             outcome = await scheduler.fetch_until_accepted(url, prepared={})
             assert outcome.kind == "accepted"

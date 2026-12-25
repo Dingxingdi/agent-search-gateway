@@ -82,20 +82,20 @@ def test_terminal_envelope_rejects_unsafe_outcomes(
     assert "raw-secret" not in str(caught.value)
 
 
-async def test_private_agent_model_is_one_argument_and_never_previewed(
+async def test_agent_model_is_one_argument_and_private_context_suppresses_previews(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     import logging
     from functools import partial
     from io import StringIO
 
-    from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
+    from agent_search_gateway.contracts.execution import AgentInvocation
     from agent_search_gateway.llm.prompts import llm_search_messages
-    from agent_search_gateway.observability import configure_debug_logging
+    from agent_search_gateway.llm.stages import agent_search_markdown
+    from agent_search_gateway.observability import agent_model_context, configure_debug_logging
     from agent_search_gateway.providers.agent import antigravity_cli as adapter
-    from tests.support.llm_stages import make_llm_stages
+    from tests.support.instance_config import declare
 
-    assert hasattr(AgentInvocation, "model_supplied")
     marker = "PRIVATE_MODEL ; --output-format other"
     question = "PRIVATE_QUESTION"
     calls = tmp_path / "calls.jsonl"
@@ -113,28 +113,33 @@ async def test_private_agent_model_is_one_argument_and_never_previewed(
     )
     runner = partial(
         adapter.run_antigravity,
-        provider_name="agy",
+        provider_name="antigravity",
         command=str(command),
         timeout_seconds=2,
         pass_env=(),
         quota=CapacityGate(1),
     )
-    inv = LLMInvocation("unused", "unused")
-    stages = make_llm_stages(
-        {},
-        judge=inv,
-        safety=inv,
-        content_clean=inv,
-        focus_summary=inv,
-        agent_runners={"agy": runner},
+    (provider,) = declare(
+        {
+            "providers": {
+                "antigravity": {
+                    "command": str(command),
+                    "instances": [
+                        {"name": "first", "enabled": True, "model": marker},
+                        {"name": "second", "enabled": True, "model": "configured"},
+                    ],
+                }
+            }
+        }
     )
+    private, plain = (item.invocation for item in provider.instances)
+    assert isinstance(private, AgentInvocation) and isinstance(plain, AgentInvocation)
     monkeypatch.setattr(logging.getLogger(adapter.__name__), "handlers", [caplog.handler])
     stream = StringIO()
     session = configure_debug_logging(tmp_path / "debug.log", stderr=stream)
     try:
-        private = AgentInvocation("agy", marker, model_supplied=True)
-        with pytest.raises(ExecutionFailure) as caught:
-            await stages.agent_search_markdown(private, question)
+        with agent_model_context(supplied=True), pytest.raises(ExecutionFailure) as caught:
+            await agent_search_markdown(runner, private, question, "web")
         [argv] = [json.loads(line) for line in calls.read_text().splitlines()]
         prompt = "\n\n".join(
             f"[{m['role'].upper()}]\n{m['content']}" for m in llm_search_messages(question)
@@ -155,8 +160,7 @@ async def test_private_agent_model_is_one_argument_and_never_previewed(
         assert failure.__context__ is failure.__cause__ is None
         assert failure.diagnostics["stdout_bytes"]
         assert "upstream_body_preview" not in stream.getvalue()
-        plain = AgentInvocation("agy", "configured")
-        assert await stages.agent_search_markdown(plain, "plain question") == "plain output"
+        assert await agent_search_markdown(runner, plain, "plain question", "web") == "plain output"
     finally:
         session.close()
     logs = stream.getvalue() + (tmp_path / "debug.log").read_text()

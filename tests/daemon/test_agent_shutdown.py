@@ -4,17 +4,16 @@ from pathlib import Path
 import pytest
 
 from agent_search_gateway.config import resolve_config
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, ShutdownRequest
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import SearchEntry, SearchRequest, ShutdownRequest
 from agent_search_gateway.providers.agent import antigravity_cli as adapter
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
-from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.providers.agent.test_antigravity_lifecycle import assert_clean, hanging_cli
-from tests.runtime.test_agent_runtime_assembly import agent_config
+from tests.runtime.test_agent_runtime_assembly import _web_runner, agent_config
 from tests.support.agent_cli import force_cleanup, wait_for_json
 from tests.support.instance_config import runtime_environment as _environment
 from tests.support.instance_gateway import CountingAsyncClient as _CountingAsyncClient
@@ -24,25 +23,26 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_search_gateway.protocol import send_request
+    from agent_search_gateway.daemon.protocol import send_request
 
     monkeypatch.setattr(adapter, "_TERMINATE_GRACE_SECONDS", 0.05)
     command, ready = hanging_cli(tmp_path, ignore_term=True)
     paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
     runtime = await Runtime.build(
-        resolve_config(agent_config(str(command)), build_default_registry(), _environment()),
+        resolve_config(agent_config(str(command)), builtin_definitions(), _environment()),
         paths,
         http_client_factory=_CountingAsyncClient,
     )
     close_calls = 0
     original_close = runtime.aclose
 
-    async def counted_close() -> None:
+    async def counted_close(self: Runtime) -> None:
+        assert self is runtime
         nonlocal close_calls
         close_calls += 1
         await original_close()
 
-    monkeypatch.setattr(runtime, "aclose", counted_close)
+    monkeypatch.setattr(Runtime, "aclose", counted_close)
 
     waiting, expire = asyncio.Event(), asyncio.Event()
 
@@ -54,12 +54,14 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
 
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime, shutdown_waiter=waiter)
     state: dict[str, object] = {}
-    async with _running_daemon(daemon) as daemon_task:
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        daemon_task = group.create_task(daemon.start())
+        await daemon.ready.wait()
         active = asyncio.create_task(
             send_request(
                 paths.socket_file,
                 SearchRequest(
-                    question="q", providers={"antigravity": (SearchEntry(interface="web"),)}
+                    question="q", providers={"antigravity": (SearchEntry(instance="web"),)}
                 ),
             )
         )
@@ -79,7 +81,7 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
                 with pytest.raises(ProtocolFailure, match="ended before newline"):
                     await active
                 await daemon_task
-            gate = runtime.quotas.get_agent("antigravity")
+            gate = _web_runner(runtime)._capacity
             assert gate is not None
             assert_clean(state, gate)
             assert close_calls == 1

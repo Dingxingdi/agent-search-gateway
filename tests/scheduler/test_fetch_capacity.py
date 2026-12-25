@@ -6,6 +6,7 @@ import tomllib
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from pathlib import Path
+from unittest.mock import create_autospec
 
 import httpx
 import pytest
@@ -21,7 +22,11 @@ from agent_search_gateway.contracts.execution import (
 )
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OptionError, PreparedOptions
-from agent_search_gateway.contracts.requests import parse_fetch_request
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
+    URLFetchRequest,
+    parse_fetch_request,
+)
 from agent_search_gateway.contracts.results import StageDecision, URLFetchCandidate
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import (
@@ -33,25 +38,24 @@ from agent_search_gateway.credentials.rate_limit import (
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.fetch import sources
 from agent_search_gateway.fetch.options import FetchPreflight
-from agent_search_gateway.fetch.sources import FetchOutcome
+from agent_search_gateway.fetch.sources import FetchOutcome, FetchScheduler
+from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from agent_search_gateway.runtime.bindings import RuntimeBindings, build_bindings
-from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.runtime.bindings import BoundInstance, RuntimeBindings, build_bindings
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.agent_cli import write_fake_cli
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.controlled import ManualClock
 from tests.support.fakes import pooled_web
+from tests.support.fetch_view import fetch_view
 from tests.support.http import llm_text_response, recording_response_transport
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages
@@ -132,7 +136,7 @@ async def test_two_extract_instances_keep_separate_options_and_wait_budgets(
         stages = _stages()
         monkeypatch.setattr(stages, "judge", judge)
         monkeypatch.setattr(PooledWebProvider, "fetch_reserved", observe)
-        scheduler = sources.FetchScheduler(view, stages)
+        scheduler = FetchScheduler(view, stages)
         outcome = await scheduler.fetch_until_accepted(url, prepared=prepared)
 
     assert sent == [
@@ -168,7 +172,7 @@ async def test_cooling_first_instance_does_not_delay_a_ready_reader() -> None:
 
     async with _fetch_bindings(data, httpx.MockTransport(respond)) as bindings:
         view = bindings.fetch_view
-        scheduler = sources.FetchScheduler(view, _stages())
+        scheduler = FetchScheduler(view, _stages())
         async with asyncio.timeout(2):
             for body in ("first", "ready"):
                 prepared = FetchPreflight(view).prepare_fetch_options({}, url=url)
@@ -188,7 +192,7 @@ async def test_paper_only_fetch_filters_before_reservation_and_requests_full_tex
 
     async with _fetch_bindings(data, httpx.MockTransport(recorder)) as bindings:
         view = bindings.fetch_view
-        scheduler = sources.FetchScheduler(view, _stages())
+        scheduler = FetchScheduler(view, _stages())
         preflight = FetchPreflight(view)
         ordinary = normalize_url("https://example.org/article")
         with pytest.raises(ExecutionFailure) as caught:
@@ -236,7 +240,7 @@ async def test_llm_fetch_and_judge_share_a_single_slot() -> None:
         )
         view = bindings.fetch_view
         prepared = FetchPreflight(view).prepare_fetch_options({}, url=url)
-        scheduler = sources.FetchScheduler(view, stages)
+        scheduler = FetchScheduler(view, stages)
         async with asyncio.timeout(2):
             result = await scheduler.fetch_until_accepted(url, prepared=prepared)
         assert result.candidate == URLFetchCandidate("body", "body")
@@ -265,7 +269,7 @@ async def test_agent_fetch_uses_its_bound_model_without_http(
         view = bindings.fetch_view
         prepared = FetchPreflight(view).prepare_fetch_options({}, url=url)
         assert not prepared
-        scheduler = sources.FetchScheduler(view, _stages())
+        scheduler = FetchScheduler(view, _stages())
         async with asyncio.timeout(3):
             result = await scheduler.fetch_until_accepted(url, prepared=prepared)
         assert result.candidate == URLFetchCandidate("chosen", "chosen")
@@ -369,9 +373,11 @@ async def test_scheduler_releases_an_opaque_non_web_reservation(
         return await judge(body)
 
     monkeypatch.setattr(stages, "judge", judge_after_release)
-    scheduler = FetchScheduler([provider], stages)
+    bound = create_autospec(BoundInstance, instance=True)
+    bound.fetch_provider.return_value = provider
+    scheduler = FetchScheduler({InstanceKey(provider.name, "fetch"): bound}, stages)
     url = normalize_url("https://example.org/")
-    task = asyncio.create_task(scheduler.fetch_until_accepted(url))
+    task = asyncio.create_task(scheduler.fetch_until_accepted(url, prepared={}))
     try:
         await _until(lambda: bool(received))
         assert gate.in_use == 1
@@ -381,7 +387,7 @@ async def test_scheduler_releases_an_opaque_non_web_reservation(
             await task
     assert gate.in_use == 0
     implementation.release.set()
-    assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
+    assert (await scheduler.fetch_until_accepted(url, prepared={})).kind == "accepted"
     assert len(issued) == 2 and received == issued
     assert gate.in_use == 0
 
@@ -390,7 +396,10 @@ async def test_fetch_rejects_foreign_pool_before_preparing_options() -> None:
     gate = CapacityGate(1)
     rate = RateGate(ResolvedRatePolicy(windows=()))
     a, b = _ControlledFetchProvider("a"), _ControlledFetchProvider("b")
-    owner, other = pooled_web(a, gate, rate), pooled_web(b, gate, rate)
+    owner, other = (
+        pooled_web(a, gate, rate, adapter_key=("fetch", "fetch")),
+        pooled_web(b, gate, rate, adapter_key=("fetch", "fetch")),
+    )
     url = normalize_url("https://example.org/")
     ticket = await owner.try_reserve_fetch()
     assert ticket is not None
@@ -412,7 +421,7 @@ async def test_fetch_rejects_foreign_pool_before_preparing_options() -> None:
 async def test_native_fetch_releases_only_its_own_ticket_on_preparation_failure() -> None:
     gate = CapacityGate(1)
     adapter = _ControlledFetchProvider("native")
-    provider = pooled_web(adapter, gate)
+    provider = pooled_web(adapter, gate, adapter_key=("fetch", "fetch"))
     url = normalize_url("https://example.org/")
     options = PreparedOptions({}, False)
     foreign = await gate.try_lease()
@@ -457,13 +466,14 @@ def _scheduler(
             provider,
             capacities[provider.name],
             (rates or {}).get(provider.name),
+            adapter_key=("reader", "fetch"),
             monotonic=clock.monotonic if clock else time.monotonic,
             sleep=clock.sleep if clock else asyncio.sleep,
         )
         for provider in providers
     ]
     return FetchScheduler(
-        facades,
+        fetch_view(*facades),
         stages,
         monotonic=clock.monotonic if clock else time.monotonic,
         request_timeout_seconds=0.5 if clock else 30,
@@ -482,14 +492,17 @@ async def test_ineligible_provider_spends_no_selection_budget(
         budgets.append(SelectionBudget(timeout))
         return budgets[-1]
 
+    checked: list[str] = []
+
     def decline(provider: PooledWebProvider, url: NormalizedURL) -> bool:
+        checked.append(provider.name)
         return provider.name != "first"
 
     monkeypatch.setattr("agent_search_gateway.fetch.sources.SelectionBudget", count_budget)
     monkeypatch.setattr(PooledWebProvider, "supports_url", decline, raising=False)
     url = normalize_url("https://example.org/")
-    assert scheduler.provider_names == ("first", "second")
-    assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
+    assert (await scheduler.fetch_until_accepted(url, prepared={})).kind == "accepted"
+    assert checked == ["first", "second"]
     assert len(budgets) == 1
     assert gates["first"].max_observed_in_use == 0 and not first.calls
     assert gates["second"].max_observed_in_use == 1 and second.calls == [url]
@@ -508,7 +521,7 @@ async def test_fetch_scheduler_uses_available_provider_without_parallel_attempts
     held_first = await capacities["first"].try_lease()
     assert held_first is not None
     try:
-        result = await scheduler.fetch_until_accepted(url)
+        result = await scheduler.fetch_until_accepted(url, prepared={})
     finally:
         await held_first.release()
     assert result.kind == "accepted"
@@ -522,7 +535,7 @@ async def test_fetch_scheduler_uses_available_provider_without_parallel_attempts
     held_a = await wait_capacities["first"].try_lease()
     held_b = await wait_capacities["second"].try_lease()
     assert held_a is not None and held_b is not None
-    waiting_task = asyncio.create_task(wait_scheduler.fetch_until_accepted(url))
+    waiting_task = asyncio.create_task(wait_scheduler.fetch_until_accepted(url, prepared={}))
     await asyncio.sleep(0)
     assert wait_first.calls == [] and wait_second.calls == []
     await held_b.release()
@@ -538,7 +551,7 @@ async def test_fetch_scheduler_uses_available_provider_without_parallel_attempts
     order_result = await _scheduler(
         [order_first, order_second],
         order_capacities,
-    ).fetch_until_accepted(url)
+    ).fetch_until_accepted(url, prepared={})
     assert order_result.kind == "accepted"
     assert order_first.calls == [url]
     assert order_second.calls == []
@@ -548,9 +561,9 @@ async def test_fetch_scheduler_uses_available_provider_without_parallel_attempts
     parallel_capacities = {"first": CapacityGate(1), "second": CapacityGate(1)}
     parallel_scheduler = _scheduler([parallel_first, parallel_second], parallel_capacities)
     url_two = normalize_url("https://example.com/two")
-    task_one = asyncio.create_task(parallel_scheduler.fetch_until_accepted(url))
+    task_one = asyncio.create_task(parallel_scheduler.fetch_until_accepted(url, prepared={}))
     await parallel_first.entered.wait()
-    task_two = asyncio.create_task(parallel_scheduler.fetch_until_accepted(url_two))
+    task_two = asyncio.create_task(parallel_scheduler.fetch_until_accepted(url_two, prepared={}))
     await parallel_second.entered.wait()
     assert parallel_first.active == 1
     assert parallel_second.active == 1
@@ -571,7 +584,9 @@ async def test_fetch_prefers_rate_ready_provider_over_earlier_limited_provider()
     rates = {first.name: gate}
     url = normalize_url("https://example.test")
 
-    result = await _scheduler([first, second], capacities, rates=rates).fetch_until_accepted(url)
+    result = await _scheduler([first, second], capacities, rates=rates).fetch_until_accepted(
+        url, prepared={}
+    )
 
     assert result.kind == "accepted"
     assert first.calls == []
@@ -600,7 +615,7 @@ async def _until(condition: Callable[[], bool]) -> None:
 @asynccontextmanager
 async def _fetching(scheduler: FetchScheduler) -> AsyncIterator[asyncio.Task[FetchOutcome]]:
     task = asyncio.create_task(
-        scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+        scheduler.fetch_until_accepted(normalize_url("https://example.test"), prepared={})
     )
     try:
         yield task
@@ -658,7 +673,13 @@ async def test_fetch_all_rate_blocked_expires_even_if_late_wakeup_finds_capacity
         if getattr(r, "gateway_event", None)
     ]
     for name in ("a", "b"):
-        common = {"provider": name, "stage": "fetch", "attempt": 1}
+        common = {
+            "provider": name,
+            "instance": "reader",
+            "interface": "fetch",
+            "stage": "fetch",
+            "attempt": 1,
+        }
         assert ("rate_limit_waiting", {**common, "estimated_wait_ms": 1000}) in events
         assert (
             "rate_limit_wait_timeout",
@@ -666,7 +687,7 @@ async def test_fetch_all_rate_blocked_expires_even_if_late_wakeup_finds_capacity
         ) in events
     assert not any(event.startswith("http_") or "preview" in event for event, _ in events)
     await clock.advance_to(max(1, wake_at))
-    fresh = await scheduler.fetch_until_accepted(normalize_url("https://example.test"))
+    fresh = await scheduler.fetch_until_accepted(normalize_url("https://example.test"), prepared={})
     assert fresh.kind == "accepted" and fresh.failures == ()
 
 
@@ -841,18 +862,25 @@ async def test_cancelled_optioned_fetch_releases_capacity_and_retries_fresh(wait
         provider = pooled_web(
             adapter,
             gate,
+            adapter_key=("extract", "fetch"),
             policies={"fetch": adapter.fetch_policy},
             monotonic=clock.monotonic,
             sleep=clock.sleep,
         )
-        scheduler = FetchScheduler([provider], stages, monotonic=clock.monotonic)
-        fetch = FetchOrchestrator(store=store, scheduler=scheduler, stages=stages)
+        view = fetch_view(provider)
+        scheduler = FetchScheduler(view, stages, monotonic=clock.monotonic)
+        fetch = FetchWorkflow(store=store, scheduler=scheduler, stages=stages, fetch_view=view)
         baseline = asyncio.all_tasks()
         async with asyncio.timeout(3):
             hold = gate.lease() if waiting == "capacity" else nullcontext()
             async with hold, asyncio.TaskGroup() as tasks:
                 leader = tasks.create_task(
-                    fetch.url_fetch(str(url), options={"p": {"objective": "cancel"}})
+                    fetch.url_fetch(
+                        URLFetchRequest(
+                            str(url),
+                            options={"p": FetchOverrides(extra_body={"objective": "cancel"})},
+                        )
+                    )
                 )
                 await _until(lambda: bool(clock.sleepers))
                 assert gate.in_use == 1
@@ -863,7 +891,14 @@ async def test_cancelled_optioned_fetch_releases_capacity_and_retries_fresh(wait
             assert sent == (["cancel"] if waiting == "backoff" else [])
             record = store.get(url)
             assert record is not None and record.status is URLStatus.NEED_FETCH
-            assert await fetch.url_fetch(str(url), options={"p": {"objective": "new"}}) == "fresh"
+            assert (
+                await fetch.url_fetch(
+                    URLFetchRequest(
+                        str(url), options={"p": FetchOverrides(extra_body={"objective": "new"})}
+                    )
+                )
+                == "fresh"
+            )
             assert sent[-1] == "new" and gate.in_use == 0
 
 
@@ -995,10 +1030,12 @@ async def test_fetch_uses_first_logical_provider_with_ready_credential(both_bloc
             "web",
             "a",
             [
-                CredentialMember(NativeAdapters(web=first), one),
-                CredentialMember(NativeAdapters(web=second), two),
+                CredentialMember(NativeAdapters({("fetch", "fetch"): first}), one),
+                CredentialMember(NativeAdapters({("fetch", "fetch"): second}), two),
             ],
-        )
+        ),
+        key=InstanceKey("a", "fetch"),
+        adapter_key=("fetch", "fetch"),
     )
     invocation = LLMInvocation("judge", "model", {})
     stages = make_llm_stages(
@@ -1008,12 +1045,14 @@ async def test_fetch_uses_first_logical_provider_with_ready_credential(both_bloc
         content_clean=invocation,
         focus_summary=invocation,
     )
-    scheduler = FetchScheduler([pool, pooled_web(later)], stages)
+    scheduler = FetchScheduler(
+        fetch_view(pool, pooled_web(later, adapter_key=("fetch", "fetch"))), stages
+    )
     url = normalize_url("https://example.test")
     async with one.lease():
         held = await two.try_lease() if both_blocked else None
         try:
-            assert (await scheduler.fetch_until_accepted(url)).kind == "accepted"
+            assert (await scheduler.fetch_until_accepted(url, prepared={})).kind == "accepted"
         finally:
             if held is not None:
                 await held.release()
@@ -1065,14 +1104,22 @@ async def test_late_pool_timeout_survives_cancellation_during_waiter_cleanup() -
             "web",
             "a",
             [
-                CredentialMember(NativeAdapters(web=first), capacity),
-                CredentialMember(NativeAdapters(web=second), rate=rates["a2"]),
+                CredentialMember(NativeAdapters({("fetch", "fetch"): first}), capacity),
+                CredentialMember(NativeAdapters({("fetch", "fetch"): second}), rate=rates["a2"]),
             ],
             monotonic=clock.monotonic,
             sleep=clock.sleep,
-        )
+        ),
+        key=InstanceKey("a", "fetch"),
+        adapter_key=("fetch", "fetch"),
     )
-    later = pooled_web(other, rate=rates["b"], monotonic=clock.monotonic, sleep=clock.sleep)
+    later = pooled_web(
+        other,
+        rate=rates["b"],
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+        adapter_key=("fetch", "fetch"),
+    )
     invocation = LLMInvocation("judge", "model", {})
     stages = make_llm_stages(
         {"judge": _AlwaysAcceptJudge()},
@@ -1082,7 +1129,7 @@ async def test_late_pool_timeout_survives_cancellation_during_waiter_cleanup() -
         focus_summary=invocation,
     )
     scheduler = FetchScheduler(
-        [pool, later], stages, request_timeout_seconds=0.5, monotonic=clock.monotonic
+        fetch_view(pool, later), stages, request_timeout_seconds=0.5, monotonic=clock.monotonic
     )
     async with capacity.lease(), _fetching(scheduler) as task:
         try:

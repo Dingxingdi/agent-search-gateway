@@ -3,7 +3,8 @@
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import cast
+from dataclasses import dataclass
+from typing import Generic, TypeVar, cast
 
 import httpx
 import pytest
@@ -21,6 +22,18 @@ from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import provider_response
 from tests.support.response_decoding import wire_decode_counts
+
+_Search = TypeVar("_Search")
+_Fetch = TypeVar("_Fetch")
+
+
+@dataclass(frozen=True)
+class WebEndpoints(Generic[_Search, _Fetch]):
+    """Two independent endpoints sharing a test executor."""
+
+    web: _Search
+    reader: _Fetch
+
 
 FetchAdapterFactory = Callable[[HttpExecutor], URLFetchProvider]
 

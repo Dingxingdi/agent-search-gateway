@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -23,11 +23,12 @@ from ..contracts.results import StageDecision
 from ..credentials.pool import CredentialReservation
 from ..credentials.rate_limit import SelectionBudget
 from ..errors import ErrorCode, ExecutionFailure, ProtocolFailure
+from ..input_limits import PreparedInput
 from ..observability import credential_context, elapsed_ms, fetch_stage_context, log_event
 from ..observability.context import instance_context
 from ..observability.diagnostics import diagnostic_fields_from_failure, safe_failure_reason
 
-KeyT = TypeVar("KeyT", bound=Hashable)
+KeyT = TypeVar("KeyT", bound=InstanceKey)
 RawT = TypeVar("RawT")
 ResultT = TypeVar("ResultT")
 
@@ -81,14 +82,13 @@ class ProcessingCandidate(Generic[KeyT]):
     index: int
 
     def identity(self, *, specific: bool) -> dict[str, str]:
-        fields = {
+        return {
             "provider": self.invocation.provider,
+            "instance": self.key.instance,
+            "interface": "processing",
             "model": self.invocation.diagnostic_model,
             "pool_tier": "stage" if specific else "public",
         }
-        if isinstance(self.key, InstanceKey):
-            fields.update(instance=self.key.instance, interface="processing")
-        return fields
 
     def new_invocation(self) -> LLMInvocation:
         return replace(self.invocation, extra_body=deepcopy(dict(self.invocation.extra_body)))
@@ -247,7 +247,7 @@ class ProcessingScheduler(Generic[KeyT]):
                     # Local request-preparation failures terminate the stage.
                     with instance_context(key, "processing"):
                         invocation = candidate.new_invocation()
-                        prepared = client.prepare_request(invocation, messages)
+                        prepared: PreparedInput = client.prepare_request(invocation, messages)
                     await asyncio.sleep(0)
                     try:
                         phase = "execution"

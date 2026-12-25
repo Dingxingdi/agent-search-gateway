@@ -1,28 +1,30 @@
 """Build isolated opt-in probes from this checkout's public configuration example."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from functools import cache
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedConfig, load_toml, resolve_retry_policy
+from agent_search_gateway.config.connections import _validate_http_url
+from agent_search_gateway.config.declarations import parse_declarations
+from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
+from agent_search_gateway.config.resolve import ResolvedConfig
 from agent_search_gateway.contracts.execution import NativeAdapters
+from agent_search_gateway.contracts.instances import EndpointBinding, InstanceKey
 from agent_search_gateway.contracts.options import PreparedOptions, prepare_options
-from agent_search_gateway.credentials.rate_limit import make_rate_gate
+from agent_search_gateway.credentials.rate_limit import RateGate, make_rate_gate
 from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.registry import (
-    AcademicProviderRegistration,
-    OAResolverRegistration,
-)
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.registry import WebProviderRegistration
-from agent_search_gateway.runtime._legacy import _NativeFactories
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.resources import _create_adapter, native_adapter_key
 from tests.support.native_config import resolve_with_postprocessor
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "config.example.toml"
@@ -35,7 +37,29 @@ def _example(path: Path) -> dict[str, Any]:
 
 
 def provider_template(name: str) -> dict[str, Any]:
-    return deepcopy(cast(dict[str, Any], _example(TEMPLATE)["providers"][name]))
+    providers = _example(TEMPLATE)["providers"]
+    if name not in providers:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"Missing provider {name} in template")
+    return deepcopy(cast(dict[str, Any], providers[name]))
+
+
+def selected_template(key: InstanceKey) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Keep only the exact named row, with the same implicit names as the resolver."""
+    provider = provider_template(key.provider)
+    catalog = builtin_definitions()
+    (declaration,) = parse_declarations({"providers": {key.provider: provider}}, catalog)
+    groups = catalog[key.provider].endpoints if declaration.kind == "native" else ("instances",)
+    rows = [(group, row) for group in provider if group in groups for row in provider[group]]
+    for instance, (group, row) in zip(declaration.instances, rows, strict=True):
+        if instance.key == key:
+            for field in groups:
+                provider.pop(field, None)
+            row["enabled"] = True
+            provider[group] = [row]
+            return provider, row
+    raise ConfigFailure(
+        ErrorCode.CONFIG_ERROR, f"Missing {key.provider}/{key.instance} in template"
+    )
 
 
 def key_env(name: str) -> str:
@@ -79,9 +103,9 @@ def chat_settings(
         base = env.get("OPENROUTER_BASE_URL") or "https://openrouter.ai/api"
     else:
         # Preserve the large-input probe's existing OpenAI fallback.
-        example = provider_template("openai_main")
-        ref = key_env("openai_main")
-        model = env.get("OPENAI_MODEL") or example["web"]["model"]
+        example, row = selected_template(InstanceKey("openai_main", "web"))
+        ref = example["credentials"][0]["api_key_env"]
+        model = env.get("OPENAI_MODEL") or row["model"]
         base = (
             env.get("OPENAI_BASE_URL")
             or env.get("OPENAI_API_URL")
@@ -89,6 +113,10 @@ def chat_settings(
         )
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ref):
         pytest.fail("Expected a key environment variable name", pytrace=False)
+    _validate_http_url(base, "Chat Completions base URL")
+    # The client appends a path, which would be swallowed by a query or fragment.
+    if urlsplit(base).username is not None or any(c in base for c in "?#\\"):
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Invalid Chat Completions base URL")
     key = env.get(ref, "")
     if not key.strip():
         pytest.skip(
@@ -99,8 +127,7 @@ def chat_settings(
 
 
 def build_live_config(
-    name: str,
-    interface: str,
+    key: InstanceKey,
     env: Mapping[str, str],
     *,
     attempts: int | None = None,
@@ -109,42 +136,41 @@ def build_live_config(
     omit_extra_body_keys: tuple[str, ...] = (),
     credential: Mapping[str, object] | None = None,
     use_proxy: bool | None = None,
+    anonymous: bool = False,
 ) -> ResolvedConfig:
-    """Use one template member and only the requested interface, even if opt-in.
+    """Use one template member and only the requested instance, even if opt-in.
 
     The production resolver checks registered capabilities and native options.
     A synthetic postprocessor satisfies the Fetch contract without a live LLM.
     Request observers separately check intended destinations, payloads and counts.
     """
     template = _example(TEMPLATE)
-    provider = provider_template(name)
-    if interface not in {"web", "academic", "fetch", "resolve"} or interface not in provider:
-        raise ValueError(f"Missing {name}.{interface} in {TEMPLATE.name}")
-    for op in ("web", "academic", "fetch", "resolve"):
-        if op in provider:
-            provider[op]["enabled"] = op == interface
-    for key in omit_extra_body_keys:
-        provider[interface].get("extra_body", {}).pop(key, None)
+    provider, row = selected_template(key)
+    for field in omit_extra_body_keys:
+        row.get("extra_body", {}).pop(field, None)
     if extra_body:
-        provider[interface].setdefault("extra_body", {}).update(extra_body)
+        row.setdefault("extra_body", {}).update(extra_body)
     if use_proxy is not None:
         provider["use_proxy"] = use_proxy
 
-    member = provider["credentials"][0]
-    if credential:
-        member.update(credential)
-    provider["credentials"] = [member]
     selected: dict[str, str] = {}
-    for field in ("api_key_env", "contact_email_env"):
-        if ref := member.get(field):
-            value = env.get(ref, "")
-            if not value.strip():
-                pytest.skip(f"{ref} is missing or blank (zero attempts)")
-            selected[ref] = value
+    if "credentials" in provider:
+        member = provider["credentials"][0]
+        if credential:
+            member.update(credential)
+        if anonymous:
+            member.pop("api_key_env", None)
+        provider["credentials"] = [member]
+        for field in ("api_key_env", "contact_email_env"):
+            if ref := member.get(field):
+                value = env.get(ref, "")
+                if not value.strip():
+                    pytest.skip(f"{ref} is missing or blank (zero attempts)")
+                selected[ref] = value
 
     return resolve_with_postprocessor(
         {
-            "providers": {name: provider},
+            "providers": {key.provider: provider},
             "retry": _retry_options(timeout, attempts),
             "input_limits": template["input_limits"],
         },
@@ -152,30 +178,44 @@ def build_live_config(
     )
 
 
+def direct_client(
+    config: ResolvedConfig,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    event_hooks: Mapping[str, list[Callable[..., Any]]] | None = None,
+) -> httpx.AsyncClient:
+    """Use the selected provider's proxy setting when making direct requests."""
+    (provider,) = (p for p in config.providers if p.kind == "native")
+    return httpx.AsyncClient(
+        trust_env=transport is None and provider.use_proxy,
+        limits=httpx.Limits(max_connections=None),
+        transport=transport,
+        follow_redirects=False,
+        event_hooks=event_hooks,
+    )
+
+
 def direct_adapters(
-    config: ResolvedConfig, client: httpx.AsyncClient
+    config: ResolvedConfig, client: httpx.AsyncClient, *, rate_gate: RateGate | None = None
 ) -> tuple[NativeAdapters, PreparedOptions | None]:
     """Bind adapter-level probes to their instrumented client, using runtime factories."""
     (provider,) = (p for p in config.providers if p.kind == "native")
     (member,) = provider.credentials
-    (interface,) = provider.interfaces.values()
-    assert interface.capability is not None
-    registration = interface.capability.registration
-    if isinstance(registration, WebProviderRegistration):
-        factories = _NativeFactories(web=registration)
-    elif isinstance(registration, AcademicProviderRegistration):
-        factories = _NativeFactories(academic=registration)
-    elif isinstance(registration, OAResolverRegistration):
-        factories = _NativeFactories(resolve=registration)
-    else:
-        raise AssertionError("Expected a registered native interface")
+    (instance,) = provider.instances
+    assert instance.enabled and isinstance(instance.binding, EndpointBinding)
+    key = native_adapter_key(instance)
     executor = HttpExecutor(
         client,
         config.retry,
         provider_name=provider.name,
-        rate_gate=make_rate_gate(member.rate_policy),
+        rate_gate=rate_gate or make_rate_gate(member.rate_policy),
     )
+    adapter = _create_adapter(provider.name, key[1], instance.binding, member, executor)
     options = (
-        prepare_options(interface.policy, interface.extra_body, {}) if interface.policy else None
+        prepare_options(
+            instance.policy, instance.defaults, {}, transport_kinds=provider.transport_kinds
+        )
+        if instance.policy
+        else None
     )
-    return factories.create(member, executor), options
+    return NativeAdapters(endpoints={key: adapter}), options

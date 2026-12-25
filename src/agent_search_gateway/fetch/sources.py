@@ -3,9 +3,9 @@
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Literal
 
 from ..concurrency import join_cleanup
 from ..contracts.execution import FetchReservation, ReservableFetchProvider
@@ -25,8 +25,6 @@ from .parser import FetchUnavailable
 if TYPE_CHECKING:
     from ..runtime.bindings import BoundInstance
 
-KeyT = TypeVar("KeyT", InstanceKey, str)
-
 
 @dataclass(frozen=True, slots=True)
 class FetchOutcome:
@@ -36,8 +34,8 @@ class FetchOutcome:
 
 
 @dataclass(eq=False, slots=True)
-class FetchCandidate(Generic[KeyT]):
-    key: KeyT
+class FetchCandidate:
+    key: InstanceKey
     provider: ReservableFetchProvider
     options: PreparedOptions | None
     budget: SelectionBudget
@@ -63,30 +61,36 @@ async def judge_candidate(stages: LLMStages, candidate: str, *, cached: bool) ->
     )
 
 
-class SourceSelection(Generic[KeyT]):
-    """Share reservation, waiting and judging across both entry points during migration."""
+class FetchScheduler:
+    """Reserve and judge ready instances in their configured Fetch order."""
 
     def __init__(
         self,
-        providers: Iterable[tuple[KeyT, ReservableFetchProvider]],
+        fetch_view: Mapping[InstanceKey, "BoundInstance"],
         stages: LLMStages,
         *,
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         request_timeout_seconds: float = 30.0,
     ) -> None:
-        self._sources: tuple[tuple[KeyT, ReservableFetchProvider], ...] = tuple(providers)
+        self._sources = tuple((key, bound.fetch_provider()) for key, bound in fetch_view.items())
         self._stages = stages
         self._logger = logger or logging.getLogger(__name__)
         self._monotonic = monotonic
         self._request_timeout_seconds = request_timeout_seconds
 
+    async def fetch_until_accepted(
+        self, url: NormalizedURL, *, prepared: Mapping[InstanceKey, PreparedOptions]
+    ) -> FetchOutcome:
+        with fetch_stage_context("fetch"):
+            return await self._fetch(url, prepared)
+
     async def _fetch(
-        self, url: NormalizedURL, prepared: Mapping[KeyT, PreparedOptions]
+        self, url: NormalizedURL, prepared: Mapping[InstanceKey, PreparedOptions]
     ) -> FetchOutcome:
         semantic_failure_seen = False
         failures: list[ExecutionFailure] = []
-        remaining: list[FetchCandidate[KeyT]] = []
+        remaining: list[FetchCandidate] = []
         for key, provider in self._sources:
             supports_url = getattr(provider, "supports_url", None)
             if supports_url is None or supports_url(url):
@@ -132,8 +136,8 @@ class SourceSelection(Generic[KeyT]):
         return FetchOutcome("execution_failure", failures=tuple(failures))
 
     async def _select_available_provider(
-        self, remaining: list[FetchCandidate[KeyT]], failures: list[ExecutionFailure]
-    ) -> tuple[FetchCandidate[KeyT], FetchReservation] | None:
+        self, remaining: list[FetchCandidate], failures: list[ExecutionFailure]
+    ) -> tuple[FetchCandidate, FetchReservation] | None:
         while remaining:
             for candidate in remaining:
                 with instance_context(candidate.key, "fetch"):
@@ -179,7 +183,7 @@ class SourceSelection(Generic[KeyT]):
                             )
         return None
 
-    async def _wait_available(self, candidate: FetchCandidate[KeyT], started: float) -> None:
+    async def _wait_available(self, candidate: FetchCandidate, started: float) -> None:
         # The coordinator is already blocked while the observer waits for its first loop turn.
         elapsed = self._monotonic() - started
         remaining = candidate.budget.remaining_seconds
@@ -206,7 +210,7 @@ class SourceSelection(Generic[KeyT]):
 
     async def _attempt(
         self,
-        selected: FetchCandidate[KeyT],
+        selected: FetchCandidate,
         first: FetchReservation,
         url: NormalizedURL,
         candidate_count: int,
@@ -385,28 +389,3 @@ class SourceSelection(Generic[KeyT]):
             raise TypeError("fetch candidate fields must be strings")
         if candidate.raw_content == "":
             raise ValueError("fetch candidate raw_content must be non-empty")
-
-
-class FetchScheduler(SourceSelection[InstanceKey]):
-    def __init__(
-        self,
-        fetch_view: Mapping[InstanceKey, "BoundInstance"],
-        stages: LLMStages,
-        *,
-        logger: logging.Logger | None = None,
-        monotonic: Callable[[], float] = time.monotonic,
-        request_timeout_seconds: float = 30.0,
-    ) -> None:
-        super().__init__(
-            ((key, bound.fetch_provider()) for key, bound in fetch_view.items()),
-            stages,
-            logger=logger,
-            monotonic=monotonic,
-            request_timeout_seconds=request_timeout_seconds,
-        )
-
-    async def fetch_until_accepted(
-        self, url: NormalizedURL, *, prepared: Mapping[InstanceKey, PreparedOptions]
-    ) -> FetchOutcome:
-        with fetch_stage_context("fetch"):
-            return await self._fetch(url, prepared)

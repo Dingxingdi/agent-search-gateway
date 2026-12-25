@@ -19,7 +19,8 @@ import httpx
 import pytest
 from mcp.client import Client
 
-from agent_search_gateway.cli import build_parser, run_command
+from agent_search_gateway.cli.commands import run_command
+from agent_search_gateway.cli.parser import build_parser
 from agent_search_gateway.config import load_toml, resolve_config
 from agent_search_gateway.contracts.execution import (
     AgentInvocation,
@@ -27,10 +28,12 @@ from agent_search_gateway.contracts.execution import (
     ChatMessage,
     LLMInvocation,
 )
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import Request, SearchEntry, SearchRequest
 from agent_search_gateway.contracts.results import ErrorResponse, Response, SuccessResponse
 from agent_search_gateway.credentials.pool import CredentialPool, CredentialReservation
 from agent_search_gateway.credentials.rate_limit import RateGate, make_rate_gate
-from agent_search_gateway.daemon.protocol import parse_response_frame
+from agent_search_gateway.daemon.protocol import parse_response_frame, send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import (
     UNAVAILABLE_MESSAGE,
@@ -38,16 +41,14 @@ from agent_search_gateway.errors import (
     ExecutionFailure,
     ProtocolFailure,
 )
-from agent_search_gateway.mcp._legacy import create_server
-from agent_search_gateway.mcp.server import create_http_app
-from agent_search_gateway.models import Request, SearchEntry, SearchRequest
+from agent_search_gateway.mcp.adapter import GatewayAdapter
+from agent_search_gateway.mcp.server import create_http_app, create_server
 from agent_search_gateway.observability.request_ids import current_request_id
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.protocol import send_request
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.runtime import resources as runtime_module
+from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus
@@ -75,10 +76,12 @@ from tests.support.acceptance import (
     build_acceptance_runtime,
     build_filtering_acceptance_runtime,
 )
-from tests.support.agent_search import agent_orchestrator, web_markdown
+from tests.support.agent_search import web_markdown
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient
-from tests.support.llm_stages import make_llm_stages
+from tests.support.instance_gateway import example_runtime
+from tests.support.llm_stages import pooled_test_llm
+from tests.support.search_view import SearchRunnerAdapter, agent_instance, llm_instance, search_view
 from tests.support.unified_quotas import QuotaClock, QuotaTraffic
 from tests.support.unified_search import (
     LATE_LAST,
@@ -104,26 +107,28 @@ async def _web_daemon(paths: RuntimePaths) -> AsyncIterator[list[str]]:
         {
             "providers": {
                 "tavily": {
-                    "web": {"enabled": True},
-                    "fetch": {"enabled": True},
+                    "search": [{"enabled": True}],
+                    "extract": [{"enabled": True}],
                     "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://tavily.test"}],
                 },
                 "chat": {
                     "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
-                    "credentials": [
-                        {"api_key_env": "POSTPROCESSOR", "api_url": "https://llm.test"}
+                    "instances": [
+                        {"name": stage, "interface": "processing", "model": stage, "enabled": True}
+                        for stage in _STAGES
                     ],
+                    "credentials": [{"api_key_env": "LLM_TEST", "api_url": "https://llm.test"}],
                 },
             },
             "fetch_llm": {
-                stage: {"providers": [{"provider": "chat", "model": stage}]} for stage in _STAGES
+                stage: {"providers": [{"provider": "chat", "instance": stage}]} for stage in _STAGES
             },
             "retry": {"max_attempts": 1},
         },
-        build_default_registry(),
-        {"TEST_KEY": "offline-credential", "POSTPROCESSOR": "offline-llm"},
+        builtin_definitions(),
+        {"TEST_KEY": "offline-credential", "LLM_TEST": "offline-llm"},
     )
 
     def upstream(request: httpx.Request) -> httpx.Response:
@@ -207,34 +212,42 @@ async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Reque
         return _completion(request)
 
     defaults = {
-        "web": {
-            "enabled": True,
-            "extra_body": {
-                "mode": "turbo",
-                "advanced_settings": {
-                    "fetch_policy": {
-                        "max_age_seconds": 3600,
-                        "timeout_seconds": 15,
-                        "disable_cache_fallback": True,
-                    }
+        "search": [
+            {
+                "name": "web",
+                "enabled": True,
+                "extra_body": {
+                    "mode": "turbo",
+                    "advanced_settings": {
+                        "fetch_policy": {
+                            "max_age_seconds": 3600,
+                            "timeout_seconds": 15,
+                            "disable_cache_fallback": True,
+                        }
+                    },
                 },
-            },
-        },
-        "fetch": {
-            "enabled": True,
-            "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
-        },
+            }
+        ],
+        "extract": [
+            {
+                "name": "fetch",
+                "enabled": True,
+                "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
+            }
+        ],
     }
     academic = {
-        "academic": {"enabled": True},
+        "works": [{"name": "academic", "enabled": True}],
         "credentials": [{"api_url": "https://crossref.test"}],
     }
     chat = {
         "type": "llm",
         "protocol": "openai",
         "api_endpoint": "chat_completions",
-        "credentials": [{"api_url": "https://llm.test", "api_key_env": "POSTPROCESSOR"}],
-        "web": {"enabled": True, "model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}},
+        "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
+        "instances": [
+            {"enabled": True, "model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}}
+        ],
     }
     async with _gateway(
         paths,
@@ -271,13 +284,12 @@ async def _check_search_results(
 ) -> dict[str, object]:
     before = set(paths.results_dir.resolve().glob("search-*.jsonl"))
     entry: dict[str, object] = {
-        "interface": "academic" if kind == "academic" else "web",
+        "instance": "academic" if kind == "academic" else "web",
         "extra_body": native,
     }
     providers = {provider: [entry]}
     arguments: dict[str, object] = {"providers": providers}
     if kind == "llm":
-        entry["model"] = "lookup"
         arguments["question"] = "retrieval"
         field = "--question"
     else:
@@ -304,7 +316,9 @@ async def _check_search_results(
 async def _check_fetch_results(
     paths: RuntimePaths, clients: tuple[Client, Client], calls: list[httpx.Request]
 ) -> None:
-    options = {"parallel": {"advanced_settings": {"fetch_policy": {"timeout_seconds": 6}}}}
+    options = {
+        "parallel": {"extra_body": {"advanced_settings": {"fetch_policy": {"timeout_seconds": 6}}}}
+    }
     text = "Article\n雪"
     for source in ("cli", "socket", "stdio", "http"):
         url = f"https://example.test/{source}"
@@ -333,7 +347,10 @@ async def _check_fetch_results(
         assert [json.loads(r.content)["model"] for r in (judge, safety)] == ["judge", "safety"]
         calls.clear()
 
-    warm = {"url": "https://example.test/cli", "options": {"parallel": {"objective": "other"}}}
+    warm = {
+        "url": "https://example.test/cli",
+        "options": {"parallel": {"extra_body": {"objective": "other"}}},
+    }
     for client in clients:
         assert _text(await client.call_tool("fetch", warm)) == text
         assert not calls
@@ -391,6 +408,49 @@ async def test_static_catalog_across_daemon_inventories(mcp_home: Path) -> None:
                         assert name in inventory["providers"]
                         assert (await client.list_tools()).tools == offline
                     assert not calls
+
+
+async def test_invalid_tail_prevents_deep_call_then_same_session_recovers(
+    mcp_home: Path, frontend: Frontend
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    sends: list[tuple[str, str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append((request.method, str(request.url), json.loads(request.content)))
+        hit = {"url": "https://example.org/deep", "content": "Deep result"}
+        return httpx.Response(200, json={"results": [hit]})
+
+    question = "Which studies evaluate retrieval?"
+    deep = {"instance": "deep", "extra_body": {"max_results": 5}}
+    async with (
+        asyncio.timeout(25),
+        example_runtime(mcp_home, respond) as runtime,
+        _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)),
+        frontend("auto") as client,
+    ):
+        for invalid in (
+            {"instance": "missing"},
+            {"instance": "fast", "extra_body": {"query": "private-marker"}},
+        ):
+            result = await client.call_tool(
+                "search", {"question": question, "providers": {"tavily": [deep, invalid]}}
+            )
+            error = _text(result, error=True)
+            assert error.startswith("bad_request:") and "private-marker" not in error
+            assert not sends and not list(paths.results_dir.glob("search-*.jsonl"))
+
+        text = await _search_file_text(
+            client, paths, question=question, providers={"tavily": [deep]}
+        )
+        assert sends == [
+            (
+                "POST",
+                "https://tavily.test/search",
+                {"query": question, "search_depth": "advanced", "max_results": 5},
+            )
+        ]
+        assert text == '{"type":"web","url":"https://example.org/deep","abstract":"Deep result"}\n'
 
 
 async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> None:
@@ -490,13 +550,15 @@ async def test_native_options_across_cli_socket_stdio_http(mcp_home: Path) -> No
                     rejected = _text(await client.call_tool("search", invalid), error=True)
                     assert rejected == (
                         "bad_request: Invalid request. Check the supplied selectors and options."
+                        " Use status to choose an instance."
+                        " Model and interface are display fields only."
                     )
                     assert not calls
                 await _search_file_text(
                     client,
                     paths,
                     keywords=["retrieval"],
-                    providers={"parallel": [{"interface": "web"}]},
+                    providers={"parallel": [{"instance": "web"}]},
                 )
                 (request,) = calls
                 assert json.loads(request.content) == {
@@ -584,12 +646,15 @@ async def test_direct_fetch_and_later_search_share_state_across_frontends(
                     "abstract": "Keyword abstract",
                 }
                 await check_fetch(first, url)
-                invalid = {"tavily": {"urls": ["https://other.test/"]}}
+                invalid = {"tavily": {"extra_body": {"urls": ["https://other.test/"]}}}
                 for candidate, code in (("ftp://bad.test", "invalid_url"), (url, "bad_request")):
                     args = {"url": candidate, "options": invalid}
                     error = _text(await http.call_tool("fetch", args), error=True)
                     assert error.startswith(f"{code}: ")
-                fresh = {"url": url, "options": {"tavily": {"extract_depth": "advanced"}}}
+                fresh = {
+                    "url": url,
+                    "options": {"tavily": {"extra_body": {"extract_depth": "advanced"}}},
+                }
                 assert _text(await http.call_tool("fetch", fresh)) == expected
                 assert events[before:] == [*prepared, "search"]
 
@@ -661,7 +726,7 @@ async def test_fetch_reuses_suppressed_candidate_across_frontends(mcp_home: Path
         return httpx.Response(200, json={"message": {"items": [paper]}})
 
     crossref = {
-        "academic": {"enabled": True},
+        "works": [{"name": "academic", "enabled": True}],
         "credentials": [{"api_url": "https://crossref.test"}],
     }
     async with (
@@ -705,9 +770,9 @@ async def test_paper_admission_includes_landing_url_and_excludes_pdf(mcp_home: P
             paths,
             keywords=["academic topic"],
             providers={
-                "openalex": [{"interface": "academic"}],
-                "core": [{"interface": "academic"}],
-                "crossref": [{"interface": "academic"}],
+                "openalex": [{"instance": "search"}],
+                "core": [{"instance": "search"}],
+                "crossref": [{"instance": "search"}],
             },
         )
         first = json.loads(text.splitlines()[0])
@@ -746,39 +811,48 @@ async def test_explicit_entries_reach_selected_model_invocations(
     paths = RuntimePaths.from_home(mcp_home)
     runtime = build_filtering_acceptance_runtime(paths)
     recorders = {name: _ModelClient(name) for name in runtime.llm_clients}
+    models = [
+        ("openai_main", "standard", "gpt-5"),
+        ("openai_main", "small", "gpt-5-mini"),
+        ("azure_main", "standard", "gpt-5"),
+    ]
     if kind == "llm":
-        fallback = LLMInvocation("fetch_only", "global-model")
-        stages = make_llm_stages(
-            recorders,
-            judge=fallback,
-            safety=fallback,
-            content_clean=fallback,
-            focus_summary=fallback,
-        )
-        runtime.search_orchestrator = SearchOrchestrator(
-            keyword_providers=(),
-            llm_invocations=runtime.llm_invocations,
-            llm_protocols={
-                item.provider: ("openai", "chat_completions") for item in runtime.llm_invocations
-            },
-            stages=stages,
-            store=runtime.store,
-            result_writer=ResultWriter(paths.results_dir),
+        clients = {name: pooled_test_llm(recorder) for name, recorder in recorders.items()}
+        view = search_view(
+            *(
+                llm_instance(
+                    clients[name],
+                    LLMInvocation(name, model),
+                    instance=instance,
+                    api_endpoint="chat_completions",
+                )
+                for name, instance, model in models
+            )
         )
     else:
-        runtime.search_orchestrator = agent_orchestrator(
-            paths.results_dir,
-            [AgentInvocation(item.provider, item.model) for item in runtime.llm_invocations],
-            {name: _recording_agent(recorder) for name, recorder in recorders.items()},
-            store=runtime.store,
+        runners = {
+            name: SearchRunnerAdapter(_recording_agent(recorder))
+            for name, recorder in recorders.items()
+        }
+        view = search_view(
+            *(
+                agent_instance(runners[name], AgentInvocation(name, model), instance=instance)
+                for name, instance, model in models
+            )
         )
+    runtime.search_orchestrator = SearchExecutor(
+        search_view=view, store=runtime.store, result_writer=ResultWriter(paths.results_dir)
+    )
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     async with asyncio.timeout(25), _running_daemon(daemon), frontend("auto") as client:
-        unmatched = await client.call_tool(
-            "search",
-            {"question": "unmatched", "providers": {"OpenAI_main": [{"interface": "web"}]}},
-        )
-        assert ErrorCode.BAD_REQUEST.value in _text(unmatched, error=True)
+        for bad in (
+            {"OpenAI_main": [{"instance": "standard"}]},
+            {"openai_main": [{"instance": "standard"}, {"instance": "unknown"}]},
+        ):
+            unmatched = await client.call_tool(
+                "search", {"question": "unmatched", "providers": bad}
+            )
+            assert ErrorCode.BAD_REQUEST.value in _text(unmatched, error=True)
         assert all(not recorder.text_calls for recorder in recorders.values())
         assert not list(paths.results_dir.glob("*.jsonl"))
 
@@ -787,22 +861,22 @@ async def test_explicit_entries_reach_selected_model_invocations(
         cases: list[tuple[str, dict[str, object], list[tuple[str, str]]]] = [
             (
                 "two models",
-                {key: [{"interface": "web"}, {"interface": "web", "model": "gpt-5-mini"}]},
+                {key: [{"instance": "standard"}, {"instance": "small"}]},
                 [primary, ("openai_main", "gpt-5-mini")],
             ),
             (
                 "two aliases",
                 {
-                    key: [{"interface": "web", "model": "gpt-5"}],
-                    "azure_main": [{"interface": "web", "model": "gpt-5"}],
+                    key: [{"instance": "standard"}],
+                    "azure_main": [{"instance": "standard"}],
                 },
                 [primary, ("azure_main", "gpt-5")],
             ),
-            ("one model", {key: [{"interface": "web", "model": "gpt-5"}]}, [primary]),
+            ("one model", {key: [{"instance": "standard"}]}, [primary]),
             (
-                "new model",
-                {key: [{"interface": "web", "model": "unknown"}]},
-                [("openai_main", "unknown")],
+                "all models",
+                {key: [{}]},
+                [primary, ("openai_main", "gpt-5-mini")],
             ),
         ]
         expected_calls: Counter[tuple[str, str, str]] = Counter()
@@ -848,9 +922,8 @@ async def test_provider_selector_reaches_only_the_requested_search_provider(
 ) -> None:
     paths, runtime = filtering_daemon
     async with asyncio.timeout(25), frontend("auto") as client:
-        family = "web" if kind == "keyword" else "academic"
         text = await _search_file_text(
-            client, paths, keywords=["selected"], providers={alias: [{"interface": family}]}
+            client, paths, keywords=["selected"], providers={alias: [{"instance": "search"}]}
         )
         assert json.loads(text)["url"] == f"https://example.com/{kind}/{alias}"
         for keyword in runtime.keyword_providers:
@@ -870,7 +943,7 @@ async def test_keyword_partial_success_and_all_failed_selection(
             client,
             paths,
             keywords=["partial"],
-            providers={"alpha": [{"interface": "web"}], "beta": [{"interface": "web"}]},
+            providers={"alpha": [{"instance": "search"}], "beta": [{"instance": "search"}]},
         )
         assert json.loads(text) == {
             "type": "web",
@@ -880,7 +953,7 @@ async def test_keyword_partial_success_and_all_failed_selection(
         assert alpha.calls == beta.calls == ["partial"]
         files = set(paths.results_dir.glob("*.jsonl"))
         failed = await client.call_tool(
-            "search", {"keywords": ["failed"], "providers": {"alpha": [{"interface": "web"}]}}
+            "search", {"keywords": ["failed"], "providers": {"alpha": [{"instance": "search"}]}}
         )
         assert ErrorCode.ALL_PROVIDERS_FAILED.value in _text(failed, error=True)
         assert alpha.calls == ["partial", "failed"]
@@ -1010,7 +1083,11 @@ async def test_shared_limits_gate_cli_stdio_and_http(
         asyncio.TaskGroup() as group,
     ):
         # Get the actual gates from a reservation and release it before the first search.
-        reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+        reservation = (
+            await runtime.bindings.fetch_view[InstanceKey("firecrawl", "fetch")]
+            .fetch_provider()
+            .try_reserve_fetch()
+        )
         assert isinstance(reservation, CredentialReservation)
         capacity, rate = reservation.member.capacity, reservation.member.rate
         await reservation.release()
@@ -1102,7 +1179,7 @@ async def _quota_gateway(paths: RuntimePaths, upstream: _QuotaBarrier) -> AsyncI
         "type": "llm",
         "protocol": "openai",
         "api_endpoint": "chat_completions",
-        "academic": {"enabled": True, "model": "papers"},
+        "instances": [{"interface": "academic", "enabled": True, "model": "papers"}],
         "credential_strategy": "round_robin",
         "credentials": [member("papers"), member("alternate")],
     }
@@ -1133,8 +1210,8 @@ async def test_cli_terminal_429_holds_stdio_and_http_until_the_shared_deadline(
     clock = QuotaClock(monkeypatch)
     await clock.advance_to(100)
     upstream = _QuotaBarrier(clock)
-    web = {"firecrawl": [{"interface": "web"}]}
-    academic = {"chat": [{"interface": "academic"}]}
+    web = {"firecrawl": [{"instance": "web"}]}
+    academic = {"chat": [{"instance": "academic"}]}
     with captured_stdio(mcp_home) as capture:
         async with (
             asyncio.timeout(25),
@@ -1143,7 +1220,11 @@ async def test_cli_terminal_429_holds_stdio_and_http_until_the_shared_deadline(
             http_frontend(mcp_home) as http,
             asyncio.TaskGroup() as tasks,
         ):
-            reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+            reservation = (
+                await runtime.bindings.fetch_view[InstanceKey("firecrawl", "fetch")]
+                .fetch_provider()
+                .try_reserve_fetch()
+            )
             assert isinstance(reservation, CredentialReservation)
             capacity, rate = reservation.member.capacity, reservation.member.rate
             await reservation.release()
@@ -1157,7 +1238,7 @@ async def test_cli_terminal_429_holds_stdio_and_http_until_the_shared_deadline(
             )
             await clock.wait_until_sleeping(130)
             independent = await _search_file_text(
-                http, paths, keywords=["independent"], providers={"tavily": [{"interface": "web"}]}
+                http, paths, keywords=["independent"], providers={"tavily": [{"instance": "web"}]}
             )
             assert json.loads(independent)["url"] == "https://article.test/independent"
             assert await upstream.arrivals.get() == "independent"
@@ -1210,18 +1291,22 @@ async def test_restart_resets_shared_cooldown_cursor_and_url_store(
     upstream.release["cli"].set()
     upstream.release["stdio"].set()
     url = normalize_url("https://article.test/stdio")
-    args = ["search", "--keywords", "cli", "--providers", '{"firecrawl":[{"interface":"web"}]}']
+    args = ["search", "--keywords", "cli", "--providers", '{"firecrawl":[{"instance":"web"}]}']
     async with asyncio.timeout(15), http_frontend(mcp_home) as http:
         for _ in range(2):
             async with _quota_gateway(paths, upstream) as runtime:
                 assert runtime.store.get(url) is None
-                reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+                reservation = (
+                    await runtime.bindings.fetch_view[InstanceKey("firecrawl", "fetch")]
+                    .fetch_provider()
+                    .try_reserve_fetch()
+                )
                 assert isinstance(reservation, CredentialReservation)
                 rate = reservation.member.rate
                 await reservation.release()
                 assert rate is not None and rate.next_available_in_seconds() == 0
                 await _search_file_text(
-                    http, paths, question="stdio", providers={"chat": [{"interface": "academic"}]}
+                    http, paths, question="stdio", providers={"chat": [{"instance": "academic"}]}
                 )
                 assert runtime.store.get(url) is not None
                 assert await _filtering_cli(paths, args) == (1, "", "All search providers failed\n")
@@ -1238,10 +1323,10 @@ _STATUS_CONFIG = """
 max_attempts = 1
 
 [providers.tavily]
-web.enabled = true
-fetch.enabled = true
+search = [{ enabled = true }]
+extract = [{ enabled = true }]
 [[providers.tavily.credentials]]
-api_key_env = "STATUS_TEST_ONLY"
+api_key_env = "KEY_A"
 api_url = "https://endpoint-marker.test"
 max_concurrency = 1
 rate_limits = [{ requests = 10, period_seconds = 60 }]
@@ -1250,29 +1335,42 @@ rate_limits = [{ requests = 10, period_seconds = 60 }]
 type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
-academic = { enabled = true, model = "model-marker", extra_body = { user = "option-marker" } }
+[[providers.PaperAlias.instances]]
+enabled = true
+interface = "academic"
+name = "papers"
+model = "public-model"
+extra_body = { user = "option-marker" }
 [[providers.PaperAlias.credentials]]
-api_key_env = "STATUS_MODEL_ONLY"
+api_key_env = "KEY_B"
 api_url = "https://model.test"
 
 [providers.internal_stage]
 type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
+instances = [{ enabled = true, interface = "processing", model = "stage-marker" }]
 [[providers.internal_stage.credentials]]
-api_key_env = "STATUS_MODEL_ONLY"
+api_key_env = "KEY_B"
 api_url = "https://private.test"
 
 [fetch_llm]
-providers = [{ provider = "internal_stage", model = "stage-marker" }]
+providers = [{ provider = "internal_stage", instance = "processing" }]
 """
+_TAVILY_STATUS = {
+    "type": "native",
+    "instances": {
+        "search": {"interface": "web", "endpoint": "search"},
+        "extract": {"interface": "fetch", "endpoint": "extract"},
+    },
+}
 _STATUS_PRIVATE = (
-    "STATUS_TEST_ONLY",
+    "KEY_A",
     "credential-marker",
-    "STATUS_MODEL_ONLY",
+    "KEY_B",
     "internal-key-marker",
     "endpoint-marker",
-    "model-marker",
+    "model.test",
     "option-marker",
     "internal_stage",
     "stage-marker",
@@ -1317,8 +1415,19 @@ async def _status_clients(
     home: Path,
     client: Client,
     daemon: _StatusDaemon | None,
-    providers: dict[str, list[str]],
+    alias: str | None,
 ) -> None:
+    providers = (
+        {}
+        if alias is None
+        else {
+            "tavily": _TAVILY_STATUS,
+            alias: {
+                "type": "llm",
+                "instances": {"papers": {"interface": "academic", "model": "public-model"}},
+            },
+        }
+    )
     # Account for each frontend separately so one extra probe cannot mask a cached reply.
     start = len(daemon.received) if daemon else 0
     control = b'{"type":"status"}\n'
@@ -1329,8 +1438,15 @@ async def _status_clients(
     assert list(observed["providers"]) == list(providers)
     if daemon:
         assert daemon.received[start:] == [control]
-        output = "[ok] daemon running\nEnabled providers:\n" + "".join(
-            f"  {name}  {', '.join(labels)}\n" for name, labels in providers.items()
+        output = (
+            "[ok] daemon running\nEnabled public instances:\n"
+            '  provider="tavily" type=native instance="search" interface=web endpoint="search"\n'
+            '  provider="tavily" type=native instance="extract" interface=fetch '
+            'endpoint="extract"\n'
+            f'  provider="{alias}" type=llm instance="papers" interface=academic '
+            'model="public-model"\n'
+            "Read-only snapshot. Restart after configuration changes. "
+            "This list does not indicate health or remaining quota.\n"
         )
     else:
         output = "[info] daemon not running\n"
@@ -1355,7 +1471,7 @@ async def test_status_follows_daemon_restart_in_one_session(
     paths = RuntimePaths.from_home(mcp_home)
     paths.config_file.parent.mkdir(parents=True)
     paths.config_file.write_text(_STATUS_CONFIG)
-    monkeypatch.delenv("STATUS_TEST_ONLY", raising=False)
+    monkeypatch.delenv("KEY_A", raising=False)
     clock = QuotaClock(monkeypatch)
     sends: list[float] = []
 
@@ -1368,16 +1484,15 @@ async def test_status_follows_daemon_restart_in_one_session(
         return httpx.Response(200, json={"results": [hit]})
 
     async def build() -> Runtime:
-        registry = build_default_registry()
+        registry = builtin_definitions()
         config = resolve_config(
             load_toml(paths.config_file),
             registry,
-            {"STATUS_TEST_ONLY": "credential-marker", "STATUS_MODEL_ONLY": "internal-key-marker"},
+            {"KEY_A": "credential-marker", "KEY_B": "internal-key-marker"},
         )
         return await Runtime.build(
             config,
             paths,
-            registry=registry,
             http_client_factory=partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)),
         )
 
@@ -1396,12 +1511,11 @@ async def test_status_follows_daemon_restart_in_one_session(
 
         before = state()
         log_start = len(caplog.records)
-        expected = {"tavily": ["web", "fetch"], alias: ["academic"]}
         with (
             patch.object(daemon, "_dispatch_business", wraps=daemon._dispatch_business) as business,
             caplog.at_level(logging.DEBUG, logger="agent_search_gateway"),
         ):
-            await _status_clients(mcp_home, client, daemon, expected)
+            await _status_clients(mcp_home, client, daemon, alias)
             await asyncio.sleep(0.05)
             business.assert_not_called()
         for record in caplog.records[log_start:]:
@@ -1455,7 +1569,7 @@ async def test_status_follows_daemon_restart_in_one_session(
 
             await first.stop_for_test()
             assert not paths.socket_file.exists()
-            await _status_clients(mcp_home, client, None, {})
+            await _status_clients(mcp_home, client, None, None)
             assert not paths.socket_file.exists()
             paths.config_file.write_text(config_b)
             b = await build()
@@ -1463,9 +1577,11 @@ async def test_status_follows_daemon_restart_in_one_session(
             async with _running_daemon(second):
                 assert not second.received
                 await check(second, b, "NewAlias")
+                listing.assert_called_once()
+                assert (await client.list_tools()).tools == tools
                 assert len(second.received) == 3
             assert client.session is session
-            listing.assert_called_once()
+            assert listing.call_count == 2
             notifications.assert_not_called()
             assert sends == [0, 20] and permits.call_count == 2
     assert not clock.sleepers and not paths.socket_file.exists()
@@ -1489,7 +1605,7 @@ def _quota_request(provider: str) -> SearchRequest:
     return SearchRequest(
         keywords=(provider,),
         question=provider,
-        providers={provider: (SearchEntry(interface="web"),)},
+        providers={provider: (SearchEntry(instance="search" if provider == "tavily" else "web"),)},
     )
 
 
@@ -1622,7 +1738,7 @@ async def test_daemon_restart_preserves_clients_and_fetches_again(
     prepared = ["fetch", "judge", "content_clean", "safety"]
     with captured_stdio(mcp_home) as capture:
         async with asyncio.timeout(25), capture.client as stdio, http_frontend(mcp_home) as http:
-            online = {"running": True, "providers": {"tavily": ["web", "fetch"]}}
+            online = {"running": True, "providers": {"tavily": _TAVILY_STATUS}}
             async with _web_daemon(paths) as first:
                 for client in (stdio, http):
                     assert json.loads(_text(await client.call_tool("status"))) == online
@@ -1676,7 +1792,7 @@ async def test_independent_lifecycle_keeps_other_frontend_and_cli_live(
                         client,
                         paths,
                         keywords=[close_first],
-                        providers={"keyword": [{"interface": "web"}]},
+                        providers={"keyword": [{"instance": "search"}]},
                     )
                     url = json.loads(text)["url"]
                 if close_first == "stdio":
@@ -1695,7 +1811,7 @@ async def test_independent_lifecycle_keeps_other_frontend_and_cli_live(
                     "--keywords",
                     "after both closed",
                     "--providers",
-                    '{"keyword":[{"interface":"web"}]}',
+                    '{"keyword":[{"instance":"search"}]}',
                 ],
             )
         )
@@ -1774,7 +1890,7 @@ async def test_http_concurrent_sessions_survive_call_error_and_session_close(
 ) -> None:
     paths = RuntimePaths.from_home(mcp_home)
     upstream = _SearchBarrier(["held"])
-    app = create_http_app(create_server(paths), "127.0.0.1")
+    app = create_http_app(create_server(GatewayAdapter(paths)), "127.0.0.1")
     async with (
         asyncio.timeout(25),
         _gateway(paths, httpx.MockTransport(upstream.respond), web=("firecrawl",)),
@@ -1868,14 +1984,14 @@ async def test_overlapping_cli_and_mcp_preserve_native_entries_across_retries(
     sibling = {"filters": {"region": "private-sibling"}}
     providers = {
         "ochre": [
-            {"interface": "web", "extra_body": first},
-            {"interface": "web", "extra_body": sibling},
+            {"instance": "search", "extra_body": first},
+            {"instance": "search", "extra_body": sibling},
         ]
     }
     concurrent = {"filters": {"region": "private-mcp"}}
     request = {
         "question": "concurrent",
-        "providers": {"ochre": [{"interface": "web", "extra_body": concurrent}]},
+        "providers": {"ochre": [{"instance": "search", "extra_body": concurrent}]},
     }
     with gateway_events() as trace:
         async with (
@@ -1914,7 +2030,7 @@ async def test_overlapping_cli_and_mcp_preserve_native_entries_across_retries(
             assert _text(await client.call_tool("fetch", {"url": PAPER})) == "Body"
             assert [body["model"] for body in stages] == ["judge", "safety"]
             assert "private-" not in repr(stages) and all("filters" not in body for body in stages)
-            plain = {"question": "later", "providers": {"ochre": [{"interface": "web"}]}}
+            plain = {"question": "later", "providers": {"ochre": [{"instance": "search"}]}}
             assert _text(await client.call_tool("search", plain)) == ""
 
     cli_id = path.stem.removeprefix("search-")
@@ -1975,7 +2091,7 @@ async def test_configured_extension_keeps_only_its_own_search_previews_private(
             for alias in ("ochre", "first"):
                 request = {
                     "question": "visible-follow-up",
-                    "providers": {alias: [{"interface": "web"}]},
+                    "providers": {alias: [{"instance": "search"}]},
                 }
                 assert _text(await client.call_tool("search", request)) == ""
 
@@ -1998,13 +2114,13 @@ async def test_private_reflection_stays_out_of_socket_and_mcp_errors(mcp_home: P
         return httpx.Response(400, json={"message": request.content.decode()})
 
     options: dict[str, object] = {"private-feature": "private-value"}
-    providers = {"ochre": [{"interface": "web", "extra_body": options}]}
+    providers = {"ochre": [{"instance": "search", "extra_body": options}]}
     async with extension_gateway(mcp_home, respond), http_frontend(mcp_home) as client:
         response = await send_request(
             paths.socket_file,
             SearchRequest(
                 question="private-input",
-                providers={"ochre": (SearchEntry(extra_body=options, interface="web"),)},
+                providers={"ochre": (SearchEntry(extra_body=options, instance="search"),)},
             ),
         )
         assert response == ErrorResponse(

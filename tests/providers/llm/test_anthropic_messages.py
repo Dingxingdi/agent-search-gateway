@@ -5,15 +5,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
-from agent_search_gateway.runtime import Runtime
-from agent_search_gateway.storage.paths import RuntimePaths
-from tests.support.native_llm import NativeContract
+from tests.support.native_llm import NativeContract, native_web_call
 
 
 def _text(value: object) -> dict[str, object]:
@@ -32,24 +28,6 @@ def _message(*blocks: object, **fields: object) -> dict[str, object]:
 
 async def test_messages_sends_version_and_parses_final_json_after_search(tmp_path: Path) -> None:
     options = {"max_tokens": 64, "tools": [{"type": "web_search_20250305", "name": "web_search"}]}
-    provider = {"provider": "proxy", "model": "m", "extra_body": options}
-    config = resolve_config(
-        {
-            "providers": {
-                "proxy": {
-                    "type": "llm",
-                    "protocol": "anthropic",
-                    "api_endpoint": "messages",
-                    "web": {"enabled": True, "model": "m", "extra_body": options},
-                    "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
-                }
-            },
-            "fetch_llm": {"providers": [provider]},
-            "retry": {"max_attempts": 1},
-        },
-        build_default_registry(),
-        {"TEST_TOKEN": "fixture"},
-    )
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -67,18 +45,11 @@ async def test_messages_sends_version_and_parses_final_json_after_search(tmp_pat
             ),
         )
 
-    runtime = await Runtime.build(
-        config,
-        RuntimePaths.from_home(tmp_path),
-        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
-    )
-    try:
-        result = await runtime.llm_clients["proxy"].complete_json(
-            LLMInvocation("proxy", "m", options),
+    async with native_web_call(tmp_path, "anthropic", "messages", options, respond) as call:
+        result = await call.client.complete_json(
+            call.invocation,
             [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
         )
-    finally:
-        await runtime.aclose()
     assert result == {"answer": "first second"}
     (request,) = requests
     assert request.method == "POST"

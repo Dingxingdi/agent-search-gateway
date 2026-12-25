@@ -1,26 +1,32 @@
 import asyncio
+import logging
+import time
 from collections.abc import Sequence
+from functools import partial
+from pathlib import Path
+from typing import Literal
+from unittest.mock import create_autospec
 
 import pytest
 
-from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage, LLMInvocation
-from agent_search_gateway.contracts.options import OptionError
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.llm.prompts import llm_search_messages
-from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import SearchEntry
-from agent_search_gateway.observability import agent_model_is_private
-from agent_search_gateway.providers.agent.options import prepare_search_agent_invocation
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.llm.prompts import llm_paper_search_messages, llm_search_messages
+from agent_search_gateway.llm.stages import agent_search_markdown, llm_search_markdown
+from agent_search_gateway.observability import agent_model_context, agent_model_is_private
+from agent_search_gateway.providers.agent.antigravity_cli import run_antigravity
+from agent_search_gateway.providers.agent.runner import AntigravityRunner
+from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.search.plan import prepare_plan
 from tests.support.fakes import FakeLLMClient
-from tests.support.llm_stages import make_llm_stages
-from tests.support.logging import structured_test_logger
+from tests.support.instance_config import declare
 
 
 @pytest.mark.parametrize("model", ["configured", "other", None])
 def test_agent_search_cannot_inject_even_the_configured_model(model: str | None) -> None:
     with pytest.raises(InputFailure, match="instance") as caught:
-        requests.parse_search_request(
+        parse_search_request(
             {"question": "q", "providers": {"antigravity": [{"instance": "web", "model": model}]}}
         )
     assert caught.value.code is ErrorCode.BAD_REQUEST
@@ -32,17 +38,37 @@ def test_agent_search_cannot_inject_even_the_configured_model(model: str | None)
         pytest.param(SearchEntry(extra_body={}), id="empty-body"),
         pytest.param(SearchEntry(extra_body={"command": "PRIVATE"}), id="command"),
         pytest.param(SearchEntry(extra_body={"pass_env": ["PRIVATE"]}), id="env"),
-        pytest.param(SearchEntry(model="   "), id="blank"),
-        pytest.param(SearchEntry(model="  --PRIVATE"), id="flag"),
-        pytest.param(SearchEntry(model="PRIVATE\x00"), id="nul"),
-        pytest.param(SearchEntry(model="PRIVATE\n"), id="newline"),
-        pytest.param(SearchEntry(model="PRIVATE\x85"), id="c1"),
-        pytest.param(SearchEntry(model="PRIVATE\ud800"), id="surrogate"),
     ],
 )
 def test_agent_binding_rejects_unsafe_entries(entry: SearchEntry) -> None:
-    with pytest.raises(OptionError) as caught:
-        prepare_search_agent_invocation(AgentInvocation("agy"), entry)
+    (provider,) = declare({"providers": {"antigravity": {"instances": [{"enabled": True}]}}})
+    (instance,) = provider.instances
+    runner = create_autospec(AntigravityRunner, instance=True)
+    request = SearchRequest(question="q", providers={"antigravity": (entry,)})
+    with pytest.raises(InputFailure) as caught:
+        prepare_plan(request, {instance.key: BoundInstance(instance, runner)})
+    assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert "PRIVATE" not in repr(caught.value)
+    assert caught.value.__context__ is caught.value.__cause__ is None
+    runner.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("   ", id="blank"),
+        pytest.param("  --PRIVATE", id="flag"),
+        pytest.param("PRIVATE\x00", id="nul"),
+        pytest.param("PRIVATE\n", id="newline"),
+        pytest.param("PRIVATE\x85", id="c1"),
+        pytest.param("PRIVATE\ud800", id="surrogate"),
+    ],
+)
+def test_agent_instance_rejects_unsafe_models(model: str) -> None:
+    row = {"enabled": True, "model": model}
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {"antigravity": {"instances": [row]}}})
+    assert "providers.antigravity.instances[0].model" in str(caught.value)
     assert "PRIVATE" not in repr(caught.value)
     assert caught.value.__context__ is caught.value.__cause__ is None
 
@@ -65,21 +91,11 @@ async def test_agent_model_context_is_local_through_cancelled_cleanup() -> None:
         assert not agent_model_is_private()
         return "plain"
 
-    inv = LLMInvocation("unused", "unused")
-    stages = make_llm_stages(
-        {},
-        judge=inv,
-        safety=inv,
-        content_clean=inv,
-        focus_summary=inv,
-        agent_runners={"agy": runner},
-    )
-    default = AgentInvocation("agy", "configured")
-    private = AgentInvocation("agy", "configured", model_supplied=True)
+    invocation = AgentInvocation("agy", "configured")
 
     async def run_private() -> None:
-        with pytest.raises(asyncio.CancelledError):
-            await stages.agent_search_markdown(private, "question")
+        with pytest.raises(asyncio.CancelledError), agent_model_context(supplied=True):
+            await agent_search_markdown(runner, invocation, "question", "web")
         assert not agent_model_is_private()
 
     async with asyncio.timeout(2), asyncio.TaskGroup() as group:
@@ -87,13 +103,15 @@ async def test_agent_model_context_is_local_through_cancelled_cleanup() -> None:
         await entered.wait()
         task.cancel()
         await cleaning.wait()
-        assert await stages.agent_search_markdown(default, "question") == "plain"
+        assert await agent_search_markdown(runner, invocation, "question", "web") == "plain"
         release.set()
 
 
 @pytest.mark.parametrize("model", [None, "configured-model"])
-async def test_agent_web_stage_uses_existing_prompt_messages(model: str | None) -> None:
-    assert hasattr(LLMStages, "agent_search_markdown"), "Agent prompt facade must be provided"
+@pytest.mark.parametrize("interface", ["web", "academic"])
+async def test_agent_and_llm_search_use_the_same_interface_prompts(
+    model: str | None, interface: Literal["web", "academic"], caplog: pytest.LogCaptureFixture
+) -> None:
     calls: list[tuple[str | None, Sequence[ChatMessage]]] = []
 
     async def runner(pin: str | None, messages: Sequence[ChatMessage]) -> str:
@@ -102,45 +120,57 @@ async def test_agent_web_stage_uses_existing_prompt_messages(model: str | None) 
 
     invocation = LLMInvocation("same", "llm-model")
     client = FakeLLMClient("same", text_result="llm text")
-    logger, stream = structured_test_logger("tests.agent.facade")
-    stages = make_llm_stages(
-        {"same": client},
-        judge=invocation,
-        safety=invocation,
-        content_clean=invocation,
-        focus_summary=invocation,
-        agent_runners={"same": runner},
-        logger=logger,
+    logger = logging.getLogger("agent_search_gateway.llm.stages")
+    caplog.set_level(logging.DEBUG, logger=logger.name)
+    prompt = llm_paper_search_messages if interface == "academic" else llm_search_messages
+    result = await agent_search_markdown(
+        runner, AgentInvocation("same", model), "prompt", interface
     )
-    result = await stages.agent_search_markdown(AgentInvocation("same", model), "prompt")
     assert result == "raw-markdown"
-    assert calls == [(model, llm_search_messages("prompt"))]
+    assert calls == [(model, prompt("prompt"))]
     assert not client.text_calls and not client.json_calls
-    assert "llm_stage_" not in stream.getvalue()
-    assert await stages.llm_search_markdown(invocation, "llm") == "llm text"
+    assert not caplog.records
+    assert (
+        await llm_search_markdown(
+            client, invocation, "llm", interface, logger=logger, monotonic=time.monotonic
+        )
+        == "llm text"
+    )
     assert len(calls) == 1
+    assert client.text_calls == [(invocation, prompt("llm"))]
+    assert [getattr(record, "gateway_event", None) for record in caplog.records] == [
+        "llm_stage_started",
+        "llm_stage_completed",
+    ]
 
 
-@pytest.mark.parametrize("mode", ["missing", "empty", "cancelled"])
-async def test_agent_stage_missing_runner_empty_text_and_cancellation(mode: str) -> None:
+async def test_missing_agent_executable_fails_the_selected_call(tmp_path: Path) -> None:
+    runner = partial(
+        run_antigravity,
+        provider_name="antigravity",
+        command=str(tmp_path / "missing"),
+        timeout_seconds=2,
+        pass_env=(),
+        quota=None,
+    )
+    with pytest.raises(ExecutionFailure) as caught:
+        await agent_search_markdown(runner, AgentInvocation("antigravity"), "prompt", "web")
+    assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+    assert caught.value.reason == "spawn_failure"
+
+
+@pytest.mark.parametrize("mode", ["empty", "cancelled"])
+async def test_agent_stage_empty_text_and_cancellation(mode: str) -> None:
     async def runner(model: str | None, messages: Sequence[ChatMessage]) -> str:
         if mode == "cancelled":
             raise asyncio.CancelledError
         return "  "
 
-    inv = LLMInvocation("same", "llm")
-    stages = make_llm_stages(
-        {},
-        judge=inv,
-        safety=inv,
-        content_clean=inv,
-        focus_summary=inv,
-        agent_runners={} if mode == "missing" else {"same": runner},
-    )
     if mode == "cancelled":
         with pytest.raises(asyncio.CancelledError):
-            await stages.agent_search_markdown(AgentInvocation("same"), "prompt")
+            await agent_search_markdown(runner, AgentInvocation("same"), "prompt", "web")
     else:
         with pytest.raises(ExecutionFailure) as caught:
-            await stages.agent_search_markdown(AgentInvocation("same"), "prompt")
+            await agent_search_markdown(runner, AgentInvocation("same"), "prompt", "web")
         assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        assert caught.value.reason == "empty_response"

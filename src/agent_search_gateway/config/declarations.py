@@ -1,8 +1,9 @@
 """Pure, ordered provider declarations, including disabled instances."""
 
+import re
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 
 from ..contracts.execution import AgentInvocation, LLMInvocation
@@ -17,27 +18,37 @@ from ..contracts.options import (
     NativeOptions,
     OperationPolicy,
     OptionError,
+    resolve_options,
+    validate_native,
     validate_provider_fields,
 )
-from ..provider_config import (
-    AgentProviderConfig,
-    ProviderKind,
-    _agent_model,
-    _agent_provider,
+from ..credentials.rate_limit import ResolvedRatePolicy
+from ..providers.agent.options import is_safe_agent_command, is_safe_agent_model
+from ..providers.llm.options import LLM_PROTOCOL_PAIRS, llm_policy, search_llm_option_error
+from .migration import _check_credential_field, check_native_row, check_native_table, check_roots
+from .validation import (
+    _LIMIT_FIELDS,
     _check_keys,
     _config_error,
-    _enabled,
-    _llm_protocol_pair,
-    _native_defaults,
-    _provider_kind,
-    _provider_settings,
-    _require_defaults,
+    _positive_float,
     _require_mapping,
     _required_string,
+    _resolve_credential_limits,
 )
-from ..providers.catalog import ANTIGRAVITY
-from ..providers.llm.options import llm_policy, search_llm_option_error
-from .migration import _check_credential_field, check_native_row, check_native_table, check_roots
+
+ANTIGRAVITY = "antigravity"
+ProviderKind = Literal["native", "llm", "agent"]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentProviderConfig:
+    name: str
+    harness: str
+    command: str
+    max_concurrency: int | None
+    timeout_seconds: float
+    pass_env: tuple[str, ...]
+    rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +94,99 @@ class ProviderDeclaration:
     @property
     def active(self) -> bool:
         return any(instance.enabled for instance in self.instances)
+
+
+def _enabled(table: Mapping[str, object], label: str) -> bool:
+    value = table.get("enabled", False)
+    if not isinstance(value, bool):
+        raise _config_error(f"{label}.enabled must be a boolean")
+    return value
+
+
+def _config_policy(policy: OperationPolicy) -> OperationPolicy:
+    """Validate supplied fields even on disabled operations. Check required keys at activation."""
+    return replace(policy, required_defaults=()) if policy.required_defaults else policy
+
+
+def _native_defaults(fields: object, policy: OperationPolicy, path: str) -> NativeOptions:
+    try:
+        defaults = validate_native(fields)
+        resolve_options(_config_policy(policy), defaults, {})
+    except OptionError:
+        raise _config_error(f"Invalid provider options at {path}") from None
+    return defaults
+
+
+def _require_defaults(policy: OperationPolicy | None, defaults: NativeOptions, path: str) -> None:
+    if policy is not None:
+        missing = policy.missing_default(defaults)
+        if missing is not None:
+            raise _config_error(f"{path}.{missing} is required")
+
+
+def _agent_model(entry: Mapping[str, object], path: str) -> str | None:
+    if "model" not in entry:
+        return None
+    model = _required_string(entry, "model", path)
+    if not is_safe_agent_model(model):
+        raise _config_error(f"{path}.model must be a safe model argument")
+    return model
+
+
+def _agent_provider(name: str, table: Mapping[str, object], label: str) -> AgentProviderConfig:
+    command = _required_string(table, "command", label) if "command" in table else "agy"
+    if not is_safe_agent_command(command):
+        raise _config_error(f"{label}.command must be one executable name or path without flags")
+    timeout_value = table.get("timeout_seconds", 300)
+    timeout = _positive_float(timeout_value, f"{label}.timeout_seconds")
+    pass_env = table.get("pass_env", [])
+    if not isinstance(pass_env, list) or not all(
+        isinstance(item, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item) for item in pass_env
+    ):
+        raise _config_error(f"{label}.pass_env must be an array of environment variable names")
+    capacity, rate_policy = _resolve_credential_limits(table, label)
+    return AgentProviderConfig(
+        name=name,
+        harness=ANTIGRAVITY,
+        command=command,
+        max_concurrency=capacity,
+        rate_policy=rate_policy,
+        timeout_seconds=timeout,
+        pass_env=tuple(pass_env),
+    )
+
+
+def _llm_protocol_pair(table: Mapping[str, object], label: str) -> tuple[str, str]:
+    protocol = _required_string(table, "protocol", label)
+    endpoint = _required_string(table, "api_endpoint", label)
+    if (protocol, endpoint) not in LLM_PROTOCOL_PAIRS:
+        raise _config_error(
+            f"{label}.protocol / {label}.api_endpoint: unsupported LLM provider protocol/endpoint"
+        )
+    return protocol, endpoint
+
+
+def _provider_kind(
+    name: str, table: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
+) -> ProviderKind:
+    if name == ANTIGRAVITY or name in catalog:
+        if "type" in table:
+            raise _config_error(f"providers.{name} is reserved for a built-in provider")
+        return "agent" if name == ANTIGRAVITY else "native"
+    if not name.strip() or ":" in name:
+        raise _config_error("Custom provider name must be non-empty and contain no colon")
+    if table.get("type") != "llm":
+        raise _config_error(f'providers.{name}.type must be "llm"')
+    return "llm"
+
+
+def _provider_settings(kind: ProviderKind) -> set[str]:
+    if kind == "agent":
+        return {"command", "timeout_seconds", "pass_env"} | _LIMIT_FIELDS
+    allowed = {"use_proxy", "credential_strategy", "credentials"}
+    if kind == "llm":
+        allowed.update({"type", "protocol", "api_endpoint"})
+    return allowed
 
 
 def _instance_key(

@@ -18,7 +18,8 @@ import pytest
 from agent_search_gateway import __version__
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import join_cleanup
-from agent_search_gateway.config import ResolvedConfig
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.results import PaperSearchHit
 from agent_search_gateway.providers.http import _parse_retry_after
 from tests.support import live_config as live
@@ -32,8 +33,7 @@ _LIMIT = 1024 * 1024
 
 def _resolved(*, identified: bool) -> ResolvedConfig:
     return live.build_live_config(
-        "dblp",
-        "academic",
+        InstanceKey("dblp", "search_publ"),
         {},
         attempts=1,
         timeout=15,
@@ -229,6 +229,7 @@ async def _run_case(
     report.outcome = "setup_failure"
     config = _resolved(identified=identified)
     client = httpx.AsyncClient(
+        trust_env=transport is None and config.providers[0].use_proxy,
         transport=transport,
         follow_redirects=False,
         headers={"Accept-Encoding": "identity"},
@@ -247,7 +248,9 @@ async def _run_case(
     try:
         async with asyncio.timeout(timeout):
             adapters, options = live.direct_adapters(config, client)
-            hits = await adapters.require_academic().search(query, effective_options=options)
+            hits = await adapters.require_academic(("search_publ", "academic")).search(
+                query, effective_options=options
+            )
             report.verify(hits)
     except TimeoutError:
         if report.status in (None, 200):

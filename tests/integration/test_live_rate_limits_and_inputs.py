@@ -18,6 +18,7 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.input_limits import MAX_PREVIEW_SCAN_BYTES
 from agent_search_gateway.llm.prompts import judge_messages
@@ -29,9 +30,11 @@ from tests.support.live_config import (
     build_live_config,
     chat_settings,
     direct_adapters,
+    direct_client,
     input_limit,
     live_retry,
     provider_template,
+    selected_template,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -214,9 +217,14 @@ async def test_live_academic(provider: str) -> None:
         ref = member_template.get("api_key_env", "SEMANTIC_SCHOLAR_API_KEY")
         if os.environ.get(ref, "").strip():
             credential = {"api_key_env": ref}
+    endpoint = {
+        "openalex": "works",
+        "arxiv": "query",
+        "semantic_scholar": "paper_search",
+        "unpaywall": "doi",
+    }[provider]
     config = build_live_config(
-        provider,
-        "resolve" if provider == "unpaywall" else "academic",
+        InstanceKey(provider, endpoint),
         os.environ,
         attempts=1,
         timeout=60,
@@ -233,18 +241,18 @@ async def test_live_academic(provider: str) -> None:
     }[provider]
     obs = _Observation(provider, auth)
     with _probe(obs, secrets):
-        async with httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=None),
+        async with direct_client(
+            config,
             event_hooks={"request": [obs.request], "response": [obs.response]},
         ) as client:
             adapters, options = direct_adapters(config, client)
             if provider == "unpaywall":
-                resolution = await adapters.require_resolver().resolve(
+                resolution = await adapters.require_resolver(("doi", "resolve")).resolve(
                     "10.1038/nature14539", effective_options=options
                 )
                 obs.valid = resolution is not None and isinstance(resolution.is_open_access, bool)
             else:
-                papers = await adapters.require_academic().search(
+                papers = await adapters.require_academic((endpoint, "academic")).search(
                     _academic_query(provider), effective_options=options
                 )
                 obs.valid = bool(papers) and all(
@@ -300,7 +308,7 @@ def _agent_reply_error(reply: str) -> str | None:
 
 
 async def test_live_agent_large_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    agent = provider_template("antigravity")
+    agent, row = selected_template(InstanceKey("antigravity", "web"))
     command = shutil.which(agent["command"])
     if command is None:
         pytest.skip("Configured Agent command is not installed")
@@ -326,7 +334,7 @@ async def test_live_agent_large_input(monkeypatch: pytest.MonkeyPatch) -> None:
     with _probe(obs, ()):
         monkeypatch.setattr(asyncio, "create_subprocess_exec", observed_spawn)
         reply = await run_antigravity(
-            agent["web"].get("model"),
+            row.get("model"),
             judge_messages(_article(obs.cap)),
             provider_name="live_agent",
             command=command,

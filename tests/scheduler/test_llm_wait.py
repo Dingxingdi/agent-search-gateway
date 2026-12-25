@@ -577,7 +577,9 @@ async def test_first_http_permit_race_uses_remaining_budget_in_reserved_task(
     clock = ManualClock()
     candidate = Candidate("A", clock, interval=interval)
     earlier = Candidate("earlier", clock)
-    earlier.invocation = LLMInvocation("earlier", "private-model", model_supplied=True)
+    earlier.invocation = LLMInvocation(
+        "earlier", "judge-model", {"vendor": "private-option"}, options_supplied=True
+    )
     earlier.adapter.complete_text_prepared.side_effect = ExecutionFailure(
         ErrorCode.PROTOCOL_ERROR, "private response"
     )
@@ -633,7 +635,12 @@ async def test_first_http_permit_race_uses_remaining_budget_in_reserved_task(
                         for record in caplog.records
                         if getattr(record, "gateway_event", None) == "llm_stage_failed"
                     ]
-                    assert fields["provider"] == "earlier" and fields["model"] == "-"
+                    assert fields["provider"] == "earlier" and fields["model"] == "judge-model"
+                    assert fields["instance"] == "processor"
+                    assert (
+                        "private-option" not in caplog.text
+                        and "private response" not in caplog.text
+                    )
                     assert fields["pool_tier"] == "stage"
                 else:
                     assert caught.value.reason == "rate_limit_wait_timeout"

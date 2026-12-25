@@ -2,18 +2,11 @@
 
 from dataclasses import dataclass
 
-from tests.support.provider_option_cases import CASES, OperationCase, operation_keys
+from tests.support.endpoint_cases import CaseKey
+from tests.support.provider_option_cases import operation_keys
 
 # The historical recipe is indexed by configuration section.
 V9Key = tuple[str, str, str]
-
-
-def v9_cases(key: V9Key) -> tuple[OperationCase, ...]:
-    family, provider, operation = key
-    interface = family if operation == "search" else operation
-    samples = tuple(CASES[k] for k in operation_keys(provider, interface))
-    assert len(samples) == (2 if provider == "baiduqianfan" else 1)
-    return samples
 
 
 @dataclass(frozen=True)
@@ -23,6 +16,20 @@ class V9Field:
     former: object
     override: object
     toml_value: str
+
+    @property
+    def binding(self) -> CaseKey:
+        family, name, operation = self.key
+        interface = family if operation == "search" else operation
+        if name == "baiduqianfan":
+            return name, self.path[0], "web"
+        [key] = operation_keys(name, interface)
+        return key
+
+    @property
+    def option_path(self) -> tuple[str, ...]:
+        # The old Qianfan wrapper identified the operation in the option path.
+        return self.path[1:] if self.key[1] == "baiduqianfan" else self.path
 
 
 # The engine list triggered v9's limit but was never an implicit field itself.

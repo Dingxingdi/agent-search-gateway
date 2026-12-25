@@ -15,9 +15,9 @@ from agent_search_gateway.observability import (
     SecretRedactor,
     SecretValue,
 )
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.langsearch import web_search as langsearch
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.response import ResponseContext
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import without_debug_body_previews
@@ -39,7 +39,7 @@ async def test_langsearch_accepts_all_rejected_candidates(
         {"url": "https://bad-title.example.test/", "name": []},
         {"url": "https://bad-snippet.example.test/", "snippet": False},
     ]
-    registration = build_default_registry().require("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     adapter = registration.factory(
         name="langsearch",
         api_url="https://api.langsearch.com",
@@ -85,7 +85,7 @@ async def test_langsearch_reports_candidate_counts(caplog: pytest.LogCaptureFixt
         {"url": "https://second.example.test/", "name": "Second", "snippet": "Second snippet"},
         {"url": "https://bad-snippet.example.test/", "snippet": False},
     ]
-    registration = build_default_registry().require("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     adapter = registration.factory(
         name="langsearch",
         api_url="https://api.langsearch.com",
@@ -130,7 +130,7 @@ async def test_langsearch_keeps_valid_candidates_in_order() -> None:
         {"url": "https://second.example.test/", "name": "Second", "snippet": "Second snippet"},
         {"url": "https://bad-snippet.example.test/", "snippet": False},
     ]
-    registration = build_default_registry().require("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     adapter = registration.factory(
         name="langsearch",
         api_url="https://api.langsearch.com",
@@ -153,7 +153,7 @@ async def test_langsearch_preserves_duplicate_urls() -> None:
         {"url": url, "name": "First", "snippet": "First snippet"},
         {"url": url, "name": "Second", "snippet": "Second snippet"},
     ]
-    registration = build_default_registry().require("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     adapter = registration.factory(
         name="langsearch",
         api_url="https://api.langsearch.com",
@@ -181,7 +181,7 @@ async def test_langsearch_ignores_response_body_fields() -> None:
         "datePublished": "2026-11-28",
         "extra": {"metadata": "ignored"},
     }
-    registration = build_default_registry().require("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     adapter = registration.factory(
         name="langsearch",
         api_url="https://api.langsearch.com",
@@ -210,7 +210,7 @@ async def test_langsearch_defaults_missing_metadata(field: str, value: object) -
         del result[field]
     else:
         result[field] = value
-    registration = build_default_registry().require("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     adapter = registration.factory(
         name="langsearch",
         api_url="https://api.langsearch.com",
@@ -295,7 +295,7 @@ async def test_langsearch_rejects_invalid_success_envelope(
             parent[path[-1]] = value
     else:
         payload = value
-    registration = build_default_registry().require("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     adapter = registration.factory(
         name="langsearch",
         api_url="https://api.langsearch.com",
@@ -315,7 +315,7 @@ async def test_langsearch_accepts_empty_results(caplog: pytest.LogCaptureFixture
     caplog.set_level(logging.DEBUG)
     payload = json.loads(_FIXTURE.read_text(encoding="utf-8"))
     payload["data"]["webPages"]["value"] = []
-    registration = build_default_registry().require("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     adapter = registration.factory(
         name="langsearch",
         api_url="https://api.langsearch.com",
@@ -359,7 +359,7 @@ async def test_langsearch_accepts_empty_results(caplog: pytest.LogCaptureFixture
     ],
 )
 async def test_langsearch_posts_metadata_only_request(api_url: str, expected_url: str) -> None:
-    registration = build_default_registry().get("langsearch")
+    registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
     assert registration is not None
     executor = RecordingJsonExecutor([json.loads(_FIXTURE.read_text(encoding="utf-8"))])
     adapter = registration.factory(
@@ -388,7 +388,7 @@ async def test_langsearch_sends_json_content_type() -> None:
         return httpx.Response(200, json=json.loads(_FIXTURE.read_text(encoding="utf-8")))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        registration = build_default_registry().require("langsearch")
+        registration = builtin_definitions()["langsearch"].endpoints["web_search"].bindings["web"]
         adapter = registration.factory(
             name="langsearch",
             api_url="https://api.langsearch.com",

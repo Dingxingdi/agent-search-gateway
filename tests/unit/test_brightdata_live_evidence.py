@@ -8,7 +8,8 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from agent_search_gateway import cli
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
@@ -153,10 +154,12 @@ async def test_isolated_simulation_is_safe_and_disclosed(
     assert before == source
     provider, postprocessor = config.providers
     assert provider.kind == "native" and postprocessor.kind == "llm"
-    assert not postprocessor.interfaces
+    assert [row.interface for row in postprocessor.instances] == ["processing"]
     (member,) = provider.credentials
     assert provider.name == "brightdata" and not provider.use_proxy
-    assert set(provider.interfaces) == ({"web"} if stage == "search" else {"fetch"})
+    assert [row.interface for row in provider.instances] == [
+        "web" if stage == "search" else "fetch"
+    ]
     assert member.api_key_env == "TEST_WEB" and member.max_concurrency == 3
     assert member.rate_policy.windows[0].requests == 2
     assert dict(member.options) == {
@@ -166,7 +169,7 @@ async def test_isolated_simulation_is_safe_and_disclosed(
     }
     assert config.retry.max_attempts == 1
     if stage == "fetch":
-        assert config.fetch_order == ("brightdata",)
+        assert config.fetch_order == (InstanceKey("brightdata", "fetch"),)
 
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.url == "https://ub.api.brightdata.com/request"
@@ -183,7 +186,7 @@ async def test_isolated_simulation_is_safe_and_disclosed(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {"brightdata": [{"interface": "web"}]}
+        assert json.loads(args.providers) == {"brightdata": [{"instance": "web"}]}
         assert args.keywords == ["Python asyncio documentation"]
         assert args.question is args.include_others is None
     assert report["simulated"] is True and report["cleanup"] is True

@@ -13,7 +13,10 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import load_toml
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import URLFetchRequest
 from agent_search_gateway.contracts.results import ErrorResponse
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
 from agent_search_gateway.input_limits import TRUNCATION_MARKER
@@ -24,10 +27,8 @@ from agent_search_gateway.llm.prompts import (
     judge_messages,
     safety_messages,
 )
-from agent_search_gateway.models import URLFetchRequest
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.observability.request_ids import current_request_id
-from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
@@ -43,7 +44,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _keyword,
     _metadata,
 )
-from tests.doctor._support import environment_name, write_valid_config
+from tests.doctor._support import environment_name, write_instance_config
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.controlled import ControlledProvider
@@ -89,9 +90,31 @@ _ENDPOINTS = {
 
 
 def _alias(
-    name: str, members: int = 1, *, endpoint: str = "chat_completions", **limits: int
+    name: str,
+    members: int = 1,
+    *,
+    endpoint: str = "chat_completions",
+    processing: tuple[str, ...] = (),
+    defaults: dict[str, dict[str, object]] | None = None,
+    search: tuple[dict[str, object], ...] = (),
+    **limits: int,
 ) -> dict[str, object]:
+    instances = list(search)
+    for model in processing:
+        body = dict((defaults or {}).get(model, {}))
+        if endpoint == "messages":
+            body.setdefault("max_tokens", 64)
+        instances.append(
+            {
+                "name": f"process-{model}",
+                "model": model,
+                "enabled": True,
+                "interface": "processing",
+                "extra_body": body,
+            }
+        )
     return {
+        "instances": instances,
         "type": "llm",
         "protocol": _ENDPOINTS[endpoint][0],
         "api_endpoint": endpoint,
@@ -106,16 +129,12 @@ def _alias(
     }
 
 
-def _invocation(
-    alias: str, model: str, *, endpoint: str = "chat_completions", **extra_body: object
-) -> dict[str, object]:
-    if endpoint == "messages":
-        extra_body.setdefault("max_tokens", 64)
-    return {"provider": alias, "model": model, "extra_body": extra_body}
+def _reference(alias: str, model: str) -> dict[str, str]:
+    return {"provider": alias, "instance": f"process-{model}"}
 
 
-def _stage_pools(endpoint: str = "chat_completions") -> dict[str, object]:
-    return {s: {"providers": [_invocation("primary", s, endpoint=endpoint)]} for s in _STAGES}
+def _stage_pools() -> dict[str, object]:
+    return {s: {"providers": [_reference("primary", s)]} for s in _STAGES}
 
 
 def _scraped(raw: str = _RAW) -> httpx.Response:
@@ -154,10 +173,8 @@ async def test_mixed_protocol_fetch_runs_four_stages(paths: RuntimePaths) -> Non
     endpoints = ("responses", "messages", "interactions", "chat_completions")
     pairs = list(zip(_STAGES, endpoints, strict=True))
     overrides = {
-        "providers": {ep: _alias(ep, endpoint=ep) for ep in endpoints},
-        "fetch_llm": {
-            stage: {"providers": [_invocation(ep, stage, endpoint=ep)]} for stage, ep in pairs
-        },
+        "providers": {ep: _alias(ep, endpoint=ep, processing=(stage,)) for stage, ep in pairs},
+        "fetch_llm": {stage: {"providers": [_reference(ep, stage)]} for stage, ep in pairs},
     }
     calls: list[httpx.Request] = []
 
@@ -222,7 +239,12 @@ async def test_native_nested_llm_provider_failover_refits_original_page(
     raw = "<article>" + "a" * 480 + marker + "z" * 250 + "</article>"
     budget = 1150
     metadata = {"routing": "p" * 480}
-    preferred = _alias("first", endpoint="responses")
+    preferred = _alias(
+        "first",
+        endpoint="responses",
+        processing=("strict",),
+        defaults={"strict": {"metadata": metadata}},
+    )
     preferred.update(
         credential_strategy="fill_first",
         credentials=[
@@ -233,17 +255,17 @@ async def test_native_nested_llm_provider_failover_refits_original_page(
     pools = _stage_pools()
     pools["judge"] = {
         "provider_strategy": "fill_first",
-        "providers": [_invocation("preferred", "strict", metadata=metadata)],
+        "providers": [_reference("preferred", "strict")],
     }
     pools.update(
         provider_strategy="fill_first",
-        providers=[_invocation("public", "backup", endpoint="messages")],
+        providers=[_reference("public", "backup")],
     )
     overrides = {
         "providers": {
-            "primary": _alias("primary"),
+            "primary": _alias("primary", processing=_STAGES[1:]),
             "preferred": preferred,
-            "public": _alias("public", endpoint="messages"),
+            "public": _alias("public", endpoint="messages", processing=("backup",)),
         },
         "fetch_llm": pools,
         "retry": _RETRY,
@@ -303,11 +325,21 @@ async def test_fresh_fetch_completes_after_nested_llm_provider_failover(
 ) -> None:
     pools = _stage_pools()
     pools.update(
-        judge={"providers": [_invocation("primary", "strict", route="specific")]},
-        providers=[_invocation("backup", "general", route="public")],
+        judge={"providers": [_reference("primary", "strict")]},
+        providers=[_reference("backup", "general")],
     )
     overrides = {
-        "providers": {"primary": _alias("primary", 2), "backup": _alias("backup")},
+        "providers": {
+            "primary": _alias(
+                "primary",
+                2,
+                processing=("strict", *_STAGES[1:]),
+                defaults={"strict": {"tag": "specific"}},
+            ),
+            "backup": _alias(
+                "backup", processing=("general",), defaults={"general": {"tag": "public"}}
+            ),
+        },
         "fetch_llm": pools,
         "retry": _RETRY,
     }
@@ -357,7 +389,7 @@ async def test_fresh_fetch_completes_after_nested_llm_provider_failover(
         messages = payloads[0]["messages"]
         assert messages[-1] == {"role": "user", "content": f"Candidate content:\n{_RAW}"}
         assert all(p["messages"] == messages for p in payloads[:4])
-        assert [p.get("route") for p in payloads] == ["specific"] * 3 + ["public", None, None]
+        assert [p.get("tag") for p in payloads] == ["specific"] * 3 + ["public", None, None]
         assert await _filtering_cli(paths, argv) == (0, _CLEAN + "\n", "")
         assert len(calls) == 8
 
@@ -380,20 +412,23 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
     paths: RuntimePaths, endpoint: str, with_academic: bool
 ) -> None:
     tools = _NATIVE_SEARCH_TOOLS[endpoint]
-    pools = _stage_pools(endpoint)
-    pools["judge"] = {
-        "providers": [_invocation("primary", "judge", endpoint=endpoint, tools=tools)]
-    }
+    pools = _stage_pools()
     default_options = {"max_tokens": 64} if endpoint == "messages" else {}
     overrides = {
         "providers": {
-            "primary": {
-                **_alias("primary", endpoint=endpoint),
-                "web": {"enabled": True, "model": "plain", "extra_body": default_options},
-            },
-            "chat": {**_alias("chat"), "web": {"enabled": True, "model": "lookup"}},
+            "primary": _alias(
+                "primary",
+                endpoint=endpoint,
+                processing=_STAGES,
+                defaults={"judge": {"tools": tools}},
+                search=tuple(
+                    {"name": name, "enabled": True, "model": name, "extra_body": default_options}
+                    for name in ("plain", "lookup")
+                ),
+            ),
+            "chat": _alias("chat", search=({"enabled": True, "model": "lookup"},)),
             "unpaywall": {
-                "resolve": {"enabled": True},
+                "doi": [{"enabled": True}],
                 "credentials": [{"api_url": "https://oa.test", "contact_email_env": "OA_EMAIL"}],
             },
         },
@@ -452,7 +487,7 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
         httpx.MockTransport(respond),
         academic={
             "crossref": {
-                "academic": {"enabled": True},
+                "works": [{"name": "academic", "enabled": True}],
                 "credentials": [{"api_url": "https://crossref.test"}],
             }
         },
@@ -460,10 +495,10 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
         environ={**_ENV, "OA_EMAIL": "test@example.org"},
     ):
         lookup: dict[str, object] = {
-            "primary": [{"interface": "web", "model": "lookup", "extra_body": {"tools": tools}}],
-            "chat": [{"interface": "web", "model": "lookup"}],
+            "primary": [{"instance": "lookup", "extra_body": {"tools": tools}}],
+            "chat": [{"instance": "web"}],
         }
-        plain: dict[str, object] = {"primary": [{"interface": "web", "model": "plain"}]}
+        plain: dict[str, object] = {"primary": [{"instance": "plain"}]}
         for selection, expected, query, titles in [
             (lookup, [("primary", "lookup"), ("chat", "lookup")], "studies", ["beta", "alpha"]),
             (plain, [("primary", "plain")], "followup", ["gamma"]),
@@ -473,7 +508,7 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
             queries.clear()
             providers: dict[str, object] = dict(selection)
             if with_academic:
-                providers["crossref"] = [{"interface": "academic"}]
+                providers["crossref"] = [{"instance": "academic"}]
             question = f"find {query}"
             argv = ["search", "--question", question]
             path = _successful_path(
@@ -525,8 +560,10 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     overrides = {
         "providers": {
-            "primary": {**_alias("primary", endpoint="interactions"), "web": search_default},
-            "chat": {**_alias("chat"), "web": {"enabled": True, "model": "valid"}},
+            "primary": _alias(
+                "primary", endpoint="interactions", processing=_STAGES, search=(search_default,)
+            ),
+            "chat": _alias("chat", search=({"enabled": True, "model": "valid"},)),
         },
         "fetch_llm": _stage_pools(),
         "retry": _RETRY,
@@ -566,10 +603,11 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
             pytest.importorskip("mcp")
             from mcp.client import Client
 
-            from agent_search_gateway.mcp._legacy import create_server
+            from agent_search_gateway.mcp.adapter import GatewayAdapter
+            from agent_search_gateway.mcp.server import create_server
             from tests.mcp.test_stdio import _text
 
-            async with Client(create_server(paths), cache=None) as client:
+            async with Client(create_server(GatewayAdapter(paths)), cache=None) as client:
                 arguments = {"question": "find"}
                 success = await client.call_tool("search", arguments)
                 assert json.loads(_text(success)) == expected
@@ -634,16 +672,19 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
 
     overrides = {
         "providers": {
-            "primary": {
-                **_alias("primary", endpoint=endpoint, max_concurrency=1),
-                "web": {"enabled": True, "model": "lookup"},
-            },
-            "backup": _alias("backup"),
+            "primary": _alias(
+                "primary",
+                endpoint=endpoint,
+                max_concurrency=1,
+                processing=("strict",),
+                search=({"enabled": True, "model": "lookup"},),
+            ),
+            "backup": _alias("backup", processing=("safety", "general")),
         },
         "fetch_llm": {
-            "judge": {"providers": [_invocation("primary", "strict")]},
-            "safety": {"providers": [_invocation("backup", "safety")]},
-            "providers": [_invocation("backup", "general")],
+            "judge": {"providers": [_reference("primary", "strict")]},
+            "safety": {"providers": [_reference("backup", "safety")]},
+            "providers": [_reference("backup", "general")],
         },
     }
     async with _gateway(
@@ -658,13 +699,13 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
                     "--question",
                     "find",
                     "--providers",
-                    '{"primary":[{"interface":"web"}]}',
+                    '{"primary":[{"instance":"web"}]}',
                 ],
             )
         )
         try:
             await asyncio.wait_for(entered.wait(), 2)
-            primary = runtime.llm_clients["primary"]
+            primary = runtime.bindings.search_view[InstanceKey("primary", "web")].target
             assert isinstance(primary, PooledLLMClient)
             assert await primary.try_reserve() is None
             assert await _filtering_cli(paths, ["fetch", first]) == (0, "Article\n", "")
@@ -696,22 +737,27 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
     invalid: str,
     malformed_first: bool,
 ) -> None:
-    pools = _stage_pools(preferred)
-    pools[stage] = {"providers": [_invocation("primary", "strict", endpoint=preferred)]}
+    pools = _stage_pools()
+    pools[stage] = {"providers": [_reference("primary", "strict")]}
     pools.update(
         provider_strategy="fill_first",
         providers=[
-            _invocation("backup", "refuser", endpoint=public),
-            _invocation("backup", "last", endpoint=public),
+            _reference("backup", "refuser"),
+            _reference("backup", "last"),
         ],
     )
     overrides = {
         "providers": {
             "primary": {
-                **_alias("primary", 2, endpoint=preferred),
+                **_alias(
+                    "primary",
+                    2,
+                    endpoint=preferred,
+                    processing=tuple("strict" if name == stage else name for name in _STAGES),
+                ),
                 "credential_strategy": "fill_first",
             },
-            "backup": _alias("backup", endpoint=public),
+            "backup": _alias("backup", endpoint=public, processing=("refuser", "last")),
         },
         "fetch_llm": pools,
         "retry": _RETRY,
@@ -777,9 +823,12 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
     paths: RuntimePaths, search_first: bool
 ) -> None:
     pools = _stage_pools()
-    pools["providers"] = [_invocation("backup", "alternate")]
+    pools["providers"] = [_reference("backup", "alternate")]
     overrides = {
-        "providers": {"primary": _alias("primary"), "backup": _alias("backup")},
+        "providers": {
+            "primary": _alias("primary", processing=_STAGES),
+            "backup": _alias("backup", processing=("alternate",)),
+        },
         "fetch_llm": pools,
     }
     calls: list[str] = []
@@ -805,7 +854,8 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
             )
             assert payload["messages"][-1]["content"].endswith(_RAW)
             # The sole Web lease must already be free during both Judge attempts.
-            reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+            source = runtime.bindings.fetch_view[InstanceKey("firecrawl", "fetch")].fetch_provider()
+            reservation = await source.try_reserve_fetch()
             assert reservation is not None
             await reservation.release()
             web_available_during.append(model)
@@ -814,7 +864,7 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
 
     credential = {
         "api_url": "https://firecrawl.test",
-        "api_key_env": "FIRECRAWL_KEY",
+        "api_key_env": "WEB_A",
         "max_concurrency": 1,
     }
     async with _gateway(
@@ -824,9 +874,9 @@ async def test_invalid_judge_decisions_exhaust_llms_without_web_fallback(
         web_options={"firecrawl": {"credentials": [credential]}},
         fetch_order=["firecrawl", "tavily"],
         overrides=overrides,
-        environ={**_ENV, "FIRECRAWL_KEY": "offline-firecrawl"},
+        environ={**_ENV, "WEB_A": "offline-firecrawl"},
     ) as runtime:
-        assert [p.name for p in runtime.web_fetch_providers] == ["firecrawl", "tavily"]
+        assert [key.provider for key in runtime.bindings.fetch_view] == ["firecrawl", "tavily"]
         if search_first:
             await _keyword(paths, "firecrawl")
         expected = ["search"] if search_first else []
@@ -908,12 +958,14 @@ async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
     primary, backup = (
         ("messages", "interactions") if mixed else ("chat_completions", "chat_completions")
     )
-    pools = _stage_pools(primary)
-    pools["providers"] = [_invocation("backup", "alternate", endpoint=backup)]
+    pools = _stage_pools()
+    pools["providers"] = [_reference("backup", "alternate")]
     overrides = {
         "providers": {
-            "primary": _alias("primary", endpoint=primary, max_concurrency=1),
-            "backup": _alias("backup", endpoint=backup, max_concurrency=1),
+            "primary": _alias("primary", endpoint=primary, max_concurrency=1, processing=_STAGES),
+            "backup": _alias(
+                "backup", endpoint=backup, max_concurrency=1, processing=("alternate",)
+            ),
         },
         "fetch_llm": pools,
     }
@@ -988,7 +1040,8 @@ async def test_exhaustion_preserves_url_snapshot_and_resumes_at_failed_stage(
         )
         assert calls == [*before, stage, "alternate"]
 
-        for client in runtime.llm_clients.values():
+        for alias, instance in (("primary", "process-judge"), ("backup", "process-alternate")):
+            client = runtime.bindings.directory[InstanceKey(alias, instance)].target
             assert isinstance(client, PooledLLMClient)
             lease = await client.try_reserve()
             assert lease is not None
@@ -1021,40 +1074,49 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
     calls: list[tuple[str, str, str]] = []
     fetch_calls: list[str] = []
     primary_entries = [
-        {"interface": "web", "model": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
-        {"interface": "web", "model": "lookup", "extra_body": {"metadata": {"variant": "two"}}},
-        {"interface": "web", "model": "other", "extra_body": {"metadata": {"variant": "other"}}},
+        {"instance": "lookup", "extra_body": {"metadata": {"variant": "one"}}},
+        {"instance": "lookup", "extra_body": {"metadata": {"variant": "two"}}},
+        {"instance": "other", "extra_body": {"metadata": {"variant": "other"}}},
     ]
     providers = {
         "primary": primary_entries,
         "backup": [
             {
-                "interface": "web",
-                "model": "lookup",
+                "instance": "lookup",
                 "extra_body": {"metadata": {"variant": "failed"}},
             }
         ],
     }
     overrides = {
         "providers": {
-            "primary": {
-                **_alias("primary", endpoint=endpoint),
-                "web": {
-                    "enabled": True,
-                    "model": "lookup",
-                    "extra_body": {"metadata": {"variant": "one"}},
-                },
-            },
-            "backup": {**_alias("backup"), "web": {"enabled": True, "model": "lookup"}},
-            "fetchonly": _alias("fetchonly"),
+            "primary": _alias(
+                "primary",
+                endpoint=endpoint,
+                processing=("lookup",),
+                search=(
+                    {
+                        "name": "lookup",
+                        "enabled": True,
+                        "model": "lookup",
+                        "extra_body": {"metadata": {"variant": "one"}},
+                    },
+                    {"name": "other", "enabled": True, "model": "other"},
+                ),
+            ),
+            "backup": _alias(
+                "backup",
+                processing=("lookup",),
+                search=({"name": "lookup", "enabled": True, "model": "lookup"},),
+            ),
+            "fetchonly": _alias("fetchonly", processing=("third", "safety")),
         },
         "fetch_llm": {
             "providers": [
-                _invocation("primary", "lookup"),
-                _invocation("backup", "lookup"),
-                _invocation("fetchonly", "third"),
+                _reference("primary", "lookup"),
+                _reference("backup", "lookup"),
+                _reference("fetchonly", "third"),
             ],
-            "safety": {"providers": [_invocation("fetchonly", "safety")]},
+            "safety": {"providers": [_reference("fetchonly", "safety")]},
         },
     }
 
@@ -1159,9 +1221,12 @@ async def test_cancelled_fetch_joins_both_observers_and_releases_active_lease(
         return _completion(request, _ACCEPT if model == "alternate" else None)
 
     pools = _stage_pools()
-    pools["providers"] = [_invocation("backup", "alternate")]
+    pools["providers"] = [_reference("backup", "alternate")]
     overrides = {
-        "providers": {name: _alias(name, max_concurrency=1) for name in ("primary", "backup")},
+        "providers": {
+            "primary": _alias("primary", max_concurrency=1, processing=_STAGES),
+            "backup": _alias("backup", max_concurrency=1, processing=("alternate",)),
+        },
         "fetch_llm": pools,
     }
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway.credentials.pool")
@@ -1169,17 +1234,21 @@ async def test_cancelled_fetch_joins_both_observers_and_releases_active_lease(
         paths, httpx.MockTransport(respond), web=("tavily",), overrides=overrides, environ=_ENV
     ) as runtime:
         _successful_path(await _filtering_cli(paths, ["search", "--keywords", "articles"]))
-        backup = runtime.llm_clients["backup"]
+        backup = runtime.bindings.directory[InstanceKey("backup", "process-alternate")].target
         assert isinstance(backup, PooledLLMClient)
         held = await backup.try_reserve()
         assert held is not None
         tasks: list[asyncio.Task[str]] = []
         caplog.handler.addFilter(observe_wait)
         try:
-            leader = asyncio.create_task(runtime.fetch_orchestrator.url_fetch(urls[0]))
+            leader = asyncio.create_task(
+                runtime.fetch_orchestrator.url_fetch(URLFetchRequest(urls[0]))
+            )
             tasks.append(leader)
             await asyncio.wait_for(entered.wait(), 2)
-            waiting = asyncio.create_task(runtime.fetch_orchestrator.url_fetch(urls[1]))
+            waiting = asyncio.create_task(
+                runtime.fetch_orchestrator.url_fetch(URLFetchRequest(urls[1]))
+            )
             tasks.append(waiting)
             await asyncio.wait_for(both_waiting.wait(), 2)
             assert len(set(observers.values())) == 2
@@ -1200,8 +1269,8 @@ async def test_cancelled_fetch_joins_both_observers_and_releases_active_lease(
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await held.release()
-        for alias in ("primary", "backup"):
-            client = runtime.llm_clients[alias]
+        for alias, instance in (("primary", "process-judge"), ("backup", "process-alternate")):
+            client = runtime.bindings.directory[InstanceKey(alias, instance)].target
             assert isinstance(client, PooledLLMClient)
             reservation = await client.try_reserve()
             assert reservation is not None
@@ -1242,14 +1311,22 @@ async def test_interleaved_judge_logs_identify_each_request_and_hide_payloads(
     pools.update(
         judge={
             "providers": [
-                _invocation("primary", "first", option="private-extra-body"),
-                _invocation("secondary", "second"),
+                _reference("primary", "first"),
+                _reference("secondary", "second"),
             ]
         },
-        providers=[_invocation("backup", "last")],
+        providers=[_reference("backup", "last")],
     )
     overrides = {
-        "providers": {name: _alias(name) for name in ("primary", "secondary", "backup")},
+        "providers": {
+            "primary": _alias(
+                "primary",
+                processing=("first", *_STAGES[1:]),
+                defaults={"first": {"option": "private-extra-body"}},
+            ),
+            "secondary": _alias("secondary", processing=("second",)),
+            "backup": _alias("backup", processing=("last",)),
+        },
         "fetch_llm": pools,
     }
 
@@ -1276,7 +1353,7 @@ async def test_interleaved_judge_logs_identify_each_request_and_hide_payloads(
             401, json={"error": {"code": "no_access", "details": "private-upstream-text"}}
         )
 
-    logger = logging.getLogger("agent_search_gateway.scheduler")
+    logger = logging.getLogger("agent_search_gateway.fetch")
     stream = StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(KeyValueFormatter(SecretRedactor([SecretValue(v) for v in _ENV.values()])))
@@ -1359,6 +1436,8 @@ async def test_interleaved_judge_logs_identify_each_request_and_hide_payloads(
         ("global_default_llm", "global_default_llm"),
         ("fetch_llm", "fetch_llm.provider"),
         ("fetch_llm.judge", "fetch_llm.judge.provider"),
+        ("fetch_llm", "fetch_llm.model"),
+        ("fetch_llm.judge", "fetch_llm.judge.model"),
     ],
 )
 async def test_legacy_disk_config_is_rejected_by_doctor_and_daemon_before_binding(
@@ -1367,9 +1446,13 @@ async def test_legacy_disk_config_is_rejected_by_doctor_and_daemon_before_bindin
     table: str,
     removed: str,
 ) -> None:
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as out:
-        out.write(f"\n[{table}]\nprovider = 'primary'\nmodel = 'private-old-value'\n")
+        out.write(f"\n[{table}]\n")
+        if removed.endswith(".provider"):
+            out.write("provider = 'private-old-value'\n")
+        else:
+            out.write("provider = 'primary'\nmodel = 'private-old-value'\n")
     original = paths.config_file.read_bytes()
     env = {environment_name(): "private-credential-value"}
     monkeypatch.setenv(environment_name(), env[environment_name()])
@@ -1396,7 +1479,10 @@ async def test_legacy_disk_config_is_rejected_by_doctor_and_daemon_before_bindin
     assert paths.config_file.read_bytes() == original
     for diagnostic in (stdout, failure.value.message):
         assert removed + " was removed" in diagnostic
-        assert "README.md#fetch-llm-configuration-migration" in diagnostic
+        if table == "global_default_llm":
+            assert "explicit LLM instances and fetch_llm pools" in diagnostic
+        else:
+            assert "processing instance" in diagnostic and "provider and instance" in diagnostic
         assert (
             "private-old-value" not in diagnostic and "private-credential-value" not in diagnostic
         )
@@ -1408,13 +1494,15 @@ async def test_migrated_disk_config_runs_every_fetch_stage(
     monkeypatch: pytest.MonkeyPatch,
     public: bool,
 ) -> None:
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     document = paths.config_file.read_text()
     if not public:
-        aliases, marker, _ = document.partition("[[fetch_llm.providers]]")
+        aliases, marker, _ = document.partition("[[providers.primary.instances]]")
         assert marker
         document = aliases + "\n".join(
-            f'[[fetch_llm.{stage}.providers]]\nprovider = "primary"\nmodel = "{stage}"\n'
+            f'[[providers.primary.instances]]\nname = "{stage}"\ninterface = "processing"\n'
+            f'enabled = true\nmodel = "{stage}"\n'
+            f'[[fetch_llm.{stage}.providers]]\nprovider = "primary"\ninstance = "{stage}"\n'
             for stage in _STAGES
         )
     document += """
@@ -1430,13 +1518,13 @@ api_endpoint = "chat_completions"
 api_url = "https://searchonly.test"
 api_key_env = "MEMBER_1"
 
-[providers.searchonly.web]
+[[providers.searchonly.instances]]
 enabled = true
 model = "lookup"
 
 [providers.firecrawl]
-web.enabled = true
-fetch.enabled = true
+search = [{name = "web", enabled = true}]
+scrape = [{name = "fetch", enabled = true}]
 [[providers.firecrawl.credentials]]
 api_url = "https://firecrawl.test"
 api_key_env = "MEMBER_1"
@@ -1474,7 +1562,11 @@ api_key_env = "MEMBER_1"
     async with _gateway(
         paths, httpx.MockTransport(respond), overrides=load_toml(paths.config_file), environ=env
     ) as runtime:
-        assert set(runtime.llm_clients) == {"primary", "searchonly"}
+        assert {
+            key.provider
+            for key, bound in runtime.bindings.directory.items()
+            if isinstance(bound.target, PooledLLMClient)
+        } == {"primary", "searchonly"}
         await _keyword(paths, "firecrawl")
         assert await _filtering_cli(paths, ["fetch", _TARGET, "topic"]) == (
             0,
@@ -1490,7 +1582,7 @@ api_key_env = "MEMBER_1"
                     "--question",
                     "find",
                     "--providers",
-                    '{"searchonly":[{"interface":"web"}]}',
+                    '{"searchonly":[{"instance":"web"}]}',
                 ],
             )
         )
@@ -1547,18 +1639,19 @@ api_url = "https://primary.test"
 api_key_env = "MEMBER_1"
 max_concurrency = 1
 """
-_STAGE_MODELS = """
-[fetch_llm]
-content_clean.providers = [{ provider = "primary", model = "content_clean" }]
-judge.providers = [{ provider = "primary", model = "judge", extra_body = { route = "judge" } }]
-safety.providers = [{ provider = "primary", model = "safety" }]
-focus_summary.providers = [{ provider = "primary", model = "focus_summary" }]
-"""
+_STAGE_MODELS = "".join(
+    f'\n[[providers.primary.instances]]\nname = "{stage}"\ninterface = "processing"\n'
+    f'enabled = true\nmodel = "{stage}"\n'
+    + ('extra_body = { tag = "judge" }\n' if stage == "judge" else "")
+    + f'[[fetch_llm.{stage}.providers]]\nprovider = "primary"\ninstance = "{stage}"\n'
+    for stage in _STAGES
+)
 _BODY_MODEL = """
-[providers.primary.fetch]
+[[providers.primary.instances]]
+interface = "fetch"
 enabled = true
 model = "fetch"
-extra_body = { route = "body" }
+extra_body = { tag = "body" }
 """
 
 
@@ -1578,8 +1671,8 @@ async def test_generated_fetch_releases_single_slot_before_same_key_judge(
     url = normalize_url(_TARGET)
     focus = "summary-only-topic"
     expected = [
-        (fetch_content_messages(url), {"route": "body"}, URLStatus.NEED_FETCH),
-        (judge_messages(_CLEAN), {"route": "judge"}, URLStatus.NEED_FETCH),
+        (fetch_content_messages(url), {"tag": "body"}, URLStatus.NEED_FETCH),
+        (judge_messages(_CLEAN), {"tag": "judge"}, URLStatus.NEED_FETCH),
         (safety_messages(_CLEAN), {}, URLStatus.NEED_SAFETY),
         (focus_summary_messages(_CLEAN, focus), {}, URLStatus.READY),
     ]
@@ -1596,13 +1689,13 @@ async def test_generated_fetch_releases_single_slot_before_same_key_judge(
     client = _mock_client(httpx.MockTransport(respond))
 
     async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(3):
-        llm = runtime.llm_clients["primary"]
+        llm = runtime.bindings.directory[InstanceKey("primary", "judge")].target
         assert isinstance(llm, PooledLLMClient)
         gate = llm._pool._members[0].capacity
         assert gate is not None
         fetch = runtime.fetch_orchestrator.url_fetch
         async with asyncio.TaskGroup() as group:
-            task = group.create_task(fetch(_TARGET, focus))
+            task = group.create_task(fetch(URLFetchRequest(_TARGET, focus)))
             models = ("fetch", "judge", "safety", "focus_summary")
             for i, (messages, options, status) in enumerate(expected):
                 if i:
@@ -1621,7 +1714,7 @@ async def test_generated_fetch_releases_single_slot_before_same_key_judge(
                 )
                 steps[i].release.set()
         assert task.result() == "Focused summary"
-        assert await fetch(_TARGET) == _CLEAN
+        assert await fetch(URLFetchRequest(_TARGET)) == _CLEAN
         assert len(sends) == 4
         assert (gate.max_observed_in_use, gate.in_use) == (1, 0)
 
@@ -1635,13 +1728,17 @@ async def test_generated_body_stage_failover_keeps_body_and_respects_refusal(
         _GENERATED
         + _STAGE_MODELS
         + f"""
-[[fetch_llm.providers]]
-provider = "primary"
-model = "{stage}"
-extra_body = {{ route = "shadowed" }}
-[[fetch_llm.providers]]
-provider = "primary"
+[[providers.primary.instances]]
+enabled = true
+interface = "processing"
+name = "alternate"
 model = "alternate"
+[[fetch_llm.providers]]
+provider = "primary"
+instance = "{stage}"
+[[fetch_llm.providers]]
+provider = "primary"
+instance = "alternate"
 """
         + _BODY_MODEL
     )
@@ -1663,7 +1760,7 @@ model = "alternate"
 
     async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(3):
         fetch = runtime.fetch_orchestrator.url_fetch
-        result = await fetch(_TARGET)
+        result = await fetch(URLFetchRequest(_TARGET))
         row = runtime.store.get(normalize_url(_TARGET))
         assert row is not None
         prefix = ["fetch", "judge"] + (["safety"] if stage == "safety" else [])
@@ -1675,7 +1772,7 @@ model = "alternate"
             assert (row.status, row.raw_content, row.content) == (URLStatus.READY, _CLEAN, _CLEAN)
             assert result == _CLEAN
             expected = prefix + ["alternate"] + (["safety"] if stage == "judge" else [])
-        assert await fetch(_TARGET) == result
+        assert await fetch(URLFetchRequest(_TARGET)) == result
         assert calls == expected
 
 
@@ -1707,13 +1804,13 @@ async def test_agent_generated_body_runs_one_process_then_three_http_stages(tmp_
 [providers.antigravity]
 command = {json.dumps(str(command))}
 max_concurrency = 1
-fetch.enabled = true
+instances = [{{ interface = "fetch", enabled = true }}]
 """
         )
         async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(5):
             fetch = runtime.fetch_orchestrator.url_fetch
-            assert await fetch(_TARGET, focus) == "Focused summary"
-            assert await fetch(_TARGET) == _CLEAN
+            assert await fetch(URLFetchRequest(_TARGET, focus)) == "Focused summary"
+            assert await fetch(URLFetchRequest(_TARGET)) == _CLEAN
             row = runtime.store.get(normalize_url(_TARGET))
             assert row is not None and (row.status, row.raw_content, row.content) == (
                 URLStatus.READY,
@@ -1722,7 +1819,7 @@ fetch.enabled = true
             )
         assert evidence.read_text().splitlines() == ["True False"]
     assert calls == [
-        {"model": "judge", "messages": list(judge_messages(_CLEAN)), "route": "judge"},
+        {"model": "judge", "messages": list(judge_messages(_CLEAN)), "tag": "judge"},
         {"model": "safety", "messages": list(safety_messages(_CLEAN))},
         {"model": "focus_summary", "messages": list(focus_summary_messages(_CLEAN, focus))},
     ]

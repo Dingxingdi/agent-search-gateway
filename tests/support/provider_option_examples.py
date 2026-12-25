@@ -8,21 +8,18 @@ from typing import Any
 
 import httpx
 
-from agent_search_gateway.config import resolve_config
-from agent_search_gateway.models import SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search_plan import AcademicCall, WebCall, prepare_calls
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.search.plan import AcademicCall, WebCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.endpoint_cases import CaseKey
-from tests.support.provider_option_cases import CASES, OperationCase, operation_keys
+from tests.support.provider_option_cases import CASES
 from tests.support.search_input_cases import FIXTURES, assert_request
 from tests.support.template_config import stub_environment
 
@@ -56,17 +53,17 @@ EXAMPLES: list[tuple[CaseKey, str, object]] = [
     (("keenable", "search", "web"), "mode", "realtime"),
     (("open_websearch", "search", "web"), "engines", ["bing", "duckduckgo"]),
     (("open_websearch", "search", "web"), "limit", 50),
-    (("baiduqianfan", "web_search", "web"), "web_search.edition", "standard"),
+    (("baiduqianfan", "web_search", "web"), "edition", "standard"),
     (
         ("baiduqianfan", "web_search", "web"),
-        "web_search.resource_type_filter",
+        "resource_type_filter",
         [
             {"type": "web", "top_k": 20},
             {"type": "image", "top_k": 10},
             {"type": "video", "top_k": 10},
         ],
     ),
-    (("baiduqianfan", "agentic_search", "web"), "agentic_search.count", 10),
+    (("baiduqianfan", "agentic_search", "web"), "count", 10),
     (("langsearch", "web_search", "web"), "count", 10),
     (("nimble", "search", "web"), "search_depth", "lite"),
     (("nimble", "search", "web"), "max_results", 10),
@@ -89,11 +86,7 @@ EXAMPLES: list[tuple[CaseKey, str, object]] = [
 
 
 async def run_search_example(runtime: Runtime, request: SearchRequest) -> None:
-    [call] = prepare_calls(
-        request,
-        web_providers=runtime.web_search_providers,
-        academic_providers=runtime.academic_search_providers,
-    )
+    [call] = prepare_plan(request, runtime.bindings.search_view).calls
     assert isinstance(call, AcademicCall | WebCall)
     assert await call.provider.search(call.binding.query, effective_options=call.binding.options)
 
@@ -110,6 +103,17 @@ def assert_alphaxiv_calls(
         assert json.dumps(call.arguments, sort_keys=True) == json.dumps(arguments, sort_keys=True)
 
 
+def template_row(raw: dict[str, Any], key: CaseKey) -> dict[str, Any]:
+    name, endpoint, interface = key
+    [row] = [
+        item
+        for item in raw["providers"][name][endpoint]
+        if item.get("interface", interface) == interface
+    ]
+    assert isinstance(row, dict)
+    return row
+
+
 async def check_example_request(
     home: Path,
     raw: dict[str, Any],
@@ -123,19 +127,16 @@ async def check_example_request(
     operation = "search" if interface in {"web", "academic"} else interface
     data = deepcopy(raw)
     table = data["providers"][name]
-    table[interface]["enabled"] = True
+    row = template_row(data, key)
+    row["enabled"] = True
+    selected = InstanceKey(name, row.get("name", key[1]))
     [member] = table["credentials"]
     endpoint = httpx.URL(member["api_url"])
     origin = str(endpoint.copy_with(path=""))
     env = stub_environment(data)
     if "api_key_env" in member:
         env[member["api_key_env"]] = "PRIVATE_AUTH"
-    registry = build_default_registry()
-    academic = build_default_academic_registry()
-    oa = build_default_oa_resolver_registry()
-    config = resolve_config(
-        data, registry, env, academic_registry=academic, oa_resolver_registry=oa
-    )
+    config = resolve_config(data, builtin_definitions(), env)
 
     if name == "alphaxiv":
         assert key == ("alphaxiv", "discover_papers", "academic")
@@ -146,19 +147,18 @@ async def check_example_request(
             RuntimePaths.from_home(home),
             http_client_factory=lambda **_: httpx.AsyncClient(transport=transport),
         )
-        request = SearchRequest(
+        search_request = SearchRequest(
             ("RAG", "open-domain QA"),
             question="Which RAG methods improve open-domain QA?",
-            providers={"alphaxiv": (SearchEntry(extra_body=override, interface="academic"),)},
+            providers={"alphaxiv": (SearchEntry(extra_body=override, instance=selected.instance),)},
         )
         try:
-            await run_search_example(runtime, request)
+            await run_search_example(runtime, search_request)
         finally:
             await runtime.aclose()
         assert_alphaxiv_calls(
             recorder,
             {
-                "lookup_paper": {"query": "RAG open-domain QA"},
                 "discover_papers": {
                     "keywords": ["RAG", "open-domain QA"],
                     "question": "Which RAG methods improve open-domain QA?",
@@ -173,66 +173,39 @@ async def check_example_request(
     if key == ("dblp", "search_publ", "academic"):
         assert origin == "https://api.dblp.org"
         case = replace(case, path="/v1/search/publ/api")
-    # The old template still enables both Qianfan searches at once.
-    branches: tuple[OperationCase, ...] = (case,)
-    if name == "baiduqianfan":
-        branches = tuple(CASES[k] for k in operation_keys(name, interface))
-        assert len(branches) == 2
     directory = FIXTURES / "academic" if interface == "academic" and name != "valyu" else FIXTURES
-    # Proxy fixtures exercise a custom path prefix. Template origins omit it.
-    routes = {}
-    for branch in branches:
-        path = branch.path.removeprefix("/custom")
-        # HTTPX exposes "/" for a bare origin, but preserves its exact URL spelling.
-        routes[path or "/"] = replace(branch, path=path)
-    observed: dict[str, httpx.Request] = {}
+    case = replace(case, path=case.path.removeprefix("/custom"))
+    observed: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        assert path in routes and path not in observed, path
-        observed[path] = request
-        return httpx.Response(200, content=routes[path].response_bytes(directory / name))
+        observed.append(request)
+        return httpx.Response(200, content=case.response_bytes(directory / name))
 
     transport = httpx.MockTransport(respond)
     runtime = await Runtime.build(
         config,
         RuntimePaths.from_home(home),
-        registry=registry,
-        academic_registry=academic,
-        oa_resolver_registry=oa,
         http_client_factory=lambda **_: httpx.AsyncClient(transport=transport),
     )
     try:
+        provider = runtime.bindings.directory[selected].target
+        assert isinstance(provider, PooledWebProvider | PooledAcademicProvider)
+        options = provider.prepare_options(operation, override or {})
         if operation == "fetch":
-            [fetch] = [item for item in runtime.web_fetch_providers if item.name == name]
-            assert isinstance(fetch, PooledWebProvider)
-            options = fetch.prepare_options(operation, override or {})
-            assert await fetch.fetch(normalize_url(case.target), effective_options=options)
+            assert isinstance(provider, PooledWebProvider)
+            assert await provider.fetch(normalize_url(case.target), effective_options=options)
         else:
-            providers = (
-                runtime.academic_search_providers
-                if interface == "academic"
-                else runtime.web_search_providers
-            )
-            [search] = [item for item in providers if item.name == name]
-            assert isinstance(search, PooledAcademicProvider | PooledWebProvider)
-            options = search.prepare_options(operation, override or {})
-            assert await search.search(case.target, effective_options=options)
+            assert await provider.search(case.target, effective_options=options)
     finally:
         await runtime.aclose()
 
-    assert observed.keys() == routes.keys()
-    for path, branch in routes.items():
-        baseline = branch.baseline.copy()
-        # The template leaves optional academic contacts and the Scholar key commented.
-        baseline.pop("mailto", None)
-        if name == "semantic_scholar":
-            branch = replace(branch, headers={})
-        fields = expected
-        if len(branches) > 1:
-            child = expected.get(path.rsplit("/", 1)[1], {})
-            assert isinstance(child, dict)
-            fields = child
-        if branch.method == "GET":
-            fields = {field: str(value) for field, value in fields.items()}
-        assert_request(observed[path], branch, baseline | fields, origin=origin)
+    [request] = observed
+    baseline = case.baseline.copy()
+    # The template leaves optional academic contacts and the Scholar key commented.
+    baseline.pop("mailto", None)
+    if name == "semantic_scholar":
+        case = replace(case, headers={})
+    fields = expected
+    if case.method == "GET":
+        fields = {field: str(value) for field, value in fields.items()}
+    assert_request(request, case, baseline | fields, origin=origin)

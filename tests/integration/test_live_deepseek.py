@@ -21,12 +21,15 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from agent_search_gateway import cli
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.cli.parser import build_parser
 from agent_search_gateway.concurrency import join_cleanup
-from agent_search_gateway.config import ResolvedConfig
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.runtime import HttpClientFactory, Runtime
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.runtime.resources import HttpClientFactory
 from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
@@ -401,8 +404,7 @@ def _verify_final(
 
 def _resolved(stage: str, key: str) -> ResolvedConfig:
     return build_live_config(
-        "deepseek",
-        "web" if stage == "search" else "fetch",
+        InstanceKey("deepseek", stage),
         {_KEY_ENV: key},
         attempts=1,
         timeout=_REQUEST_TIMEOUT,
@@ -581,11 +583,11 @@ async def _run_case(
                                     )
                                 )
                         argv = (
-                            _search_argv("deepseek", _QUERY)
+                            _search_argv("deepseek", _QUERY, "search")
                             if stage == "search"
                             else ["fetch", _TARGET]
                         )
-                        args = cli.build_parser().parse_args(argv)
+                        args = build_parser().parse_args(argv)
                         if stage == "fetch":
                             # Immediately before dispatch, on the actual fresh URLStore.
                             probe.uncached_before = (

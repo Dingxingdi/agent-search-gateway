@@ -4,13 +4,13 @@ import logging
 import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
+from typing import Literal
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import FetchLLMStage
 from agent_search_gateway.config.references import resolve_processing_pools
 from agent_search_gateway.contracts.execution import (
-    AgentTextRunner,
     ChatMessage,
+    FetchLLMStage,
     LLMClient,
     LLMInvocation,
     PreparedLLMClient,
@@ -24,7 +24,7 @@ from agent_search_gateway.fetch.processing import (
 )
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
+from agent_search_gateway.providers.llm.common import ProtocolLLMClient
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.runtime.bindings import BoundInstance, bind_processing
 from tests.support.instance_config import PROCESSOR_TOML, declare
@@ -55,7 +55,7 @@ def pooled_test_llm(client: LLMClient, capacity: CapacityGate | None = None) -> 
     if isinstance(client, PooledLLMClient):
         return client
     adapter: PreparedLLMClient
-    if isinstance(client, OpenAIChatCompletionsClient):
+    if isinstance(client, ProtocolLLMClient):
         adapter = client
         prepare = client.prepare_request
     else:
@@ -67,6 +67,23 @@ def pooled_test_llm(client: LLMClient, capacity: CapacityGate | None = None) -> 
     return PooledLLMClient(pool, prepare)
 
 
+def processing_pool(
+    clients: Mapping[str, PooledLLMClient],
+    *instances: tuple[str, LLMInvocation],
+    strategy: Literal["round_robin", "fill_first"] = "round_robin",
+) -> ProcessingPool[InstanceKey]:
+    """Bind named processing instances with independent cursor state per pool."""
+    return ProcessingPool(
+        tuple(
+            ProcessingCandidate(
+                InstanceKey(call.provider, name), call, clients[call.provider], index
+            )
+            for index, (name, call) in enumerate(instances)
+        ),
+        strategy,
+    )
+
+
 def make_llm_stages(
     clients: Mapping[str, LLMClient],
     *,
@@ -74,7 +91,6 @@ def make_llm_stages(
     safety: LLMInvocation,
     content_clean: LLMInvocation,
     focus_summary: LLMInvocation,
-    agent_runners: Mapping[str, AgentTextRunner] | None = None,
     logger: logging.Logger | None = None,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> LLMStages:
@@ -88,27 +104,13 @@ def make_llm_stages(
     scheduler = ProcessingScheduler(
         public_pool=ProcessingPool[InstanceKey](),
         stage_pools={
-            stage: ProcessingPool(
-                (
-                    ProcessingCandidate(
-                        InstanceKey(call.provider, stage), call, pooled[call.provider], 0
-                    ),
-                )
-            )
-            for stage, call in calls.items()
-            if call.provider in pooled  # Search-only fixtures have no processing clients.
+            stage: processing_pool(pooled, (stage, call)) for stage, call in calls.items()
         },
         request_timeout_seconds=1,
         monotonic=monotonic,
         logger=logger,
     )
-    return LLMStages(
-        clients,
-        fetch_scheduler=scheduler,
-        agent_runners=agent_runners,
-        logger=logger,
-        monotonic=monotonic,
-    )
+    return LLMStages(fetch_scheduler=scheduler)
 
 
 def same_model_scheduler(

@@ -6,14 +6,19 @@ import pytest
 
 from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.execution import AgentInvocation, AgentTextRunner, ChatMessage
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.search.execution import SearchExecutor
 from tests.support.agent_search import agent_orchestrator, web_markdown
+
+_INVALID_PROVIDERS = (
+    "Invalid search providers. Entries accept only instance and extra_body. "
+    "Use 'asg status' to choose an instance."
+)
 
 INVOCATIONS = (
     AgentInvocation("a"),
+    AgentInvocation("a", "m1"),
     AgentInvocation("b", "m2"),
     AgentInvocation("c", "m1"),
 )
@@ -22,7 +27,7 @@ INVOCATIONS = (
 def configured(
     directory: Path,
     invocations: tuple[AgentInvocation, ...] = INVOCATIONS,
-) -> tuple[SearchOrchestrator, list[tuple[str, str | None]]]:
+) -> tuple[SearchExecutor, list[tuple[str, str | None]]]:
     calls: list[tuple[str, str | None]] = []
 
     def for_alias(alias: str) -> AgentTextRunner:
@@ -38,9 +43,9 @@ def configured(
 
 
 A_ENTRIES = (
-    SearchEntry(interface="web"),
-    SearchEntry(model="m1", interface="web"),
-    SearchEntry(interface="web"),
+    SearchEntry(instance="web"),
+    SearchEntry(instance="m1"),
+    SearchEntry(instance="web"),
 )
 
 
@@ -49,8 +54,8 @@ A_ENTRIES = (
     [
         (
             {
-                "c": (SearchEntry(interface="web"),),
-                "b": (SearchEntry(interface="web"),),
+                "c": (SearchEntry(),),
+                "b": (SearchEntry(),),
                 "a": A_ENTRIES,
             },
             [("a", None), ("a", "m1"), ("a", None), ("b", "m2"), ("c", "m1")],
@@ -58,12 +63,12 @@ A_ENTRIES = (
         ({"a": A_ENTRIES}, [("a", None), ("a", "m1"), ("a", None)]),
         (
             {
-                "a": (SearchEntry(model="m1", interface="web"),),
-                "c": (SearchEntry(model="m1", interface="web"),),
+                "a": (SearchEntry(instance="m1"),),
+                "c": (SearchEntry(instance="m1"),),
             },
             [("a", "m1"), ("c", "m1")],
         ),
-        ({"a": (SearchEntry(model="m1", interface="web"),)}, [("a", "m1")]),
+        ({"a": (SearchEntry(instance="m1"),)}, [("a", "m1")]),
     ],
 )
 async def test_agent_selection_executes_only_requested_entries(
@@ -81,20 +86,28 @@ async def test_agent_selection_executes_only_requested_entries(
     assert path.name == "search-11111111.jsonl"
     calls.clear()
     await search.search(SearchRequest(question="query"), request_id="22222222")
-    assert calls == [("a", None), ("b", "m2"), ("c", "m1")]
+    assert calls == [("a", None), ("a", "m1"), ("b", "m2"), ("c", "m1")]
 
 
 @pytest.mark.parametrize(
     ("selector", "entry", "message"),
     [
         ("missing", {}, "Search selector has no enabled match"),
-        ("missing", {"model": "absent"}, "Search selector has no enabled match"),
-        ("missing", {"model": "m1"}, "Search selector has no enabled match"),
+        ("missing", {"instance": "absent"}, "Search selector has no enabled match"),
+        ("missing", {"instance": "m1"}, "Search selector has no enabled match"),
         ("A", {}, "Search selector has no enabled match"),
         (" a ", {}, "Search selector has no enabled match"),
         ("llm-only", {}, "Search selector has no enabled match"),
-        ("", {}, "Invalid search providers"),
-        ("a", {"model": " "}, "Invalid search providers"),
+        (
+            "",
+            {},
+            _INVALID_PROVIDERS,
+        ),
+        (
+            "a",
+            {"instance": " "},
+            _INVALID_PROVIDERS,
+        ),
     ],
 )
 async def test_agent_selectors_fail_before_any_generation(
@@ -129,7 +142,7 @@ async def test_agent_direct_input_validation_order_and_empty_config(tmp_path: Pa
         parse_search_request({"question": " ", "providers": {"": [{}]}})
     assert prompt_error.value.code is ErrorCode.BAD_REQUEST
     assert prompt_error.value.message == "Search text must be a nonblank UTF-8 string"
-    with pytest.raises(InputFailure, match="Unknown search request field"):
+    with pytest.raises(InputFailure, match="Invalid search request"):
         parse_search_request({"question": "q", "scope": "bad"})
     with pytest.raises(ExecutionFailure) as missing:
         await search.search(SearchRequest(question="q"), request_id="11111111")
@@ -148,9 +161,7 @@ async def test_concurrent_agent_selectors_do_not_change_configuration(tmp_path: 
             SearchRequest(question="q", providers={"a": A_ENTRIES}), request_id="11111111"
         ),
         search.search(
-            SearchRequest(
-                question="q", providers={"b": (SearchEntry(model="m2", interface="web"),)}
-            ),
+            SearchRequest(question="q", providers={"b": (SearchEntry(instance="m2"),)}),
             request_id="22222222",
         ),
     )
@@ -162,4 +173,4 @@ async def test_concurrent_agent_selectors_do_not_change_configuration(tmp_path: 
     ]
     calls.clear()
     await search.search(SearchRequest(question="q"), request_id="33333333")
-    assert calls == [("a", None), ("b", "m2"), ("c", "m1")]
+    assert calls == [("a", None), ("a", "m1"), ("b", "m2"), ("c", "m1")]

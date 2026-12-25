@@ -10,7 +10,7 @@ from typing import TypeVar
 
 import httpx
 
-from ...config import ResolvedInputLimits
+from ...config.loader import ResolvedInputLimits
 from ...contracts.execution import ChatMessage, LLMInvocation
 from ...credentials.retry import RetryPolicy, retry_async
 from ...errors import ErrorCode, ExecutionFailure, ProtocolFailure

@@ -33,21 +33,33 @@ def normalize_focus(focus: str | None) -> str | None:
     return (focus or "").strip() or None
 
 
-class ContentWorkflow:
+class FetchWorkflow:
     def __init__(
         self,
         *,
         store: URLStore,
+        scheduler: FetchSources,
         stages: LLMStages,
+        fetch_view: Mapping[InstanceKey, "BoundInstance"],
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._store = store
+        self._scheduler = scheduler
+        self._preflight = FetchPreflight(fetch_view)
         self._stages = stages
         self._logger = logger or logging.getLogger(__name__)
         self._monotonic = monotonic
         self._request_singleflight: SingleflightGroup[tuple[NormalizedURL, str | None], str] = (
             SingleflightGroup()
+        )
+
+    async def url_fetch(self, request: URLFetchRequest) -> str:
+        url = normalize_url(request.url)
+        focus = normalize_focus(request.focus)
+        prepared = self._preflight.prepare_fetch_options(request.options, url=url)
+        return await self._run(
+            url, focus, lambda: self._scheduler.fetch_until_accepted(url, prepared=prepared)
         )
 
     async def _run(
@@ -235,28 +247,4 @@ class ContentWorkflow:
             url=target_url_for_log(str(url)),
             reason=reason,
             output_chars=len(text),
-        )
-
-
-class FetchWorkflow(ContentWorkflow):
-    def __init__(
-        self,
-        *,
-        store: URLStore,
-        scheduler: FetchSources,
-        stages: LLMStages,
-        fetch_view: Mapping[InstanceKey, "BoundInstance"],
-        logger: logging.Logger | None = None,
-        monotonic: Callable[[], float] = time.monotonic,
-    ) -> None:
-        super().__init__(store=store, stages=stages, logger=logger, monotonic=monotonic)
-        self._scheduler = scheduler
-        self._preflight = FetchPreflight(fetch_view)
-
-    async def url_fetch(self, request: URLFetchRequest) -> str:
-        url = normalize_url(request.url)
-        focus = normalize_focus(request.focus)
-        prepared = self._preflight.prepare_fetch_options(request.options, url=url)
-        return await self._run(
-            url, focus, lambda: self._scheduler.fetch_until_accepted(url, prepared=prepared)
         )

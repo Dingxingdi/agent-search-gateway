@@ -28,7 +28,6 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
 from tests.scheduler.test_llm import client, execute_text, pool, stage_result
 from tests.scheduler.test_llm_wait import Candidate, running, scheduler, until
 from tests.support.controlled import ManualClock
@@ -131,10 +130,10 @@ async def test_cancelled_candidate_failure_prevents_next_selection(
     calls: list[LLMInvocation] = []
     a, b = client("A", calls), client("B", calls)
     logger, stream = structured_test_logger("tests.llm.pending-failure-cancel")
-    router = FetchLLMScheduler(
-        {"A": a, "B": b},
-        stage_pools={"judge": pool("A")},
-        public_pool=pool("B"),
+    clients = {"A": a, "B": b}
+    router = ProcessingScheduler(
+        stage_pools={"judge": pool(clients, "A")},
+        public_pool=pool(clients, "B"),
         request_timeout_seconds=1,
         logger=logger,
     )
@@ -531,10 +530,9 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
                 strategy="fill_first",
             )
             clients[alias] = PooledLLMClient(credentials, adapters[0].prepare_request)
-        router = FetchLLMScheduler(
-            clients,
-            stage_pools={"judge": pool("A")},
-            public_pool=pool("B"),
+        router = ProcessingScheduler(
+            stage_pools={"judge": pool(clients, "A")},
+            public_pool=pool(clients, "B"),
             request_timeout_seconds=5,
         )
         if boundary == "credential_fallback":

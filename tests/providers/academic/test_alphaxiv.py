@@ -1,9 +1,11 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -12,12 +14,14 @@ from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import AcademicSearchProvider, NativeAdapters
 from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import (
     OptionError,
     PreparedOptions,
     prepare_options,
     resolve_options,
 )
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
 from agent_search_gateway.contracts.results import PaperSearchHit
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import (
@@ -29,18 +33,29 @@ from agent_search_gateway.credentials.rate_limit import (
     initial_rate_budget,
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.errors import ConfigFailure, ProtocolFailure
-from agent_search_gateway.models import SearchEntry
+from agent_search_gateway.errors import (
+    ConfigFailure,
+    ErrorCode,
+    ExecutionFailure,
+    InputFailure,
+    ProtocolFailure,
+)
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
+from agent_search_gateway.observability.context import current_invocation
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.alphaxiv.discover_papers import DiscoverPapers
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.search.execution import PaperBatch, SearchExecutor
+from agent_search_gateway.search.plan import AcademicCall, SearchPlan, prepare_plan
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from tests.support.academic_diagnostics import assert_candidate_counts, event_fields
 from tests.support.alphaxiv import AlphaXivRecorder, ToolCall, read_call, tool_response
 from tests.support.controlled import ManualClock
 from tests.support.endpoint_cases import ENDPOINT_CASES
+from tests.support.native_search import native_view
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "alphaxiv"
 _LOOKUP = json.loads((_FIXTURES / "lookup.json").read_text(encoding="utf-8"))
@@ -49,33 +64,49 @@ _ENDPOINT = "https://alpha.example/mcp"
 
 _TERMS = ("RAG", "open-domain QA")
 _QUERY = "RAG open-domain QA"
+_DISCOVER = "discover_papers"
+_FIND = "lookup_paper"
+_BOTH = (_DISCOVER, _FIND)
+_DEFAULTS: dict[str, dict[str, object]] = {_DISCOVER: {"difficulty": 5}, _FIND: {}}
+_View = dict[InstanceKey, BoundInstance]
 
 
 def test_discovery_keeps_question_equal_to_joined_terms() -> None:
-    provider = PooledAcademicProvider(
-        CredentialPool("academic", "alphaxiv", []),
-        policies={"search": AlphaXivProvider.search_policy},
-        bind_search=AlphaXivProvider.bind_search,
-        extra_body={"search": {"difficulty": 5}},
-    )
-    inputs = SearchInputs(_QUERY, _QUERY, _TERMS)
-    bound = provider.prepare_search(inputs, SearchEntry(extra_body={"difficulty": 3}))
-    assert bound is not None and bound.options is not None
+    view = native_view(CredentialPool("native", "alphaxiv", []), _DEFAULTS)
+    [discovery, lookup_call] = _plan(view, _QUERY, options={"difficulty": 3}).calls
+    assert isinstance(discovery, AcademicCall) and isinstance(lookup_call, AcademicCall)
+    assert discovery.key.instance == _DISCOVER
+    assert lookup_call.key.instance == _FIND
+    bound = discovery.binding
+    assert bound.options is not None
     assert bound.query == _QUERY
     assert bound.options.goal == _QUERY
     assert bound.options.keywords == _TERMS
     assert bound.options.private
     assert bound.options.values == {"difficulty": 3}
 
-    lookup = provider.prepare_search(SearchInputs(_QUERY, None, _TERMS), SearchEntry())
-    assert lookup is not None and lookup.options is not None
+    only_terms = _plan(view)
+    [skipped] = only_terms.skipped
+    assert skipped.key.instance == _DISCOVER
+    [call] = only_terms.calls
+    assert isinstance(call, AcademicCall) and call.key.instance == _FIND
+    lookup = call.binding
+    assert lookup.options is not None
     assert lookup.query == _QUERY
     assert lookup.options.goal is None
-    assert lookup.options.values == {"difficulty": 5}
-    question = SearchInputs(None, "Why?")
-    assert provider.prepare_search(question, SearchEntry()) is None
-    with pytest.raises(OptionError):
-        provider.prepare_search(question, SearchEntry(extra_body={"difficulty": True}))
+    assert lookup.options.values == {}
+    assert view[discovery.key].resolved.defaults == {"difficulty": 5}
+    question = SearchRequest(question="Why?")
+    assert not prepare_plan(question, view).calls
+    with pytest.raises(InputFailure) as exc:
+        prepare_plan(
+            SearchRequest(
+                question="Why?",
+                providers={"alphaxiv": (SearchEntry(_DISCOVER, {"difficulty": True}),)},
+            ),
+            view,
+        )
+    assert exc.value.code == ErrorCode.BAD_REQUEST
 
 
 @pytest.mark.parametrize("effort", [1, 5, 10, 4.5])
@@ -125,7 +156,7 @@ def test_missing_effort_or_reversed_publication_range() -> None:
             {"published_after": "2024-02-29"},
         )
     with pytest.raises(OptionError):
-        AlphaXivProvider.bind_search(SearchInputs(_QUERY, None), None, policy)
+        DiscoverPapers.bind_search(SearchInputs(_QUERY, None), None, policy)
 
 
 @pytest.mark.parametrize(
@@ -175,39 +206,63 @@ def _pooled(
     *capacities: CapacityGate,
     executor: HttpExecutor | None = None,
     gate: RateGate | None = None,
-) -> PooledAcademicProvider:
+    defaults: Mapping[str, dict[str, object]] = _DEFAULTS,
+) -> _View:
     executor = executor or HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
-    members: list[CredentialMember[NativeAdapters]] = [
-        CredentialMember(
-            NativeAdapters(
-                academic=AlphaXivProvider(
-                    executor, api_url=_ENDPOINT, api_key=SecretValue(f"key-{index}")
-                )
-            ),
-            capacity,
-            rate=gate,
+    members = []
+    endpoints = builtin_definitions()["alphaxiv"].endpoints
+    for index, capacity in enumerate(capacities or (CapacityGate(2),)):
+        key = SecretValue(f"key-{index}")
+        adapters = NativeAdapters(
+            {
+                (tool, "academic"): endpoints[tool]
+                .bindings["academic"]
+                .factory(executor, api_url=_ENDPOINT, api_key=key)
+                for tool in defaults
+            }
         )
-        for index, capacity in enumerate(capacities or (CapacityGate(1),))
-    ]
-    return PooledAcademicProvider(
-        CredentialPool("academic", "alphaxiv", members),
-        policies={"search": AlphaXivProvider.search_policy},
-        bind_search=AlphaXivProvider.bind_search,
-        extra_body={"search": {"difficulty": 5}},
+        members.append(CredentialMember(adapters, capacity, rate=gate))
+    pool = CredentialPool("native", "alphaxiv", members, strategy="fill_first")
+    return native_view(pool, defaults)
+
+
+def _plan(
+    view: _View,
+    question: str | None = None,
+    *,
+    terms: tuple[str, ...] = _TERMS,
+    options: dict[str, object] | None = None,
+) -> SearchPlan:
+    entries = (SearchEntry(_DISCOVER, options), SearchEntry(_FIND))
+    return prepare_plan(SearchRequest(terms, question, {"alphaxiv": entries}), view)
+
+
+async def _collect(view: _View, plan: SearchPlan) -> list[PaperSearchHit]:
+    executor = SearchExecutor(
+        search_view=view, store=URLStore(), result_writer=Mock(spec=ResultWriter)
     )
+    batches = await executor._collect_calls(plan.require_calls())
+    hits: list[PaperSearchHit] = []
+    for batch in batches:
+        assert isinstance(batch, PaperBatch)
+        hits.extend(batch.hits)
+    return hits
 
 
 async def _search(
-    provider: PooledAcademicProvider,
+    view: _View,
     question: str | None = None,
     *,
     terms: tuple[str, ...] = _TERMS,
     options: dict[str, object] | None = None,
 ) -> list[PaperSearchHit]:
-    inputs = SearchInputs(" ".join(terms), question, terms)
-    binding = provider.prepare_search(inputs, SearchEntry(extra_body=options))
-    assert binding is not None
-    return await provider.search(binding.query, effective_options=binding.options)
+    return await _collect(view, _plan(view, question, terms=terms, options=options))
+
+
+async def _lookup_without_aggregation(view: _View) -> None:
+    [call] = _plan(view).require_calls()
+    assert isinstance(call, AcademicCall) and call.key.instance == _FIND
+    await call.provider.search(call.binding.query, effective_options=call.binding.options)
 
 
 async def test_lookup_uses_one_expression_and_stable_link_identity(
@@ -275,7 +330,7 @@ async def test_unknown_lookup_layout_is_not_a_success(text: str) -> None:
     recorder = AlphaXivRecorder({"lookup_paper": text})
     async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
         with pytest.raises(ProtocolFailure) as exc:
-            await _search(_pooled(client))
+            await _lookup_without_aggregation(_pooled(client))
     assert exc.value.reason == "invalid_results_envelope"
     assert text not in repr(exc.value.args)
     assert exc.value.__context__ is None and exc.value.__cause__ is None
@@ -309,7 +364,7 @@ async def test_lookup_no_match_requires_the_verified_whole_response() -> None:
         assert await _search(provider) == []
         recorder.replies = {"lookup_paper": text + " Quota exceeded."}
         with pytest.raises(ProtocolFailure):
-            await _search(provider)
+            await _lookup_without_aggregation(provider)
 
 
 @pytest.mark.parametrize("first", ["lookup_paper", "discover_papers"])
@@ -319,7 +374,7 @@ async def test_both_inputs_start_two_tools_and_return_discovery_first(first: str
     started = asyncio.Event()
     completed = asyncio.Event()
     calls: dict[str, ToolCall] = {}
-    capacity = CapacityGate(1)
+    capacity = CapacityGate(2)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         call = read_call(request)
@@ -336,7 +391,7 @@ async def test_both_inputs_start_two_tools_and_return_discovery_first(first: str
         try:
             async with asyncio.timeout(2):
                 await started.wait()
-                assert capacity.in_use == 1
+                assert capacity.in_use == 2
                 release[first].set()
                 await completed.wait()
                 assert not task.done()
@@ -397,9 +452,10 @@ async def test_discovery_preserves_each_term_and_only_explicit_settings(
 
 @pytest.mark.parametrize("discovery", ["hits", "empty", "failure"])
 @pytest.mark.parametrize("lookup", ["hits", "empty", "failure"])
-async def test_settled_branches_replay_only_on_complete_failure(
+async def test_only_failed_tools_replay_on_spare_credential(
     discovery: str, lookup: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.DEBUG)
     # All-rejected discovery is a valid empty collection. An unverified notice is not.
     discover_reply = {
         "hits": _DISCOVERY["success"],
@@ -412,14 +468,14 @@ async def test_settled_branches_replay_only_on_complete_failure(
         "failure": "Unknown format",
     }[lookup]
     recorder = AlphaXivRecorder({"discover_papers": discover_reply, "lookup_paper": lookup_reply})
-    primary, spare = CapacityGate(1), CapacityGate(1)
+    primary, spare = CapacityGate(2), CapacityGate(2)
     failed = discovery == lookup == "failure"
     async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
         provider = _pooled(client, primary, spare)
         if failed:
-            with pytest.raises(ProtocolFailure) as exc:
+            with pytest.raises(ExecutionFailure) as exc:
                 await _search(provider, "Why?")
-            assert exc.value.reason == "invalid_results_envelope"
+            assert exc.value.code == ErrorCode.ALL_PROVIDERS_FAILED
             assert exc.value.__context__ is None and exc.value.__cause__ is None
         else:
             hits = await _search(provider, "Why?")
@@ -429,26 +485,33 @@ async def test_settled_branches_replay_only_on_complete_failure(
                 if outcome == "hits"
             ]
     assert primary.in_use == spare.in_use == 0
-    assert primary.max_observed_in_use == 1
-    assert spare.max_observed_in_use == int(failed)
-    partial = event_fields(caplog.records, "provider_partial_failure")
-    if "failure" in (discovery, lookup) and not failed:
-        [fields] = partial
-        assert fields["branch"] == ("discover_papers" if discovery == "failure" else "lookup_paper")
-        assert fields["reason"] == "invalid_results_envelope"
-    else:
-        assert not partial
-    assert set(recorder.by_tool) == {"lookup_paper", "discover_papers"}
-    for calls in recorder.by_tool.values():
+    assert primary.max_observed_in_use == 2
+    outcomes = {_DISCOVER: discovery, _FIND: lookup}
+    failed_tools = {name for name, outcome in outcomes.items() if outcome == "failure"}
+    assert spare.max_observed_in_use == len(failed_tools)
+    failures = event_fields(caplog.records, "provider_failed")
+    assert len(failures) == len(failed_tools)
+    assert {item["endpoint"] for item in failures} == failed_tools
+    for item in failures:
+        assert item["reason"] == "invalid_results_envelope"
+        assert item["error_type"] == "ProtocolFailure"
+    completed = event_fields(caplog.records, "provider_completed")
+    assert len(completed) == 2 - len(failed_tools)
+    assert {item["endpoint"]: item["results"] for item in completed} == {
+        name: int(outcome == "hits") for name, outcome in outcomes.items() if outcome != "failure"
+    }
+    assert not event_fields(caplog.records, "provider_partial_failure")
+    assert set(recorder.by_tool) == set(_BOTH)
+    for tool, calls in recorder.by_tool.items():
         assert [call.request.headers["Authorization"] for call in calls] == (
-            ["Bearer key-0", "Bearer key-1"] if failed else ["Bearer key-0"]
+            ["Bearer key-0", "Bearer key-1"] if tool in failed_tools else ["Bearer key-0"]
         )
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_parallel_permits_hold_one_slot_until_both_tools_settle(cancel: bool) -> None:
+async def test_parallel_tools_release_their_own_capacity_slots(cancel: bool) -> None:
     clock = ManualClock()
-    capacity = CapacityGate(1)
+    capacity = CapacityGate(2)
     waiting = asyncio.Event()
     lookup = asyncio.Event()
     release = asyncio.Event()
@@ -463,7 +526,9 @@ async def test_parallel_permits_hold_one_slot_until_both_tools_settle(cancel: bo
         name = read_call(request).name
         sends.append((name, clock.now))
         if name == "lookup_paper":
-            lookup.set()
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: lookup.set())
             return tool_response(request, _LOOKUP["success"])
         try:
             await release.wait()
@@ -478,19 +543,24 @@ async def test_parallel_permits_hold_one_slot_until_both_tools_settle(cancel: bo
         executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv", rate_gate=gate
         )
-        provider = _pooled(client, capacity, executor=executor, gate=gate)
+        # Both slots are reserved before the HTTP gate can grant the second permit.
+        provider = _pooled(client, capacity, executor=executor)
         task = asyncio.create_task(_search(provider, "Why?"))
         try:
             async with asyncio.timeout(2):
                 await waiting.wait()
                 assert sends == [("discover_papers", 0)]
+                assert capacity.in_use == 2
+                discovery = provider[InstanceKey("alphaxiv", _DISCOVER)].target
+                assert isinstance(discovery, PooledAcademicProvider)
+                assert await discovery._pool.try_reserve(set()) is None
                 await clock.advance_to(1)
                 await lookup.wait()
                 await clock.advance_to(2)
                 assert sends == [("discover_papers", 0), ("lookup_paper", 1)]
                 assert gate.next_available_in_seconds() == 0
                 assert capacity.in_use == 1
-                assert await provider._pool.try_reserve(set()) is None
+                assert capacity.max_observed_in_use == 2
                 if cancel:
                     task.cancel()
                     with pytest.raises(asyncio.CancelledError):
@@ -517,8 +587,9 @@ async def test_only_retrying_branch_consumes_a_third_permit(
         monotonic=clock.monotonic,
         sleep=clock.sleep,
     )
-    capacity = CapacityGate(1)
+    capacity = CapacityGate(2)
     delayed = asyncio.Event()
+    lookup_done = asyncio.Event()
     started = asyncio.Event()
     calls: list[ToolCall] = []
 
@@ -532,6 +603,9 @@ async def test_only_retrying_branch_consumes_a_third_permit(
         if len(calls) == 2:
             started.set()
         if call.name == "lookup_paper":
+            current = asyncio.current_task()
+            assert current is not None
+            current.add_done_callback(lambda _: lookup_done.set())
             return tool_response(request, _LOOKUP["success"])
         if not delayed.is_set():
             # Both branches have sent before discovery receives the cooldown.
@@ -553,11 +627,13 @@ async def test_only_retrying_branch_consumes_a_third_permit(
             task = asyncio.create_task(_search(provider, "Why?"))
             await started.wait()
             await delayed.wait()
+            await lookup_done.wait()
+            assert capacity.max_observed_in_use == 2
             assert capacity.in_use == 1
             assert list(clock.sleepers.values()) == [5]
             await clock.advance_to(5)
             hits = await task
-        assert len(event_fields(caplog.records, "credential_selected")) == 1
+        assert len(event_fields(caplog.records, "credential_selected")) == 2
         assert capacity.in_use == 0 and gate.next_available_in_seconds() == 55
         assert [hit.title for hit in hits] == ["Example discovery", "Example lookup"]
         assert len(calls) == 3
@@ -585,17 +661,13 @@ async def test_complete_failure_advances_both_branches_to_next_credential(status
         follow_redirects=True,
     ) as client:
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="alphaxiv")
-        provider = _pooled(client, CapacityGate(1), CapacityGate(1), executor=executor)
+        provider = _pooled(client, CapacityGate(2), CapacityGate(2), executor=executor)
         assert len(await _search(provider, "Why?", options={"difficulty": 8})) == 2
     assert len(calls) == 4 and all(str(call.request.url) == _ENDPOINT for call in calls)
-    assert [call.request.headers["Authorization"] for call in calls] == [
-        "Bearer key-0",
-        "Bearer key-0",
-        "Bearer key-1",
-        "Bearer key-1",
-    ]
     for tool in ("discover_papers", "lookup_paper"):
         first, second = [call for call in calls if call.name == tool]
+        assert first.request.headers["Authorization"] == "Bearer key-0"
+        assert second.request.headers["Authorization"] == "Bearer key-1"
         assert first.id != second.id
         assert first.arguments == second.arguments
         if tool == "discover_papers":
@@ -612,7 +684,7 @@ async def test_repeated_cancellation_waits_for_stream_and_other_branch(phase: st
     release = asyncio.Event()
     closed = asyncio.Event()
     sends: list[ToolCall] = []
-    primary, spare = CapacityGate(1), CapacityGate(1)
+    primary, spare = CapacityGate(2), CapacityGate(2)
 
     async def wait(delay: float) -> None:
         waiting.set()
@@ -659,7 +731,8 @@ async def test_repeated_cancellation_waits_for_stream_and_other_branch(phase: st
             monotonic=clock.monotonic,
             sleep=wait,
         )
-        provider = _pooled(client, primary, spare, executor=executor, gate=gate)
+        # Exercise permit waiting after both reservations, independently of pool selection.
+        provider = _pooled(client, primary, spare, executor=executor)
         async with asyncio.timeout(2):
             task = asyncio.create_task(_search(provider, "Why?"))
             try:
@@ -669,7 +742,8 @@ async def test_repeated_cancellation_waits_for_stream_and_other_branch(phase: st
                 await cleaning.wait()
                 task.cancel()
                 await asyncio.sleep(0)
-                assert not task.done() and not cleaned.is_set() and primary.in_use == 1
+                assert not task.done() and not cleaned.is_set()
+                assert primary.max_observed_in_use == 2 and primary.in_use == 1
             finally:
                 release.set()
             with pytest.raises(asyncio.CancelledError):
@@ -685,7 +759,7 @@ async def test_missing_effort_or_missing_discovery_terms_never_dispatch() -> Non
     recorder = AlphaXivRecorder()
     async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
-        adapter = AlphaXivProvider(executor, api_url=_ENDPOINT, api_key=SecretValue("key"))
+        adapter = DiscoverPapers(executor, api_url=_ENDPOINT, api_key=SecretValue("key"))
         for options in (
             None,
             PreparedOptions({}, True),
@@ -696,7 +770,9 @@ async def test_missing_effort_or_missing_discovery_terms_never_dispatch() -> Non
     assert not recorder.calls
 
 
-async def test_only_first_tool_spends_remaining_selection_budget() -> None:
+async def test_each_tool_spends_its_own_remaining_selection_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     clock = ManualClock()
     both_waiting = asyncio.Event()
 
@@ -711,6 +787,21 @@ async def test_only_first_tool_spends_remaining_selection_budget() -> None:
     # Another invocation wins the permit after selection. One second remains on this member.
     await gate.permit(timeout_seconds=0)
     budget = SelectionBudget(1, 4)
+    lookup_budget = SelectionBudget(5)
+
+    @contextmanager
+    def selected(_gate: RateGate | None, _budget: SelectionBudget) -> Iterator[None]:
+        # Model a permit race after selection with different waits already charged to each call.
+        invocation = current_invocation()
+        assert invocation is not None
+        remaining = budget if invocation.endpoint == _DISCOVER else lookup_budget
+        with initial_rate_budget(gate, remaining):
+            try:
+                yield
+            finally:
+                assert consume_initial_rate_budget(gate) is None
+
+    monkeypatch.setattr("agent_search_gateway.credentials.pool.initial_rate_budget", selected)
     recorder = AlphaXivRecorder()
     async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
         executor = HttpExecutor(
@@ -720,16 +811,8 @@ async def test_only_first_tool_spends_remaining_selection_budget() -> None:
             rate_gate=gate,
             monotonic=clock.monotonic,
         )
-        provider = AlphaXivProvider(executor, api_url=_ENDPOINT, api_key=SecretValue("key"))
-        options = PreparedOptions({"difficulty": 3}, True, goal="Why?", keywords=_TERMS)
-
-        async def invoke() -> list[PaperSearchHit]:
-            with initial_rate_budget(gate, budget):
-                hits = await provider.search(_QUERY, effective_options=options)
-                assert consume_initial_rate_budget(gate) is None
-                return hits
-
-        task = asyncio.create_task(invoke())
+        view = _pooled(client, executor=executor)
+        task = asyncio.create_task(_search(view, "Why?", options={"difficulty": 3}))
         try:
             async with asyncio.timeout(2):
                 await both_waiting.wait()
@@ -742,12 +825,14 @@ async def test_only_first_tool_spends_remaining_selection_budget() -> None:
             await asyncio.gather(task, return_exceptions=True)
     assert [call.name for call in recorder.calls] == ["lookup_paper"]
     assert budget == SelectionBudget(0, 5)
+    assert lookup_budget == SelectionBudget(3, 2)
     assert not clock.sleepers
 
 
 async def test_second_tool_gets_its_own_attempt_timeout(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.DEBUG)
     clock = ManualClock()
 
     async def advance(delay: float) -> None:
@@ -768,12 +853,15 @@ async def test_second_tool_gets_its_own_attempt_timeout(
             monotonic=clock.monotonic,
             sleep=advance,
         )
-        provider = _pooled(client, executor=executor, gate=gate)
+        provider = _pooled(client, executor=executor)
         assert len(await _search(provider, "Why?")) == 1
         assert clock.now == 3 and len(recorder.calls) == 1
-        [partial] = event_fields(caplog.records, "provider_partial_failure")
+        [partial] = event_fields(caplog.records, "provider_failed")
+        assert partial["endpoint"] == _FIND
         assert partial["reason"] == "rate_limit_wait_timeout"
-        assert partial["category"] == "timeout"
+        [timeout] = event_fields(caplog.records, "rate_limit_wait_timeout")
+        assert timeout["endpoint"] == _FIND and timeout["reason"] == "rate_limit_wait_timeout"
+        assert timeout["elapsed_ms"] == 3000
         await clock.advance_to(20)
         assert len(await _search(provider)) == 1
 
@@ -835,7 +923,7 @@ async def test_cancel_at_decode_boundary_also_cancels_sibling() -> None:
     started = asyncio.Event()
     cleaned = asyncio.Event()
     sends: list[ToolCall] = []
-    primary, spare = CapacityGate(1), CapacityGate(1)
+    primary, spare = CapacityGate(2), CapacityGate(2)
 
     class CancelOnClose(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -876,20 +964,36 @@ async def test_cancel_at_decode_boundary_also_cancels_sibling() -> None:
             assert len(await _search(provider)) == 1
 
 
-async def test_combined_failure_uses_sanitized_discovery_diagnostics() -> None:
+async def test_combined_failure_uses_sanitized_discovery_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+
     async def handler(request: httpx.Request) -> httpx.Response:
         if read_call(request).name == "discover_papers":
             return httpx.Response(401, text="private credential error")
         return tool_response(request, "private invalid layout")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(ProtocolFailure) as exc:
+        with pytest.raises(ExecutionFailure) as exc:
             await _search(_pooled(client), "private query")
     error = exc.value
-    assert error.diagnostics["category"] == "http_status"
-    assert error.diagnostics["http_status"] == 401
+    assert error.code == ErrorCode.ALL_PROVIDERS_FAILED
+    assert error.diagnostics == {}
+    failures = event_fields(caplog.records, "provider_failed")
+    assert len(failures) == 2
+    by_endpoint = {item["endpoint"]: item for item in failures}
+    [discovery] = [
+        row
+        for row in event_fields(caplog.records, "provider_response_diagnostic")
+        if row["endpoint"] == _DISCOVER
+    ]
+    assert discovery["category"] == "http_status"
+    assert discovery["http_status"] == 401
+    assert by_endpoint[_DISCOVER]["http_status"] == 401
+    assert by_endpoint[_FIND]["reason"] == "invalid_results_envelope"
     assert error.__cause__ is None and error.__context__ is None
-    assert "private" not in repr((error.args, error.diagnostics, error.reason))
+    assert "private" not in repr((error.args, error.diagnostics, error.reason, failures))
 
 
 async def test_lookup_with_both_inputs_calls_only_lookup_paper() -> None:
@@ -953,9 +1057,6 @@ async def _native_search(
     return await adapter.search(bound.query, effective_options=bound.options)
 
 
-_DISCOVER = "discover_papers"
-_FIND = "lookup_paper"
-_BOTH = (_DISCOVER, _FIND)
 _DUAL = SearchInputs(_QUERY, "  Question?  ", _TERMS)
 
 
@@ -974,12 +1075,23 @@ async def test_native_tool_calls(
     enabled: tuple[str, ...], selected: str | None, inputs: SearchInputs, expected: list[str]
 ) -> None:
     recorder = AlphaXivRecorder()
-    hits = []
+    defaults: dict[str, dict[str, object]] = {
+        tool: {"difficulty": 4.5} if tool == _DISCOVER else {} for tool in enabled
+    }
     async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
-        for tool in enabled:
-            if selected is None or tool == selected:
-                hits.extend(await _native_search(client, tool, inputs))
-    assert recorder.tool_names == expected
+        view = _pooled(client, defaults=defaults)
+        providers = {"alphaxiv": (SearchEntry(selected),)} if selected is not None else None
+        request = SearchRequest(inputs.keywords, inputs.question, providers)
+        plan = prepare_plan(request, view)
+        assert [call.key.instance for call in plan.calls] == expected
+        if not expected:
+            with pytest.raises(ExecutionFailure) as exc:
+                await _collect(view, plan)
+            assert exc.value.code == ErrorCode.NO_SEARCH_PROVIDERS
+            assert recorder.calls == []
+            return
+        hits = await _collect(view, plan)
+    assert sorted(recorder.tool_names) == sorted(expected)
     titles = {_DISCOVER: "Example discovery", _FIND: "Example lookup"}
     assert [hit.title for hit in hits] == [titles[name] for name in expected]
     for call in recorder.calls:

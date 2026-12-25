@@ -68,12 +68,12 @@ def download(monkeypatch: pytest.MonkeyPatch) -> Mock:
 @pytest.mark.parametrize(
     ("version", "tag"),
     [
-        ("7.1.0", "v7.1.0"),
+        ("11.2.0", "v11.2.0"),
         ("0.10.2rc0", "v0.10.2-rc.0"),
         ("12.0.0a14", "v12.0.0-pre.14"),
     ],
 )
-def test_installs_matching_official_template(
+def test_installs_matching_candidate_template(
     destination: Path, cli: Mock, download: Mock, version: str, tag: str
 ) -> None:
     cli.return_value = f"agent-search-gateway {version}\n"
@@ -87,6 +87,59 @@ def test_installs_matching_official_template(
     assert list(destination.parent.iterdir()) == [destination]
     assert destination.read_bytes() == _TEMPLATE
     assert_fresh_template(destination)
+
+
+def test_installer_rejects_version_matched_pre_instance_template(
+    destination: Path, cli: Mock, download: Mock
+) -> None:
+    # Keep the old interface tables independent of the checkout's candidate template.
+    legacy = b"""
+[providers.tavily]
+web.enabled = true
+fetch.enabled = true
+
+[[providers.tavily.credentials]]
+api_url = "https://tavily.example.org"
+
+[providers.openai_main]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+
+[[providers.openai_main.credentials]]
+api_url = "https://openai.example.org"
+
+[providers.openai_main.web]
+enabled = true
+model = "gpt-4o-mini"
+
+[[fetch_llm.providers]]
+provider = "openai_main"
+model = "gpt-4o-mini"
+
+[retry]
+max_attempts = 3
+base_delay_seconds = 0.25
+max_delay_seconds = 2.0
+request_timeout_seconds = 180.0
+"""
+    cli.return_value = "agent-search-gateway 11.2.0\n"
+    download.side_effect = [_project("11.2.0"), _Response(legacy, length=len(legacy))]
+    with pytest.raises(ValueError, match="Obsolete provider interface"):
+        _run()
+    assert [call.args[0] for call in download.call_args_list] == [
+        f"{_RAW}/v11.2.0/pyproject.toml",
+        f"{_RAW}/v11.2.0/config.example.toml",
+    ]
+    assert not destination.parent.exists() or not list(destination.parent.iterdir())
+
+
+def test_installer_rejects_legacy_provider_roots(destination: Path, download: Mock) -> None:
+    download.side_effect = [_project("7.1.0"), _Response(b"[web_providers.tavily]")]
+    with pytest.raises(ValueError, match="Obsolete provider settings"):
+        _run()
+    assert download.call_count == 2
+    assert not destination.parent.exists() or not list(destination.parent.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -148,6 +201,65 @@ def test_rejects_wrong_package_before_template_download(
 
 
 @pytest.mark.parametrize(
+    ("source", "replacement"),
+    [
+        (b"[[providers.tavily.search]]", b"[[other.search]]"),
+        (
+            b"[[providers.tavily.search]]\nenabled = true",
+            b"[[providers.tavily.search]]\nenabled = false",
+        ),
+        (b"[[providers.tavily.search]]", b'[[providers.tavily.search]]\ninterface = "fetch"'),
+        (b"[[providers.tavily.credentials]]", b"[[other.credentials]]"),
+        (b"[[providers.openai_main.credentials]]", b"[[other.credentials]]"),
+        (b'interface = "web"\nenabled = true\nmodel', b'interface = "web"\nenabled = false\nmodel'),
+        (b'interface = "processing"\nenabled = true', b'interface = "processing"\nenabled = false'),
+        (
+            b'interface = "processing"\nenabled = true\nmodel = "gpt-4o-mini"',
+            b'interface = "processing"\nenabled = true',
+        ),
+        (b'interface = "processing"', b'interface = "processing"\nname = "different"'),
+        (b'interface = "processing"', b'interface = "processing"\nname = "web"'),
+        (b'instance = "processing"', b'instance = "web"'),
+        (b'instance = "processing"', b'instance = "missing"'),
+        (b'instance = "processing"', b'model = "gpt-4o-mini"'),
+        (b'instance = "processing"', b'instance = "processing"\nextra_body = {}'),
+        (b'instance = "processing"', b'instance = "processing"\nmodel = "gpt-4o-mini"'),
+        (b'provider = "openai_main"\ninstance', b'provider = "other"\ninstance'),
+        (b"[fetch_llm]", b'[fetch_llm]\nmodel = "legacy"'),
+        (b"[providers.openai_main]", b'[providers.openai_main]\nmodel = "legacy"'),
+        (b"max_attempts = 3", b"max_attempts = 0"),
+        (b"base_delay_seconds = 0.25", b"base_delay_seconds = nan"),
+    ],
+)
+def test_installer_validates_instance_template(
+    destination: Path,
+    download: Mock,
+    source: bytes,
+    replacement: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    temporary = Mock(wraps=tempfile.NamedTemporaryFile)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", temporary)
+    assert source in _TEMPLATE
+    download.side_effect = [_project(), _Response(_TEMPLATE.replace(source, replacement, 1))]
+    with pytest.raises(ValueError):
+        _run()
+    assert download.call_count == 2
+    temporary.assert_not_called()
+    assert not destination.parent.exists() or not list(destination.parent.iterdir())
+
+
+def test_installer_resolves_explicit_processing_name(destination: Path, download: Mock) -> None:
+    candidate = _TEMPLATE.replace(
+        b'interface = "processing"', b'interface = "processing"\nname = "clean"', 1
+    ).replace(b'instance = "processing"', b'instance = "clean"', 1)
+    assert b'name = "clean"' in candidate and b'instance = "clean"' in candidate
+    download.side_effect = [_project(), _Response(candidate)]
+    _run()
+    assert destination.read_bytes() == candidate
+
+
+@pytest.mark.parametrize(
     "failure",
     [
         OSError("network unavailable"),
@@ -162,13 +274,16 @@ def test_rejects_wrong_package_before_template_download(
             chunked=False,
         ),
         _Response(_TEMPLATE.replace(b"[[fetch_llm.providers]]", b"[[other.providers]]")),
-        _Response(_TEMPLATE.replace(b"[providers.openai_main.web]", b"[other]")),
         _Response(_TEMPLATE.replace(b'type = "llm"', b"", 1)),
-        _Response(_TEMPLATE.replace(b"enabled = true\nmodel", b"enabled = false\nmodel", 1)),
-        _Response(_TEMPLATE.replace(b"[providers.tavily]", b"[other.tavily]")),
+        _Response(_TEMPLATE.replace(b"providers.tavily", b"providers.missing_tavily")),
         _Response(_TEMPLATE.replace(b'model = "gpt-4o-mini"', b'model = " "', 1)),
         _Response(_TEMPLATE.replace(b'model = "gpt-4o-mini"', b"model = 1", 1)),
         _Response(_TEMPLATE.replace(b'model = "gpt-4o-mini"', b"", 1)),
+        _Response(_TEMPLATE + b"\n[providers.tavily.web]\nenabled = true\n"),
+        _Response(
+            _TEMPLATE
+            + b"\n[[fetch_llm.judge.providers]]\nprovider = 'openai_main'\ninstance = 'web'\n"
+        ),
         _Response(_TEMPLATE + b"\n[[search_llm.providers]]\n"),
         _Response(_TEMPLATE + b"\n[[search_agent.providers]]\n"),
         _Response(_TEMPLATE.replace(b"[providers.", b"[other_providers.")),
@@ -180,6 +295,7 @@ def test_rejects_wrong_package_before_template_download(
                 "oa_resolvers",
                 "llm_providers",
                 "agent_providers",
+                "global_default_llm",
             )
         ),
         _Response(_TEMPLATE.replace(b"max_attempts = 3", b"max_attempts = []")),

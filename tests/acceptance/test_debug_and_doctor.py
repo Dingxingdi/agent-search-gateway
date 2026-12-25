@@ -15,26 +15,26 @@ from urllib.parse import quote
 import httpx
 import pytest
 
-from agent_search_gateway.cli import build_parser, run_command
-from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.cli.commands import run_command
+from agent_search_gateway.cli.parser import build_parser
+from agent_search_gateway.contracts.requests import SearchRequest
 from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.observability import (
     DebugLoggingSession,
     SecretValue,
     configure_debug_logging,
     log_event,
 )
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
+from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from tests.doctor._support import environment_name, write_valid_config
+from tests.doctor._support import environment_name, write_instance_config
 from tests.support.acceptance import (
     DEBUG_CREDENTIAL_SENTINEL,
     DEBUG_MODEL_RESPONSE_SENTINEL,
@@ -44,9 +44,9 @@ from tests.support.acceptance import (
     DebugAcceptanceRuntime,
     build_debug_acceptance_runtime,
 )
-from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
-from tests.support.llm_stages import make_llm_stages
+from tests.support.fakes import FakeKeywordSearchProvider
 from tests.support.logging import without_debug_body_previews
+from tests.support.search_view import search_view, web_instance
 
 
 async def _start_acceptance_daemon(
@@ -303,10 +303,10 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
     from agent_search_gateway.runtime import Runtime
 
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[[providers.open_websearch.search]]\nenabled = true\n"
             "[[providers.open_websearch.credentials]]\n"
         )
 
@@ -314,7 +314,7 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
         pytest.fail("doctor unexpectedly built the runtime, ran a search, or spawned a process")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(SearchOrchestrator, "search", forbidden)
+    monkeypatch.setattr(SearchExecutor, "search", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden)
     monkeypatch.setattr(Popen, "__init__", forbidden)
@@ -359,7 +359,7 @@ async def test_doctor_cli_acceptance_is_local_aggregating_and_side_effect_free(
     tmp_path: Path,
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path / "doctor-home")
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     parser = build_parser()
     env = {environment_name(): "opaque-runtime-value-7391"}
     config_before = paths.config_file.read_text(encoding="utf-8")
@@ -472,7 +472,7 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
     from agent_search_gateway.runtime import Runtime
 
     paths = diagnostic_paths
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     config_bytes = paths.config_file.read_bytes()
     credential = "diagnostic-environment-sentinel"
     parser = build_parser()
@@ -542,7 +542,8 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         assert doctor_stderr.getvalue() == ""
         assert doctor_stdout.getvalue().splitlines() == [
             "[ok] configuration valid",
-            "[info] providers.primary: interfaces=fetch_llm, credential_strategy=round_robin",
+            "[info] providers.primary.instances[0]: interface=processing",
+            "[info] providers.primary: credential_strategy=round_robin",
             "[ok] providers.primary.credentials[0]: configuration valid",
             "[info] providers.primary.credentials[0]: max_concurrency=unlimited, "
             "rate_limits=none, min_interval_seconds=none",
@@ -622,15 +623,17 @@ async def test_status_is_independent_of_invalid_configuration(
     config_kind: str,
     failure_prefix: str,
 ) -> None:
-    from agent_search_gateway import cli, config, doctor
+    from agent_search_gateway import config
+    from agent_search_gateway.cli import commands as cli
     from agent_search_gateway.daemon import server as daemon
+    from agent_search_gateway.doctor import checks as doctor
     from agent_search_gateway.runtime import Runtime
 
     paths = diagnostic_paths
     if config_kind == "malformed":
         paths.config_file.write_text("invalid = [", encoding="utf-8")
     elif config_kind != "missing":
-        write_valid_config(paths.config_file)
+        write_instance_config(paths.config_file)
         if config_kind == "semantic":
             paths.config_file.write_text(
                 paths.config_file.read_text(encoding="utf-8").replace(
@@ -720,7 +723,7 @@ async def test_status_is_independent_of_invalid_configuration(
             status_guard.setattr(doctor, "run_doctor", forbidden)
             status_guard.setattr(doctor, "probe_directory_writable", forbidden)
             status_guard.setattr(doctor, "_probe_open_websearch_health", forbidden)
-            status_guard.setattr(cli, "_request_from_args", forbidden)
+            status_guard.setattr(cli, "request_from_args", forbidden)
             status_code = await run_command(
                 status_args,
                 paths,
@@ -765,10 +768,10 @@ async def test_status_is_independent_of_open_websearch_health_failure(
     from agent_search_gateway.runtime import Runtime
 
     paths = diagnostic_paths
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a", encoding="utf-8") as target:
         target.write(
-            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[[providers.open_websearch.search]]\nenabled = true\n"
             "[[providers.open_websearch.credentials]]\n"
             'api_url = "http://127.0.0.1:3210?query=HEALTH_URL_SENTINEL#fragment"\n'
         )
@@ -983,19 +986,9 @@ async def test_concurrent_workflows_isolate_terminal_counts_and_private_rotated_
             )
             for name in ("good", "bad")
         ]
-        invocation = LLMInvocation("judge", "model")
-        stages = make_llm_stages(
-            {"judge": FakeLLMClient("judge")},
-            judge=invocation,
-            safety=invocation,
-            content_clean=invocation,
-            focus_summary=invocation,
-        )
         runtime = build_debug_acceptance_runtime(paths)
-        runtime.search_orchestrator = SearchOrchestrator(
-            keyword_providers=providers,
-            llm_invocations=(),
-            stages=stages,
+        runtime.search_orchestrator = SearchExecutor(
+            search_view=search_view(*(web_instance(provider) for provider in providers)),
             store=URLStore(),
             result_writer=ResultWriter(paths.results_dir),
         )
@@ -1138,18 +1131,8 @@ async def test_preview_fault_preserves_keyword_workflow_result_and_error_code(
                 secret=SecretValue("offline"),
                 http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 1), provider_name="tavily"),
             )
-            invocation = LLMInvocation("chat", "model")
-            stages = make_llm_stages(
-                {"chat": FakeLLMClient("chat")},
-                judge=invocation,
-                safety=invocation,
-                content_clean=invocation,
-                focus_summary=invocation,
-            )
-            search = SearchOrchestrator(
-                keyword_providers=[provider],
-                llm_invocations=(),
-                stages=stages,
+            search = SearchExecutor(
+                search_view=search_view(web_instance(provider)),
                 store=URLStore(),
                 result_writer=ResultWriter(paths.results_dir),
             )
@@ -1176,14 +1159,6 @@ async def test_keyword_redirect_body_rejection_logs_omit_signed_target_query(
 ) -> None:
     target = "https://example.org/article?signature=[REDACTED_SECRET]&token=[REDACTED_SECRET]"
     wrapper = "https://www.google.com/goto?url=" + quote(target, safe="")
-    invocation = LLMInvocation("judge", "model", {})
-    stages = make_llm_stages(
-        {"judge": FakeLLMClient("judge", json_result={"ok": False})},
-        judge=invocation,
-        safety=invocation,
-        content_clean=invocation,
-        focus_summary=invocation,
-    )
     store = URLStore()
     provider = FakeKeywordSearchProvider(
         "web",
@@ -1199,10 +1174,8 @@ async def test_keyword_redirect_body_rejection_logs_omit_signed_target_query(
     log_file = tmp_path / "debug.log"
     session = configure_debug_logging(log_file, stderr=StringIO())
     try:
-        search = SearchOrchestrator(
-            keyword_providers=[provider],
-            llm_invocations=(),
-            stages=stages,
+        search = SearchExecutor(
+            search_view=search_view(web_instance(provider)),
             store=store,
             result_writer=ResultWriter(tmp_path / "results"),
         )
@@ -1255,17 +1228,10 @@ async def test_private_search_failures_across_cli_and_daemon(
 
     providers = {
         "main": [
-            {"interface": "web", "model": "private-model"},
-            {
-                "interface": "web",
-                "model": "configured-default",
-                "extra_body": {"private-feature": ["private-value"]},
-            },
+            {"instance": "private", "extra_body": {"private-flag": "private-setting"}},
+            {"instance": "web", "extra_body": {"private-feature": ["private-value"]}},
         ],
-        "antigravity": [
-            {"interface": "web", "model": "assistant"},
-            {"interface": "web", "model": "private-agent"},
-        ],
+        "antigravity": [{"instance": "web"}, {"instance": "private"}],
     }
     with TemporaryDirectory(dir="/tmp") as directory, gateway_events() as events:
         home = Path(directory)
@@ -1277,7 +1243,8 @@ async def test_private_search_failures_across_cli_and_daemon(
             with open({str(argv)!r}, "a") as output:
                 print(json.dumps(sys.argv[1:]), file=output)
             print("private-stderr", sys.argv, file=sys.stderr)
-            print("private-malformed", sys.argv)
+            echo = json.dumps(sys.argv) if sys.argv[-1] == "private-agent" else repr(sys.argv)
+            print("private-malformed", echo)
             if sys.argv[-1] == "private-agent":
                 sys.exit(7)
             """,
@@ -1289,6 +1256,8 @@ async def test_private_search_failures_across_cli_and_daemon(
                 for raw in (
                     '{"private-broken":',
                     '{"private-selector":[{}]}',
+                    '{"main":[{"model":"private-legacy-model"}]}',
+                    '{"antigravity":[{"instance":"private-unknown"}]}',
                     json.dumps(providers),
                 ):
                     args = ["search", "--question", "private-question", "--providers", raw]
@@ -1310,25 +1279,27 @@ async def test_private_search_failures_across_cli_and_daemon(
             assert first == retry
             if model == "configured-default":
                 assert first["private-feature"] == ["private-value"]
+                assert "private-flag" not in first
             else:
+                assert first["private-flag"] == "private-setting"
                 assert "private-feature" not in first
         launches = [json.loads(line) for line in argv.read_text().splitlines()]
         assert sorted(args[-1] for args in launches) == ["assistant", "private-agent"]
         assert all(args[-2] == "--model" and "private-question" in args[1] for args in launches)
 
-        logs = stream.getvalue() + caplog.text + repr(events)
+        logs = stream.getvalue() + caplog.text
         if debug:
             logs += paths.debug_log_file.read_text()
             terminal = [(rid, f) for rid, name, f in events if name == "search_call_finished"]
             assert len(terminal) == 4
             assert len({rid for rid, _ in terminal}) == 1 and terminal[0][0] is not None
             assert {
-                (f["interface"], f["provider"], f["ordinal"], f["outcome"]) for _, f in terminal
+                (f["instance"], f["provider"], f["ordinal"], f["outcome"]) for _, f in terminal
             } == {
-                ("web", "main", 0, "failure"),
+                ("private", "main", 0, "failure"),
                 ("web", "main", 1, "failure"),
                 ("web", "antigravity", 0, "failure"),
-                ("web", "antigravity", 1, "failure"),
+                ("private", "antigravity", 1, "failure"),
             }
             processes = [f for _, name, f in events if name == "agent_process_diagnostic"]
             assert sorted(f["exit_code"] for f in processes) == [0, 7]
@@ -1336,11 +1307,40 @@ async def test_private_search_failures_across_cli_and_daemon(
             assert all(f["stdout_bytes"] > 0 and f["stderr_bytes"] > 0 for f in processes)
             assert sum(name == "provider_retrying" for _, name, _ in events) == 2
             previews = [f for _, name, f in events if name == "upstream_body_preview"]
-            assert len(previews) == 4
-            for fields in previews:
-                assert fields["interface"] == "web" and fields["provider"] == "main"
+            assert len(previews) == 6
+            http = [f for f in previews if f["provider"] == "main"]
+            assert sorted(f["instance"] for f in http) == ["private", "private", "web", "web"]
+            for fields in http:
+                assert fields["interface"] == "web"
                 assert fields["request_body_preview"] is fields["response_body_preview"] is None
+            agents = [f for f in previews if f["provider"] == "antigravity"]
+            assert sorted(f["instance"] for f in agents) == ["private", "web"]
+            assert all(f["stage"] == "agent_process" for f in agents)
+            for fields in agents:
+                assert fields["response_body_bytes"] > 0
+                assert fields["response_body_preview"] is None
+                assert not fields["response_preview_truncated"]
         else:
             assert not paths.debug_log_file.exists()
-        for marker in ("private-", "assistant", "configured-default", "--model", str(command)):
-            assert marker not in logs
+        for marker in (
+            "private-credential",
+            "private-stderr",
+            "private-type",
+            "private-flag",
+            "private-setting",
+            "private-feature",
+            "private-value",
+            "private-broken",
+            "private-selector",
+            "private-unknown",
+            "private-legacy-model",
+            "private-malformed",
+            "--model",
+            str(command),
+        ):
+            assert marker not in logs + repr(events)
+        # Only the explicit Agent request preview may include the prompt.
+        diagnostics = without_debug_body_previews(logs) + repr(
+            [event for event in events if event[1] != "upstream_body_preview"]
+        )
+        assert "private-question" not in diagnostics

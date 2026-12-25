@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
@@ -12,16 +13,21 @@ import httpx
 import pytest
 
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
-from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
+    SearchEntry,
+    SearchRequest,
+    URLFetchRequest,
+    parse_search_request,
+)
 from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure, ProtocolFailure
+from agent_search_gateway.llm.stages import llm_search_markdown
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.protocol import send_request
-from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,
@@ -30,9 +36,11 @@ from agent_search_gateway.providers.http import (
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.options import (
     prepare_llm_invocation,
-    prepare_search_llm_invocation,
 )
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.response import ResponseContext
+from agent_search_gateway.search.execution import SearchExecutor
+from agent_search_gateway.search.plan import LLMCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStore
@@ -41,9 +49,10 @@ from tests.support.alphaxiv import AlphaXivRecorder, read_call, tool_response
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient
 from tests.support.http import RecordingHttpExecutor
-from tests.support.llm_stages import make_llm_stages
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 from tests.support.logging import structured_test_logger
 from tests.support.response_decoding import wire_decode_counts
+from tests.support.search_view import llm_instance, search_view
 from tests.support.unified_quotas import QuotaClock, quota_runtime
 
 _MARK = "private/name + value"
@@ -74,7 +83,6 @@ async def test_selection_privacy_distinguishes_public_and_private_siblings() -> 
     from importlib.util import find_spec
 
     from agent_search_gateway.config.resolve import resolve_config
-    from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, URLFetchRequest
     from agent_search_gateway.providers.native.registry import builtin_definitions
     from agent_search_gateway.runtime import build_bindings
     from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
@@ -146,7 +154,6 @@ async def test_processing_private_defaults_cover_preparation_and_terminal_failur
     from agent_search_gateway.observability.context import current_invocation
     from agent_search_gateway.runtime.bindings import BoundInstance, bind_processing
     from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, declare
-    from tests.support.llm_stages import pooled_test_llm
 
     logger, stream = structured_test_logger("tests.options.private-processing")
     events = _Events()
@@ -169,7 +176,7 @@ async def test_processing_private_defaults_cover_preparation_and_terminal_failur
         request_timeout_seconds=1,
         logger=logger,
     )
-    stages = LLMStages({}, fetch_scheduler=scheduler)
+    stages = LLMStages(fetch_scheduler=scheduler)
     with pytest.raises(ProtocolFailure) as caught:
         await stages.judge("private-body")
     [(invocation, _)] = client.json_calls
@@ -187,7 +194,6 @@ async def test_bound_search_repeated_calls_keep_identity_and_request_id(tmp_path
     from contextlib import aclosing
 
     from agent_search_gateway.config.resolve import resolve_config
-    from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
     from agent_search_gateway.observability.context import current_invocation
     from agent_search_gateway.observability.request_ids import bind_request_id, current_request_id
     from agent_search_gateway.providers.native.registry import builtin_definitions
@@ -363,7 +369,7 @@ max_attempts = 1
 type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
-web = { enabled = true, model = "initial" }
+instances = [{ enabled = true, model = "initial" }]
 [[providers.first.credentials]]
 api_url = "https://first.test"
 api_key_env = "KEY_A"
@@ -373,18 +379,30 @@ rate_limits = [{ requests = 1, period_seconds = 10 }]
 type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
-academic = { enabled = true, model = "paper", extra_body = { tag = "private-default" } }
-fetch = { enabled = true, model = "page" }
+[[providers.second.instances]]
+interface = "academic"
+enabled = true
+model = "paper"
+extra_body = { tag = "private-default" }
+[[providers.second.instances]]
+interface = "fetch"
+enabled = true
+model = "page"
+[[providers.second.instances]]
+interface = "processing"
+enabled = true
+model = "review"
+extra_body = { tag = "private-stage" }
 [[providers.second.credentials]]
 api_url = "https://second.test"
 api_key_env = "KEY_B"
 rate_limits = [{ requests = 1, period_seconds = 10 }]
 
 [fetch]
-order = ["second"]
+order = [{ provider = "second", instance = "fetch" }]
 
 [fetch_llm]
-providers = [{ provider = "second", model = "review", extra_body = { tag = "private-stage" } }]
+providers = [{ provider = "second", instance = "processing" }]
 """
 _SHARED_ENV = {"KEY_A": "private-key", "KEY_B": "private-key"}
 
@@ -413,11 +431,13 @@ async def test_shared_key_logs_identify_the_waiting_interface_without_exposing_v
         asyncio.timeout(3),
         quota_runtime(tmp_path, _SHARED_TOML, _SHARED_ENV, factory) as runtime,
     ):
-        await runtime.llm_clients["first"].complete_text(
+        first = runtime.bindings.search_view[InstanceKey("first", "web")].target
+        assert isinstance(first, PooledLLMClient)
+        await first.complete_text(
             LLMInvocation("first", "initial"), [{"role": "user", "content": "hello"}]
         )
         request = SearchRequest(
-            question="private-question", providers={"second": (SearchEntry(interface="academic"),)}
+            question="private-question", providers={"second": (SearchEntry(instance="academic"),)}
         )
         search = asyncio.create_task(
             runtime.search_orchestrator.search(request, request_id="11223344")
@@ -430,7 +450,10 @@ async def test_shared_key_logs_identify_the_waiting_interface_without_exposing_v
         _assert_private_failure(search_error.value)
         fetch = asyncio.create_task(
             runtime.fetch_orchestrator.url_fetch(
-                "https://example.test/page", options={"second": {"tag": "private-override"}}
+                URLFetchRequest(
+                    "https://example.test/page",
+                    options={"second": FetchOverrides(extra_body={"tag": "private-override"})},
+                )
             )
         )
         await clock.wait_until_sleeping(20)
@@ -487,7 +510,10 @@ async def test_private_judge_waits_and_fails_under_its_own_stage(
     ):
         task = asyncio.create_task(
             runtime.fetch_orchestrator.url_fetch(
-                "https://example.test/page", options={"second": {"tag": "private-page"}}
+                URLFetchRequest(
+                    "https://example.test/page",
+                    options={"second": FetchOverrides(extra_body={"tag": "private-page"})},
+                )
             )
         )
         await clock.wait_until_sleeping(10)
@@ -525,10 +551,21 @@ async def test_private_stage_only_fault_is_safe_over_socket_without_fallback(
         { api_url = "https://a.test", api_key_env = "KEY_A" },
         { api_url = "https://b.test", api_key_env = "KEY_B" },
     ]
+    [[providers.review.instances]]
+    name = "backup"
+    interface = "processing"
+    enabled = true
+    model = "backup"
+    [[providers.review.instances]]
+    name = "primary"
+    interface = "processing"
+    enabled = true
+    model = "primary"
+    extra_body = { tag = "private-tag" }
     [fetch_llm]
-    providers = [{ provider = "review", model = "backup" }]
+    providers = [{ provider = "review", instance = "backup" }]
     [fetch_llm.judge]
-    providers = [{ provider = "review", model = "primary", extra_body = { tag = "private-tag" } }]
+    providers = [{ provider = "review", instance = "primary" }]
     """
     logger, stream = structured_test_logger("tests.options.stage-fault")
     paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "d.sock", tmp_path / "results")
@@ -656,24 +693,16 @@ async def test_private_llm_stage_and_provider_failure_diagnostics(tmp_path: Path
             )
 
     item = LLMInvocation("main", "m")
-    stages = make_llm_stages(
-        {"main": ReflectedFailure("main")},
-        judge=item,
-        safety=item,
-        content_clean=item,
-        focus_summary=item,
-        logger=logger,
+    bound = llm_instance(
+        pooled_test_llm(ReflectedFailure("main")), item, api_endpoint="chat_completions"
     )
-    orchestrator = SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=(item,),
-        llm_protocols={"main": ("openai", "chat_completions")},
-        stages=stages,
+    orchestrator = SearchExecutor(
+        search_view=search_view(bound),
         store=URLStore(),
         result_writer=ResultWriter(tmp_path),
         logger=logger,
     )
-    entry = SearchEntry(extra_body={"private-feature": _MARK}, interface="web")
+    entry = SearchEntry(extra_body={"private-feature": _MARK}, instance="web")
     request = SearchRequest(question="prompt", providers={"main": (entry, entry)})
     with pytest.raises(ExecutionFailure) as caught:
         await orchestrator.search(request, request_id="11223344")
@@ -741,11 +770,11 @@ async def test_private_retries_keep_query_deadlines_and_backoff() -> None:
 
 
 async def test_alphaxiv_partial_failure_preserves_only_safe_branch_diagnostics(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
 ) -> None:
-    logger, stream = structured_test_logger("tests.options.alphaxiv")
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
     events = _Events()
-    logger.addHandler(events)
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     recorder = AlphaXivRecorder()
     calls: list[str] = []
@@ -759,34 +788,43 @@ async def test_alphaxiv_partial_failure_preserves_only_safe_branch_diagnostics(
         response.headers["X-Message"] = "private-header"
         return response
 
-    options = PreparedOptions(
-        {"difficulty": 5, "filter": "private-option"},
-        True,
-        goal="private-question",
-        keywords=("private-keyword",),
+    config = (
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + """
+    [providers.alphaxiv]
+    credentials = [{ api_url = "https://service.test", api_key_env = "KEY" }]
+    lookup_paper = [{ enabled = true }]
+    [[providers.alphaxiv.discover_papers]]
+    enabled = true
+    extra_body = { difficulty = 5, filter = "private-option" }
+    """
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        executor = HttpExecutor(
-            client, RetryPolicy(2, 0, 0, 5), provider_name="alphaxiv", logger=logger
-        )
-        adapter = AlphaXivProvider(
-            executor, api_url=_URL, api_key=SecretValue("private-credential")
-        )
-        hits = await adapter.search("private-query", effective_options=options)
-    assert [hit.title for hit in hits] == ["Example lookup"]
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    env = {"KEY": "private-credential", "POST_KEY": "synthetic"}
+    async with quota_runtime(tmp_path, config, env, factory) as runtime:
+        request = SearchRequest(keywords=("private-keyword",), question="private-question")
+        path = await runtime.search_orchestrator.search(request, request_id="11223344")
+        assert json.loads(Path(path).read_text())["title"] == "Example lookup"
     assert sorted(calls) == ["discover_papers", "lookup_paper"]
-    fields = [
-        getattr(r, "gateway_fields", {})
-        for r in caplog.records
-        if getattr(r, "gateway_event", None) == "provider_partial_failure"
-    ]
-    [partial] = fields
-    assert partial["branch"] == "discover_papers"
-    assert partial["reason"] and partial["category"] and partial["elapsed_ms"] >= 0
+    for record in caplog.records:
+        if hasattr(record, "gateway_event"):
+            events.emit(record)
+    [partial] = events.fields("provider_failed")
+    assert partial["instance"] == "discover_papers"
+    assert partial["reason"] and partial["error_type"]
+    [failure] = events.fields("http_failed")
+    assert failure["category"] and failure["instance"] == "discover_papers"
+    assert isinstance(partial["elapsed_ms"], int | float) and partial["elapsed_ms"] >= 0
+    [completed] = events.fields("provider_completed")
+    assert completed["instance"] == "lookup_paper"
     assert len(events.fields("http_attempt_completed")) == 2
     for preview in events.fields("upstream_body_preview"):
         assert preview["request_body_preview"] is preview["response_body_preview"] is None
-    _assert_clean((fields, stream.getvalue(), events.events))
+    _assert_clean(events.events)
     for record in caplog.records:
         if record.name.startswith("agent_search_gateway"):
             _assert_clean((record.getMessage(), getattr(record, "gateway_fields", {})))
@@ -1155,17 +1193,8 @@ async def test_search_model_rejection_is_private_and_does_not_change_fetch(kind:
     events = _Events()
     logger.addHandler(events)
     settings: dict[str, object] = {"private-setting": _MARK}
-    default = LLMInvocation(
-        "main", _MARK if kind == "equal" else "trusted", settings if kind == "configured" else {}
-    )
-    entry = SearchEntry(
-        model=_MARK if kind in {"model", "equal", "both"} else None,
-        extra_body=settings if kind in {"options", "both"} else None,
-    )
-    call = prepare_search_llm_invocation(default, "openai", "chat_completions", entry)
-    assert call.model_supplied == (entry.model is not None)
-    assert call.options_supplied == (entry.extra_body is not None)
-    assert call.private
+    default = LLMInvocation("main", "trusted", settings if kind == "configured" else {})
+    entry = SearchEntry(extra_body=settings if kind != "configured" else None)
     fetch = LLMInvocation("main", "fetch-model", {"temperature": 0.5})
     attempts: list[dict[str, object]] = []
 
@@ -1194,11 +1223,33 @@ async def test_search_model_rejection_is_private_and_does_not_change_fetch(kind:
             focus_summary=fetch,
             logger=logger,
         )
+        view = search_view(
+            llm_instance(pooled_test_llm(adapter), default, api_endpoint="chat_completions")
+        )
+        if kind in {"model", "equal", "both"}:
+            model = default.model if kind == "equal" else _MARK
+            override = {"model": model, **(settings if kind == "both" else {})}
+            with pytest.raises(InputFailure) as legacy:
+                parse_search_request({"question": "x", "providers": {"main": [override]}})
+            _assert_clean(str(legacy.value))
+            invalid = SearchEntry(extra_body=override)
+            with pytest.raises(InputFailure) as protected:
+                prepare_plan(SearchRequest(question="x", providers={"main": (invalid,)}), view)
+            _assert_clean(str(protected.value))
+            assert not attempts
+        request = SearchRequest(question="question", providers={"main": (entry,)})
+        [planned] = prepare_plan(request, view).calls
+        assert isinstance(planned, LLMCall)
+        call = planned.invocation
+        assert call.options_supplied == (entry.extra_body is not None)
+        assert call.private and call.model == "trusted"
         assert (
             adapter.prepare_request(call, [{"role": "user", "content": "x"}]).preview_body is None
         )
         with pytest.raises(ProtocolFailure) as caught:
-            await stages.llm_search_markdown(call, "question")
+            await llm_search_markdown(
+                planned.client, call, "question", "web", logger=logger, monotonic=time.monotonic
+            )
         _assert_private_failure(caught.value)
         assert caught.value.diagnostics["category"] == "provider_response"
         assert len(events.fields("llm_stage_failed")) == 1

@@ -3,6 +3,7 @@
 import ast
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterator
 from importlib import import_module
 from importlib.util import resolve_name
@@ -38,6 +39,20 @@ _RETIRED = {
     "body_preview",
     "request_ids",
     "providers.diagnostics",
+    "models",
+    "provider_options",
+    "search_request",
+    "provider_config",
+    "protocol",
+    "orchestrators",
+    "scheduler",
+    "mcp._legacy",
+    "providers.contracts",
+    "providers.registry",
+    "providers.defaults",
+    "providers.catalog",
+    "providers.academic",
+    "providers.web",
 }
 
 
@@ -81,7 +96,7 @@ def test_storage_and_credentials_import_without_provider_bootstrap(tmp_path: Pat
 
 def _dependencies(path: Path) -> Iterator[str]:
     """Resolve imports even in functions and TYPE_CHECKING branches."""
-    package = ".".join(path.parent.relative_to(_PACKAGE.parent).parts)
+    package = ".".join(path.parent.relative_to(_PACKAGE.parents[1]).parts).removeprefix("src.")
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -117,9 +132,6 @@ def test_shared_modules_and_providers_respect_dependency_direction() -> None:
             root, _, target = dependency.partition(".")
             if root == _PACKAGE.name:
                 assert target.split(".")[0] not in forbidden, (path, dependency)
-                assert not any(
-                    target == name or target.startswith(f"{name}.") for name in _RETIRED
-                ), (path, dependency)
 
 
 def test_package_directories_have_no_module_shadows() -> None:
@@ -127,6 +139,46 @@ def test_package_directories_have_no_module_shadows() -> None:
         assert not init.parent.with_suffix(".py").exists(), init
     for module in _RETIRED:
         assert not (_PACKAGE / (module.replace(".", "/") + ".py")).exists(), module
+
+
+def test_every_builtin_endpoint_is_packaged_without_legacy_imports() -> None:
+    from tests.mcp.wheel_smoke import _CONFIG, _SELECTION
+    from tests.support.endpoint_cases import ENDPOINT_CASES
+
+    native = _PACKAGE / "providers" / "native"
+    providers = {case.provider for case in ENDPOINT_CASES}
+    endpoints = {(case.provider, case.endpoint) for case in ENDPOINT_CASES}
+    assert len(providers) == 40 and len(endpoints) == len(ENDPOINT_CASES) == 65
+    assert {p.parent.name for p in native.glob("*/__init__.py")} == providers
+    for provider, endpoint in sorted(endpoints):
+        path = native / provider / f"{endpoint}.py"
+        assert path.is_file() and not path.with_suffix("").is_dir()
+        module = import_module(f"agent_search_gateway.providers.native.{provider}.{endpoint}")
+        assert module.__file__ == str(path)
+
+    smoke_config = tomllib.loads(_CONFIG)
+    assert _SELECTION == {"langsearch": [{"instance": "preferred"}]}
+    rows = smoke_config["providers"]["langsearch"]["web_search"]
+    assert [row["name"] for row in rows if row["enabled"]] == ["preferred", "other"]
+    for stage in smoke_config["fetch_llm"].values():
+        (target,) = stage["providers"]
+        assert target.keys() == {"provider", "instance"}
+        instances = smoke_config["providers"][target["provider"]]["instances"]
+        assert any(
+            row["enabled"]
+            and row["interface"] == "processing"
+            and row["name"] == target["instance"]
+            for row in instances
+        )
+
+    wheel_smoke = Path(__file__).parents[1] / "mcp" / "wheel_smoke.py"
+    for path in (*_PACKAGE.rglob("*.py"), wheel_smoke):
+        for dependency in _dependencies(path):
+            root, _, target = dependency.partition(".")
+            if root == _PACKAGE.name:
+                assert not any(
+                    target == name or target.startswith(f"{name}.") for name in _RETIRED
+                ), (path, dependency)
 
 
 if __name__ == "__main__":

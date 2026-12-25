@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -57,6 +58,30 @@ def test_directory_probe_rejects_dangling_symlink_targets_and_parents(tmp_path: 
     assert parent_check.status is DoctorStatus.FAIL
     assert str(dangling_parent) in parent_check.message
     assert dangling_parent.is_symlink()
+
+
+async def test_doctor_inspection_denied_still_checks_all_directories_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    exists = Path.exists
+
+    def denied(path: Path) -> bool:
+        if path == paths.config_file:
+            raise PermissionError("private diagnostic")
+        return exists(path)
+
+    monkeypatch.setattr(Path, "exists", denied)
+    health = AsyncMock(side_effect=AssertionError("unexpected health check"))
+    monkeypatch.setattr("agent_search_gateway.doctor.checks._probe_open_websearch_health", health)
+    report = await run_doctor(paths, environ={})
+    assert report.exit_code == 1
+    assert report.checks[0] == DoctorCheck(DoctorStatus.FAIL, "unable to inspect config file")
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
+    health.assert_not_called()
 
 
 async def test_doctor_aggregates_directory_failures_and_leaves_no_runtime_artifacts(

@@ -7,13 +7,9 @@ from collections.abc import Mapping
 import httpx
 import pytest
 
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.provider_config import ProviderSet, resolve_providers
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.native.registry import builtin_definitions
 
 _KEY = "Synthetic-Identity-Only"
 _URL = "https://first.example"
@@ -27,14 +23,14 @@ def _resolve(
     endpoint: str = "https://second.example",
     stage_only: bool = False,
     duplicate: bool = False,
-) -> ProviderSet:
+) -> ResolvedConfig:
     first = {"api_key_env": "KEY_A", "api_url": _URL, **(first_policy or {})}
     other = {"api_key_env": "KEY_B", "api_url": endpoint, **(second_policy or {})}
-    return resolve_providers(
+    return resolve_config(
         {
             "providers": {
                 "deepseek": {
-                    "web": {"enabled": True},
+                    "search": [{"enabled": True}],
                     "use_proxy": False,
                     "credentials": [first, other] if duplicate else [first],
                 },
@@ -43,16 +39,17 @@ def _resolve(
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "use_proxy": True,
-                    "web": {"enabled": not stage_only, "model": "custom-model"},
+                    "instances": [
+                        {"enabled": not stage_only, "model": "custom-model"},
+                        {"interface": "processing", "enabled": True, "model": "judge"},
+                    ],
                     "credentials": [other],
                 },
             },
-            "fetch_llm": {"providers": [{"provider": "deepseek_llm", "model": "judge"}]},
+            "fetch_llm": {"providers": [{"provider": "deepseek_llm", "instance": "processing"}]},
         },
-        build_default_registry(),
+        builtin_definitions(),
         {"KEY_A": _KEY, "KEY_B": second},
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
     )
 
 
@@ -68,7 +65,7 @@ def test_matching_secret_values_share_one_reference_across_names() -> None:
 def test_duplicate_members_and_stage_only_credentials_keep_separate_authentication() -> None:
     native, custom = _resolve(duplicate=True, stage_only=True).providers
     first, second = native.credentials
-    assert not custom.interfaces
+    assert [item.interface for item in custom.instances if item.enabled] == ["processing"]
     assert first.api_key is not second.api_key
     assert first.quota_ref is second.quota_ref is custom.credentials[0].quota_ref
 
@@ -161,8 +158,8 @@ def _assert_invalid_limit(field: str, invalid: object) -> None:
     assert exc.value.__context__ is None
 
 
-def _native(**providers: object) -> ProviderSet:
-    return resolve_providers(
+def _native(**providers: object) -> ResolvedConfig:
+    return resolve_config(
         {
             "providers": {
                 **providers,
@@ -171,19 +168,18 @@ def _native(**providers: object) -> ProviderSet:
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "credentials": [{"api_key_env": "KEY", "api_url": _URL}],
+                    "instances": [{"interface": "processing", "enabled": True, "model": "judge"}],
                 },
             },
-            "fetch_llm": {"providers": [{"provider": "judge", "model": "judge"}]},
+            "fetch_llm": {"providers": [{"provider": "judge", "instance": "processing"}]},
         },
-        build_default_registry(),
+        builtin_definitions(),
         {"KEY": _KEY, "MAIL_A": "a@example.test", "MAIL_B": "b@example.test"},
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
     )
 
 
 def _web(*members: Mapping[str, object]) -> dict[str, object]:
-    return {"web": {"enabled": True}, "credentials": list(members)}
+    return {"search": [{"enabled": True}], "credentials": list(members)}
 
 
 @pytest.mark.parametrize(
@@ -240,7 +236,7 @@ def test_public_quota_ignores_contact_email_and_separates_keyed_members() -> Non
     youcom, crossref, judge = _native(
         youcom=_web(free, free, {"api_key_env": "KEY"}),
         crossref={
-            "academic": {"enabled": True},
+            "works": [{"enabled": True}],
             "credentials": [{"contact_email_env": "MAIL_A"}, {"contact_email_env": "MAIL_B"}],
         },
     ).providers
@@ -302,9 +298,9 @@ def test_anonymous_policy_conflicts(name: str, field: str, missing: bool) -> Non
         del other[field]
     else:
         other[field] = [_LONG] if field == "rate_limits" else 3
-    interface = "web" if name == "open_websearch" else "academic"
+    endpoint = "search" if name == "open_websearch" else "works"
     with pytest.raises(ConfigFailure) as exc:
-        _native(**{name: {interface: {"enabled": True}, "credentials": [_POLICY, other]}})
+        _native(**{name: {endpoint: [{"enabled": True}], "credentials": [_POLICY, other]}})
     assert exc.value.message == (
         f"providers.{name}.credentials[0] and providers.{name}.credentials[1] disagree on {field}"
     )
@@ -314,12 +310,17 @@ def test_agent_limits_belong_to_one_process_provider_outside_http_credentials() 
     agent, judge = _native(
         antigravity={
             **_POLICY,
-            "web": {"enabled": True},
-            "academic": {"enabled": True},
-            "fetch": {"enabled": True},
+            "instances": [
+                {"interface": interface, "enabled": True}
+                for interface in ("web", "academic", "fetch")
+            ],
         }
     ).providers
-    assert set(agent.interfaces) == {"web", "academic", "fetch"}
+    assert {item.interface for item in agent.instances if item.enabled} == {
+        "web",
+        "academic",
+        "fetch",
+    }
     assert not agent.credentials
     assert agent.agent is not None
     assert agent.agent.name == "antigravity"

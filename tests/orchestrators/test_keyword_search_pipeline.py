@@ -4,42 +4,25 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
 from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
 from agent_search_gateway.providers.http import ProviderResponseFailure
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.fakes import FakeKeywordSearchProvider, FakeLLMClient
-from tests.support.llm_stages import make_llm_stages
-
-
-def _stages() -> LLMStages:
-    invocation = LLMInvocation("llm", "model", {})
-    client = FakeLLMClient("llm", json_result={"ok": True})
-    return make_llm_stages(
-        {"llm": client},
-        judge=invocation,
-        safety=invocation,
-        content_clean=invocation,
-        focus_summary=invocation,
-    )
+from tests.support.fakes import FakeKeywordSearchProvider
+from tests.support.search_view import search_view, web_instance
 
 
 def _orchestrator(
     tmp_path: Path,
     providers: list[FakeKeywordSearchProvider],
     store: URLStore | None = None,
-) -> SearchOrchestrator:
-    return SearchOrchestrator(
-        keyword_providers=providers,
-        llm_invocations=(),
-        stages=_stages(),
+) -> SearchExecutor:
+    return SearchExecutor(
+        search_view=search_view(*(web_instance(p) for p in providers)),
         store=store or URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
     )
@@ -68,7 +51,7 @@ async def test_keyword_hit_uses_google_goto_destination(tmp_path: Path) -> None:
 async def test_opaque_google_goto_hit_keeps_wrapper_identity(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     wrapper = "https://google.com/goto?url=CAESAA_bb-12"
     provider = FakeKeywordSearchProvider("web", [KeywordSearchHit(wrapper, snippet="Paper")])
     path = Path(
@@ -95,7 +78,7 @@ async def test_opaque_google_goto_hit_keeps_wrapper_identity(
 async def test_invalid_google_goto_is_rejected_before_abstract(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, snippet: str
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     provider = FakeKeywordSearchProvider(
         "web",
         [KeywordSearchHit("https://google.com/goto?url=opaque-test-value", snippet=snippet)],
@@ -114,6 +97,9 @@ async def test_invalid_google_goto_is_rejected_before_abstract(
     assert len(rejections) == 1
     assert getattr(rejections[0], "gateway_fields", None) == {
         "interface": "web",
+        "instance": "search",
+        "endpoint": "search",
+        "position": 0,
         "ordinal": 0,
         "provider": "web",
         "reason": "recognized_invalid_redirect",
@@ -124,7 +110,7 @@ async def test_invalid_google_goto_is_rejected_before_abstract(
 async def test_keyword_staging_reports_redirect_rewrites_and_rejections(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     provider = FakeKeywordSearchProvider(
         "web",
         [
@@ -152,6 +138,9 @@ async def test_keyword_staging_reports_redirect_rewrites_and_rejections(
     assert summaries == [
         {
             "interface": "web",
+            "instance": "search",
+            "endpoint": "search",
+            "position": 0,
             "ordinal": 0,
             "provider": "web",
             "phase": "staging",
@@ -172,7 +161,7 @@ async def test_keyword_staging_reports_redirect_rewrites_and_rejections(
 async def test_keyword_staging_counts_rewrite_before_empty_abstract(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     provider = FakeKeywordSearchProvider(
         "web",
         [
@@ -278,9 +267,7 @@ async def test_keyword_search_uses_pipeline_completion_rules(
 
     with pytest.raises(ExecutionFailure) as selected_error:
         await orchestrator.search(
-            SearchRequest(
-                keywords=("query",), providers={"failed": (SearchEntry(interface="web"),)}
-            ),
+            SearchRequest(keywords=("query",), providers={"failed": (SearchEntry(),)}),
             request_id="00000006",
         )
     assert type(selected_error.value) is ExecutionFailure
@@ -305,7 +292,7 @@ async def test_keyword_staging_strict_abort_counts_only_processed_hits(
     invalid: KeywordSearchHit,
     reason: str,
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     provider = FakeKeywordSearchProvider(
         "web",
         [
@@ -326,6 +313,9 @@ async def test_keyword_staging_strict_abort_counts_only_processed_hits(
     assert len(summaries) == 1
     assert summaries[0] == {
         "interface": "web",
+        "instance": "search",
+        "endpoint": "search",
+        "position": 0,
         "ordinal": 0,
         "provider": "web",
         "phase": "staging",
@@ -349,7 +339,7 @@ async def test_keyword_staging_strict_abort_counts_only_processed_hits(
 async def test_keyword_staging_counts_only_recognized_goto_rewrites(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, url: str
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     provider = FakeKeywordSearchProvider("web", [KeywordSearchHit(url, snippet="Abstract")])
     path = Path(
         await _orchestrator(tmp_path, [provider]).search(
@@ -374,7 +364,7 @@ async def test_keyword_staging_counts_only_recognized_goto_rewrites(
 async def test_keyword_staging_reports_empty_and_all_rejected_lists(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, empty_list: bool
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     hits = [] if empty_list else [KeywordSearchHit("https://google.com/goto?url=invalid")]
     path = Path(
         await _orchestrator(tmp_path, [FakeKeywordSearchProvider("web", hits)]).search(

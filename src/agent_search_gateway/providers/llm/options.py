@@ -6,7 +6,6 @@ from dataclasses import replace
 
 from ...contracts.execution import LLMInvocation
 from ...contracts.options import NativeOptions, OperationPolicy, OptionError, merge_request_options
-from ...models import SearchEntry
 
 CHAT_RESERVED_FIELDS = frozenset({"model", "messages"})
 _CHAT_PAIR = ("openai", "chat_completions")
@@ -111,19 +110,4 @@ def prepare_llm_invocation(
             raise OptionError(error)
     return replace(
         invocation, extra_body=body, options_supplied=invocation.options_supplied or bool(override)
-    )
-
-
-def prepare_search_llm_invocation(
-    invocation: LLMInvocation, protocol: str, endpoint: str, entry: SearchEntry
-) -> LLMInvocation:
-    """Bind a validated Search entry without changing this alias's Fetch or Search defaults."""
-    local = replace(
-        invocation,
-        model=invocation.model if entry.model is None else entry.model,
-        model_supplied=invocation.model_supplied or entry.model is not None,
-        search_prepared=True,
-    )
-    return prepare_llm_invocation(
-        local, protocol, endpoint, {} if entry.extra_body is None else entry.extra_body
     )

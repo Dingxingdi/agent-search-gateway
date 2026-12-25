@@ -12,8 +12,8 @@ from typing import TypeVar
 import httpx
 
 from ..concurrency import CapacityGate, join_cleanup, make_capacity_gate
-from ..config.connections import ResolvedProvider
-from ..config.declarations import ResolvedInstance
+from ..config.connections import ResolvedCredential, ResolvedProvider
+from ..config.declarations import AgentProviderConfig, ResolvedInstance
 from ..config.loader import ResolvedInputLimits
 from ..contracts.execution import NativeAdapters, PreparedLLMClient
 from ..contracts.instances import AdapterKey, EndpointBinding, NativeAdapter, NativeInterface
@@ -23,8 +23,6 @@ from ..credentials.rate_limit import RateGate, make_rate_gate
 from ..credentials.retry import RetryPolicy
 from ..errors import ConfigFailure, ErrorCode
 from ..observability import log_event
-from ..provider_config import AgentProviderConfig, ResolvedCredential
-from ..provider_config import ResolvedProvider as LegacyProvider
 from ..providers.agent.runner import AntigravityRunner
 from ..providers.http import HttpExecutor
 from ..providers.llm.anthropic_messages import AnthropicMessagesClient
@@ -176,7 +174,7 @@ class HTTPPoolBuilder:
     async def build_pool(
         self,
         namespace: str,
-        provider: ResolvedProvider | LegacyProvider,
+        provider: ResolvedProvider,
         create_adapter: Callable[[ResolvedCredential, HttpExecutor], Adapter],
     ) -> tuple[CredentialPool[Adapter], Adapter]:
         error_code = (
@@ -220,7 +218,7 @@ class HTTPPoolBuilder:
         return pool, members[0].adapter
 
     async def build_llm(
-        self, provider: ResolvedProvider | LegacyProvider, request_body_bytes: int
+        self, provider: ResolvedProvider, request_body_bytes: int
     ) -> PooledLLMClient:
         create = _llm_adapter(provider, self.retry, request_body_bytes)
         pool, first = await self.build_pool("llm", provider, create)
@@ -228,7 +226,7 @@ class HTTPPoolBuilder:
 
 
 def _llm_adapter(
-    provider: ResolvedProvider | LegacyProvider, retry: RetryPolicy, request_body_bytes: int
+    provider: ResolvedProvider, retry: RetryPolicy, request_body_bytes: int
 ) -> Callable[[ResolvedCredential, HttpExecutor], PreparedLLMClient]:
     factories: dict[tuple[str, str], type[ProtocolLLMClient]] = {
         ("anthropic", "messages"): AnthropicMessagesClient,
@@ -265,6 +263,11 @@ def native_adapter_key(item: ResolvedInstance) -> AdapterKey:
     return item.endpoint, item.interface
 
 
+_RUNTIME_ARGUMENTS = frozenset(
+    {"name", "http_executor", "secret", "executor", "api_key", "contact_email"}
+)
+
+
 def _create_adapter(
     name: str,
     interface: NativeInterface,
@@ -272,7 +275,11 @@ def _create_adapter(
     credential: ResolvedCredential,
     executor: HttpExecutor,
 ) -> NativeAdapter:
-    # Connection resolution already restricted options to this definition's allowed keys.
+    # Optional credentials remain runtime-owned even for anonymous members.
+    if not _RUNTIME_ARGUMENTS.isdisjoint(credential.options):
+        raise ConfigFailure(
+            ErrorCode.CONFIG_ERROR, f"Reserved config key for {interface} provider {name}"
+        )
     kwargs: dict[str, object]
     if interface in ("web", "fetch"):
         kwargs = {"name": name, "http_executor": executor}
@@ -284,7 +291,12 @@ def _create_adapter(
             kwargs["api_key"] = credential.api_key
     if credential.contact_email is not None:
         kwargs["contact_email"] = credential.contact_email
-    return binding.factory(**kwargs, **credential.options)
+    try:
+        return binding.factory(**kwargs, **credential.options)
+    except TypeError as exc:
+        raise ConfigFailure(
+            ErrorCode.CONFIG_ERROR, f"Invalid configuration for {interface} provider {name}"
+        ) from exc
 
 
 @dataclass(frozen=True, slots=True)

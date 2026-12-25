@@ -27,31 +27,25 @@ class LLMInvocation:
     model: str = field(repr=False)
     extra_body: Mapping[str, object] = field(default_factory=dict, repr=False)
     options_supplied: bool = field(default=False, repr=False)
-    model_supplied: bool = field(default=False, repr=False)
     search_prepared: bool = field(default=False, repr=False)
 
     @property
     def private(self) -> bool:
-        return (
-            self.model_supplied
-            or self.options_supplied
-            or (self.search_prepared and bool(self.extra_body))
-        )
+        return self.options_supplied or (self.search_prepared and bool(self.extra_body))
 
     @property
     def diagnostic_model(self) -> str:
-        return "-" if self.model_supplied else self.model
+        return self.model
 
 
 @dataclass(frozen=True, slots=True)
 class AgentInvocation:
     provider: str
     model: str | None = field(default=None, repr=False)
-    model_supplied: bool = field(default=False, repr=False)
 
     @property
     def diagnostic_model(self) -> str | None:
-        return "-" if self.model_supplied else self.model
+        return self.model
 
 
 @runtime_checkable
@@ -126,35 +120,19 @@ class OAResolverMember(Protocol):
 class NativeAdapters:
     """Capabilities bound to one HTTP credential and executor."""
 
-    web: WebAdapter | None = None
-    academic: AcademicSearchProvider | None = None
-    resolve: OAResolverMember | None = None
-
-    endpoints: Mapping[AdapterKey, NativeAdapter] = field(default_factory=dict)
+    endpoints: Mapping[AdapterKey, NativeAdapter]
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "endpoints", MappingProxyType(dict(self.endpoints)))
 
-    def require_web(self, key: AdapterKey | None = None) -> WebAdapter:
-        if key is not None:
-            return cast(WebAdapter, self.endpoints[key])
-        if self.web is None:
-            raise TypeError("Missing web adapter")
-        return self.web
+    def require_web(self, key: AdapterKey) -> WebAdapter:
+        return cast(WebAdapter, self.endpoints[key])
 
-    def require_academic(self, key: AdapterKey | None = None) -> AcademicSearchProvider:
-        if key is not None:
-            return cast(AcademicSearchProvider, self.endpoints[key])
-        if self.academic is None:
-            raise TypeError("Missing academic adapter")
-        return self.academic
+    def require_academic(self, key: AdapterKey) -> AcademicSearchProvider:
+        return cast(AcademicSearchProvider, self.endpoints[key])
 
-    def require_resolver(self, key: AdapterKey | None = None) -> OAResolverMember:
-        if key is not None:
-            return cast(OAResolverMember, self.endpoints[key])
-        if self.resolve is None:
-            raise TypeError("Missing OA resolver")
-        return self.resolve
+    def require_resolver(self, key: AdapterKey) -> OAResolverMember:
+        return cast(OAResolverMember, self.endpoints[key])
 
 
 @runtime_checkable

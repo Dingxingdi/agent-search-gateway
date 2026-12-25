@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, make_capacity_gate
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.credentials.rate_limit import (
     RateGate,
     RateLimitWaitTimeout,
@@ -20,8 +21,9 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import CredentialIdentity, SecretValue, credential_context
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
+from agent_search_gateway.runtime.bindings import BoundInstance
 from tests.support.controlled import ManualClock
+from tests.support.native_search import run_web_plan, web_view
 from tests.support.template_config import resolve_dblp_template
 
 
@@ -628,16 +630,17 @@ async def test_initial_budget_requires_an_owning_task_even_for_a_loop_callback()
     assert await observed is None
 
 
-def _baidu_adapter(
+def _baidu_view(
     client: httpx.AsyncClient,
     gate: RateGate,
     clock: ManualClock,
     *,
     max_attempts: int = 1,
     timeout: float = 5,
-) -> BaiduQianfanAdapter:
-    return BaiduQianfanAdapter(
-        name="baiduqianfan",
+) -> dict[InstanceKey, BoundInstance]:
+    return web_view(
+        "baiduqianfan",
+        ("web_search", "agentic_search"),
         secret=SecretValue("synthetic"),
         http_executor=HttpExecutor(
             client,
@@ -648,6 +651,13 @@ def _baidu_adapter(
             monotonic=clock.monotonic,
         ),
     )
+
+
+async def _wait_for_rate_sleep(clock: ManualClock) -> None:
+    # Let both planned calls reach the gate, including any zero-delay retry.
+    async with asyncio.timeout(2):
+        while not any(deadline > clock.now for deadline in clock.sleepers.values()):
+            await clock.advance_to(clock.now)
 
 
 async def test_baiduqianfan_two_searches_share_three_request_window() -> None:
@@ -665,12 +675,11 @@ async def test_baiduqianfan_two_searches_share_three_request_window() -> None:
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = _baidu_adapter(client, gate, clock)
+        view = _baidu_view(client, gate, clock)
         async with asyncio.TaskGroup() as tasks:
-            first = tasks.create_task(adapter.search("first query"))
-            second = tasks.create_task(adapter.search("second query"))
-            await clock.advance_to(0)
-            await clock.advance_to(0)
+            first = tasks.create_task(run_web_plan(view, "first query"))
+            second = tasks.create_task(run_web_plan(view, "second query"))
+            await _wait_for_rate_sleep(clock)
             assert sends == [0, 0, 0]
             assert len(clock.sleepers) == 1
             assert not (first.done() and second.done())
@@ -699,12 +708,10 @@ async def test_baiduqianfan_branch_retry_reserves_shared_rate_permit() -> None:
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = _baidu_adapter(client, gate, clock, max_attempts=2)
+        view = _baidu_view(client, gate, clock, max_attempts=2)
         async with asyncio.TaskGroup() as tasks:
-            search = tasks.create_task(adapter.search("retry shares physical budget"))
-            await clock.advance_to(0)
-            await clock.advance_to(0)
-            await clock.advance_to(0)
+            search = tasks.create_task(run_web_plan(view, "retry shares physical budget"))
+            await _wait_for_rate_sleep(clock)
             assert [sent_at for _, sent_at in sends] == [0, 0]
             assert set(clock.sleepers.values()) == {1}
             await clock.advance_to(0.999)
@@ -738,11 +745,10 @@ async def test_baiduqianfan_rate_wait_timeout_does_not_send_blocked_attempt(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = _baidu_adapter(client, gate, clock, max_attempts=2, timeout=0.5)
+        view = _baidu_view(client, gate, clock, max_attempts=2, timeout=0.5)
         async with asyncio.TaskGroup() as tasks:
-            search = tasks.create_task(adapter.search("preserve successful sibling"))
-            await clock.advance_to(0)
-            await clock.advance_to(0)
+            search = tasks.create_task(run_web_plan(view, "preserve successful sibling"))
+            await _wait_for_rate_sleep(clock)
             assert len(sends) == 1
             await clock.advance_to(0.499)
             assert len(sends) == 1
@@ -757,11 +763,11 @@ async def test_baiduqianfan_rate_wait_timeout_does_not_send_blocked_attempt(
     ]
     assert len(timeouts) == 1
     assert timeouts[0]["reason"] == "rate_limit_wait_timeout"
-    [partial] = [
+    [failed] = [
         vars(record)["gateway_fields"]
         for record in caplog.records
-        if getattr(record, "gateway_event", None) == "provider_partial_failure"
+        if getattr(record, "gateway_event", None) == "provider_failed"
     ]
-    assert partial["branch"] != sends[0].rsplit("/", 1)[1]
-    assert partial["error_type"] == "ExecutionFailure"
+    assert {failed["instance"], sends[0].rsplit("/", 1)[1]} == {"web_search", "agentic_search"}
+    assert failed["error_type"] == "ExecutionFailure"
     assert not clock.sleepers

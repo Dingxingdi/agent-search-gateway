@@ -2,13 +2,16 @@ import asyncio
 import json
 import logging
 from collections.abc import Sequence
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OptionError
+from agent_search_gateway.contracts.requests import FetchOverrides, URLFetchRequest
 from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
@@ -16,12 +19,14 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.fetch import generated as generated_fetch
 from agent_search_gateway.fetch.generated import LLMFetchProvider
+from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.fetch.parser import parse_fetch_markdown
+from agent_search_gateway.fetch.sources import FetchScheduler
+from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.prompts import fetch_content_messages
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
@@ -29,10 +34,11 @@ from agent_search_gateway.providers.llm.gemini_interactions import GeminiInterac
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
-from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.runtime.bindings import BoundInstance
 from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.fakes import FakeURLFetchProvider, pooled_web
+from tests.support.instance_config import declare, native
 from tests.support.llm_stages import make_llm_stages
 from tests.support.logging import structured_test_logger
 
@@ -81,6 +87,30 @@ def _chat_fetch(client: PooledLLMClient) -> LLMFetchProvider:
     )
 
 
+def _fetch_binding(
+    client: PooledLLMClient,
+    protocol: str = "openai",
+    endpoint: str = "chat_completions",
+    defaults: dict[str, object] | None = None,
+) -> BoundInstance:
+    row = {
+        "name": "reader",
+        "enabled": True,
+        "interface": "fetch",
+        "model": "body",
+        "extra_body": defaults or {},
+    }
+    settings = {
+        "type": "llm",
+        "protocol": protocol,
+        "api_endpoint": endpoint,
+        "instances": [row],
+    }
+    [provider] = declare({"providers": {"main": settings}})
+    [item] = provider.instances
+    return BoundInstance(item, client, protocol, endpoint)
+
+
 def _stages(client: PooledLLMClient) -> LLMStages:
     stage = LLMInvocation("main", "judge")
     return make_llm_stages(
@@ -115,12 +145,20 @@ async def test_llm_fetch_does_not_reacquire_the_reserved_slot(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         client = _client(http, gate)
-        provider = _chat_fetch(client)
+        main = _fetch_binding(client)
         stages = _stages(client)
-        fallback = FakeURLFetchProvider("fallback")
-        scheduler = FetchScheduler([provider, pooled_web(fallback)], stages)
+        fallback = FakeURLFetchProvider("jina")
+        [reader] = native("jina", "reader", enabled=True).instances
+        view = {
+            main.resolved.key: main,
+            reader.key: BoundInstance(
+                reader, pooled_web(fallback, adapter_key=("reader", "fetch"))
+            ),
+        }
+        scheduler = FetchScheduler(view, stages)
+        prepared = FetchPreflight(view).prepare_fetch_options({}, url=_URL)
         async with asyncio.timeout(2):
-            outcome = await scheduler.fetch_until_accepted(_URL)
+            outcome = await scheduler.fetch_until_accepted(_URL, prepared=prepared)
 
     assert sends == [("first.test", "body", 1), ("first.test", "judge", 1)]
     assert held_at_parse == [0]
@@ -158,22 +196,29 @@ def _unexpected(request: httpx.Request) -> httpx.Response:
         "fetch_llm",
     ],
 )
-async def test_llm_options_fail_before_reading_ready_cache_or_sending(field: str) -> None:
+async def test_llm_options_fail_before_reading_ready_cache_or_sending(
+    field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = URLStore()
     store.get_or_create(_URL)
     store.accept_candidate(_URL, content=_BODY)
     store.mark_ready(_URL)
+    read = Mock(wraps=store.get_or_create)
+    monkeypatch.setattr(store, "get_or_create", read)
     async with httpx.AsyncClient(transport=httpx.MockTransport(_unexpected)) as http:
         client = _client(http, CapacityGate(1))
-        provider = _chat_fetch(client)
+        binding = _fetch_binding(client)
+        view = {binding.resolved.key: binding}
         stages = _stages(client)
-        orchestrator = FetchOrchestrator(
-            store=store, scheduler=FetchScheduler([provider], stages), stages=stages
+        workflow = FetchWorkflow(
+            store=store, scheduler=FetchScheduler(view, stages), stages=stages, fetch_view=view
         )
+        options = {"main": FetchOverrides(extra_body={field: "PRIVATE"})}
         with pytest.raises(InputFailure) as caught:
-            await orchestrator.url_fetch(_URL, options={"main": {field: "PRIVATE"}})
+            await workflow.url_fetch(URLFetchRequest(_URL, options=options))
         assert caught.value.code == ErrorCode.BAD_REQUEST
         assert "PRIVATE" not in str(caught.value)
+        read.assert_not_called()
 
 
 async def test_fetch_validates_protocol_defaults_even_without_an_override() -> None:
@@ -315,8 +360,11 @@ async def test_fetch_wire_budget_and_private_options(
             )
             with pytest.raises(OptionError):
                 provider.prepare_options("fetch", {protected: "private"})
-            scheduler = FetchScheduler([provider], _stages(client))
-            options = scheduler.prepare_fetch_options({"main": override}, url=_URL)["main"]
+            key = InstanceKey("main", "reader")
+            view = {key: _fetch_binding(client, protocol, endpoint, defaults)}
+            options = FetchPreflight(view).prepare_fetch_options(
+                {"main": FetchOverrides(extra_body=override)}, url=_URL
+            )[key]
             assert options.private and "PRIVATE_TOOL" not in repr(options)
             assert provider.prepare_options("fetch", {}).private
             assert provider.prepare_options("fetch", {}).values == defaults

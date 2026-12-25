@@ -6,19 +6,20 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.contracts.execution import NativeAdapters
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
 from agent_search_gateway.contracts.results import OAResolution, PaperSearchHit
-from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.native.pooled import PooledAcademicProvider
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from tests.orchestrators.test_keyword_search_pipeline import _stages
 from tests.support.fakes import FakeAcademicSearchProvider, FakeOAResolver
+from tests.support.search_view import paper_instance, search_view
+
+_INVALID_PROVIDERS = (
+    "Invalid search providers. Entries accept only instance and extra_body. "
+    "Use 'asg status' to choose an instance."
+)
 
 
 def _providers() -> tuple[FakeAcademicSearchProvider, ...]:
@@ -47,22 +48,11 @@ def _providers() -> tuple[FakeAcademicSearchProvider, ...]:
 
 def _build(
     tmp_path: Path, providers: Sequence[FakeAcademicSearchProvider]
-) -> tuple[SearchOrchestrator, FakeOAResolver, dict[str, CapacityGate]]:
+) -> tuple[SearchExecutor, FakeOAResolver, dict[str, CapacityGate]]:
     resolver = FakeOAResolver()
     gates = {p.name: CapacityGate(1) for p in providers}
-    pooled = [
-        PooledAcademicProvider(
-            CredentialPool(
-                "academic", p.name, [CredentialMember(NativeAdapters(academic=p), gates[p.name])]
-            )
-        )
-        for p in providers
-    ]
-    orchestrator = SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=(),
-        stages=_stages(),
-        academic_providers=pooled,
+    orchestrator = SearchExecutor(
+        search_view=search_view(*(paper_instance(p, capacity=gates[p.name]) for p in providers)),
         paper_aggregator=PaperAggregator(tuple(p.name for p in providers)),
         paper_resolver=resolver,
         store=URLStore(),
@@ -74,12 +64,10 @@ def _build(
 async def test_paper_filter_calls_only_selected_discovery_provider(tmp_path: Path) -> None:
     providers = _providers()
     orchestrator, resolver, gates = _build(tmp_path, providers)
-    original = orchestrator._catalog.academic
+    original = orchestrator._search_view
     path = Path(
         await orchestrator.search(
-            SearchRequest(
-                keywords=("query",), providers={"openalex": (SearchEntry(interface="academic"),)}
-            ),
+            SearchRequest(keywords=("query",), providers={"openalex": (SearchEntry(),)}),
             request_id="11111111",
         )
     )
@@ -98,7 +86,7 @@ async def test_paper_filter_calls_only_selected_discovery_provider(tmp_path: Pat
         1,
         0,
     ]
-    assert orchestrator._catalog.academic is original
+    assert orchestrator._search_view is original
 
 
 @pytest.mark.parametrize("selector", ["missing", "OPENALEX", " openalex ", "", " \t ", "unpaywall"])
@@ -115,7 +103,7 @@ async def test_paper_invalid_selection_does_not_resolve_or_admit(
         )
     assert error.value.code is ErrorCode.BAD_REQUEST
     assert error.value.message == (
-        "Search selector has no enabled match" if selector.strip() else "Invalid search providers"
+        "Search selector has no enabled match" if selector.strip() else _INVALID_PROVIDERS
     )
     assert all(not p.calls for p in providers)
     assert resolver.calls == []
@@ -145,11 +133,13 @@ async def test_paper_empty_runtime_rejects_explicit_selector(tmp_path: Path, sel
         await orchestrator.search(request, request_id="11111111")
     assert error.value.code is ErrorCode.BAD_REQUEST
     assert error.value.message == (
-        "Search selector has no enabled match" if selector.strip() else "Invalid search providers"
+        "Search selector has no enabled match" if selector.strip() else _INVALID_PROVIDERS
     )
     with pytest.raises(InputFailure) as missing_text:
         parse_search_request({"providers": {selector: [{}]}})
-    assert missing_text.value.code is ErrorCode.EMPTY_QUERY
+    assert missing_text.value.code is (
+        ErrorCode.EMPTY_QUERY if selector.strip() else ErrorCode.BAD_REQUEST
+    )
     with pytest.raises(InputFailure) as blank:
         parse_search_request({"keywords": [" "], "providers": {selector: [{}]}})
     assert blank.value.code is ErrorCode.BAD_REQUEST
@@ -165,9 +155,7 @@ async def test_paper_selected_failure_does_not_fall_back(tmp_path: Path, selecte
     orchestrator, resolver, _ = _build(tmp_path, providers)
     with pytest.raises(ExecutionFailure) as error:
         await orchestrator.search(
-            SearchRequest(
-                keywords=("query",), providers={selected: (SearchEntry(interface="academic"),)}
-            ),
+            SearchRequest(keywords=("query",), providers={selected: (SearchEntry(),)}),
             request_id="11111111",
         )
     assert error.value.code is ErrorCode.ALL_PROVIDERS_FAILED
@@ -185,9 +173,7 @@ async def test_paper_empty_selected_success(tmp_path: Path, selected: str) -> No
     orchestrator, resolver, _ = _build(tmp_path, providers)
     path = Path(
         await orchestrator.search(
-            SearchRequest(
-                keywords=("query",), providers={selected: (SearchEntry(interface="academic"),)}
-            ),
+            SearchRequest(keywords=("query",), providers={selected: (SearchEntry(),)}),
             request_id="11111111",
         )
     )
@@ -199,11 +185,9 @@ async def test_paper_empty_selected_success(tmp_path: Path, selected: str) -> No
 async def test_paper_filter_is_request_local(tmp_path: Path) -> None:
     providers = _providers()
     orchestrator, _, _ = _build(tmp_path, providers)
-    original = orchestrator._catalog.academic
+    original = orchestrator._search_view
     await orchestrator.search(
-        SearchRequest(
-            keywords=("first",), providers={"openalex": (SearchEntry(interface="academic"),)}
-        ),
+        SearchRequest(keywords=("first",), providers={"openalex": (SearchEntry(),)}),
         request_id="11111111",
     )
     path = Path(
@@ -213,7 +197,7 @@ async def test_paper_filter_is_request_local(tmp_path: Path) -> None:
     assert [json.loads(line)["title"] for line in path.read_text().splitlines()] == [
         p.name for p in providers
     ]
-    assert orchestrator._catalog.academic is original
+    assert orchestrator._search_view is original
 
 
 async def test_paper_valid_selection_keeps_oa_enrichment(tmp_path: Path) -> None:
@@ -227,9 +211,7 @@ async def test_paper_valid_selection_keeps_oa_enrichment(tmp_path: Path) -> None
     )
     path = Path(
         await orchestrator.search(
-            SearchRequest(
-                keywords=("query",), providers={"openalex": (SearchEntry(interface="academic"),)}
-            ),
+            SearchRequest(keywords=("query",), providers={"openalex": (SearchEntry(),)}),
             request_id="11111111",
         )
     )

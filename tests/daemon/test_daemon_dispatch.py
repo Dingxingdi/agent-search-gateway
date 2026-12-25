@@ -1,35 +1,121 @@
 import asyncio
 import json
 import logging
+import os
+import signal
 import socket
+from collections.abc import Callable
 from copy import deepcopy
+from io import StringIO
 from pathlib import Path
 
 import pytest
 from _pytest.logging import LogCaptureFixture
 
-from agent_search_gateway.contracts.options import OptionsMap
-from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.daemon.protocol import (
-    _MAX_RESPONSE_FRAME_BYTES,
-    encode_response,
-    parse_response_frame,
-)
-from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import (
-    ProviderInventory,
+from agent_search_gateway.contracts.inventory import PublicInstance, PublicInventory, PublicProvider
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
     SearchEntry,
     SearchRequest,
+    ShutdownRequest,
     StatusRequest,
     URLFetchRequest,
 )
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.daemon.protocol import (
+    _MAX_RESPONSE_FRAME_BYTES,
+    encode_request,
+    encode_response,
+    parse_response_frame,
+    send_request,
+)
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.observability.request_ids import current_request_id
-from agent_search_gateway.protocol import encode_request, send_request
-from agent_search_gateway.runtime import OptionPrivacy
+from agent_search_gateway.runtime.privacy import OptionPrivacy
+from agent_search_gateway.search.selection import SelectionIndex
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.acceptance import build_acceptance_runtime, build_filtering_acceptance_runtime
+
+
+async def test_production_start_serves_instance_config_and_rejects_legacy_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from tests.support.http import recording_response_transport
+    from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = RuntimePaths.default()
+    paths.config_file.parent.mkdir(parents=True)
+    transport, requests = recording_response_transport(
+        200, b'{"results":[{"url":"https://example.org/article","content":"snippet"}]}'
+    )
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", transport.handle_async_request
+    )
+    spawn = AsyncMock(side_effect=AssertionError("unexpected Agent launch"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    broken = EXAMPLE_TOML.replace('instance = "processor"', 'instance = "missing"')
+    paths.config_file.write_text(broken, encoding="utf-8")
+    invalid = ForegroundDaemon(paths, environ=EXAMPLE_ENV)
+    with pytest.raises(ConfigFailure) as failure:
+        async with asyncio.timeout(3):
+            await invalid.start()
+    assert failure.value.code == ErrorCode.CONFIG_ERROR
+    assert not invalid.ready.is_set()
+    assert not paths.socket_file.exists()
+    assert not requests
+    spawn.assert_not_called()
+
+    paths.config_file.write_text(EXAMPLE_TOML, encoding="utf-8")
+    daemon = ForegroundDaemon(paths, environ=EXAMPLE_ENV)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(daemon.start())
+        await daemon.ready.wait()
+        assert "fetch_llm.providers[0]" in failure.value.message
+        reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+        try:
+            writer.write(
+                b'{"type":"search","question":"old","providers":{"tavily":[{"interface":"web"}]}}\n'
+            )
+            await writer.drain()
+            rejected = parse_response_frame(await reader.readline())
+            assert isinstance(rejected, ErrorResponse)
+            assert rejected.error == ErrorCode.BAD_REQUEST
+            assert not requests
+            assert not list(paths.results_dir.iterdir())
+
+            writer.write(
+                b'{"type":"search","question":"Which studies evaluate retrieval?",'
+                b'"providers":{"tavily":[{"instance":"deep","extra_body":{"max_results":5}}]}}\n'
+            )
+            await writer.drain()
+            response = parse_response_frame(await reader.readline())
+            assert isinstance(response, SuccessResponse)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        await daemon.stop_for_test()
+
+    assert not paths.socket_file.exists()
+    spawn.assert_not_called()
+    assert [(r.method, str(r.url)) for r in requests] == [("POST", "https://tavily.test/search")]
+    assert json.loads(requests[0].content) == {
+        "query": "Which studies evaluate retrieval?",
+        "search_depth": "advanced",
+        "max_results": 5,
+    }
+    assert list(paths.results_dir.iterdir()) == [Path(response.text)]
+    assert json.loads(Path(response.text).read_text(encoding="utf-8")) == {
+        "type": "web",
+        "url": "https://example.org/article",
+        "abstract": "snippet",
+    }
 
 
 class _FakeSearch:
@@ -77,10 +163,8 @@ async def test_daemon_dispatches_agent_request_with_selectors_and_reserved_id(
     try:
         async with asyncio.timeout(2):
             await daemon.ready.wait()
-            one = SearchRequest(
-                question="one", providers={"a": (SearchEntry("m", interface="web"),)}
-            )
-            two = SearchRequest(question="two", providers={"b": (SearchEntry(interface="web"),)})
+            one = SearchRequest(question="one", providers={"a": (SearchEntry("m"),)})
+            two = SearchRequest(question="two", providers={"b": (SearchEntry("web"),)})
             three = SearchRequest(question="three")
             results = await asyncio.gather(
                 send_request(paths.socket_file, one),
@@ -98,9 +182,7 @@ async def test_daemon_dispatches_agent_request_with_selectors_and_reserved_id(
             ) == ErrorResponse(ErrorCode.NO_SEARCH_PROVIDERS, "No enabled search providers")
             assert await send_request(
                 paths.socket_file,
-                SearchRequest(
-                    question="bad-filter", providers={"missing": (SearchEntry(interface="web"),)}
-                ),
+                SearchRequest(question="bad-filter", providers={"missing": (SearchEntry("web"),)}),
             ) == ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
         assert runtime.search_orchestrator.calls[:3] == [
             (one, "22222222"),
@@ -118,18 +200,16 @@ async def test_daemon_dispatches_agent_request_with_selectors_and_reserved_id(
 
 class _FakeFetch:
     def __init__(self) -> None:
-        self.options: list[OptionsMap | None] = []
+        self.requests: list[URLFetchRequest] = []
 
-    async def url_fetch(
-        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
-    ) -> str:
-        self.options.append(deepcopy(options))
-        return f"fetch:{url}:{focus or '-'}"
+    async def url_fetch(self, request: URLFetchRequest) -> str:
+        self.requests.append(deepcopy(request))
+        return f"fetch:{request.url}:{request.focus or '-'}"
 
 
 class _FakeRuntime:
-    public_providers: ProviderInventory = ()
-    option_privacy = OptionPrivacy()
+    public_providers: PublicInventory = ()
+    option_privacy = OptionPrivacy(SelectionIndex.from_view({}), frozenset(), False)
 
     def __init__(self) -> None:
         self.search_orchestrator = _FakeSearch()
@@ -140,15 +220,87 @@ class _FakeRuntime:
         self.close_calls += 1
 
 
-async def test_status_returns_public_interfaces_without_a_request_id(
+@pytest.mark.parametrize("terminate", [False, True], ids=["stop", "sigterm"])
+async def test_shutdown_finishes_with_idle_and_backpressured_connections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminate: bool
+) -> None:
+    from agent_search_gateway.cli.commands import run_command
+    from agent_search_gateway.cli.parser import build_parser
+
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _FakeRuntime()
+    large = "x" * (4 << 20)
+
+    async def fetch(request: URLFetchRequest) -> str:
+        runtime.fetch_orchestrator.requests.append(request)
+        return large
+
+    monkeypatch.setattr(runtime.fetch_orchestrator, "url_fetch", fetch)
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    loop = asyncio.get_running_loop()
+    handlers: dict[int, Callable[[], None]] = {}
+    monkeypatch.setattr(loop, "add_signal_handler", handlers.__setitem__)
+    monkeypatch.setattr(loop, "remove_signal_handler", handlers.pop)
+    task = asyncio.create_task(
+        run_command(
+            build_parser().parse_args(["start"]),
+            paths,
+            daemon_factory=lambda *args, **kwargs: daemon,
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+    )
+    await asyncio.wait_for(daemon.ready.wait(), timeout=2)
+    idle, idle_writer = await asyncio.open_unix_connection(paths.socket_file)
+    blocked, blocked_writer = await asyncio.open_unix_connection(paths.socket_file)
+    request = URLFetchRequest("https://example.org/")
+    try:
+        async with asyncio.timeout(3):
+            idle_writer.write(encode_request(StatusRequest()))
+            assert parse_response_frame(await idle.readline()) == SuccessResponse(
+                '{"running":true,"providers":{}}'
+            )
+            blocked_writer.write(encode_request(request))
+            assert await blocked.readexactly(1) == b"{"
+            if terminate:
+                handlers[signal.SIGTERM]()
+            else:
+                assert await send_request(paths.socket_file, ShutdownRequest()) == SuccessResponse(
+                    "Daemon stopped."
+                )
+            await daemon.stopped.wait()
+            assert await idle.read() == b""
+            assert not paths.socket_file.exists()
+    finally:
+        for writer in (idle_writer, blocked_writer):
+            writer.close()
+            await writer.wait_closed()
+        await daemon.stop_for_test()
+        assert await task == (128 + signal.SIGTERM if terminate else 0)
+    assert not handlers
+    assert not daemon._connections and not daemon._idle_writers
+    assert runtime.fetch_orchestrator.requests == [request]
+    assert runtime.close_calls == 1
+
+
+async def test_status_returns_public_instances_without_a_request_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     runtime = _FakeRuntime()
 
-    def read_snapshot(self: _FakeRuntime) -> ProviderInventory:
+    def read_snapshot(self: _FakeRuntime) -> PublicInventory:
         assert daemon._state_lock.locked()
-        return (("valyu", ("web", "academic")),)
+        return (
+            PublicProvider(
+                "valyu",
+                "native",
+                (
+                    PublicInstance("general", "web", endpoint="search"),
+                    PublicInstance("papers", "academic", endpoint="search"),
+                ),
+            ),
+        )
 
     def unexpected_id() -> str:
         pytest.fail("status allocated a request ID")
@@ -165,12 +317,20 @@ async def test_status_returns_public_interfaces_without_a_request_id(
             assert isinstance(response, SuccessResponse)
             assert json.loads(response.text) == {
                 "running": True,
-                "providers": {"valyu": ["web", "academic"]},
+                "providers": {
+                    "valyu": {
+                        "type": "native",
+                        "instances": {
+                            "general": {"interface": "web", "endpoint": "search"},
+                            "papers": {"interface": "academic", "endpoint": "search"},
+                        },
+                    }
+                },
             }
             assert not daemon.shutting_down
             assert not daemon._active_workflows
             assert not runtime.search_orchestrator.calls
-            assert not runtime.fetch_orchestrator.options
+            assert not runtime.fetch_orchestrator.requests
             assert not list(paths.results_dir.iterdir())
     finally:
         await daemon.stop_for_test()
@@ -182,12 +342,17 @@ async def test_status_limits_the_twice_escaped_response(tmp_path: Path, excess: 
     paths = RuntimePaths.from_home(tmp_path)
     runtime = _FakeRuntime()
     prefix = "public-别名"
-    base = SuccessResponse('{"running":true,"providers":{"' + prefix + '":["web"]}}')
+    provider = {"type": "agent", "instances": {"general": {"interface": "web"}}}
+    base = SuccessResponse(
+        json.dumps({"running": True, "providers": {prefix: provider}}, separators=(",", ":"))
+    )
     # Each backslash occupies four bytes after the inner and outer JSON encodings.
     space = _MAX_RESPONSE_FRAME_BYTES - len(encode_response(base).removesuffix(b"\n"))
     count, padding = divmod(space, 4)
     alias = prefix + "\\" * count + "x" * (padding + excess)
-    runtime.public_providers = ((alias, ("web",)),)
+    runtime.public_providers = (
+        PublicProvider(alias, "agent", (PublicInstance("general", "web"),)),
+    )
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
     task = asyncio.create_task(daemon.start())
     try:
@@ -211,10 +376,58 @@ async def test_status_limits_the_twice_escaped_response(tmp_path: Path, excess: 
                 assert len(frame) - 1 == _MAX_RESPONSE_FRAME_BYTES
                 response = parse_response_frame(frame[:-1])
                 assert isinstance(response, SuccessResponse)
-                assert json.loads(response.text) == {"running": True, "providers": {alias: ["web"]}}
+                assert json.loads(response.text) == {
+                    "running": True,
+                    "providers": {alias: provider},
+                }
     finally:
         await daemon.stop_for_test()
         await task
+
+
+@pytest.mark.parametrize("excess", [0, 1])
+async def test_outbound_fetch_frame_limit_preserves_next_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excess: int
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _FakeRuntime()
+    prefix = "文\n"
+    size = _MAX_RESPONSE_FRAME_BYTES - len(encode_response(SuccessResponse(prefix))) + 1
+    text = prefix + "x" * (size + excess)
+
+    async def fetch(request: URLFetchRequest) -> str:
+        runtime.fetch_orchestrator.requests.append(request)
+        return text
+
+    monkeypatch.setattr(runtime.fetch_orchestrator, "url_fetch", fetch)
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    request = URLFetchRequest("https://example.org/")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(daemon.start())
+        await daemon.ready.wait()
+        reader, writer = await asyncio.open_unix_connection(
+            paths.socket_file, limit=_MAX_RESPONSE_FRAME_BYTES + 1
+        )
+        try:
+            writer.write(encode_request(request) + encode_request(StatusRequest()))
+            await writer.drain()
+            frame = await reader.readline()
+            if excess:
+                assert len(frame) < 128
+                assert parse_response_frame(frame) == ErrorResponse(
+                    ErrorCode.PROTOCOL_ERROR, "Daemon response frame is too large"
+                )
+            else:
+                assert len(frame) == _MAX_RESPONSE_FRAME_BYTES + 1
+                assert parse_response_frame(frame) == SuccessResponse(text)
+            assert parse_response_frame(await reader.readline()) == SuccessResponse(
+                '{"running":true,"providers":{}}'
+            )
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        await daemon.stop_for_test()
+    assert runtime.fetch_orchestrator.requests == [request]
 
 
 async def test_one_search_frame_owns_one_id_and_one_workflow(tmp_path: Path) -> None:
@@ -227,8 +440,8 @@ async def test_one_search_frame_owns_one_id_and_one_workflow(tmp_path: Path) -> 
         keywords=("one", "two"),
         question="compare",
         providers={
-            "web_main": (SearchEntry(extra_body={"nested": [1]}, interface="web"),),
-            "main": (SearchEntry("first", interface="web"), SearchEntry("second", interface="web")),
+            "web_main": (SearchEntry(extra_body={"nested": [1]}),),
+            "main": (SearchEntry("first"), SearchEntry("second")),
         },
         include_others=True,
     )
@@ -264,28 +477,28 @@ async def test_daemon_forwards_canonical_options_only_to_the_matching_workflow(
     requests = (
         SearchRequest(
             ("one",),
-            providers={"p": (SearchEntry(extra_body={"objective": "find"}, interface="web"),)},
+            providers={"p": (SearchEntry(extra_body={"objective": "find"}),)},
         ),
         SearchRequest(
             ("two",),
-            providers={
-                "arxiv": (SearchEntry(extra_body={"order": "newest"}, interface="academic"),)
-            },
+            providers={"arxiv": (SearchEntry(extra_body={"order": "newest"}),)},
         ),
         SearchRequest(
             question="three",
-            providers={"llm": (SearchEntry("m", {"top_p": 0.8}, interface="web"),)},
+            providers={"llm": (SearchEntry("m", {"top_p": 0.8}),)},
         ),
         SearchRequest(("default",)),
     )
-    fetch = URLFetchRequest("https://example.com", options={"p": {"p": {"list": [True]}}})
+    fetch = URLFetchRequest(
+        "https://example.com", options={"p": FetchOverrides(extra_body={"p": {"list": [True]}})}
+    )
     try:
         async with asyncio.timeout(3):
             await daemon.ready.wait()
             for item in (*requests, fetch):
                 assert isinstance(await send_request(paths.socket_file, item), SuccessResponse)
         assert [request for request, _ in runtime.search_orchestrator.calls] == list(requests)
-        assert runtime.fetch_orchestrator.options == [{"p": {"p": {"list": [True]}}}]
+        assert runtime.fetch_orchestrator.requests == [fetch]
     finally:
         await daemon.stop_for_test()
         await task
@@ -300,17 +513,13 @@ async def test_daemon_forwards_selectors_and_defaults_over_socket(tmp_path: Path
     )
     task = asyncio.create_task(daemon.start())
     requests = [
-        SearchRequest(("query",), providers={"exa": (SearchEntry(interface="web"),)}),
+        SearchRequest(("query",), providers={"exa": (SearchEntry("web"),)}),
         SearchRequest(("query",)),
-        SearchRequest(("query",), providers={"arxiv": (SearchEntry(interface="academic"),)}),
+        SearchRequest(("query",), providers={"arxiv": (SearchEntry("query"),)}),
         SearchRequest(("query",), include_others=False),
-        SearchRequest(
-            question="prompt", providers={"openai_main": (SearchEntry(interface="web"),)}
-        ),
-        SearchRequest(question="prompt", providers={"openai_main": (SearchEntry("gpt-5"),)}),
-        SearchRequest(
-            question="prompt", providers={"openai_main": (SearchEntry("gpt-5", interface="web"),)}
-        ),
+        SearchRequest(question="prompt", providers={"openai_main": (SearchEntry("web"),)}),
+        SearchRequest(question="prompt", providers={"openai_main": (SearchEntry(),)}),
+        SearchRequest(question="prompt", providers={"openai_main": (SearchEntry("mini"),)}),
         SearchRequest(question="prompt"),
     ]
     try:
@@ -336,14 +545,10 @@ async def test_daemon_concurrent_llm_selectors_keep_request_identity(tmp_path: P
     )
     task = asyncio.create_task(daemon.start())
     requests = [
+        SearchRequest(question="provider-only", providers={"openai_main": (SearchEntry(),)}),
+        SearchRequest(question="instance", providers={"openai_main": (SearchEntry("mini"),)}),
         SearchRequest(
-            question="provider-only", providers={"openai_main": (SearchEntry(interface="web"),)}
-        ),
-        SearchRequest(
-            question="model", providers={"openai_main": (SearchEntry("gpt-5", interface="web"),)}
-        ),
-        SearchRequest(
-            question="both", providers={"azure_main": (SearchEntry("gpt-5", interface="web"),)}
+            question="both", providers={"azure_main": (SearchEntry("mini", {"top_p": 0.8}),)}
         ),
         SearchRequest(question="default"),
     ]
@@ -382,7 +587,7 @@ async def test_daemon_loads_runtime_binds_socket_and_dispatches_typed_requests(
     for request in (
         SearchRequest(("hello",)),
         SearchRequest(question="find"),
-        SearchRequest(("papers",), providers={"arxiv": (SearchEntry(interface="academic"),)}),
+        SearchRequest(("papers",), providers={"arxiv": (SearchEntry("query"),)}),
     ):
         response = await send_request(paths.socket_file, request)
         assert isinstance(response, SuccessResponse)
@@ -421,6 +626,11 @@ async def test_daemon_loads_runtime_binds_socket_and_dispatches_typed_requests(
 
 
 async def test_restart_discards_mixed_search_admissions_and_keeps_results(tmp_path: Path) -> None:
+    from tests.support.acceptance import (
+        build_acceptance_runtime,
+        build_filtering_acceptance_runtime,
+    )
+
     paths = RuntimePaths.from_home(tmp_path)
     first = build_acceptance_runtime(paths)
     daemon = ForegroundDaemon(
@@ -435,7 +645,7 @@ async def test_restart_discards_mixed_search_admissions_and_keeps_results(tmp_pa
             request = SearchRequest(("term",), question="compare")
             assert await send_request(paths.socket_file, request) == SuccessResponse(str(path))
             assert first.store.get(url) is not None
-            assert [p.calls for p in first.academic_providers] == [["compare"]] * 3
+            assert [p.calls for p in first.academic_providers] == [["term"]] * 3
             assert first.oa_resolver.calls == ["10.1000/acceptance-shared"]
             saved = path.read_bytes()
             assert b"https://example.com/llm" in saved
@@ -457,8 +667,8 @@ async def test_restart_discards_mixed_search_admissions_and_keeps_results(tmp_pa
                 question="compare",
                 providers={
                     "openai_main": (
-                        SearchEntry(interface="web"),
-                        SearchEntry("gpt-5-mini", interface="web"),
+                        SearchEntry("web"),
+                        SearchEntry("mini"),
                     )
                 },
             )
@@ -472,6 +682,55 @@ async def test_restart_discards_mixed_search_admissions_and_keeps_results(tmp_pa
         await restarted.stop_for_test()
         await task
     assert first.close_calls == fresh.close_calls == 1
+
+
+@pytest.mark.parametrize("failure", ["results_file", "socket_directory", "stale_socket"])
+async def test_start_reports_filesystem_failure_without_taking_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from agent_search_gateway.cli.commands import run_command
+    from agent_search_gateway.cli.parser import build_parser
+
+    paths = RuntimePaths(tmp_path / "config", tmp_path / "run" / "daemon.sock", tmp_path / "out")
+    if failure == "socket_directory":
+        paths.socket_file.parent.write_text("keep")
+    else:
+        paths.socket_file.parent.mkdir()
+    if failure == "results_file":
+        paths.results_dir.write_text("keep")
+    if failure == "stale_socket":
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+            stale.bind(str(paths.socket_file))
+        original = paths.socket_file.lstat()
+        lstat = Path.lstat
+        calls = 0
+
+        def fail_second_inspection(path: Path) -> os.stat_result:
+            nonlocal calls
+            if path == paths.socket_file:
+                calls += 1
+                if calls == 2:
+                    raise PermissionError("private diagnostic")
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", fail_second_inspection)
+
+    stdout = StringIO()
+    stderr = StringIO()
+    result = await run_command(
+        build_parser().parse_args(["start"]), paths, stdout=stdout, stderr=stderr
+    )
+    assert result == 1 and not stdout.getvalue()
+    error = stderr.getvalue()
+    assert "private diagnostic" not in error and "Traceback" not in error
+    if failure == "stale_socket":
+        assert "inspect daemon socket" in error and calls == 2
+        assert paths.socket_file.lstat().st_ino == original.st_ino
+    else:
+        assert "directory" in error
+        target = paths.results_dir if failure == "results_file" else paths.socket_file.parent
+        assert target.read_text() == "keep"
+        assert not paths.socket_file.exists()
 
 
 async def test_daemon_rejects_live_socket_and_recovers_stale_socket(tmp_path: Path) -> None:
@@ -571,3 +830,77 @@ async def test_daemon_cancellation_cleans_up_runtime_and_socket(tmp_path: Path) 
 
     assert runtime.close_calls == 1
     assert not paths.socket_file.exists()
+
+
+async def test_startup_preserves_listener_created_after_probe(tmp_path: Path) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _FakeRuntime()
+    with socket.socket(socket.AF_UNIX) as competitor:
+
+        def occupy_path() -> _FakeRuntime:
+            competitor.bind(str(paths.socket_file))
+            competitor.listen(1)
+            return runtime
+
+        daemon = ForegroundDaemon(paths, runtime_factory=occupy_path)
+        with pytest.raises(ConfigFailure, match="Failed to bind"):
+            async with asyncio.timeout(1):
+                await daemon.start()
+        assert not daemon.ready.is_set()
+        assert runtime.close_calls == 1
+        assert paths.socket_file.is_socket()
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.connect(str(paths.socket_file))
+            competitor.settimeout(1)
+            peer, _ = competitor.accept()
+            peer.close()
+
+
+async def test_shutdown_leaves_replacement_symlink_untouched(tmp_path: Path) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    daemon = ForegroundDaemon(paths, runtime_factory=_FakeRuntime)
+    moved = tmp_path / "moved.sock"
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        tasks.create_task(daemon.start())
+        await daemon.ready.wait()
+        paths.socket_file.rename(moved)
+        paths.socket_file.symlink_to(moved)
+        await daemon.stop_for_test()
+    assert paths.socket_file.is_symlink()
+    assert moved.is_socket()
+
+
+async def test_dispatch_failure_before_binding_does_not_leak_or_break_next_frame(
+    tmp_path: Path, caplog: LogCaptureFixture
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    runtime = _FakeRuntime()
+
+    def unavailable_id() -> str:
+        raise RuntimeError("private failure context")
+
+    daemon = ForegroundDaemon(
+        paths, runtime_factory=lambda: runtime, request_id_factory=unavailable_id, debug=True
+    )
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        tasks.create_task(daemon.start())
+        await daemon.ready.wait()
+        reader, writer = await asyncio.open_unix_connection(paths.socket_file)
+        try:
+            writer.write(encode_request(SearchRequest(question="private query")))
+            writer.write(encode_request(StatusRequest()))
+            await writer.drain()
+            assert parse_response_frame(await reader.readline()) == ErrorResponse(
+                ErrorCode.PROTOCOL_ERROR, "Internal daemon error"
+            )
+            assert parse_response_frame(await reader.readline()) == SuccessResponse(
+                '{"running":true,"providers":{}}'
+            )
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        await daemon.stop_for_test()
+    assert "private failure context" not in caplog.text
+    assert "private query" not in caplog.text
+    assert not runtime.search_orchestrator.calls
+    assert not daemon._request_ids._active

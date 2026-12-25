@@ -13,29 +13,33 @@ import httpx
 import pytest
 
 import agent_search_gateway
-from agent_search_gateway.cli import _request_from_args, build_parser
-from agent_search_gateway.config import (
-    ResolvedConfig,
-    load_toml,
-    resolve_config,
-    resolve_retry_policy,
-)
+from agent_search_gateway.cli.parser import build_parser, request_from_args
+from agent_search_gateway.config.connections import ResolvedProvider as InstanceProvider
+from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
+from agent_search_gateway.config.resolve import ResolvedConfig as InstanceConfig
+from agent_search_gateway.config.resolve import resolve_config as resolve_instances
 from agent_search_gateway.contracts.execution import LLMInvocation
-from agent_search_gateway.errors import ConfigFailure
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.provider_config import ResolvedProvider
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
+    SearchEntry,
+    SearchRequest,
+    URLFetchRequest,
+    parse_fetch_request,
+    parse_search_request,
 )
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.errors import ConfigFailure
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.assembly import Runtime as InstanceRuntime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.alphaxiv import AlphaXivRecorder
-from tests.support.endpoint_cases import CaseKey
+from tests.support.endpoint_cases import BINDING_KEYS, ENDPOINT_CASES, CaseKey
 from tests.support.provider_default_cases import V9_FIELDS
 from tests.support.provider_option_cases import (
+    MIGRATIONS,
     PARALLEL_EXAMPLE_FETCH,
     PARALLEL_EXAMPLE_SEARCH,
     operation_keys,
@@ -45,6 +49,7 @@ from tests.support.provider_option_examples import (
     assert_alphaxiv_calls,
     check_example_request,
     run_search_example,
+    template_row,
 )
 from tests.support.template_config import anonymous_dblp_rates, assert_fresh_template
 from tests.support.template_config import stub_environment as _stub_environment
@@ -52,19 +57,100 @@ from tests.support.template_config import stub_environment as _stub_environment
 _ROOT = Path(__file__).parents[2]
 
 
-def _provider(config: ResolvedConfig, name: str) -> ResolvedProvider:
+async def test_example_preserves_enabled_operations_after_branch_split(tmp_path: Path) -> None:
+    from tests.support.template_config import expected_template_instances
+
+    example = _ROOT / "config.example.toml"
+    raw = tomllib.loads(example.read_text(encoding="utf-8"))
+    fragment = tomllib.loads((_ROOT / "config.youcom-free.fragment.toml").read_text("utf-8"))
+    target = normalize_url("https://example.test/article")
+    calls: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and str(request.url) == "https://api.you.com/mcp/free"
+        assert "authorization" not in request.headers and "x-api-key" not in request.headers
+        body = json.loads(request.content)
+        assert body["method"] == "tools/call"
+        params = body["params"]
+        assert set(params) == {"name", "arguments", "_meta"}
+        assert params["_meta"]["io.modelcontextprotocol/clientInfo"] == {
+            "name": "agent-search-gateway",
+            "version": agent_search_gateway.__version__,
+        }
+        calls.append({"name": params["name"], "arguments": params["arguments"]})
+        payload: dict[str, object] = {"results": {"web": []}}
+        if body["params"]["name"] == "you-extract":
+            payload = {
+                "output": {"url": str(target), "contents": {"full_page": {"markdown": "OK"}}}
+            }
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": payload}},
+        )
+
+    for free in (False, True):
+        if free:
+            raw["providers"]["youcom"] = fragment["providers"]["youcom"]
+        env = _stub_environment(raw)
+        if free:
+            assert "YDC_API_KEY" not in env
+        expected = expected_template_instances(free_youcom=free)
+        config = resolve_instances(raw, builtin_definitions(), env)
+        assert [
+            (row.key, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
+            for provider in config.providers
+            for row in provider.instances
+        ] == expected
+        enabled = {key: role for key, _, role, active, _, _ in expected if active}
+        assert len(enabled) == (37 if free else 35)
+        assert config.fetch_order == tuple(key for key, role in enabled.items() if role == "fetch")
+        assert config.fetch_llm.public_pool.keys == (InstanceKey("openai_main", "processing"),)
+        runtime = await InstanceRuntime.build(
+            config,
+            RuntimePaths.from_home(tmp_path),
+            http_client_factory=lambda **_: httpx.AsyncClient(
+                transport=httpx.MockTransport(respond)
+            ),
+        )
+        try:
+            assert list(runtime.bindings.directory) == list(enabled)
+            assert [
+                InstanceKey(provider.name, row.name)
+                for provider in runtime.public_providers
+                for row in provider.instances
+            ] == [key for key, role in enabled.items() if role != "processing"]
+            assert calls == []
+            if free:
+                search = runtime.bindings.search_view[InstanceKey("youcom", "search")].target
+                fetch = runtime.bindings.fetch_view[InstanceKey("youcom", "contents")].target
+                assert isinstance(search, PooledWebProvider) and isinstance(
+                    fetch, PooledWebProvider
+                )
+                assert await search.search("example") == []
+                assert (await fetch.fetch(target)).content == "OK"
+        finally:
+            await runtime.aclose()
+    assert calls == [
+        {"name": "you-search", "arguments": {"query": "example"}},
+        {"name": "you-extract", "arguments": {"url": str(target)}},
+    ]
+    assert_fresh_template(example)
+
+
+def _enabled(provider: InstanceProvider) -> set[str]:
+    return {row.interface for row in provider.instances if row.enabled}
+
+
+def _configured(config: InstanceConfig, name: str) -> InstanceProvider:
     [provider] = [p for p in config.providers if p.name == name]
     return provider
 
 
 def _enable_native_search_and_fetch(tables: dict[str, Any]) -> None:
-    for registration in build_default_registry().list_in_registration_order():
-        if registration.name in tables:
-            table = tables[registration.name]
-            table["web"]["enabled"] = registration.capabilities.search
-            table["fetch"]["enabled"] = registration.capabilities.fetch
-    for academic in build_default_academic_registry().list_in_registration_order():
-        tables[academic.name]["academic"]["enabled"] = True
+    for case in ENDPOINT_CASES:
+        if case.provider in tables and case.default_interface != "resolve":
+            for row in tables[case.provider][case.endpoint]:
+                row["enabled"] = True
 
 
 def test_installed_template_migration_keeps_existing_brightdata_settings() -> None:
@@ -94,7 +180,7 @@ def test_stub_environment_distinguishes_keys_and_contacts_by_field() -> None:
 def test_dblp_template_identifies_this_package() -> None:
     raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     dblp = raw.get("providers", {}).get("dblp", {})
-    academic = dblp.get("academic", {})
+    [academic] = dblp["search_publ"]
     assert academic.get("extra_body") == {
         "app": "agent-search-gateway_" + agent_search_gateway.__version__
     }
@@ -124,24 +210,18 @@ def test_dblp_template_guard_requires_prerelease_suffix(
 def test_dblp_template_guard_rejects_drift(tmp_path: Path, mutation: str) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     version = agent_search_gateway.__version__
-    line = f'academic.extra_body.app = "agent-search-gateway_{version}"'
+    line = f'extra_body.app = "agent-search-gateway_{version}"'
     assert source.count(line) == 1
     copy = tmp_path / "config.toml"
     if mutation == "credential":
         header = "[[providers.dblp.credentials]]"
         source = source.replace(line, "").replace(header, header + "\n" + line)
     elif mutation == "extra":
-        source = source.replace(line, line + "\nacademic.extra_body.h = 9")
+        source = source.replace(line, line + "\nextra_body.h = 9")
     else:
         source = source.replace(line, line.replace(version, "1.0.0"))
         raw = tomllib.loads(source)
-        resolve_config(
-            raw,
-            build_default_registry(),
-            _stub_environment(raw),
-            academic_registry=build_default_academic_registry(),
-            oa_resolver_registry=build_default_oa_resolver_registry(),
-        )
+        resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
     copy.write_text(source, encoding="utf-8")
     with pytest.raises(AssertionError):
         assert_fresh_template(copy)
@@ -155,22 +235,33 @@ def test_disabled_templates_preserve_existing_provider_settings() -> None:
     raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     env = _stub_environment(raw)
     del env["ALPHAXIV_API_KEY"], env["EPOCHAL_API_KEY"]
-    registry = build_default_registry()
-    academic = build_default_academic_registry()
-    fresh = resolve_config(raw, registry, env, academic_registry=academic)
+    registry = builtin_definitions()
+    fresh = resolve_instances(raw, registry, env)
     del raw["providers"]["alphaxiv"], raw["providers"]["epochal"]
-    previous = resolve_config(raw, registry, env, academic_registry=academic)
+    previous = resolve_instances(raw, registry, env)
 
     assert fresh.fetch_order == previous.fetch_order
     excluded = {"alphaxiv", "epochal"}
     for name in excluded:
-        provider = _provider(fresh, name)
-        assert not provider.interfaces and not provider.credentials
+        provider = _configured(fresh, name)
+        assert not provider.active and not provider.credentials
     current = [p for p in fresh.providers if p.name not in excluded]
     original = previous.providers
     for new, old in zip(current, original, strict=True):
         # Secret wrappers use identity equality. Compare every other member field.
-        assert replace(new, credentials=()) == replace(old, credentials=())
+        assert replace(new, credentials=(), instances=()) == replace(
+            old, credentials=(), instances=()
+        )
+        for current_row, previous_row in zip(new.instances, old.instances, strict=True):
+            if current_row.kind == "llm":
+                # Each parse creates a new validation closure bound to the same protocol.
+                assert current_row.policy is not None and previous_row.policy is not None
+                assert replace(current_row.policy, validate_layer=None) == replace(
+                    previous_row.policy, validate_layer=None
+                )
+                assert replace(current_row, policy=None) == replace(previous_row, policy=None)
+            else:
+                assert current_row == previous_row
         for left, right in zip(new.credentials, old.credentials, strict=True):
             assert replace(left, api_key=None, contact_email=None) == replace(
                 right, api_key=None, contact_email=None
@@ -187,10 +278,8 @@ async def test_epochal_omits_optional_fields(tmp_path: Path, operation: str) -> 
 
 async def test_alphaxiv_template_requires_explicit_discovery_effort(tmp_path: Path) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
-    raw = tomllib.loads(
-        source.replace("academic.extra_body.difficulty = 5", "academic.extra_body.difficulty = 8")
-    )
-    table = raw["providers"]["alphaxiv"]["academic"]
+    raw = tomllib.loads(source.replace("extra_body.difficulty = 5", "extra_body.difficulty = 8"))
+    table = raw["providers"]["alphaxiv"]["discover_papers"][0]
     assert table["extra_body"] == {"difficulty": 8}
     await check_example_request(
         tmp_path, raw, ("alphaxiv", "discover_papers", "academic"), {"difficulty": 8}
@@ -198,40 +287,35 @@ async def test_alphaxiv_template_requires_explicit_discovery_effort(tmp_path: Pa
 
     table["enabled"] = True
     del table["extra_body"]["difficulty"]
-    path = "providers.alphaxiv.academic.extra_body.difficulty"
+    path = "providers.alphaxiv.discover_papers[0].extra_body.difficulty"
     with pytest.raises(ConfigFailure, match=re.escape(path)):
-        resolve_config(
-            raw,
-            build_default_registry(),
-            _stub_environment(raw),
-            academic_registry=build_default_academic_registry(),
-        )
+        resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
 
 
 def _native_options(source: str) -> dict[tuple[CaseKey, str], int]:
     lines: dict[tuple[CaseKey, str], int] = {}
     header = ""
+    role = ""
     for index, line in enumerate(source.splitlines()):
-        stripped = line.strip()
-        if stripped.startswith("["):
-            header = stripped
-        if not header.startswith(("[providers.", "[[providers.")):
+        if line.startswith("["):
+            header = line
+            role = ""
+        if line.startswith("interface = "):
+            role = tomllib.loads(line)["interface"]
+        if not re.match(r"#\s*(?:\w+\.)?extra_body\.", line):
             continue
-        if not re.match(r"#\s*(?:\w+\.)?extra_body\.", stripped):
-            continue
-        provider = re.fullmatch(r"\[providers\.(\w+)\]", header)
-        assignment = re.fullmatch(
-            r"# (web|academic|fetch|resolve)\.extra_body\.([\w.]+) = .+", line
-        )
+        provider = re.fullmatch(r"\[\[providers\.(\w+)\.(\w+)\]\]", header)
+        assignment = re.fullmatch(r"# extra_body\.([\w.]+) = .+", line)
         assert provider and assignment, (header, line)
-        interface, path = assignment.groups()
-        keys = operation_keys(provider[1], interface)
-        if provider[1] == "baiduqianfan":
-            keys = tuple(key for key in keys if key[1] == path.split(".", 1)[0])
-        elif provider[1] == "alphaxiv" and interface == "academic":
-            keys = (("alphaxiv", "discover_papers", "academic"),)
-        [binding] = keys
-        key = binding, path
+        matches = [
+            (case.provider, case.endpoint, interface)
+            for case in ENDPOINT_CASES
+            if (case.provider, case.endpoint) == provider.groups()
+            for interface in case.interfaces
+            if not role or interface == role
+        ]
+        assert len(matches) == 1, (header, line)
+        key = matches[0], assignment[1]
         assert key not in lines, key
         lines[key] = index
     return lines
@@ -253,7 +337,7 @@ def test_commented_native_options_match_review() -> None:
         "open_websearch": ("share", "daemon", "10"),
     }
     for name, terms in warnings.items():
-        block = source.split(f"[providers.{name}]\n")[1].split("\n[")[0]
+        block = source.split(f"[providers.{name}]\n")[1].split("\n[providers.")[0]
         assert all(term in block for term in terms), name
 
 
@@ -274,9 +358,8 @@ async def test_uncommented_option_reaches_only_its_operation(
 ) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     raw = tomllib.loads(_uncomment(source, key, path))
-    name, _, interface = key
     expected = tomllib.loads(source)
-    fields = expected["providers"][name][interface].setdefault("extra_body", {})
+    fields = template_row(expected, key).setdefault("extra_body", {})
     parts = path.split(".")
     delta = {parts[-1]: value}
     for parent in reversed(parts[:-1]):
@@ -293,30 +376,26 @@ async def test_uncommented_option_reaches_only_its_operation(
 @pytest.mark.parametrize("flag", ["js_render", "premium_proxy"])
 def test_template_rejects_zenrows_auto_and_manual_options(operation: str, flag: str) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
-    raw = tomllib.loads(
-        _uncomment(
-            source, ("zenrows", "scrape", "web" if operation == "search" else "fetch"), "mode"
-        )
-    )
-    table = raw["providers"]["zenrows"]
-    interface = "web" if operation == "search" else operation
-    table[interface]["enabled"] = True
-    table[interface]["extra_body"][flag] = False
+    key: CaseKey = ("zenrows", "scrape", "web" if operation == "search" else "fetch")
+    raw = tomllib.loads(_uncomment(source, key, "mode"))
+    row = template_row(raw, key)
+    row["enabled"] = True
+    row["extra_body"][flag] = False
     with pytest.raises(ConfigFailure) as error:
-        resolve_config(raw, build_default_registry(), _stub_environment(raw))
+        resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
     assert error.value.code == "config_error"
 
 
 def test_template_rejects_native_option_in_credentials() -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     header = "[[providers.firecrawl.credentials]]"
-    option = "# fetch.extra_body.parsers = []"
+    option = "# extra_body.parsers = []"
     misplaced = source.replace(option, "").replace(header, f"{header}\n{option}", 1)
     with pytest.raises(AssertionError):
         _native_options(misplaced)
     raw = tomllib.loads(misplaced.replace(option, option.removeprefix("# ")))
     with pytest.raises(ConfigFailure) as error:
-        resolve_config(raw, build_default_registry(), _stub_environment(raw))
+        resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
     assert error.value.code == "config_error"
 
 
@@ -324,47 +403,36 @@ def test_template_rejects_native_option_in_credentials() -> None:
 async def test_example_config_resolves_each_credential_with_stub_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enable_templates: bool
 ) -> None:
-    from agent_search_gateway.doctor import run_doctor
+    from agent_search_gateway.doctor.checks import run_doctor
 
     raw = load_toml(_ROOT / "config.example.toml")
-    registry = build_default_registry()
-    # Validate the unchanged source before exercising opt-in template variants.
-    resolve_config(
-        raw,
-        registry,
-        _stub_environment(raw),
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
-    )
+    registry = builtin_definitions()
+    resolve_instances(raw, registry, _stub_environment(raw))
     if enable_templates:
         providers = raw["providers"]
         assert isinstance(providers, dict)
         _enable_native_search_and_fetch(providers)
-        providers["unpaywall"]["resolve"]["enabled"] = True
-    config = resolve_config(
-        raw,
-        registry,
-        _stub_environment(raw),
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
-    )
+        providers["unpaywall"]["doi"][0]["enabled"] = True
+    config = resolve_instances(raw, registry, _stub_environment(raw))
     enabled = [p for p in config.providers if p.kind == "native" and p.active]
     assert all(provider.credentials for provider in enabled)
     assert all(bool(p.credentials) == p.active for p in config.providers if p.kind != "agent")
-    search = _provider(config, "openai_main").interfaces["web"].invocation
-    assert isinstance(search, LLMInvocation)
-    (public,) = config.fetch_llm.public_pool.invocations
+    web, processing = _configured(config, "openai_main").instances
+    search = web.invocation
+    public = processing.invocation
+    assert isinstance(search, LLMInvocation) and isinstance(public, LLMInvocation)
+    assert config.fetch_llm.public_pool.keys == (processing.key,)
     assert (search.provider, search.model) == ("openai_main", "gpt-4o-mini")
     assert (public.provider, public.model) == (search.provider, search.model)
     assert search.extra_body == public.extra_body == {}
     assert config.fetch_llm.public_pool.provider_strategy == "round_robin"
     for stage in ("judge", "safety", "content_clean", "focus_summary"):
-        assert getattr(config.fetch_llm, stage).invocations == ()
+        assert getattr(config.fetch_llm, stage).keys == ()
     if enable_templates:
-        assert sum("web" in p.interfaces or "fetch" in p.interfaces for p in enabled) == 31
-        assert sum("academic" in p.interfaces for p in enabled) == 8
-        assert sum(len(p.interfaces) for p in enabled) == 61
-        assert _provider(config, "unpaywall").credentials
+        assert sum(any(i.interface in {"web", "fetch"} for i in p.instances) for p in enabled) == 31
+        assert sum(any(i.interface == "academic" for i in p.instances) for p in enabled) == 8
+        assert sum(len(p.instances) for p in enabled) == 64
+        assert _configured(config, "unpaywall").credentials
 
     # Diagnose the on-disk example and an opt-in open-webSearch variant.
     # All applicable network traffic is local mock, with an explicit call count.
@@ -372,10 +440,10 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     paths.config_file.parent.mkdir(parents=True)
     example = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     if enable_templates:
-        disabled = "[providers.open_websearch]\nweb.enabled = false\nfetch.enabled = false"
-        enabled_block = "[providers.open_websearch]\nweb.enabled = true\nfetch.enabled = true"
-        assert example.count(disabled) == 1
-        example = example.replace(disabled, enabled_block, 1)
+        for endpoint in ("search", "fetch_web"):
+            disabled = f"[[providers.open_websearch.{endpoint}]]\nenabled = false"
+            assert example.count(disabled) == 1
+            example = example.replace(disabled, disabled.replace("false", "true"), 1)
     paths.config_file.write_text(example, encoding="utf-8")
     observed: list[httpx.Request] = []
 
@@ -448,20 +516,37 @@ def test_documented_native_llm_examples_resolve(
     assert all(line.startswith("# ") or line == "#" for line in lines)
     enabled = "\n".join(line.removeprefix("#").removeprefix(" ") for line in lines)
     raw = tomllib.loads(example[: block.start()] + enabled + example[block.end() :])
-    config = resolve_config(raw, build_default_registry(), _stub_environment(raw))
+    config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
 
-    provider = _provider(config, alias)
+    provider = _configured(config, alias)
     assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
     (credential,) = provider.credentials
     assert credential.options["api_url"] == base_url
     assert credential.api_key_env == env_name
     assert credential.api_key is not None
-    invocation = provider.interfaces["web"].invocation
+    invocation = provider.instances[0].invocation
     assert isinstance(invocation, LLMInvocation)
     if alias == "openai_responses":
-        assert credential.quota_ref is _provider(config, "openai_main").credentials[0].quota_ref
+        assert credential.quota_ref is _configured(config, "openai_main").credentials[0].quota_ref
     assert invocation.model.strip()
     assert invocation.extra_body == options
+
+
+def test_template_judge_example_uses_only_its_processing_instance() -> None:
+    example = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
+    start = example.index("# [[providers.openai_main.instances]]")
+    end = example.index("# Each pool independently", start)
+    block = "\n".join(line.removeprefix("# ") for line in example[start:end].splitlines())
+    raw = tomllib.loads(example[:start] + block + "\n" + example[end:])
+    config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+    web, shared, judge = _configured(config, "openai_main").instances
+    assert config.fetch_llm.public_pool.keys == (shared.key,)
+    assert config.fetch_llm.judge.keys == (judge.key,)
+    assert config.fetch_llm.judge.provider_strategy == "fill_first"
+    assert (web.interface, shared.interface, judge.interface) == ("web", "processing", "processing")
+    assert web.model == shared.model == "gpt-4o-mini"
+    assert web.defaults == shared.defaults == {}
+    assert judge.model == "gpt-4o" and judge.defaults == {"temperature": 0}
 
 
 def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -> None:
@@ -494,66 +579,72 @@ def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -
         blocks = re.findall(r"^```toml\n(.*?)^```", section, flags=re.MULTILINE | re.DOTALL)
         assert len(blocks) == 1, f"Expected one complete TOML block under {heading}"
         raw = tomllib.loads(blocks[0])
-        config = resolve_config(raw, build_default_registry(), _stub_environment(raw))
+        config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
         llm = config.fetch_llm
         assert {provider.name for provider in config.providers} == {"openai_main", "openai_review"}
         assert all(p.kind == "llm" and p.credentials for p in config.providers)
-        assert not _provider(config, "openai_review").interfaces
-        assert _provider(config, "openai_main").interfaces["web"].invocation == LLMInvocation(
+        assert _enabled(_configured(config, "openai_review")) == {"processing"}
+        calls = {row.key: row.invocation for p in config.providers for row in p.instances}
+        assert calls.pop(InstanceKey("openai_main", "web")) == LLMInvocation(
             provider="openai_main", model="gpt-4o-mini", extra_body={}
         )
-        search = raw["providers"]["openai_main"]["web"]
-        assert search == {"enabled": True, "model": "gpt-4o-mini"}
+        assert calls == {
+            InstanceKey("openai_review", "review"): old_stages["judge"],
+            InstanceKey("openai_main", "shared"): old_public,
+            InstanceKey("openai_main", "clean"): old_stages["content_clean"],
+        }
 
         if heading == headings[0]:
-            assert llm.public_pool.invocations == (old_public,)
+            assert llm.public_pool.keys == (InstanceKey("openai_main", "shared"),)
             assert llm.public_pool.provider_strategy == "fill_first"
             assert llm.judge.provider_strategy == "round_robin"
             assert llm.content_clean.provider_strategy == "fill_first"
             for stage, old_invocation in old_stages.items():
                 pool = getattr(llm, stage)
                 expected = () if old_invocation == old_public else (old_invocation,)
-                assert pool.invocations == expected
+                invocations = tuple(calls[key] for key in pool.keys)
+                assert invocations == expected
                 # The migrated public invocation is a real, distinct fallback
                 # after either explicit stage invocation, not inherited fields.
-                assert pool.invocations + llm.public_pool.invocations == (
+                assert invocations + tuple(calls[key] for key in llm.public_pool.keys) == (
                     (old_public,) if not expected else (old_invocation, old_public)
                 )
         else:
             fetch = raw["fetch_llm"]
             assert "providers" not in fetch
-            assert llm.public_pool.invocations == ()
+            assert llm.public_pool.keys == ()
             for stage, old_invocation in old_stages.items():
                 pool = getattr(llm, stage)
-                assert pool.invocations == (old_invocation,)
+                assert tuple(calls[key] for key in pool.keys) == (old_invocation,)
                 assert pool.provider_strategy == "round_robin"
 
 
 async def test_doctor_points_to_fetch_migration_and_preserves_the_old_file(tmp_path: Path) -> None:
-    from agent_search_gateway.doctor import run_doctor
-    from tests.doctor._support import environment_name, write_valid_config
+    from agent_search_gateway.doctor.checks import run_doctor
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    paths.config_file.parent.mkdir(parents=True)
+    paths.config_file.write_text(PROCESSOR_TOML + PUBLIC_POOL_TOML, encoding="utf-8")
     with paths.config_file.open("a", encoding="utf-8") as config_file:
         config_file.write('\n[global_default_llm]\nextra_body = { private = "migration-marker" }\n')
     original = paths.config_file.read_bytes()
 
-    report = await run_doctor(paths, environ={environment_name(): "synthetic"})
+    report = await run_doctor(paths, environ={"POST_KEY": "synthetic"})
     assert report.exit_code == 1
     assert "global_default_llm" in report.checks[0].message
-    assert "providers.<name>.web" in report.checks[0].message
-    assert "README.md#fetch-llm-configuration-migration" in report.checks[0].message
+    assert "explicit LLM instances and fetch_llm pools" in report.checks[0].message
     assert "migration-marker" not in repr(report)
     assert paths.config_file.read_bytes() == original
 
 
 async def test_free_fragment_doctor_and_shared_anonymous_limits(tmp_path: Path) -> None:
-    from agent_search_gateway.doctor import run_doctor
-    from tests.doctor._support import environment_name, write_valid_config
+    from agent_search_gateway.doctor.checks import run_doctor
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    paths.config_file.parent.mkdir(parents=True)
+    paths.config_file.write_text(PROCESSOR_TOML + PUBLIC_POOL_TOML, encoding="utf-8")
     fragment = (_ROOT / "config.youcom-free.fragment.toml").read_text(encoding="utf-8")
     policy = (
         "\nmax_concurrency = 2\nmin_interval_seconds = 0.5\n"
@@ -565,14 +656,14 @@ async def test_free_fragment_doctor_and_shared_anonymous_limits(tmp_path: Path) 
             '\n[[providers.youcom.credentials]]\napi_url = "https://api.you.com/mcp/free"\n'
         )
     raw = load_toml(paths.config_file)
-    env = {environment_name(): "present"}
+    env = {"POST_KEY": "present"}
     with pytest.raises(ConfigFailure, match="youcom"):
-        resolve_config(raw, build_default_registry(), env)
+        resolve_instances(raw, builtin_definitions(), env)
     assert (await run_doctor(paths, environ=env)).exit_code == 1
     with paths.config_file.open("a", encoding="utf-8") as target:
         target.write(policy)
-    config = resolve_config(load_toml(paths.config_file), build_default_registry(), env)
-    provider = _provider(config, "youcom")
+    config = resolve_instances(load_toml(paths.config_file), builtin_definitions(), env)
+    provider = _configured(config, "youcom")
     assert len(provider.credentials) == 2
     first, second = provider.credentials
     assert first.api_key is second.api_key is None
@@ -591,25 +682,17 @@ async def test_free_fragment_doctor_and_shared_anonymous_limits(tmp_path: Path) 
 
 
 def test_documented_rate_reference_covers_registered_non_providers() -> None:
-    registries = (
-        build_default_registry(),
-        build_default_academic_registry(),
-        build_default_oa_resolver_registry(),
-    )
-    expected = {item.name for reg in registries for item in reg.list_in_registration_order()}
+    expected = {case.provider for case in ENDPOINT_CASES}
+    assert set(builtin_definitions()) == expected
     reference = _ROOT / "docs/provider-rate-limits.md"
     assert reference.is_file()
-    rows = [
-        line.strip("|").split("|")
-        for line in reference.read_text(encoding="utf-8").splitlines()
-        if line.startswith("| `")
-    ]
+    source = reference.read_text(encoding="utf-8")
+    assert "65 endpoints" in source and "68 endpoint/interface combinations" in source
+    table = source.split("## Provider reference\n")[1].split("\n## ")[0]
+    rows = [line.strip("|").split("|") for line in table.splitlines() if line.startswith("| `")]
     names = [cells[0].strip().strip("`") for cells in rows]
     assert set(names) == expected
     assert len(rows) == len(expected) == 40
-    sizes = [len(reg.list_in_registration_order()) for reg in registries]
-    assert sizes == [33, 8, 1]
-    assert sum(sizes) == 42
     for alias in ("valyu", "alphaxiv"):
         [row] = [cells for cells in rows if cells[0].strip() == f"`{alias}`"]
         assert "Web" in row[1] and "Academic" in row[1]
@@ -647,84 +730,90 @@ def test_native_option_review_covers_registered_operations() -> None:
     title = "## Native request options and costs\n"
     assert reference.count(title) == 1
     review = reference.split(title)[1].split("\n## ")[0]
-    expected = {
-        ("Web", item.name, operation)
-        for item in build_default_registry().list_in_registration_order()
-        for operation, supported in (
-            ("Search", item.capabilities.search),
-            ("Fetch", item.capabilities.fetch),
-        )
-        if supported
+    registered = {
+        (provider, endpoint, interface)
+        for provider, definition in builtin_definitions().items()
+        for endpoint, entry in definition.endpoints.items()
+        for interface in entry.bindings
     }
-    expected.update(
-        ("Academic", item.name, "Search")
-        for item in build_default_academic_registry().list_in_registration_order()
-    )
-    expected.update(
-        ("OA", item.name, "Resolve")
-        for item in build_default_oa_resolver_registry().list_in_registration_order()
-    )
+    assert registered == set(BINDING_KEYS)
     rows = {}
     for line in review.splitlines():
-        if not line.startswith("| ") or line.startswith("| Family "):
+        if not line.startswith("| ") or line.startswith("| Interface "):
             continue
-        family, name, operation, endpoint, decision, omitted, cost, sources, checked = (
+        interface, name, endpoint, request, decision, omitted, cost, sources, checked = (
             value.strip() for value in line.strip("|").split("|")
         )
-        key = family, name.strip("`"), operation
+        key = name.strip("`"), endpoint.strip("`"), interface.strip("`")
         assert key not in rows, key
         rows[key] = line
-        assert re.search(r"`(?:GET|POST) [^`]+`", endpoint), key
+        assert re.search(r"`(?:GET|POST) [^`]+`", request), key
         assert omitted and cost, key
         assert re.match(r"(Suggest|Require|Skip) .+", decision), key
         assert re.search(r"\]\(https://[^)]+\)", sources), key
-        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", checked), key
-    assert set(rows) == expected
-    assert len(rows) == 65
-    for family, operation, tools in (
-        ("Academic", "Search", ("lookup_paper", "discover_papers", "difficulty", "quota")),
-        ("Web", "Fetch", ("get_paper_content", "fullText=true", "allowance")),
+        expected_date = {
+            "alphaxiv": "2026-12-19",
+            "epochal": "2026-12-19",
+            "decodo": "2026-12-23",
+            "dblp": "2026-12-23",
+        }.get(key[0], "2026-12-18")
+        assert checked == expected_date, key
+    assert len(rows) == 68
+    assert set(rows) == set(BINDING_KEYS)
+    assert len({(name, endpoint) for name, endpoint, _ in rows}) == 65
+    for endpoint, interface, terms in (
+        ("lookup_paper", "academic", ("keywords", "quota")),
+        ("discover_papers", "academic", ("keywords", "question", "difficulty", "quota")),
+        ("get_paper_content", "fetch", ("fullText=true", "allowance")),
     ):
-        row = rows[family, "alphaxiv", operation]
-        assert "`POST /mcp/v1`" in row and all(tool in row for tool in tools)
-        assert "https://www.alphaxiv.org/docs/mcp" in row and "2026-12-19" in row
+        row = rows["alphaxiv", endpoint, interface]
+        assert "`POST /mcp/v1`" in row and all(term in row for term in terms)
+        assert "https://www.alphaxiv.org/docs/mcp" in row
 
-    for operation, guidance in (
-        ("Search", ("num_results", "max_snippet_characters", "10 results", "15 results")),
-        ("Fetch", ("max_characters", "100,000", "cached", "stale", "unbilled")),
+    for provider, endpoint, path, billing in (
+        ("zhihu", "zhihu_search", "GET /api/v1/content/", "1k successful calls"),
+        ("zhihu", "global_search", "GET /api/v1/content/", "1k successful calls"),
+        ("baiduqianfan", "web_search", "POST /v2/ai_search/", "per call"),
+        ("baiduqianfan", "agentic_search", "POST /v2/ai_search/", "per call"),
     ):
-        row = rows["Web", "epochal", operation]
-        assert f"`POST /v1/{operation.lower()}`" in row
+        row = rows[provider, endpoint, "web"]
+        assert f"`{path}{endpoint}`" in row and billing in row
+
+    for interface, operation, guidance in (
+        ("web", "search", ("num_results", "max_snippet_characters", "10 results", "15 results")),
+        ("fetch", "fetch", ("max_characters", "100,000", "cached", "stale", "unbilled")),
+    ):
+        row = rows["epochal", operation, interface]
+        assert f"`POST /v1/{operation}`" in row
         assert all(term in row for term in guidance)
-        assert f"https://docs.epochal.com/docs/{operation.lower()}" in row
+        assert f"https://docs.epochal.com/docs/{operation}" in row
         assert "https://docs.epochal.com/docs/get-started/pricing" in row
-        assert "2026-12-19" in row
 
-    dblp = rows["Academic", "dblp", "Search"]
+    dblp = rows["dblp", "search_publ", "academic"]
     assert "`GET /v1/search/publ/api`" in dblp and "`app`" in dblp
-    assert "https://blog.dblp.org/2026/12/16/" in dblp and "2026-12-23" in dblp
-    for operation, fields, page in (
-        ("Search", ("`limit`", "1–20", "updated", "legacy"), "search"),
-        ("Fetch", ("`main_content`", "real-time", "off"), "scrape"),
+    assert "https://blog.dblp.org/2026/12/16/" in dblp
+    for interface, fields, page in (
+        ("web", ("`limit`", "1–20", "updated", "legacy"), "search"),
+        ("fetch", ("`main_content`", "real-time", "off"), "scrape"),
     ):
-        row = rows["Web", "decodo", operation]
+        row = rows["decodo", page, interface]
         assert all(term in row for term in fields)
         assert f"https://help.decodo.com/docs/web-data-api-{page}-parameters)" in row
         assert "https://help.decodo.com/docs/web-data-api-billing)" in row
-        assert "2026-12-23" in row
 
     # Keep warnings tied to the affected operation without pinning vendor prices.
     for name in ("nimble", "parallel"):
-        assert "costs more" in rows["Web", name, "Search"]
-    firecrawl = rows["Web", "firecrawl", "Fetch"]
+        assert "costs more" in rows[name, "search", "web"]
+    firecrawl = rows["firecrawl", "scrape", "fetch"]
     assert "10 MB" in firecrawl and "per page" in firecrawl and "fallback" in firecrawl
-    for operation in ("Search", "Fetch"):
-        zenrows = rows["Web", "zenrows", operation]
+    for interface, endpoint in (("web", "search"), ("fetch", "contents")):
+        zenrows = rows["zenrows", "scrape", interface]
         assert all(term in zenrows for term in ("mode=auto", "js_render", "premium_proxy"))
-        youcom = rows["Web", "youcom", operation]
+        youcom = rows["youcom", endpoint, interface]
         assert "REST" in youcom and "/mcp/free" in youcom
-    assert "numResults" in rows["Web", "context_dev", "Search"]
-    assert "DOI" in review and "retries" in review
+    assert "numResults" in rows["context_dev", "web_search", "web"]
+    for term in ("DOI", "retries", "failover", "`include_others", "separate call", "focus"):
+        assert term in review
 
 
 def test_alphaxiv_and_epochal_quota_and_usage_guidance() -> None:
@@ -733,6 +822,9 @@ def test_alphaxiv_and_epochal_quota_and_usage_guidance() -> None:
     for term in (
         "2026-12-19",
         "assistant quota",
+        "`lookup_paper`",
+        "`discover_papers`",
+        "two independent calls",
         "published_after",
         "published_before",
         "per-IP",
@@ -750,8 +842,8 @@ def test_alphaxiv_and_epochal_quota_and_usage_guidance() -> None:
     for path in ("README.md", "docs/public-interface.md"):
         guide = (_ROOT / path).read_text(encoding="utf-8")
         for term in (
-            "[providers.alphaxiv]",
-            "academic.extra_body.difficulty",
+            "[[providers.alphaxiv.discover_papers]]",
+            "extra_body.difficulty",
             "[providers.epochal]",
             "https://api.alphaxiv.org/mcp/v1",
             "https://api.epochal.com",
@@ -770,7 +862,16 @@ def test_optional_web_provider_appendix_contains_only_omitted_templates() -> Non
     appendix = reference.split("## Optional Web provider configurations", 1)[1]
     blocks = re.findall(r"^```toml\n(.*?)^```", appendix, flags=re.MULTILINE | re.DOTALL)
     assert len(blocks) == 1
-    assert set(tomllib.loads(blocks[0])["providers"]) == {"scrapingdog", "scrapegraphai"}
+    optional = tomllib.loads(blocks[0])["providers"]
+    template = load_toml(_ROOT / "config.example.toml")["providers"]
+    assert isinstance(template, dict)
+    omitted = {case.provider for case in ENDPOINT_CASES} - set(template)
+    assert set(optional) == omitted == {"scrapingdog", "scrapegraphai"}
+    for name, provider in optional.items():
+        endpoints = {case.endpoint for case in ENDPOINT_CASES if case.provider == name}
+        assert set(provider) == endpoints | {"credentials"}
+        for endpoint in endpoints:
+            assert provider[endpoint] == [{"enabled": True}]
 
 
 def test_example_input_limits_and_provider_rate_policies() -> None:
@@ -778,17 +879,13 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
     # Exercise the gates even for disabled members, using this in-memory copy only.
     tables = raw["providers"]
     assert isinstance(tables, dict)
-    web = build_default_registry()
+    web = builtin_definitions()
     _enable_native_search_and_fetch(tables)
     assert raw.get("input_limits") == {
         "llm_request_body_bytes": 131072,
         "agent_prompt_bytes": 98304,
     }
-    academic = build_default_academic_registry()
-    oa = build_default_oa_resolver_registry()
-    resolved = resolve_config(
-        raw, web, _stub_environment(raw), academic_registry=academic, oa_resolver_registry=oa
-    )
+    resolved = resolve_instances(raw, web, _stub_environment(raw))
     assert resolved.input_limits.llm_request_body_bytes == 131072
     assert resolved.input_limits.agent_prompt_bytes == 98304
     expected_windows = {
@@ -840,18 +937,16 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
             provider.credentials[0].options
         )
 
-    openalex = _provider(resolved, "openalex")
+    openalex = _configured(resolved, "openalex")
     assert openalex.credentials[0].api_key_env == "OPENALEX_API_KEY"
     assert openalex.credentials[0].api_key is not None
-    assert not _provider(resolved, "unpaywall").active
+    assert not _configured(resolved, "unpaywall").active
     resolvers = tables
     unpaywall = resolvers["unpaywall"]
-    assert unpaywall["resolve"]["enabled"] is False
-    unpaywall["resolve"]["enabled"] = True
-    with_oa = resolve_config(
-        raw, web, _stub_environment(raw), academic_registry=academic, oa_resolver_registry=oa
-    )
-    enabled = _provider(with_oa, "unpaywall")
+    assert unpaywall["doi"][0]["enabled"] is False
+    unpaywall["doi"][0]["enabled"] = True
+    with_oa = resolve_instances(raw, web, _stub_environment(raw))
+    enabled = _configured(with_oa, "unpaywall")
     assert enabled is not None
     assert [(w.requests, w.period_seconds) for w in enabled.credentials[0].rate_policy.windows] == [
         (100000, 86400)
@@ -863,9 +958,9 @@ def test_agent_example_config_matches_documented_command() -> None:
     from agent_search_gateway.contracts.execution import AgentInvocation
 
     raw = load_toml(_ROOT / "config.example.toml")
-    resolved = resolve_config(raw, build_default_registry(), _stub_environment(raw))
-    agent = _provider(resolved, "antigravity")
-    assert agent.interfaces["web"].invocation == AgentInvocation("antigravity")
+    resolved = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+    agent = _configured(resolved, "antigravity")
+    assert agent.instances[0].invocation == AgentInvocation("antigravity")
     provider = agent.agent
     assert provider is not None
     assert (provider.name, provider.harness, provider.command) == (
@@ -876,31 +971,31 @@ def test_agent_example_config_matches_documented_command() -> None:
     assert (provider.max_concurrency, provider.timeout_seconds, provider.pass_env) == (1, 300.0, ())
     agents = raw["providers"]
     assert isinstance(agents, dict)
-    search = agents["antigravity"]["web"]
-    assert search == {"enabled": True}
+    search = agents["antigravity"]["instances"][0]
+    assert search == {"enabled": True, "interface": "web"}
     search["model"] = "MODEL"
-    pinned = resolve_config(raw, build_default_registry(), _stub_environment(raw))
-    assert _provider(pinned, "antigravity").interfaces["web"].invocation == AgentInvocation(
+    pinned = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+    assert _configured(pinned, "antigravity").instances[0].invocation == AgentInvocation(
         "antigravity", "MODEL"
     )
 
     readme = (_ROOT / "README.md").read_text()
     section = readme.split("## Agent search", 1)[1].split("\n## ", 1)[0]
     commands = re.findall(r"^agent-search-gateway (search .+)$", section, re.MULTILINE)
-    parsed = [_request_from_args(build_parser().parse_args(shlex.split(cmd))) for cmd in commands]
+    parsed = [request_from_args(build_parser().parse_args(shlex.split(cmd))) for cmd in commands]
     assert parsed == [
         SearchRequest(
             question="Find sources about agent evaluation",
             providers={"antigravity": (entry,)},
         )
-        for entry in (SearchEntry(interface="web"), SearchEntry(model="MODEL", interface="web"))
+        for entry in (SearchEntry(instance="web"), SearchEntry(instance="pinned"))
     ]
 
 
 def test_documented_agent_timeout_policy_matches_config() -> None:
     raw = load_toml(_ROOT / "config.example.toml")
-    resolved = resolve_config(raw, build_default_registry(), _stub_environment(raw))
-    default_provider = _provider(resolved, "antigravity").agent
+    resolved = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+    default_provider = _configured(resolved, "antigravity").agent
     assert default_provider is not None
     assert default_provider.timeout_seconds == 300.0
     providers = raw["providers"]
@@ -908,8 +1003,8 @@ def test_documented_agent_timeout_policy_matches_config() -> None:
     provider = providers["antigravity"]
     assert isinstance(provider, dict)
     provider["timeout_seconds"] = 7200
-    extended = resolve_config(raw, build_default_registry(), _stub_environment(raw))
-    agent = _provider(extended, "antigravity").agent
+    extended = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+    agent = _configured(extended, "antigravity").agent
     assert agent is not None and agent.timeout_seconds == 7200.0
 
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
@@ -942,45 +1037,45 @@ async def test_alphaxiv_and_epochal_examples_reach_the_documented_operations(
     guide = "\n".join(sections)
     parser = build_parser()
     commands = re.findall(r"^asg (.+)$", guide, re.M)
-    requests = [_request_from_args(parser.parse_args(shlex.split(line))) for line in commands]
+    requests = [request_from_args(parser.parse_args(shlex.split(line))) for line in commands]
     question = "Which RAG methods improve open-domain QA?"
     topic = "Which datasets cover battery recycling?"
     paper = "https://arxiv.org/abs/1706.03762"
     page = "https://example.org/"
     assert requests == [
-        SearchRequest(("DDPM",), providers={"alphaxiv": (SearchEntry(interface="academic"),)}),
+        SearchRequest(("DDPM",), providers={"alphaxiv": (SearchEntry("lookup_paper"),)}),
         SearchRequest(
             ("RAG", "open-domain QA"),
             question=question,
             providers={
-                "alphaxiv": (SearchEntry(extra_body={"difficulty": 5}, interface="academic"),)
+                "alphaxiv": (
+                    SearchEntry("discover_papers", {"difficulty": 5}),
+                    SearchEntry("lookup_paper"),
+                )
             },
         ),
         URLFetchRequest(paper),
         SearchRequest(
             question=topic,
-            providers={"epochal": (SearchEntry(extra_body={"num_results": 10}, interface="web"),)},
+            providers={"epochal": (SearchEntry("search", {"num_results": 10}),)},
         ),
-        URLFetchRequest(page, options={"epochal": {"max_characters": 100000}}),
+        URLFetchRequest(page, options={"epochal": FetchOverrides({"max_characters": 100000})}),
     ]
     [priority] = re.findall(r"^```toml\n(.*?)^```", guide, re.S | re.M)
     order = tomllib.loads(priority)["fetch"]["order"]
-    assert order == ["alphaxiv", "epochal"]
+    assert order == [{"provider": "alphaxiv"}, {"provider": "epochal"}]
     raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     web = raw["providers"]
     raw["fetch"] = {"order": order}
-    web["alphaxiv"]["fetch"]["enabled"] = True
-    web["epochal"]["web"]["enabled"] = web["epochal"]["fetch"]["enabled"] = True
-    academic = web["alphaxiv"]["academic"]
-    academic["enabled"] = True
+    for name, endpoints in (
+        ("alphaxiv", ("discover_papers", "lookup_paper", "get_paper_content")),
+        ("epochal", ("search", "fetch")),
+    ):
+        for endpoint in endpoints:
+            web[name][endpoint][0]["enabled"] = True
     # The README's per-entry 5 must override a different configured effort.
-    academic["extra_body"]["difficulty"] = 8
-    config = resolve_config(
-        raw,
-        build_default_registry(),
-        _stub_environment(raw),
-        academic_registry=build_default_academic_registry(),
-    )
+    web["alphaxiv"]["discover_papers"][0]["extra_body"]["difficulty"] = 8
+    config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
     rpc = AlphaXivRecorder()
     rest: list[tuple[str, object]] = []
 
@@ -995,14 +1090,14 @@ async def test_alphaxiv_and_epochal_examples_reach_the_documented_operations(
         return httpx.Response(200, json={"status": "success", "content": "# Dataset list"})
 
     transport = httpx.MockTransport(respond)
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         config,
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: httpx.AsyncClient(transport=transport),
     )
     try:
-        names = [provider.name for provider in runtime.web_fetch_providers]
-        assert names[:2] == order and "tavily" in names[2:]
+        names = [key.provider for key in runtime.bindings.fetch_view]
+        assert names[:2] == ["alphaxiv", "epochal"] and "tavily" in names[2:]
         lookup, discovery, read_paper, search, read_page = requests
         assert isinstance(lookup, SearchRequest) and isinstance(discovery, SearchRequest)
         assert isinstance(search, SearchRequest) and isinstance(read_paper, URLFetchRequest)
@@ -1010,11 +1105,11 @@ async def test_alphaxiv_and_epochal_examples_reach_the_documented_operations(
         await run_search_example(runtime, lookup)
         assert_alphaxiv_calls(rpc, {"lookup_paper": {"query": "DDPM"}})
         rpc = AlphaXivRecorder()
-        await run_search_example(runtime, discovery)
+        await runtime.search_orchestrator.search(discovery, request_id="12345678")
         fetch = runtime.fetch_orchestrator.url_fetch
-        assert await fetch(read_paper.url, options=read_paper.options) == "Synthetic paper text."
+        assert await fetch(read_paper) == "Synthetic paper text."
         await run_search_example(runtime, search)
-        assert await fetch(read_page.url, options=read_page.options) == "# Dataset list"
+        assert await fetch(read_page) == "# Dataset list"
     finally:
         await runtime.aclose()
     assert_alphaxiv_calls(
@@ -1035,16 +1130,214 @@ async def test_alphaxiv_and_epochal_examples_reach_the_documented_operations(
     ]
 
 
+def _check_instance_examples(source: str, path: str) -> None:
+    parser = build_parser()
+    for block in re.finditer(r"^```(toml|json|bash|sh)\n(.*?)^```", source, re.M | re.S):
+        language, body = block.groups()
+        # A legacy block must carry its own warning, not inherit one from a distant heading.
+        label = source[: block.start()].rstrip().splitlines()[-1]
+        if "before migration" in label.lower():
+            continue
+        if language == "toml":
+            assert not re.search(
+                r"^\s*(?:web|academic|fetch|resolve)\.(?:enabled|extra_body)\b"
+                r"|^\s*\[providers\.\w+\.(?:web|academic|fetch|resolve)\]"
+                r'|^\s*order\s*=\s*\[\s*"',
+                body,
+                re.M,
+            ), (path, label, body)
+        elif language == "json":
+            fields = json.loads(body)
+            if "keywords" in fields or "question" in fields:
+                parse_search_request(fields)
+            elif "url" in fields and "options" in fields:
+                parse_fetch_request({"focus": None, **fields})
+        else:
+            commands = body.replace("\\\n", " ").splitlines()
+            for command in commands:
+                if "--providers" in command or "--options" in command:
+                    argv = shlex.split(command)
+                    if argv[0] in {"asg", "agent-search-gateway"}:
+                        request_from_args(parser.parse_args(argv[1:]))
+
+
+async def test_migration_examples_select_the_documented_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import aclosing
+    from unittest.mock import AsyncMock
+
+    from agent_search_gateway.contracts.inventory import encode_inventory
+    from agent_search_gateway.search.plan import prepare_plan
+    from tests.support.agent_search import VALID_BLOCK, web_markdown
+    from tests.support.http import llm_text_response
+    from tests.support.instance_config import (
+        EXAMPLE_ENV,
+        EXAMPLE_TOML,
+        PROCESSOR_TOML,
+        PUBLIC_POOL_TOML,
+    )
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
+    site = html.unescape((_ROOT / "docs/site/index.html").read_text(encoding="utf-8"))
+    costs = (_ROOT / "docs/provider-rate-limits.md").read_text(encoding="utf-8")
+    (site_command,) = re.findall(r"<pre><code>asg (search [^<]+)</code>", site)
+    assert '"instance"' in site_command, site_command
+    for path, source in (("README", readme), ("public-interface", policy), ("rate limits", costs)):
+        _check_instance_examples(source, path)
+
+    def example(source: str) -> str:
+        section = source.partition("### Named instance example\n")[2].split("\n##", 1)[0]
+        assert section
+        return section
+
+    (declarations,) = re.findall(r"```toml\n(.*?)```", example(readme), re.S)
+    raw = tomllib.loads(declarations)
+    # The published fragment leaves connection settings to the deployment.
+    for name, provider in tomllib.loads(EXAMPLE_TOML)["providers"].items():
+        if "credentials" in provider:
+            assert "credentials" not in raw["providers"][name]
+            raw["providers"][name]["credentials"] = provider["credentials"]
+    config = resolve_instances(raw, builtin_definitions(), EXAMPLE_ENV)
+    assert config.fetch_llm.public_pool.keys == (InstanceKey("openai_main", "processor"),)
+
+    appendix = costs.partition("## Optional Web provider configurations")[2]
+    (optional,) = re.findall(r"```toml\n(.*?)```", appendix, re.S)
+    sample = tomllib.loads(optional + PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    extra = resolve_instances(sample, builtin_definitions(), _stub_environment(sample))
+    assert [
+        (p.name, row.endpoint, row.interface)
+        for p in extra.providers
+        for row in p.instances
+        if row.enabled and row.kind == "native"
+    ] == [
+        ("scrapingdog", "google", "web"),
+        ("scrapingdog", "scrape", "fetch"),
+        ("scrapegraphai", "search", "web"),
+        ("scrapegraphai", "scrape", "fetch"),
+    ]
+
+    search_json, fetch_json, status = [
+        json.loads(block) for block in re.findall(r"```json\n(.*?)```", example(policy), re.S)
+    ]
+    search = parse_search_request(search_json)
+    fetch = parse_fetch_request({"focus": None, **fetch_json})
+    parser = build_parser()
+    commands = re.findall(r"^asg (.+)$", example(readme).replace("\\\n", " "), re.M)
+    assert commands[0] == "status"
+    assert [request_from_args(parser.parse_args(shlex.split(cmd))) for cmd in commands[1:]] == [
+        search,
+        fetch,
+    ]
+    assert request_from_args(parser.parse_args(shlex.split(site_command))) == parse_search_request(
+        {
+            "question": "Which studies evaluate retrieval?",
+            "providers": {"tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}]},
+        }
+    )
+
+    question = "有哪些公开的检索评测方法？"
+    url = "https://example.org/article"
+    assert search.keywords == ("retrieval", "evaluation") and search.question == question
+    assert fetch.url == url and fetch.focus is None
+    agent = AsyncMock(return_value=web_markdown())
+    monkeypatch.setattr("agent_search_gateway.providers.agent.runner.run_antigravity", agent)
+    requests: list[httpx.Request] = []
+    replies = iter(
+        [VALID_BLOCK, '{"ok":false}', '{"ok":false}', '{"ok":true}', "clean", '{"ok":true}']
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "openai.test":
+            return llm_text_response(request, next(replies))
+        if request.url.host == "jina.test":
+            return httpx.Response(200, text="second")
+        if request.url.host == "valyu.test":
+            paper = {"id": "v", "source_type": "paper", "title": "Valyu", "url": "https://v.test/p"}
+            return httpx.Response(200, json={"success": True, "results": [paper]})
+        if request.url.path == "/search":
+            return httpx.Response(200, json={"results": [{"url": url, "content": "deep"}]})
+        return httpx.Response(200, json={"results": [{"url": url, "raw_content": "article"}]})
+
+    runtime = await InstanceRuntime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    async with aclosing(runtime):
+        assert json.loads(encode_inventory(runtime.public_providers)) == status
+        assert not requests
+        agent.assert_not_called()
+        named = [InstanceKey("tavily", "deep"), InstanceKey("valyu", "papers")]
+        others = [InstanceKey("openai_main", "papers"), InstanceKey("antigravity", "general")]
+        for request, expected in (
+            (search, named + others),
+            (replace(search, include_others=None), named),
+            (
+                replace(search, providers=None, include_others=None),
+                [InstanceKey("tavily", "fast"), named[0], InstanceKey("valyu", "general"), named[1]]
+                + others,
+            ),
+        ):
+            plan = prepare_plan(request, runtime.bindings.search_view)
+            assert not plan.skipped and [call.key for call in plan.calls] == expected
+
+        path = await runtime.search_orchestrator.search(search, request_id="12345678")
+        rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
+        assert [(row["type"], row["url"]) for row in rows] == [
+            ("web", url),
+            ("web", "https://example.test/web"),
+            ("paper", "https://v.test/p"),
+            ("paper", "https://example.com/paper"),
+        ]
+        assert len(requests) == 3
+        bodies = {r.url.host: json.loads(r.content) for r in requests}
+        assert bodies["tavily.test"] == {
+            "query": question,
+            "search_depth": "advanced",
+            "max_results": 5,
+        }
+        assert bodies["valyu.test"] == {
+            "query": "retrieval evaluation",
+            "search_type": "proprietary",
+            "included_sources": ["academic"],
+        }
+        assert bodies["openai.test"]["model"] == "local_model"
+        assert question in bodies["openai.test"]["messages"][-1]["content"]
+        agent.assert_awaited_once()
+        assert agent.await_args is not None
+        assert question in agent.await_args.args[1][-1]["content"]
+
+        requests.clear()
+        assert await runtime.fetch_orchestrator.url_fetch(fetch) == "clean"
+        assert [r.url.host for r in requests] == [
+            "tavily.test",
+            "openai.test",
+            "jina.test",
+            "openai.test",
+            "tavily.test",
+            "openai.test",
+            "openai.test",
+            "openai.test",
+        ]
+        assert [json.loads(r.content) for r in requests if r.url.host != "openai.test"] == [
+            {"urls": [url], "extract_depth": "basic", "format": "markdown"},
+            {"url": url},
+            {"urls": [url], "extract_depth": "advanced", "format": "text"},
+        ]
+
+
 async def test_migration_examples_preserve_interface_counts_and_shared_quota_rules(
     tmp_path: Path,
 ) -> None:
-    from agent_search_gateway.orchestrators.search_plan import prepare_plan
-    from agent_search_gateway.search_request import parse_search_request
+    from agent_search_gateway.search.plan import prepare_plan
     from tests.support.unified_quotas import MIGRATION_CALLS, MIGRATION_ENV, migration_example
 
     sample, fields = migration_example()
-    registry = build_default_registry()
-    config = resolve_config(sample, registry, MIGRATION_ENV)
+    registry = builtin_definitions()
+    config = resolve_instances(sample, registry, MIGRATION_ENV)
     native, llm, valyu, agent = config.providers
     assert [p.name for p in config.providers] == [
         "deepseek",
@@ -1052,20 +1345,26 @@ async def test_migration_examples_preserve_interface_counts_and_shared_quota_rul
         "valyu",
         "antigravity",
     ]
-    assert set(native.interfaces) == {"web", "fetch"}
-    assert all(set(p.interfaces) == {"web", "academic", "fetch"} for p in (llm, valyu, agent))
-    assert config.fetch_order == ("valyu", "deepseek", "deepseek_llm", "antigravity")
+    assert _enabled(native) == {"web", "fetch"}
+    assert _enabled(llm) == {"web", "academic", "fetch", "processing"}
+    assert all(_enabled(p) == {"web", "academic", "fetch"} for p in (valyu, agent))
+    assert config.fetch_order == (
+        InstanceKey("valyu", "contents"),
+        InstanceKey("deepseek", "fetch"),
+        InstanceKey("deepseek_llm", "fetch"),
+        InstanceKey("antigravity", "fetch"),
+    )
     assert [len(p.credentials) for p in config.providers] == [1, 1, 1, 0]
     assert native.credentials[0].quota_ref is llm.credentials[0].quota_ref
     assert native.credentials[0].quota_ref is not valyu.credentials[0].quota_ref
     model = LLMInvocation("deepseek_llm", "example-model", {})
-    assert all(interface.invocation == model for interface in llm.interfaces.values())
-    assert config.fetch_llm.public_pool.invocations == (model,)
-    runtime = await Runtime.build(config, RuntimePaths.from_home(tmp_path))
+    assert all(row.invocation == model for row in llm.instances)
+    assert config.fetch_llm.public_pool.keys == (InstanceKey("deepseek_llm", "processing"),)
+    runtime = await InstanceRuntime.build(config, RuntimePaths.from_home(tmp_path))
     try:
         request = parse_search_request(fields)
-        plan = prepare_plan(request, runtime.search_orchestrator._catalog)
-        assert tuple((c.key.provider, c.key.interface, c.ordinal) for c in plan.calls) == (
+        plan = prepare_plan(request, runtime.bindings.search_view)
+        assert tuple((c.key.provider, c.key.instance, c.ordinal) for c in plan.calls) == (
             MIGRATION_CALLS
         )
     finally:
@@ -1073,54 +1372,56 @@ async def test_migration_examples_preserve_interface_counts_and_shared_quota_rul
 
     sample["providers"]["deepseek_llm"]["credentials"][0]["max_concurrency"] = 2
     with pytest.raises(ConfigFailure, match="max_concurrency"):
-        resolve_config(sample, registry, MIGRATION_ENV)
-    resolve_config(sample, registry, {**MIGRATION_ENV, "KEY_B": "different"})
+        resolve_instances(sample, registry, MIGRATION_ENV)
+    resolve_instances(sample, registry, {**MIGRATION_ENV, "KEY_B": "different"})
     policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
     section = policy.partition("### Unified provider migration example")[2].split("\n### ", 1)[0]
-    assert re.search(r"omit\w*\s+`interface`[^.]*\b(charges|costs|paid)\b", section, re.I)
+    assert re.search(r"omit\w*\s+`instance`[^.]*\b(charges|costs|paid)\b", section, re.I)
 
 
 async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_path: Path) -> None:
-    from agent_search_gateway.orchestrators.search_plan import LLMCall, prepare_plan
-    from agent_search_gateway.search_request import parse_search_request
+    from agent_search_gateway.search.plan import LLMCall, prepare_plan
 
     readme = (_ROOT / "README.md").read_text()
     policy = (_ROOT / "docs/public-interface.md").read_text()
-    site = html.unescape((_ROOT / "docs/site/index.html").read_text())
     section = readme.partition("### Unified search examples")[2].split("\n### ", 1)[0]
     examples = re.findall(r"^asg (.+)$", section, re.M)
     assert len(examples) == 6
     parser = build_parser()
-    requests = [_request_from_args(parser.parse_args(shlex.split(line))) for line in examples]
+    requests = [request_from_args(parser.parse_args(shlex.split(line))) for line in examples]
     assert requests[-1] == URLFetchRequest(
-        "https://example.org/paper", "evaluation method", {"tavily": {"extract_depth": "basic"}}
+        "https://example.org/paper",
+        "evaluation method",
+        {"tavily": FetchOverrides({"extract_depth": "basic"})},
     )
     assert requests[0] == SearchRequest(
         ("GRPO", "DAPO"), question="Compare the published evidence on GRPO and DAPO"
     )
     assert requests[1] == SearchRequest(
-        ('"retrieval evaluation"',), providers={"arxiv": (SearchEntry(interface="academic"),)}
+        ('"retrieval evaluation"',), providers={"arxiv": (SearchEntry("query"),)}
     )
     assert requests[2] == SearchRequest(
-        ("-literal",), providers={"brave": (SearchEntry(interface="web"),)}
+        ("-literal",), providers={"brave": (SearchEntry("web_search"),)}
     )
     assert requests[3] == SearchRequest(
         ("graph", "sampling"),
         providers={
             "parallel": (
-                SearchEntry(extra_body={"objective": "Find benchmark reports"}, interface="web"),
+                SearchEntry(extra_body={"objective": "Find benchmark reports"}, instance="search"),
             )
         },
         include_others=True,
     )
-    (site_command,) = re.findall(r"<pre><code>asg (search [^<]+)</code>", site)
-    requests.append(_request_from_args(parser.parse_args(shlex.split(site_command))))
+    assert requests[4] == SearchRequest(
+        question="Which sources compare graph sampling methods?",
+        providers={"main": (SearchEntry("small"), SearchEntry("large"))},
+    )
     contract = policy.partition("### MCP server")[2].split("\n### ", 1)[0]
     (mcp,) = re.findall(r"```json\n(.*?)```", contract, re.S)
     mixed = parse_search_request(json.loads(mcp))
     assert mixed.include_others is False
     assert mixed.providers and mixed.providers["tavily"] == (
-        SearchEntry(extra_body={"max_results": 8}, interface="web"),
+        SearchEntry(extra_body={"max_results": 8}, instance="search"),
     )
     requests.append(mixed)
 
@@ -1137,34 +1438,30 @@ async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_
     }
     sample["providers"]["main"] = original["openai_main"]
     sample["providers"]["antigravity"] = original["antigravity"]
+    processing = original["openai_main"]["instances"][1]
     for name, settings in fragment["providers"].items():
         sample["providers"][name].update(settings)
+    sample["providers"]["main"]["instances"].append(processing)
     sample["fetch_llm"]["providers"][0]["provider"] = "main"
-    config = resolve_config(
-        sample,
-        build_default_registry(),
-        _stub_environment(sample),
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
-    )
-    fetch_defaults = (LLMInvocation("main", "gpt-4o-mini", {}),)
-    assert config.fetch_llm.public_pool.invocations == fetch_defaults
-    assert _provider(config, "main").interfaces["web"].invocation == LLMInvocation(
-        "main", "small", {"temperature": 0.2}
-    )
-    runtime = await Runtime.build(config, RuntimePaths.from_home(tmp_path))
+    config = resolve_instances(sample, builtin_definitions(), _stub_environment(sample))
+    fetch_defaults = (InstanceKey("main", "processing"),)
+    assert config.fetch_llm.public_pool.keys == fetch_defaults
+    main = _configured(config, "main")
+    assert main.instances[-1].invocation == LLMInvocation("main", "gpt-4o-mini", {})
+    assert main.instances[0].invocation == LLMInvocation("main", "small", {"temperature": 0.2})
+    runtime = await InstanceRuntime.build(config, RuntimePaths.from_home(tmp_path))
     try:
         targets = []
         for request in requests:
             if isinstance(request, URLFetchRequest):
                 continue
             assert isinstance(request, SearchRequest)
-            calls = prepare_plan(request, runtime.search_orchestrator._catalog).require_calls()
+            calls = prepare_plan(request, runtime.bindings.search_view).require_calls()
             targets.append(
                 [
                     (
                         c.key.provider,
-                        c.key.interface,
+                        c.key.instance,
                         c.invocation.model if isinstance(c, LLMCall) else None,
                     )
                     for c in calls
@@ -1172,18 +1469,19 @@ async def test_documented_unified_search_examples_parse_to_the_stated_calls(tmp_
             )
     finally:
         await runtime.aclose()
-    assert config.fetch_llm.public_pool.invocations == fetch_defaults
-    native = [(name, "web", None) for name in ("brave", "parallel", "tavily", "linkup")]
-    academic = [("arxiv", "academic", None)]
-    models = [("main", "web", "small"), ("main", "web", "large")]
+    assert config.fetch_llm.public_pool.keys == fetch_defaults
+    native = [("brave", "web_search", None)] + [
+        (name, "search", None) for name in ("parallel", "tavily", "linkup")
+    ]
+    academic = [("arxiv", "query", None)]
+    models = [("main", "small", "small"), ("main", "large", "large")]
     assert targets == [
-        native + academic + [("main", "web", "small"), ("antigravity", "web", None)],
+        native + academic + models + [("antigravity", "web", None)],
         academic,
-        [("brave", "web", None)],
+        [("brave", "web_search", None)],
         native + academic,
         models,
-        [("parallel", "web", None)],
-        [("tavily", "web", None)] + academic + models,
+        [("tavily", "search", None)] + academic + models,
     ]
 
 
@@ -1218,27 +1516,25 @@ def test_documented_jsonl_matches_the_result_writer(tmp_path: Path) -> None:
     assert path.read_text() == example
 
 
-def test_readme_documents_request_scoped_provider_and_model_selection() -> None:
+def test_readme_documents_request_scoped_instance_selection() -> None:
     readme = (_ROOT / "README.md").read_text()
     section = readme.split("### Selecting sources", 1)[1].split("\n### ", 1)[0]
     examples = re.findall(r"^agent-search-gateway (search .+)$", section, re.M)
     parser = build_parser()
-    requests = [_request_from_args(parser.parse_args(shlex.split(line))) for line in examples]
+    requests = [request_from_args(parser.parse_args(shlex.split(line))) for line in examples]
     assert requests == [
         SearchRequest(("query",), providers={key: (entry,)})
         for key, entry in (
-            ("tavily", SearchEntry(interface="web")),
-            ("nimble", SearchEntry(interface="web")),
-            ("context_dev", SearchEntry(interface="web")),
-            ("valyu", SearchEntry(interface="web")),
-            ("arxiv", SearchEntry(interface="academic")),
-            ("valyu", SearchEntry(interface="academic")),
+            ("tavily", SearchEntry("search")),
+            ("nimble", SearchEntry("search")),
+            ("context_dev", SearchEntry("web_search")),
+            ("valyu", SearchEntry("web")),
+            ("arxiv", SearchEntry("query")),
+            ("valyu", SearchEntry("academic")),
         )
     ] + [
-        SearchRequest(
-            question="prompt", providers={"openai_main": (SearchEntry(model, interface="web"),)}
-        )
-        for model in (None, "gpt-5")
+        SearchRequest(question="prompt", providers={"openai_main": (SearchEntry(instance),)})
+        for instance in ("web", "alternate")
     ]
 
 
@@ -1265,7 +1561,7 @@ _V9_ENGINES = [
     "hackernews",
 ]
 _V9_PARALLEL = {
-    "web": {
+    "search": {
         "extra_body": {
             "mode": "turbo",
             "advanced_settings": {
@@ -1277,7 +1573,7 @@ _V9_PARALLEL = {
             },
         }
     },
-    "fetch": {
+    "extract": {
         "extra_body": {
             "advanced_settings": {
                 "fetch_policy": {
@@ -1292,21 +1588,45 @@ _V9_PARALLEL = {
 
 
 def _v9_request_options() -> dict[str, Any]:
-    expected: dict[str, Any] = {}
+    providers: dict[str, Any] = {}
     assert len(V9_FIELDS) == 37
     for field in V9_FIELDS:
-        family, name, operation = field.key
-        node = expected
-        interface = family if operation == "search" else operation
-        for part in ("providers", name, interface, "extra_body", *field.path[:-1]):
+        name, endpoint, role = field.binding
+        rows = providers.setdefault(name, {}).setdefault(endpoint, [])
+        selector = {}
+        if (name, endpoint) in {("valyu", "search"), ("zenrows", "scrape")}:
+            selector = {"name": role, "interface": role}
+        if not rows or rows[-1].get("interface") != selector.get("interface"):
+            rows.append({**selector, "extra_body": {}})
+        node = rows[-1]["extra_body"]
+        for part in field.option_path[:-1]:
             node = node.setdefault(part, {})
-        node[field.path[-1]] = field.former
+        node[field.option_path[-1]] = field.former
 
     # These were explicit choices in the old template.
-    web = expected["providers"]
-    web["open_websearch"]["web"]["extra_body"]["engines"] = _V9_ENGINES
-    web["parallel"] = _V9_PARALLEL
-    return expected
+    providers["open_websearch"]["search"][0]["extra_body"]["engines"] = _V9_ENGINES
+    providers["parallel"] = {endpoint: [row] for endpoint, row in _V9_PARALLEL.items()}
+    return {"providers": providers}
+
+
+async def _check_v9_requests(tmp_path: Path, pins: dict[str, Any]) -> dict[str, Any]:
+    template = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    await check_example_request(tmp_path, template, ("open_websearch", "search", "web"), {})
+    for name, table in pins["providers"].items():
+        for endpoint, settings in table.items():
+            rows = template["providers"][name][endpoint]
+            for row, defaults in zip(rows, settings, strict=True):
+                assert row.get("interface") == defaults.get("interface")
+                row.update(defaults)
+
+    for key in dict.fromkeys(field.binding for field in V9_FIELDS):
+        fields = template_row(pins, key)["extra_body"]
+        await check_example_request(tmp_path, template, key, fields)
+    return template
+
+
+async def test_template_reproduces_v9_requests_by_endpoint(tmp_path: Path) -> None:
+    await _check_v9_requests(tmp_path, _v9_request_options())
 
 
 async def test_provider_default_migration_reproduces_v9_requests(tmp_path: Path) -> None:
@@ -1323,26 +1643,13 @@ async def test_provider_default_migration_reproduces_v9_requests(tmp_path: Path)
     expected = _v9_request_options()
     assert json.dumps(pins, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
-    template = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
+    template = await _check_v9_requests(tmp_path, pins)
     engines: CaseKey = ("open_websearch", "search", "web")
-    await check_example_request(tmp_path, template, engines, {})
-    for name, table in pins["providers"].items():
-        for interface, defaults in table.items():
-            template["providers"][name][interface].update(defaults)
-
-    for field_key in dict.fromkeys(field.key for field in V9_FIELDS):
-        family, name, operation = field_key
-        interface = family if operation == "search" else operation
-        fields = expected["providers"][name][interface]["extra_body"]
-        # The v9 recipe still dispatches both Qianfan operations together.
-        key = operation_keys(name, interface)[0]
-        await check_example_request(tmp_path, template, key, fields)
-
     (command,) = re.findall(r"^asg (.+)$", section, re.M)
-    request = _request_from_args(build_parser().parse_args(shlex.split(command)))
+    request = request_from_args(build_parser().parse_args(shlex.split(command)))
     assert request == SearchRequest(
         ("retrieval",),
-        providers={"open_websearch": (SearchEntry(extra_body={"limit": 7}, interface="web"),)},
+        providers={"open_websearch": (SearchEntry(extra_body={"limit": 7}, instance="search"),)},
     )
     assert isinstance(request, SearchRequest) and request.providers
     (entry,) = request.providers["open_websearch"]
@@ -1364,7 +1671,7 @@ def test_provider_option_migration_and_examples_match_runtime() -> None:
 
     parser = build_parser()
     commands = re.findall(r"^asg (.+)$", section, re.M)
-    assert [_request_from_args(parser.parse_args(shlex.split(line))) for line in commands] == [
+    assert [request_from_args(parser.parse_args(shlex.split(line))) for line in commands] == [
         SearchRequest(
             ("retrieval",),
             providers={
@@ -1374,7 +1681,7 @@ def test_provider_option_migration_and_examples_match_runtime() -> None:
                             "objective": "Find benchmark reports",
                             "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
                         },
-                        interface="web",
+                        instance="search",
                     ),
                 )
             },
@@ -1382,8 +1689,8 @@ def test_provider_option_migration_and_examples_match_runtime() -> None:
         SearchRequest(
             ("retrieval",),
             providers={
-                "parallel": (SearchEntry(extra_body={"mode": "fast"}, interface="web"),),
-                "tavily": (SearchEntry(extra_body={"max_results": 5}, interface="web"),),
+                "parallel": (SearchEntry("search", {"mode": "fast"}),),
+                "tavily": (SearchEntry("search", {"max_results": 5}),),
             },
             include_others=True,
         ),
@@ -1391,17 +1698,17 @@ def test_provider_option_migration_and_examples_match_runtime() -> None:
             ("retrieval",),
             providers={
                 "semantic_scholar": (
-                    SearchEntry(extra_body={"year": "2024-2025", "limit": 5}, interface="academic"),
+                    SearchEntry("paper_search", {"year": "2024-2025", "limit": 5}),
                 )
             },
         ),
         SearchRequest(
             question="retrieval",
-            providers={
-                "openai_main": (SearchEntry("gpt-4o-mini", {"temperature": 0.2}, interface="web"),)
-            },
+            providers={"openai_main": (SearchEntry("web", {"temperature": 0.2}),)},
         ),
-        URLFetchRequest("https://example.org/", options={"firecrawl": {"parsers": ["pdf"]}}),
+        URLFetchRequest(
+            "https://example.org/", options={"firecrawl": FetchOverrides({"parsers": ["pdf"]})}
+        ),
     ]
 
 
@@ -1410,26 +1717,27 @@ def _check_provider_option_migration(readme: str) -> None:
     assert heading in readme
     migration = readme.split(heading, 1)[1].split("\n## ", 1)[0]
     rows = re.findall(r"^\| `([\w.]+)` \| `(\w+)` \| `([\w.]+)` \|", migration, re.M)
+    assert sorted(rows) == sorted((m.provider, m.legacy, m.replacement) for m in MIGRATIONS)
     assert rows == [
-        ("providers.parallel", "mode", "web.extra_body.mode"),
+        ("providers.parallel", "mode", "search.extra_body.mode"),
         (
             "providers.parallel",
             "search_fetch_policy",
-            "web.extra_body.advanced_settings.fetch_policy",
+            "search.extra_body.advanced_settings.fetch_policy",
         ),
         (
             "providers.parallel",
             "extract_fetch_policy",
-            "fetch.extra_body.advanced_settings.fetch_policy",
+            "extract.extra_body.advanced_settings.fetch_policy",
         ),
-        ("providers.firecrawl", "search_limit", "web.extra_body.limit"),
-        ("providers.firecrawl", "search_highlights", "web.extra_body.highlights"),
-        ("providers.firecrawl", "scrape_formats", "fetch.extra_body.formats"),
-        ("providers.firecrawl", "scrape_parsers", "fetch.extra_body.parsers"),
-        ("providers.open_websearch", "engines", "web.extra_body.engines"),
-        ("providers.arxiv", "max_results", "academic.extra_body.max_results"),
-        ("providers.arxiv", "sort_by", "academic.extra_body.sortBy"),
-        ("providers.arxiv", "sort_order", "academic.extra_body.sortOrder"),
+        ("providers.firecrawl", "search_limit", "search.extra_body.limit"),
+        ("providers.firecrawl", "search_highlights", "search.extra_body.highlights"),
+        ("providers.firecrawl", "scrape_formats", "scrape.extra_body.formats"),
+        ("providers.firecrawl", "scrape_parsers", "scrape.extra_body.parsers"),
+        ("providers.open_websearch", "engines", "search.extra_body.engines"),
+        ("providers.arxiv", "max_results", "query.extra_body.max_results"),
+        ("providers.arxiv", "sort_by", "query.extra_body.sortBy"),
+        ("providers.arxiv", "sort_order", "query.extra_body.sortOrder"),
     ]
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     release = changelog.split("## [8.0.0]", 1)[1].split("\n## ", 1)[0]
@@ -1443,28 +1751,23 @@ def _check_provider_option_defaults(section: str) -> None:
     sample = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     for name in ("openai_main", "parallel", "semantic_scholar", "unpaywall"):
         data["providers"][name] = sample["providers"][name] | data["providers"][name]
-    data["providers"]["unpaywall"]["resolve"]["enabled"] = True
+    data["providers"]["unpaywall"]["doi"][0]["enabled"] = True
     free = tomllib.loads((_ROOT / "config.youcom-free.fragment.toml").read_text(encoding="utf-8"))
     data["providers"].update(free["providers"])
 
-    config = resolve_config(
-        data,
-        build_default_registry(),
-        _stub_environment(data),
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
-    )
+    config = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     web = {p.name: p for p in config.providers}
     assert web["youcom"].credentials[0].api_key is None
-    assert web["parallel"].interfaces["web"].extra_body == {
+    assert web["parallel"].instances[0].defaults == {
         "mode": "turbo",
         "advanced_settings": {"fetch_policy": {"max_age_seconds": 3600, "timeout_seconds": 15}},
     }
-    assert web["semantic_scholar"].interfaces["academic"].extra_body == {"limit": 20}
-    assert web["unpaywall"].interfaces["resolve"].extra_body == {}
-    invocation = web["openai_main"].interfaces["web"].invocation
+    assert web["semantic_scholar"].instances[0].defaults == {"limit": 20}
+    assert web["unpaywall"].instances[0].defaults == {}
+    invocation = web["openai_main"].instances[0].invocation
     assert isinstance(invocation, LLMInvocation) and invocation.extra_body == {"temperature": 0.3}
-    assert config.fetch_llm.public_pool.invocations[0].extra_body == {"temperature": 0}
+    assert config.fetch_llm.public_pool.keys == (InstanceKey("openai_main", "processing"),)
+    assert web["openai_main"].instances[1].defaults == {"temperature": 0}
 
 
 def test_updated_provider_tables_in_readme_resolve() -> None:
@@ -1478,20 +1781,14 @@ def test_updated_provider_tables_in_readme_resolve() -> None:
     for header in ("[providers.open_websearch]", "[providers.arxiv]"):
         (block,) = (example for example in examples if header in example)
         data["providers"].update(tomllib.loads(block)["providers"])
-    data["providers"]["open_websearch"]["web"]["enabled"] = True
-    resolved = resolve_config(
-        data,
-        build_default_registry(),
-        _stub_environment(data),
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
-    )
-    assert _provider(resolved, "open_websearch").interfaces["web"].extra_body == {
+    data["providers"]["open_websearch"]["search"][0]["enabled"] = True
+    resolved = resolve_instances(data, builtin_definitions(), _stub_environment(data))
+    assert _configured(resolved, "open_websearch").instances[0].defaults == {
         "engines": ["bing", "duckduckgo"]
     }
-    arxiv = _provider(resolved, "arxiv")
+    arxiv = _configured(resolved, "arxiv")
     assert arxiv.credentials[0].options["query_fields"] == ("ti", "abs")
-    assert arxiv.interfaces["academic"].extra_body == {
+    assert arxiv.instances[0].defaults == {
         "max_results": 10,
         "sortBy": "relevance",
         "sortOrder": "descending",
@@ -1514,16 +1811,17 @@ async def test_example_http_options_reach_runtime_requests(
     assert zhihu["use_proxy"] is False
     assert arxiv["use_proxy"] is unpaywall["use_proxy"] is chat["use_proxy"] is True
     assert all(
-        "extra_body" not in t for t in (firecrawl["web"], firecrawl["fetch"], arxiv["academic"])
+        "extra_body" not in t
+        for t in (firecrawl["search"][0], firecrawl["scrape"][0], arxiv["query"][0])
     )
     assert arxiv["query_fields"] == ["ti", "abs"]
     # Retain the example's policies; only one arXiv request is made per case.
-    unpaywall["resolve"]["enabled"] = True
+    unpaywall["doi"][0]["enabled"] = True
     custom = case == "custom-direct"
     if case == "v9":
-        firecrawl["web"]["extra_body"] = {"limit": 10, "highlights": True}
-        firecrawl["fetch"]["extra_body"] = {"formats": ["markdown"], "parsers": []}
-        arxiv["academic"]["extra_body"] = {
+        firecrawl["search"][0]["extra_body"] = {"limit": 10, "highlights": True}
+        firecrawl["scrape"][0]["extra_body"] = {"formats": ["markdown"], "parsers": []}
+        arxiv["query"][0]["extra_body"] = {
             "max_results": 10,
             "sortBy": "relevance",
             "sortOrder": "descending",
@@ -1532,23 +1830,21 @@ async def test_example_http_options_reach_runtime_requests(
         for table in (firecrawl, arxiv, unpaywall, chat):
             table["use_proxy"] = False
         zhihu["use_proxy"] = True
-        firecrawl["web"]["extra_body"] = {"limit": 7, "highlights": False}
-        firecrawl["fetch"]["extra_body"] = {
+        firecrawl["search"][0]["extra_body"] = {"limit": 7, "highlights": False}
+        firecrawl["scrape"][0]["extra_body"] = {
             "formats": ["rawHtml", "markdown"],
             "parsers": ["pdf", "image"],
         }
         arxiv["query_fields"] = ["abs"]
-        arxiv["academic"]["extra_body"] = {
+        arxiv["query"][0]["extra_body"] = {
             "max_results": 8,
             "sortBy": "lastUpdatedDate",
             "sortOrder": "ascending",
         }
-    config = resolve_config(
+    config = resolve_instances(
         data,
-        build_default_registry(),
+        builtin_definitions(),
         _stub_environment(data),
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
     )
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
@@ -1589,22 +1885,31 @@ async def test_example_http_options_reach_runtime_requests(
         clients.append(client)
         return client
 
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         config, RuntimePaths.from_home(tmp_path), http_client_factory=client_factory
     )
     try:
-        providers = {provider.name: provider for provider in runtime.web_search_providers}
-        hits = await providers["firecrawl"].search("graph transformers")
+        directory = runtime.bindings.directory
+        search = directory[InstanceKey("firecrawl", "search")].target
+        assert isinstance(search, PooledWebProvider)
+        hits = await search.search("graph transformers")
         assert [hit.url for hit in hits] == [str(target)]
-        assert await providers["zhihu"].search("graph transformers") == []
-        [fetch] = runtime.web_fetch_providers
+        for endpoint in ("zhihu_search", "global_search"):
+            branch = directory[InstanceKey("zhihu", endpoint)].target
+            assert isinstance(branch, PooledWebProvider)
+            assert await branch.search("graph transformers") == []
+        fetch = directory[InstanceKey("firecrawl", "scrape")].target
+        assert isinstance(fetch, PooledWebProvider)
         assert (await fetch.fetch(target)).content == "Article"
-        [paper] = runtime.academic_search_providers
+        paper = directory[InstanceKey("arxiv", "query")].target
+        assert isinstance(paper, PooledAcademicProvider)
         assert len(await paper.search("graph transformers")) == 1
-        assert runtime.oa_resolver is not None
-        assert await runtime.oa_resolver.resolve("10.1000/example") is None
+        assert runtime.bindings.resolver is not None
+        assert await runtime.bindings.resolver.resolve("10.1000/example") is None
+        model = directory[InstanceKey("openai_main", "web")].target
+        assert isinstance(model, PooledLLMClient)
         assert (
-            await runtime.llm_clients["openai_main"].complete_text(
+            await model.complete_text(
                 LLMInvocation("openai_main", "example-model"),
                 [{"role": "user", "content": "Hello"}],
             )
@@ -1651,12 +1956,12 @@ async def test_parallel_example_search_and_extract(tmp_path: Path, historical: b
     web = data["providers"]
     assert isinstance(web, dict)
     parallel = web["parallel"]
-    assert all("extra_body" not in parallel[key] for key in ("web", "fetch"))
+    assert all("extra_body" not in parallel[key][0] for key in ("search", "extract"))
     if historical:
         for key, defaults in _V9_PARALLEL.items():
-            parallel[key].update(defaults)
+            parallel[key][0].update(defaults)
     data["providers"] = {"parallel": parallel, "openai_main": web["openai_main"]}
-    config = resolve_config(data, build_default_registry(), _stub_environment(data))
+    config = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     requests: list[httpx.Request] = []
     fixtures = _ROOT / "tests/fixtures/providers/parallel"
 
@@ -1665,14 +1970,15 @@ async def test_parallel_example_search_and_extract(tmp_path: Path, historical: b
         filename = {"/v1/search": "search.json", "/v1/extract": "extract.json"}[request.url.path]
         return httpx.Response(200, content=(fixtures / filename).read_bytes())
 
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         config,
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        [search] = runtime.web_search_providers
-        [fetch] = runtime.web_fetch_providers
+        search = runtime.bindings.search_view[InstanceKey("parallel", "search")].target
+        fetch = runtime.bindings.fetch_view[InstanceKey("parallel", "extract")].target
+        assert isinstance(search, PooledWebProvider) and isinstance(fetch, PooledWebProvider)
         [hit] = await search.search("hello world")
         result = await fetch.fetch(normalize_url(hit.url))
         assert result.content == "# Parallel page\n\nFull page content."
@@ -1697,32 +2003,20 @@ def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_he
     config_path = _ROOT / "config.example.toml"
     readme_path = _ROOT / "README.md"
     data = load_toml(config_path)
-    registry = build_default_registry()
-    academic_registry = build_default_academic_registry()
-    resolver_registry = build_default_oa_resolver_registry()
-    resolved = resolve_config(
-        data,
-        registry,
-        _stub_environment(data),
-        academic_registry=academic_registry,
-        oa_resolver_registry=resolver_registry,
-    )
+    registry = builtin_definitions()
+    resolved = resolve_instances(data, registry, _stub_environment(data))
 
     assert resolved.providers
     for configured in resolved.providers:
-        if not ({"web", "fetch"} & configured.interfaces.keys()) or configured.kind != "native":
-            continue
-        registration = registry.get(configured.name)
-        assert registration is not None
-        if "web" in configured.interfaces:
-            assert registration.capabilities.search
-        if "fetch" in configured.interfaces:
-            assert registration.capabilities.fetch
+        if configured.kind == "native":
+            for row in configured.instances:
+                assert row.endpoint is not None
+                assert row.interface in registry[configured.name].endpoints[row.endpoint].bindings
 
-    parallel = _provider(resolved, "parallel")
-    assert set(parallel.interfaces) == {"web", "fetch"}
+    parallel = _configured(resolved, "parallel")
+    assert _enabled(parallel) == {"web", "fetch"}
     assert dict(parallel.credentials[0].options) == {"api_url": "https://api.parallel.ai"}
-    assert all(not interface.extra_body for interface in parallel.interfaces.values())
+    assert all(not row.defaults for row in parallel.instances)
 
     readme = readme_path.read_text(encoding="utf-8")
     documented = set(re.findall(r"^agent-search-gateway ([a-z][a-z-]*)\b", readme, re.M))
@@ -1760,8 +2054,10 @@ def test_new_web_provider_examples_are_disabled_and_complete() -> None:
     for name, (root, key_env) in expected.items():
         table = web[name]
         assert isinstance(table, dict)
-        assert table["web"]["enabled"] is False
-        assert table["fetch"]["enabled"] is False
+        rows = [
+            row for case in ENDPOINT_CASES if case.provider == name for row in table[case.endpoint]
+        ]
+        assert rows and all(row["enabled"] is False for row in rows)
         assert table["credentials"][0]["api_url"] == root
         if key_env is None:
             assert "api_key_env" not in table["credentials"][0]
@@ -1786,20 +2082,19 @@ def test_new_web_example_resolves_without_new_credentials_and_can_be_enabled(nam
         "DECODO_API_KEY",
     ):
         environment.pop(variable, None)
-    resolved = resolve_config(data, build_default_registry(), environment)
-    configured = _provider(resolved, name)
+    resolved = resolve_instances(data, builtin_definitions(), environment)
+    configured = _configured(resolved, name)
     assert configured.credentials == ()
     table = web[name]
     assert isinstance(table, dict)
-    table["web"]["enabled"] = True
-    table["fetch"]["enabled"] = True
+    _enable_native_search_and_fetch({name: table})
     data["providers"] = {name: table, "openai_main": web["openai_main"]}
     key_env = table["credentials"][0].get("api_key_env")
     if isinstance(key_env, str):
         environment[key_env] = "x"
-    enabled = resolve_config(data, build_default_registry(), environment)
-    configured = _provider(enabled, name)
-    assert set(configured.interfaces) == {"web", "fetch"}
+    enabled = resolve_instances(data, builtin_definitions(), environment)
+    configured = _configured(enabled, name)
+    assert _enabled(configured) == {"web", "fetch"}
     assert (configured.credentials[0].api_key is not None) is (name != "open_websearch")
     assert configured.credentials[0].api_key_env == key_env
 
@@ -1834,47 +2129,51 @@ def test_opt_in_web_example_enables_one_capability(
     web = data["providers"]
     assert isinstance(web, dict) and name in web
     table = web[name]
-    assert table == {
-        "web": {"enabled": False},
-        "fetch": {"enabled": False},
-        **({"academic": {"enabled": False}} if name == "valyu" else {}),
-        "credentials": [{"api_url": base, "api_key_env": key_env, **gates}],
-    }
+    assert table["credentials"] == [{"api_url": base, "api_key_env": key_env, **gates}]
+    cases = [case for case in ENDPOINT_CASES if case.provider == name]
+    assert table.keys() == {"credentials", *(case.endpoint for case in cases)}
+    for case in cases:
+        expected = (
+            [{"name": role, "interface": role, "enabled": False} for role in case.interfaces]
+            if len(case.interfaces) > 1
+            else [{"enabled": False}]
+        )
+        assert table[case.endpoint] == expected
     without_key = _stub_environment(data)
     del without_key[key_env]
-    registry = build_default_registry()
-    academic = build_default_academic_registry()
-    disabled = resolve_config(data, registry, without_key, academic_registry=academic)
-    assert _provider(disabled, name).credentials == ()
+    registry = builtin_definitions()
+    disabled = resolve_instances(data, registry, without_key)
+    assert _configured(disabled, name).credentials == ()
 
-    table[flag]["enabled"] = True
+    [key] = operation_keys(name, flag)
+    template_row(data, key)["enabled"] = True
     with pytest.raises(ConfigFailure, match=key_env):
-        resolve_config(data, registry, without_key, academic_registry=academic)
-    config = resolve_config(data, registry, _stub_environment(data), academic_registry=academic)
-    provider = _provider(config, name)
-    assert set(provider.interfaces) == {flag}
+        resolve_instances(data, registry, without_key)
+    config = resolve_instances(data, registry, _stub_environment(data))
+    provider = _configured(config, name)
+    assert _enabled(provider) == {flag}
     member = provider.credentials[0]
     assert member.api_key_env == key_env
     assert [
         {"requests": window.requests, "period_seconds": window.period_seconds}
         for window in member.rate_policy.windows
     ] == gates.get("rate_limits", [])
-    assert "academic" not in _provider(config, "valyu").interfaces
+    assert "academic" not in _enabled(_configured(config, "valyu"))
 
 
 @pytest.mark.parametrize("search", [False, True])
 @pytest.mark.parametrize("fetch", [False, True])
 def test_apify_example_is_opt_in(search: bool, fetch: bool) -> None:
     data = load_toml(_ROOT / "config.example.toml")
-    registry = build_default_registry()
+    registry = builtin_definitions()
     environment = _stub_environment(data)
     key_env = "APIFY_API_TOKEN"
     environment.pop(key_env, None)
-    disabled = resolve_config(data, registry, environment)
+    disabled = resolve_instances(data, registry, environment)
     providers = {p.name: p for p in disabled.providers}
     assert "apify" in providers
     default = providers["apify"]
-    assert not default.interfaces and not default.credentials
+    assert not _enabled(default) and not default.credentials
 
     web = data["providers"]
     assert isinstance(web, dict)
@@ -1884,11 +2183,11 @@ def test_apify_example_is_opt_in(search: bool, fetch: bool) -> None:
         "fetch_api_url": "https://web-fetch.apify.actor",
     }
     assert table["credentials"] == [{**endpoints, "api_key_env": key_env}]
-    table["web"]["enabled"], table["fetch"]["enabled"] = search, fetch
+    table["web_search"][0]["enabled"], table["web_fetch"][0]["enabled"] = search, fetch
     environment[key_env] = "synthetic"
-    config = resolve_config(data, registry, environment)
-    apify = _provider(config, "apify")
-    assert ("web" in apify.interfaces, "fetch" in apify.interfaces) == (search, fetch)
+    config = resolve_instances(data, registry, environment)
+    apify = _configured(config, "apify")
+    assert ("web" in _enabled(apify), "fetch" in _enabled(apify)) == (search, fetch)
     if search or fetch:
         [member] = apify.credentials
         assert member.api_key_env == key_env
@@ -1907,17 +2206,17 @@ def test_deepseek_example_accepts_configured_environment_reference(key_env: str)
     environment.pop("DEEPSEEK_API_KEY", None)
     table["credentials"][0]["api_key_env"] = key_env
     environment.pop(key_env, None)
-    registry = build_default_registry()
-    disabled = resolve_config(data, registry, environment)
-    provider = _provider(disabled, "deepseek")
-    assert not provider.interfaces and not provider.credentials
+    registry = builtin_definitions()
+    disabled = resolve_instances(data, registry, environment)
+    provider = _configured(disabled, "deepseek")
+    assert not _enabled(provider) and not provider.credentials
 
     # Enable only the parsed copy; the checked-in template stays opt-in.
-    table["web"]["enabled"] = table["fetch"]["enabled"] = True
+    table["search"][0]["enabled"] = table["fetch"][0]["enabled"] = True
     environment[key_env] = "synthetic"
-    enabled = resolve_config(data, registry, environment)
-    provider = _provider(enabled, "deepseek")
-    assert set(provider.interfaces) == {"web", "fetch"}
+    enabled = resolve_instances(data, registry, environment)
+    provider = _configured(enabled, "deepseek")
+    assert _enabled(provider) == {"web", "fetch"}
     (member,) = provider.credentials
     assert member.api_key_env == key_env and member.api_key is not None
     assert dict(member.options) == {"api_url": "https://api.deepseek.com"}
@@ -1942,8 +2241,9 @@ def test_deepseek_usage_documents_configuration_and_native_contract(
     )[0]
     for token in (
         "[providers.deepseek]",
-        "web.enabled",
-        "fetch.enabled",
+        "enabled",
+        "`search`",
+        "`fetch`",
         "api_key_env",
         "DEEPSEEK_API_KEY",
         "https://api.deepseek.com",
@@ -1963,10 +2263,9 @@ def test_deepseek_usage_documents_configuration_and_native_contract(
 
     commands = re.findall(r"^agent-search-gateway (.+)$", section, flags=re.MULTILINE)
     parser = build_parser()
-    parsed = [_request_from_args(parser.parse_args(shlex.split(command))) for command in commands]
+    parsed = [request_from_args(parser.parse_args(shlex.split(command))) for command in commands]
     assert any(
-        isinstance(req, SearchRequest)
-        and req.providers == {"deepseek": (SearchEntry(interface="web"),)}
+        isinstance(req, SearchRequest) and req.providers == {"deepseek": (SearchEntry("search"),)}
         for req in parsed
     )
     assert URLFetchRequest("https://example.org/") in parsed
@@ -1999,26 +2298,25 @@ def test_academic_valyu_example_enables_paper_search_independently() -> None:
     table = academic["valyu"]
     key_env = "VALYU_API_KEY"
     assert table == {
-        "academic": {"enabled": False},
-        "web": {"enabled": False},
-        "fetch": {"enabled": False},
+        "search": [
+            {"name": "web", "interface": "web", "enabled": False},
+            {"name": "academic", "interface": "academic", "enabled": False},
+        ],
+        "contents": [{"enabled": False}],
         "credentials": [{"api_url": "https://api.valyu.ai", "api_key_env": key_env}],
     }
     without_key = _stub_environment(data)
     del without_key[key_env]
-    web_registry = build_default_registry()
-    academic_registry = build_default_academic_registry()
-    disabled = resolve_config(data, web_registry, without_key, academic_registry=academic_registry)
-    assert _provider(disabled, "valyu").credentials == ()
+    web_registry = builtin_definitions()
+    disabled = resolve_instances(data, web_registry, without_key)
+    assert _configured(disabled, "valyu").credentials == ()
 
-    table["academic"]["enabled"] = True
+    table["search"][1]["enabled"] = True
     with pytest.raises(ConfigFailure, match=key_env):
-        resolve_config(data, web_registry, without_key, academic_registry=academic_registry)
-    config = resolve_config(
-        data, web_registry, _stub_environment(data), academic_registry=academic_registry
-    )
-    provider = _provider(config, "valyu")
-    assert set(provider.interfaces) == {"academic"}
+        resolve_instances(data, web_registry, without_key)
+    config = resolve_instances(data, web_registry, _stub_environment(data))
+    provider = _configured(config, "valyu")
+    assert _enabled(provider) == {"academic"}
     assert provider.credentials[0].api_key_env == key_env
 
 
@@ -2044,14 +2342,14 @@ def test_langsearch_example_enables_search_with_its_member_rate_window() -> None
     environment = _stub_environment(data)
     key_env = "LANGSEARCH_API_KEY"
     environment.pop(key_env, None)
-    registry = build_default_registry()
-    disabled = _provider(resolve_config(data, registry, environment), "langsearch")
+    registry = builtin_definitions()
+    disabled = _configured(resolve_instances(data, registry, environment), "langsearch")
     assert disabled.credentials == ()
 
-    table["web"]["enabled"] = True
+    table["web_search"][0]["enabled"] = True
     environment[key_env] = "example"
-    enabled = _provider(resolve_config(data, registry, environment), "langsearch")
-    assert set(enabled.interfaces) == {"web"}
+    enabled = _configured(resolve_instances(data, registry, environment), "langsearch")
+    assert _enabled(enabled) == {"web"}
     [member] = enabled.credentials
     assert member.api_key_env == key_env
     assert [(w.requests, w.period_seconds) for w in member.rate_policy.windows] == [(5, 1)]
@@ -2069,14 +2367,14 @@ def test_baiduqianfan_example_can_enable_search_with_its_configured_key() -> Non
     environment = _stub_environment(data)
     key_env = "BAIDUQIANFAN_API_KEY"
     environment.pop(key_env, None)
-    registry = build_default_registry()
-    disabled = _provider(resolve_config(data, registry, environment), "baiduqianfan")
+    registry = builtin_definitions()
+    disabled = _configured(resolve_instances(data, registry, environment), "baiduqianfan")
     assert disabled.credentials == ()
 
-    table["web"]["enabled"] = True
+    table["web_search"][0]["enabled"] = True
     environment[key_env] = "example-service-key"
-    enabled = _provider(resolve_config(data, registry, environment), "baiduqianfan")
-    assert set(enabled.interfaces) == {"web"}
+    enabled = _configured(resolve_instances(data, registry, environment), "baiduqianfan")
+    assert [row.key.instance for row in enabled.instances if row.enabled] == ["web_search"]
     assert enabled.credentials[0].api_key_env == key_env
     assert (
         enabled.credentials[0].api_key is not None
@@ -2127,8 +2425,7 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     [member] = table["credentials"]
     assert member["api_url"] == "https://api.you.com/mcp/free"
     assert "api_key_env" not in member
-    assert table["web"]["enabled"] is True
-    assert table["fetch"]["enabled"] is True
+    assert table["search"] == table["contents"] == [{"enabled": True}]
 
     template = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     start = template.index("[providers.youcom]\n")
@@ -2141,14 +2438,14 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
         environment["YDC_API_KEY"] = "unused-environment-key"
     else:
         environment.pop("YDC_API_KEY", None)
-    resolved = resolve_config(data, build_default_registry(), environment)
-    configured = _provider(resolved, "youcom")
+    resolved = resolve_instances(data, builtin_definitions(), environment)
+    configured = _configured(resolved, "youcom")
     assert configured.name == "youcom"
     [credential] = configured.credentials
     assert credential.api_key_env is None
     assert credential.api_key is None
     assert dict(credential.options) == {"api_url": "https://api.you.com/mcp/free"}
-    assert set(configured.interfaces) == {"web", "fetch"}
+    assert _enabled(configured) == {"web", "fetch"}
     requests: list[httpx.Request] = []
 
     def deny_http(request: httpx.Request) -> httpx.Response:
@@ -2158,14 +2455,17 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     def client_factory(**kwargs: object) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(deny_http))
 
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         resolved, RuntimePaths.from_home(tmp_path), http_client_factory=client_factory
     )
     try:
-        [search_provider] = [p for p in runtime.web_search_providers if p.name == "youcom"]
-        [fetch_provider] = [p for p in runtime.web_fetch_providers if p.name == "youcom"]
+        search_provider = runtime.bindings.search_view[InstanceKey("youcom", "search")].target
+        fetch_provider = runtime.bindings.fetch_view[InstanceKey("youcom", "contents")].target
+        assert isinstance(search_provider, PooledWebProvider)
+        assert isinstance(fetch_provider, PooledWebProvider)
         assert search_provider.name == fetch_provider.name == "youcom"
-        assert id(search_provider) == id(fetch_provider)
+        assert search_provider is not fetch_provider
+        assert search_provider._pool is fetch_provider._pool
     finally:
         await runtime.aclose()
     assert requests == []
@@ -2196,8 +2496,8 @@ def test_zenrows_decodo_usage_documents_opt_in_and_manual_migration(
         "credentials",
         "credential_strategy",
         "use_proxy",
-        "web.enabled",
-        "fetch.enabled",
+        "[[providers.zenrows.scrape]]",
+        "`search` and `scrape`",
         "--providers",
         "restart",
         "Basic",
@@ -2207,8 +2507,8 @@ def test_zenrows_decodo_usage_documents_opt_in_and_manual_migration(
         "organic",
         "First. Second.",
         "`First.`",
-        "web.extra_body.limit",
-        "fetch.extra_body.main_content",
+        "extra_body.limit",
+        "extra_body.main_content",
         "2026-12-23",
     ):
         assert token in section, (relative_path, token)
@@ -2221,11 +2521,11 @@ def test_dblp_migration_and_disable_guidance(relative_path: str) -> None:
     for token in (
         "https://api.dblp.org/v1/search/publ/api",
         "existing",
-        "academic.extra_body.app",
+        "extra_body.app",
         "min_interval_seconds",
         "rate_limits",
         "anonymous",
-        "academic.enabled = false",
+        "enabled = false",
         "restart",
         "2026-12-23",
     ):
@@ -2241,7 +2541,7 @@ def test_readme_dblp_policies_match_template() -> None:
     ]
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     assert identified == tomllib.loads(source)["providers"]["dblp"]
-    assert anonymous["academic"] == {"enabled": True}
+    assert anonymous["search_publ"] == [{"enabled": True}]
     [credential] = anonymous["credentials"]
     assert credential == {
         "api_url": identified["credentials"][0]["api_url"],
@@ -2298,16 +2598,16 @@ async def test_open_websearch_example_engine_options(tmp_path: Path, case: str) 
     assert isinstance(table, dict)
     engines = _V9_ENGINES
     assert "engines" not in table
-    assert "extra_body" not in table["web"]
+    assert "extra_body" not in table["search"][0]
     assert len(engines) == len(set(engines))
-    assert table["web"]["enabled"] is False and table["fetch"]["enabled"] is False
+    assert table["search"][0]["enabled"] is False and table["fetch_web"][0]["enabled"] is False
     if case != "fresh":
-        table["web"]["extra_body"] = {"engines": engines.copy()}
+        table["search"][0]["extra_body"] = {"engines": engines.copy()}
     if case == "pinned-50":
-        table["web"]["extra_body"]["limit"] = 50
-    table["web"]["enabled"] = True
+        table["search"][0]["extra_body"]["limit"] = 50
+    table["search"][0]["enabled"] = True
     data["providers"] = {"open_websearch": table, "openai_main": web["openai_main"]}
-    resolved = resolve_config(data, build_default_registry(), _stub_environment(data))
+    resolved = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -2331,11 +2631,12 @@ async def test_open_websearch_example_engine_options(tmp_path: Path, case: str) 
     def client_factory(**kwargs: object) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         resolved, RuntimePaths.from_home(tmp_path), http_client_factory=client_factory
     )
     try:
-        [provider] = runtime.web_search_providers
+        provider = runtime.bindings.search_view[InstanceKey("open_websearch", "search")].target
+        assert isinstance(provider, PooledWebProvider)
         hits = await provider.search("documentation")
         assert [hit.url for hit in hits] == ["https://example.com/docs"]
     finally:
@@ -2361,13 +2662,13 @@ def test_example_provider_selection_omits_only_requested_templates() -> None:
     data = load_toml(_ROOT / "config.example.toml")
     web = data["providers"]
     assert isinstance(web, dict)
-    registered = {p.name for p in build_default_registry().list_in_registration_order()}
+    registered = set(builtin_definitions())
     omitted = {"scrapingdog", "scrapegraphai"}
     assert omitted <= registered
     expected = registered - omitted
-    assert len(expected) == 31
+    assert len(expected) == 38
     assert set(web) & registered == expected
-    resolved = resolve_config(data, build_default_registry(), _stub_environment(data))
+    resolved = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     assert {
         provider.name for provider in resolved.providers if provider.name in registered
     } == expected
@@ -2375,8 +2676,8 @@ def test_example_provider_selection_omits_only_requested_templates() -> None:
 
 def test_example_config_and_readme_document_all_new_provider_contracts() -> None:
     data = load_toml(_ROOT / "config.example.toml")
-    registry = build_default_registry()
-    resolved = resolve_config(data, registry, _stub_environment(data))
+    registry = builtin_definitions()
+    resolved = resolve_instances(data, registry, _stub_environment(data))
     web = data.get("providers")
     assert isinstance(web, dict)
 
@@ -2435,14 +2736,12 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         if name in example_names:
             configured = by_name[name]
             flags = (False, False) if name in {"zenrows", "decodo"} else (search, fetch)
-            assert ("web" in configured.interfaces, "fetch" in configured.interfaces) == flags
+            assert ("web" in _enabled(configured), "fetch" in _enabled(configured)) == flags
         registration = registry.get(name)
         assert registration is not None
-        assert (
-            registration.capabilities.search,
-            registration.capabilities.fetch,
-        ) == (search, fetch)
-        assert registration.requires_api_key is (name != "jina")
+        roles = {role for endpoint in registration.endpoints.values() for role in endpoint.bindings}
+        assert ("web" in roles, "fetch" in roles) == (search, fetch)
+        assert (registration.authentication == "required") is (name != "jina")
 
     credentialless_names = {"jina"}
     credentialed_names = example_names - credentialless_names
@@ -2452,8 +2751,8 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         api_key_env = raw["credentials"][0].get("api_key_env")
         assert isinstance(api_key_env, str)
         assert api_key_env.strip()
-        registration = registry.require(name)
-        assert registration.requires_api_key is True
+        registration = registry[name]
+        assert registration.authentication == "required"
         configured = by_name[name]
         if name in {"zenrows", "decodo"}:
             assert configured.credentials == ()
@@ -2464,8 +2763,8 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     jina_raw = web["jina"]
     assert isinstance(jina_raw, dict)
     assert "api_key_env" not in jina_raw["credentials"][0]
-    jina_registration = registry.require("jina")
-    assert jina_registration.requires_api_key is False
+    jina_registration = registry["jina"]
+    assert jina_registration.authentication == "none"
     jina = by_name["jina"]
     assert jina.credentials[0].api_key_env is None
     assert jina.credentials[0].api_key is None
@@ -2505,8 +2804,8 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
 
 def test_example_tinyfish_uses_documented_public_endpoints() -> None:
     data = load_toml(_ROOT / "config.example.toml")
-    resolved = resolve_config(data, build_default_registry(), _stub_environment(data))
-    tinyfish = _provider(resolved, "tinyfish")
+    resolved = resolve_instances(data, builtin_definitions(), _stub_environment(data))
+    tinyfish = _configured(resolved, "tinyfish")
 
     assert dict(tinyfish.credentials[0].options) == {
         "search_api_url": "https://api.search.tinyfish.ai",
@@ -2525,8 +2824,8 @@ def test_serp_wrapper_limitation_is_visible_in_readme_and_provider_configuration
         "google.com/goto",
         "deduplication",
         "`fetch`",
-        "web.enabled = false",
-        "fetch.enabled",
+        "enabled = false",
+        "`scrape` instances",
         "https://github.com/Dingxingdi/agent-search-gateway/issues/74",
     ):
         assert marker in limitations
@@ -2553,7 +2852,7 @@ async def test_tinyfish_example_and_custom_endpoints_reach_the_runtime_http_boun
         tinyfish["credentials"][0]["fetch_api_url"] = "https://tinyfish.example.test/proxy/fetch"
     data["providers"] = {"tinyfish": tinyfish, "openai_main": web["openai_main"]}
     env = _stub_environment(data)
-    resolved = resolve_config(data, build_default_registry(), env)
+    resolved = resolve_instances(data, builtin_definitions(), env)
     requests: list[httpx.Request] = []
     target = normalize_url("https://example.test/article")
 
@@ -2574,13 +2873,16 @@ async def test_tinyfish_example_and_custom_endpoints_reach_the_runtime_http_boun
     def client_factory(**kwargs: object) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    runtime = await Runtime.build(
+    runtime = await InstanceRuntime.build(
         resolved, RuntimePaths.from_home(tmp_path), http_client_factory=client_factory
     )
     try:
-        [search_provider] = runtime.web_search_providers
-        [fetch_provider] = runtime.web_fetch_providers
-        assert id(search_provider) == id(fetch_provider)
+        search_provider = runtime.bindings.search_view[InstanceKey("tinyfish", "search")].target
+        fetch_provider = runtime.bindings.fetch_view[InstanceKey("tinyfish", "fetch")].target
+        assert isinstance(search_provider, PooledWebProvider)
+        assert isinstance(fetch_provider, PooledWebProvider)
+        assert search_provider is not fetch_provider
+        assert search_provider._pool is fetch_provider._pool
         hits = await search_provider.search("hello world & docs")
         assert len(hits) == 1 and hits[0].url == str(target)
         candidate = await fetch_provider.fetch(target)

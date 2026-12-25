@@ -2,14 +2,13 @@
 
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Protocol, TypeAlias, runtime_checkable
+from typing import TypeAlias
 from urllib.parse import parse_qsl, urlencode
 
 NativeOptions: TypeAlias = dict[str, object]
-OptionsMap: TypeAlias = dict[str, NativeOptions]
 
 _OMITTED = object()
 _MAX_NATIVE_DEPTH = 32
@@ -60,7 +59,6 @@ class PreparedOptions:
     values: NativeOptions = field(repr=False)
     private: bool
     goal: str | None = field(default=None, repr=False)
-    branch_queries: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     keywords: tuple[str, ...] | None = field(default=None, repr=False)
 
 
@@ -70,21 +68,6 @@ class OptionError(ValueError):
 
 class EncodedQueryTooLarge(OptionError):
     """The URL or encoded query exceeds the transport limit."""
-
-
-class _NamedProvider(Protocol):
-    name: str
-
-
-@runtime_checkable
-class OptionPreparer(Protocol):
-    """A logical provider can prepare native fields before acquiring a credential."""
-
-    def supports_options(self, operation: str) -> bool: ...
-
-    def prepare_options(
-        self, operation: str, override: NativeOptions, *, target: str | None = None
-    ) -> PreparedOptions: ...
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -192,50 +175,6 @@ def validate_encoded_query(encoded: str) -> None:
     """HTTPX bounds a supplied URL string or a separately supplied query component."""
     if len(encoded) > _MAX_QUERY_BYTES:
         raise EncodedQueryTooLarge("Encoded query options are too large")
-
-
-def validate_options_map(value: object) -> OptionsMap:
-    """Validate a canonical alias map, counting depth from each native root."""
-    if not isinstance(value, dict):
-        raise OptionError("Expected an object")
-    return {_checked_key(alias): validate_native(fields) for alias, fields in value.items()}
-
-
-def normalize_options(provider: str | None, supplied_object: object) -> OptionsMap:
-    """Expand public shorthand once, using the client's normalized selector."""
-    if provider is not None and isinstance(supplied_object, dict):
-        if provider not in supplied_object:
-            supplied_object = {provider: supplied_object}
-        elif len(supplied_object) != 1:
-            raise OptionError("Provider wrapper must be the only field")
-    return validate_options_map(supplied_object)
-
-
-def validate_targets(options: OptionsMap, selected_names: Iterable[str]) -> None:
-    """Require exact selected aliases, including those with empty overrides."""
-    if not set(options).issubset(selected_names):
-        raise OptionError("Options target an unselected provider")
-
-
-def prepare_selected_options(
-    providers: Sequence[_NamedProvider],
-    operation: str,
-    options: OptionsMap | None,
-    *,
-    target: str | None = None,
-) -> dict[str, PreparedOptions]:
-    """Prepare the whole selection synchronously, preserving unbound one-argument calls."""
-    overrides = options if options is not None else {}
-    validate_targets(overrides, (provider.name for provider in providers))
-    prepared = {}
-    for provider in providers:
-        if isinstance(provider, OptionPreparer) and provider.supports_options(operation):
-            prepared[provider.name] = provider.prepare_options(
-                operation, overrides.get(provider.name, {}), target=target
-            )
-        elif provider.name in overrides:
-            raise OptionError("Unsupported provider operation")
-    return prepared
 
 
 def _overlay(base: NativeOptions, updates: NativeOptions, *, disjoint: bool = False) -> None:
@@ -419,7 +358,7 @@ def _checked_layer(policy: OperationPolicy, value: object) -> NativeOptions:
 def merge_request_options(
     policy: OperationPolicy, owned_defaults: NativeOptions, override: NativeOptions
 ) -> NativeOptions:
-    """Overlay a checked request on an owned copy of prevalidated legacy defaults."""
+    """Overlay a checked request on an owned copy of prevalidated instance defaults."""
     _overlay(owned_defaults, _checked_layer(policy, override))
     return validate_native(owned_defaults)
 

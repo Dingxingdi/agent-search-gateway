@@ -11,6 +11,7 @@ import pytest
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.academic.normalization import normalize_doi
 from agent_search_gateway.contracts.execution import NativeAdapters
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import PreparedOptions
 from agent_search_gateway.contracts.results import OAResolution
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
@@ -38,10 +39,19 @@ async def test_fixed_options_are_owned_per_member_attempt_and_cache_miss() -> No
                 raise ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "try another member")
             return None
 
-    members = [CredentialMember(NativeAdapters(resolve=MutatingResolver())) for _ in range(2)]
+    members = [
+        CredentialMember(NativeAdapters({("doi", "resolve"): MutatingResolver()})) for _ in range(2)
+    ]
     options = PreparedOptions({"fixture": "original"}, private=True)
     pool = CredentialPool("oa", "recording", members)
-    resolver = CachedOAResolver(PooledOAResolver(pool, effective_options=options))
+    resolver = CachedOAResolver(
+        PooledOAResolver(
+            pool,
+            key=InstanceKey("recording", "doi"),
+            adapter_key=("doi", "resolve"),
+            effective_options=options,
+        )
+    )
     options.values.clear()
 
     assert await resolver.resolve("10.1000/ONE") is None
@@ -177,15 +187,23 @@ def _pooled_unpaywall(client: httpx.AsyncClient, *, attempts: int = 1) -> Pooled
     members: list[CredentialMember[NativeAdapters]] = [
         CredentialMember(
             NativeAdapters(
-                resolve=UnpaywallResolver(
-                    HttpExecutor(client, RetryPolicy(attempts, 0, 0, 5), provider_name="unpaywall"),
-                    contact_email=SecretValue(f"member{index}@example.test"),
-                )
+                {
+                    ("doi", "resolve"): UnpaywallResolver(
+                        HttpExecutor(
+                            client, RetryPolicy(attempts, 0, 0, 5), provider_name="unpaywall"
+                        ),
+                        contact_email=SecretValue(f"member{index}@example.test"),
+                    )
+                }
             )
         )
         for index in (1, 2)
     ]
-    return PooledOAResolver(CredentialPool("oa", "unpaywall", members))
+    return PooledOAResolver(
+        CredentialPool("oa", "unpaywall", members),
+        key=InstanceKey("unpaywall", "doi"),
+        adapter_key=("doi", "resolve"),
+    )
 
 
 async def test_pooled_unpaywall_reuses_404_and_closed_results(

@@ -215,6 +215,6 @@ def test_tinyfish_requires_both_addresses(missing: str) -> None:
         "fetch_api_url": "https://fetch.test",
     }
     del credential[missing]
-    table = {"web": {"enabled": True}, "credentials": [credential]}
+    table = {"search": [{"enabled": True}], "credentials": [credential]}
     with pytest.raises(ConfigFailure, match=missing):
         resolve_with_postprocessor({"providers": {"tinyfish": table}}, {"KEY": "fixture"})

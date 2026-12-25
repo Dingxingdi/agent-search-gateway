@@ -7,7 +7,6 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.contracts import options as provider_options
 from agent_search_gateway.contracts.execution import NativeAdapters, WebAdapter
 from agent_search_gateway.contracts.inputs import (
     BoundSearch,
@@ -15,22 +14,26 @@ from agent_search_gateway.contracts.inputs import (
     prefer_terms,
     require_terms,
 )
-from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.instances import (
+    EndpointBinding,
+    EndpointDefinition,
+    InstanceKey,
+    ProviderDefinition,
+)
 from agent_search_gateway.contracts.options import OperationPolicy, OptionError, PreparedOptions
-from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
+from agent_search_gateway.contracts.results import (
+    KeywordSearchHit,
+    PaperSearchHit,
+    URLFetchCandidate,
+)
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import SearchEntry
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
-from agent_search_gateway.providers.academic.registry import (
-    AcademicProviderRegistration,
-    AcademicProviderRegistry,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.search.plan import WebCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.fakes import (
@@ -48,9 +51,17 @@ def _config() -> dict[str, object]:
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM"}],
+                "instances": [
+                    {
+                        "name": "processor",
+                        "interface": "processing",
+                        "enabled": True,
+                        "model": "test",
+                    }
+                ],
             }
         },
-        "fetch_llm": {"providers": [{"provider": "llm", "model": "test"}]},
+        "fetch_llm": {"providers": [{"provider": "llm", "instance": "processor"}]},
         "retry": {"max_attempts": 1},
     }
 
@@ -62,8 +73,8 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
     assert isinstance(providers, dict)
     raw["providers"] = {
         "tavily": {
-            "web": {"enabled": True, "extra_body": {"include_domains": domains}},
-            "fetch": {"enabled": True, "extra_body": {"extract_depth": "advanced"}},
+            "search": [{"enabled": True, "extra_body": {"include_domains": domains}}],
+            "extract": [{"enabled": True, "extra_body": {"extract_depth": "advanced"}}],
             "credential_strategy": "fill_first",
             "credentials": [
                 {"api_url": "https://a.test", "api_key_env": "A"},
@@ -72,9 +83,9 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
         },
         **providers,
     }
-    resolved = resolve_config(raw, build_default_registry(), {"A": "one", "B": "two", "LLM": "llm"})
+    resolved = resolve_config(raw, builtin_definitions(), {"A": "one", "B": "two", "LLM": "llm"})
     provider = resolved.providers[0]
-    assert set(provider.interfaces) == {"web", "fetch"}
+    assert [item.interface for item in provider.instances] == ["web", "fetch"]
     assert [member.options for member in provider.credentials] == [
         {"api_url": "https://a.test"},
         {"api_url": "https://b.test"},
@@ -99,11 +110,12 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        search = runtime.web_search_providers[0]
-        fetch = runtime.web_fetch_providers[0]
+        search = runtime.bindings.search_view[InstanceKey("tavily", "search")].target
+        fetch = runtime.bindings.fetch_view[InstanceKey("tavily", "extract")].target
         assert isinstance(search, PooledWebProvider)
-        assert search is fetch
-        provider.interfaces["web"].extra_body["include_domains"] = ["resolved-mutated.test"]
+        assert isinstance(fetch, PooledWebProvider)
+        assert search is not fetch and search._pool is fetch._pool
+        provider.instances[0].defaults["include_domains"] = ["resolved-mutated.test"]
         assert await search.search("query") == []
         assert (await fetch.fetch(normalize_url("https://target.test/"))).raw_content == "body"
         assert [req.url.host for req in requests] == ["a.test", "b.test"] * 2
@@ -125,7 +137,7 @@ async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_p
     assert isinstance(providers, dict)
     raw["providers"] = {
         "tinyfish": {
-            "web": {"enabled": True},
+            "search": [{"enabled": True}],
             "credentials": [
                 {
                     "api_key_env": key,
@@ -136,12 +148,12 @@ async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_p
             ],
         },
         "deepseek": {
-            "web": {"enabled": True},
+            "search": [{"enabled": True}],
             "credentials": [{"api_key_env": "d", "api_url": "https://d.test"}],
         },
         **providers,
     }
-    resolved = resolve_config(raw, build_default_registry(), dict(a="a", b="b", d="d", LLM="llm"))
+    resolved = resolve_config(raw, builtin_definitions(), dict(a="a", b="b", d="d", LLM="llm"))
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -154,16 +166,21 @@ async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_p
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        tinyfish, deepseek = runtime.web_search_providers
+        tinyfish = runtime.bindings.search_view[InstanceKey("tinyfish", "search")].target
+        deepseek = runtime.bindings.search_view[InstanceKey("deepseek", "search")].target
         assert isinstance(tinyfish, PooledWebProvider)
         assert isinstance(deepseek, PooledWebProvider)
         inputs = SearchInputs("g" * 129, "goal")
-        tiny = tinyfish.prepare_search(inputs, SearchEntry())
+        tiny = tinyfish.bind_prepared_search(inputs, tinyfish.prepare_search_options(None))
         assert tiny == BoundSearch("g" * 129, PreparedOptions({}, False))
         with pytest.raises(OptionError, match="Protected"):
-            tinyfish.prepare_search(inputs, SearchEntry(extra_body={"purpose": "override"}))
-        long = deepseek.prepare_search(inputs, SearchEntry())
-        valid = deepseek.prepare_search(SearchInputs("g" * 128, "goal"), SearchEntry())
+            tinyfish.bind_prepared_search(
+                inputs, tinyfish.prepare_search_options({"purpose": "override"})
+            )
+        long = deepseek.bind_prepared_search(inputs, deepseek.prepare_search_options(None))
+        valid = deepseek.bind_prepared_search(
+            SearchInputs("g" * 128, "goal"), deepseek.prepare_search_options(None)
+        )
         assert valid is not None and long is not None
         assert requests == []
         success, failure = await asyncio.gather(
@@ -189,8 +206,8 @@ async def test_preflight_checks_all_query_endpoints_before_reservation(tmp_path:
     assert isinstance(providers, dict)
     raw["providers"] = {
         "tinyfish": {
-            "web": {"enabled": True},
-            "fetch": {"enabled": True, "extra_body": {"tenant": {"nested": True}}},
+            "search": [{"enabled": True}],
+            "fetch": [{"enabled": True, "extra_body": {"tenant": {"nested": True}}}],
             "credentials": [
                 {
                     "api_key_env": key,
@@ -210,16 +227,15 @@ async def test_preflight_checks_all_query_endpoints_before_reservation(tmp_path:
     providers.update(
         {
             "semantic_scholar": {
-                "academic": {"enabled": True},
+                "paper_search": [{"enabled": True}],
                 "credentials": [{"api_url": "https://academic.test/root?group+name=alpha"}],
             }
         }
     )
     resolved = resolve_config(
         raw,
-        build_default_registry(),
+        builtin_definitions(),
         {"a": "a", "b": "b", "LLM": "llm"},
-        academic_registry=build_default_academic_registry(),
     )
     requests: list[httpx.Request] = []
 
@@ -233,27 +249,44 @@ async def test_preflight_checks_all_query_endpoints_before_reservation(tmp_path:
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        web = runtime.web_search_providers
-        papers = runtime.academic_search_providers
-        assert [paper.name for paper in papers] == ["semantic_scholar"]
-        with pytest.raises(OptionError):
-            provider_options.prepare_selected_options(web, "search", {"tinyfish": {"tenant": "x"}})
-        with pytest.raises(OptionError):
-            provider_options.prepare_selected_options(web, "search", {"tinyfish": {"flag": ""}})
-        with pytest.raises(OptionError):
-            provider_options.prepare_selected_options(
-                papers, "search", {"semantic_scholar": {"group name": "override"}}
-            )
-        with pytest.raises(OptionError):
-            provider_options.prepare_selected_options(
-                web, "search", {"tinyfish": {"filter": "雪" * 7300}}
-            )
+        view = runtime.bindings.search_view
+        assert list(view) == [
+            InstanceKey("tinyfish", "search"),
+            InstanceKey("semantic_scholar", "paper_search"),
+        ]
+        web = view[InstanceKey("tinyfish", "search")].target
+        papers = view[InstanceKey("semantic_scholar", "paper_search")].target
+        assert isinstance(web, PooledWebProvider) and isinstance(papers, PooledAcademicProvider)
+        invalid: tuple[
+            tuple[PooledWebProvider | PooledAcademicProvider, dict[str, object]], ...
+        ] = (
+            (web, {"tenant": "x"}),
+            (web, {"flag": ""}),
+            (papers, {"group name": "override"}),
+            (web, {"filter": "雪" * 7300}),
+        )
+        for target, fields in invalid:
+            with pytest.raises(OptionError):
+                target.prepare_search_options(fields)
+            with pytest.raises(InputFailure) as rejected:
+                prepare_plan(
+                    SearchRequest(
+                        question="graph", providers={target.name: (SearchEntry(extra_body=fields),)}
+                    ),
+                    view,
+                )
+            assert rejected.value.code == ErrorCode.BAD_REQUEST
         assert requests == []
-        opts: provider_options.OptionsMap = {"tinyfish": {"region": "雪 +%&"}}
-        prepared = provider_options.prepare_selected_options(web, "search", opts)
-        assert await web[0].search("graph") == []
-        assert await web[0].search("graph", effective_options=prepared["tinyfish"]) == []
-        assert await papers[0].search("graph") == []
+        entry = SearchEntry("search", {"region": "雪 +%&"})
+        request = SearchRequest(question="graph", providers={"tinyfish": (entry,)})
+        [call] = prepare_plan(request, view).require_calls()
+        assert isinstance(call, WebCall)
+        assert await web.search("graph") == []
+        assert (
+            await call.provider.search(call.binding.query, effective_options=call.binding.options)
+            == []
+        )
+        assert await papers.search("graph") == []
         first, second, paper = requests
         assert first.url.query == b"zone=a&query=graph"
         assert second.url.query == (
@@ -280,8 +313,10 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
     assert isinstance(providers, dict)
     raw["providers"] = {
         "zenrows": {
-            "web": {"enabled": True},
-            "fetch": {"enabled": True},
+            "scrape": [
+                {"name": "web", "interface": "web", "enabled": True},
+                {"name": "fetch", "interface": "fetch", "enabled": True},
+            ],
             "credential_strategy": "fill_first",
             "credentials": [
                 {
@@ -294,7 +329,7 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
         **providers,
     }
     environ = {"automatic": "one", "manual": "two", "LLM": "llm"}
-    resolved = resolve_config(raw, build_default_registry(), environ)
+    resolved = resolve_config(raw, builtin_definitions(), environ)
     assert resolved.providers[0].transport_kinds == tuple(key for key, _ in endpoints)
     calls: list[tuple[str, bytes]] = []
 
@@ -312,10 +347,12 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        [web] = runtime.web_search_providers
-        assert isinstance(web, PooledWebProvider)
+        web = runtime.bindings.search_view[InstanceKey("zenrows", "web")].target
+        fetch = runtime.bindings.fetch_view[InstanceKey("zenrows", "fetch")].target
+        assert isinstance(web, PooledWebProvider) and isinstance(fetch, PooledWebProvider)
+        assert web._pool is fetch._pool
         assert await web.search("topic") == []
-        assert (await web.fetch(normalize_url("https://target.test/"))).content == "body"
+        assert (await fetch.fetch(normalize_url("https://target.test/"))).content == "body"
         assert calls == [
             (f"{key}.test", f"{query}&apikey={environ[key]}&url={target}".encode())
             for target in (
@@ -328,7 +365,7 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
         await runtime.aclose()
 
 
-async def test_unbound_omission_keeps_legacy_calls_but_rejects_even_empty_targets() -> None:
+async def test_unbound_omission_keeps_positional_calls_but_rejects_even_empty_targets() -> None:
     class Legacy:
         name = "legacy"
 
@@ -337,18 +374,18 @@ async def test_unbound_omission_keeps_legacy_calls_but_rejects_even_empty_target
 
     raw = Legacy()
     # Exercise an external adapter predating the keyword-only contract.
-    member = CredentialMember(NativeAdapters(web=cast(WebAdapter, raw)))
+    member = CredentialMember(NativeAdapters({("search", "web"): cast(WebAdapter, raw)}))
     pool = CredentialPool[NativeAdapters]("web", raw.name, [member])
-    facade = PooledWebProvider(pool)
-    for target in (raw, facade):
-        assert provider_options.prepare_selected_options([target], "search", {}) == {}
-        with pytest.raises(OptionError):
-            provider_options.prepare_selected_options([target], "search", {"legacy": {}})
+    facade = PooledWebProvider(
+        pool, key=InstanceKey("legacy", "search"), adapter_key=("search", "web")
+    )
+    assert not facade.supports_options("search")
+    assert facade.prepare_search_options(None) is None
+    with pytest.raises(OptionError):
+        facade.prepare_search_options({})
     assert await facade.search("query") == [KeywordSearchHit("query")]
     inputs = SearchInputs("terms", "question?")
-    with pytest.raises(OptionError):
-        facade.prepare_search(inputs, SearchEntry(extra_body={}))
-    bound = facade.prepare_search(inputs, SearchEntry())
+    bound = facade.bind_prepared_search(inputs, None)
     assert bound == BoundSearch("question?", None)
     assert await facade.search(bound.query) == [KeywordSearchHit("question?")]
 
@@ -370,17 +407,20 @@ async def test_reserved_fetch_gives_each_member_an_independent_snapshot() -> Non
     pool = CredentialPool[NativeAdapters](
         "web",
         "custom",
-        [CredentialMember(NativeAdapters(web=first)), CredentialMember(NativeAdapters(web=second))],
+        [
+            CredentialMember(NativeAdapters({("fetch", "fetch"): first})),
+            CredentialMember(NativeAdapters({("fetch", "fetch"): second})),
+        ],
     )
     provider = PooledWebProvider(
         pool,
+        key=InstanceKey("custom", "fetch"),
+        adapter_key=("fetch", "fetch"),
         policies={"fetch": OperationPolicy()},
         extra_body={"fetch": {"limit": 3, "format": "plain"}},
     )
     fields = ["one"]
-    prepared = provider_options.prepare_selected_options(
-        [provider], "fetch", {"custom": {"nested": fields}}
-    )
+    prepared = provider.prepare_options("fetch", {"nested": fields})
     fields.append("changed")
     reservation = await provider.try_reserve_fetch()
     assert reservation is not None
@@ -389,13 +429,13 @@ async def test_reserved_fetch_gives_each_member_an_independent_snapshot() -> Non
             normalize_url("https://target.test/"),
             reservation,
             SelectionBudget(1),
-            effective_options=prepared["custom"],
+            effective_options=prepared,
         )
     finally:
         await reservation.release()
     expected = PreparedOptions({"limit": 3, "format": "plain", "nested": ["one"]}, True)
     assert first.options_calls == second.options_calls == [expected]
-    assert prepared["custom"] == expected
+    assert prepared == expected
     assert provider.prepare_options("fetch", {}).values == {"limit": 3, "format": "plain"}
 
 
@@ -419,84 +459,94 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
     def make_papers(*, executor: object, api_key: object = None) -> FakeAcademicSearchProvider:
         return papers
 
-    web = ProviderRegistry()
-    web.register(
-        WebProviderRegistration(
-            "custom",
-            ProviderCapabilities(True, False),
-            make_web,
-            frozenset(),
-            requires_api_key=False,
-            supports_optional_api_key=True,
-            operation_policies={"search": OperationPolicy(validate_transport=validate)},
-            bind_search=prefer_terms,
-            supports_url=lambda url: str(url).endswith("/allowed"),
-            transport_kind=lambda settings, authenticated: "paid" if authenticated else "guest",
-        )
-    )
-    academic = AcademicProviderRegistry()
-    academic.register(
-        AcademicProviderRegistration(
-            "custom",
-            make_papers,
-            authentication="optional",
-            bind_search=require_terms,
-            operation_policies={"search": OperationPolicy()},
-        )
+    definition = ProviderDefinition(
+        name="custom",
+        authentication="optional",
+        required_config_keys=frozenset(),
+        allowed_config_keys=frozenset(),
+        transport_kind=lambda settings, authenticated: "paid" if authenticated else "guest",
+        endpoints={
+            "search": EndpointDefinition.single(
+                "web",
+                EndpointBinding(
+                    make_web,
+                    OperationPolicy(validate_transport=validate),
+                    KeywordSearchHit,
+                    bind_search=prefer_terms,
+                ),
+            ),
+            "papers": EndpointDefinition.single(
+                "academic",
+                EndpointBinding(
+                    make_papers, OperationPolicy(), PaperSearchHit, bind_search=require_terms
+                ),
+            ),
+            "reader": EndpointDefinition.single(
+                "fetch",
+                EndpointBinding(
+                    lambda **kwargs: FakeURLFetchProvider("custom"),
+                    None,
+                    URLFetchCandidate,
+                    supports_url=lambda url: str(url).endswith("/allowed"),
+                ),
+            ),
+        },
     )
     raw = _config()
     providers = raw["providers"]
     assert isinstance(providers, dict)
     raw["providers"] = {
         "custom": {
-            "web": {"enabled": True, "extra_body": {"limit": 4}},
+            "search": [{"enabled": True, "extra_body": {"limit": 4}}],
+            "reader": [{"enabled": True}],
             "credentials": [{"api_key_env": "KEY"}, {}],
-            "academic": {"enabled": True, "extra_body": {"limit": 5, "format": "text"}},
+            "papers": [{"enabled": True, "extra_body": {"limit": 5, "format": "text"}}],
         },
         **providers,
     }
-    config = resolve_config(raw, web, {"KEY": "one", "LLM": "two"}, academic_registry=academic)
+    config = resolve_config(raw, {"custom": definition}, {"KEY": "one", "LLM": "two"})
     runtime = await Runtime.build(
         config,
         RuntimePaths.from_home(tmp_path),
-        registry=web,
-        academic_registry=academic,
         http_client_factory=lambda **_: httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _: httpx.Response(500))
         ),
     )
     try:
-        seen.clear()
-        with pytest.raises(OptionError):
-            provider_options.prepare_selected_options(
-                runtime.web_search_providers, "search", {"custom": {"premium": True}}
-            )
-        assert seen == ["paid", "guest"]
-        search = runtime.web_search_providers[0]
-        paper = runtime.academic_search_providers[0]
+        view = runtime.bindings.search_view
+        search = view[InstanceKey("custom", "search")].target
+        paper = view[InstanceKey("custom", "papers")].target
+        fetch = runtime.bindings.fetch_view[InstanceKey("custom", "reader")].target
         assert isinstance(search, PooledWebProvider)
         assert isinstance(paper, PooledAcademicProvider)
-        assert search.supports_url(normalize_url("https://example.org/allowed"))
-        assert not search.supports_url(normalize_url("https://example.org/declined"))
+        assert isinstance(fetch, PooledWebProvider)
+        assert fetch.supports_url(normalize_url("https://example.org/allowed"))
+        assert not fetch.supports_url(normalize_url("https://example.org/declined"))
+        seen.clear()
+        entry = SearchEntry("search", {"premium": True})
+        with pytest.raises(InputFailure) as rejected:
+            prepare_plan(SearchRequest(question="query", providers={"custom": (entry,)}), view)
+        assert rejected.value.code is ErrorCode.BAD_REQUEST
+        assert seen == ["paid", "guest"]
         both = SearchInputs("terms", "question?")
         question = SearchInputs(None, "question?")
         seen.clear()
         with pytest.raises(OptionError):
-            search.prepare_search(both, SearchEntry(extra_body={"premium": True}))
+            search.prepare_search_options({"premium": True})
         assert seen == ["paid", "guest"]
-        assert search.prepare_search(both, SearchEntry()) == BoundSearch(
-            "terms", PreparedOptions({"limit": 4}, True)
-        )
-        assert search.prepare_search(question, SearchEntry()) == BoundSearch(
-            "question?", PreparedOptions({"limit": 4}, True)
-        )
-        assert paper.prepare_search(question, SearchEntry()) is None
-        assert paper.prepare_search(both, SearchEntry()) == BoundSearch(
+        assert search.bind_prepared_search(
+            both, search.prepare_search_options(None)
+        ) == BoundSearch("terms", PreparedOptions({"limit": 4}, True))
+        assert search.bind_prepared_search(
+            question, search.prepare_search_options(None)
+        ) == BoundSearch("question?", PreparedOptions({"limit": 4}, True))
+        assert paper.bind_prepared_search(question, paper.prepare_search_options(None)) is None
+        assert paper.bind_prepared_search(both, paper.prepare_search_options(None)) == BoundSearch(
             "terms", PreparedOptions({"limit": 5, "format": "text"}, True)
         )
         assert not any(member.calls for member in members)
-        await runtime.web_search_providers[0].search("query")
-        await runtime.academic_search_providers[0].search("query")
+        await search.search("query")
+        await paper.search("query")
         assert members[0].options_calls == [PreparedOptions({"limit": 4}, True)]
         assert members[1].calls == []
         assert papers.options_calls == [PreparedOptions({"limit": 5, "format": "text"}, True)]

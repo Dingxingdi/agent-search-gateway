@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 
 from ..contracts.instances import ProviderDefinition
-from ..provider_config import _config_error
+from .validation import _DIAGNOSTIC_FIELDS, _config_error, _reject_removed_default_limit
 
 _ROOTS = {
     "web_providers": "Native endpoint arrays and fetch.order",
@@ -32,6 +32,7 @@ _CREDENTIAL_FIELDS = {
 }
 _CONNECTION_FIELDS = {"credentials", "credential_strategy", "use_proxy"}
 _ROW_FIELDS = {"name", "interface", "enabled", "extra_body"}
+_NATIVE_DIAGNOSTIC_FIELDS = _DIAGNOSTIC_FIELDS | _ROW_FIELDS | {"instances"}
 
 
 def check_fetch_reference(value: object, path: str) -> None:
@@ -43,6 +44,7 @@ def check_fetch_reference(value: object, path: str) -> None:
 
 def check_processing_fields(value: object, path: str, *, entry: bool = False) -> None:
     if isinstance(value, dict):
+        _reject_removed_default_limit(value, path)
         fields = ("model", "extra_body") if entry else ("model", "extra_body", "provider")
         for key in fields:
             if key in value:
@@ -111,7 +113,7 @@ def check_native_table(
             or key in definition.endpoints
         ):
             continue
-        path = f"{label}.{key}" if key in _ROW_FIELDS | {"model", "instances"} else label
+        path = f"{label}.{key}" if key in _NATIVE_DIAGNOSTIC_FIELDS else label
         raise _config_error(
             f"{path} has an unsupported field. Use endpoint arrays for "
             f"{', '.join(definition.endpoints)}."
@@ -129,7 +131,8 @@ def check_native_row(
             raise _config_error(f"{path}.{key} belongs in {label}.")
         if key == "model":
             raise _config_error(f"{path}.model is not supported for Native instances")
-        raise _config_error(f"{path} only accepts name, interface, enabled and extra_body")
+        field_path = f"{path}.{key}" if key in _NATIVE_DIAGNOSTIC_FIELDS else path
+        raise _config_error(f"{field_path} only accepts name, interface, enabled and extra_body")
 
     body = row.get("extra_body")
     if not isinstance(body, dict):

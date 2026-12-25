@@ -16,10 +16,10 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 
-from agent_search_gateway import cli
+from agent_search_gateway.cli import commands as cli
 from agent_search_gateway.concurrency import join_cleanup
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
@@ -1917,7 +1917,12 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     async def inspected(*args: Any, **kwargs: Any) -> Runtime:
         config = args[0]
         assert config.retry.max_attempts == 1
-        assert not any(p.interfaces for p in config.providers if p.kind in ("agent", "llm"))
+        assert [
+            row.interface
+            for p in config.providers
+            if p.kind in ("agent", "llm")
+            for row in p.instances
+        ] == ["processing"]
         assert config.retry.request_timeout_seconds == (200 if provider == "zenrows" else 170)
         runtime = await original(*args, **kwargs)
         built.append(runtime)
@@ -1946,7 +1951,8 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {provider: [{"interface": "web"}]}
+        instance = "web" if provider == "zenrows" else "search"
+        assert json.loads(args.providers) == {provider: [{"instance": instance}]}
         assert args.keywords == ["Python asyncio documentation"]
         assert args.question is args.include_others is None
 

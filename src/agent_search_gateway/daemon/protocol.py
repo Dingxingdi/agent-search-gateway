@@ -2,10 +2,10 @@
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import Generic, TypeAlias, TypeVar
+from typing import TypeAlias
 
 from ..contracts.options import OptionError, strict_json_loads
 from ..contracts.requests import (
@@ -22,9 +22,6 @@ from ..contracts.requests import (
 from ..contracts.results import ErrorResponse, Response, SuccessResponse
 from ..errors import DaemonUnavailable, ErrorCode, InputFailure, ProtocolFailure
 
-_Search = TypeVar("_Search")
-_Fetch = TypeVar("_Fetch")
-_Decoded = TypeVar("_Decoded")
 DecodedRequest: TypeAlias = Request | ErrorResponse
 
 _MAX_REQUEST_FRAME_BYTES = 1 << 20
@@ -49,11 +46,7 @@ def _decode_json(frame: bytes, kind: str) -> object:
     raise _protocol_error(f"{kind} must be valid UTF-8 JSON")
 
 
-def _decode_request_frame(
-    frame: bytes,
-    search: Callable[[dict[str, object]], _Search],
-    fetch: Callable[[dict[str, object]], _Fetch],
-) -> _Search | _Fetch | ShutdownRequest | StatusRequest | ErrorResponse:
+def decode_request_frame(frame: bytes) -> DecodedRequest:
     if _frame_size(frame) > _MAX_REQUEST_FRAME_BYTES:
         return _bad_request("Request frame is too large")
     try:
@@ -68,7 +61,11 @@ def _decode_request_frame(
     if request_type in ("search", "fetch"):
         del payload["type"]
         try:
-            return search(payload) if request_type == "search" else fetch(payload)
+            return (
+                parse_search_request(payload)
+                if request_type == "search"
+                else parse_fetch_request(payload)
+            )
         except InputFailure as exc:
             return ErrorResponse(exc.code, exc.message)
     if request_type in ("shutdown", "status"):
@@ -78,18 +75,13 @@ def _decode_request_frame(
     return _bad_request("Unknown request type")
 
 
-def decode_request_frame(frame: bytes) -> DecodedRequest:
-    return _decode_request_frame(frame, parse_search_request, parse_fetch_request)
-
-
-class _FrameDecoder(Generic[_Decoded]):
-    def __init__(self, decode: Callable[[bytes], _Decoded]) -> None:
-        self._decode = decode
+class NDJSONDecoder:
+    def __init__(self) -> None:
         self._buffer = bytearray()
         self._discarding_oversized_frame = False
 
-    def feed(self, data: bytes) -> list[_Decoded | ErrorResponse]:
-        decoded: list[_Decoded | ErrorResponse] = []
+    def feed(self, data: bytes) -> list[DecodedRequest]:
+        decoded: list[DecodedRequest] = []
         start = 0
         while start < len(data):
             boundary = data.find(b"\n", start)
@@ -103,15 +95,10 @@ class _FrameDecoder(Generic[_Decoded]):
             else:
                 self._buffer.extend(data[start:end])
                 if boundary >= 0:
-                    decoded.append(self._decode(bytes(self._buffer)))
+                    decoded.append(decode_request_frame(bytes(self._buffer)))
                     self._buffer.clear()
             start = end + 1
         return decoded
-
-
-class NDJSONDecoder(_FrameDecoder[DecodedRequest]):
-    def __init__(self) -> None:
-        super().__init__(decode_request_frame)
 
 
 def _request_payload(request: Request) -> dict[str, object]:
@@ -145,11 +132,12 @@ def encode_response(response: Response) -> bytes:
     return _encode(_response_payload(response))
 
 
-def encode_status_response(response: Response) -> bytes:
+def encode_daemon_response(response: Response, *, status: bool) -> bytes:
     frame = encode_response(response)
     if _frame_size(frame) > _MAX_RESPONSE_FRAME_BYTES:
+        kind = "Status" if status else "Daemon"
         return encode_response(
-            ErrorResponse(ErrorCode.PROTOCOL_ERROR, "Status response frame is too large")
+            ErrorResponse(ErrorCode.PROTOCOL_ERROR, f"{kind} response frame is too large")
         )
     return frame
 
@@ -219,9 +207,9 @@ async def exchange_request(
     )
 
 
-async def _send_frame(
+async def send_request(
     socket_path: Path,
-    frame: bytes,
+    request: Request,
     *,
     response_timeout_seconds: float | None = None,
 ) -> Response:
@@ -231,21 +219,10 @@ async def _send_frame(
         raise DaemonUnavailable(str(socket_path)) from exc
 
     try:
-        return await _exchange_frame(
-            reader, writer, frame, response_timeout_seconds=response_timeout_seconds
+        return await exchange_request(
+            reader, writer, request, response_timeout_seconds=response_timeout_seconds
         )
     finally:
         writer.close()
         with suppress(ConnectionError, BrokenPipeError):
             await writer.wait_closed()
-
-
-async def send_request(
-    socket_path: Path,
-    request: Request,
-    *,
-    response_timeout_seconds: float | None = None,
-) -> Response:
-    return await _send_frame(
-        socket_path, encode_request(request), response_timeout_seconds=response_timeout_seconds
-    )

@@ -10,6 +10,7 @@ from agent_search_gateway.contracts.execution import (
     NativeAdapters,
 )
 from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import (
     EncodedQueryTooLarge,
     OptionError,
@@ -19,8 +20,6 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, PaperSearch
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import SearchEntry
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
@@ -43,7 +42,6 @@ from tests.support.search_input_cases import (
     assert_youcom_rpc,
     native_adapter,
     unique_fields,
-    web_adapter,
     youcom_reply,
 )
 
@@ -232,7 +230,9 @@ async def test_deepseek_preserves_returned_content() -> None:
 @pytest.mark.parametrize("mode,query", [("terms", K), ("question", Q), ("both", Q)])
 @pytest.mark.parametrize("wire", ["json", "sse", "wrong_id"])
 async def test_youcom_preserves_input_on_keyless_fallback(mode: str, query: str, wire: str) -> None:
-    registration = build_default_registry().require("youcom")
+    key: CaseKey = ("youcom", "search", "web")
+    binding = builtin_definitions()["youcom"].endpoints["search"].bindings["web"]
+    assert binding.policy is not None
     case = CASES["youcom", "search", "web"]
     requests: list[httpx.Request] = []
 
@@ -247,28 +247,30 @@ async def test_youcom_preserves_input_on_keyless_fallback(mode: str, query: str,
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom")
-        rest = web_adapter(registration, executor, case)
-        free = registration.factory(name="youcom", api_url=YOU_FREE, http_executor=executor)
+        rest = native_adapter(key, binding, executor, case)
+        free = binding.factory(name="youcom", api_url=YOU_FREE, http_executor=executor)
         assert isinstance(rest, KeywordSearchProvider) and isinstance(free, KeywordSearchProvider)
         pool = CredentialPool[NativeAdapters](
             "web",
             "youcom",
             [
-                CredentialMember(NativeAdapters(web=rest)),
-                CredentialMember(NativeAdapters(web=free)),
+                CredentialMember(NativeAdapters({("search", "web"): rest})),
+                CredentialMember(NativeAdapters({("search", "web"): free})),
             ],
             strategy="fill_first",
         )
         provider = PooledWebProvider(
             pool,
-            policies=registration.operation_policies,
+            key=InstanceKey("youcom", "search"),
+            adapter_key=("search", "web"),
+            policies={"search": binding.policy},
             transport_kinds=("rest", "free_mcp"),
-            bind_search=registration.bind_search,
+            bind_search=binding.bind_search,
         )
         with pytest.raises(OptionError):
-            provider.prepare_search(_MODES[mode], SearchEntry(extra_body={"Mcp-Name": "other"}))
+            provider.prepare_search_options({"Mcp-Name": "other"})
         assert not requests
-        bound = provider.prepare_search(_MODES[mode], SearchEntry())
+        bound = provider.bind_prepared_search(_MODES[mode], provider.prepare_search_options(None))
         assert bound is not None
         if wire == "wrong_id":
             with pytest.raises(ExecutionFailure):

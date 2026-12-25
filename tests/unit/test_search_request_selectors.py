@@ -3,19 +3,19 @@ from typing import get_args
 
 import pytest
 
-from agent_search_gateway import models
+from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
 
 
 def test_socket_request_types_and_public_fields() -> None:
-    assert set(get_args(models.Request)) == {
-        models.SearchRequest,
-        models.URLFetchRequest,
-        models.ShutdownRequest,
-        models.StatusRequest,
+    assert set(get_args(requests.Request)) == {
+        requests.SearchRequest,
+        requests.URLFetchRequest,
+        requests.ShutdownRequest,
+        requests.StatusRequest,
     }
-    assert fields(models.StatusRequest) == ()
-    assert [field.name for field in fields(models.URLFetchRequest)] == ["url", "focus", "options"]
+    assert fields(requests.StatusRequest) == ()
+    assert [field.name for field in fields(requests.URLFetchRequest)] == ["url", "focus", "options"]
 
 
 def test_search_request_fields() -> None:

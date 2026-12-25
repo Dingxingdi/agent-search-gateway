@@ -10,17 +10,15 @@ from typing import Any
 import httpx
 import pytest
 
-from agent_search_gateway.concurrency import CapacityGate, ProviderQuotaManager
-from agent_search_gateway.config import resolve_config
-from agent_search_gateway.config.resolve import ResolvedConfig
-from agent_search_gateway.config.resolve import resolve_config as resolve_instances
+from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.execution import AgentInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import (
     OptionError,
     PreparedOptions,
-    prepare_selected_options,
 )
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_fetch_request
 from agent_search_gateway.contracts.results import URLFetchCandidate
 from agent_search_gateway.credentials.rate_limit import (
     RateGate,
@@ -30,25 +28,27 @@ from agent_search_gateway.credentials.rate_limit import (
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.fetch import generated as generated_fetch
+from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.fetch.parser import parse_fetch_markdown
-from agent_search_gateway.models import SearchEntry, SearchRequest
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.agent import antigravity_cli
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from agent_search_gateway.runtime import Runtime, build_bindings
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
-from tests.runtime.conftest import configured_capacity
-from tests.runtime.test_runtime_assembly import _config
+from tests.runtime.conftest import configured_capacity, openalex_response
 from tests.support.agent_cli import process_is_alive, wait_for_json, write_fake_cli
-from tests.support.agent_search import web_markdown
 from tests.support.controlled import ManualClock
-from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
-from tests.support.instance_config import runtime_environment as _environment
+from tests.support.instance_config import (
+    PROCESSOR_TOML,
+    PUBLIC_POOL_TOML,
+    runtime_config,
+    runtime_environment,
+)
 from tests.support.instance_gateway import CountingAsyncClient
+from tests.support.search_markdown import web_markdown
 
 
 def _agent_instances(command: Path, **settings: object) -> ResolvedConfig:
@@ -63,7 +63,7 @@ def _agent_instances(command: Path, **settings: object) -> ResolvedConfig:
         **settings,
     }
     data["input_limits"] = {"agent_prompt_bytes": 4096}
-    return resolve_instances(data, builtin_definitions(), {"POST_KEY": "synthetic"})
+    return resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
 
 
 async def test_two_instances_share_a_single_antigravity_start_slot(
@@ -176,17 +176,23 @@ async def test_agent_instances_recover_after_one_charged_start(
         assert starts == [0, 10]
 
 
+def _web_runner(runtime: Runtime) -> AntigravityRunner:
+    target = runtime.bindings.search_view[InstanceKey("antigravity", "web")].target
+    assert isinstance(target, AntigravityRunner)
+    return target
+
+
 def agent_config(command: str, *, model: str | None = None) -> dict[str, object]:
-    raw = _config({})
+    raw = runtime_config({})
     providers = raw["providers"]
     assert isinstance(providers, dict)
-    providers["secondary"].pop("web")
+    providers["secondary"]["instances"][0]["enabled"] = False
     providers.update(
         {
             "antigravity": {
                 "command": command,
                 "max_concurrency": 1,
-                "web": {"enabled": True, **({} if model is None else {"model": model})},
+                "instances": [{"enabled": True, **({} if model is None else {"model": model})}],
             }
         }
     )
@@ -215,7 +221,7 @@ async def test_runtime_agent_search_uses_configured_cli_without_llm_transport(
         return httpx.Response(500)
 
     resolved = resolve_config(
-        agent_config(str(command), model=model), build_default_registry(), _environment()
+        agent_config(str(command), model=model), builtin_definitions(), runtime_environment()
     )
     runtime = await Runtime.build(
         resolved,
@@ -251,9 +257,14 @@ async def test_runtime_agent_search_uses_configured_cli_without_llm_transport(
         fields = getattr(events[0], "gateway_fields", {})
         assert fields["provider"] == "antigravity" and fields["model"] == model
         assert fields["stage"] == "agent_process"
-        gate = runtime.quotas.get_agent("antigravity")
+        gate = _web_runner(runtime)._capacity
         assert gate is not None and gate.max_observed_in_use == 1
-        assert configured_capacity(runtime.llm_clients["primary"]).max_observed_in_use == 0
+        assert (
+            configured_capacity(
+                runtime.bindings.directory[InstanceKey("primary", "processing")].target
+            ).max_observed_in_use
+            == 0
+        )
     finally:
         await runtime.aclose()
 
@@ -271,7 +282,7 @@ async def test_runtime_applies_configured_agent_prompt_limit(tmp_path: Path) -> 
     raw = agent_config(str(command))
     raw["input_limits"] = {"agent_prompt_bytes": 4096}
     runtime = await Runtime.build(
-        resolve_config(raw, build_default_registry(), _environment()),
+        resolve_config(raw, builtin_definitions(), runtime_environment()),
         RuntimePaths.from_home(tmp_path),
         http_client_factory=CountingAsyncClient,
     )
@@ -296,21 +307,23 @@ async def test_runtime_anchors_agent_paths_before_invocation_cwd_changes(
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
-    resolved = resolve_config(agent_config(command), build_default_registry(), _environment())
-    quotas = ProviderQuotaManager(agent_limits={"antigravity": 1})
-    runners = Runtime._build_agent_runners(resolved, quotas)
-    later_cwd = tmp_path / "later"
-    later_cwd.mkdir()
-    monkeypatch.chdir(later_cwd)
-
-    invocation_cwd = Path(await runners["antigravity"](None, []))
-
-    assert invocation_cwd.is_absolute()
-    assert invocation_cwd not in (tmp_path, later_cwd)
-    assert invocation_cwd.name.startswith("agent-search-")
-    assert not invocation_cwd.exists()
-    gate = quotas.get_agent("antigravity")
-    assert gate is not None and gate.in_use == 0
+    resolved = resolve_config(agent_config(command), builtin_definitions(), runtime_environment())
+    async with aclosing(
+        await Runtime.build(
+            resolved, RuntimePaths.from_home(tmp_path), http_client_factory=CountingAsyncClient
+        )
+    ) as runtime:
+        runner = _web_runner(runtime)
+        later_cwd = tmp_path / "later"
+        later_cwd.mkdir()
+        monkeypatch.chdir(later_cwd)
+        invocation_cwd = Path(await runner(None, []))
+        assert invocation_cwd.is_absolute()
+        assert invocation_cwd not in (tmp_path, later_cwd)
+        assert invocation_cwd.name.startswith("agent-search-")
+        assert not invocation_cwd.exists()
+        gate = runner._capacity
+        assert gate is not None and gate.in_use == 0
 
 
 async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_agent(
@@ -337,14 +350,14 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
             selected = {
                 "command": str(command),
                 "timeout_seconds": timeout,
-                "web": {"enabled": True},
+                "instances": [{"enabled": True}],
                 "pass_env": ["AGENT_OPTION_A"],
             }
         else:
             unselected = {
                 "command": str(command),
                 "timeout_seconds": timeout,
-                "web": {"enabled": True, "model": "pin"},
+                "instances": [{"enabled": True, "model": "pin"}],
                 "pass_env": ["AGENT_OPTION_B"],
             }
     raw = agent_config("unused")
@@ -352,19 +365,21 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
     assert isinstance(declarations, dict)
     declarations["antigravity"] = selected
     declarations["second"] = unselected
-    with pytest.raises(ConfigFailure, match="providers.second.type"):
-        resolve_config(raw, build_default_registry(), _environment())
+    with pytest.raises(
+        ConfigFailure, match=r'^providers\[3\] must be a known provider or type "llm"$'
+    ):
+        resolve_config(raw, builtin_definitions(), runtime_environment())
     del declarations["second"]
     raw["retry"] = {"max_attempts": 3}
     runtime = await Runtime.build(
-        resolve_config(raw, build_default_registry(), _environment()),
+        resolve_config(raw, builtin_definitions(), runtime_environment()),
         RuntimePaths.from_home(tmp_path),
         http_client_factory=CountingAsyncClient,
     )
     try:
         with pytest.raises(InputFailure):
             await runtime.search_orchestrator.search(
-                SearchRequest(question="q", providers={"absent": (SearchEntry(interface="web"),)}),
+                SearchRequest(question="q", providers={"absent": (SearchEntry("web"),)}),
                 request_id="11111111",
             )
         assert not evidence.exists()
@@ -372,9 +387,7 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
             await runtime.search_orchestrator.search(
                 SearchRequest(
                     question="q",
-                    providers={
-                        "antigravity": (SearchEntry(interface="web"), SearchEntry(interface="web"))
-                    },
+                    providers={"antigravity": (SearchEntry("web"), SearchEntry("web"))},
                 ),
                 request_id="11111111",
             )
@@ -385,27 +398,25 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
         assert all(row["argv"][5] == "7s" and "--model" not in row["argv"] for row in first)
         with pytest.raises(InputFailure):
             await runtime.search_orchestrator.search(
-                SearchRequest(question="q", providers={"second": (SearchEntry(interface="web"),)}),
+                SearchRequest(question="q", providers={"second": (SearchEntry("web"),)}),
                 request_id="22222222",
             )
         assert len(evidence.read_text().splitlines()) == 2
-        assert runtime.quotas.get_agent("antigravity") is None
+        assert _web_runner(runtime)._capacity is None
     finally:
         await runtime.aclose()
 
     # A different command requires replacing the single declaration and rebuilding.
     declarations["antigravity"] = unselected
     rebuilt = await Runtime.build(
-        resolve_config(raw, build_default_registry(), _environment()),
+        resolve_config(raw, builtin_definitions(), runtime_environment()),
         RuntimePaths.from_home(tmp_path),
         http_client_factory=CountingAsyncClient,
     )
     try:
         with pytest.raises(ExecutionFailure):
             await rebuilt.search_orchestrator.search(
-                SearchRequest(
-                    question="q", providers={"antigravity": (SearchEntry(interface="web"),)}
-                ),
+                SearchRequest(question="q", providers={"antigravity": (SearchEntry("web"),)}),
                 request_id="33333333",
             )
         calls = evidence.read_text().splitlines()
@@ -428,23 +439,36 @@ async def test_agent_rate_is_shared_by_models_with_configured_wait_budget(
         "command": str(command),
         "min_interval_seconds": 60,
         "timeout_seconds": 120,
-        "web": {"enabled": True},
+        "instances": [
+            {"name": name, "model": name, "enabled": True}
+            for name in ("first-model", "second-model")
+        ],
     }
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers.update({"antigravity": provider})
     raw["retry"] = {"request_timeout_seconds": 0.01}
-    resolved = resolve_config(raw, build_default_registry(), _environment())
-    quotas = ProviderQuotaManager(agent_limits={"antigravity": None})
-    runners = Runtime._build_agent_runners(resolved, quotas)
-
-    async with asyncio.timeout(2):
-        assert await runners["antigravity"]("first-model", []) == "first-model"
+    resolved = resolve_config(raw, builtin_definitions(), runtime_environment())
+    async with (
+        asyncio.timeout(2),
+        aclosing(
+            await build_bindings(resolved, http_client_factory=CountingAsyncClient)
+        ) as bindings,
+    ):
+        first, second = bindings.search_view.values()
+        runner = first.target
+        assert isinstance(runner, AntigravityRunner)
+        assert second.target is runner
+        assert await runner(first.resolved.model, []) == "first-model"
         with pytest.raises(ExecutionFailure) as expired:
-            await runners["antigravity"]("second-model", [])
+            await runner(second.resolved.model, [])
         assert expired.value.reason == "rate_limit_wait_timeout"
-        rebuilt = Runtime._build_agent_runners(resolved, quotas)
-        assert await rebuilt["antigravity"]("second-model", []) == "second-model"
+        async with aclosing(
+            await build_bindings(resolved, http_client_factory=CountingAsyncClient)
+        ) as rebuilt:
+            fresh = rebuilt.search_view[second.resolved.key]
+            assert isinstance(fresh.target, AntigravityRunner)
+            assert await fresh.target(fresh.resolved.model, []) == "second-model"
 
 
 async def test_runtime_build_is_lazy_and_closes_only_http_resources_once(tmp_path: Path) -> None:
@@ -456,7 +480,7 @@ async def test_runtime_build_is_lazy_and_closes_only_http_resources_once(tmp_pat
         return client
 
     resolved = resolve_config(
-        agent_config("/not-installed/agy"), build_default_registry(), _environment()
+        agent_config("/not-installed/agy"), builtin_definitions(), runtime_environment()
     )
     runtime = await Runtime.build(
         resolved, RuntimePaths.from_home(tmp_path), http_client_factory=factory
@@ -469,18 +493,16 @@ async def test_runtime_build_is_lazy_and_closes_only_http_resources_once(tmp_pat
 async def test_runtime_paper_priority_uses_only_configured_academic_sources(
     tmp_path: Path,
 ) -> None:
-    from tests.runtime.test_academic_runtime_assembly import openalex_response
-
     raw = agent_config("/not-installed/agy")
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers.update(
         {
-            "openalex": {"academic": {"enabled": True}, "credentials": [{"api_key_env": "ENV_A"}]},
-            "crossref": {"academic": {"enabled": True}, "credentials": [{}]},
+            "openalex": {"works": [{"enabled": True}], "credentials": [{"api_key_env": "ENV_A"}]},
+            "crossref": {"works": [{"enabled": True}], "credentials": [{}]},
         }
     )
-    providers["secondary"]["web"] = {"enabled": True, "model": "search"}
+    providers["secondary"]["instances"][0]["enabled"] = True
     hosts: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -494,9 +516,8 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
     runtime = await Runtime.build(
         resolve_config(
             raw,
-            build_default_registry(),
-            _environment(),
-            academic_registry=build_default_academic_registry(),
+            builtin_definitions(),
+            runtime_environment(),
         ),
         RuntimePaths.from_home(tmp_path),
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
@@ -509,8 +530,8 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
                 keywords=("shared",),
                 question="Find shared",
                 providers={
-                    "crossref": (SearchEntry(interface="academic"),),
-                    "openalex": (SearchEntry(interface="academic"),),
+                    "crossref": (SearchEntry("works"),),
+                    "openalex": (SearchEntry("works"),),
                 },
             ),
             request_id="11111111",
@@ -521,23 +542,21 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
         assert record["title"] == "shared"
         assert record["identifiers"]["doi"] == "10.1234/shared"
         assert record["sources"] == ["openalex", "crossref"]
-        gate = runtime.quotas.get_agent("antigravity")
+        gate = _web_runner(runtime)._capacity
         assert gate is not None and gate.max_observed_in_use == 0
     finally:
         await runtime.aclose()
 
 
 async def test_runtime_rejects_unknown_resolved_harness(tmp_path: Path) -> None:
-    resolved = resolve_config(agent_config("agy"), build_default_registry(), _environment())
+    resolved = resolve_config(agent_config("agy"), builtin_definitions(), runtime_environment())
     agent = resolved.providers[-1]
     assert agent.agent is not None
     invalid = replace(agent, agent=replace(agent.agent, harness="unknown"))
     with pytest.raises(ConfigFailure) as caught:
-        Runtime._build_agent_runners(
+        await build_bindings(
             replace(resolved, providers=(*resolved.providers[:-1], invalid)),
-            ProviderQuotaManager(
-                agent_limits={"antigravity": 1},
-            ),
+            http_client_factory=CountingAsyncClient,
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
 
@@ -577,9 +596,8 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
     assert isinstance(academic, AgentInvocation)
     assert isinstance(fetch, AgentInvocation)
     clock = ManualClock()
-    quotas = ProviderQuotaManager(agent_limits={config.name: config.max_concurrency})
-    capacity = quotas.get_agent(config.name)
-    assert capacity is not None
+    assert config.max_concurrency == 1
+    capacity = CapacityGate(config.max_concurrency, agent_name=config.name)
     runner = AntigravityRunner(
         config,
         capacity,
@@ -695,16 +713,42 @@ async def test_agent_rejects_all_fetch_overrides_and_foreign_reservations(tmp_pa
     provider = _agent_fetch(tmp_path / "missing", gate)
     other = _agent_fetch(tmp_path / "missing", gate)
     url = normalize_url("https://example.test")
-    assert prepare_selected_options([provider], "fetch", None) == {}
-    overrides: tuple[dict[str, object], ...] = (
-        {},
-        {"model": "other"},
-        {"command": "other"},
-        {"extra_body": {}},
+    config = _agent_instances(
+        tmp_path / "missing", instances=[{"interface": "fetch", "enabled": True}]
     )
-    for override in overrides:
-        with pytest.raises(OptionError):
-            prepare_selected_options([provider], "fetch", {provider.name: override})
+    async with aclosing(
+        await build_bindings(config, http_client_factory=CountingAsyncClient)
+    ) as bindings:
+        preflight = FetchPreflight(bindings.fetch_view)
+        assert preflight.prepare_fetch_options({}, url=url) == {}
+        invalid_options: tuple[dict[str, object], ...] = (
+            {"model": "other"},
+            {"command": "other"},
+            {"extra_body": {"model": "other"}},
+        )
+        for invalid in invalid_options:
+            with pytest.raises(InputFailure) as malformed:
+                parse_fetch_request(
+                    {"url": url, "focus": None, "options": {provider.name: invalid}}
+                )
+            assert malformed.value.code is ErrorCode.BAD_REQUEST
+            assert malformed.value.message == (
+                "Invalid fetch options. Use extra_body or instances with names from 'asg status'."
+            )
+        overrides: tuple[dict[str, object], ...] = (
+            {},
+            {"extra_body": {}},
+            {"extra_body": {"command": "other"}},
+            {"instances": {"fetch": {"extra_body": {}}}},
+        )
+        for override in overrides:
+            request = parse_fetch_request(
+                {"url": url, "focus": None, "options": {provider.name: override}}
+            )
+            with pytest.raises(InputFailure) as caught:
+                preflight.prepare_fetch_options(request.options, url=url)
+            assert caught.value.code is ErrorCode.BAD_REQUEST
+            assert caught.value.message == "Invalid provider options"
     ticket = await provider.try_reserve_fetch()
     assert ticket is not None
     with pytest.raises(ValueError, match="another runner"):

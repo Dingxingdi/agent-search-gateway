@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
@@ -11,12 +12,21 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
-from agent_search_gateway.cli import build_parser, run_command
+from agent_search_gateway.cli.commands import run_command
+from agent_search_gateway.cli.parser import build_parser
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import (
     AgentInvocation,
     KeywordSearchProvider,
     LLMInvocation,
+    URLFetchProvider,
+)
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
+    SearchEntry,
+    SearchRequest,
+    ShutdownRequest,
+    URLFetchRequest,
 )
 from agent_search_gateway.contracts.results import (
     ErrorResponse,
@@ -25,28 +35,20 @@ from agent_search_gateway.contracts.results import (
     URLFetchCandidate,
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.daemon.protocol import parse_response_frame
+from agent_search_gateway.daemon.protocol import parse_response_frame, send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode
-from agent_search_gateway.models import SearchEntry, SearchRequest, ShutdownRequest, URLFetchRequest
 from agent_search_gateway.observability import SecretValue, configure_debug_logging
-from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.protocol import send_request
-from agent_search_gateway.providers.defaults import (
-    BrightDataAdapter,
-    DoubaoAdapter,
-    KeenableAdapter,
-    OpenWebSearchAdapter,
-    TavilyAdapter,
-    YouComAdapter,
-)
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.brightdata.request import (
+    BrightDataFetch,
+    BrightDataSearch,
+)
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.scraperapi.google_search import ScraperAPIGoogleSearch
 from agent_search_gateway.providers.native.tavily.extract import TavilyExtract
 from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
-from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
@@ -64,8 +66,17 @@ from tests.support.fakes import (
     FakeURLFetchProvider,
     pooled_web,
 )
-from tests.support.llm_stages import make_llm_stages
+from tests.support.fetch_view import fetch_view, fetch_workflow
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm
 from tests.support.logging import structured_test_logger
+from tests.support.native_search import web_view
+from tests.support.search_view import (
+    agent_instance,
+    llm_instance,
+    paper_instance,
+    search_view,
+    web_instance,
+)
 
 _DAEMON_TIMEOUT_SECONDS = 2.0
 
@@ -119,9 +130,7 @@ async def test_real_socket_workflows_match_public_contract_without_network(
     async with _running_daemon(daemon) as daemon_task:
         keyword = await send_request(
             paths.socket_file,
-            SearchRequest(
-                keywords=("find article",), providers={"keyword": (SearchEntry(interface="web"),)}
-            ),
+            SearchRequest(keywords=("find article",), providers={"keyword": (SearchEntry(),)}),
         )
         assert isinstance(keyword, SuccessResponse)
         keyword_path = Path(keyword.text)
@@ -148,9 +157,7 @@ async def test_real_socket_workflows_match_public_contract_without_network(
 
         llm = await send_request(
             paths.socket_file,
-            SearchRequest(
-                question="find llm result", providers={"llm": (SearchEntry(interface="web"),)}
-            ),
+            SearchRequest(question="find llm result", providers={"llm": (SearchEntry(),)}),
         )
         assert isinstance(llm, SuccessResponse)
         llm_lines = Path(llm.text).read_text(encoding="utf-8").splitlines()
@@ -166,7 +173,7 @@ async def test_real_socket_workflows_match_public_contract_without_network(
                 "--keywords",
                 "academic topic",
                 "--providers",
-                '{"openalex":[{"interface":"academic"}],"crossref":[{"interface":"academic"}],"core":[{"interface":"academic"}]}',
+                '{"openalex":[{"instance":"search"}],"crossref":[{"instance":"search"}],"core":[{"instance":"search"}]}',
             ]
         )
         assert (
@@ -225,7 +232,7 @@ async def test_real_socket_workflows_match_public_contract_without_network(
                 "--question",
                 "find web and papers",
                 "--providers",
-                '{"openalex":[{"interface":"academic"}],"llm":[{"interface":"web"}]}',
+                '{"openalex":[{"instance":"search"}],"llm":[{"instance":"web"}]}',
             ]
         )
         assert (
@@ -276,7 +283,6 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
     import re
 
     from agent_search_gateway.config import resolve_config
-    from agent_search_gateway.providers.defaults import build_default_registry
     from agent_search_gateway.runtime import Runtime
 
     paths = RuntimePaths.from_home(tmp_path)
@@ -288,8 +294,8 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
     config = {
         "providers": {
             "tavily": {
-                "web": {"enabled": True},
-                "fetch": {"enabled": True},
+                "search": [{"enabled": True}],
+                "extract": [{"enabled": True}],
                 "credentials": [
                     {
                         "api_key_env": "TAVILY_KEY",
@@ -299,19 +305,22 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
                 ],
             },
             "firecrawl": {
-                "web": {"enabled": False},
-                "fetch": {"enabled": True},
+                "scrape": [{"enabled": True}],
                 "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://firecrawl.test"}],
             },
             "chat": {
                 "type": "llm",
+                "instances": [
+                    {"interface": "processing", "name": stage, "enabled": True, "model": stage}
+                    for stage in ("judge", "safety", "content_clean", "focus_summary")
+                ],
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "POSTPROCESSOR"}],
             },
         },
         "fetch_llm": {
-            stage: {"providers": [{"provider": "chat", "model": stage}]}
+            stage: {"providers": [{"provider": "chat", "instance": stage}]}
             for stage in ("judge", "safety", "content_clean", "focus_summary")
         },
         "retry": {"max_attempts": 1},
@@ -349,7 +358,7 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
     session = configure_debug_logging(paths.debug_log_file, stderr=log) if debug else None
     request_ids = iter(("aaaabbbb", "ccccdddd"))
     try:
-        registry = build_default_registry()
+        registry = builtin_definitions()
         runtime = await Runtime.build(
             resolve_config(
                 config,
@@ -481,7 +490,7 @@ async def test_fetch_singleflight_cancellation_stops_pending_attempt(
         content_clean=invocation,
         focus_summary=invocation,
     )
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.fetch")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.fetch.workflow")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(
             client,
@@ -496,12 +505,15 @@ async def test_fetch_singleflight_cancellation_stops_pending_attempt(
             secret=SecretValue("offline"),
             http_executor=executor,
         )
-        runtime.fetch_orchestrator = FetchOrchestrator(
-            store=store,
-            stages=stages,
-            scheduler=FetchScheduler(
-                [pooled_web(adapter, capacity, gate, policies={"fetch": adapter.fetch_policy})],
-                stages,
+        runtime.fetch_orchestrator = fetch_workflow(
+            store,
+            stages,
+            pooled_web(
+                adapter,
+                capacity,
+                gate,
+                adapter_key=("extract", "fetch"),
+                policies={"fetch": adapter.fetch_policy},
             ),
         )
         daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime, shutdown_waiter=expire)
@@ -518,7 +530,11 @@ async def test_fetch_singleflight_cancellation_stops_pending_attempt(
                     ):
                         await asyncio.sleep(0)
                     invalid = URLFetchRequest(
-                        str(url), "  ", options={"tavily": {"urls": ["https://other.test/"]}}
+                        str(url),
+                        "  ",
+                        options={
+                            "tavily": FetchOverrides(extra_body={"urls": ["https://other.test/"]})
+                        },
                     )
                     assert await send_request(paths.socket_file, invalid) == ErrorResponse(
                         ErrorCode.BAD_REQUEST, "Invalid provider options"
@@ -607,7 +623,7 @@ async def test_cli_waits_for_example_http_retry_budget(
                             "--keywords",
                             "find article",
                             "--providers",
-                            '{"keyword":[{"interface":"web"}]}',
+                            '{"keyword":[{"instance":"search"}]}',
                         ]
                     ),
                     paths,
@@ -679,7 +695,7 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
                     "--keywords",
                     "selected",
                     "--providers",
-                    '{"beta":[{"interface":"web"}]}',
+                    '{"beta":[{"instance":"search"}]}',
                 ],
             )
         )
@@ -696,7 +712,7 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
                     "--keywords",
                     "all",
                     "--providers",
-                    '{"alpha":[{"interface":"web"}],"beta":[{"interface":"web"}]}',
+                    '{"alpha":[{"instance":"search"}],"beta":[{"instance":"search"}]}',
                 ],
             )
         )
@@ -713,7 +729,7 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
                     "--keywords",
                     "papers",
                     "--providers",
-                    '{"arxiv":[{"interface":"academic"}]}',
+                    '{"arxiv":[{"instance":"search"}]}',
                 ],
             )
         )
@@ -728,21 +744,21 @@ async def test_cli_filters_keyword_and_paper_without_persisting_selection(tmp_pa
     ("providers", "expected"),
     [
         (
-            '{"openai_main":[{"interface":"web"},{"interface":"web","model":"gpt-5-mini"}]}',
+            '{"openai_main":[{"instance":"web"},{"instance":"mini"}]}',
             {"openai_main": ["gpt-5", "gpt-5-mini"]},
         ),
         (
-            '{"openai_main":[{"interface":"web","model":"gpt-5"}],"azure_main":[{"interface":"web","model":"gpt-5"}]}',
+            '{"openai_main":[{"instance":"web"}],"azure_main":[{"instance":"web"}]}',
             {"openai_main": ["gpt-5"], "azure_main": ["gpt-5"]},
         ),
-        ('{"openai_main":[{"interface":"web","model":"gpt-5"}]}', {"openai_main": ["gpt-5"]}),
+        ('{"openai_main":[{"instance":"web"}]}', {"openai_main": ["gpt-5"]}),
         (
-            '{"openai_main":[{"interface":"web","model":"deepseek-v3"}]}',
-            {"openai_main": ["deepseek-v3"]},
+            '{"openai_main":[{"instance":"mini"}]}',
+            {"openai_main": ["gpt-5-mini"]},
         ),
         (
-            '{"openai_main":[{"interface":"web","model":"new-model"}]}',
-            {"openai_main": ["new-model"]},
+            '{"openai_main":[{"instance":"mini"},{"instance":"mini"}]}',
+            {"openai_main": ["gpt-5-mini", "gpt-5-mini"]},
         ),
     ],
 )
@@ -781,7 +797,7 @@ async def test_cli_llm_selectors_reach_real_search_pipeline(
                     "--question",
                     "unfiltered",
                     "--providers",
-                    '{"openai_main":[{"interface":"web"},{"interface":"web","model":"gpt-5-mini"}]}',
+                    '{"openai_main":[{"instance":"web"},{"instance":"mini"}]}',
                     "--include-others",
                 ],
             )
@@ -790,7 +806,7 @@ async def test_cli_llm_selectors_reach_real_search_pipeline(
             sum(len(client.text_calls) for client in runtime.llm_clients.values())
             == sum(map(len, expected.values())) + 4
         )
-        # A plain follow-up restores the three configured defaults and both native families.
+        # A plain follow-up restores the four configured instances and both native families.
         follow_up = _successful_path(await _filtering_cli(paths, ["search", "--question", "plain"]))
         assert [json.loads(line)["type"] for line in follow_up.read_text().splitlines()] == [
             "web"
@@ -799,19 +815,19 @@ async def test_cli_llm_selectors_reach_real_search_pipeline(
             assert runtime.llm_clients[item.provider].text_calls[-1][0].model == item.model
         assert (
             sum(len(client.text_calls) for client in runtime.llm_clients.values())
-            == sum(map(len, expected.values())) + 7
+            == sum(map(len, expected.values())) + 8
         )
 
 
 @pytest.mark.parametrize(
     "providers",
     [
-        '{"unknown":[{"interface":"web"}]}',
-        '{"unknown":[{"interface":"academic"}]}',
-        '{"missing":[{"interface":"web","model":"missing-model"}]}',
-        '{"missing":[{"interface":"web","model":"gpt-5"}]}',
-        '{"beta":[{"interface":"web"}],"missing":[{"interface":"web"}]}',
-        '{"fetch_only":[{"interface":"web"}]}',
+        '{"unknown":[{"instance":"search"}]}',
+        '{"unknown":[{"instance":"search"}]}',
+        '{"missing":[{"instance":"missing-model"}]}',
+        '{"missing":[{"instance":"web"}]}',
+        '{"beta":[{"instance":"search"}],"missing":[{"instance":"search"}]}',
+        '{"fetch_only":[{"instance":"search"}]}',
     ],
 )
 async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
@@ -833,7 +849,7 @@ async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
                     "--keywords",
                     "baseline",
                     "--providers",
-                    '{"beta":[{"interface":"web"}]}',
+                    '{"beta":[{"instance":"search"}]}',
                 ],
             )
         )
@@ -842,7 +858,7 @@ async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
         assert await _filtering_cli(paths, argv) == (
             1,
             "",
-            "Search selector has no enabled match\n",
+            "Search selector has no enabled match Use 'asg status' to check instance names.\n",
         )
         assert _filtering_snapshot(runtime, paths) == before
 
@@ -852,27 +868,29 @@ async def test_cli_bad_selection_is_precise_and_has_no_search_side_effects(
     [
         (
             SearchRequest(keywords=("query",), providers={" \t ": (SearchEntry(),)}),
-            "Invalid search providers",
+            "Invalid search providers. Entries accept only instance and extra_body. "
+            "Use 'asg status' to choose an instance.",
         ),
         (
             SearchRequest(keywords=("query",), providers={"": (SearchEntry(),)}),
-            "Invalid search providers",
+            "Invalid search providers. Entries accept only instance and extra_body. "
+            "Use 'asg status' to choose an instance.",
         ),
         (
             SearchRequest(question="prompt", providers={" ": (SearchEntry(),)}),
-            "Invalid search providers",
+            "Invalid search providers. Entries accept only instance and extra_body. "
+            "Use 'asg status' to choose an instance.",
         ),
         (
             SearchRequest(
                 question="prompt",
-                providers={"openai_main": (SearchEntry(model=" ", interface="web"),)},
+                providers={"openai_main": (SearchEntry(instance=" "),)},
             ),
-            "Invalid search providers",
+            "Invalid search providers. Entries accept only instance and extra_body. "
+            "Use 'asg status' to choose an instance.",
         ),
         (
-            SearchRequest(
-                keywords=("query",), providers={" beta ": (SearchEntry(interface="web"),)}
-            ),
+            SearchRequest(keywords=("query",), providers={" beta ": (SearchEntry(),)}),
             "Search selector has no enabled match",
         ),
     ],
@@ -912,11 +930,17 @@ async def test_raw_invalid_selector_schema_never_dispatches(
     payloads: list[tuple[dict[str, object], ErrorResponse]] = [
         (
             {"type": "search", "keywords": ["query"], "provider": None},
-            ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown search request field"),
+            ErrorResponse(
+                ErrorCode.BAD_REQUEST, "Invalid search request. See 'asg status' for instances."
+            ),
         ),
         (
             {"type": "search", "keywords": ["query"], "providers": 1},
-            ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid search providers"),
+            ErrorResponse(
+                ErrorCode.BAD_REQUEST,
+                "Invalid search providers. Entries accept only instance and extra_body. "
+                "Use 'asg status' to choose an instance.",
+            ),
         ),
         (
             {
@@ -924,19 +948,25 @@ async def test_raw_invalid_selector_schema_never_dispatches(
                 "question": "prompt",
                 "providers": {"openai_main": [{"interface": "web", "model": False}]},
             },
-            ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid search providers"),
+            ErrorResponse(
+                ErrorCode.BAD_REQUEST,
+                "Invalid search providers. Entries accept only instance and extra_body. "
+                "Use 'asg status' to choose an instance.",
+            ),
         ),
         (
             {"type": "search", "keywords": ["query"], "model": "gpt-5"},
-            ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown search request field"),
+            ErrorResponse(
+                ErrorCode.BAD_REQUEST, "Invalid search request. See 'asg status' for instances."
+            ),
         ),
         (
-            {"type": "search", "providers": {"openai_main": [{"interface": "web"}]}},
+            {"type": "search", "providers": {"openai_main": [{"instance": "web"}]}},
             ErrorResponse(ErrorCode.EMPTY_QUERY, "Provide keywords or a question"),
         ),
         (
             {"type": "fetch", "url": "https://example.com", "focus": None, "provider": "beta"},
-            ErrorResponse(ErrorCode.BAD_REQUEST, "Request fields do not match schema"),
+            ErrorResponse(ErrorCode.BAD_REQUEST, "Invalid fetch request"),
         ),
         (
             {"type": "shutdown", "model": "gpt-5"},
@@ -980,8 +1010,8 @@ async def test_retired_scope_cannot_start_model_paper_work(
     unknown = ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown request type")
     question = "Find evidence"
     providers = {
-        "openalex": [{"interface": "academic"}],
-        "openai_main": [{"interface": "web", "model": "gpt-5"}],
+        "openalex": [{"instance": "search"}],
+        "openai_main": [{"instance": "web"}],
     }
     payloads: list[tuple[dict[str, object], ErrorResponse]] = [
         ({"type": "keyword_search", "query": question}, unknown),
@@ -993,7 +1023,9 @@ async def test_retired_scope_cannot_start_model_paper_work(
         payloads.append(
             (
                 {"type": "search", "question": question, "providers": providers, "scope": scope},
-                ErrorResponse(ErrorCode.BAD_REQUEST, "Unknown search request field"),
+                ErrorResponse(
+                    ErrorCode.BAD_REQUEST, "Invalid search request. See 'asg status' for instances."
+                ),
             )
         )
 
@@ -1017,7 +1049,7 @@ async def test_retired_scope_cannot_start_model_paper_work(
             call for client in runtime.llm_clients.values() for call in client.text_calls
         ]
         assert (invocation.provider, invocation.model) == ("openai_main", "gpt-5")
-        assert invocation.model_supplied and invocation.search_prepared
+        assert invocation.search_prepared
         system, user = messages
         assert system["role"] == "system" and "## Result" in system["content"]
         assert "## Paper" not in system["content"]
@@ -1051,7 +1083,7 @@ async def test_failing_direct_paper_search_writes_no_result_file(tmp_path: Path)
             paths.socket_file,
             SearchRequest(
                 keywords=("failing topic",),
-                providers={"crossref": (SearchEntry(interface="academic"),)},
+                providers={"crossref": (SearchEntry(),)},
             ),
         )
         assert response == ErrorResponse(
@@ -1130,7 +1162,7 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
     session = configure_debug_logging(log_file, stderr=io.StringIO())
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            brightdata = BrightDataAdapter(
+            brightdata_settings: dict[str, Any] = dict(
                 name="brightdata",
                 api_url="https://brightdata.example.test",
                 search_zone="search",
@@ -1140,6 +1172,8 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
                     client, RetryPolicy(1, 0, 1, 0), provider_name="brightdata"
                 ),
             )
+            brightdata = BrightDataSearch(**brightdata_settings)
+            bright_fetch = BrightDataFetch(**brightdata_settings)
             scraperapi = ScraperAPIGoogleSearch(
                 name="scraperapi",
                 api_url="https://scraperapi.example.test",
@@ -1148,10 +1182,8 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
                     client, RetryPolicy(1, 0, 1, 0), provider_name="scraperapi"
                 ),
             )
-            search = SearchOrchestrator(
-                keyword_providers=[brightdata, scraperapi],
-                llm_invocations=(),
-                stages=stages,
+            search = SearchExecutor(
+                search_view=search_view(web_instance(brightdata), web_instance(scraperapi)),
                 store=store,
                 result_writer=ResultWriter(tmp_path / "results"),
             )
@@ -1171,12 +1203,12 @@ async def test_real_keyword_adapters_deduplicate_goto_and_preserve_target_fetch_
             assert store.get(normalize_url(wrapper)) is None
             assert store.get(normalize_url(rejected)) is None
 
-            fetch = FetchOrchestrator(
-                store=store,
-                scheduler=FetchScheduler([pooled_web(brightdata, CapacityGate(1))], stages),
-                stages=stages,
+            fetch = fetch_workflow(
+                store,
+                stages,
+                pooled_web(bright_fetch, CapacityGate(1), adapter_key=("request", "fetch")),
             )
-            assert await fetch.url_fetch(target) == (
+            assert await fetch.url_fetch(URLFetchRequest(target)) == (
                 "Existing content" if existing_body else "Fetched article body"
             )
             assert store.get(normalize_url(wrapper)) is None
@@ -1243,32 +1275,23 @@ async def test_zhihu_cli_selection_deduplicates_both_branch_urls(
         results_dir=tmp_path / "results",
     )
     store = URLStore()
-    invocation = LLMInvocation("judge", "model", {})
-    stages = make_llm_stages(
-        {"judge": FakeLLMClient("judge")},
-        judge=invocation,
-        safety=invocation,
-        content_clean=invocation,
-        focus_summary=invocation,
-    )
     other = FakeKeywordSearchProvider("other")
     other_search = AsyncMock(side_effect=AssertionError("non-selected provider was called"))
     monkeypatch.setattr(other, "search", other_search)
     logger, stream = structured_test_logger("acceptance.zhihu.cli")
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            zhihu: KeywordSearchProvider = ZhihuAdapter(
-                name="zhihu",
+            view = web_view(
+                "zhihu",
+                ("zhihu_search", "global_search"),
                 api_url="https://zhihu.example.test",
                 secret=SecretValue("synthetic-zhihu-key"),
                 http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="zhihu"),
             )
-            providers: list[KeywordSearchProvider] = [zhihu, other]
+            view.update(search_view(web_instance(other)))
             runtime = build_acceptance_runtime(paths)
-            runtime.search_orchestrator = SearchOrchestrator(
-                keyword_providers=providers,
-                llm_invocations=(),
-                stages=stages,
+            runtime.search_orchestrator = SearchExecutor(
+                search_view=view,
                 store=store,
                 result_writer=ResultWriter(paths.results_dir),
                 logger=logger,
@@ -1283,7 +1306,7 @@ async def test_zhihu_cli_selection_deduplicates_both_branch_urls(
                             "--keywords",
                             "selected query",
                             "--providers",
-                            '{"zhihu":[{"interface":"web"}]}',
+                            '{"zhihu":[{}]}',
                         ],
                     )
                 )
@@ -1307,8 +1330,8 @@ async def test_zhihu_cli_selection_deduplicates_both_branch_urls(
     completed = [
         line for line in stream.getvalue().splitlines() if "event=provider_completed " in line
     ]
-    assert len(completed) == 1
-    assert {"provider=zhihu", "hits=2", "results=2"} <= set(completed[0].split())
+    assert len(completed) == 2
+    assert all({"provider=zhihu", "hits=1", "results=1"} <= set(line.split()) for line in completed)
     assert "reason=duplicate" in stream.getvalue()
 
 
@@ -1348,29 +1371,20 @@ async def test_zhihu_terminal_event_matches_branch_outcomes(
         results_dir=tmp_path / "results",
     )
     store = URLStore()
-    invocation = LLMInvocation("judge", "model", {})
-    stages = make_llm_stages(
-        {"judge": FakeLLMClient("judge")},
-        judge=invocation,
-        safety=invocation,
-        content_clean=invocation,
-        focus_summary=invocation,
-    )
     log_file = tmp_path / "debug.log"
     session = configure_debug_logging(log_file, stderr=io.StringIO())
     try:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            zhihu: KeywordSearchProvider = ZhihuAdapter(
-                name="zhihu",
+            view = web_view(
+                "zhihu",
+                ("zhihu_search", "global_search"),
                 api_url="https://zhihu.example.test",
                 secret=SecretValue("synthetic-zhihu-key"),
                 http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="zhihu"),
             )
             runtime = build_acceptance_runtime(paths)
-            runtime.search_orchestrator = SearchOrchestrator(
-                keyword_providers=[zhihu],
-                llm_invocations=(),
-                stages=stages,
+            runtime.search_orchestrator = SearchExecutor(
+                search_view=view,
                 store=store,
                 result_writer=ResultWriter(paths.results_dir),
             )
@@ -1380,7 +1394,7 @@ async def test_zhihu_terminal_event_matches_branch_outcomes(
                     paths.socket_file,
                     SearchRequest(
                         keywords=("branch outcomes",),
-                        providers={"zhihu": (SearchEntry(interface="web"),)},
+                        providers={"zhihu": (SearchEntry(),)},
                     ),
                 )
                 if global_outcome == "failure":
@@ -1426,17 +1440,21 @@ async def test_zhihu_terminal_event_matches_branch_outcomes(
     terminals = [
         event for event in events if event & {"event=provider_completed", "event=provider_failed"}
     ]
-    assert len(terminals) == 1
-    assert "stage=search" in terminals[0]
+    assert len(terminals) == 2 and not partials
+    assert all("stage=search" in event for event in terminals)
+    by_instance = {
+        token.split("=", 1)[1]: event
+        for event in terminals
+        for token in event
+        if token.startswith("instance=")
+    }
+    assert "event=provider_failed" in by_instance["zhihu_search"]
+    second = by_instance["global_search"]
     if global_outcome == "failure":
-        assert partials == []
-        assert "event=provider_failed" in terminals[0]
+        assert "event=provider_failed" in second
     else:
-        assert len(partials) == 1
-        assert {"stage=search", "branch=zhihu_search"} <= partials[0]
-        assert "event=provider_completed" in terminals[0]
-        count = 1 if global_outcome == "hits" else 0
-        assert {f"hits={count}", f"results={count}"} <= terminals[0]
+        count = int(global_outcome == "hits")
+        assert {"event=provider_completed", f"hits={count}", f"results={count}"} <= second
 
 
 async def test_yuanbao_summary_does_not_skip_url_fetch(tmp_path: Path) -> None:
@@ -1488,10 +1506,8 @@ async def test_yuanbao_summary_does_not_skip_url_fetch(tmp_path: Path) -> None:
             secret=SecretValue("synthetic-yuanbao-key"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="yuanbao"),
         )
-        search = SearchOrchestrator(
-            keyword_providers=[yuanbao],
-            llm_invocations=(),
-            stages=stages,
+        search = SearchExecutor(
+            search_view=search_view(web_instance(yuanbao)),
             store=store,
             result_writer=ResultWriter(tmp_path / "results"),
         )
@@ -1508,12 +1524,12 @@ async def test_yuanbao_summary_does_not_skip_url_fetch(tmp_path: Path) -> None:
         assert (before.raw_content, before.content) == ("", "")
         assert fetch_provider.calls == []
 
-        fetch = FetchOrchestrator(
-            store=store,
-            scheduler=FetchScheduler([pooled_web(fetch_provider, CapacityGate(1))], stages),
-            stages=stages,
+        fetch = fetch_workflow(
+            store,
+            stages,
+            pooled_web(fetch_provider, CapacityGate(1), adapter_key=("fetch", "fetch")),
         )
-        assert await fetch.url_fetch(target) == "Article body from Fetch"
+        assert await fetch.url_fetch(URLFetchRequest(target)) == "Article body from Fetch"
         assert fetch_provider.calls == [url]
         after = store.get(url)
         assert after is not None
@@ -1536,42 +1552,37 @@ async def test_google_goto_is_unchanged_outside_keyword_ingestion(
     store = URLStore()
     invocation = LLMInvocation("llm", "model", {})
     markdown = web_markdown(wrapper)
-    stages = make_llm_stages(
-        {"llm": FakeLLMClient("llm", text_result=markdown)},
-        judge=invocation,
-        safety=invocation,
-        content_clean=invocation,
-        focus_summary=invocation,
-        agent_runners={"agent": RecordingRunner(markdown)},
-    )
     writer = ResultWriter(tmp_path / "results")
-    search = SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=[invocation],
-        llm_protocols={"llm": ("openai", "chat_completions")},
-        agent_invocations=[AgentInvocation("agent")],
-        stages=stages,
-        academic_providers=[
-            FakeAcademicSearchProvider(
-                "openalex",
-                [
-                    PaperSearchHit(
-                        source="openalex",
-                        source_id="W1",
-                        title="Paper",
-                        abstract="Abstract",
-                        url=wrapper,
-                    )
-                ],
-            )
-        ],
+    search = SearchExecutor(
+        search_view=search_view(
+            llm_instance(
+                pooled_test_llm(FakeLLMClient("llm", text_result=markdown)),
+                invocation,
+                api_endpoint="chat_completions",
+            ),
+            agent_instance(RecordingRunner(markdown), AgentInvocation("agent")),
+            paper_instance(
+                FakeAcademicSearchProvider(
+                    "openalex",
+                    [
+                        PaperSearchHit(
+                            source="openalex",
+                            source_id="W1",
+                            title="Paper",
+                            abstract="Abstract",
+                            url=wrapper,
+                        )
+                    ],
+                )
+            ),
+        ),
         paper_aggregator=PaperAggregator(("openalex",)),
         store=store,
         result_writer=writer,
     )
     request = SearchRequest(
         question="query",
-        providers={kind: (SearchEntry(interface="academic" if kind == "openalex" else "web"),)},
+        providers={kind: (SearchEntry(),)},
     )
     path = Path(await search.search(request, request_id="ab000002"))
     records = [json.loads(line) for line in path.read_text().splitlines()]
@@ -1605,69 +1616,60 @@ class _NewWebWorkflow:
         policy = RetryPolicy(1, 0, 1, 5) if free_mcp else RetryPolicy(1, 0, 1, 0)
         executor = HttpExecutor(client, policy, provider_name=name)
         api_url = f"https://{name}.example.test"
-        provider: DoubaoAdapter | YouComAdapter | KeenableAdapter | OpenWebSearchAdapter
-        if free_mcp:
-            assert name == "youcom"
-            provider = YouComAdapter(
-                name=name, api_url="https://api.you.com/mcp/free", http_executor=executor
-            )
-        elif name == "open_websearch":
-            provider = OpenWebSearchAdapter(name=name, api_url=api_url, http_executor=executor)
-        else:
-            adapters: dict[
-                str, type[DoubaoAdapter] | type[YouComAdapter] | type[KeenableAdapter]
-            ] = {
-                "doubao": DoubaoAdapter,
-                "youcom": YouComAdapter,
-                "keenable": KeenableAdapter,
-            }
-            adapter = adapters[name]
-            provider = adapter(
-                name=name,
-                api_url=api_url,
-                secret=SecretValue("test-credential"),
-                http_executor=executor,
-            )
-        self.provider = provider
-        tavily = TavilyAdapter(
-            name="tavily",
-            api_url="https://tavily.example.test",
-            secret=SecretValue("test-credential"),
-            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="tavily"),
-        )
-        if isinstance(provider, OpenWebSearchAdapter):
-            facade = pooled_web(
-                provider,
-                self.capacities[name],
-                policies={"search": provider.search_policy, "fetch": provider.fetch_policy},
-                extra_body={"search": {"engines": ["bing", "duckduckgo"]}},
-            )
-        else:
-            facade = pooled_web(provider, self.capacities[name])
-        facades = [
-            facade,
-            pooled_web(tavily, self.capacities["tavily"]),
-        ]
-        self.search_orchestrator = SearchOrchestrator(
-            keyword_providers=facades,
-            llm_invocations=(),
-            stages=self.stages,
+        settings: dict[str, object] = {
+            "name": name,
+            "api_url": "https://api.you.com/mcp/free" if free_mcp else api_url,
+            "http_executor": executor,
+        }
+        if not free_mcp and name != "open_websearch":
+            settings["secret"] = SecretValue("test-credential")
+        fallback: dict[str, object] = {
+            "name": "tavily",
+            "api_url": "https://tavily.example.test",
+            "secret": SecretValue("test-credential"),
+            "http_executor": HttpExecutor(client, RetryPolicy(1, 0, 1, 0), provider_name="tavily"),
+        }
+        searches = []
+        sources = []
+        for alias, connection in ((name, settings), ("tavily", fallback)):
+            for endpoint, definition in builtin_definitions()[alias].endpoints.items():
+                for interface, binding in definition.bindings.items():
+                    target = binding.factory(**connection)
+                    if interface == "web":
+                        assert isinstance(target, KeywordSearchProvider)
+                        searches.append(
+                            pooled_web(
+                                target,
+                                self.capacities[alias],
+                                adapter_key=(endpoint, "web"),
+                                policies={"search": binding.policy} if binding.policy else {},
+                                extra_body={"search": {"engines": ["bing", "duckduckgo"]}}
+                                if alias == "open_websearch"
+                                else {},
+                            )
+                        )
+                    else:
+                        assert interface == "fetch" and isinstance(target, URLFetchProvider)
+                        sources.append(
+                            pooled_web(
+                                target, self.capacities[alias], adapter_key=(endpoint, "fetch")
+                            )
+                        )
+        self.provider = searches[0]
+        self.search_orchestrator = SearchExecutor(
+            search_view=search_view(*searches),
             store=self.store,
             result_writer=ResultWriter(tmp_path / "results"),
         )
-        self.scheduler = FetchScheduler(facades, self.stages)
-        self.fetch_orchestrator = FetchOrchestrator(
-            store=self.store, scheduler=self.scheduler, stages=self.stages
-        )
+        self.source_names = tuple(key.provider for key in fetch_view(*sources))
+        self.fetch_orchestrator = fetch_workflow(self.store, self.stages, *sources)
 
     async def search(self, provider: str | None = None) -> list[dict[str, str]]:
         path = Path(
             await self.search_orchestrator.search(
                 SearchRequest(
                     keywords=("article query",),
-                    providers={provider: (SearchEntry(interface="web"),)}
-                    if provider is not None
-                    else None,
+                    providers={provider: (SearchEntry(),)} if provider is not None else None,
                 ),
                 request_id="ab000012",
             )
@@ -1771,7 +1773,10 @@ async def test_new_provider_search_admits_url_for_fetch_fallback(tmp_path: Path,
         assert snapshot is not None
         assert snapshot.url == _NEW_WEB_TARGET
         assert (snapshot.raw_content, snapshot.content) == ("", "")
-        assert await workflow.fetch_orchestrator.url_fetch(records[0]["url"]) == _NEW_WEB_BODY
+        assert (
+            await workflow.fetch_orchestrator.url_fetch(URLFetchRequest(records[0]["url"]))
+            == _NEW_WEB_BODY
+        )
         after = workflow.store.get(normalize_url(records[0]["url"]))
         assert after is not None and after.status is URLStatus.READY
         assert (after.url, after.abstract, after.raw_content, after.content) == (
@@ -1782,7 +1787,7 @@ async def test_new_provider_search_admits_url_for_fetch_fallback(tmp_path: Path,
         )
         assert http.calls == [(name, "search"), (name, "fetch"), ("tavily", "fetch")]
         assert [response.status_code for response in http.responses] == [200, 200, 200]
-        assert workflow.scheduler.provider_names == (name, "tavily")
+        assert workflow.source_names == (name, "tavily")
         assert [call[0].model for call in workflow.llm.json_calls] == ["judge", "safety"]
         assert [call[0].model for call in workflow.llm.text_calls] == ["clean"]
         assert _NEW_WEB_BODY in workflow.llm.text_calls[0][1][-1]["content"]
@@ -1813,7 +1818,7 @@ async def test_new_provider_direct_fetch_uses_fallback(tmp_path: Path, name: str
         workflow = _NewWebWorkflow(tmp_path, client, name)
         url = normalize_url(_NEW_WEB_TARGET)
         assert workflow.store.get(url) is None
-        assert await workflow.fetch_orchestrator.url_fetch(url) == _NEW_WEB_BODY
+        assert await workflow.fetch_orchestrator.url_fetch(URLFetchRequest(url)) == _NEW_WEB_BODY
         assert http.calls == [(name, "fetch"), ("tavily", "fetch")]
         assert [call[0].model for call in workflow.llm.json_calls] == ["judge", "safety"]
         assert [call[0].model for call in workflow.llm.text_calls] == ["clean"]
@@ -1833,7 +1838,10 @@ async def test_new_provider_reuses_prepared_content(tmp_path: Path, name: str) -
         )
         records = await workflow.search(provider=name)
         assert records == [{"type": "web", "url": _NEW_WEB_TARGET, "abstract": "Existing abstract"}]
-        assert await workflow.fetch_orchestrator.url_fetch(records[0]["url"]) == "Existing content"
+        assert (
+            await workflow.fetch_orchestrator.url_fetch(URLFetchRequest(records[0]["url"]))
+            == "Existing content"
+        )
         snapshot = workflow.store.get(normalized)
         assert snapshot is not None and snapshot.status is URLStatus.READY
         assert (snapshot.url, snapshot.abstract, snapshot.raw_content, snapshot.content) == (
@@ -1940,7 +1948,7 @@ async def test_new_provider_open_websearch_multi_engine_results_use_existing_sta
             assert snapshot.raw_content == snapshot.content == ""
         assert len(calls) == 1
         assert workflow.provider.name == "open_websearch"
-        assert workflow.scheduler.provider_names == ("open_websearch", "tavily")
+        assert workflow.source_names == ("open_websearch", "tavily")
         assert workflow.capacities["open_websearch"].max_observed_in_use == 1
         assert workflow.capacities["tavily"].max_observed_in_use == 0
         fields = [getattr(record, "gateway_fields", {}) for record in caplog.records]
@@ -2009,8 +2017,8 @@ async def test_youcom_mcp_search_admission_and_fetch_priority(
         url = normalize_url(records[0]["url"])
         before = workflow.store.get(url)
         assert before is not None and (before.raw_content, before.content) == ("", "")
-        assert workflow.scheduler.provider_names == ("youcom", "tavily")
-        assert await workflow.fetch_orchestrator.url_fetch(str(url)) == expected
+        assert workflow.source_names == ("youcom", "tavily")
+        assert await workflow.fetch_orchestrator.url_fetch(URLFetchRequest(str(url))) == expected
 
     calls = [("youcom", "search"), ("youcom", "fetch")]
     if fallback:

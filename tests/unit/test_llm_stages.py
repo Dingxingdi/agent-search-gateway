@@ -1,19 +1,19 @@
 import asyncio
 import logging
+import time
 from collections.abc import Sequence
 from unittest.mock import patch
 
 import pytest
 
-from agent_search_gateway.config import ResolvedLLMInvocationPool
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.fetch.processing import ProcessingScheduler
 from agent_search_gateway.llm.prompts import focus_summary_messages
-from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.llm.stages import LLMStages, llm_search_markdown
 from tests.support.fakes import FakeLLMClient
-from tests.support.llm_stages import make_llm_stages, pooled_test_llm
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm, processing_pool
 from tests.support.logging import structured_test_logger
 
 
@@ -74,7 +74,6 @@ async def test_llm_stages_use_resolved_invocations_and_validate_outputs() -> Non
             "safety": safety_client,
             "clean": clean_client,
             "focus": focus_client,
-            "search": search_client,
         },
         judge=judge_invocation,
         safety=safety_invocation,
@@ -85,7 +84,14 @@ async def test_llm_stages_use_resolved_invocations_and_validate_outputs() -> Non
     assert await stages.safety("final content") == StageDecision(False, "unsafe")
     assert await stages.content_clean("raw content") == "cleaned content"
     assert await stages.focus_summary("final content", "  pricing details  ") == "focused summary"
-    markdown = await stages.llm_search_markdown(search_invocation, "find docs")
+    markdown = await llm_search_markdown(
+        search_client,
+        search_invocation,
+        "find docs",
+        "web",
+        logger=logging.getLogger(__name__),
+        monotonic=time.monotonic,
+    )
     assert markdown.startswith("## Result")
 
     assert safety_client.json_calls[0][0] == safety_invocation
@@ -123,7 +129,14 @@ async def test_llm_stages_use_resolved_invocations_and_validate_outputs() -> Non
 
     search_client.text_result = "   "
     with pytest.raises(ExecutionFailure) as search_error:
-        await stages.llm_search_markdown(search_invocation, "find")
+        await llm_search_markdown(
+            search_client,
+            search_invocation,
+            "find",
+            "web",
+            logger=logging.getLogger(__name__),
+            monotonic=time.monotonic,
+        )
     assert search_error.value.code is ErrorCode.LLM_STAGE_FAILED
 
     upstream_failure = ExecutionFailure(ErrorCode.ALL_PROVIDERS_FAILED, "upstream")
@@ -169,9 +182,13 @@ async def test_llm_stage_debug_events_are_semantic_and_payload_safe() -> None:
         == "MODEL_FOCUS_BODY_SENTINEL"
     )
     assert (
-        await stages.llm_search_markdown(
+        await llm_search_markdown(
+            clients["search"],
             search,
             "USER_PROMPT_SENTINEL",
+            "web",
+            logger=logger,
+            monotonic=time.monotonic,
         )
         == "MODEL_SEARCH_BODY_SENTINEL"
     )
@@ -231,7 +248,14 @@ async def test_llm_stage_debug_events_are_semantic_and_payload_safe() -> None:
         "MODEL_FAILURE_DETAIL_SENTINEL",
     )
     with pytest.raises(ExecutionFailure):
-        await stages.llm_search_markdown(search, "SECOND_PROMPT_SENTINEL")
+        await llm_search_markdown(
+            clients["search"],
+            search,
+            "SECOND_PROMPT_SENTINEL",
+            "web",
+            logger=logger,
+            monotonic=time.monotonic,
+        )
     failure_log = stream.getvalue()
     assert "event=llm_stage_failed" in failure_log
     assert "stage=llm_search" in failure_log
@@ -318,14 +342,13 @@ async def test_focus_builds_one_prompt_and_prepares_it_for_each_actual_invocatio
         "second": pooled_test_llm(FakeLLMClient("second", text_result="  summary  ")),
     }
     logger, stream = structured_test_logger("tests.fetch.focus-fallback")
-    scheduler = FetchLLMScheduler(
-        clients,
-        public_pool=ResolvedLLMInvocationPool((second,)),
-        stage_pools={"focus_summary": ResolvedLLMInvocationPool((first,))},
+    scheduler = ProcessingScheduler(
+        public_pool=processing_pool(clients, ("processor", second)),
+        stage_pools={"focus_summary": processing_pool(clients, ("processor", first))},
         request_timeout_seconds=1,
         logger=logger,
     )
-    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    stages = LLMStages(fetch_scheduler=scheduler)
     with (
         patch(
             "agent_search_gateway.llm.stages.focus_summary_messages", wraps=focus_summary_messages
@@ -364,14 +387,13 @@ async def test_immediate_stage_failure_is_logged_once_for_its_selected_invocatio
     pooled = pooled_test_llm(client)
     clients = {"selected": pooled, "fallback": pooled_test_llm(backup)}
     logger, stream = structured_test_logger("tests.fetch.immediate-stop")
-    scheduler = FetchLLMScheduler(
-        clients,
-        public_pool=ResolvedLLMInvocationPool((LLMInvocation("fallback", "other"),)),
-        stage_pools={"judge": ResolvedLLMInvocationPool((invocation,))},
+    scheduler = ProcessingScheduler(
+        public_pool=processing_pool(clients, ("processor", LLMInvocation("fallback", "other"))),
+        stage_pools={"judge": processing_pool(clients, ("processor", invocation))},
         request_timeout_seconds=1,
         logger=logger,
     )
-    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    stages = LLMStages(fetch_scheduler=scheduler)
     if unexpected:
         failure: Exception = TypeError("BUG_SENTINEL")
         defect = patch.object(stages, "_parse_decision", side_effect=failure)
@@ -464,14 +486,13 @@ async def test_exhausted_judge_reports_one_summary_for_the_representative_failur
         "unavailable": pooled_test_llm(FakeLLMClient("unavailable", failure=failure)),
     }
     logger, stream = structured_test_logger("tests.fetch.exhausted")
-    scheduler = FetchLLMScheduler(
-        clients,
-        public_pool=ResolvedLLMInvocationPool((second,)),
-        stage_pools={"judge": ResolvedLLMInvocationPool((first,))},
+    scheduler = ProcessingScheduler(
+        public_pool=processing_pool(clients, ("processor", second)),
+        stage_pools={"judge": processing_pool(clients, ("processor", first))},
         request_timeout_seconds=1,
         logger=logger,
     )
-    stages = LLMStages(clients, fetch_scheduler=scheduler)
+    stages = LLMStages(fetch_scheduler=scheduler)
     with pytest.raises(ExecutionFailure) as caught:
         await stages.judge("PROMPT_SENTINEL")
     assert caught.value is failure

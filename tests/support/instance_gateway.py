@@ -1,6 +1,6 @@
 """Isolated instance runtime with real TOML resolution and recorded HTTP ownership."""
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 
@@ -13,11 +13,16 @@ from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
 
+HTTPHandler = (
+    Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
+)
+
 
 class CountingAsyncClient(httpx.AsyncClient):
     def __init__(
         self,
-        handler: Callable[[httpx.Request], httpx.Response] = lambda req: httpx.Response(500),
+        handler: HTTPHandler = lambda req: httpx.Response(500),
         **kwargs: object,
     ) -> None:
         super().__init__(transport=httpx.MockTransport(handler))
@@ -29,9 +34,7 @@ class CountingAsyncClient(httpx.AsyncClient):
 
 
 @asynccontextmanager
-async def example_runtime(
-    home: Path, respond: Callable[[httpx.Request], httpx.Response]
-) -> AsyncIterator[Runtime]:
+async def example_runtime(home: Path, respond: HTTPHandler) -> AsyncIterator[Runtime]:
     paths = RuntimePaths.from_home(home)
     paths.config_file.parent.mkdir(parents=True, exist_ok=True)
     paths.config_file.write_text(EXAMPLE_TOML, encoding="utf-8")

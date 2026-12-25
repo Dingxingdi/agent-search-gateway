@@ -6,23 +6,24 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
-from agent_search_gateway.contracts.options import OptionsMap
-from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
-from agent_search_gateway.daemon.protocol import parse_response_frame
-from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import (
-    ProviderInventory,
+from agent_search_gateway.contracts.inventory import PublicInventory
+from agent_search_gateway.contracts.requests import (
     SearchEntry,
     SearchRequest,
     ShutdownRequest,
     StatusRequest,
+    URLFetchRequest,
 )
-from agent_search_gateway.protocol import encode_request, send_request
-from agent_search_gateway.runtime import OptionPrivacy
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.daemon.protocol import encode_request, parse_response_frame, send_request
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.errors import ErrorCode, ProtocolFailure
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.runtime.privacy import OptionPrivacy
+from agent_search_gateway.search.selection import SelectionIndex
 from agent_search_gateway.storage.paths import RuntimePaths
-from tests.runtime.conftest import configured_capacity
-from tests.runtime.test_academic_runtime_assembly import build_oa_runtime, openalex_response
+from tests.runtime.conftest import configured_capacity, openalex_response
+from tests.runtime.test_academic_runtime_assembly import build_oa_runtime
 
 
 class _SlowSearch:
@@ -46,15 +47,13 @@ class _SlowSearch:
 
 
 class _Fetch:
-    async def url_fetch(
-        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
-    ) -> str:
-        return url
+    async def url_fetch(self, request: URLFetchRequest) -> str:
+        return request.url
 
 
 class _Runtime:
-    public_providers: ProviderInventory = ()
-    option_privacy = OptionPrivacy()
+    public_providers: PublicInventory = ()
+    option_privacy = OptionPrivacy(SelectionIndex.from_view({}), frozenset(), False)
 
     def __init__(self) -> None:
         self.search_orchestrator = _SlowSearch()
@@ -90,7 +89,7 @@ async def test_shutdown_rejects_new_work_waits_or_cancels_active_requests_and_cl
 
     rejected = await send_request(
         paths.socket_file,
-        SearchRequest(question="new", providers={"unknown": (SearchEntry(interface="web"),)}),
+        SearchRequest(question="new", providers={"unknown": (SearchEntry(instance="web"),)}),
     )
     assert rejected == ErrorResponse(
         ErrorCode.DAEMON_SHUTTING_DOWN,
@@ -274,7 +273,7 @@ async def test_shutdown_timeout_cancels_active_requests_and_cleans_up(
         send_request(
             timeout_paths.socket_file,
             SearchRequest(
-                ("slow",), providers={"p": (SearchEntry(extra_body={}, interface="web"),)}
+                ("slow",), providers={"p": (SearchEntry(extra_body={}, instance="web"),)}
             ),
         )
     )
@@ -320,17 +319,18 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
     runtime = await build_oa_runtime(
         paths, httpx.MockTransport(respond), credentials=[{"max_concurrency": 2}]
     )
-    resolver = runtime.oa_resolver
+    resolver = runtime.bindings.resolver
     assert isinstance(resolver, CachedOAResolver)
     capacity = configured_capacity(resolver)
-    clients = list(runtime._resources._clients.values())
+    clients = list(runtime.bindings.resources._clients.values())
     inflight = resolver._inflight
     close = runtime.aclose
     snapshots: list[tuple[int, int, int, bool]] = []
 
     released: list[bool] = []
 
-    async def observe_close() -> None:
+    async def observe_close(self: Runtime) -> None:
+        assert self is runtime
         released.append(
             not daemon._active_workflows
             and not daemon._request_ids._active
@@ -350,7 +350,7 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
     async def expire_grace(tasks: tuple[asyncio.Task[object], ...], timeout: float) -> None:
         raise TimeoutError
 
-    monkeypatch.setattr(runtime, "aclose", observe_close)
+    monkeypatch.setattr(Runtime, "aclose", observe_close)
     daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime, shutdown_waiter=expire_grace)
     async with asyncio.timeout(5):
         daemon_task = asyncio.create_task(daemon.start())
@@ -359,7 +359,7 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
             send_request(
                 paths.socket_file,
                 SearchRequest(
-                    ("papers",), providers={"openalex": (SearchEntry(interface="academic"),)}
+                    ("papers",), providers={"openalex": (SearchEntry(instance="works"),)}
                 ),
             )
         )

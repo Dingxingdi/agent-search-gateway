@@ -9,13 +9,10 @@ from urllib.parse import urlencode
 import httpx
 
 from agent_search_gateway import __version__
-from agent_search_gateway.contracts.execution import AcademicSearchProvider
 from agent_search_gateway.contracts.instances import EndpointBinding, NativeAdapter
 from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.registry import AcademicProviderRegistration
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.registry import WebProviderRegistration
 from tests.support.endpoint_cases import CaseKey
 from tests.support.http import RecordingJsonExecutor
 from tests.support.provider_option_cases import OperationCase
@@ -190,27 +187,10 @@ YOU_HITS = [
 REFLECTION = "private-option-value"
 
 
-def academic_adapter(
-    registration: AcademicProviderRegistration,
-    executor: HttpExecutor | RecordingJsonExecutor,
-    case: OperationCase,
-    *,
-    api_key: str = "PRIVATE_AUTH",
-) -> AcademicSearchProvider:
-    credentials = {}
-    if registration.authentication != "none":
-        credentials["api_key"] = SecretValue(api_key)
-    if registration.contact != "none":
-        credentials["contact_email"] = SecretValue("contact@example.test")
-    adapter = registration.factory(executor=executor, api_url=case.api_url, **credentials)
-    assert isinstance(adapter, AcademicSearchProvider)
-    return adapter
-
-
 def native_adapter(
     key: CaseKey,
     binding: EndpointBinding,
-    executor: HttpExecutor,
+    executor: HttpExecutor | RecordingJsonExecutor,
     case: OperationCase,
     *,
     api_key: str = "PRIVATE_AUTH",
@@ -226,19 +206,6 @@ def native_adapter(
         return binding.factory(executor=executor, api_url=case.api_url, **credentials)
     settings = _web_settings(name, case, keyed=name not in {"jina", "open_websearch"})
     return binding.factory(name=name, http_executor=executor, **settings)
-
-
-def web_adapter(
-    registration: WebProviderRegistration,
-    executor: HttpExecutor | RecordingJsonExecutor,
-    case: OperationCase,
-) -> object:
-    settings = _web_settings(
-        registration.name,
-        case,
-        keyed=registration.requires_api_key or registration.name == "youcom",
-    )
-    return registration.factory(name=registration.name, http_executor=executor, **settings)
 
 
 def _web_settings(name: str, case: OperationCase, *, keyed: bool) -> dict[str, object]:

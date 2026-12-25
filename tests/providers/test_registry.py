@@ -1,109 +1,141 @@
 import pytest
 
-from agent_search_gateway.contracts.instances import NativeInterface, ProviderCapabilities
+from agent_search_gateway.config.declarations import parse_declarations
+from agent_search_gateway.contracts.execution import AgentInvocation
+from agent_search_gateway.contracts.inputs import prefer_question, prefer_terms
+from agent_search_gateway.contracts.instances import NativeInterface, ProviderDefinition
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
+from agent_search_gateway.errors import ConfigFailure
+from agent_search_gateway.providers.native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
+from agent_search_gateway.providers.native.anysearch.search import AnySearchAdapter
+from agent_search_gateway.providers.native.apify.web_fetch import ApifyWebFetch
+from agent_search_gateway.providers.native.apify.web_search import ApifyWebSearch
+from agent_search_gateway.providers.native.baiduqianfan.agentic_search import AgenticSearch
+from agent_search_gateway.providers.native.baiduqianfan.web_search import WebSearch
+from agent_search_gateway.providers.native.brave.web_search import BraveWebSearch
+from agent_search_gateway.providers.native.brightdata.request import (
+    BrightDataFetch,
+    BrightDataSearch,
 )
-from agent_search_gateway.providers.academic.registry import (
-    AcademicProviderRegistration,
-    AcademicProviderRegistry,
-    OAResolverRegistration,
-    OAResolverRegistry,
-)
-from agent_search_gateway.providers.catalog import (
-    ANTIGRAVITY,
-    ProviderCatalog,
-    build_provider_catalog,
-    validate_custom_llm,
-)
-from agent_search_gateway.providers.defaults import (
-    ApifyAdapter,
-    BrightDataAdapter,
-    ContextDevAdapter,
-    DecodoAdapter,
-    DoubaoAdapter,
-    KeenableAdapter,
-    NimbleAdapter,
-    OpenWebSearchAdapter,
-    ScrapeDoAdapter,
-    ScrapeGraphAIAdapter,
-    ScraperAPIAdapter,
-    ScrapingDogAdapter,
-    ValyuAdapter,
-    YouComAdapter,
-    ZenRowsAdapter,
-    build_default_registry,
-)
+from agent_search_gateway.providers.native.context_dev.web_scrape import ContextDevWebScrape
+from agent_search_gateway.providers.native.context_dev.web_search import ContextDevWebSearch
+from agent_search_gateway.providers.native.decodo.scrape import DecodoScrape
+from agent_search_gateway.providers.native.decodo.search import DecodoSearch
+from agent_search_gateway.providers.native.deepseek.fetch import DeepSeekFetch
+from agent_search_gateway.providers.native.deepseek.search import DeepSeekSearch
+from agent_search_gateway.providers.native.doubao.fetch import DoubaoFetch
+from agent_search_gateway.providers.native.doubao.web_search import DoubaoWebSearch
+from agent_search_gateway.providers.native.epochal.fetch import EpochalFetch
+from agent_search_gateway.providers.native.epochal.search import EpochalSearch
+from agent_search_gateway.providers.native.exa.contents import ExaContents
+from agent_search_gateway.providers.native.exa.search import ExaSearch
+from agent_search_gateway.providers.native.firecrawl.scrape import FirecrawlScrape
+from agent_search_gateway.providers.native.firecrawl.search import FirecrawlSearch
 from agent_search_gateway.providers.native.jina.reader import JinaReaderAdapter
+from agent_search_gateway.providers.native.keenable.fetch import KeenableFetch
+from agent_search_gateway.providers.native.keenable.search import KeenableSearch
 from agent_search_gateway.providers.native.langsearch.web_search import LangSearchAdapter
+from agent_search_gateway.providers.native.linkup.fetch import LinkupFetch
+from agent_search_gateway.providers.native.linkup.search import LinkupSearch
+from agent_search_gateway.providers.native.nimble.extract import NimbleExtract
+from agent_search_gateway.providers.native.nimble.search import NimbleSearch
+from agent_search_gateway.providers.native.open_websearch.fetch_web import OpenWebFetch
+from agent_search_gateway.providers.native.open_websearch.search import OpenWebSearch
+from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
+from agent_search_gateway.providers.native.parallel.search import ParallelSearch
+from agent_search_gateway.providers.native.registry import builtin_definitions, definition_map
+from agent_search_gateway.providers.native.scrape_do.google_search import ScrapeDoGoogleSearch
+from agent_search_gateway.providers.native.scrape_do.scrape import ScrapeDoScrape
+from agent_search_gateway.providers.native.scrapegraphai.scrape import ScrapeGraphAIScrape
+from agent_search_gateway.providers.native.scrapegraphai.search import ScrapeGraphAISearch
+from agent_search_gateway.providers.native.scraperapi.google_search import ScraperAPIGoogleSearch
+from agent_search_gateway.providers.native.scraperapi.scrape import ScraperAPIScrape
 from agent_search_gateway.providers.native.scrapingant.markdown import ScrapingAntAdapter
+from agent_search_gateway.providers.native.scrapingdog.google import ScrapingDogGoogle
+from agent_search_gateway.providers.native.scrapingdog.scrape import ScrapingDogScrape
 from agent_search_gateway.providers.native.serpapi.search import SerpApiAdapter
+from agent_search_gateway.providers.native.tavily.extract import TavilyExtract
+from agent_search_gateway.providers.native.tavily.search import TavilySearch
+from agent_search_gateway.providers.native.tinyfish.fetch import TinyFishFetch
+from agent_search_gateway.providers.native.tinyfish.search import TinyFishSearch
+from agent_search_gateway.providers.native.valyu.contents import ValyuContents
+from agent_search_gateway.providers.native.valyu.search import ValyuSearch
+from agent_search_gateway.providers.native.youcom.contents import YouComContents
+from agent_search_gateway.providers.native.youcom.search import YouComSearch
 from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
-from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
-from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
-from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
+from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
+from agent_search_gateway.providers.native.zhihu.global_search import GlobalSearch
+from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
 from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
 
-
-def test_web_registration_limits_member_options_to_endpoints_and_account_zones() -> None:
-    for registration in build_default_registry().list_in_registration_order():
-        expected = {"api_url"}
-        if registration.name in {"tinyfish", "apify"}:
-            expected = {"search_api_url", "fetch_api_url"}
-        elif registration.name == "brightdata":
-            expected.update({"search_zone", "fetch_zone"})
-        assert registration.credential_option_keys == expected
-
-
-def _factory() -> object:
-    return object()
-
-
-def test_web_provider_registration_requires_api_key_by_default() -> None:
-    registration = WebProviderRegistration(
-        "custom",
-        ProviderCapabilities(search=True, fetch=False),
-        _factory,
-        frozenset({"api_url"}),
-    )
-
-    assert registration.requires_api_key is True
-    assert registration.supports_optional_api_key is False
+_WEB_FACTORIES: dict[str, list[tuple[str, NativeInterface, type[object]]]] = {
+    "tavily": [("search", "web", TavilySearch), ("extract", "fetch", TavilyExtract)],
+    "zhihu": [("zhihu_search", "web", ZhihuSearch), ("global_search", "web", GlobalSearch)],
+    "baiduqianfan": [("web_search", "web", WebSearch), ("agentic_search", "web", AgenticSearch)],
+    "alphaxiv": [("get_paper_content", "fetch", AlphaXivFetchAdapter)],
+    "valyu": [("search", "web", ValyuSearch), ("contents", "fetch", ValyuContents)],
+    "brightdata": [("request", "web", BrightDataSearch), ("request", "fetch", BrightDataFetch)],
+    "zenrows": [("scrape", "web", ZenRowsSearch), ("scrape", "fetch", ZenRowsFetch)],
+    "linkup": [("search", "web", LinkupSearch), ("fetch", "fetch", LinkupFetch)],
+    "parallel": [("search", "web", ParallelSearch), ("extract", "fetch", ParallelExtract)],
+    "tinyfish": [("search", "web", TinyFishSearch), ("fetch", "fetch", TinyFishFetch)],
+    "youcom": [("search", "web", YouComSearch), ("contents", "fetch", YouComContents)],
+    "deepseek": [("search", "web", DeepSeekSearch), ("fetch", "fetch", DeepSeekFetch)],
+    "apify": [("web_search", "web", ApifyWebSearch), ("web_fetch", "fetch", ApifyWebFetch)],
+    "firecrawl": [("search", "web", FirecrawlSearch), ("scrape", "fetch", FirecrawlScrape)],
+    "exa": [("search", "web", ExaSearch), ("contents", "fetch", ExaContents)],
+    "anysearch": [("search", "web", AnySearchAdapter)],
+    "brave": [("web_search", "web", BraveWebSearch)],
+    "epochal": [("search", "web", EpochalSearch), ("fetch", "fetch", EpochalFetch)],
+    "decodo": [("search", "web", DecodoSearch), ("scrape", "fetch", DecodoScrape)],
+    "scrape_do": [
+        ("google_search", "web", ScrapeDoGoogleSearch),
+        ("scrape", "fetch", ScrapeDoScrape),
+    ],
+    "scraperapi": [
+        ("google_search", "web", ScraperAPIGoogleSearch),
+        ("scrape", "fetch", ScraperAPIScrape),
+    ],
+    "scrapingant": [("markdown", "fetch", ScrapingAntAdapter)],
+    "scrapingdog": [("google", "web", ScrapingDogGoogle), ("scrape", "fetch", ScrapingDogScrape)],
+    "scrapegraphai": [
+        ("search", "web", ScrapeGraphAISearch),
+        ("scrape", "fetch", ScrapeGraphAIScrape),
+    ],
+    "serpapi": [("search", "web", SerpApiAdapter)],
+    "jina": [("reader", "fetch", JinaReaderAdapter)],
+    "context_dev": [
+        ("web_search", "web", ContextDevWebSearch),
+        ("web_scrape", "fetch", ContextDevWebScrape),
+    ],
+    "doubao": [("web_search", "web", DoubaoWebSearch), ("fetch", "fetch", DoubaoFetch)],
+    "keenable": [("search", "web", KeenableSearch), ("fetch", "fetch", KeenableFetch)],
+    "langsearch": [("web_search", "web", LangSearchAdapter)],
+    "nimble": [("search", "web", NimbleSearch), ("extract", "fetch", NimbleExtract)],
+    "open_websearch": [("search", "web", OpenWebSearch), ("fetch_web", "fetch", OpenWebFetch)],
+    "yuanbao": [("search_pro", "web", YuanbaoAdapter)],
+}
 
 
 def test_registry_exposes_exact_capabilities_and_contract_types() -> None:
-    registry = ProviderRegistry()
-    search_only = WebProviderRegistration(
-        name="search",
-        capabilities=ProviderCapabilities(search=True, fetch=False),
-        factory=_factory,
-        allowed_config_keys=frozenset({"api_url"}),
-    )
-    fetch_only = WebProviderRegistration(
-        name="fetch",
-        capabilities=ProviderCapabilities(search=False, fetch=True),
-        factory=_factory,
-        allowed_config_keys=frozenset(),
-    )
-    dual = WebProviderRegistration(
-        name="dual",
-        capabilities=ProviderCapabilities(search=True, fetch=True),
-        factory=_factory,
-        allowed_config_keys=frozenset({"api_url"}),
-    )
-    for registration in (search_only, fetch_only, dual):
-        registry.register(registration)
-
-    assert registry.capabilities("dual") == ProviderCapabilities(search=True, fetch=True)
-    assert [item.name for item in registry.for_stage("search")] == ["search", "dual"]
-    assert [item.name for item in registry.for_stage("fetch")] == ["fetch", "dual"]
-    assert [item.name for item in registry.list_in_registration_order()] == [
-        "search",
+    tavily = builtin_definitions()["tavily"]
+    search_only = ProviderDefinition("search", {"search": tavily.endpoints["search"]})
+    fetch_only = ProviderDefinition(
         "fetch",
-        "dual",
-    ]
+        {"extract": tavily.endpoints["extract"]},
+        allowed_config_keys=frozenset(),
+        required_config_keys=frozenset(),
+    )
+    dual = ProviderDefinition("dual", tavily.endpoints)
+    registry = definition_map(search_only, fetch_only, dual)
+    assert list(registry) == ["search", "fetch", "dual"]
+    assert search_only.authentication == "required"
+    assert [p.name for p in registry.values() if "search" in p.endpoints] == ["search", "dual"]
+    assert [p.name for p in registry.values() if "extract" in p.endpoints] == ["fetch", "dual"]
+    assert {k: v.default_interface for k, v in dual.endpoints.items()} == {
+        "search": "web",
+        "extract": "fetch",
+    }
 
     hit = KeywordSearchHit("https://example.com", "title", "snippet", "raw", "clean")
     candidate = URLFetchCandidate("raw", "clean")
@@ -120,300 +152,82 @@ def test_registry_exposes_exact_capabilities_and_contract_types() -> None:
 
 
 def test_default_registry_preserves_existing_provider_contracts() -> None:
-    registry = build_default_registry()
-    assert [item.name for item in registry.list_in_registration_order()[:20]] == [
-        "tavily",
-        "firecrawl",
-        "exa",
-        "linkup",
-        "brave",
-        "anysearch",
-        "tinyfish",
-        "parallel",
-        "brightdata",
-        "scrape_do",
-        "zenrows",
-        "decodo",
-        "scrapingdog",
-        "scrapegraphai",
-        "scraperapi",
-        "scrapingant",
-        "serpapi",
-        "jina",
-        "yuanbao",
-        "zhihu",
-    ]
-    for name in ("parallel", "firecrawl"):
-        registration = registry.require(name)
-        assert registration.allowed_config_keys == {"api_url"}
-        assert set(registration.operation_policies) == {"search", "fetch"}
-    registrations = registry.list_in_registration_order()[8:20]
-
-    expected = [
-        (
-            "brightdata",
-            ProviderCapabilities(True, True),
-            BrightDataAdapter,
-            frozenset({"api_url", "search_zone", "fetch_zone"}),
-        ),
-        ("scrape_do", ProviderCapabilities(True, True), ScrapeDoAdapter, frozenset({"api_url"})),
-        ("zenrows", ProviderCapabilities(True, True), ZenRowsAdapter, frozenset({"api_url"})),
-        ("decodo", ProviderCapabilities(True, True), DecodoAdapter, frozenset({"api_url"})),
-        (
-            "scrapingdog",
-            ProviderCapabilities(True, True),
-            ScrapingDogAdapter,
-            frozenset({"api_url"}),
-        ),
-        (
-            "scrapegraphai",
-            ProviderCapabilities(True, True),
-            ScrapeGraphAIAdapter,
-            frozenset({"api_url"}),
-        ),
-        ("scraperapi", ProviderCapabilities(True, True), ScraperAPIAdapter, frozenset({"api_url"})),
-        (
-            "scrapingant",
-            ProviderCapabilities(False, True),
-            ScrapingAntAdapter,
-            frozenset({"api_url"}),
-        ),
-        ("serpapi", ProviderCapabilities(True, False), SerpApiAdapter, frozenset({"api_url"})),
-        ("jina", ProviderCapabilities(False, True), JinaReaderAdapter, frozenset({"api_url"})),
-        ("yuanbao", ProviderCapabilities(True, False), YuanbaoAdapter, frozenset({"api_url"})),
-        ("zhihu", ProviderCapabilities(True, False), ZhihuAdapter, frozenset({"api_url"})),
-    ]
-
-    assert [
-        (item.name, item.capabilities, item.factory, item.allowed_config_keys)
-        for item in registrations
-    ] == expected
-    for name in ("zenrows", "decodo"):
-        registration = registry.require(name)
-        assert registration.requires_api_key is True
-        assert registration.supports_optional_api_key is False
-        assert registration.validate_config is None
-
-
-@pytest.mark.parametrize(
-    ("provider_name", "adapter_type"),
-    [("yuanbao", YuanbaoAdapter), ("zhihu", ZhihuAdapter)],
-)
-def test_service_key_search_registration_contract(
-    provider_name: str,
-    adapter_type: type[YuanbaoAdapter] | type[ZhihuAdapter],
-) -> None:
-    registration = build_default_registry().require(provider_name)
-
-    assert registration.factory is adapter_type
-    assert registration.capabilities == ProviderCapabilities(search=True, fetch=False)
-    assert registration.requires_api_key is True
-    assert registration.allowed_config_keys == frozenset({"api_url"})
-
-
-def test_default_registry_marks_jina_and_open_websearch_credentialless() -> None:
-    registry = build_default_registry()
-
-    jina = registry.require("jina")
-    assert jina.name == "jina"
-    assert jina.capabilities == ProviderCapabilities(search=False, fetch=True)
-    assert jina.factory is JinaReaderAdapter
-    assert jina.allowed_config_keys == frozenset({"api_url"})
-    assert jina.requires_api_key is False
-    assert {
-        item.name
-        for item in registry.list_in_registration_order()
-        if not item.requires_api_key and not item.supports_optional_api_key
-    } == {"jina", "open_websearch"}
-
-
-def test_default_registry_adds_four_dual_capability_providers() -> None:
-    registrations = build_default_registry().list_in_registration_order()
-    expected = [
-        ("doubao", DoubaoAdapter, frozenset({"api_url"}), True),
-        ("youcom", YouComAdapter, frozenset({"api_url"}), False),
-        ("keenable", KeenableAdapter, frozenset({"api_url"}), True),
-        ("open_websearch", OpenWebSearchAdapter, frozenset({"api_url"}), False),
-    ]
-    for name, factory, allowed_keys, requires_key in expected:
-        matches = [item for item in registrations if item.name == name]
-        assert len(matches) == 1, f"{name} must be registered exactly once"
-        [registration] = matches
-        assert registration.factory is factory
-        assert registration.capabilities == ProviderCapabilities(search=True, fetch=True)
-        assert registration.allowed_config_keys == allowed_keys
-        assert registration.requires_api_key is requires_key
-    assert [item.name for item in registrations[20:24]] == [name for name, _, _, _ in expected]
-    assert {item.name for item in registrations if item.supports_optional_api_key} == {"youcom"}
-
-
-def test_default_registry_adds_one_baiduqianfan_search_only_provider() -> None:
-    registrations = build_default_registry().list_in_registration_order()
-    assert [item.name for item in registrations[24:26]] == ["baiduqianfan", "langsearch"]
-    [registration] = [item for item in registrations if item.name == "baiduqianfan"]
-    assert registration.factory is BaiduQianfanAdapter
-    assert registration.capabilities == ProviderCapabilities(search=True, fetch=False)
-    assert registration.requires_api_key is True
-    assert registration.allowed_config_keys == frozenset({"api_url"})
-
-
-def test_langsearch_registration_contract() -> None:
-    registrations = build_default_registry().list_in_registration_order()
-    [registration] = [item for item in registrations if item.name == "langsearch"]
-    assert registration.factory is LangSearchAdapter
-    assert registration.capabilities == ProviderCapabilities(search=True, fetch=False)
-    assert registration.requires_api_key is True
-    assert registration.supports_optional_api_key is False
-    assert registration.allowed_config_keys == registration.credential_option_keys == {"api_url"}
-
-
-def test_apify_registration_contract() -> None:
-    registry = build_default_registry()
-    registration = registry.get("apify")
-    assert registration is not None
-    names = [item.name for item in registry.list_in_registration_order()]
-    assert names.count("apify") == 1 and names[28:31] == ["valyu", "apify", "deepseek"]
-    assert registration.factory is ApifyAdapter
-    assert registration.capabilities == ProviderCapabilities(search=True, fetch=True)
-    assert registration.requires_api_key and not registration.supports_optional_api_key
-    assert (
-        registration.allowed_config_keys
-        == registration.credential_option_keys
-        == {
-            "search_api_url",
-            "fetch_api_url",
-        }
-    )
-
-
-def test_deepseek_registration_contract() -> None:
-    registry = build_default_registry()
-    registration = registry.get("deepseek")
-    assert registration is not None
-
-    from agent_search_gateway.providers.defaults import DeepSeekAdapter
-
-    names = [item.name for item in registry.list_in_registration_order()]
-    assert names.count("deepseek") == 1
-    assert names[30] == "deepseek"
-    assert registration.factory is DeepSeekAdapter
-    assert registration.capabilities == ProviderCapabilities(search=True, fetch=True)
-    assert registration.requires_api_key is True
-    assert registration.supports_optional_api_key is False
-    assert registration.allowed_config_keys == registration.credential_option_keys == {"api_url"}
-    assert registration.validate_config is None
-
-
-def test_alphaxiv_fetch_only_registration() -> None:
-    registry = build_default_registry()
-    registration = registry.require("alphaxiv")
-    from agent_search_gateway.providers.native.alphaxiv.get_paper_content import (
-        AlphaXivFetchAdapter,
-    )
-
-    assert registration.factory is AlphaXivFetchAdapter
-    assert registration.capabilities == ProviderCapabilities(False, True)
-    assert registration.requires_api_key and not registration.supports_optional_api_key
-    assert registration.allowed_config_keys == registration.credential_option_keys == {"api_url"}
-    assert registration.operation_policies == {"fetch": AlphaXivFetchAdapter.fetch_policy}
-    assert registration.supports_url is AlphaXivFetchAdapter.supports_url
-
-
-def test_epochal_appends_one_dual_capability_registration() -> None:
-    registry = build_default_registry()
-    registration = registry.require("epochal")
-    from agent_search_gateway.contracts.inputs import prefer_question
-    from agent_search_gateway.providers.defaults import EpochalAdapter
-
-    assert registration.factory is EpochalAdapter
-    assert registration.capabilities == ProviderCapabilities(True, True)
-    assert registration.requires_api_key and not registration.supports_optional_api_key
-    assert registration.allowed_config_keys == registration.credential_option_keys == {"api_url"}
-    assert registration.supports_url is None
-    assert registration.bind_search is prefer_question
-    assert registration.operation_policies == {
-        "search": EpochalAdapter.search_policy,
-        "fetch": EpochalAdapter.fetch_policy,
+    catalog = builtin_definitions()
+    actual = {
+        name: [
+            (endpoint, interface, binding.factory)
+            for endpoint, definition in provider.endpoints.items()
+            for interface, binding in definition.bindings.items()
+            if interface in {"web", "fetch"}
+        ]
+        for name, provider in catalog.items()
     }
+    web = {name: rows for name, rows in actual.items() if rows}
+    assert len(web) == 33
+    assert list(web) == list(_WEB_FACTORIES)
+    assert web == _WEB_FACTORIES
 
 
-def test_new_rest_providers_are_registered_in_approved_order() -> None:
-    registrations = build_default_registry().list_in_registration_order()
-    names = [item.name for item in registrations]
-    factories = {"nimble": NimbleAdapter, "context_dev": ContextDevAdapter, "valyu": ValyuAdapter}
-    assert not (missing := factories.keys() - set(names)), f"missing registrations: {missing}"
-    assert len(names) == 33
-    assert names[24:] == [
-        "baiduqianfan",
-        "langsearch",
-        "nimble",
-        "context_dev",
-        "valyu",
-        "apify",
-        "deepseek",
-        "alphaxiv",
-        "epochal",
-    ]
-    for entry in registrations[26:29]:
-        assert entry.factory is factories[entry.name]
-        assert entry.capabilities == ProviderCapabilities(search=True, fetch=True)
-        assert entry.requires_api_key
-        assert entry.allowed_config_keys == entry.credential_option_keys == frozenset({"api_url"})
-
-
-@pytest.fixture
-def builtin_catalog() -> ProviderCatalog:
-    return build_provider_catalog(
-        build_default_registry(),
-        build_default_academic_registry(),
-        build_default_oa_resolver_registry(),
-    )
+@pytest.mark.parametrize("name", _WEB_FACTORIES)
+def test_web_endpoint_credentials_and_policies(name: str) -> None:
+    definition = builtin_definitions()[name]
+    expected = {"api_url"}
+    if name in {"tinyfish", "apify"}:
+        expected = {"search_api_url", "fetch_api_url"}
+    elif name == "brightdata":
+        expected.update({"search_zone", "fetch_zone"})
+    assert definition.name == name
+    assert definition.allowed_config_keys == definition.credential_option_keys == expected
+    authentication = {"jina": "none", "open_websearch": "none", "youcom": "optional"}
+    assert definition.authentication == authentication.get(name, "required")
+    if name in {"zenrows", "decodo", "deepseek"}:
+        assert definition.validate_config is None
+    for endpoint, interface, _factory in _WEB_FACTORIES[name]:
+        binding = definition.endpoints[endpoint].bindings[interface]
+        assert binding.policy is not None
+        if name == "alphaxiv":
+            assert binding.policy == AlphaXivFetchAdapter.fetch_policy
+            assert binding.supports_url is AlphaXivFetchAdapter.supports_url
+        if name == "epochal":
+            assert binding.supports_url is None
+            if interface == "web":
+                assert binding.bind_search is prefer_question
+                assert binding.policy == EpochalSearch.search_policy
+            else:
+                assert binding.policy == EpochalFetch.fetch_policy
 
 
 def test_catalog_keeps_both_valyu_search_registrations() -> None:
-    from agent_search_gateway.contracts.inputs import prefer_terms
-
-    web_registry = build_default_registry()
-    academic_registry = build_default_academic_registry()
-    catalog = build_provider_catalog(
-        web_registry, academic_registry, build_default_oa_resolver_registry()
-    )
+    catalog = builtin_definitions()
     assert list(catalog).count("valyu") == 1
-
-    capabilities = catalog["valyu"]
-    assert {interface: cap.operation for interface, cap in capabilities.items()} == {
-        "web": "search",
-        "academic": "search",
-        "fetch": "fetch",
+    endpoints = catalog["valyu"].endpoints
+    assert {key: set(target.bindings) for key, target in endpoints.items()} == {
+        "search": {"web", "academic"},
+        "contents": {"fetch"},
     }
-
-    web = web_registry.require("valyu")
-    academic = academic_registry.require("valyu")
-    assert capabilities["web"].registration is web
-    assert capabilities["academic"].registration is academic
-    assert capabilities["fetch"].registration is web
-    assert web.factory is ValyuAdapter
+    web = endpoints["search"].bindings["web"]
+    academic = endpoints["search"].bindings["academic"]
+    assert web.factory is ValyuSearch
     assert web.factory is not academic.factory
     assert web.bind_search is academic.bind_search is prefer_terms
-    assert web.operation_policies["search"] is not academic.operation_policies["search"]
+    assert web.policy is not academic.policy
 
 
-@pytest.mark.parametrize(
-    ("name", "operations"),
-    [
-        ("alphaxiv", {"academic": "search", "fetch": "fetch"}),
-        ("epochal", {"web": "search", "fetch": "fetch"}),
-        ("unpaywall", {"resolve": "resolve"}),
-        ("antigravity", {"web": "search", "academic": "search", "fetch": "fetch"}),
-    ],
-)
-def test_catalog_exposes_exact_provider_operations(
-    builtin_catalog: ProviderCatalog, name: str, operations: dict[str, str]
-) -> None:
-    assert name in builtin_catalog
-    assert {
-        interface: cap.operation for interface, cap in builtin_catalog[name].items()
-    } == operations
+def test_builtin_agent_exposes_all_public_interfaces_only() -> None:
+    entries = [{"interface": interface} for interface in ("web", "academic", "fetch")]
+    [agent] = parse_declarations(
+        {"providers": {"antigravity": {"instances": entries}}}, builtin_definitions()
+    )
+    assert [(item.interface, item.binding) for item in agent.instances] == [
+        ("web", AgentInvocation),
+        ("academic", AgentInvocation),
+        ("fetch", AgentInvocation),
+    ]
+    with pytest.raises(ConfigFailure, match="interface"):
+        parse_declarations(
+            {"providers": {"antigravity": {"instances": [{"interface": "processing"}]}}},
+            builtin_definitions(),
+        )
 
 
 @pytest.mark.parametrize(
@@ -426,49 +240,46 @@ def test_catalog_exposes_exact_provider_operations(
         ("arxiv", "llm", "reserved"),
         ("unpaywall", "llm", "reserved"),
         ("antigravity", "llm", "reserved"),
-        ("custom", None, r"providers\.custom\.type"),
-        ("custom", "LLM", r"providers\.custom\.type"),
-        ("custom", True, r"providers\.custom\.type"),
+        ("custom", None, r'providers\[0\] must be a known provider or type "llm"'),
+        ("custom", "LLM", r'providers\[0\] must be a known provider or type "llm"'),
+        ("custom", True, r'providers\[0\] must be a known provider or type "llm"'),
         ("Valyu", "llm", None),
         ("Antigravity", "llm", None),
     ],
 )
 def test_catalog_validates_custom_llm_declarations(
-    builtin_catalog: ProviderCatalog, name: str, provider_type: object, error: str | None
+    name: str, provider_type: object, error: str | None
 ) -> None:
+    table = {
+        "type": provider_type,
+        "protocol": "openai",
+        "api_endpoint": "chat_completions",
+        "instances": [{"interface": "web"}],
+    }
+    raw = {"providers": {name: table}}
     if error is None:
-        validate_custom_llm(name, provider_type, builtin_catalog)
+        [custom] = parse_declarations(raw, builtin_definitions())
+        assert custom.name == name and custom.kind == "llm"
     else:
-        with pytest.raises(ValueError, match=error):
-            validate_custom_llm(name, provider_type, builtin_catalog)
+        with pytest.raises(ConfigFailure, match=error):
+            parse_declarations(raw, builtin_definitions())
 
 
-def test_catalog_is_a_read_only_snapshot_of_injected_registries() -> None:
-    registry = ProviderRegistry()
-    academic_registry = AcademicProviderRegistry()
-    oa_resolver_registry = OAResolverRegistry()
-    web = WebProviderRegistration(
-        "shared", ProviderCapabilities(True, False), _factory, frozenset()
-    )
-    academic = AcademicProviderRegistration("shared", _factory)
-    resolver = OAResolverRegistration("resolver", _factory)
-    registry.register(web)
-    academic_registry.register(academic)
-    oa_resolver_registry.register(resolver)
-
-    catalog = build_provider_catalog(registry, academic_registry, oa_resolver_registry)
-    oa_resolver_registry.register(OAResolverRegistration("new", _factory))
-
-    assert list(catalog) == ["shared", "resolver", ANTIGRAVITY]
-    assert list(catalog["shared"]) == ["web", "academic"]
-    assert catalog["shared"]["web"].registration is web
-    assert catalog["shared"]["academic"].registration is academic
-    assert catalog["resolver"]["resolve"].registration is resolver
-    assert all(cap.registration is None for cap in catalog[ANTIGRAVITY].values())
+def test_catalog_is_a_read_only_snapshot_of_injected_definitions() -> None:
+    catalog = builtin_definitions()
+    bindings = dict(catalog["valyu"].endpoints)
+    shared = ProviderDefinition("shared", bindings)
+    resolver = ProviderDefinition("resolver", catalog["unpaywall"].endpoints)
+    injected = definition_map(shared, resolver)
+    bindings.clear()
+    assert list(injected) == ["shared", "resolver"]
+    assert list(injected["shared"].endpoints["search"].bindings) == ["web", "academic"]
+    assert injected["shared"].endpoints["search"] is catalog["valyu"].endpoints["search"]
+    assert injected["resolver"].endpoints["doi"] is catalog["unpaywall"].endpoints["doi"]
     with pytest.raises(TypeError):
-        catalog["replacement"] = catalog["shared"]  # type: ignore[index]
+        injected["replacement"] = shared  # type: ignore[index]
     with pytest.raises(TypeError):
-        catalog["shared"]["web"] = catalog["resolver"]["resolve"]  # type: ignore[index]
+        shared.endpoints["search"] = resolver.endpoints["doi"]  # type: ignore[index]
 
 
 async def test_tavily_exposes_only_search_and_extract() -> None:

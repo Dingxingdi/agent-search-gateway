@@ -9,15 +9,15 @@ import pytest
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OptionError, prepare_options
 from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import SearchEntry
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_candidate_counts,
@@ -34,10 +34,17 @@ _GRAPH_TRANSFORMERS = "(ti:graph OR abs:graph) AND (ti:transformers OR abs:trans
 
 
 def _registered_arxiv(adapter: ArxivProvider) -> PooledAcademicProvider:
-    registration = build_default_academic_registry().require("arxiv")
+    registration = builtin_definitions()["arxiv"].endpoints["query"].bindings["academic"]
+    assert registration.policy is not None
     return PooledAcademicProvider(
-        CredentialPool("academic", "arxiv", [CredentialMember(NativeAdapters(academic=adapter))]),
-        policies=registration.operation_policies,
+        CredentialPool(
+            "academic",
+            "arxiv",
+            [CredentialMember(NativeAdapters({("query", "academic"): adapter}))],
+        ),
+        key=InstanceKey("arxiv", "query"),
+        adapter_key=("query", "academic"),
+        policies={"search": registration.policy},
         bind_search=registration.bind_search,
     )
 
@@ -53,7 +60,9 @@ async def test_arxiv_binds_one_expression_for_configured_fields() -> None:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
         provider = _registered_arxiv(ArxivProvider(executor, query_fields=("abs", "ti")))
         terms = '-graph "" "图 + 50% &" OR'
-        binding = provider.prepare_search(SearchInputs(terms, "question?"), SearchEntry())
+        binding = provider.bind_prepared_search(
+            SearchInputs(terms, "question?"), provider.prepare_search_options(None)
+        )
         assert binding is not None
         assert binding.query == terms
         assert await provider.search(binding.query, effective_options=binding.options) == []
@@ -69,16 +78,25 @@ async def test_arxiv_binds_one_expression_for_configured_fields() -> None:
 
 def test_arxiv_requires_terms_and_validates_compiled_size() -> None:
     provider = _registered_arxiv(ArxivProvider(RecordingJsonExecutor([])))
-    assert provider.prepare_search(SearchInputs(None, "question?"), SearchEntry()) is None
+    assert (
+        provider.bind_prepared_search(
+            SearchInputs(None, "question?"), provider.prepare_search_options(None)
+        )
+        is None
+    )
     with pytest.raises(OptionError):
-        provider.prepare_search(SearchInputs("a " * 2500 + "b", "question?"), SearchEntry())
+        provider.bind_prepared_search(
+            SearchInputs("a " * 2500 + "b", "question?"), provider.prepare_search_options(None)
+        )
 
 
 @pytest.mark.parametrize("terms", ['""', '"open'], ids=["empty", "unrepresentable"])
 async def test_arxiv_compiler_failure_remains_an_invocation_error(terms: str) -> None:
     executor = RecordingJsonExecutor([])
     provider = _registered_arxiv(ArxivProvider(executor))
-    binding = provider.prepare_search(SearchInputs(terms, "question?"), SearchEntry())
+    binding = provider.bind_prepared_search(
+        SearchInputs(terms, "question?"), provider.prepare_search_options(None)
+    )
     assert binding is not None
     with pytest.raises(ProtocolFailure):
         await provider.search(binding.query, effective_options=binding.options)
@@ -239,8 +257,8 @@ async def test_arxiv_independent_search_options(fields: dict[str, object]) -> No
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
         provider = _registered_arxiv(ArxivProvider(executor, query_fields=["abs"]))
-        binding = provider.prepare_search(
-            SearchInputs("graph", None), SearchEntry(extra_body=fields)
+        binding = provider.bind_prepared_search(
+            SearchInputs("graph", None), provider.prepare_search_options(fields)
         )
         assert binding is not None
         await provider.search(binding.query, effective_options=binding.options)
@@ -313,48 +331,37 @@ async def test_arxiv_preserves_upstream_results_without_client_sort_or_truncatio
 async def test_runtime_arxiv_options_reach_real_http_request(
     tmp_path: Path, custom_options: bool
 ) -> None:
-    from agent_search_gateway.config import resolve_config
-    from agent_search_gateway.providers.academic.defaults import (
-        build_default_oa_resolver_registry,
-    )
-    from agent_search_gateway.providers.defaults import build_default_registry
-    from agent_search_gateway.runtime import Runtime
+    from agent_search_gateway.runtime.assembly import Runtime
     from agent_search_gateway.storage.paths import RuntimePaths
-    from tests.runtime.test_runtime_assembly import _config
-    from tests.support.instance_config import runtime_environment as _environment
+    from tests.support.native_config import resolve_with_postprocessor
 
-    web_registry = build_default_registry()
-    academic_registry = build_default_academic_registry()
-    resolver_registry = build_default_oa_resolver_registry()
     options: dict[str, object] = (
         {
             "query_fields": ["abs"],
-            "academic": {
-                "enabled": True,
-                "extra_body": {
-                    "max_results": 25,
-                    "sortBy": "submittedDate",
-                    "sortOrder": "ascending",
-                },
-            },
+            "query": [
+                {
+                    "enabled": True,
+                    "extra_body": {
+                        "max_results": 25,
+                        "sortBy": "submittedDate",
+                        "sortOrder": "ascending",
+                    },
+                }
+            ],
         }
         if custom_options
-        else {"academic": {"enabled": True}}
+        else {"query": [{"enabled": True}]}
     )
-    raw = _config(
+    resolved = resolve_with_postprocessor(
         {
-            "arxiv": {
-                "credentials": [{"api_url": "https://arxiv.example.test/query"}],
-                **options,
+            "providers": {
+                "arxiv": {
+                    "credentials": [{"api_url": "https://arxiv.example.test/query"}],
+                    **options,
+                }
             }
-        }
-    )
-    resolved = resolve_config(
-        raw,
-        web_registry,
-        _environment(),
-        academic_registry=academic_registry,
-        oa_resolver_registry=resolver_registry,
+        },
+        {},
     )
     requests: list[httpx.Request] = []
     body = (FIXTURES / "search.xml").read_text()
@@ -366,13 +373,11 @@ async def test_runtime_arxiv_options_reach_real_http_request(
     runtime = await Runtime.build(
         resolved,
         RuntimePaths.from_home(tmp_path),
-        registry=web_registry,
-        academic_registry=academic_registry,
-        oa_resolver_registry=resolver_registry,
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     try:
-        [provider] = runtime.academic_search_providers
+        provider = runtime.bindings.directory[InstanceKey("arxiv", "query")].target
+        assert isinstance(provider, PooledAcademicProvider)
         assert provider.name == "arxiv"
         hits = await provider.search('图谱 "neural networks" 50% %22')
     finally:
@@ -505,8 +510,14 @@ async def test_arxiv_private_parser_error_does_not_retain_reflected_detail(poole
                 CredentialPool(
                     "academic",
                     "arxiv",
-                    [CredentialMember(NativeAdapters(academic=adapter), CapacityGate(1))],
+                    [
+                        CredentialMember(
+                            NativeAdapters({("query", "academic"): adapter}), CapacityGate(1)
+                        )
+                    ],
                 ),
+                key=InstanceKey("arxiv", "query"),
+                adapter_key=("query", "academic"),
                 policies={"search": adapter.search_policy},
                 extra_body={"search": fields},
             )
@@ -603,34 +614,36 @@ async def test_xml_provider_reports_response_and_candidate_diagnostics(
 async def test_arxiv_registry_constructs_resolved_search_options(custom_options: bool) -> None:
     from tests.support.native_config import resolve_with_postprocessor
 
-    registry = build_default_academic_registry()
+    binding = builtin_definitions()["arxiv"].endpoints["query"].bindings["academic"]
     options: dict[str, object] = (
         {
             "query_fields": ["abs", "ti"],
-            "academic": {
-                "enabled": True,
-                "extra_body": {
-                    "max_results": 100,
-                    "sortBy": "lastUpdatedDate",
-                    "sortOrder": "ascending",
-                },
-            },
+            "query": [
+                {
+                    "enabled": True,
+                    "extra_body": {
+                        "max_results": 100,
+                        "sortBy": "lastUpdatedDate",
+                        "sortOrder": "ascending",
+                    },
+                }
+            ],
         }
         if custom_options
-        else {"academic": {"enabled": True}}
+        else {"query": [{"enabled": True}]}
     )
     credential = {"api_url": "https://arxiv.example.test/query"} if custom_options else {}
     [config, _] = resolve_with_postprocessor(
         {"providers": {"arxiv": {"credentials": [credential], **options}}},
         {},
-        academic_registry=registry,
     ).providers
     executor = RecordingJsonExecutor([(FIXTURES / "search.xml").read_text()])
-    provider = registry.require("arxiv").factory(executor=executor, **config.credentials[0].options)
+    provider = binding.factory(executor=executor, **config.credentials[0].options)
     assert isinstance(provider, ArxivProvider)
     assert provider._query_fields == (("abs", "ti") if custom_options else ("ti", "abs"))
-    policy = registry.require("arxiv").operation_policies["search"]
-    prepared = prepare_options(policy, config.interfaces["academic"].extra_body, {})
+    policy = binding.policy
+    assert policy is not None
+    prepared = prepare_options(policy, config.instances[0].defaults, {})
     assert len(await provider.search("graph transformers", effective_options=prepared)) == 1
     [request] = executor.requests
     assert request.private_options is custom_options
@@ -656,23 +669,17 @@ def test_arxiv_resolved_options_snapshot_lists_before_factory(enabled: bool) -> 
     from tests.support.native_config import resolve_with_postprocessor
 
     fields = ["abs", "ti"]
-    table = {"academic": {"enabled": enabled}, "query_fields": fields, "credentials": [{}]}
-    registry = build_default_academic_registry()
-    [config, _] = resolve_with_postprocessor(
-        {"providers": {"arxiv": table}}, {}, academic_registry=registry
-    ).providers
+    table = {"query": [{"enabled": enabled}], "query_fields": fields, "credentials": [{}]}
+    binding = builtin_definitions()["arxiv"].endpoints["query"].bindings["academic"]
+    [config, _] = resolve_with_postprocessor({"providers": {"arxiv": table}}, {}).providers
     assert table["query_fields"] == ["abs", "ti"]
     if not enabled:
-        assert config.credentials == () and not config.interfaces
-        table["academic"] = {"enabled": True}
-        config, _ = resolve_with_postprocessor(
-            {"providers": {"arxiv": table}}, {}, academic_registry=registry
-        ).providers
+        assert config.credentials == () and not config.instances[0].enabled
+        table["query"] = [{"enabled": True}]
+        config, _ = resolve_with_postprocessor({"providers": {"arxiv": table}}, {}).providers
     fields.clear()
 
-    provider = registry.require("arxiv").factory(
-        executor=RecordingJsonExecutor([]), **config.credentials[0].options
-    )
+    provider = binding.factory(executor=RecordingJsonExecutor([]), **config.credentials[0].options)
 
     assert isinstance(provider, ArxivProvider)
     assert provider._query_fields == ("abs", "ti")

@@ -1,11 +1,15 @@
 # Replacement fragment, not a complete gateway configuration.
-# Replace the entire [providers.youcom] table, including any interface subtables
+# Replace the entire [providers.youcom] table, including any endpoint arrays
 # and every [[providers.youcom.credentials]] entry. Keep only the table below.
 # Omit api_key_env. An existing YDC_API_KEY environment value can stay.
 # Public free quota may change; local rate_limits do not track its remaining balance.
 [providers.youcom]
-web.enabled = true
-fetch.enabled = true
+
+[[providers.youcom.search]]
+enabled = true
+
+[[providers.youcom.contents]]
+enabled = true
 
 [[providers.youcom.credentials]]
 api_url = "https://api.you.com/mcp/free"

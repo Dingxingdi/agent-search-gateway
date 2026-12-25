@@ -12,15 +12,12 @@ from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.providers.defaults import (
-    BrightDataAdapter,
-    DeepSeekAdapter,
-    ZenRowsAdapter,
-)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.anysearch.search import AnySearchAdapter
 from agent_search_gateway.providers.native.brave.web_search import BraveWebSearch
+from agent_search_gateway.providers.native.brightdata.request import BrightDataSearch
 from agent_search_gateway.providers.native.decodo.search import DecodoSearch
+from agent_search_gateway.providers.native.deepseek.search import DeepSeekSearch
 from agent_search_gateway.providers.native.exa.search import ExaSearch
 from agent_search_gateway.providers.native.firecrawl.search import FirecrawlSearch
 from agent_search_gateway.providers.native.linkup.search import LinkupSearch
@@ -33,6 +30,7 @@ from agent_search_gateway.providers.native.serpapi.search import SerpApiAdapter
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.providers.native.tinyfish.search import TinyFishSearch
 from agent_search_gateway.providers.native.web_common import HttpRequester, JsonRequester
+from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsSearch
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.provider_option_cases import linkup_search_options
@@ -68,7 +66,7 @@ def _tavily(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _deepseek(executor: JsonRequester) -> _SearchAdapter:
-    return DeepSeekAdapter(
+    return DeepSeekSearch(
         name="deepseek",
         api_url="https://deepseek.example.test",
         secret=SecretValue("x"),
@@ -297,7 +295,7 @@ def _linkup(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _brightdata(executor: HttpRequester) -> _SearchAdapter:
-    return BrightDataAdapter(
+    return BrightDataSearch(
         name="brightdata",
         api_url="https://bright.example.test",
         search_zone="search-zone",
@@ -326,7 +324,7 @@ def _decodo(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _zenrows(executor: HttpRequester) -> _SearchAdapter:
-    return ZenRowsAdapter(
+    return ZenRowsSearch(
         name="zenrows",
         api_url="https://zenrows.example.test",
         secret=SecretValue("x"),

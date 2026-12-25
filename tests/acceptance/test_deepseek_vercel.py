@@ -10,11 +10,16 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
+    SearchEntry,
+    SearchRequest,
+    URLFetchRequest,
+)
 from agent_search_gateway.contracts.results import ErrorResponse
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.protocol import send_request
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLRecord, URLStatus
@@ -26,7 +31,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _completion,
     _gateway,
 )
-from tests.doctor._support import environment_name, write_valid_config
+from tests.doctor._support import environment_name, write_instance_config
 from tests.support.live_config import TEMPLATE, provider_template
 
 _ORIGIN = "https://ai-gateway.vercel.sh"
@@ -58,7 +63,7 @@ def test_template_offers_one_reversible_gateway_member() -> None:
         "api_key_env": _GATEWAY_KEY_ENV,
     }
     table = provider_template("deepseek")
-    assert table["web"]["enabled"] is table["fetch"]["enabled"] is False
+    assert table["search"][0]["enabled"] is table["fetch"][0]["enabled"] is False
     [member] = table["credentials"]
     assert member == {
         "api_url": "https://api.deepseek.com",
@@ -120,7 +125,7 @@ async def _startup_error(
         (True, False, "/v1", False),
         (False, True, "/private-path", False),
         (True, True, ":443/", True),
-        (False, False, "/v1", True),
+        (False, False, "/v1", False),
     ],
 )
 async def test_doctor_checks_each_active_deepseek_origin(
@@ -131,12 +136,16 @@ async def test_doctor_checks_each_active_deepseek_origin(
     suffix: str,
     valid: bool,
 ) -> None:
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     data = tomllib.loads(paths.config_file.read_text(encoding="utf-8"))
     member = {**_CREDENTIAL, "api_url": f"{_ORIGIN}{suffix}"}
     members = [_NATIVE_CREDENTIAL, member]
-    data["providers"].update(_options(web=web, fetch=fetch, credentials=members))
-    monkeypatch.setattr("agent_search_gateway.doctor.load_toml", lambda path: data)
+    data["providers"]["deepseek"] = {
+        "search": [{"enabled": web}],
+        "fetch": [{"enabled": fetch}],
+        "credentials": members,
+    }
+    monkeypatch.setattr("agent_search_gateway.doctor.checks.load_toml", lambda path: data)
     environ = {environment_name(): "synthetic-llm"}
     if web or fetch:
         environ.update(_POOL_ENV)
@@ -192,14 +201,20 @@ async def test_gateway_preserves_credential_validation(
 async def test_disabled_gateway_needs_no_key_or_member(paths: RuntimePaths, suffix: str) -> None:
     member = {**_CREDENTIAL, "api_url": f"{_ORIGIN}{suffix}"}
     calls: list[httpx.Request] = []
+    if suffix:
+        failure = await _startup_error(
+            paths, _options(web=False, fetch=False, credentials=[member])
+        )
+        assert "credentials[0] has incompatible settings" in failure.message
+        return
     async with _gateway(
         paths,
         _no_network(calls),
         web=("deepseek",),
         web_options=_options(web=False, fetch=False, credentials=[member]),
     ) as runtime:
-        assert runtime.web_search_providers == ()
-        assert runtime.web_fetch_providers == ()
+        assert not runtime.bindings.search_view
+        assert not runtime.bindings.fetch_view
         search = await send_request(paths.socket_file, SearchRequest(keywords=("example",)))
         fetch = await send_request(paths.socket_file, URLFetchRequest(_TARGET))
         assert isinstance(search, ErrorResponse)
@@ -259,10 +274,10 @@ async def _search_rows(
 @pytest.mark.parametrize(
     ("defaults", "selection", "expected"),
     [
-        pytest.param({}, '{"deepseek":[{"interface":"web"}]}', {}, id="defaults"),
+        pytest.param({}, '{"deepseek":[{"instance":"web"}]}', {}, id="defaults"),
         pytest.param(
             {"count": 1, "localization": "192.0.2.1"},
-            '{"deepseek":[{"interface":"web","extra_body":{"count":50}}]}',
+            '{"deepseek":[{"instance":"web","extra_body":{"count":50}}]}',
             {"count": 50, "localization": "192.0.2.1"},
             id="cli-overrides-count",
         ),
@@ -296,8 +311,8 @@ async def test_selected_gateway_search_only_sends_one_web_request(
         web_options=options,
         environ={_ENV_NAME: _KEY},
     ) as runtime:
-        assert {p.name for p in runtime.web_search_providers} == {"firecrawl", "deepseek"}
-        assert runtime.web_fetch_providers == ()
+        assert {key.provider for key in runtime.bindings.search_view} == {"firecrawl", "deepseek"}
+        assert not runtime.bindings.fetch_view
         rows = await _search_rows(paths, "--providers", selection)
         assert rows == [{"type": "web", "url": _TARGET, "abstract": "Real abstract"}]
         assert len(calls) == 1
@@ -326,7 +341,7 @@ def _gateway_events(caplog: pytest.LogCaptureFixture) -> list[tuple[str, int | N
     ]
 
 
-async def test_gateway_skips_unsupported_option_before_native_permit(
+async def test_mixed_transports_reject_unsupported_option_before_any_permit(
     paths: RuntimePaths, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("DEBUG", logger="agent_search_gateway")
@@ -357,25 +372,40 @@ async def test_gateway_skips_unsupported_option_before_native_permit(
         web_options=options,
         environ={_ENV_NAME: _KEY, native_env: native_key},
     ):
+        code, out, err = await _filtering_cli(
+            paths,
+            [
+                "search",
+                "--keywords",
+                "example",
+                "--providers",
+                '{"deepseek":[{"extra_body":{"custom_filter":{"limit":3}}}]}',
+            ],
+        )
+        assert code == 1 and not out and "Invalid provider options" in err
+        assert not calls and not _gateway_events(caplog)
+
+    # The same option is valid when every configured member supports it.
+    native_only = _options(web=True, fetch=False, credentials=[dict(native)])
+    async with _gateway(
+        paths,
+        httpx.MockTransport(respond),
+        web=("deepseek",),
+        web_options=native_only,
+        environ={native_env: native_key},
+    ):
         rows = await _search_rows(
             paths, "--providers", '{"deepseek":[{"extra_body":{"custom_filter":{"limit":3}}}]}'
         )
         assert rows == [{"type": "web", "url": _TARGET, "abstract": "Native"}]
-
-    assert responses == []
-    assert len(calls) == 1
-    assert _gateway_events(caplog) == [
-        ("credential_selected", 0),
-        ("credential_fallback", 0),
-        ("credential_selected", 1),
-        ("rate_limit_acquired", 1),
-    ]
+    assert not responses and len(calls) == 1
+    assert _gateway_events(caplog) == [("credential_selected", 0), ("rate_limit_acquired", 0)]
 
 
 @pytest.mark.parametrize(
     "entry",
     [
-        SearchEntry(model="private-model"),
+        SearchEntry(instance="unknown-instance"),
         *(
             SearchEntry(extra_body={key: "private-input"})
             for key in (
@@ -423,7 +453,7 @@ async def test_protected_search_input_rejected_before_credential_selection(
     [
         (_TARGET, {"url": "https://other.test/"}, ErrorCode.BAD_REQUEST),
         (_TARGET, {"urls": ["https://other.test/"]}, ErrorCode.BAD_REQUEST),
-        (_TARGET, {"count": 1}, ErrorCode.ALL_PROVIDERS_FAILED),
+        (_TARGET, {"count": 1}, ErrorCode.BAD_REQUEST),
         ("https://@article.test/", {}, ErrorCode.ALL_PROVIDERS_FAILED),
         pytest.param(_TARGET.ljust(8193, "x"), {}, ErrorCode.ALL_PROVIDERS_FAILED, id="too-long"),
     ],
@@ -444,7 +474,7 @@ async def test_gateway_fetch_input_failure_takes_no_permit(
         web_options=_options(web=False, fetch=True, credentials=[_CREDENTIAL]),
         environ={_ENV_NAME: _KEY},
     ):
-        request = URLFetchRequest(target, options={"deepseek": options})
+        request = URLFetchRequest(target, options={"deepseek": FetchOverrides(extra_body=options)})
         response = await send_request(paths.socket_file, request)
         assert isinstance(response, ErrorResponse)
         assert response.error is expected_error
@@ -520,15 +550,15 @@ async def test_gateway_fetch_only_rejects_web_and_caches_full_markdown(paths: Ru
         paths, ("deepseek_fetch", _fetch_response()), ("judge", _OK), ("safety", _OK), web=False
     ) as (runtime, calls):
         request = SearchRequest(
-            keywords=("example",), providers={"deepseek": (SearchEntry(interface="web"),)}
+            keywords=("example",), providers={"deepseek": (SearchEntry(instance="web"),)}
         )
         error = await send_request(paths.socket_file, request)
         assert isinstance(error, ErrorResponse)
         assert error.error is ErrorCode.BAD_REQUEST
-        selection = '{"deepseek":[{"interface":"web"}]}'
+        selection = '{"deepseek":[{"instance":"web"}]}'
         assert await _filtering_cli(
             paths, ["search", "--keywords", "example", "--providers", selection]
-        ) == (1, "", f"{error.message}\n")
+        ) == (1, "", f"{error.message} Use 'asg status' to check instance names.\n")
         assert calls == []
         assert runtime.store.get(normalize_url(_TARGET)) is None
 
@@ -695,11 +725,11 @@ async def test_template_requires_only_the_enabled_member_key(
     async with _gateway(
         paths, _no_network(calls), web=("deepseek",), web_options=options
     ) as runtime:
-        assert runtime.web_search_providers == ()
-        assert runtime.web_fetch_providers == ()
+        assert not runtime.bindings.search_view
+        assert not runtime.bindings.fetch_view
     assert not calls
 
-    table["web"]["enabled"] = table["fetch"]["enabled"] = True
+    table["search"][0]["enabled"] = table["fetch"][0]["enabled"] = True
     failure = await _startup_error(paths, options)
     assert failure.message.endswith(f"api_key_env: environment variable {key_env} is required")
 
@@ -742,10 +772,14 @@ async def _exercise_template(
         web_options={"deepseek": table},
         environ=environ,
     ) as runtime:
-        assert [p.name for p in runtime.web_search_providers] == (["deepseek"] if web else [])
-        assert [p.name for p in runtime.web_fetch_providers] == (["deepseek"] if fetch else [])
+        assert [key.provider for key in runtime.bindings.search_view] == (
+            ["deepseek"] if web else []
+        )
+        assert [key.provider for key in runtime.bindings.fetch_view] == (
+            ["deepseek"] if fetch else []
+        )
         if web:
-            rows = await _search_rows(paths, "--providers", '{"deepseek":[{"interface":"web"}]}')
+            rows = await _search_rows(paths, "--providers", '{"deepseek":[{"instance":"search"}]}')
             assert rows == [{"type": "web", "url": _TARGET, "abstract": _ABSTRACT}]
         if fetch:
             assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, f"{_BODY}\n", "")
@@ -755,7 +789,7 @@ async def _exercise_template(
 
 async def test_template_enablement_alone_keeps_native_requests(paths: RuntimePaths) -> None:
     table = provider_template("deepseek")
-    table["web"]["enabled"] = table["fetch"]["enabled"] = True
+    table["search"][0]["enabled"] = table["fetch"][0]["enabled"] = True
     await _exercise_template(
         paths, table, {_DEEPSEEK_KEY_ENV: _NATIVE_KEY}, native_base="https://api.deepseek.com"
     )
@@ -767,14 +801,14 @@ async def test_template_gateway_needs_no_native_key(
 ) -> None:
     table = provider_template("deepseek")
     table["credentials"][0].update(_gateway_replacement())
-    table["web"]["enabled"] = web
-    table["fetch"]["enabled"] = fetch
+    table["search"][0]["enabled"] = web
+    table["fetch"][0]["enabled"] = fetch
     await _exercise_template(paths, table, {_GATEWAY_KEY_ENV: _KEY}, web=web, fetch=fetch)
 
 
 async def test_template_restores_native_after_custom_gateway_key(paths: RuntimePaths) -> None:
     table = provider_template("deepseek")
-    table["web"]["enabled"] = table["fetch"]["enabled"] = True
+    table["search"][0]["enabled"] = table["fetch"][0]["enabled"] = True
     [member] = table["credentials"]
     member.update(_gateway_replacement())
     member["api_key_env"] = _ENV_NAME
@@ -1181,7 +1215,7 @@ async def test_cancelled_gateway_fetch_releases_the_member_and_url(
     ) as runtime:
         fetch = runtime.fetch_orchestrator.url_fetch
         async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-            interrupted = tasks.create_task(fetch(_TARGET))
+            interrupted = tasks.create_task(fetch(URLFetchRequest(_TARGET)))
             await entered.wait()
             interrupted.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1189,7 +1223,7 @@ async def test_cancelled_gateway_fetch_releases_the_member_and_url(
             assert cancelled.is_set()
             assert len(calls) == 1
             assert runtime.store.get(url) == URLRecord(url, status=URLStatus.NEED_FETCH)
-            assert await fetch(_TARGET) == _BODY
+            assert await fetch(URLFetchRequest(_TARGET)) == _BODY
 
         assert runtime.store.get(url) == URLRecord(
             url, raw_content=_BODY, content=_BODY, status=URLStatus.READY

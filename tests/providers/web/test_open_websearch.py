@@ -14,7 +14,6 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.providers.defaults import OpenWebSearchAdapter
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.native.open_websearch.fetch_web import OpenWebFetch
 from agent_search_gateway.providers.native.open_websearch.search import OpenWebSearch
@@ -526,15 +525,20 @@ async def test_fetch_maps_daemon_content() -> None:
 
 async def test_fetch_omits_search_options_when_engines_are_configured() -> None:
     http = RecordingJsonExecutor([_fixture("search_empty.json"), _fixture("fetch_success.json")])
-    adapter = OpenWebSearchAdapter(
+    web = OpenWebSearch(
+        name="open_websearch",
+        api_url="https://daemon.example.test/base/",
+        http_executor=http,
+    )
+    reader = OpenWebFetch(
         name="open_websearch",
         api_url="https://daemon.example.test/base/",
         http_executor=http,
     )
     options = _search_options(engines=["bing", "duckduckgo"], limit=50)
-    await adapter.search("query", effective_options=options)
+    await web.search("query", effective_options=options)
     target = normalize_url("https://example.com/page")
-    await adapter.fetch(target)
+    await reader.fetch(target)
     search, fetch = http.requests
     assert search.private_options is True and fetch.private_options is False
     assert fetch.url == "https://daemon.example.test/base/fetch-web"
@@ -549,17 +553,30 @@ async def test_private_parser_drops_even_known_reflected_codes(
 ) -> None:
     marker = "engine_error"
     http = RecordingJsonExecutor([{"status": "error", "error": {"code": marker}}])
-    adapter = OpenWebSearchAdapter(name="open_websearch", http_executor=http)
-    policies = {"search": adapter.search_policy, "fetch": adapter.fetch_policy}
-    provider = pooled_web(adapter, policies=policies) if pooled else adapter
+    web = OpenWebSearch(name="open_websearch", http_executor=http)
+    reader = OpenWebFetch(name="open_websearch", http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         if operation == "search":
-            await provider.search("query", effective_options=_search_options(engines=[marker]))
-        else:
-            options = prepare_options(adapter.fetch_policy, {}, {"future": marker})
-            await provider.fetch(
-                normalize_url("https://example.com/page"), effective_options=options
+            search = (
+                pooled_web(
+                    web, policies={"search": web.search_policy}, adapter_key=("search", "web")
+                )
+                if pooled
+                else web
             )
+            await search.search("query", effective_options=_search_options(engines=[marker]))
+        else:
+            options = prepare_options(reader.fetch_policy, {}, {"future": marker})
+            fetch = (
+                pooled_web(
+                    reader,
+                    policies={"fetch": reader.fetch_policy},
+                    adapter_key=("fetch_web", "fetch"),
+                )
+                if pooled
+                else reader
+            )
+            await fetch.fetch(normalize_url("https://example.com/page"), effective_options=options)
     assert http.requests[0].private_options
     assert caught.value.diagnostics["semantic_result"] == "error"
     assert "upstream_code" not in caught.value.diagnostics
@@ -709,7 +726,13 @@ async def test_connection_refusal_uses_shared_retry_budget(
         raise httpx.ConnectError("Synthetic connection refusal", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenWebSearchAdapter(
+        web = OpenWebSearch(
+            name="open_websearch",
+            http_executor=HttpExecutor(
+                client, RetryPolicy(max_attempts, 0, 0, 5), provider_name="open_websearch"
+            ),
+        )
+        reader = OpenWebFetch(
             name="open_websearch",
             http_executor=HttpExecutor(
                 client, RetryPolicy(max_attempts, 0, 0, 5), provider_name="open_websearch"
@@ -717,9 +740,9 @@ async def test_connection_refusal_uses_shared_retry_budget(
         )
         with pytest.raises(ExecutionFailure):
             if operation == "search":
-                await adapter.search("Synthetic query")
+                await web.search("Synthetic query")
             else:
-                await adapter.fetch(normalize_url("https://example.com/page"))
+                await reader.fetch(normalize_url("https://example.com/page"))
     assert len(calls) == max_attempts
     suffix = "/search" if operation == "search" else "/fetch-web"
     assert {request.url.path for request in calls} == {suffix}

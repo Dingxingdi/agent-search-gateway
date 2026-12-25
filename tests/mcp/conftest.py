@@ -24,24 +24,17 @@ def mcp_home() -> Iterator[Path]:
 
 @pytest.fixture(params=["stdio", "streamable-http"])
 def frontend(request: pytest.FixtureRequest, mcp_home: Path) -> Frontend:
-    return _frontend(request.param, mcp_home, instances=False)
+    transport = request.param
 
-
-@pytest.fixture(params=["stdio", "streamable-http"])
-def instance_frontend(request: pytest.FixtureRequest, mcp_home: Path) -> Frontend:
-    return _frontend(request.param, mcp_home, instances=True)
-
-
-def _frontend(transport: str, mcp_home: Path, *, instances: bool) -> Frontend:
     @asynccontextmanager
     async def connect(mode: ClientMode) -> AsyncIterator[Client]:
         if transport == "stdio":
-            with captured_stdio(mcp_home, mode=mode, instances=instances) as capture:
+            with captured_stdio(mcp_home, mode=mode) as capture:
                 async with capture.client as client:
                     yield client
             return
 
-        async with http_frontend(mcp_home, mode, instances=instances) as client:
+        async with http_frontend(mcp_home, mode) as client:
             yield client
 
     return connect

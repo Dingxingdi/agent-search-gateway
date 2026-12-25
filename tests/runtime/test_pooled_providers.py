@@ -4,16 +4,18 @@ import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
+from time import monotonic
 from unittest.mock import Mock, create_autospec
 
 import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import FetchLLMStage, ResolvedLLMInvocationPool, resolve_config
+from agent_search_gateway.config import resolve_config
 from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
     ChatMessage,
+    FetchLLMStage,
     KeywordSearchProvider,
     LLMClient,
     LLMInvocation,
@@ -22,8 +24,9 @@ from agent_search_gateway.contracts.execution import (
     PreparedLLMClient,
     ReservableLLMClient,
 )
-from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.instances import AdapterKey, InstanceKey
 from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
 from agent_search_gateway.contracts.results import (
     KeywordSearchHit,
     OAResolution,
@@ -45,44 +48,42 @@ from agent_search_gateway.credentials.rate_limit import (
 )
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.fetch.processing import ProcessingScheduler
 from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput, TruncatableMessage
 from agent_search_gateway.llm.prompts import focus_summary_messages
-from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import SearchEntry, SearchRequest
+from agent_search_gateway.llm.stages import LLMStages, llm_search_markdown
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.orchestrators.search_plan import prepare_calls
-from agent_search_gateway.providers.defaults import (
-    ApifyAdapter,
-    DeepSeekAdapter,
-    build_default_registry,
-)
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
 from agent_search_gateway.providers.llm.gemini_interactions import GeminiInteractionsClient
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
-from agent_search_gateway.providers.llm.options import (
-    prepare_llm_invocation,
-    prepare_search_llm_invocation,
-)
+from agent_search_gateway.providers.llm.options import prepare_llm_invocation
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+from agent_search_gateway.providers.native.apify.web_fetch import ApifyWebFetch
+from agent_search_gateway.providers.native.apify.web_search import ApifyWebSearch
+from agent_search_gateway.providers.native.deepseek.fetch import DeepSeekFetch
+from agent_search_gateway.providers.native.deepseek.search import DeepSeekSearch
 from agent_search_gateway.providers.native.langsearch.web_search import LangSearchAdapter
 from agent_search_gateway.providers.native.pooled import (
     PooledAcademicProvider,
     PooledOAResolver,
     PooledWebProvider,
 )
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.search.execution import SearchExecutor, WebBatch
+from agent_search_gateway.search.plan import LLMCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.scheduler.test_llm import execute_text
 from tests.support.controlled import ControlledProvider, ManualClock
-from tests.support.llm_stages import make_llm_stages
+from tests.support.instance_config import declare
+from tests.support.llm_stages import make_llm_stages, processing_pool
 from tests.support.logging import structured_test_logger
 
 
@@ -117,18 +118,25 @@ async def test_web_search_and_fetch_share_one_pool(limit: str) -> None:
         "web",
         [
             CredentialMember(
-                NativeAdapters(web=first), CapacityGate(1) if limit == "capacity" else None, rate
+                NativeAdapters({("search", "web"): first, ("fetch", "fetch"): first}),
+                CapacityGate(1) if limit == "capacity" else None,
+                rate,
             ),
-            CredentialMember(NativeAdapters(web=second)),
+            CredentialMember(
+                NativeAdapters({("search", "web"): second, ("fetch", "fetch"): second})
+            ),
         ],
         strategy="fill_first",
     )
-    provider = PooledWebProvider(pool)
+    search = PooledWebProvider(
+        pool, key=InstanceKey("web", "search"), adapter_key=("search", "web")
+    )
+    fetch = PooledWebProvider(pool, key=InstanceKey("web", "fetch"), adapter_key=("fetch", "fetch"))
     async with asyncio.timeout(2), asyncio.TaskGroup() as group:
-        group.create_task(provider.search("query"))
+        group.create_task(search.search("query"))
         await entered.wait()
         try:
-            result = await provider.fetch(normalize_url("https://example.test/"))
+            result = await fetch.fetch(normalize_url("https://example.test/"))
         finally:
             release.set()
     assert result.raw_content == "B"
@@ -146,10 +154,10 @@ async def test_shared_fetch_pool_rejects_another_instances_reservation(consume: 
 
     gate = CapacityGate(1)
     pool = CredentialPool[NativeAdapters](
-        "web", "web", [CredentialMember(NativeAdapters(web=Fetcher()), gate)]
+        "web", "web", [CredentialMember(NativeAdapters({("fetch", "fetch"): Fetcher()}), gate)]
     )
-    owner = PooledWebProvider(pool, key=InstanceKey("web", "owner"))
-    other = PooledWebProvider(pool, key=InstanceKey("web", "other"))
+    owner = PooledWebProvider(pool, key=InstanceKey("web", "owner"), adapter_key=("fetch", "fetch"))
+    other = PooledWebProvider(pool, key=InstanceKey("web", "other"), adapter_key=("fetch", "fetch"))
     url = normalize_url("https://example.test/")
     first = await owner.try_reserve_fetch()
     assert first is not None
@@ -186,11 +194,13 @@ async def test_web_fetch_consumes_first_reservation_and_budget() -> None:
         "web",
         "web",
         [
-            CredentialMember(NativeAdapters(web=Fetcher("A")), gate, rate),
-            CredentialMember(NativeAdapters(web=Fetcher("B"))),
+            CredentialMember(NativeAdapters({("fetch", "fetch"): Fetcher("A")}), gate, rate),
+            CredentialMember(NativeAdapters({("fetch", "fetch"): Fetcher("B")})),
         ],
     )
-    provider = PooledWebProvider(pool)
+    provider = PooledWebProvider(
+        pool, key=InstanceKey("web", "fetch"), adapter_key=("fetch", "fetch")
+    )
     await provider.wait_fetch_available(budget)
     first = await provider.try_reserve_fetch()
     assert first is not None and gate.in_use == 1
@@ -336,9 +346,13 @@ async def test_typed_facades_preserve_success_and_failure_contracts(
         provider = PooledLLMClient(llm_pool, prepare)
         assert isinstance(provider, LLMClient)
     else:
-        adapters = [
-            NativeAdapters(**{"resolve" if kind == "oa" else kind: member}) for member in physical
-        ]
+        keys: dict[str, AdapterKey] = {
+            "web": ("search", "web"),
+            "academic": ("papers", "academic"),
+            "oa": ("doi", "resolve"),
+        }
+        adapter_key = keys[kind]
+        adapters = [NativeAdapters({adapter_key: member}) for member in physical]
         pool = CredentialPool(
             kind, "logical", [CredentialMember(member) for member in adapters], error_code=code
         )
@@ -346,7 +360,7 @@ async def test_typed_facades_preserve_success_and_failure_contracts(
             "web": PooledWebProvider,
             "academic": PooledAcademicProvider,
             "oa": PooledOAResolver,
-        }[kind](pool)
+        }[kind](pool, key=InstanceKey("logical", adapter_key[0]), adapter_key=adapter_key)
     assert provider.name == "logical"
     if outcome == "failure":
         with pytest.raises(ExecutionFailure) as caught:
@@ -433,11 +447,13 @@ async def test_apify_pool_fallback(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         members: list[CredentialMember[NativeAdapters]] = []
+        key: AdapterKey = ("web_search", "web") if stage == "search" else ("web_fetch", "fetch")
         for host in hosts:
             executor = HttpExecutor(
                 http, RetryPolicy(2, 0, 0, 1), provider_name="apify", rate_gate=rates[host]
             )
-            adapter = ApifyAdapter(
+            adapter_type = ApifyWebSearch if stage == "search" else ApifyWebFetch
+            adapter = adapter_type(
                 name="apify",
                 search_api_url=f"https://{host}/search",
                 fetch_api_url=f"https://{host}/fetch",
@@ -445,10 +461,10 @@ async def test_apify_pool_fallback(
                 http_executor=executor,
             )
             members.append(
-                CredentialMember(NativeAdapters(web=adapter), capacities[host], rates[host])
+                CredentialMember(NativeAdapters({key: adapter}), capacities[host], rates[host])
             )
         pool = CredentialPool("web", "apify", members, strategy="fill_first")
-        provider = PooledWebProvider(pool)
+        provider = PooledWebProvider(pool, key=InstanceKey("apify", key[0]), adapter_key=key)
         if stage == "search":
             assert await provider.search("query") == expected_hits
         else:
@@ -474,20 +490,36 @@ def _deepseek_pool(
     http: httpx.AsyncClient,
     capacities: Mapping[str, CapacityGate],
     rates: Mapping[str, RateGate],
-) -> PooledWebProvider:
+) -> tuple[PooledWebProvider, PooledWebProvider]:
     members: list[CredentialMember[NativeAdapters]] = []
     for host in capacities:
         executor = HttpExecutor(
             http, RetryPolicy(2, 0, 0, 1), provider_name="deepseek", rate_gate=rates[host]
         )
-        adapter = DeepSeekAdapter(
+        secret = SecretValue(f"fixture-{host}")
+        search = DeepSeekSearch(
             name="deepseek",
             api_url=f"https://{host}",
-            secret=SecretValue(f"fixture-{host}"),
+            secret=secret,
             http_executor=executor,
         )
-        members.append(CredentialMember(NativeAdapters(web=adapter), capacities[host], rates[host]))
-    return PooledWebProvider(CredentialPool("web", "deepseek", members, strategy="fill_first"))
+        fetch = DeepSeekFetch(
+            name="deepseek",
+            api_url=f"https://{host}",
+            secret=secret,
+            http_executor=executor,
+        )
+        adapters = NativeAdapters({("search", "web"): search, ("fetch", "fetch"): fetch})
+        members.append(CredentialMember(adapters, capacities[host], rates[host]))
+    pool = CredentialPool("web", "deepseek", members, strategy="fill_first")
+    return (
+        PooledWebProvider(
+            pool, key=InstanceKey("deepseek", "search"), adapter_key=("search", "web")
+        ),
+        PooledWebProvider(
+            pool, key=InstanceKey("deepseek", "fetch"), adapter_key=("fetch", "fetch")
+        ),
+    )
 
 
 @pytest.mark.parametrize(
@@ -547,7 +579,7 @@ async def test_deepseek_pool_preserves_successful_empty_and_partial_search(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        provider = _deepseek_pool(http, capacities, rates)
+        provider, _ = _deepseek_pool(http, capacities, rates)
         assert await provider.search("fixture query") == expected_hits
     assert sends == ["a.test"]
     for host in hosts:
@@ -661,9 +693,9 @@ async def test_deepseek_pool_falls_back_after_terminal_failure(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        provider = _deepseek_pool(http, capacities, rates)
+        search, fetch = _deepseek_pool(http, capacities, rates)
         if stage == "search":
-            assert await provider.search("fixture query") == [
+            assert await search.search("fixture query") == [
                 KeywordSearchHit(
                     "https://backup-result.test/page",
                     title="Backup",
@@ -672,10 +704,10 @@ async def test_deepseek_pool_falls_back_after_terminal_failure(
                 )
             ]
         else:
-            first = await provider.try_reserve_fetch()
+            first = await fetch.try_reserve_fetch()
             assert first is not None
             assert capacities["a.test"].in_use == 1
-            result = await provider.fetch_reserved(
+            result = await fetch.fetch_reserved(
                 normalize_url(_DEEPSEEK_PAGE), first, SelectionBudget(1)
             )
             assert result == URLFetchCandidate(
@@ -712,16 +744,16 @@ async def test_deepseek_search_fetch_and_retry_share_physical_permits() -> None:
         return httpx.Response(200, json={"content": "# Fetched body"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        provider = _deepseek_pool(http, {"a.test": capacity}, {"a.test": rate})
-        assert await provider.search("fixture query") == [
+        search, fetch = _deepseek_pool(http, {"a.test": capacity}, {"a.test": rate})
+        assert await search.search("fixture query") == [
             KeywordSearchHit(_DEEPSEEK_PAGE, snippet="Accepted summary")
         ]
         assert capacity.in_use == 0
         assert rate.next_available_in_seconds() == 0
-        first = await provider.try_reserve_fetch()
+        first = await fetch.try_reserve_fetch()
         assert first is not None
         assert capacity.in_use == 1
-        result = await provider.fetch_reserved(
+        result = await fetch.fetch_reserved(
             normalize_url(_DEEPSEEK_PAGE), first, SelectionBudget(1)
         )
         assert result == URLFetchCandidate(raw_content="# Fetched body", content="# Fetched body")
@@ -736,7 +768,7 @@ async def test_deepseek_search_fetch_and_retry_share_physical_permits() -> None:
         assert rate.next_available_in_seconds() == 0
         await rate.permit(timeout_seconds=0)
         assert rate.next_available_in_seconds() == 60
-        assert await provider.try_reserve_fetch() is None
+        assert await fetch.try_reserve_fetch() is None
         assert capacity.in_use == 0
 
 
@@ -792,18 +824,23 @@ async def test_langsearch_pool_falls_back_only_after_member_failure(
         members: list[CredentialMember[NativeAdapters]] = [
             CredentialMember(
                 NativeAdapters(
-                    web=LangSearchAdapter(
-                        name="langsearch",
-                        api_url=f"https://{host}",
-                        secret=SecretValue("fixture"),
-                        http_executor=HttpExecutor(http, retry, provider_name="langsearch"),
-                    )
+                    {
+                        ("web_search", "web"): LangSearchAdapter(
+                            name="langsearch",
+                            api_url=f"https://{host}",
+                            secret=SecretValue("fixture"),
+                            http_executor=HttpExecutor(http, retry, provider_name="langsearch"),
+                        )
+                    }
                 )
             )
             for host in ("a.test", "b.test")
         ]
         pool = CredentialPool[NativeAdapters]("web", "langsearch", members, strategy="fill_first")
-        assert await PooledWebProvider(pool).search("fixture query") == expected_hits
+        provider = PooledWebProvider(
+            pool, key=InstanceKey("langsearch", "web_search"), adapter_key=("web_search", "web")
+        )
+        assert await provider.search("fixture query") == expected_hits
     assert hosts == expected_hosts
 
 
@@ -822,7 +859,7 @@ async def test_valyu_member_fallback_and_physical_retry(
     case: str, expected_hosts: list[str], count: int
 ) -> None:
     from agent_search_gateway.credentials.rate_limit import ResolvedRateWindow
-    from agent_search_gateway.providers.defaults import ValyuAdapter
+    from agent_search_gateway.providers.native.valyu.search import ValyuSearch
 
     async def unexpected_rate_wait(delay: float) -> None:
         pytest.fail(f"unexpected rate-gate wait of {delay} seconds")
@@ -852,15 +889,20 @@ async def test_valyu_member_fallback_and_physical_retry(
             executor = HttpExecutor(
                 client, RetryPolicy(2, 0.01, 0.02, 1.0), provider_name="valyu", rate_gate=gate
             )
-            adapter = ValyuAdapter(
+            adapter = ValyuSearch(
                 name="valyu",
                 api_url=f"https://{host}",
                 secret=SecretValue("fixture"),
                 http_executor=executor,
             )
-            members.append(CredentialMember(NativeAdapters(web=adapter), rate=gate))
+            members.append(
+                CredentialMember(NativeAdapters({("search", "web"): adapter}), rate=gate)
+            )
         pool = CredentialPool("web", "valyu", members, strategy="fill_first")
-        hits = await PooledWebProvider(pool).search("topic")
+        provider = PooledWebProvider(
+            pool, key=InstanceKey("valyu", "search"), adapter_key=("search", "web")
+        )
+        hits = await provider.search("topic")
         assert hits == [KeywordSearchHit(valid["url"], title="Article")] * count
         assert hosts == expected_hosts
         if case == "retry":
@@ -928,7 +970,9 @@ class _HeldCompletion:
         return _completion(model)
 
 
-async def _fetch_text(router: FetchLLMScheduler, stage: FetchLLMStage = "content_clean") -> str:
+async def _fetch_text(
+    router: ProcessingScheduler[InstanceKey], stage: FetchLLMStage = "content_clean"
+) -> str:
     return await router.run_stage(stage, (), execute_text, str.strip, input_chars=0)
 
 
@@ -938,12 +982,12 @@ async def test_fetch_pool_skips_alias_occupied_by_search_using_real_gate() -> No
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.respond)) as http:
         primary = _alias_client(http, "A", capacity=gate, rate=rate_a)
-        router = FetchLLMScheduler(
-            {"A": primary, "B": _alias_client(http, "B", rate=rate_b)},
+        clients = {"A": primary, "B": _alias_client(http, "B", rate=rate_b)}
+        router = ProcessingScheduler(
             stage_pools={
-                "content_clean": ResolvedLLMInvocationPool((LLMInvocation("A", "clean"),))
+                "content_clean": processing_pool(clients, ("clean", LLMInvocation("A", "clean")))
             },
-            public_pool=ResolvedLLMInvocationPool((LLMInvocation("B", "backup"),)),
+            public_pool=processing_pool(clients, ("backup", LLMInvocation("B", "backup"))),
             request_timeout_seconds=1,
         )
         async with asyncio.timeout(2), asyncio.TaskGroup() as group:
@@ -973,11 +1017,13 @@ async def test_fetch_holds_shared_alias_while_search_keeps_its_own_selection() -
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.respond)) as http:
         primary = _alias_client(http, "A", capacity=gate, timeout=0)
-        router = FetchLLMScheduler(
-            {"A": primary, "B": _alias_client(http, "B")},
+        clients = {"A": primary, "B": _alias_client(http, "B")}
+        router = ProcessingScheduler(
             stage_pools={},
-            public_pool=ResolvedLLMInvocationPool(
-                (LLMInvocation("A", "stage-a"), LLMInvocation("B", "stage-b"))
+            public_pool=processing_pool(
+                clients,
+                ("stage-a", LLMInvocation("A", "stage-a")),
+                ("stage-b", LLMInvocation("B", "stage-b")),
             ),
             request_timeout_seconds=1,
         )
@@ -1010,13 +1056,18 @@ async def test_models_across_stage_and_public_use_same_alias_capacity(limited: b
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.respond)) as http:
         primary = _alias_client(http, "A", capacity=CapacityGate(1) if limited else None)
-        router = FetchLLMScheduler(
-            {"A": primary, "B": _alias_client(http, "B")},
+        clients = {"A": primary, "B": _alias_client(http, "B")}
+        router = ProcessingScheduler(
             stage_pools={
-                "content_clean": ResolvedLLMInvocationPool((LLMInvocation("A", "stage-model"),))
+                "content_clean": processing_pool(
+                    clients, ("stage-model", LLMInvocation("A", "stage-model"))
+                )
             },
-            public_pool=ResolvedLLMInvocationPool(
-                (LLMInvocation("A", "public-model"), LLMInvocation("B", "backup")), "fill_first"
+            public_pool=processing_pool(
+                clients,
+                ("public", LLMInvocation("A", "public-model")),
+                ("backup", LLMInvocation("B", "backup")),
+                strategy="fill_first",
             ),
             request_timeout_seconds=1,
         )
@@ -1056,13 +1107,13 @@ async def test_fallback_prepares_original_focus_messages_for_each_invocation(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        router = FetchLLMScheduler(
-            {
-                "A": _alias_client(http, "A", request_body_bytes=512),
-                "B": _alias_client(http, "B", request_body_bytes=backup_cap),
-            },
-            public_pool=ResolvedLLMInvocationPool((backup,)),
-            stage_pools={"focus_summary": ResolvedLLMInvocationPool((primary,))},
+        clients = {
+            "A": _alias_client(http, "A", request_body_bytes=512),
+            "B": _alias_client(http, "B", request_body_bytes=backup_cap),
+        }
+        router = ProcessingScheduler(
+            public_pool=processing_pool(clients, ("backup", backup)),
+            stage_pools={"focus_summary": processing_pool(clients, ("primary", primary))},
             request_timeout_seconds=1,
         )
         assert (
@@ -1122,10 +1173,10 @@ async def test_native_fetch_preflight_releases_lease_without_permit_or_fallback(
         )
         client = PooledLLMClient(primary, adapter.prepare_request)
         logger, stream = structured_test_logger("tests.native-preflight")
-        router = FetchLLMScheduler(
-            {"A": client, "B": _alias_client(http, "B", capacity=backup_gate)},
-            stage_pools={"content_clean": ResolvedLLMInvocationPool((invalid,))},
-            public_pool=ResolvedLLMInvocationPool((LLMInvocation("B", "backup"),)),
+        clients = {"A": client, "B": _alias_client(http, "B", capacity=backup_gate)}
+        router = ProcessingScheduler(
+            stage_pools={"content_clean": processing_pool(clients, ("invalid", invalid))},
+            public_pool=processing_pool(clients, ("backup", LLMInvocation("B", "backup"))),
             request_timeout_seconds=1,
             logger=logger,
         )
@@ -1155,9 +1206,11 @@ async def test_unsent_fetch_does_not_spend_a_real_permit() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_send)) as http:
         client = _alias_client(http, "A", capacity=gate, rate=rate)
-        router = FetchLLMScheduler(
-            {"A": client},
-            public_pool=ResolvedLLMInvocationPool((LLMInvocation("A", "oversize" * 100),)),
+        clients = {"A": client}
+        router = ProcessingScheduler(
+            public_pool=processing_pool(
+                clients, ("oversize", LLMInvocation("A", "oversize" * 100))
+            ),
             stage_pools={},
             request_timeout_seconds=0,
         )
@@ -1176,14 +1229,14 @@ async def test_cancelling_fetch_after_send_releases_capacity_and_preserves_rate_
     upstream = _HeldCompletion("clean")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream.respond)) as http:
-        router = FetchLLMScheduler(
-            {
-                "A": _alias_client(http, "A", capacity=gate, rate=rate),
-                "B": _alias_client(http, "B"),
-            },
-            public_pool=ResolvedLLMInvocationPool((LLMInvocation("B", "backup"),)),
+        clients = {
+            "A": _alias_client(http, "A", capacity=gate, rate=rate),
+            "B": _alias_client(http, "B"),
+        }
+        router = ProcessingScheduler(
+            public_pool=processing_pool(clients, ("backup", LLMInvocation("B", "backup"))),
             stage_pools={
-                "content_clean": ResolvedLLMInvocationPool((LLMInvocation("A", "clean"),))
+                "content_clean": processing_pool(clients, ("clean", LLMInvocation("A", "clean")))
             },
             request_timeout_seconds=1,
         )
@@ -1204,7 +1257,7 @@ def _decision_router(
     http: httpx.AsyncClient,
     gates: Mapping[str, CapacityGate],
     rates: Mapping[str, RateGate] | None = None,
-) -> FetchLLMScheduler:
+) -> ProcessingScheduler[InstanceKey]:
     clients = {}
     rates = rates or {}
     for alias, hosts in (("A", ("a1", "a2")), ("B", ("b1",))):
@@ -1222,10 +1275,9 @@ def _decision_router(
             strategy="fill_first",
         )
         clients[alias] = PooledLLMClient(pool, physical[0].prepare_request)
-    stage_pool = ResolvedLLMInvocationPool((LLMInvocation("A", "primary"),))
-    return FetchLLMScheduler(
-        clients,
-        public_pool=ResolvedLLMInvocationPool((LLMInvocation("B", "backup"),)),
+    stage_pool = processing_pool(clients, ("primary", LLMInvocation("A", "primary")))
+    return ProcessingScheduler(
+        public_pool=processing_pool(clients, ("backup", LLMInvocation("B", "backup"))),
         stage_pools={"judge": stage_pool, "safety": stage_pool},
         request_timeout_seconds=1,
     )
@@ -1570,8 +1622,16 @@ async def test_private_llm_byte_budget_and_retry_body(
 async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def invocation(model: str) -> dict[str, object]:
-        return {"provider": "main", "model": model, "extra_body": {"vendor": {"default": model}}}
+    processing = ("judge", "content_clean", "safety", "focus_summary")
+
+    def instance(model: str) -> dict[str, object]:
+        return {
+            "name": model,
+            "interface": "web" if model == "search" else "processing",
+            "enabled": True,
+            "model": model,
+            "extra_body": {"vendor": {"default": model}},
+        }
 
     raw = {
         "providers": {
@@ -1579,28 +1639,31 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
                 "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
-                "web": {
-                    "enabled": True,
-                    "model": "search",
-                    "extra_body": {"vendor": {"default": "search"}},
-                },
+                "instances": [instance(name) for name in ("search", *processing)],
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "FIXTURE"}],
             },
             "last": {
                 "type": "llm",
                 "protocol": "anthropic",
                 "api_endpoint": "messages",
-                "web": {"enabled": True, "model": "alt", "extra_body": {"max_tokens": 64}},
+                "instances": [
+                    {
+                        "enabled": True,
+                        "name": "other",
+                        "interface": "web",
+                        "model": "alt",
+                        "extra_body": {"max_tokens": 64},
+                    }
+                ],
                 "credentials": [{"api_url": "https://last.test", "api_key_env": "FIXTURE"}],
             },
         },
         "fetch_llm": {
-            stage: {"providers": [invocation(stage)]}
-            for stage in ("judge", "content_clean", "safety", "focus_summary")
+            stage: {"providers": [{"provider": "main", "instance": stage}]} for stage in processing
         },
         "retry": {"max_attempts": 1},
     }
-    config = resolve_config(raw, build_default_registry(), {"FIXTURE": "test"})
+    config = resolve_config(raw, builtin_definitions(), {"FIXTURE": "test"})
     entered = {name: asyncio.Event() for name in ("first", "second")}
     release = {name: asyncio.Event() for name in ("first", "second")}
     calls: list[tuple[str, object]] = []
@@ -1623,7 +1686,7 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     search = runtime.search_orchestrator.search
-    stages = runtime.search_orchestrator._stages
+    stages = runtime.fetch_orchestrator._stages
     try:
         with (
             caplog.at_level(logging.DEBUG, logger="agent_search_gateway.credentials.pool"),
@@ -1633,8 +1696,10 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
                 SearchRequest(
                     question="prompt",
                     providers={
-                        "main": (SearchEntry(extra_body={"temperature": 0.5}, interface="web"),),
-                        "last": (SearchEntry(extra_body={"system": "forbidden"}, interface="web"),),
+                        "main": (SearchEntry(extra_body={"temperature": 0.5}, instance="search"),),
+                        "last": (
+                            SearchEntry(extra_body={"system": "forbidden"}, instance="other"),
+                        ),
                     },
                 ),
                 request_id="00000000",
@@ -1655,9 +1720,8 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
                             providers={
                                 "main": (
                                     SearchEntry(
-                                        model="search",
+                                        instance="search",
                                         extra_body={"vendor": {"name": name}},
-                                        interface="web",
                                     ),
                                 ),
                             },
@@ -1678,7 +1742,7 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
                 for event in release.values():
                     event.set()
         await search(
-            SearchRequest(question="plain", providers={"main": (SearchEntry(interface="web"),)}),
+            SearchRequest(question="plain", providers={"main": (SearchEntry(instance="search"),)}),
             request_id="33333333",
         )
     finally:
@@ -1730,7 +1794,16 @@ async def test_all_llm_stages_share_alias_pool_and_keep_model_selection() -> Non
             focus_summary=invocation("focus"),
         )
         async with asyncio.timeout(2), asyncio.TaskGroup() as group:
-            search = group.create_task(stages.llm_search_markdown(invocation("search"), "query"))
+            search = group.create_task(
+                llm_search_markdown(
+                    provider,
+                    invocation("search"),
+                    "query",
+                    "web",
+                    logger=logging.getLogger(__name__),
+                    monotonic=monotonic,
+                )
+            )
             await search_started.wait()
             try:
                 assert (await stages.judge("candidate")).ok
@@ -1749,11 +1822,41 @@ async def test_all_llm_stages_share_alias_pool_and_keep_model_selection() -> Non
     ]
 
 
+def _search_view(
+    clients: Mapping[str, PooledLLMClient],
+    models: Mapping[str, Mapping[str, str]],
+    *,
+    endpoint: str = "chat_completions",
+    defaults: dict[str, object] | None = None,
+) -> dict[InstanceKey, BoundInstance]:
+    providers = {
+        name: {
+            "type": "llm",
+            "protocol": "openai",
+            "api_endpoint": endpoint,
+            "instances": [
+                {
+                    "name": instance,
+                    "interface": "web",
+                    "model": model,
+                    "enabled": True,
+                    "extra_body": defaults or {},
+                }
+                for instance, model in entries.items()
+            ],
+        }
+        for name, entries in models.items()
+    }
+    return {
+        item.key: BoundInstance(item, clients[provider.name], "openai", endpoint)
+        for provider in declare({"providers": providers})
+        for item in provider.instances
+    }
+
+
 async def test_search_model_and_messages_isolated_across_member_fallback() -> None:
-    default = LLMInvocation("main", "configured", {"vendor": {"keep": [1], "replace": [2]}})
-    entry = SearchEntry("new", {"vendor": {"replace": [3], "nullable": None}})
-    call = prepare_search_llm_invocation(default, "openai", "responses", entry)
-    sibling = prepare_search_llm_invocation(default, "openai", "responses", SearchEntry())
+    defaults: dict[str, object] = {"vendor": {"keep": [1], "replace": [2]}}
+    entry = SearchEntry("alternate", {"vendor": {"replace": [3], "nullable": None}})
     messages = [{"role": "user", "content": "original"}]
     prepared = PreparedInput(b"{}", 2, False)
     prepare = Mock(return_value=prepared)
@@ -1779,18 +1882,33 @@ async def test_search_model_and_messages_isolated_across_member_fallback() -> No
     pool = CredentialPool[PreparedLLMClient](
         "llm", "main", [CredentialMember(member) for member in members]
     )
-    assert await PooledLLMClient(pool, prepare).complete_text(call, messages) == "success"
+    client = PooledLLMClient(pool, prepare)
+    view = _search_view(
+        {"main": client},
+        {"main": {"alternate": "new", "original": "configured"}},
+        endpoint="responses",
+        defaults=defaults,
+    )
+    request = SearchRequest(question="q", providers={"main": (entry, SearchEntry("original"))})
+    first, second = prepare_plan(request, view).require_calls()
+    assert isinstance(first, LLMCall) and isinstance(second, LLMCall)
+    assert first.key == InstanceKey("main", "alternate")
+    assert second.key == InstanceKey("main", "original")
+    call, sibling = first.invocation, second.invocation
+    assert await first.client.complete_text(call, messages) == "success"
     prepare.assert_called_once_with(call, messages)
     assert len(seen) == 2
     for invocation, turn in [*seen, (call, messages)]:
         assert (
-            invocation.model == "new" and invocation.model_supplied and invocation.options_supplied
+            invocation.model == "new" and invocation.search_prepared and invocation.options_supplied
         )
         assert invocation.extra_body == {"vendor": {"keep": [1], "replace": [3], "nullable": None}}
         assert turn == [{"role": "user", "content": "original"}]
     assert entry.extra_body == {"vendor": {"replace": [3], "nullable": None}}
-    assert default.model == sibling.model == "configured"
-    assert default.extra_body == sibling.extra_body == {"vendor": {"keep": [1], "replace": [2]}}
+    assert sibling.model == "configured"
+    assert call.private and sibling.private
+    assert not sibling.options_supplied
+    assert defaults == sibling.extra_body == {"vendor": {"keep": [1], "replace": [2]}}
 
 
 @pytest.mark.parametrize("slots", [1, 2])
@@ -1812,27 +1930,27 @@ async def test_collector_shares_alias_capacity_without_blocking_other_aliases(
             "A": _alias_client(http, "A", capacity=gate, request_body_bytes=65536),
             "B": _alias_client(http, "B", request_body_bytes=65536),
         }
-        collector = SearchOrchestrator(
-            keyword_providers=(),
-            llm_invocations=(),
-            stages=LLMStages(clients, fetch_scheduler=Mock(spec=FetchLLMScheduler)),
+        view = _search_view(
+            clients, {"A": {"first": "first", "second": "second"}, "B": {"other": "other"}}
+        )
+        collector = SearchExecutor(
+            search_view=view,
             store=URLStore(),
             result_writer=Mock(spec=ResultWriter),
         )
-        calls = prepare_calls(
+        calls = prepare_plan(
             SearchRequest(
                 question="q",
                 providers={
                     "A": (
-                        SearchEntry("first", interface="web"),
-                        SearchEntry("second", interface="web"),
+                        SearchEntry("first"),
+                        SearchEntry("second"),
                     ),
-                    "B": (SearchEntry("other", interface="web"),),
+                    "B": (SearchEntry("other"),),
                 },
             ),
-            llm_invocations=(LLMInvocation("A", "default"), LLMInvocation("B", "default")),
-            llm_protocols=dict.fromkeys(clients, ("openai", "chat_completions")),
-        )
+            view,
+        ).require_calls()
         async with asyncio.timeout(3), asyncio.TaskGroup() as group:
             owner = group.create_task(collector._collect_calls(calls))
             await first.entered.wait()
@@ -1847,10 +1965,16 @@ async def test_collector_shares_alias_capacity_without_blocking_other_aliases(
             first.release.set()
     assert gate.max_observed_in_use == slots and gate.in_use == 0
     assert [hold.calls for hold in holds.values()] == [1, 1, 1]
-    assert [(batch.key.provider, batch.ordinal, batch.hits[0].url) for batch in owner.result()] == [
-        ("A", 0, "https://first.test/"),
-        ("A", 1, "https://second.test/"),
-        ("B", 0, "https://other.test/"),
+    batches = owner.result()
+    assert all(isinstance(batch, WebBatch) for batch in batches)
+    assert [
+        (batch.key, batch.ordinal, batch.hits[0].url)
+        for batch in batches
+        if isinstance(batch, WebBatch)
+    ] == [
+        (InstanceKey("A", "first"), 0, "https://first.test/"),
+        (InstanceKey("A", "second"), 1, "https://second.test/"),
+        (InstanceKey("B", "other"), 0, "https://other.test/"),
     ]
 
 
@@ -1880,26 +2004,24 @@ async def test_collector_cancel_during_stream_drains_waiter_and_preserves_spend(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         client = _alias_client(http, "A", capacity=gate, rate=rate, request_body_bytes=65536)
-        collector = SearchOrchestrator(
-            keyword_providers=(),
-            llm_invocations=(),
-            stages=LLMStages({"A": client}, fetch_scheduler=Mock(spec=FetchLLMScheduler)),
+        view = _search_view({"A": client}, {"A": {"first": "first", "second": "second"}})
+        collector = SearchExecutor(
+            search_view=view,
             store=URLStore(),
             result_writer=Mock(spec=ResultWriter),
         )
-        calls = prepare_calls(
+        calls = prepare_plan(
             SearchRequest(
                 question="q",
                 providers={
                     "A": (
-                        SearchEntry("first", interface="web"),
-                        SearchEntry("second", interface="web"),
+                        SearchEntry("first"),
+                        SearchEntry("second"),
                     )
                 },
             ),
-            llm_invocations=(LLMInvocation("A", "default"),),
-            llm_protocols={"A": ("openai", "chat_completions")},
-        )
+            view,
+        ).require_calls()
         async with asyncio.timeout(3), asyncio.TaskGroup() as group:
             owner = group.create_task(collector._collect_calls(calls))
             await streaming.entered.wait()
@@ -1912,6 +2034,7 @@ async def test_collector_cancel_during_stream_drains_waiter_and_preserves_spend(
             assert rate.next_available_in_seconds() == 60
             await clock.advance_to(60)
             (batch,) = await collector._collect_calls(calls[1:])
+            assert isinstance(batch, WebBatch) and batch.key == InstanceKey("A", "second")
             assert batch.ordinal == 1 and batch.hits[0].url == "https://ok.test/"
             assert sent == ["first", "second"] and gate.in_use == 0
             assert rate.next_available_in_seconds() == 60

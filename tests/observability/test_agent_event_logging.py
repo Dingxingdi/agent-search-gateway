@@ -13,8 +13,8 @@ import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage
+from agent_search_gateway.contracts.requests import SearchRequest
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import SearchRequest
 from agent_search_gateway.observability import SecretValue, configure_debug_logging
 from agent_search_gateway.providers.agent import antigravity_cli as adapter
 from tests.support.agent_cli import write_fake_cli

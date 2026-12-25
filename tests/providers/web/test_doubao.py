@@ -13,7 +13,6 @@ from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.defaults import DoubaoAdapter
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
 from agent_search_gateway.providers.native.doubao.fetch import DoubaoFetch
 from agent_search_gateway.providers.native.doubao.web_search import DoubaoWebSearch
@@ -35,12 +34,13 @@ async def test_falsey_metadata_errors_override_valid_results(stage: str, error: 
     assert isinstance(payload, dict)
     payload["ResponseMetadata"] = {"Error": error}
     http = RecordingJsonExecutor([payload])
-    adapter = DoubaoAdapter(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    web = DoubaoWebSearch(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
+    reader = DoubaoFetch(name="doubao", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         if stage == "search":
-            await adapter.search("synthetic query")
+            await web.search("synthetic query")
         else:
-            await adapter.fetch(normalize_url("https://example.com/article"))
+            await reader.fetch(normalize_url("https://example.com/article"))
     assert caught.value.diagnostics["category"] == "provider_response"
     assert caught.value.diagnostics["semantic_result"] == "error"
 
@@ -64,14 +64,17 @@ async def test_falsey_metadata_errors_are_terminal_with_safe_diagnostics(
         executor = HttpExecutor(
             client, RetryPolicy(3, 0, 0, 5), provider_name="doubao", logger=logger
         )
-        adapter = DoubaoAdapter(
+        web = DoubaoWebSearch(
+            name="doubao", secret=SecretValue("PRIVATE_KEY"), http_executor=executor
+        )
+        reader = DoubaoFetch(
             name="doubao", secret=SecretValue("PRIVATE_KEY"), http_executor=executor
         )
         with pytest.raises(ProviderResponseFailure) as caught:
             if stage == "search":
-                await adapter.search("PRIVATE_QUERY")
+                await web.search("PRIVATE_QUERY")
             else:
-                await adapter.fetch(normalize_url("https://example.com/PRIVATE_URL"))
+                await reader.fetch(normalize_url("https://example.com/PRIVATE_URL"))
     assert len(requests) == 1
     assert caught.value.retryable is False
     diagnostics = [
@@ -102,13 +105,16 @@ async def test_absent_or_null_metadata_error_preserves_success(
         executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name="doubao", logger=logger
         )
-        adapter = DoubaoAdapter(
+        web = DoubaoWebSearch(
+            name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
+        )
+        reader = DoubaoFetch(
             name="doubao", secret=SecretValue("synthetic-key"), http_executor=executor
         )
         if stage == "search":
-            assert len(await adapter.search("synthetic query")) == 2
+            assert len(await web.search("synthetic query")) == 2
         else:
-            candidate = await adapter.fetch(normalize_url("https://example.com/article"))
+            candidate = await reader.fetch(normalize_url("https://example.com/article"))
             assert candidate.raw_content.strip()
             assert candidate.content == candidate.raw_content
     diagnostics = [

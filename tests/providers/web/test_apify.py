@@ -13,25 +13,36 @@ from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCan
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.defaults import ApifyAdapter
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.apify.web_fetch import ApifyWebFetch
+from agent_search_gateway.providers.native.apify.web_search import ApifyWebSearch
 from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger
+from tests.support.web_diagnostics import WebEndpoints
 
 _SEARCH_URL = "https://search.test/custom/path/?variant=native"
 _FETCH_URL = "https://fetch.test/custom/path/"
 _SEARCH_FIXTURE = Path(__file__).parents[2] / "fixtures/providers/apify/search.json"
 
 
-def _adapter(executor: JsonRequester) -> ApifyAdapter:
-    return ApifyAdapter(
-        name="apify",
-        search_api_url=_SEARCH_URL,
-        fetch_api_url=_FETCH_URL,
-        secret=SecretValue("member-token"),
-        http_executor=executor,
+def _adapter(executor: JsonRequester) -> WebEndpoints[ApifyWebSearch, ApifyWebFetch]:
+    return WebEndpoints(
+        ApifyWebSearch(
+            name="apify",
+            search_api_url=_SEARCH_URL,
+            fetch_api_url=_FETCH_URL,
+            secret=SecretValue("member-token"),
+            http_executor=executor,
+        ),
+        ApifyWebFetch(
+            name="apify",
+            search_api_url=_SEARCH_URL,
+            fetch_api_url=_FETCH_URL,
+            secret=SecretValue("member-token"),
+            http_executor=executor,
+        ),
     )
 
 
@@ -85,7 +96,7 @@ async def test_registered_web_endpoints_use_separate_actor_addresses() -> None:
 async def test_search_posts_query_only() -> None:
     executor = RecordingJsonExecutor([{"results": []}])
     query = "  雪，天气?! café  "
-    await _adapter(executor).search(query)
+    await _adapter(executor).web.search(query)
 
     [request] = executor.requests
     assert (request.method, request.url, request.stage) == ("POST", _SEARCH_URL, "search")
@@ -96,7 +107,7 @@ async def test_search_posts_query_only() -> None:
 
 async def test_search_maps_only_ordered_metadata() -> None:
     payload = json.loads(_SEARCH_FIXTURE.read_text(encoding="utf-8"))
-    hits = await _adapter(RecordingJsonExecutor([payload])).search("query")
+    hits = await _adapter(RecordingJsonExecutor([payload])).web.search("query")
     assert hits == [
         KeywordSearchHit("https://first.test/", "First", "First snippet"),
         KeywordSearchHit("https://second.test/", "Second", "Second snippet"),
@@ -110,7 +121,7 @@ async def test_search_maps_only_ordered_metadata() -> None:
 async def test_search_optional_metadata(metadata: dict[str, object]) -> None:
     url = "https://result.test/"
     executor = RecordingJsonExecutor([{"results": [{"url": url, **metadata}]}])
-    assert await _adapter(executor).search("q") == [KeywordSearchHit(url, "", "")]
+    assert await _adapter(executor).web.search("q") == [KeywordSearchHit(url, "", "")]
 
 
 @pytest.mark.parametrize(
@@ -146,7 +157,7 @@ async def test_search_candidate_counts(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     executor = RecordingJsonExecutor([{"results": items}])
-    assert await _adapter(executor).search("q") == hits
+    assert await _adapter(executor).web.search("q") == hits
     assert len(executor.requests) == 1
     summaries = [
         vars(record)["gateway_fields"]
@@ -185,7 +196,7 @@ async def test_fetch_matches_original_url(
     payload = json.loads(_SEARCH_FIXTURE.with_name("fetch.json").read_text(encoding="utf-8"))
     payload.update(url=original, fetch={"loadedUrl": loaded, "httpStatusCode": status})
     executor = RecordingJsonExecutor([payload])
-    candidate = await _adapter(executor).fetch(normalize_url(target))
+    candidate = await _adapter(executor).reader.fetch(normalize_url(target))
     markdown = payload["markdown"]
     assert candidate == URLFetchCandidate(raw_content=markdown, content=markdown)
     [request] = executor.requests
@@ -231,7 +242,7 @@ async def test_fetch_rejects_invalid_payload(field: str, value: object) -> None:
         root[field] = value
     executor = RecordingJsonExecutor([value if field == "root" else root])
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(normalize_url(_TARGET))
+        await _adapter(executor).reader.fetch(normalize_url(_TARGET))
     assert caught.value.diagnostics["category"] == "invalid_envelope"
     assert len(executor.requests) == 1
 
@@ -245,7 +256,7 @@ async def test_fetch_rejects_target_error_page(status: int) -> None:
     }
     executor = RecordingJsonExecutor([payload])
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(normalize_url(_TARGET))
+        await _adapter(executor).reader.fetch(normalize_url(_TARGET))
     diagnostics = caught.value.diagnostics
     assert diagnostics["category"] == "provider_response"
     upstream = diagnostics["upstream_status"]
@@ -256,14 +267,14 @@ async def test_fetch_rejects_target_error_page(status: int) -> None:
 async def test_fetch_vendor_error_precedes_url_validation() -> None:
     executor = RecordingJsonExecutor([{"error": {"type": "actor-error"}}])
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(normalize_url(_TARGET))
+        await _adapter(executor).reader.fetch(normalize_url(_TARGET))
     assert caught.value.diagnostics["category"] == "provider_response"
 
 
 @asynccontextmanager
 async def _http_attempts(
     responses: Sequence[httpx.Response | BaseException],
-) -> AsyncIterator[tuple[ApifyAdapter, list[str], StringIO]]:
+) -> AsyncIterator[tuple[WebEndpoints[ApifyWebSearch, ApifyWebFetch], list[str], StringIO]]:
     logger, stream = structured_test_logger(
         "tests.apify.http", secrets=[SecretValue("member-token")]
     )
@@ -283,10 +294,12 @@ async def _http_attempts(
         yield _adapter(executor), urls, stream
 
 
-async def _call(adapter: ApifyAdapter, stage: str) -> list[KeywordSearchHit] | URLFetchCandidate:
+async def _call(
+    adapter: WebEndpoints[ApifyWebSearch, ApifyWebFetch], stage: str
+) -> list[KeywordSearchHit] | URLFetchCandidate:
     if stage == "search":
-        return await adapter.search("query")
-    return await adapter.fetch(normalize_url(_TARGET))
+        return await adapter.web.search("query")
+    return await adapter.reader.fetch(normalize_url(_TARGET))
 
 
 def _valid_payload(stage: str) -> dict[str, object]:
@@ -321,7 +334,7 @@ async def test_apify_http_diagnostics_vendor_error(stage: str) -> None:
 async def test_apify_http_diagnostics_invalid_search_envelope(payload: object) -> None:
     async with _http_attempts([httpx.Response(200, json=payload)]) as (adapter, urls, stream):
         with pytest.raises(ExecutionFailure) as caught:
-            await adapter.search("query")
+            await adapter.web.search("query")
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     assert caught.value.diagnostics["category"] == "invalid_envelope"
     assert urls == [_SEARCH_URL]
@@ -416,7 +429,7 @@ async def test_apify_http_diagnostics_target_status(status: int) -> None:
     }
     async with _http_attempts([httpx.Response(200, json=payload)]) as (adapter, urls, stream):
         with pytest.raises(ExecutionFailure) as caught:
-            await adapter.fetch(normalize_url(_TARGET))
+            await adapter.reader.fetch(normalize_url(_TARGET))
     assert urls == [_FETCH_URL]
     assert caught.value.diagnostics["category"] == "provider_response"
     [line] = [
@@ -452,7 +465,7 @@ async def test_apify_http_diagnostics_extractor_failure(
         raise RuntimeError("PRIVATE_DIAGNOSTIC")
 
     if stage == "search":
-        monkeypatch.setattr(ApifyAdapter, "_search_response_diagnostics", broken)
+        monkeypatch.setattr(ApifyWebSearch, "_search_response_diagnostics", broken)
     else:
         monkeypatch.setattr(
             "agent_search_gateway.providers.native.apify.web_fetch.fetch_response_diagnostics",

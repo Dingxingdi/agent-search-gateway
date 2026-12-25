@@ -15,25 +15,25 @@ from agent_search_gateway.doctor.checks import run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.storage.paths import RuntimePaths
-from tests.doctor._support import environment_name, write_instance_config, write_valid_config
+from tests.doctor._support import environment_name, write_instance_config
 from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
 
 
 @pytest.mark.parametrize(
     ("legacy", "target"),
     [
-        ("web_providers", "providers.<name>.web"),
-        ("academic_providers", "providers.<name>.academic"),
-        ("oa_resolvers", "providers.unpaywall.resolve"),
-        ("llm_providers", "providers.<name>.web"),
-        ("agent_providers", "providers.antigravity"),
+        ("web_providers", "Native endpoint arrays and fetch.order"),
+        ("academic_providers", "Native endpoint arrays"),
+        ("oa_resolvers", "[[providers.unpaywall.doi]]"),
+        ("llm_providers", "[[providers.<name>.instances]]"),
+        ("agent_providers", "[[providers.antigravity.instances]]"),
     ],
 )
 async def test_doctor_and_start_reject_each_legacy_root_without_rewriting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: str, target: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as config:
         config.write(f"\n[{legacy}]\n")
     before = paths.config_file.read_bytes()
@@ -76,12 +76,12 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            '[providers.primary.web]\nenabled = true\nmodel = "valid"\n'
+            '[[providers.primary.instances]]\nenabled = true\nmodel = "valid"\n'
             "[providers.antigravity]\n"
-            "[providers.antigravity.web]\nenabled = true\n"
+            "[[providers.antigravity.instances]]\nenabled = true\n"
             f'[[search_{kind}.providers]]\nprovider = "primary"\nmodel = "private-marker"\n'
         )
     original = paths.config_file.read_bytes()
@@ -101,10 +101,9 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
         await daemon.start()
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     for message in (report.checks[0].message, str(caught.value)):
-        assert f"search_{kind}.providers" in message
-        assert "providers.<name>.web" in message
-        assert "one complete default" in message
-        assert "request" in message
+        name = "<name>" if kind == "llm" else "antigravity"
+        expected = f"search_{kind} was removed. Migrate to [[providers.{name}.instances]]."
+        assert message.removeprefix("configuration invalid: ") == expected
         assert "private-marker" not in message
     build.assert_not_awaited()
     assert not daemon.ready.is_set()
@@ -115,29 +114,29 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
 @pytest.mark.parametrize(
     ("settings", "path"),
     [
-        ("[providers.primary.web]\nenabled = true", "providers.primary.web.model"),
+        ("[[providers.primary.instances]]\nenabled = true", "providers.primary.instances[1].model"),
         ("[[providers.primary.web]]", "providers.primary.web"),
         (
-            '[providers.primary.web]\nenabled = true\nmodel = "ok"\n'
+            '[[providers.primary.instances]]\nenabled = true\nmodel = "ok"\n'
             'extra_body.model = "private-marker"',
-            "providers.primary.web.extra_body.model",
+            "providers.primary.instances[1].extra_body.model",
         ),
         (
             '[providers.messages]\ntype = "llm"\nprotocol = "anthropic"\n'
             'api_endpoint = "messages"\n'
-            '[providers.messages.web]\nenabled = true\nmodel = "ok"',
-            "providers.messages.web.extra_body.max_tokens",
+            '[[providers.messages.instances]]\nenabled = true\nmodel = "ok"',
+            "providers.messages.instances[0].extra_body.max_tokens",
         ),
         (
             "[providers.antigravity]\n"
-            '[providers.antigravity.web]\nenabled = true\nmodel = "--private-marker"',
-            "providers.antigravity.web.model",
+            '[[providers.antigravity.instances]]\nenabled = true\nmodel = "--private-marker"',
+            "providers.antigravity.instances[0].model",
         ),
         (
-            "[providers.linkup]\nweb.enabled = true\n"
+            "[providers.linkup]\nsearch = [{enabled = true}]\n"
             '[[providers.linkup.credentials]]\napi_url = "https://linkup.example.test"\n'
             f'api_key_env = "{environment_name()}"',
-            "providers.linkup.web.extra_body.depth",
+            "providers.linkup.search[0].extra_body.depth",
         ),
     ],
 )
@@ -145,7 +144,7 @@ async def test_incomplete_defaults_prevent_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: str, path: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(settings + "\n")
     original = paths.config_file.read_bytes()
@@ -185,34 +184,14 @@ async def test_doctor_reports_removed_provider_option(
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     paths.config_file.parent.mkdir(parents=True, exist_ok=True)
-    interface, field = migration.replacement.split(".", 1)
-    endpoint = {
-        ("providers.arxiv", "academic"): "query",
-        ("providers.firecrawl", "web"): "search",
-        ("providers.firecrawl", "fetch"): "scrape",
-        ("providers.parallel", "web"): "search",
-        ("providers.parallel", "fetch"): "extract",
-        ("providers.open_websearch", "web"): "search",
-    }[migration.provider, interface]
-    old = '"private-marker"' if variant == "disabled" else migration.original
-    lines = [f"[{migration.provider}]", f"{migration.legacy} = {old}"]
-    if variant != "disabled":
-        lines.extend([f"[[{migration.provider}.{endpoint}]]", "enabled = true"])
-    if variant in ("equal", "conflict"):
-        value = migration.original if variant == "equal" else migration.conflict
-        lines.append(f"{field} = {value}")
-    original = "\n".join(lines).encode()
+    original = migration.toml(variant)
     paths.config_file.write_bytes(original)
     report = await run_doctor(paths, environ={})
 
     assert report.exit_code == 1
     failures = [check.message for check in report.checks if check.status is DoctorStatus.FAIL]
     assert len(failures) == 1
-    hint = (
-        f"{migration.provider}.{migration.legacy} was removed. "
-        f"Move it to {migration.provider}.{endpoint}[].{field}."
-    )
-    assert failures[0].count(hint) == 1
+    assert failures[0].count(migration.hint) == 1
     assert "private-marker" not in repr(report)
     assert migration.original not in failures[0]
     assert migration.conflict not in failures[0]

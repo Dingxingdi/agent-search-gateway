@@ -1,4 +1,5 @@
 import tomllib
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -9,7 +10,11 @@ from agent_search_gateway.config import (
     load_toml,
     resolve_config,
 )
-from agent_search_gateway.contracts.instances import ProviderCapabilities
+from agent_search_gateway.contracts.instances import (
+    EndpointBinding,
+    EndpointDefinition,
+    ProviderDefinition,
+)
 from agent_search_gateway.contracts.options import (
     NativeOptions,
     OperationPolicy,
@@ -20,20 +25,9 @@ from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.academic.registry import (
-    AcademicProviderRegistration,
-    AcademicProviderRegistry,
-    OAResolverRegistration,
-    OAResolverRegistry,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
-from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.instance_config import native
@@ -81,32 +75,31 @@ async def test_migrated_arxiv_sorting_preserves_compiled_query() -> None:
     ]
     data = tomllib.loads("""
         [providers.arxiv]
-        academic.enabled = true
         query_fields = ["abs"]
-        [providers.arxiv.academic.extra_body]
+        [[providers.arxiv.query]]
+        enabled = true
+        [providers.arxiv.query.extra_body]
         max_results = 8
         sortBy = "submittedDate"
         sortOrder = "ascending"
         [[providers.arxiv.credentials]]
         api_url = "https://arxiv.test/api/query"
     """)
-    registry = build_default_academic_registry()
-    [source, _] = resolve_with_postprocessor(data, {}, academic_registry=registry).providers
+    [source, _] = resolve_with_postprocessor(data, {}).providers
     [credential] = source.credentials
     assert credential.options == {
         "api_url": "https://arxiv.test/api/query",
         "query_fields": ("abs",),
     }
-    registration = registry.require("arxiv")
-    options = prepare_options(
-        registration.operation_policies["search"], source.interfaces["academic"].extra_body, {}
-    )
+    [instance] = source.instances
+    assert instance.policy is not None and isinstance(instance.binding, EndpointBinding)
+    options = prepare_options(instance.policy, instance.defaults, {})
     fixture = Path(__file__).parents[1] / "fixtures/providers/academic/arxiv/search.xml"
     response = httpx.Response(200, content=fixture.read_bytes())
     transport = httpx.MockTransport(lambda request: response)
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="arxiv")
-        provider = registration.factory(executor=executor, **credential.options)
+        provider = instance.binding.factory(executor=executor, **credential.options)
         assert isinstance(provider, ArxivProvider)
         with wire_decode_counts(response) as counts:
             hits = await provider.search(
@@ -122,9 +115,10 @@ async def test_migrated_arxiv_sorting_preserves_compiled_query() -> None:
 
 
 def test_disabled_supported_operation_validates_without_credentials() -> None:
-    config = {"fetch": {"extra_body": {"format": "markdown"}}}
+    config = {"extract": [{"extra_body": {"format": "markdown"}}]}
     group = resolve_with_postprocessor({"providers": {"tavily": config}}, {})
-    assert not group.providers[0].interfaces and not group.providers[0].active
+    assert [i.enabled for i in group.providers[0].instances] == [False]
+    assert not group.providers[0].active
     assert group.providers[0].credentials == ()
 
 
@@ -132,15 +126,15 @@ def test_disabled_supported_operation_validates_without_credentials() -> None:
     ("name", "table"),
     [
         ("unknown", {"credentials": [{"extra_body": {}}]}),
-        ("unknown", {"web": {"enabled": True}}),
+        ("unknown", {"search": [{"enabled": True}]}),
         ("unknown", {"extra_body": {}}),
         ("tavily", {"credentials": [{"extra_body": {}}]}),
-        ("tavily", {"web": {"extra_body": 1}}),
-        ("tavily", {"web": {"private-marker": {}}}),
-        ("tavily", {"web": {"extra_body": []}}),
-        ("tavily", {"web": {"extra_body": {"query": "private-marker"}}}),
-        ("tavily", {"fetch": {"extra_body": {"url": "private-marker"}}}),
-        ("tavily", {"web": {"extra_body": {"private-marker": date(2026, 1, 2)}}}),
+        ("tavily", {"search": [{"extra_body": 1}]}),
+        ("tavily", {"search": [{"private-marker": {}}]}),
+        ("tavily", {"search": [{"extra_body": []}]}),
+        ("tavily", {"search": [{"extra_body": {"query": "private-marker"}}]}),
+        ("tavily", {"extract": [{"extra_body": {"url": "private-marker"}}]}),
+        ("tavily", {"search": [{"extra_body": {"private-marker": date(2026, 1, 2)}}]}),
     ],
 )
 def test_web_scope_and_shape_fail_safely(name: str, table: dict[str, object]) -> None:
@@ -150,41 +144,59 @@ def test_web_scope_and_shape_fail_safely(name: str, table: dict[str, object]) ->
     assert "private-marker" not in repr(caught.value)
 
 
-def test_no_policy_and_unregistered_disabled_providers() -> None:
-    registry = ProviderRegistry()
-    registry.register(
-        WebProviderRegistration("custom", ProviderCapabilities(True, False), object, frozenset())
+def _custom_web(policy: OperationPolicy | None) -> ProviderDefinition:
+    binding = builtin_definitions()["tavily"].endpoints["search"].bindings["web"]
+    endpoint = EndpointDefinition.single("web", replace(binding, policy=policy))
+    return ProviderDefinition(
+        "custom",
+        {"search": endpoint},
+        allowed_config_keys=frozenset(),
+        required_config_keys=frozenset(),
     )
-    group = resolve_with_postprocessor({"providers": {"custom": {}}}, {}, registry=registry)
-    assert not group.providers[0].interfaces
-    with pytest.raises(ConfigFailure, match="custom.web.extra_body"):
+
+
+@pytest.mark.parametrize(("key", "suffix"), [("search", ".search"), ("private-marker", "")])
+def test_native_instance_only_identifies_known_misplaced_fields(key: str, suffix: str) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        native("tavily", "search", **{key: "private-value"})
+    assert caught.value.message == (
+        f"providers.tavily.search[0]{suffix} only accepts name, interface, enabled and extra_body"
+    )
+
+
+def test_no_policy_and_unregistered_disabled_providers() -> None:
+    registry = {"custom": _custom_web(None)}
+    group = resolve_with_postprocessor({"providers": {"custom": {}}}, {}, catalog=registry)
+    assert not group.providers[0].instances
+    with pytest.raises(ConfigFailure, match=r"custom.search\[0\].extra_body"):
         resolve_with_postprocessor(
-            {"providers": {"custom": {"web": {"extra_body": {}}}}}, {}, registry=registry
+            {"providers": {"custom": {"search": [{"extra_body": {}}]}}}, {}, catalog=registry
         )
-    tables: tuple[dict[str, object], ...] = ({}, {"web": {"extra_body": {}}})
+    tables: tuple[dict[str, object], ...] = ({}, {"search": [{"extra_body": {}}]})
     for table in tables:
-        with pytest.raises(ConfigFailure, match="providers.unknown.type"):
-            resolve_with_postprocessor({"providers": {"unknown": table}}, {}, registry=registry)
+        with pytest.raises(
+            ConfigFailure, match=r'^providers\[0\] must be a known provider or type "llm"$'
+        ):
+            resolve_with_postprocessor({"providers": {"unknown": table}}, {}, catalog=registry)
 
 
 @pytest.mark.parametrize("extra", [{}, {"extra_body": {}}])
 def test_enabled_academic_search_requires_configured_default(extra: dict[str, object]) -> None:
-    registry = AcademicProviderRegistry()
     policy = OperationPolicy(required_defaults=("difficulty",))
-    registry.register(
-        AcademicProviderRegistration("custom", object, operation_policies={"search": policy})
-    )
-    disabled = {"providers": {"custom": {"academic": extra}}}
-    assert (
-        not resolve_with_postprocessor(disabled, {}, academic_registry=registry).providers[0].active
-    )
-    active = {"academic": {"enabled": True, **extra}, "credentials": [{}]}
-    with pytest.raises(
-        ConfigFailure, match=r"providers\.custom\.academic\.extra_body\.difficulty"
-    ) as caught:
-        resolve_with_postprocessor(
-            {"providers": {"custom": active}}, {}, academic_registry=registry
+    binding = builtin_definitions()["arxiv"].endpoints["query"].bindings["academic"]
+    endpoint = EndpointDefinition.single("academic", replace(binding, policy=policy))
+    registry = {
+        "custom": ProviderDefinition(
+            "custom", {"query": endpoint}, authentication="none", required_config_keys=frozenset()
         )
+    }
+    disabled = {"providers": {"custom": {"query": [extra]}}}
+    assert not resolve_with_postprocessor(disabled, {}, catalog=registry).providers[0].active
+    active = {"query": [{"enabled": True, **extra}], "credentials": [{}]}
+    with pytest.raises(
+        ConfigFailure, match=r"providers\.custom\.query\[0\]\.extra_body\.difficulty"
+    ) as caught:
+        resolve_with_postprocessor({"providers": {"custom": active}}, {}, catalog=registry)
     assert caught.value.code is ErrorCode.CONFIG_ERROR
 
 
@@ -204,23 +216,24 @@ def test_enabled_academic_search_requires_configured_default(extra: dict[str, ob
 def test_invalid_discovery_settings_fail_before_activation(
     fields: dict[str, object], enabled: bool
 ) -> None:
-    table = {"academic": {"enabled": enabled, "extra_body": fields}}
-    with pytest.raises(ConfigFailure, match=r"providers\.alphaxiv\.academic\.extra_body"):
+    table = {"discover_papers": [{"enabled": enabled, "extra_body": fields}]}
+    with pytest.raises(
+        ConfigFailure, match=r"providers\.alphaxiv\.discover_papers\[0\]\.extra_body"
+    ):
         resolve_with_postprocessor(
             {"providers": {"alphaxiv": table}},
             {},
-            academic_registry=build_default_academic_registry(),
         )
 
 
 @pytest.mark.parametrize(
     "name, table",
     [
-        ("alphaxiv", {"web": {"enabled": True}}),
-        ("alphaxiv", {"fetch": {"extra_body": {"fullText": True}}}),
-        ("epochal", {"fetch": {"extra_body": {"max_characters": False}}}),
-        ("epochal", {"web": {"extra_body": {"include_text": False}}}),
-        ("epochal", {"web": {"extra_body": {"num_results": 21}}}),
+        ("alphaxiv", {"discover_papers": [{"enabled": True, "interface": "web"}]}),
+        ("alphaxiv", {"get_paper_content": [{"extra_body": {"fullText": True}}]}),
+        ("epochal", {"fetch": [{"extra_body": {"max_characters": False}}]}),
+        ("epochal", {"search": [{"extra_body": {"include_text": False}}]}),
+        ("epochal", {"search": [{"extra_body": {"num_results": 21}}]}),
     ],
 )
 def test_new_web_settings_validate_before_credentials(name: str, table: dict[str, object]) -> None:
@@ -243,17 +256,16 @@ def test_new_providers_require_https_for_every_active_credential(name: str, oper
     def resolve() -> None:
         if name == "alphaxiv" and operation == "search":
             academic = {
-                "academic": {"enabled": True, "extra_body": {"difficulty": 3}},
+                "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 3}}],
                 "credentials": members,
             }
             resolve_with_postprocessor(
                 {"providers": {name: academic}},
                 env,
-                academic_registry=build_default_academic_registry(),
             )
         else:
             web = {
-                "web" if operation == "search" else "fetch": {"enabled": True},
+                "get_paper_content" if name == "alphaxiv" else operation: [{"enabled": True}],
                 "credentials": members,
             }
             resolve_with_postprocessor({"providers": {name: web}}, env)
@@ -266,34 +278,44 @@ def test_new_providers_require_https_for_every_active_credential(name: str, oper
 
 
 def test_academic_and_oa_keep_native_fields_out_of_credentials() -> None:
-    academic = AcademicProviderRegistry()
-    oa = OAResolverRegistry()
     policy = OperationPolicy(protected=(("core",),))
-    academic.register(
-        AcademicProviderRegistration("custom", object, operation_policies={"search": policy})
+    definitions = builtin_definitions()
+    search = definitions["arxiv"].endpoints["query"].bindings["academic"]
+    resolve = definitions["unpaywall"].endpoints["doi"].bindings["resolve"]
+    academic = EndpointDefinition.single("academic", replace(search, policy=policy))
+    oa = EndpointDefinition.single("resolve", replace(resolve, policy=policy))
+    custom = ProviderDefinition(
+        "custom",
+        {"query": academic, "doi": oa},
+        authentication="none",
+        required_config_keys=frozenset(),
     )
-    oa.register(OAResolverRegistration("custom", object, operation_policies={"resolve": policy}))
     values = {"limit": 5, "filter": ["private-marker"]}
     table = {
         "credentials": [{}],
-        "academic": {"enabled": True, "extra_body": values},
-        "resolve": {"enabled": True, "extra_body": values},
+        "query": [{"enabled": True, "extra_body": values}],
+        "doi": [{"enabled": True, "extra_body": values}],
     }
     data = {"providers": {"custom": table}}
-    source, _ = resolve_with_postprocessor(
-        data, {}, academic_registry=academic, oa_resolver_registry=oa
-    ).providers
-    assert source.interfaces["academic"].extra_body == values
-    assert source.interfaces["resolve"].extra_body == values
+    source, _ = resolve_with_postprocessor(data, {}, catalog={"custom": custom}).providers
+    assert [(item.interface, item.defaults) for item in source.instances] == [
+        ("academic", values),
+        ("resolve", values),
+    ]
     assert source.credentials[0].options == {}
     assert "private-marker" not in repr(source)
-    with pytest.raises(ConfigFailure, match="providers.custom.resolve"):
-        resolve_with_postprocessor(data, {}, academic_registry=academic)
-    with pytest.raises(ConfigFailure, match="resolve.extra_body"):
+    with pytest.raises(
+        ConfigFailure,
+        match="providers.custom has an unsupported field. Use endpoint arrays for query",
+    ):
         resolve_with_postprocessor(
-            {"providers": {"custom": {"resolve": {"extra_body": {"core": "x"}}}}},
+            data, {}, catalog={"custom": replace(custom, endpoints={"query": academic})}
+        )
+    with pytest.raises(ConfigFailure, match=r"doi\[0\].extra_body"):
+        resolve_with_postprocessor(
+            {"providers": {"custom": {"doi": [{"extra_body": {"core": "x"}}]}}},
             {},
-            oa_resolver_registry=oa,
+            catalog={"custom": replace(custom, endpoints={"doi": oa})},
         )
 
 
@@ -321,51 +343,36 @@ def test_parallel_legacy_mode_names_the_new_path() -> None:
         resolve_with_postprocessor({"providers": {"parallel": {"mode": "private-marker"}}}, {})
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert caught.value.message == (
-        "providers.parallel.mode was removed. Move it to providers.parallel.web.extra_body.mode."
+        "providers.parallel.mode was removed. "
+        "Move it to providers.parallel.search[].extra_body.mode."
     )
 
 
 def test_migrations_precede_other_errors_even_when_disabled() -> None:
     policy = OperationPolicy(removed_config_keys={"legacy": "settings.new"})
-    registry = ProviderRegistry()
-    registry.register(
-        WebProviderRegistration(
-            "custom",
-            ProviderCapabilities(True, False),
-            object,
-            frozenset(),
-            operation_policies={"search": policy},
-        )
-    )
+    registry = {"custom": _custom_web(policy)}
     table = {"other": 1, "legacy": "private-marker", "extra_body": {"unsupported": {}}}
     with pytest.raises(ConfigFailure) as caught:
-        resolve_with_postprocessor({"providers": {"custom": table}}, {}, registry=registry)
+        resolve_with_postprocessor({"providers": {"custom": table}}, {}, catalog=registry)
     assert caught.value.message == (
         "providers.custom.legacy was removed. "
-        "Move it to providers.custom.web.extra_body.settings.new."
+        "Move it to providers.custom.search[].extra_body.settings.new."
     )
 
 
 def test_registered_policy_cannot_expand_capabilities() -> None:
-    registry = ProviderRegistry()
-    registry.register(
-        WebProviderRegistration(
-            "custom",
-            ProviderCapabilities(True, False),
-            object,
-            frozenset(),
-            operation_policies={"fetch": OperationPolicy()},
-        )
-    )
-    with pytest.raises(ConfigFailure, match="custom.fetch is not supported"):
+    registry = {"custom": _custom_web(OperationPolicy())}
+    with pytest.raises(ConfigFailure, match=r"custom.search\[0\].interface must be one of web"):
         resolve_with_postprocessor(
-            {"providers": {"custom": {"fetch": {"extra_body": {}}}}}, {}, registry=registry
+            {"providers": {"custom": {"search": [{"interface": "fetch", "extra_body": {}}]}}},
+            {},
+            catalog=registry,
         )
 
 
 def test_query_defaults_cannot_override_another_members_endpoint() -> None:
     config = {
-        "web": {"enabled": True, "extra_body": {"tenant": "private-value"}},
+        "search": [{"enabled": True, "extra_body": {"tenant": "private-value"}}],
         "credentials": [
             {
                 "api_key_env": "A",
@@ -379,7 +386,7 @@ def test_query_defaults_cannot_override_another_members_endpoint() -> None:
             },
         ],
     }
-    with pytest.raises(ConfigFailure, match="providers.tinyfish.web.extra_body") as error:
+    with pytest.raises(ConfigFailure, match=r"providers.tinyfish.search\[0\].extra_body") as error:
         resolve_with_postprocessor({"providers": {"tinyfish": config}}, {"A": "a", "B": "b"})
     assert "tenant" not in str(error.value)
     assert "private-value" not in str(error.value)
@@ -389,52 +396,49 @@ def test_query_defaults_cannot_override_another_members_endpoint() -> None:
 @pytest.mark.parametrize(
     ("name", "operation", "fields"),
     [
-        ("brave", "search", {"tenant": 1}),
-        ("scrape_do", "fetch", {"tenant": 1}),
-        ("zhihu", "search", {"global_search": {"tenant": 1}}),
-        ("zhihu", "search", {"zhihu_search": {"tenant": 1}}),
+        ("brave", "web_search", {"tenant": 1}),
+        ("scrape_do", "scrape", {"tenant": 1}),
+        ("zhihu", "global_search", {"tenant": 1}),
+        ("zhihu", "zhihu_search", {"tenant": 1}),
         ("keenable", "fetch", {"tenant": 1}),
     ],
 )
 def test_query_protection_is_scoped_to_the_wire_destination(
     name: str, operation: str, fields: NativeOptions
 ) -> None:
-    interface = "web" if operation == "search" else "fetch"
     entry = {
-        interface: {"enabled": True, "extra_body": fields},
+        operation: [{"enabled": True, "extra_body": fields}],
         "credentials": [{"api_url": "https://a.test/root?tenant=one", "api_key_env": "A"}],
     }
-    with pytest.raises(ConfigFailure, match=f"providers.{name}.{interface}.extra_body"):
+    with pytest.raises(ConfigFailure, match=rf"providers.{name}.{operation}\[0\].extra_body"):
         resolve_with_postprocessor({"providers": {name: entry}}, {"A": "test"})
 
 
 def test_oversized_query_defaults_are_configuration_errors() -> None:
-    data = {"providers": {"brave": {"web": {"extra_body": {"filter": "雪" * 7300}}}}}
-    with pytest.raises(ConfigFailure, match="providers.brave.web.extra_body"):
+    data = {"providers": {"brave": {"web_search": [{"extra_body": {"filter": "雪" * 7300}}]}}}
+    with pytest.raises(ConfigFailure, match=r"providers.brave.web_search\[0\].extra_body"):
         resolve_with_postprocessor(data, {})
 
 
 def test_academic_and_oa_defaults_respect_endpoint_queries() -> None:
     endpoint = {"api_url": "https://a.test/root?tenant=one"}
     settings = {
-        "academic": {"enabled": True, "extra_body": {"tenant": 1}},
+        "query": [{"enabled": True, "extra_body": {"tenant": 1}}],
         "credentials": [endpoint],
     }
-    with pytest.raises(ConfigFailure, match="providers.arxiv.academic.extra_body"):
+    with pytest.raises(ConfigFailure, match=r"providers.arxiv.query\[0\].extra_body"):
         resolve_with_postprocessor(
             {"providers": {"arxiv": settings}},
             {},
-            academic_registry=build_default_academic_registry(),
         )
     resolver = {
-        "resolve": {"enabled": True, "extra_body": {"tenant": 1}},
+        "doi": [{"enabled": True, "extra_body": {"tenant": 1}}],
         "credentials": [{**endpoint, "contact_email_env": "CONTACT"}],
     }
-    with pytest.raises(ConfigFailure, match="providers.unpaywall.resolve.extra_body"):
+    with pytest.raises(ConfigFailure, match=r"providers.unpaywall.doi\[0\].extra_body"):
         resolve_with_postprocessor(
             {"providers": {"unpaywall": resolver}},
             {"CONTACT": "someone@example.test"},
-            oa_resolver_registry=build_default_oa_resolver_registry(),
         )
 
 
@@ -446,27 +450,19 @@ def test_validate_options_against_all_eligible_credential_transports() -> None:
         if kind == "guest" and "feature" in fields:
             raise OptionError("Unsupported feature")
 
-    registry = ProviderRegistry()
-    registry.register(
-        WebProviderRegistration(
-            "custom",
-            ProviderCapabilities(True, False),
-            object,
-            frozenset(),
-            requires_api_key=False,
-            supports_optional_api_key=True,
-            operation_policies={"search": OperationPolicy(validate_transport=validate)},
+    registry = {
+        "custom": replace(
+            _custom_web(OperationPolicy(validate_transport=validate)),
+            authentication="optional",
             transport_kind=lambda settings, authenticated: "paid" if authenticated else "guest",
         )
-    )
+    }
     table = {
-        "web": {"enabled": True, "extra_body": {"feature": "private-marker"}},
+        "search": [{"enabled": True, "extra_body": {"feature": "private-marker"}}],
         "credentials": [{"api_key_env": "KEY"}, {}],
     }
-    with pytest.raises(ConfigFailure, match="providers.custom.web.extra_body"):
-        resolve_with_postprocessor(
-            {"providers": {"custom": table}}, {"KEY": "k"}, registry=registry
-        )
+    with pytest.raises(ConfigFailure, match=r"providers.custom.search\[0\].extra_body"):
+        resolve_with_postprocessor({"providers": {"custom": table}}, {"KEY": "k"}, catalog=registry)
     assert seen == ["paid", "guest"]
 
 
@@ -476,19 +472,30 @@ type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
 credentials = [{{ api_url = "https://chat.test", api_key_env = "KEY" }}]
+[[providers.chat.instances]]
+interface = "processing"
+enabled = true
+model = "test"
 [fetch_llm]
-providers = [{{ provider = "chat", model = "test" }}]
-[providers.zenrows]
-web.enabled = true
-fetch.enabled = true
+providers = [{{ provider = "chat", instance = "processing" }}]
 [[providers.zenrows.credentials]]
 api_url = "https://first.test"
 api_key_env = "KEY"
 [[providers.zenrows.credentials]]
 api_url = "https://second.test?tenant=private-marker&{query}"
 api_key_env = "KEY"
-[providers.zenrows.{operation}.extra_body]
-{fields}
+[[providers.zenrows.scrape]]
+name = "web"
+interface = "web"
+enabled = true
+[providers.zenrows.scrape.extra_body]
+{web}
+[[providers.zenrows.scrape]]
+name = "fetch"
+interface = "fetch"
+enabled = true
+[providers.zenrows.scrape.extra_body]
+{fetch}
 """
 
 
@@ -496,11 +503,11 @@ api_key_env = "KEY"
     "query", ["mode=auto&js_render=", "premium_proxy&mo%64e=auto", "mode=bad&mode=auto", "mode"]
 )
 def test_zenrows_invalid_fixed_query_needs_no_native_fields(query: str) -> None:
-    source = _ZENROWS_CONFIG.format(query=query, operation="web", fields="")
+    source = _ZENROWS_CONFIG.format(query=query, web="", fetch="")
     with pytest.raises(ConfigFailure) as invalid:
-        resolve_config(tomllib.loads(source), build_default_registry(), {"KEY": "synthetic"})
+        resolve_config(tomllib.loads(source), builtin_definitions(), {"KEY": "synthetic"})
     assert invalid.value.message == (
-        "Invalid provider options at providers.zenrows.web.extra_body "
+        "Invalid provider options at providers.zenrows.scrape[0].extra_body "
         "for providers.zenrows.credentials[1]"
     )
 
@@ -509,15 +516,19 @@ def test_zenrows_invalid_fixed_query_needs_no_native_fields(query: str) -> None:
     ("source", "path"),
     [
         (
-            '[providers.tavily.web.extra_body]\nquery = "private-marker"\n',
-            "providers.tavily.web.extra_body",
+            '[[providers.tavily.search]]\nextra_body.query = "private-marker"\n',
+            "providers.tavily.search[0].extra_body",
         ),
         *[
             (
-                _ZENROWS_CONFIG.format(operation=operation, query=query, fields=fields),
-                f"providers.zenrows.{operation}.extra_body",
+                _ZENROWS_CONFIG.format(
+                    query=query,
+                    web=fields if index == 0 else "",
+                    fetch=fields if index == 1 else "",
+                ),
+                f"providers.zenrows.scrape[{index}].extra_body",
             )
-            for operation in ("web", "fetch")
+            for index in (0, 1)
             for query, fields in (
                 ("js%5Frender=false", 'mode = "auto"'),
                 ("mo%64e=auto", "premium_proxy = false"),
@@ -543,7 +554,7 @@ async def test_invalid_defaults_stop_doctor_and_start_before_assembly(
     paths.config_file.write_text(source)
     environ = {"KEY": "synthetic"}
     with pytest.raises(ConfigFailure) as invalid:
-        resolve_config(tomllib.loads(source), build_default_registry(), environ)
+        resolve_config(tomllib.loads(source), builtin_definitions(), environ)
     suffix = " for providers.zenrows.credentials[1]" if "zenrows" in path else ""
     assert invalid.value.message == f"Invalid provider options at {path}{suffix}"
     assert "private-marker" not in repr(invalid.value.__context__)

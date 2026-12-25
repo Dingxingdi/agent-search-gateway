@@ -11,10 +11,10 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import join_cleanup
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.contracts.results import ErrorResponse
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
-from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
@@ -459,10 +459,10 @@ async def test_explicit_search_admits_only_metadata(paths: RuntimePaths, provide
         for name in _PROVIDERS
     }
     async with _gateway(paths, _transport(calls, responses), web=_PROVIDERS) as runtime:
-        assert {p.name for p in runtime.web_search_providers} == set(_PROVIDERS)
-        assert {p.name for p in runtime.web_fetch_providers} == set(_PROVIDERS)
+        assert {key.provider for key in runtime.bindings.search_view} == set(_PROVIDERS)
+        assert {key.provider for key in runtime.bindings.fetch_view} == set(_PROVIDERS)
         results = await _search_rows(
-            paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+            paths, "--providers", json.dumps({provider: [{"instance": "web"}]})
         )
         assert results == [
             {"type": "web", "url": _TARGET, "abstract": "Article abstract"},
@@ -695,14 +695,16 @@ async def test_stage_enablement(
     async with _gateway(
         paths, _transport(calls, responses), web=(provider,), web_options=options
     ) as runtime:
-        assert [p.name for p in runtime.web_search_providers] == (
+        assert [key.provider for key in runtime.bindings.search_view] == (
             [provider] if enable_search else []
         )
-        assert [p.name for p in runtime.web_fetch_providers] == ([provider] if enable_fetch else [])
+        assert [key.provider for key in runtime.bindings.fetch_view] == (
+            [provider] if enable_fetch else []
+        )
 
         if enable_search:
             results = await _search_rows(
-                paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+                paths, "--providers", json.dumps({provider: [{"instance": "web"}]})
             )
             assert results == [{"type": "web", "url": _TARGET, "abstract": "Article abstract"}]
             _assert_metadata(runtime, results)
@@ -717,14 +719,14 @@ async def test_stage_enablement(
                     "--keywords",
                     _QUERY,
                     "--providers",
-                    json.dumps({provider: [{"interface": "web"}]}),
+                    json.dumps({provider: [{"instance": "web"}]}),
                 ],
-            ) == (1, "", f"{search_error.message}\n")
+            ) == (1, "", f"{search_error.message} Use 'asg status' to check instance names.\n")
             assert (
                 await send_request(
                     paths.socket_file,
                     SearchRequest(
-                        keywords=(_QUERY,), providers={provider: (SearchEntry(interface="web"),)}
+                        keywords=(_QUERY,), providers={provider: (SearchEntry(instance="web"),)}
                     ),
                 )
                 == search_error
@@ -745,7 +747,7 @@ async def test_stage_enablement(
             assert _chat_models(calls) == ["judge", "safety"]
         else:
             fetch_error = ErrorResponse(
-                ErrorCode.NO_URL_FETCH_PROVIDERS, "No URL fetch providers are enabled"
+                ErrorCode.NO_URL_FETCH_PROVIDERS, "No fetch provider supports this URL"
             )
             assert await _filtering_cli(paths, ["fetch", _TARGET]) == (
                 1,
@@ -776,8 +778,8 @@ async def test_disabled_search_selection_does_not_dispatch_active_peer(
     async with _gateway(
         paths, _transport(calls, responses), web=_PROVIDERS, web_options=options
     ) as runtime:
-        assert [p.name for p in runtime.web_search_providers] == [peer]
-        assert [p.name for p in runtime.web_fetch_providers] == [provider]
+        assert [key.provider for key in runtime.bindings.search_view] == [peer]
+        assert [key.provider for key in runtime.bindings.fetch_view] == [provider]
         assert await _filtering_cli(
             paths,
             [
@@ -785,18 +787,18 @@ async def test_disabled_search_selection_does_not_dispatch_active_peer(
                 "--keywords",
                 _QUERY,
                 "--providers",
-                json.dumps({provider: [{"interface": "web"}]}),
+                json.dumps({provider: [{"instance": "web"}]}),
             ],
         ) == (
             1,
             "",
-            f"{error.message}\n",
+            f"{error.message} Use 'asg status' to check instance names.\n",
         )
         assert (
             await send_request(
                 paths.socket_file,
                 SearchRequest(
-                    keywords=(_QUERY,), providers={provider: (SearchEntry(interface="web"),)}
+                    keywords=(_QUERY,), providers={provider: (SearchEntry(instance="web"),)}
                 ),
             )
             == error
@@ -843,7 +845,7 @@ async def test_successful_search_does_not_switch_members(
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
         results = await _search_rows(
-            paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+            paths, "--providers", json.dumps({provider: [{"instance": "web"}]})
         )
         expected = (
             [{"type": "web", "url": _TARGET, "abstract": "Partial survivor"}]
@@ -878,10 +880,10 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths, provider: str) ->
     async with _gateway(
         paths, _transport(calls, responses), web=_PROVIDERS, web_options=options
     ) as runtime:
-        assert {p.name for p in runtime.web_search_providers} == set(_PROVIDERS)
-        assert [p.name for p in runtime.web_fetch_providers] == [provider]
+        assert {key.provider for key in runtime.bindings.search_view} == set(_PROVIDERS)
+        assert [key.provider for key in runtime.bindings.fetch_view] == [provider]
         results = await _search_rows(
-            paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+            paths, "--providers", json.dumps({provider: [{"instance": "web"}]})
         )
         assert results == [{"type": "web", "url": _TARGET, "abstract": "Article abstract"}]
         _assert_metadata(runtime, results)
@@ -972,7 +974,7 @@ async def test_search_member_fallback(paths: RuntimePaths, provider: str, failur
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
         results = await _search_rows(
-            paths, "--providers", json.dumps({provider: [{"interface": "web"}]})
+            paths, "--providers", json.dumps({provider: [{"instance": "web"}]})
         )
         assert results == [{"type": "web", "url": _TARGET, "abstract": "Backup abstract"}]
         _assert_metadata(runtime, results)
@@ -1179,11 +1181,12 @@ async def test_shared_member_gate(paths: RuntimePaths, provider: str) -> None:
         web_options=_member_options(provider),
         environ={"BACKUP_KEY": "y"},
     ) as runtime:
-        [search_facade] = runtime.web_search_providers
-        [fetch_facade] = runtime.web_fetch_providers
+        [search_facade] = [b.target for b in runtime.bindings.search_view.values()]
+        [fetch_facade] = [b.target for b in runtime.bindings.fetch_view.values()]
         assert isinstance(search_facade, PooledWebProvider)
         assert isinstance(fetch_facade, PooledWebProvider)
-        assert search_facade is fetch_facade
+        assert search_facade is not fetch_facade
+        assert search_facade._pool is fetch_facade._pool
         first, second = search_facade._pool._members
         first_gate, second_gate = first.capacity, second.capacity
         assert first_gate is not None and second_gate is not None
@@ -1192,7 +1195,7 @@ async def test_shared_member_gate(paths: RuntimePaths, provider: str) -> None:
         gates = (first_gate, second_gate)
 
         search = asyncio.create_task(
-            _search_rows(paths, "--providers", json.dumps({provider: [{"interface": "web"}]}))
+            _search_rows(paths, "--providers", json.dumps({provider: [{"instance": "web"}]}))
         )
         try:
             await asyncio.wait_for(search_entered.wait(), timeout=1)

@@ -52,14 +52,20 @@ and unavailable services cannot count as live passes.
 
 Native probes start with the provider in the checkout's `config.example.toml`.
 The shared helper in `tests/support/live_config.py` enables just the selected
-interface and resolves a single credential through the production configuration
-loader. An interface disabled in the example can still be tested. Each probe
-sets its own request budget where needed. The tests keep expected destinations,
+instance by provider and name, then resolves one credential through the production
+configuration loader. An instance disabled in the example can still be tested.
+Missing or ambiguous names stop the probe before dispatch. The required processing
+instance uses a test credential and a reserved test host. Probes that run Fetch
+control the processing stages locally. The tests keep expected destinations,
 request structure, sample queries and result checks independent of the template.
 
 - Set the environment variables named in the selected credential. Only the
   environment holds the actual values. Bright Data also needs a configured
   member with real search and fetch zones in the local unified configuration.
+- Count upstream requests per endpoint. The alphaXiv search check selects
+  `lookup_paper` and `discover_papers` separately. The Baidu check selects
+  `web_search` and `agentic_search` separately. Each allows one attempt per
+  endpoint. A successful sibling cannot verify a failed endpoint.
 - The ZenRows search check requests adaptive access to Google, which can use
   extra credits. The Fetch check keeps the example settings.
 - The You.com free MCP check uses its dedicated keyless endpoint. The local

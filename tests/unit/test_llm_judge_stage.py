@@ -65,7 +65,7 @@ async def test_judge_reuses_body_on_validation_failure_and_stops_on_rejection(
     llm.name = "local"
     llm.complete_json.side_effect = [{"ok": False if valid_rejection else "invalid"}, {"ok": True}]
     router = same_model_scheduler(pooled_test_llm(llm), "judge", strategy)
-    stages = LLMStages({}, fetch_scheduler=router)
+    stages = LLMStages(fetch_scheduler=router)
     source = create_autospec(ReservableFetchProvider, instance=True)
     source.name = "reader"
     source.try_reserve_fetch.return_value = create_autospec(FetchReservation, instance=True)
