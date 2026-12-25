@@ -8,6 +8,8 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+## [12.0.0] - 2026-12-25
+
 ### Changed
 
 - **Breaking change.** [Migrate provider configuration and clients together](README.md#provider-configuration-migration). Native endpoint arrays and named LLM and Agent instances replace interface tables. Search selects an `instance` instead of accepting `interface` or `model` overrides. Questions retain their original whitespace. Explicit entries can avoid additional paid calls.

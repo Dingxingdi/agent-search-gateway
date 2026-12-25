@@ -684,7 +684,7 @@ api_url = "https://api.openalex.org"
 
 [[providers.dblp.search_publ]]
 enabled = true
-extra_body.app = "agent-search-gateway_11.2.0"
+extra_body.app = "agent-search-gateway_12.0.0"
 # extra_body.h = 10
 
 [[providers.dblp.credentials]]

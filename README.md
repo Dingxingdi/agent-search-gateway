@@ -5,7 +5,7 @@
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
-**Breaking change in this checkout.** [Migrate provider declarations, Search selectors, Fetch options and Status consumers](#provider-configuration-migration) together. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
+**Breaking change in v12.0.0.** [Migrate provider declarations, Search selectors, Fetch options and Status consumers](#provider-configuration-migration) together. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
 
 **Breaking change in v10.0.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. For v9.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/README.md).
 
@@ -19,10 +19,10 @@ Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/
 
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.2.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v11.2.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v12.0.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v12.0.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-11.2.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-11.2.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-11.2.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-11.2.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-12.0.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-12.0.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-12.0.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-12.0.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
@@ -34,7 +34,7 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 ### Version-matched configuration
 
-This checkout uses provider instances. The v11.2.0 release still uses interface tables. If you installed that release, use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/README.md) and [template](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/config.example.toml). For v10.1.0, follow its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/README.md) and [tagged configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/config.example.toml). For this checkout, use its [template](config.example.toml) and follow the [one-time provider instance migration](#provider-configuration-migration). The downloader below requires an official release that matches the installed version and ships an instance template.
+v12.0.0 introduces named provider instances. For a new installation, use the [v12.0.0 template](https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/config.example.toml). When upgrading, follow the [one-time provider instance migration](#provider-configuration-migration). If you still use v11.2.0 with interface tables, use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/README.md) and [template](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/config.example.toml). For v10.1.0, follow its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/README.md) and [tagged configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/config.example.toml). For a development checkout, use its own [template](config.example.toml). The downloader below requires an official release that matches the installed version and ships an instance template.
 
 Upgrading to v10.0.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v8 provider options migration](#provider-options-migration).
 
@@ -197,7 +197,7 @@ else:
 PY
 ```
 
-If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `11.2.0` always selects the official `v11.2.0` template here. The script rejects its old interface tables before creating a file. Use the checkout’s own template when testing the unreleased changes.
+If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. The downloader uses the installed version’s tag and rejects older interface tables, including the v11.2.0 template.
 
 Adjust the enabled providers in your file. Only providers that require credentials use `api_key_env` in the default template. Providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only. Credential values remain in the daemon process environment.
 
@@ -1658,7 +1658,7 @@ api_url = "https://api.openalex.org"
 [providers.dblp]
 [[providers.dblp.search_publ]]
 enabled = true
-extra_body.app = "agent-search-gateway_11.2.0"
+extra_body.app = "agent-search-gateway_12.0.0"
 # extra_body.h = 10
 
 [[providers.dblp.credentials]]
