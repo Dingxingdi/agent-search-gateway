@@ -153,13 +153,13 @@
       Those modules are not a stable SDK.
     </div>
 
-    <h2>Install the v11.2.0 release</h2>
-    <p>v11.2.0 uses interface tables. Follow its
-      <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/README.md">tagged guide</a>
-      and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/config.example.toml">configuration template</a>.</p>
+    <h2>Install the v12.0.0 release</h2>
+    <p>v12.0.0 introduces named provider instances. See the
+      <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/README.md">tagged guide</a>
+      and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/config.example.toml">configuration template</a>.</p>
     <p>Use Python 3.11 or newer on a Unix-like system with uv. For a checkout, choose one
       install command below. The commented alternative includes the MCP server dependencies.</p>
-    <pre><code>git clone --branch v11.2.0 https://github.com/Dingxingdi/agent-search-gateway.git
+    <pre><code>git clone --branch v12.0.0 https://github.com/Dingxingdi/agent-search-gateway.git
 cd agent-search-gateway
 uv tool install .
 # For MCP, replace the last command with
@@ -170,7 +170,7 @@ uv tool install .
 
     <section id="provider-options">
       <h2>Provider options</h2>
-      <p>The instance example below requires the current development checkout or a release with provider instances. The v11.2.0 CLI rejects this syntax.</p>
+      <p>The example below requires v12.0.0 or later. The v11.2.0 CLI rejects this syntax.</p>
       <p>Stop the old daemon and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-configuration-migration">migrate your configuration and clients together</a>.
         Run <code>asg doctor</code>, start the daemon and check <code>asg status</code> in another terminal.
         With the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#named-instance-example">named instance example</a>,

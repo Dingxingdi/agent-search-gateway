@@ -68,7 +68,7 @@ def download(monkeypatch: pytest.MonkeyPatch) -> Mock:
 @pytest.mark.parametrize(
     ("version", "tag"),
     [
-        ("11.2.0", "v11.2.0"),
+        ("12.0.0", "v12.0.0"),
         ("0.10.2rc0", "v0.10.2-rc.0"),
         ("12.0.0a14", "v12.0.0-pre.14"),
     ],

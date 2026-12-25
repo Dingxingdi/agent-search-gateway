@@ -4,7 +4,7 @@
 
 ## Supported user-facing interfaces
 
-This policy covers the unreleased provider instance migration. For installed releases, see the [v11.2.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/docs/public-interface.md), [v11.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.1.0/docs/public-interface.md), [v11.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.0.0/docs/public-interface.md), [v10.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/docs/public-interface.md), or [v9.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/docs/public-interface.md).
+This policy covers v12.0.0, which introduces named provider instances. For earlier releases, see the [v11.2.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/docs/public-interface.md), [v11.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.1.0/docs/public-interface.md), [v11.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.0.0/docs/public-interface.md), [v10.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/docs/public-interface.md), or [v9.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/docs/public-interface.md).
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
