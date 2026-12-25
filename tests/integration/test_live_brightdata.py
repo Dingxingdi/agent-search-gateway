@@ -17,27 +17,34 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 
-from agent_search_gateway import cli
-from agent_search_gateway.config import ResolvedConfig, load_toml
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.cli.parser import build_parser
+from agent_search_gateway.config.loader import load_toml
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import (
+    KeywordSearchHit,
+    StageDecision,
+    URLFetchCandidate,
+)
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import StageDecision, URLStatus
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.response import ResponseHeaders
-from agent_search_gateway.providers.web.brightdata import (
+from agent_search_gateway.providers.native.brightdata.request import (
     _RECOVERABLE_SEARCH_CODES,
-    BrightDataAdapter,
+    BrightDataFetch,
+    BrightDataSearch,
     _bounded_header,
     _search_upstream_status,
 )
-from agent_search_gateway.runtime import Runtime
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.providers.response import ResponseHeaders
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.integration.test_live_deepseek import (
     _Body,
     _body,
@@ -204,11 +211,9 @@ class _Probe:
 
     def observe_adapter(self, runtime: Runtime, stack: ExitStack) -> None:
         """Observe the real member's return before the gateway processes or rejects it."""
-        (provider,) = runtime.web_search_providers or runtime.web_fetch_providers
-        adapter = only_member(provider).adapter.web
-        if not isinstance(adapter, BrightDataAdapter):
-            raise _Rejected("wrong_adapter")
-        search, fetch = adapter.search, adapter.fetch
+        interface = "web" if self.stage == "search" else "fetch"
+        bound = runtime.bindings.directory[InstanceKey("brightdata", interface)]
+        adapter = only_member(bound.target).adapter.require_web(("request", interface))
 
         async def observed_search(
             query: str, *, effective_options: PreparedOptions | None = None
@@ -229,8 +234,14 @@ class _Probe:
                 self.adapter_count = 1
             return candidate
 
-        observer = observed_search if self.stage == "search" else observed_fetch
-        stack.enter_context(patch.object(adapter, self.stage, observer))
+        if self.stage == "search" and isinstance(adapter, BrightDataSearch):
+            search = adapter.search
+            stack.enter_context(patch.object(adapter, "search", observed_search))
+        elif self.stage == "fetch" and isinstance(adapter, BrightDataFetch):
+            fetch = adapter.fetch
+            stack.enter_context(patch.object(adapter, "fetch", observed_fetch))
+        else:
+            raise _Rejected("wrong_adapter")
 
     def verify_gateway(
         self, store: URLStore, results_dir: Path, code: int, stdout: str, stderr: str
@@ -339,8 +350,7 @@ def _resolved(stage: str, source: Mapping[str, object], env: Mapping[str, str]) 
         if field in effective
     }
     return build_live_config(
-        "brightdata",
-        "web" if stage == "search" else "fetch",
+        InstanceKey("brightdata", "web" if stage == "search" else "fetch"),
         {ref: env[ref]},
         attempts=1,
         timeout=30,
@@ -414,7 +424,7 @@ async def _run_case(
             async with asyncio.timeout_at(deadline - 5):
                 with ExitStack() as observers:
                     probe.observe_adapter(runtime, observers)
-                    argv = _search_argv("brightdata", _QUERY)
+                    argv = _search_argv("brightdata", _QUERY, "web")
                     if stage == "fetch":
                         argv = ["fetch", _TARGET]
                         for name in ("judge", "safety"):
@@ -428,7 +438,7 @@ async def _run_case(
                         probe.uncached_before = runtime.store.get(normalize_url(_TARGET)) is None
                         if not probe.uncached_before:
                             raise _Rejected("preexisting_record")
-                    args = cli.build_parser().parse_args(argv)
+                    args = build_parser().parse_args(argv)
                     code = await cli.run_command(args, paths, stdout=stdout, stderr=stderr)
         daemon_finished = True
         accepted = probe.verify_gateway(

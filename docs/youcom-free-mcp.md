@@ -7,13 +7,17 @@ Search and Fetch remain independent capabilities of the same provider.
 
 The [main example configuration](../config.example.toml) retains its original
 disabled REST configuration. To use only free MCP, replace the entire
-`[providers.youcom]` table, including any interface subtables and every
+`[providers.youcom]` table, including any endpoint arrays and every
 `[[providers.youcom.credentials]]` entry, with the following configuration.
 
 ```toml
 [providers.youcom]
-web.enabled = true
-fetch.enabled = true
+
+[[providers.youcom.search]]
+enabled = true
+
+[[providers.youcom.contents]]
+enabled = true
 
 [[providers.youcom.credentials]]
 api_url = "https://api.you.com/mcp/free"
@@ -22,8 +26,7 @@ api_url = "https://api.you.com/mcp/free"
 The same copyable table is available in
 [config.youcom-free.fragment.toml](../config.youcom-free.fragment.toml). It is a
 replacement fragment, not a complete gateway configuration. Do not append it
-alongside an existing table with the same name. Set either capability to
-`false` if you only need Search or Fetch.
+alongside an existing table with the same name. Set `enabled = false` on either instance if you only need Search or Fetch.
 
 Delete the `api_key_env` line when switching to free MCP. An existing
 `YDC_API_KEY` environment variable may remain: the gateway does not automatically
@@ -33,6 +36,8 @@ request.
 
 Use the exact complete URL `https://api.you.com/mcp/free`. The adapter sends MCP
 tool calls to that endpoint without appending REST Search or Fetch paths.
+The `search` and `contents` instances share the same member. Select Search with `asg search --keywords retrieval --providers '{"youcom":[{"instance":"search"}]}'`. Use `asg status` to confirm these names after a restart.
+
 With this sample, `you-search` receives the query without a `count` and
 `you-extract` receives only the target URL. Leave Fetch options empty for
 the free tool. The gateway forwards supplied native fields as tool arguments,

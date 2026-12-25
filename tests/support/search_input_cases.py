@@ -1,8 +1,4 @@
-"""Handwritten input expectations from the unified-search design, testing section 3.
-
-Overlay only the named fields on the corresponding operation case. Keep each
-branch explicit and independent of the provider's selection or encoding code.
-"""
+"""Wire expectations for provider instances, testing design §4.1."""
 
 import json
 from dataclasses import dataclass
@@ -13,11 +9,11 @@ from urllib.parse import urlencode
 import httpx
 
 from agent_search_gateway import __version__
+from agent_search_gateway.contracts.instances import EndpointBinding, NativeAdapter
+from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.registry import AcademicProviderRegistration
-from agent_search_gateway.providers.contracts import AcademicSearchProvider, KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.registry import WebProviderRegistration
+from tests.support.endpoint_cases import CaseKey
 from tests.support.http import RecordingJsonExecutor
 from tests.support.provider_option_cases import OperationCase
 
@@ -26,20 +22,24 @@ TERMS = ("-noise", '"graph  sampling"', "OR", "雪", "+%&")
 Q = "Which  studies compare graphs? 中文 +%&"
 
 Fields: TypeAlias = dict[str, object]
-Expected: TypeAlias = Fields | tuple[Fields, Fields] | None
 
 
 @dataclass(frozen=True)
 class InputCase:
-    family: str
-    name: str
-    terms: Expected
-    question: Expected
-    both: Expected
+    key: CaseKey
+    terms: Fields | None
+    question: Fields | None
+    both: Fields | None
     override: Fields | None = None
+    both_query: str = Q
 
-    def expected(self, mode: str) -> Expected:
-        return {"terms": self.terms, "question": self.question, "both": self.both}[mode]
+    def expectation(self, mode: str) -> tuple[str | None, Fields | None]:
+        query, fields = {
+            "terms": (K, self.terms),
+            "question": (Q, self.question),
+            "both": (self.both_query, self.both),
+        }[mode]
+        return (query, fields) if fields is not None else (None, None)
 
 
 def _query(text: str) -> Fields:
@@ -52,71 +52,91 @@ def _google(text: str, *, bright: bool = False) -> Fields:
     return {"url": f"https://www.google.com/search?{query}{suffix}"}
 
 
-def _baidu(web: str, agentic: str) -> tuple[Fields, Fields]:
-    return (
-        {"messages": [{"role": "user", "content": web}], "edition": "pro"},
-        {"query": agentic, "count": 4},
-    )
+def _baidu(text: str) -> Fields:
+    return {"messages": [{"role": "user", "content": text}], "edition": "pro"}
 
 
-def _zhihu(site: str, global_query: str) -> tuple[Fields, Fields]:
-    return {"Query": site, "Count": "5"}, {"Query": global_query, "Count": "3"}
-
-
-# Endpoint references and rationale: docs/designs/architectures/20261216-unified-search.md §3.3.
 WEB_CASES = (
-    InputCase("web", "epochal", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "tavily", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "firecrawl", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "exa", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "linkup", {"q": K}, {"q": Q}, {"q": Q}),
-    InputCase("web", "brave", {"q": K}, {"q": Q}, {"q": Q}),
-    InputCase("web", "anysearch", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "tinyfish", _query(K), _query(Q), {"query": K, "purpose": Q}),
+    InputCase(("epochal", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("tavily", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("firecrawl", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("exa", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("linkup", "search", "web"), {"q": K}, {"q": Q}, {"q": Q}),
+    InputCase(("brave", "web_search", "web"), {"q": K}, {"q": Q}, {"q": Q}),
+    InputCase(("anysearch", "search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(
-        "web", "parallel", {"search_queries": [K]}, None, {"search_queries": [K], "objective": Q}
+        ("tinyfish", "search", "web"),
+        _query(K),
+        _query(Q),
+        {"query": K, "purpose": Q},
+        both_query=K,
     ),
     InputCase(
-        "web",
-        "brightdata",
+        ("parallel", "search", "web"),
+        {"search_queries": [K]},
+        None,
+        {"search_queries": [K], "objective": Q},
+        both_query=K,
+    ),
+    InputCase(
+        ("brightdata", "request", "web"),
         _google(K, bright=True),
         _google(Q, bright=True),
         _google(Q, bright=True),
     ),
-    InputCase("web", "scrape_do", {"q": K}, {"q": Q}, {"q": Q}),
-    InputCase("web", "zenrows", _google(K), _google(Q), _google(Q)),
-    InputCase("web", "decodo", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "scrapingdog", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "scrapegraphai", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "scraperapi", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "serpapi", {"q": K}, {"q": Q}, {"q": Q}),
-    InputCase("web", "yuanbao", {"Query": K}, {"Query": Q}, {"Query": Q}),
+    InputCase(("scrape_do", "google_search", "web"), {"q": K}, {"q": Q}, {"q": Q}),
+    InputCase(("zenrows", "scrape", "web"), _google(K), _google(Q), _google(Q)),
+    InputCase(("decodo", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("scrapingdog", "google", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("scrapegraphai", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("scraperapi", "google_search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("serpapi", "search", "web"), {"q": K}, {"q": Q}, {"q": Q}),
+    InputCase(("yuanbao", "search_pro", "web"), {"Query": K}, {"Query": Q}, {"Query": Q}),
     InputCase(
-        "web",
-        "zhihu",
-        _zhihu(K, K),
-        _zhihu(Q, Q),
-        _zhihu(K, Q),
-        {"zhihu_search": {"Count": 5}, "global_search": {"Count": 3}},
+        ("zhihu", "zhihu_search", "web"),
+        {"Query": K, "Count": "5"},
+        {"Query": Q, "Count": "5"},
+        {"Query": K, "Count": "5"},
+        {"Count": 5},
+        both_query=K,
     ),
-    InputCase("web", "doubao", {"Query": K}, {"Query": Q}, {"Query": Q}),
-    InputCase("web", "youcom", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "keenable", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "open_websearch", _query(K), _query(Q), _query(Q)),
     InputCase(
-        "web",
-        "baiduqianfan",
-        _baidu(K, K),
-        _baidu(Q, Q),
-        _baidu(Q, Q),
-        {"web_search": {"edition": "pro"}, "agentic_search": {"count": 4}},
+        ("zhihu", "global_search", "web"),
+        {"Query": K, "Count": "3"},
+        {"Query": Q, "Count": "3"},
+        {"Query": Q, "Count": "3"},
+        {"Count": 3},
     ),
-    InputCase("web", "langsearch", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "nimble", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "context_dev", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "valyu", _query(K), _query(Q), _query(K)),
-    InputCase("web", "apify", _query(K), _query(Q), _query(Q)),
-    InputCase("web", "deepseek", _query(K), _query(Q), {"query": K, "ori_question": Q}),
+    InputCase(("doubao", "web_search", "web"), {"Query": K}, {"Query": Q}, {"Query": Q}),
+    InputCase(("youcom", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("keenable", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("open_websearch", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(
+        ("baiduqianfan", "web_search", "web"),
+        _baidu(K),
+        _baidu(Q),
+        _baidu(Q),
+        {"edition": "pro"},
+    ),
+    InputCase(
+        ("baiduqianfan", "agentic_search", "web"),
+        {"query": K, "count": 4},
+        {"query": Q, "count": 4},
+        {"query": Q, "count": 4},
+        {"count": 4},
+    ),
+    InputCase(("langsearch", "web_search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("nimble", "search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("context_dev", "web_search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("valyu", "search", "web"), _query(K), _query(Q), _query(K), both_query=K),
+    InputCase(("apify", "web_search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(
+        ("deepseek", "search", "web"),
+        _query(K),
+        _query(Q),
+        {"query": K, "ori_question": Q},
+        both_query=K,
+    ),
 )
 
 _ARXIV_TERMS: Fields = {
@@ -127,26 +147,34 @@ _ARXIV_TERMS: Fields = {
     )
 }
 ACADEMIC_CASES = (
-    InputCase("academic", "arxiv", _ARXIV_TERMS, None, _ARXIV_TERMS),
-    InputCase("academic", "semantic_scholar", _query(K), _query(Q), _query(K)),
-    InputCase("academic", "openalex", {"search": K}, {"search": Q}, {"search": K}),
-    InputCase("academic", "dblp", {"q": K}, {"q": Q}, {"q": K}),
+    InputCase(("arxiv", "query", "academic"), _ARXIV_TERMS, None, _ARXIV_TERMS, both_query=K),
     InputCase(
-        "academic",
-        "crossref",
+        ("semantic_scholar", "paper_search", "academic"),
+        _query(K),
+        _query(Q),
+        _query(K),
+        both_query=K,
+    ),
+    InputCase(
+        ("openalex", "works", "academic"), {"search": K}, {"search": Q}, {"search": K}, both_query=K
+    ),
+    InputCase(("dblp", "search_publ", "academic"), {"q": K}, {"q": Q}, {"q": K}, both_query=K),
+    InputCase(
+        ("crossref", "works", "academic"),
         {"query": K, "filter": "type:journal-article"},
         {"query": Q, "filter": "type:journal-article"},
         {"query": Q, "filter": "type:journal-article"},
         {"filter": "type:journal-article"},
     ),
-    InputCase("academic", "core", {"q": K}, {"q": Q}, {"q": Q}),
-    InputCase("academic", "valyu", _query(K), _query(Q), _query(K)),
+    InputCase(("core", "search_works", "academic"), {"q": K}, {"q": Q}, {"q": Q}),
+    InputCase(("valyu", "search", "academic"), _query(K), _query(Q), _query(K), both_query=K),
+    InputCase(("alphaxiv", "lookup_paper", "academic"), _query(K), None, _query(K), both_query=K),
     InputCase(
-        "academic",
-        "alphaxiv",
-        _query(K),
+        ("alphaxiv", "discover_papers", "academic"),
         None,
-        (_query(K), {"keywords": list(TERMS), "question": Q, "difficulty": 5}),
+        None,
+        {"keywords": list(TERMS), "question": Q, "difficulty": 5},
+        both_query=K,
     ),
 )
 
@@ -159,39 +187,39 @@ YOU_HITS = [
 REFLECTION = "private-option-value"
 
 
-def academic_adapter(
-    registration: AcademicProviderRegistration,
+def native_adapter(
+    key: CaseKey,
+    binding: EndpointBinding,
     executor: HttpExecutor | RecordingJsonExecutor,
     case: OperationCase,
     *,
     api_key: str = "PRIVATE_AUTH",
-) -> AcademicSearchProvider:
-    credentials = {}
-    if registration.authentication != "none":
-        credentials["api_key"] = SecretValue(api_key)
-    if registration.contact != "none":
-        credentials["contact_email"] = SecretValue("contact@example.test")
-    adapter = registration.factory(executor=executor, api_url=case.api_url, **credentials)
-    assert isinstance(adapter, AcademicSearchProvider)
-    return adapter
+) -> NativeAdapter:
+    """Exercise a single factory with independent fixture credentials."""
+    name, _, interface = key
+    if interface in ("academic", "resolve"):
+        credentials = {}
+        if name in {"semantic_scholar", "openalex", "core", "valyu", "alphaxiv"}:
+            credentials["api_key"] = SecretValue(api_key)
+        if name in {"openalex", "crossref", "unpaywall"}:
+            credentials["contact_email"] = SecretValue("contact@example.test")
+        return binding.factory(executor=executor, api_url=case.api_url, **credentials)
+    settings = _web_settings(name, case, keyed=name not in {"jina", "open_websearch"})
+    return binding.factory(name=name, http_executor=executor, **settings)
 
 
-def web_adapter(
-    registration: WebProviderRegistration,
-    executor: HttpExecutor | RecordingJsonExecutor,
-    case: OperationCase,
-) -> object:
+def _web_settings(name: str, case: OperationCase, *, keyed: bool) -> dict[str, object]:
     settings: dict[str, object] = {"api_url": case.api_url}
-    if registration.name in {"apify", "tinyfish"}:
+    if name in {"apify", "tinyfish"}:
         settings = {
             "search_api_url": "https://api.example.test/custom-search",
             "fetch_api_url": "https://api.example.test/custom-fetch",
         }
-    if registration.name == "brightdata":
+    if name == "brightdata":
         settings.update(search_zone="search-zone", fetch_zone="fetch-zone")
-    if registration.requires_api_key or registration.name == "youcom":
+    if keyed:
         settings["secret"] = SecretValue("PRIVATE_AUTH")
-    return registration.factory(name=registration.name, http_executor=executor, **settings)
+    return settings
 
 
 def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:

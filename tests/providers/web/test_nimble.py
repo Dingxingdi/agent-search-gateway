@@ -5,19 +5,19 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import (
     DiagnosticText,
     KeyValueFormatter,
     SecretRedactor,
     SecretValue,
 )
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.nimble import extract, search
+from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web import nimble
-from agent_search_gateway.providers.web.common import JsonRequester
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor, recording_response_transport
 from tests.support.logging import without_debug_body_previews
@@ -29,10 +29,18 @@ _TARGET = normalize_url("https://example.test/guide")
 _SUCCESS = {"status": "success", "url": str(_TARGET)}
 
 
-def _adapter(
+def _search_adapter(
     executor: JsonRequester, base: str = "https://nimble.example.test"
-) -> nimble.NimbleAdapter:
-    return nimble.NimbleAdapter(
+) -> search.NimbleSearch:
+    return search.NimbleSearch(
+        name="nimble", api_url=base, secret=SecretValue("PRIVATE_AUTH"), http_executor=executor
+    )
+
+
+def _fetch_adapter(
+    executor: JsonRequester, base: str = "https://nimble.example.test"
+) -> extract.NimbleExtract:
+    return extract.NimbleExtract(
         name="nimble", api_url=base, secret=SecretValue("PRIVATE_AUTH"), http_executor=executor
     )
 
@@ -47,7 +55,7 @@ def _adapter(
 )
 async def test_nimble_search_posts_metadata_only_request(base: str, route: str) -> None:
     executor = RecordingJsonExecutor([json.loads(_FIXTURE.read_text(encoding="utf-8"))])
-    adapter = _adapter(executor, base)
+    adapter = _search_adapter(executor, base)
     query = "  café！ 雪?  "
     hits = await adapter.search(query)
 
@@ -70,14 +78,14 @@ async def test_nimble_search_posts_metadata_only_request(base: str, route: str) 
 @pytest.mark.parametrize("metadata", [{}, {"title": None, "description": None}])
 async def test_nimble_search_accepts_optional_metadata(metadata: dict[str, object]) -> None:
     url = "https://example.test/"
-    adapter = _adapter(RecordingJsonExecutor([{"results": [{"url": url, **metadata}]}]))
+    adapter = _search_adapter(RecordingJsonExecutor([{"results": [{"url": url, **metadata}]}]))
     assert await adapter.search("query") == [KeywordSearchHit(url, "", "")]
 
 
 async def test_nimble_search_ignores_unsolicited_content() -> None:
     url = "https://example.test/"
     payload = {"answer": {"text": "unrequested"}, "results": [{"url": url, "content": [42]}]}
-    assert await _adapter(RecordingJsonExecutor([payload])).search("q") == [
+    assert await _search_adapter(RecordingJsonExecutor([payload])).search("q") == [
         KeywordSearchHit(url, "", "")
     ]
 
@@ -85,7 +93,7 @@ async def test_nimble_search_ignores_unsolicited_content() -> None:
 @pytest.mark.parametrize("payload", [[], {}, {"results": None}, {"results": {}}])
 async def test_nimble_search_requires_results_array(payload: object) -> None:
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).search("q")
+        await _search_adapter(RecordingJsonExecutor([payload])).search("q")
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
 
 
@@ -101,7 +109,7 @@ async def test_nimble_search_retains_valid_neighbors() -> None:
         {"url": first, "description": []},
         {"url": last},
     ]
-    assert await _adapter(RecordingJsonExecutor([{"results": results}])).search("q") == [
+    assert await _search_adapter(RecordingJsonExecutor([{"results": results}])).search("q") == [
         KeywordSearchHit(first, "", ""),
         KeywordSearchHit(last, "", ""),
     ]
@@ -126,7 +134,7 @@ async def test_nimble_search_reports_one_candidate_summary(
     reasons: dict[str, int],
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    hits = await _adapter(RecordingJsonExecutor([{"results": items}])).search("q")
+    hits = await _search_adapter(RecordingJsonExecutor([{"results": items}])).search("q")
     assert len(hits) == accepted
     summaries = [
         vars(record)["gateway_fields"]
@@ -178,10 +186,10 @@ async def test_nimble_search_classifies_http_response(
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="nimble")
         if code is None:
-            assert await _adapter(executor).search("query") == []
+            assert await _search_adapter(executor).search("query") == []
         else:
             with pytest.raises(ExecutionFailure) as caught:
-                await _adapter(executor).search("query")
+                await _search_adapter(executor).search("query")
             assert caught.value.code == code
             if status == 401:
                 assert caught.value.message == "nimble/search: HTTP status 401"
@@ -200,12 +208,12 @@ async def test_nimble_search_diagnostic_exception_preserves_success(
     def unavailable(response: ResponseContext[object]) -> dict[str, object]:
         raise ValueError("diagnostics unavailable")
 
-    monkeypatch.setattr(nimble, "_search_response_diagnostics", unavailable)
+    monkeypatch.setattr(search, "_search_response_diagnostics", unavailable)
     url = "https://example.test/"
     response = httpx.Response(200, json={"results": [{"url": url}]})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
-        assert await _adapter(executor).search("query") == [KeywordSearchHit(url, "", "")]
+        assert await _search_adapter(executor).search("query") == [KeywordSearchHit(url, "", "")]
 
 
 async def test_nimble_search_keeps_unselected_text_out_of_diagnostics(
@@ -222,7 +230,7 @@ async def test_nimble_search_keeps_unselected_text_out_of_diagnostics(
     response = httpx.Response(200, json=payload)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
-        assert await _adapter(executor).search("PRIVATE_QUERY") == [
+        assert await _search_adapter(executor).search("PRIVATE_QUERY") == [
             KeywordSearchHit("https://example.test/", "PRIVATE_TITLE", "")
         ]
     formatter = KeyValueFormatter(SecretRedactor([SecretValue("PRIVATE_AUTH")]))
@@ -233,7 +241,7 @@ async def test_nimble_search_keeps_unselected_text_out_of_diagnostics(
 async def test_nimble_fetch_requires_successful_matching_markdown() -> None:
     payload = json.loads(_EXTRACT_FIXTURE.read_text(encoding="utf-8"))
     executor = RecordingJsonExecutor([payload])
-    candidate = await _adapter(executor, "https://nimble.example.test/prefix/").fetch(_TARGET)
+    candidate = await _fetch_adapter(executor, "https://nimble.example.test/prefix/").fetch(_TARGET)
     [request] = executor.requests
     assert (request.method, request.url, request.stage) == (
         "POST",
@@ -250,7 +258,7 @@ async def test_nimble_fetch_requires_successful_matching_markdown() -> None:
 async def test_nimble_fetch_accepts_an_explicit_root_path() -> None:
     target = normalize_url("https://example.test")
     payload = {"status": "success", "url": "https://example.test/", "data": {"markdown": "Guide"}}
-    candidate = await _adapter(RecordingJsonExecutor([payload])).fetch(target)
+    candidate = await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(target)
     assert candidate == URLFetchCandidate("Guide", "Guide")
 
 
@@ -260,10 +268,12 @@ async def test_nimble_fetch_diagnostic_exception_preserves_success(
     def unavailable(*args: object) -> dict[str, object]:
         raise ValueError("diagnostics unavailable")
 
-    monkeypatch.setattr(nimble, "fetch_response_diagnostics", unavailable)
+    monkeypatch.setattr(extract, "fetch_response_diagnostics", unavailable)
     response = httpx.Response(200, content=_EXTRACT_FIXTURE.read_bytes())
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        adapter = _adapter(HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble"))
+        adapter = _fetch_adapter(
+            HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
+        )
         assert (await adapter.fetch(_TARGET)).content == "# Guide\n\n  Example code.\n"
 
 
@@ -275,7 +285,9 @@ async def test_nimble_fetch_propagates_exhausted_transport_failure() -> None:
         raise httpx.ConnectError("unavailable", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(disconnected)) as client:
-        adapter = _adapter(HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="nimble"))
+        adapter = _fetch_adapter(
+            HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="nimble")
+        )
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.fetch(_TARGET)
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
@@ -306,7 +318,9 @@ async def test_nimble_fetch_classifies_http_response(
         body = _EXTRACT_FIXTURE.read_bytes()
     response = httpx.Response(status, content=body)
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
-        adapter = _adapter(HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble"))
+        adapter = _fetch_adapter(
+            HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="nimble")
+        )
         if code is None:
             assert (await adapter.fetch(_TARGET)).content == "# Guide\n\n  Example code.\n"
         else:
@@ -331,7 +345,7 @@ async def test_nimble_fetch_selects_only_scalar_business_diagnostics(nested: boo
         "trace": "extra",
     }
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
+        await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
     fields = caught.value.diagnostics
     assert fields["category"] == "provider_response"
     assert fields["semantic_result"] == "error"
@@ -363,7 +377,7 @@ async def test_nimble_fetch_selects_only_scalar_business_diagnostics(nested: boo
 )
 async def test_nimble_fetch_marks_invalid_markdown_envelopes(payload: object) -> None:
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
+        await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
     assert caught.value.diagnostics == {"category": "invalid_envelope", "semantic_result": "error"}
 
 
@@ -382,7 +396,7 @@ async def test_nimble_fetch_marks_invalid_markdown_envelopes(payload: object) ->
 async def test_nimble_fetch_requires_matching_final_url(fields: dict[str, object]) -> None:
     payload = {"status": "success", "data": {"markdown": "page"}, **fields}
     with pytest.raises(ExecutionFailure):
-        await _adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
+        await _fetch_adapter(RecordingJsonExecutor([payload])).fetch(_TARGET)
 
 
 @pytest.mark.parametrize(
@@ -415,6 +429,6 @@ async def test_nimble_fetch_requires_exact_success_status(fields: dict[str, obje
     payload = {"url": str(_TARGET), "data": {"markdown": "page"}, **fields}
     executor = RecordingJsonExecutor([payload])
     with pytest.raises(ExecutionFailure) as caught:
-        await _adapter(executor).fetch(_TARGET)
+        await _fetch_adapter(executor).fetch(_TARGET)
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     assert len(executor.requests) == 1

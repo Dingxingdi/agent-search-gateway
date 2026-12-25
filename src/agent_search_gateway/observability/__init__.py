@@ -1,0 +1,71 @@
+"""Secret-safe structured observability primitives."""
+
+from .context import (
+    CredentialIdentity,
+    agent_model_context,
+    agent_model_is_private,
+    credential_context,
+    current_credential,
+    fetch_stage_context,
+    search_invocation_context,
+)
+from .diagnostics import (
+    CANDIDATE_REJECTION_REASONS,
+    DIAGNOSTIC_TEXT_LIMITS,
+    DiagnosticText,
+    safe_rejection_counts,
+)
+from .logging import (
+    LOG_BACKUP_COUNT,
+    LOG_MAX_BYTES,
+    DebugLoggingSession,
+    FileHandlerFactory,
+    KeyValueFormatter,
+    SafeRotatingFileHandler,
+    configure_debug_logging,
+    elapsed_ms,
+    log_event,
+    log_upstream_body_preview,
+    make_input_preview_projector,
+    seconds_to_ms,
+)
+from .redaction import (
+    SecretRedactingFilter,
+    SecretRedactor,
+    SecretValue,
+    http_endpoint_for_log,
+    normalize_log_reason,
+    target_url_for_log,
+)
+
+__all__ = [
+    "CANDIDATE_REJECTION_REASONS",
+    "CredentialIdentity",
+    "DIAGNOSTIC_TEXT_LIMITS",
+    "DebugLoggingSession",
+    "DiagnosticText",
+    "FileHandlerFactory",
+    "KeyValueFormatter",
+    "LOG_BACKUP_COUNT",
+    "LOG_MAX_BYTES",
+    "SafeRotatingFileHandler",
+    "SecretRedactingFilter",
+    "SecretRedactor",
+    "SecretValue",
+    "agent_model_context",
+    "agent_model_is_private",
+    "configure_debug_logging",
+    "credential_context",
+    "current_credential",
+    "elapsed_ms",
+    "fetch_stage_context",
+    "http_endpoint_for_log",
+    "log_event",
+    "log_upstream_body_preview",
+    "make_input_preview_projector",
+    "normalize_log_reason",
+    "safe_rejection_counts",
+    "search_invocation_context",
+    "seconds_to_ms",
+    "target_url_for_log",
+]

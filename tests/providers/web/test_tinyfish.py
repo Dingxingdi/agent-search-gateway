@@ -1,17 +1,20 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.search_inputs import SearchInputs
-from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.native.tinyfish.fetch import TinyFishFetch
+from agent_search_gateway.providers.native.tinyfish.search import TinyFishSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
+from tests.support.native_config import resolve_with_postprocessor
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/tinyfish"
 
@@ -42,14 +45,15 @@ async def test_tinyfish_binds_purpose_only_when_eligible(
     query: str,
     purpose: str | None,
 ) -> None:
-    registration = build_default_registry().require("tinyfish")
-    policy = registration.operation_policies["search"]
+    registration = builtin_definitions()["tinyfish"].endpoints["search"].bindings["web"]
+    policy = registration.policy
+    assert policy is not None and registration.bind_search is not None
     options = prepare_options(policy, configured, override)
     bound = registration.bind_search(SearchInputs(terms, question), options, policy)
     assert bound is not None and bound.options is not None
     assert bound.options.values == {**configured, **override}
     executor = RecordingJsonExecutor([{"results": []}])
-    adapter = TinyFishAdapter(
+    adapter = TinyFishSearch(
         name="tinyfish",
         search_api_url="https://search.test",
         fetch_api_url="https://fetch.test",
@@ -65,7 +69,14 @@ async def test_tinyfish_binds_purpose_only_when_eligible(
 
 async def test_tinyfish_adapter_uses_separate_search_and_fetch_base_urls() -> None:
     executor = RecordingJsonExecutor([_fixture("search.json"), _fixture("fetch.json")])
-    adapter = TinyFishAdapter(
+    adapter = TinyFishSearch(
+        name="tinyfish",
+        search_api_url="https://search.tiny.example.test/",
+        fetch_api_url="https://fetch.tiny.example.test/",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+    fetch_adapter = TinyFishFetch(
         name="tinyfish",
         search_api_url="https://search.tiny.example.test/",
         fetch_api_url="https://fetch.tiny.example.test/",
@@ -75,9 +86,9 @@ async def test_tinyfish_adapter_uses_separate_search_and_fetch_base_urls() -> No
     assert await adapter.search("hello world") == [
         KeywordSearchHit("https://example.com/tiny", "TinyFish result", "TinyFish snippet")
     ]
-    assert await adapter.fetch(normalize_url("https://example.com/tiny")) == URLFetchCandidate(
-        "TinyFish fetched markdown", "TinyFish fetched markdown"
-    )
+    assert await fetch_adapter.fetch(
+        normalize_url("https://example.com/tiny")
+    ) == URLFetchCandidate("TinyFish fetched markdown", "TinyFish fetched markdown")
 
     search_request, fetch_request = executor.requests
     assert search_request.method == "GET"
@@ -92,7 +103,7 @@ async def test_tinyfish_adapter_uses_separate_search_and_fetch_base_urls() -> No
         "image_links": False,
     }
 
-    bad = TinyFishAdapter(
+    bad = TinyFishFetch(
         name="tinyfish",
         search_api_url="https://search.tiny.example.test",
         fetch_api_url="https://fetch.tiny.example.test",
@@ -118,7 +129,7 @@ async def test_fetch_reports_safe_response_diagnostics(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import DiagnosticText
     from agent_search_gateway.providers.http import HttpExecutor
     from tests.support.web_diagnostics import assert_safe_response_diagnostic
@@ -149,7 +160,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = TinyFishAdapter(
+        adapter = TinyFishFetch(
             name="tinyfish",
             search_api_url="https://search.tiny.example.test",
             fetch_api_url="https://fetch.tiny.example.test",
@@ -177,3 +188,33 @@ async def test_fetch_reports_safe_response_diagnostics(
         assert 'upstream_message="target blocked"' in rendered
     else:
         assert "target blocked" not in rendered
+
+
+def test_tinyfish_respects_static_purpose() -> None:
+    definition = builtin_definitions()["tinyfish"]
+    binding = definition.endpoints["search"].bindings["web"]
+    assert binding.policy is not None and binding.bind_search is not None
+    policy = replace(binding.policy, endpoint_query_keys=frozenset({"purpose"}))
+    options = prepare_options(policy, {}, {})
+    bound = binding.bind_search(SearchInputs("graph", "goal?"), options, policy)
+    assert bound is not None and bound.options is not None
+    assert bound.query == "graph" and bound.options.goal is None
+
+
+@pytest.mark.parametrize("missing", ["search_api_url", "fetch_api_url"])
+def test_tinyfish_requires_both_addresses(missing: str) -> None:
+    definition = builtin_definitions()["tinyfish"]
+    assert (
+        definition.required_config_keys
+        == definition.allowed_config_keys
+        == {"search_api_url", "fetch_api_url"}
+    )
+    credential = {
+        "api_key_env": "KEY",
+        "search_api_url": "https://search.test",
+        "fetch_api_url": "https://fetch.test",
+    }
+    del credential[missing]
+    table = {"search": [{"enabled": True}], "credentials": [credential]}
+    with pytest.raises(ConfigFailure, match=missing):
+        resolve_with_postprocessor({"providers": {"tinyfish": table}}, {"KEY": "fixture"})

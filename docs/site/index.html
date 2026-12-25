@@ -153,7 +153,10 @@
       Those modules are not a stable SDK.
     </div>
 
-    <h2>Install from an official tag</h2>
+    <h2>Install the v11.2.0 release</h2>
+    <p>v11.2.0 uses interface tables. Follow its
+      <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/README.md">tagged guide</a>
+      and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/config.example.toml">configuration template</a>.</p>
     <p>Use Python 3.11 or newer on a Unix-like system with uv. For a checkout, choose one
       install command below. The commented alternative includes the MCP server dependencies.</p>
     <pre><code>git clone --branch v11.2.0 https://github.com/Dingxingdi/agent-search-gateway.git
@@ -167,11 +170,12 @@ uv tool install .
 
     <section id="provider-options">
       <h2>Provider options</h2>
-      <p>Moving to the unified <code>providers</code> configuration?
-        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-configuration-migration">Migrate each provider and review shared quotas</a>.
-        Omitting <code>interface</code> can add paid calls. With the unified configuration and
-        Parallel Web Search enabled, this example sets an <code>objective</code> for one call.</p>
-      <pre><code>asg search --keywords retrieval --providers &#39;{&quot;parallel&quot;:[{&quot;interface&quot;:&quot;web&quot;,&quot;extra_body&quot;:{&quot;objective&quot;:&quot;Find benchmark reports&quot;}}]}&#39;</code></pre>
+      <p>The instance example below requires the current development checkout or a release with provider instances. The v11.2.0 CLI rejects this syntax.</p>
+      <p>Stop the old daemon and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-configuration-migration">migrate your configuration and clients together</a>.
+        Run <code>asg doctor</code>, start the daemon and check <code>asg status</code> in another terminal.
+        With the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#named-instance-example">named instance example</a>,
+        this selects Tavily’s deep search once. Omitting <code>instance</code> also selects fast and can add charges.</p>
+      <pre><code>asg search --question &#39;Which studies evaluate retrieval?&#39; --providers &#39;{&quot;tavily&quot;:[{&quot;instance&quot;:&quot;deep&quot;,&quot;extra_body&quot;:{&quot;max_results&quot;:5}}]}&#39;</code></pre>
       <p><strong>Migrating to v10.0.0.</strong> Omitted request fields can change results and costs.
         <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#migrating-provider-request-options">Review provider settings and restore v9 values</a>
         before restarting the daemon and clients.</p>

@@ -12,9 +12,12 @@ from dataclasses import asdict, dataclass
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.credentials.rate_limit import make_rate_gate
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
-from tests.support.live_config import build_live_config, direct_adapters
+from agent_search_gateway.observability.diagnostics import diagnostic_fields_from_failure
+from agent_search_gateway.providers.native.baiduqianfan.common import QianfanClient
+from tests.support.live_config import build_live_config, direct_adapters, direct_client
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
@@ -62,11 +65,6 @@ class _Evidence(logging.Handler):
         if fields.get("provider") != "baiduqianfan":
             return
         event = getattr(record, "gateway_event", None)
-        if event == "provider_partial_failure" and fields.get("branch") in _STAGES:
-            branch = self.branches[fields["branch"]]
-            code = fields.get("upstream_code")
-            if isinstance(code, DiagnosticText) and code.text in _KNOWN_CODES:
-                branch.known_code = code.text
         if (
             event == "provider_candidates_summary"
             and fields.get("phase") == "adapter"
@@ -81,8 +79,8 @@ class _Evidence(logging.Handler):
 
 
 @contextmanager
-def _collect_evidence(evidence: _Evidence) -> Iterator[None]:
-    logger = logging.getLogger(BaiduQianfanAdapter.__module__)
+def _collect_evidence(evidence: _Evidence, module: str) -> Iterator[None]:
+    logger = logging.getLogger(module)
     level, disabled, propagate = logger.level, logger.disabled, logger.propagate
     logger.disabled = False
     logger.propagate = False
@@ -96,23 +94,41 @@ def _collect_evidence(evidence: _Evidence) -> Iterator[None]:
         logger.disabled, logger.propagate = disabled, propagate
 
 
-async def _run(env: Mapping[str, str], client_factory: Callable[[], httpx.AsyncClient]) -> None:
-    config = build_live_config("baiduqianfan", "web", env, timeout=30)
+async def _run(
+    env: Mapping[str, str], client_factory: Callable[[], httpx.AsyncClient] | None = None
+) -> None:
+    configs = {
+        stage: build_live_config(InstanceKey("baiduqianfan", stage), env, attempts=1, timeout=30)
+        for stage in _STAGES
+    }
+    # Both endpoints use the same physical member and upstream cooldown.
+    gate = make_rate_gate(configs["web_search"].providers[0].credentials[0].rate_policy)
     evidence = _Evidence()
     started = time.monotonic()
     failed = False
     try:
-        async with client_factory() as client:
+        session = client_factory() if client_factory else direct_client(configs["web_search"])
+        async with session as client:
             client.event_hooks["request"].append(evidence.request)
             client.event_hooks["response"].append(evidence.response)
-            adapters, options = direct_adapters(config, client)
-            adapter = adapters.require_web()
-            if not isinstance(adapter, BaiduQianfanAdapter):
-                raise TypeError("Expected the Baidu Qianfan adapter")
-            with _collect_evidence(evidence):
-                # Retry-After can exceed the local backoff limit.
-                async with asyncio.timeout(_BUDGET_SECONDS):
+
+            async def run_stage(stage: str) -> None:
+                adapters, options = direct_adapters(configs[stage], client, rate_gate=gate)
+                adapter = adapters.require_web((stage, "web"))
+                if not isinstance(adapter, QianfanClient) or adapter.operation != stage:
+                    raise TypeError("Expected the matching Baidu search adapter")
+                try:
                     await adapter.search("Python 官方文档", effective_options=options)
+                except Exception as exc:
+                    code = diagnostic_fields_from_failure(exc).get("upstream_code")
+                    if isinstance(code, DiagnosticText) and code.text in _KNOWN_CODES:
+                        evidence.branches[stage].known_code = code.text
+                    evidence.branches[stage].category = "unverified"
+
+            with _collect_evidence(evidence, QianfanClient.__module__):
+                async with asyncio.timeout(_BUDGET_SECONDS), asyncio.TaskGroup() as group:
+                    for stage in _STAGES:
+                        group.create_task(run_stage(stage))
     except Exception:
         failed = True
 
@@ -123,9 +139,12 @@ async def _run(env: Mapping[str, str], client_factory: Callable[[], httpx.AsyncC
         print(
             json.dumps({"stage": stage, "elapsed_ms": elapsed_ms, **asdict(branch)}, sort_keys=True)
         )
-    if failed or any(branch.category != "verified" for branch in evidence.branches.values()):
+    if failed or any(
+        branch.category != "verified" or branch.attempts != 1
+        for branch in evidence.branches.values()
+    ):
         pytest.fail("Could not verify both Baidu search branches", pytrace=False)
 
 
 async def test_live_baidu_search() -> None:
-    await _run(os.environ, lambda: httpx.AsyncClient(limits=httpx.Limits(max_connections=None)))
+    await _run(os.environ)

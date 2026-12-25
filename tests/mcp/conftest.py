@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import pytest
 from mcp.client import Client
 
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.mcp._support import ClientMode, Frontend, captured_stdio, http_frontend
 
 
@@ -24,9 +24,11 @@ def mcp_home() -> Iterator[Path]:
 
 @pytest.fixture(params=["stdio", "streamable-http"])
 def frontend(request: pytest.FixtureRequest, mcp_home: Path) -> Frontend:
+    transport = request.param
+
     @asynccontextmanager
     async def connect(mode: ClientMode) -> AsyncIterator[Client]:
-        if request.param == "stdio":
+        if transport == "stdio":
             with captured_stdio(mcp_home, mode=mode) as capture:
                 async with capture.client as client:
                     yield client

@@ -7,30 +7,30 @@ from typing import Protocol
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.anysearch import AnySearchAdapter
-from agent_search_gateway.providers.web.brave import BraveAdapter
-from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
-from agent_search_gateway.providers.web.common import HttpRequester, JsonRequester
-from agent_search_gateway.providers.web.decodo import DecodoAdapter
-from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
-from agent_search_gateway.providers.web.exa import ExaAdapter
-from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
-from agent_search_gateway.providers.web.linkup import LinkupAdapter
-from agent_search_gateway.providers.web.parallel import ParallelAdapter
-from agent_search_gateway.providers.web.scrape_do import ScrapeDoAdapter
-from agent_search_gateway.providers.web.scrapegraphai import ScrapeGraphAIAdapter
-from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
-from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
-from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
-from agent_search_gateway.providers.web.tinyfish import TinyFishAdapter
-from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
+from agent_search_gateway.providers.native.anysearch.search import AnySearchAdapter
+from agent_search_gateway.providers.native.brave.web_search import BraveWebSearch
+from agent_search_gateway.providers.native.brightdata.request import BrightDataSearch
+from agent_search_gateway.providers.native.decodo.search import DecodoSearch
+from agent_search_gateway.providers.native.deepseek.search import DeepSeekSearch
+from agent_search_gateway.providers.native.exa.search import ExaSearch
+from agent_search_gateway.providers.native.firecrawl.search import FirecrawlSearch
+from agent_search_gateway.providers.native.linkup.search import LinkupSearch
+from agent_search_gateway.providers.native.parallel.search import ParallelSearch
+from agent_search_gateway.providers.native.scrape_do.google_search import ScrapeDoGoogleSearch
+from agent_search_gateway.providers.native.scrapegraphai.search import ScrapeGraphAISearch
+from agent_search_gateway.providers.native.scraperapi.google_search import ScraperAPIGoogleSearch
+from agent_search_gateway.providers.native.scrapingdog.google import ScrapingDogGoogle
+from agent_search_gateway.providers.native.serpapi.search import SerpApiAdapter
+from agent_search_gateway.providers.native.tavily.search import TavilySearch
+from agent_search_gateway.providers.native.tinyfish.search import TinyFishSearch
+from agent_search_gateway.providers.native.web_common import HttpRequester, JsonRequester
+from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsSearch
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.provider_option_cases import linkup_search_options
@@ -48,7 +48,7 @@ NewAdapterFactory = Callable[[RecordingHttpExecutor], _SearchAdapter]
 
 
 def _firecrawl(executor: JsonRequester) -> _SearchAdapter:
-    return FirecrawlAdapter(
+    return FirecrawlSearch(
         name="firecrawl",
         api_url="https://fire.example.test",
         secret=SecretValue("x"),
@@ -57,7 +57,7 @@ def _firecrawl(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _tavily(executor: JsonRequester) -> _SearchAdapter:
-    return TavilyAdapter(
+    return TavilySearch(
         name="tavily",
         api_url="https://tavily.example.test",
         secret=SecretValue("x"),
@@ -66,7 +66,7 @@ def _tavily(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _deepseek(executor: JsonRequester) -> _SearchAdapter:
-    return DeepSeekAdapter(
+    return DeepSeekSearch(
         name="deepseek",
         api_url="https://deepseek.example.test",
         secret=SecretValue("x"),
@@ -75,7 +75,7 @@ def _deepseek(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _exa(executor: JsonRequester) -> _SearchAdapter:
-    return ExaAdapter(
+    return ExaSearch(
         name="exa",
         api_url="https://exa.example.test",
         secret=SecretValue("x"),
@@ -84,7 +84,7 @@ def _exa(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _brave(executor: JsonRequester) -> _SearchAdapter:
-    return BraveAdapter(
+    return BraveWebSearch(
         name="brave",
         api_url="https://brave.example.test",
         secret=SecretValue("x"),
@@ -102,7 +102,7 @@ def _anysearch(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _tinyfish(executor: JsonRequester) -> _SearchAdapter:
-    return TinyFishAdapter(
+    return TinyFishSearch(
         name="tinyfish",
         search_api_url="https://search.tiny.example.test",
         fetch_api_url="https://fetch.tiny.example.test",
@@ -112,7 +112,7 @@ def _tinyfish(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _parallel(executor: JsonRequester) -> _SearchAdapter:
-    return ParallelAdapter(
+    return ParallelSearch(
         name="parallel",
         api_url="https://parallel.example.test",
         secret=SecretValue("x"),
@@ -234,7 +234,7 @@ async def test_search_adapters_keep_valid_hits_when_presentation_fields_are_malf
 
 
 async def test_linkup_skips_only_isolated_malformed_search_results() -> None:
-    adapter = LinkupAdapter(
+    adapter = LinkupSearch(
         name="linkup",
         api_url="https://linkup.example.test",
         secret=SecretValue("x"),
@@ -281,12 +281,12 @@ async def test_linkup_skips_only_isolated_malformed_search_results() -> None:
 
 
 async def _search_with_defaults(adapter: _SearchAdapter) -> list[KeywordSearchHit]:
-    options = linkup_search_options() if isinstance(adapter, LinkupAdapter) else None
+    options = linkup_search_options() if isinstance(adapter, LinkupSearch) else None
     return await adapter.search("query", effective_options=options)
 
 
 def _linkup(executor: JsonRequester) -> _SearchAdapter:
-    return LinkupAdapter(
+    return LinkupSearch(
         name="linkup",
         api_url="https://linkup.example.test",
         secret=SecretValue("x"),
@@ -295,7 +295,7 @@ def _linkup(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _brightdata(executor: HttpRequester) -> _SearchAdapter:
-    return BrightDataAdapter(
+    return BrightDataSearch(
         name="brightdata",
         api_url="https://bright.example.test",
         search_zone="search-zone",
@@ -306,7 +306,7 @@ def _brightdata(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _scrape_do(executor: HttpRequester) -> _SearchAdapter:
-    return ScrapeDoAdapter(
+    return ScrapeDoGoogleSearch(
         name="scrape_do",
         api_url="https://scrape-do.example.test",
         secret=SecretValue("x"),
@@ -315,7 +315,7 @@ def _scrape_do(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _decodo(executor: HttpRequester) -> _SearchAdapter:
-    return DecodoAdapter(
+    return DecodoSearch(
         name="decodo",
         api_url="https://decodo.example.test",
         secret=SecretValue("x"),
@@ -324,7 +324,7 @@ def _decodo(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _zenrows(executor: HttpRequester) -> _SearchAdapter:
-    return ZenRowsAdapter(
+    return ZenRowsSearch(
         name="zenrows",
         api_url="https://zenrows.example.test",
         secret=SecretValue("x"),
@@ -333,7 +333,7 @@ def _zenrows(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _scrapingdog(executor: HttpRequester) -> _SearchAdapter:
-    return ScrapingDogAdapter(
+    return ScrapingDogGoogle(
         name="scrapingdog",
         api_url="https://scrapingdog.example.test",
         secret=SecretValue("x"),
@@ -342,7 +342,7 @@ def _scrapingdog(executor: HttpRequester) -> _SearchAdapter:
 
 
 def _scrapegraphai(executor: JsonRequester) -> _SearchAdapter:
-    return ScrapeGraphAIAdapter(
+    return ScrapeGraphAISearch(
         name="scrapegraphai",
         api_url="https://scrapegraph.example.test",
         secret=SecretValue("x"),
@@ -351,7 +351,7 @@ def _scrapegraphai(executor: JsonRequester) -> _SearchAdapter:
 
 
 def _scraperapi(executor: HttpRequester) -> _SearchAdapter:
-    return ScraperAPIAdapter(
+    return ScraperAPIGoogleSearch(
         name="scraperapi",
         api_url="https://scraperapi.example.test",
         secret=SecretValue("x"),

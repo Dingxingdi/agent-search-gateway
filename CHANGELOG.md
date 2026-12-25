@@ -8,6 +8,11 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking change.** [Migrate provider configuration and clients together](README.md#provider-configuration-migration). Native endpoint arrays and named LLM and Agent instances replace interface tables. Search selects an `instance` instead of accepting `interface` or `model` overrides. Questions retain their original whitespace. Explicit entries can avoid additional paid calls.
+- Fetch order, options and processing pools now refer to instances. Status exposes enabled public instances, including configured model names. Review aliases and models before granting access. The daemon does not rewrite existing configuration.
+
 ## [11.2.0] - 2026-12-24
 
 ### Added

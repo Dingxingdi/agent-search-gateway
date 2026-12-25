@@ -4,8 +4,13 @@ import logging
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    SelectionBudget,
+    consume_initial_rate_budget,
+)
 from agent_search_gateway.errors import (
     ConfigFailure,
     ErrorCode,
@@ -14,7 +19,6 @@ from agent_search_gateway.errors import (
     ProtocolFailure,
 )
 from agent_search_gateway.observability import CredentialIdentity, credential_context, log_event
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
 from tests.support.controlled import ControlledProvider, ManualClock
 
 
@@ -121,8 +125,8 @@ async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -
 
     import httpx
 
-    from agent_search_gateway.config import ResolvedRateWindow
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.rate_limit import ResolvedRateWindow
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
     from agent_search_gateway.providers.response import ResponseContext
 
@@ -201,7 +205,7 @@ async def test_http_retries_stay_on_member_before_fallback(failure: int | str) -
 async def test_selection_and_first_http_permit_share_budget_but_retry_has_its_own() -> None:
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
 
     clock = ManualClock()

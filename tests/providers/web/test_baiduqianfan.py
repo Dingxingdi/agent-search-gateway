@@ -6,16 +6,23 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import KeywordSearchProvider
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import OptionError, prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
-from agent_search_gateway.providers.web.baiduqianfan import BaiduQianfanAdapter
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from tests.support.academic_diagnostics import event_fields
+from tests.support.endpoint_cases import ENDPOINT_CASES
 from tests.support.http import RecordingJsonExecutor
+from tests.support.native_search import run_web_plan, web_view
 from tests.support.response_decoding import wire_decode_counts
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/baiduqianfan"
+_ENDPOINTS = ("web_search", "agentic_search")
 _WEB = "/v2/ai_search/web_search"
 _AGENTIC = "/v2/ai_search/agentic_search"
 
@@ -38,15 +45,16 @@ async def test_baiduqianfan_search_posts_both_official_payloads() -> None:
         return responses[request.url.path]
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = BaiduQianfanAdapter(
-            name="baiduqianfan",
+        view = web_view(
+            "baiduqianfan",
+            _ENDPOINTS,
             secret=SecretValue("fixture-key"),
             http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="baiduqianfan"
             ),
         )
         with wire_decode_counts(*responses.values()) as counts:
-            hits = await adapter.search(query)
+            hits = await run_web_plan(view, query)
 
     assert len(requests) == 2
     assert all(request.method == "POST" for request in requests)
@@ -73,14 +81,15 @@ async def test_baiduqianfan_search_posts_both_official_payloads() -> None:
 
 async def test_baiduqianfan_appends_both_paths_to_configured_base() -> None:
     http = RecordingJsonExecutor([_fixture("web_success.json"), _fixture("agentic_success.json")])
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan",
+    view = web_view(
+        "baiduqianfan",
+        _ENDPOINTS,
         secret=SecretValue("fixture-key"),
         http_executor=http,
         api_url="https://example.test/proxy/",
     )
 
-    await adapter.search("web pages")
+    await run_web_plan(view, "web pages")
 
     assert {request.url for request in http.requests} == {
         f"https://example.test/proxy{_WEB}",
@@ -91,11 +100,11 @@ async def test_baiduqianfan_appends_both_paths_to_configured_base() -> None:
 async def test_baiduqianfan_preserves_query_text() -> None:
     query = "  中文 & /? +\n第二行  "
     http = RecordingJsonExecutor([_fixture("web_success.json"), _fixture("agentic_success.json")])
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
-    await adapter.search(query)
+    await run_web_plan(view, query)
 
     bodies = {request.stage: request.json_body for request in http.requests}
     web = bodies["web_search"]
@@ -108,11 +117,11 @@ async def test_baiduqianfan_maps_web_search_url_bearing_results() -> None:
     http = RecordingJsonExecutor(
         [_fixture("web_multimodal.json"), {"web_page_result": {"web_pages": []}}]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
-    hits = await adapter.search("web and media")
+    hits = await run_web_plan(view, "web and media")
 
     assert hits == [
         KeywordSearchHit(
@@ -181,11 +190,11 @@ async def test_baiduqianfan_rejects_bad_web_candidates_without_losing_siblings(b
     http = RecordingJsonExecutor(
         [{"references": [good, bad, good]}, {"web_page_result": {"web_pages": []}}]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
-    hits = await adapter.search("mixed results")
+    hits = await run_web_plan(view, "mixed results")
 
     assert hits == [KeywordSearchHit(good["url"], "Good", "Keep me")] * 2
 
@@ -208,11 +217,11 @@ async def test_baiduqianfan_uses_media_fallback_for_blank_top_level_url(
             {"web_page_result": {"web_pages": []}},
         ]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
-    assert await adapter.search("media") == [
+    assert await run_web_plan(view, "media") == [
         KeywordSearchHit("https://example.test/image", "Image", "Image")
     ]
 
@@ -230,12 +239,12 @@ async def test_baiduqianfan_classifies_rejected_media_by_selected_url(
 ) -> None:
     record = {"type": kind, kind: media, "title": title}
     http = RecordingJsonExecutor([{"references": [record]}, {"image_result": {"images": []}}])
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
 
-    assert await adapter.search("media") == []
+    assert await run_web_plan(view, "media") == []
 
     counts = _candidate_counts(caplog, "web_search")
     keys = ("received", "accepted", "rejected", "unprocessed")
@@ -249,12 +258,12 @@ async def test_baiduqianfan_preserves_duplicate_urls() -> None:
     http = RecordingJsonExecutor(
         [{"references": [record, record]}, {"web_page_result": {"web_pages": []}}]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
     assert (
-        await adapter.search("duplicates")
+        await run_web_plan(view, "duplicates")
         == [KeywordSearchHit(original, "Original", "Preserve me")] * 2
     )
 
@@ -263,11 +272,11 @@ async def test_baiduqianfan_accepts_empty_web_references() -> None:
     http = RecordingJsonExecutor(
         [_fixture("web_empty.json"), {"web_page_result": {"web_pages": []}}]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
-    assert await adapter.search("no results") == []
+    assert await run_web_plan(view, "no results") == []
 
 
 async def _search_http_branch(
@@ -277,15 +286,16 @@ async def _search_http_branch(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> list[KeywordSearchHit]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = BaiduQianfanAdapter(
+        binding = builtin_definitions()["baiduqianfan"].endpoints[stage].bindings["web"]
+        adapter = binding.factory(
             name="baiduqianfan",
             secret=SecretValue("fixture-key"),
             http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="baiduqianfan", sleep=sleep
             ),
         )
-        search = adapter._search_web if stage == "web_search" else adapter._search_agentic
-        return await search("branch response")
+        assert isinstance(adapter, KeywordSearchProvider)
+        return await adapter.search("branch response")
 
 
 @pytest.mark.parametrize(
@@ -333,22 +343,22 @@ async def test_baiduqianfan_preserves_blank_web_title_and_snippet() -> None:
             {"web_page_result": {"web_pages": []}},
         ]
     )
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
-    assert await adapter.search("blank text") == [
+    assert await run_web_plan(view, "blank text") == [
         KeywordSearchHit("https://example.test/web", "  ", "   ")
     ]
 
 
 async def test_baiduqianfan_maps_agentic_modalities_and_raw_content() -> None:
     http = RecordingJsonExecutor([_fixture("web_empty.json"), _fixture("agentic_multimodal.json")])
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
-    hits = await adapter.search("pages and media")
+    hits = await run_web_plan(view, "pages and media")
 
     assert hits == [
         KeywordSearchHit(
@@ -373,29 +383,30 @@ async def test_baiduqianfan_maps_agentic_modalities_and_raw_content() -> None:
 )
 async def test_baiduqianfan_accepts_empty_and_null_modalities(agentic: object) -> None:
     http = RecordingJsonExecutor([_fixture("web_empty.json"), agentic])
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
 
-    assert await adapter.search("empty results") == []
+    assert await run_web_plan(view, "empty results") == []
 
 
 @pytest.mark.parametrize("empty", [False, True])
 async def test_baiduqianfan_logs_only_safe_branch_diagnostics(
     empty: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
     web = [] if empty else [{"url": "https://example.test/web"}, {}]
     images = [] if empty else [{"url": "https://example.test/image"}, None, {}]
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan",
+    view = web_view(
+        "baiduqianfan",
+        _ENDPOINTS,
         secret=SecretValue("fixture-key"),
         http_executor=RecordingJsonExecutor(
             [{"references": web}, {"image_result": {"images": images}}]
         ),
     )
 
-    await adapter.search("branch counts")
+    await run_web_plan(view, "branch counts")
 
     summaries = [
         vars(record)["gateway_fields"]
@@ -472,14 +483,24 @@ async def test_baiduqianfan_ordinary_exception_text_is_never_rendered(
     assert [hit.url for hit in hits] == [signed_url]
     events = [r for r in caplog.records if getattr(r, "gateway_event", None)]
     adapter_events = [
-        r for r in events if r.name == "agent_search_gateway.providers.web.baiduqianfan"
+        r
+        for r in events
+        if r.name
+        in {
+            "agent_search_gateway.search.execution",
+            "agent_search_gateway.providers.native.baiduqianfan.common",
+        }
+        and (
+            vars(r)["gateway_event"] == "provider_failed"
+            or vars(r)["gateway_fields"].get("phase") == "adapter"
+        )
     ]
-    summary, partial = sorted(adapter_events, key=lambda r: vars(r)["gateway_event"])
+    summary, failure = sorted(adapter_events, key=lambda r: vars(r)["gateway_event"])
     assert vars(summary)["gateway_event"] == "provider_candidates_summary"
     assert vars(summary)["gateway_fields"]["stage"] == "agentic_search"
-    assert vars(partial)["gateway_event"] == "provider_partial_failure"
-    fields = vars(partial)["gateway_fields"]
-    assert fields["branch"] == "web_search"
+    assert vars(failure)["gateway_event"] == "provider_failed"
+    fields = vars(failure)["gateway_fields"]
+    assert fields["endpoint"] == fields["instance"] == "web_search"
     assert fields["reason"] == "execution_failure"
     assert fields["error_type"] == expected_type
     assert getattr(fields.get("upstream_code"), "text", None) == expected_code
@@ -519,7 +540,7 @@ async def test_baiduqianfan_keeps_page_with_null_cards(caplog: pytest.LogCapture
         fixtures = {_WEB: "web_empty.json", _AGENTIC: "agentic_null_cards.json"}
         return httpx.Response(200, json=_fixture(fixtures[request.url.path]))
 
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
     hits = await _search_both(httpx.MockTransport(respond))
 
     assert hits == [
@@ -539,7 +560,8 @@ async def test_baiduqianfan_keeps_page_with_null_cards(caplog: pytest.LogCapture
         0,
     ]
     assert all(
-        getattr(record, "gateway_event", None) != "provider_partial_failure"
+        getattr(record, "gateway_event", None)
+        not in {"provider_partial_failure", "provider_failed"}
         for record in caplog.records
     )
 
@@ -555,12 +577,12 @@ async def test_baiduqianfan_accepts_card_only_response(
     agentic: object, caplog: pytest.LogCaptureFixture
 ) -> None:
     http = RecordingJsonExecutor([_fixture("web_empty.json"), agentic])
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
 
-    assert await adapter.search("cards") == []
+    assert await run_web_plan(view, "cards") == []
 
     counts = _candidate_counts(caplog, "agentic_search")
     assert [counts[key] for key in ("received", "accepted", "rejected", "unprocessed")] == [0] * 4
@@ -593,12 +615,12 @@ async def test_baiduqianfan_rejects_bad_agentic_candidates_without_losing_siblin
         invalid.append({"url": "https://example.test/bad-content", "content": {}})
     groups[container][key].extend([*invalid, {"url": "https://example.test/sibling"}])
     http = RecordingJsonExecutor([_fixture("web_empty.json"), groups])
-    adapter = BaiduQianfanAdapter(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
+    view = web_view(
+        "baiduqianfan", _ENDPOINTS, secret=SecretValue("fixture-key"), http_executor=http
     )
-    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.web.baiduqianfan")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.providers.native.baiduqianfan")
 
-    hits = await adapter.search("mixed agentic candidates")
+    hits = await run_web_plan(view, "mixed agentic candidates")
 
     assert {hit.url for hit in hits} == {
         "https://example.test/page",
@@ -634,14 +656,16 @@ async def test_baiduqianfan_validates_present_agentic_containers(
     malformed: dict[str, object],
 ) -> None:
     payload = {"image_result": {"images": []}, **malformed}
-    adapter = BaiduQianfanAdapter(
+    binding = builtin_definitions()["baiduqianfan"].endpoints["agentic_search"].bindings["web"]
+    adapter = binding.factory(
         name="baiduqianfan",
         secret=SecretValue("fixture-key"),
         http_executor=RecordingJsonExecutor([payload]),
     )
 
+    assert isinstance(adapter, KeywordSearchProvider)
     with pytest.raises(ExecutionFailure):
-        await adapter._search_agentic("invalid modality")
+        await adapter.search("invalid modality")
 
 
 @pytest.mark.parametrize("stage", ["web_search", "agentic_search"])
@@ -699,14 +723,15 @@ async def _search_both(
     transport: httpx.MockTransport, *, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 ) -> list[KeywordSearchHit]:
     async with httpx.AsyncClient(transport=transport) as client:
-        adapter = BaiduQianfanAdapter(
-            name="baiduqianfan",
+        view = web_view(
+            "baiduqianfan",
+            _ENDPOINTS,
             secret=SecretValue("fixture-key"),
             http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0, 0, 5), provider_name="baiduqianfan", sleep=sleep
             ),
         )
-        return await adapter.search("two branches")
+        return await run_web_plan(view, "two branches")
 
 
 @pytest.mark.parametrize("first", [_WEB, _AGENTIC], ids=["web", "agentic"])
@@ -777,19 +802,18 @@ async def test_baiduqianfan_preserves_successful_branch_after_sibling_failure(
 
     assert [hit.url for hit in hits] == ([] if empty else [f"https://example.test/{survivor}"])
     assert attempts == {_WEB: 1, _AGENTIC: 1}
-    (partial,) = [
-        vars(record)["gateway_fields"]
-        for record in caplog.records
-        if getattr(record, "gateway_event", None) == "provider_partial_failure"
-    ]
-    assert partial["provider"] == "baiduqianfan"
-    assert partial["stage"] == "search"
-    assert partial["branch"] == failed_path.rsplit("/", 1)[1]
-    assert partial["error_type"] == error_type
-    assert partial["reason"] == "execution_failure"
-    assert "private-fixture-body" not in repr(partial)
+    [failure] = event_fields(caplog.records, "provider_failed")
+    assert failure["provider"] == "baiduqianfan"
+    assert failure["stage"] == "search"
+    assert failure["endpoint"] == failed_path.rsplit("/", 1)[1]
+    assert failure["error_type"] == error_type
+    assert failure["reason"] == "execution_failure"
+    assert "private-fixture-body" not in repr(failure)
+    [completed] = event_fields(caplog.records, "provider_completed")
+    assert completed["endpoint"] == f"{survivor}_search"
+    assert completed["results"] == int(not empty)
     assert not any(
-        getattr(record, "gateway_event", None) in {"provider_completed", "provider_failed"}
+        getattr(record, "gateway_event", None) == "provider_partial_failure"
         for record in caplog.records
     )
 
@@ -909,7 +933,7 @@ async def test_baiduqianfan_retry_sleep_cancellation_stops_later_requests(
     sleep_entered = asyncio.Event()
     blocked = asyncio.Event()
     sleep_cleaned = asyncio.Event()
-    sibling_responded = asyncio.Event()
+    sibling_done = asyncio.Event()
     delays: list[float] = []
     attempts = dict.fromkeys((_WEB, _AGENTIC), 0)
 
@@ -926,21 +950,24 @@ async def test_baiduqianfan_retry_sleep_cancellation_stops_later_requests(
         attempts[path] += 1
         if path == _WEB:
             return httpx.Response(429, headers={"Retry-After": "2"})
-        sibling_responded.set()
+        task = asyncio.current_task()
+        assert task is not None
+        task.add_done_callback(lambda _: sibling_done.set())
         return httpx.Response(200, json=_fixture("agentic_success.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = BaiduQianfanAdapter(
-            name="baiduqianfan",
+        view = web_view(
+            "baiduqianfan",
+            _ENDPOINTS,
             secret=SecretValue("fixture-key"),
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="baiduqianfan", sleep=sleep
             ),
         )
-        search = asyncio.create_task(adapter.search("cancel retry wait"))
+        search = asyncio.create_task(run_web_plan(view, "cancel retry wait"))
         try:
             async with asyncio.timeout(1):
-                await asyncio.gather(sleep_entered.wait(), sibling_responded.wait())
+                await asyncio.gather(sleep_entered.wait(), sibling_done.wait())
                 search.cancel("retry sleep cancelled")
                 with pytest.raises(asyncio.CancelledError, match="retry sleep cancelled"):
                     await search
@@ -953,10 +980,11 @@ async def test_baiduqianfan_retry_sleep_cancellation_stops_later_requests(
     assert delays == [2.0]
     assert sleep_cleaned.is_set()
     assert attempts == {_WEB: 1, _AGENTIC: 1}
-    assert not any(
-        getattr(record, "gateway_event", None) in {"provider_partial_failure", "provider_completed"}
-        for record in caplog.records
-    )
+    [completed] = event_fields(caplog.records, "provider_completed")
+    assert completed["endpoint"] == "agentic_search" and completed["results"] == 1
+    [cancelled] = event_fields(caplog.records, "provider_failed")
+    assert cancelled["endpoint"] == "web_search" and cancelled["error_type"] == "CancelledError"
+    assert not event_fields(caplog.records, "provider_partial_failure")
 
 
 def _success_response(path: str) -> httpx.Response:
@@ -969,6 +997,7 @@ def _success_response(path: str) -> httpx.Response:
 async def test_baiduqianfan_quota_and_balance_429_are_not_retried(
     failed_path: str, case: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level("DEBUG")
     errors = _fixture("business_errors.json")
     assert isinstance(errors, dict)
     attempts = dict.fromkeys((_WEB, _AGENTIC), 0)
@@ -985,14 +1014,10 @@ async def test_baiduqianfan_quota_and_balance_429_are_not_retried(
     assert attempts == {_WEB: 1, _AGENTIC: 1}
     survivor = "agentic" if failed_path == _WEB else "web"
     assert [hit.url for hit in hits] == [f"https://example.test/{survivor}"]
-    (partial,) = [
-        vars(record)["gateway_fields"]
-        for record in caplog.records
-        if getattr(record, "gateway_event", None) == "provider_partial_failure"
-    ]
-    assert partial["error_type"] == "ProviderResponseFailure"
-    assert partial["http_status"] == 429
-    assert getattr(partial["upstream_code"], "text", None) == errors[case]["code"]
+    [failure] = event_fields(caplog.records, "provider_failed")
+    assert failure["error_type"] == "ProviderResponseFailure"
+    assert failure["http_status"] == 429
+    assert getattr(failure["upstream_code"], "text", None) == errors[case]["code"]
 
 
 async def test_baiduqianfan_undecodable_nested_429_keeps_retry_after() -> None:
@@ -1065,7 +1090,7 @@ async def test_baiduqianfan_uses_existing_transport_and_status_retry_policy(
             return httpx.Response(failure)
         raise failure("fixture failure", request=request)
 
-    with pytest.raises(ExecutionFailure, match="both search branches failed"):
+    with pytest.raises(ExecutionFailure, match="All search providers failed"):
         await _search_both(httpx.MockTransport(respond))
 
     sibling = _AGENTIC if failed_path == _WEB else _WEB
@@ -1094,7 +1119,7 @@ async def test_baiduqianfan_non_retryable_http_error_does_not_retry(
 
 
 @pytest.mark.parametrize("first_path", [_AGENTIC, _WEB])
-async def test_baiduqianfan_aggregates_two_failures_using_fixed_first_branch(
+async def test_baiduqianfan_all_failures_preserve_both_endpoint_diagnostics(
     first_path: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("DEBUG")
@@ -1118,15 +1143,134 @@ async def test_baiduqianfan_aggregates_two_failures_using_fixed_first_branch(
     assert returned == [first_path, _WEB if first_path == _AGENTIC else _AGENTIC]
     exc = caught.value
     assert exc.code == ErrorCode.ALL_PROVIDERS_FAILED
-    assert exc.message == "baiduqianfan/search: both search branches failed"
-    assert exc.reason == "execution_failure"
-    assert exc.diagnostics["http_status"] == 403
-    assert "upstream_code" not in exc.diagnostics
-    assert "private-fixture-body" not in f"{exc.message} {exc.diagnostics!r}"
-    assert isinstance(exc.__cause__, ExecutionFailure)
-    assert exc.__cause__.diagnostics["http_status"] == 403
+    assert exc.message == "All search providers failed"
+    assert exc.reason is None
+    assert exc.diagnostics == {} and exc.__cause__ is None
+    failures = event_fields(caplog.records, "provider_failed")
+    assert len(failures) == 2
+    assert all(item["reason"] == "execution_failure" for item in failures)
+    by_endpoint = {fields["endpoint"]: fields for fields in failures}
+    web, agentic = by_endpoint["web_search"], by_endpoint["agentic_search"]
+    assert web["error_type"] == "HttpStatusFailure"
+    assert web["http_status"] == 403
+    assert "upstream_code" not in web
+    assert agentic["error_type"] == "ProviderResponseFailure"
+    assert getattr(agentic["upstream_code"], "text", None) == "InvalidArgument"
+    assert "private-fixture-body" not in repr((exc.args, failures))
     assert not any(
-        getattr(record, "gateway_event", None)
-        in {"provider_partial_failure", "provider_completed", "provider_failed"}
+        getattr(record, "gateway_event", None) in {"provider_partial_failure", "provider_completed"}
         for record in caplog.records
     )
+
+
+async def test_agentic_endpoint_never_posts_web_messages() -> None:
+    providers = builtin_definitions()
+    assert "baiduqianfan" in providers
+    binding = providers["baiduqianfan"].endpoints["agentic_search"].bindings["web"]
+    assert binding.policy and binding.bind_search
+    options = prepare_options(binding.policy, {}, {"count": 5})
+    bound = binding.bind_search(SearchInputs("K", "Q"), options, binding.policy)
+    assert bound
+    executor = RecordingJsonExecutor([_fixture("agentic_card_only.json")])
+    adapter = binding.factory(name="baiduqianfan", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    assert await adapter.search(bound.query, effective_options=bound.options) == []
+    [request] = executor.requests
+    assert request.method == "POST"
+    assert request.url == f"https://qianfan.baidubce.com{_AGENTIC}"
+    assert request.json_body == {"query": "Q", "count": 5}
+    assert request.private_options
+
+
+def test_qianfan_search_endpoint_contracts() -> None:
+    provider = builtin_definitions()["baiduqianfan"]
+    assert provider.authentication == "required"
+    assert provider.allowed_config_keys == provider.credential_option_keys == {"api_url"}
+    assert not provider.required_config_keys
+    assert [
+        (name, endpoint.default_interface, tuple(endpoint.bindings))
+        for name, endpoint in provider.endpoints.items()
+    ] == [
+        (case.endpoint, case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == "baiduqianfan"
+    ]
+    for endpoint in provider.endpoints.values():
+        binding = endpoint.bindings["web"]
+        assert binding.result_type is KeywordSearchHit
+        assert binding.supports_url is None
+
+
+@pytest.mark.parametrize("stage", ["web_search", "agentic_search"])
+@pytest.mark.parametrize(
+    ("terms", "question", "expected"),
+    [("K", "Q", "Q"), ("K", None, "K"), (None, "Q", "Q")],
+)
+async def test_qianfan_endpoint_request(
+    stage: str, terms: str | None, question: str | None, expected: str
+) -> None:
+    binding = builtin_definitions()["baiduqianfan"].endpoints[stage].bindings["web"]
+    assert binding.policy and binding.bind_search
+    bound = binding.bind_search(SearchInputs(terms, question), None, binding.policy)
+    assert bound
+    web = stage == "web_search"
+    executor = RecordingJsonExecutor(
+        [_fixture("web_success.json" if web else "agentic_success.json")]
+    )
+    adapter = binding.factory(name="baiduqianfan", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    hits = await adapter.search(bound.query, effective_options=bound.options)
+    [request] = executor.requests
+    assert request.method == "POST"
+    assert request.url == f"https://qianfan.baidubce.com/v2/ai_search/{stage}"
+    assert request.headers == {"Authorization": "Bearer x"}
+    assert request.stage == stage
+    assert not request.private_options
+    if web:
+        assert request.json_body == {
+            "messages": [{"role": "user", "content": expected}],
+            "search_source": "baidu_search_v2",
+        }
+        assert [hit.title for hit in hits] == ["Web title"]
+    else:
+        assert request.json_body == {"query": expected}
+        assert [hit.raw_content for hit in hits] == ["Original page text."]
+
+
+@pytest.mark.parametrize("stage", ["web_search", "agentic_search"])
+def test_qianfan_endpoint_rejects_old_wrappers_and_controls(stage: str) -> None:
+    policy = builtin_definitions()["baiduqianfan"].endpoints[stage].bindings["web"].policy
+    assert policy
+    for key in (
+        "web_search",
+        "agentic_search",
+        "query",
+        "queries",
+        "q",
+        "messages",
+        "search_source",
+        "stream",
+        "response_format",
+    ):
+        with pytest.raises(OptionError):
+            prepare_options(policy, {key: {}}, {})
+        with pytest.raises(OptionError):
+            prepare_options(policy, {}, {key: {}})
+
+
+async def test_qianfan_timeout_and_empty_batch_are_independent() -> None:
+    endpoints = builtin_definitions()["baiduqianfan"].endpoints
+    executor = RecordingJsonExecutor([TimeoutError(), {"card_result": {"cards": None}}])
+    web, agentic = (
+        endpoints[name]
+        .bindings["web"]
+        .factory(name="baiduqianfan", secret=SecretValue("x"), http_executor=executor)
+        for name in ("web_search", "agentic_search")
+    )
+    assert isinstance(web, KeywordSearchProvider)
+    assert isinstance(agentic, KeywordSearchProvider)
+    with pytest.raises(TimeoutError):
+        await web.search("K")
+    assert [request.stage for request in executor.requests] == ["web_search"]
+    assert await agentic.search("K") == []
+    assert [request.stage for request in executor.requests] == ["web_search", "agentic_search"]

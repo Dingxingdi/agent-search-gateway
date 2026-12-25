@@ -13,11 +13,14 @@ from typing import Any
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+)
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import agent_model_context, configure_debug_logging
 from agent_search_gateway.providers.agent import antigravity_cli as adapter
-from agent_search_gateway.rate_limit import RateGate
 from tests.support.agent_cli import force_cleanup, process_is_alive, wait_for_json, write_fake_cli
 from tests.support.controlled import ManualClock
 

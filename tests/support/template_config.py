@@ -6,13 +6,11 @@ from pathlib import Path
 import pytest
 
 import agent_search_gateway
-from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from tests.support.endpoint_cases import ENDPOINT_CASES
 
 
 def stub_environment(data: dict[str, object]) -> dict[str, str]:
@@ -83,6 +81,53 @@ _ACADEMIC = [
 ]
 
 
+TemplateInstance = tuple[InstanceKey, str | None, str, bool, str | None, dict[str, object]]
+
+
+def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
+    """Expand the original switches over the independent endpoint inventory."""
+    switches = {name: {"web": web, "fetch": fetch} for name, web, fetch, *_ in _WEB}
+    for name, academic, *_ in _ACADEMIC:
+        switches.setdefault(name, {})["academic"] = academic
+    switches["unpaywall"] = {"resolve": False}
+    if free_youcom:
+        switches["youcom"] = {"web": True, "fetch": True}
+
+    defaults: dict[tuple[str, str], dict[str, object]] = {
+        ("linkup", "search"): {"depth": "standard"},
+        ("alphaxiv", "discover_papers"): {"difficulty": 5},
+        ("dblp", "search_publ"): {
+            "app": "agent-search-gateway_" + agent_search_gateway.__version__
+        },
+    }
+    expected: list[TemplateInstance] = []
+    for name, flags in switches.items():
+        for case in ENDPOINT_CASES:
+            if case.provider != name:
+                continue
+            for interface in case.interfaces:
+                instance = interface if len(case.interfaces) > 1 else case.endpoint
+                expected.append(
+                    (
+                        InstanceKey(name, instance),
+                        case.endpoint,
+                        interface,
+                        flags[interface],
+                        None,
+                        defaults.get((name, case.endpoint), {}),
+                    )
+                )
+    assert len(expected) == 64
+    expected.extend(
+        [
+            (InstanceKey("openai_main", "web"), None, "web", True, "gpt-4o-mini", {}),
+            (InstanceKey("openai_main", "processing"), None, "processing", True, "gpt-4o-mini", {}),
+            (InstanceKey("antigravity", "web"), None, "web", True, None, {}),
+        ]
+    )
+    return expected
+
+
 def anonymous_dblp_rates(source: str) -> dict[str, object]:
     """Parse just the two commented settings, leaving the active endpoint alone."""
     _, rest = source.split("[providers.dblp]\n")
@@ -98,16 +143,10 @@ def resolve_dblp_template(*, anonymous: bool) -> ResolvedConfig:
     raw = tomllib.loads(source)
     if anonymous:
         provider = raw["providers"]["dblp"]
-        body = provider["academic"].pop("extra_body")
+        body = provider["search_publ"][0].pop("extra_body")
         assert body.keys() == {"app"}
         provider["credentials"][0].update(anonymous_dblp_rates(source))
-    return resolve_config(
-        raw,
-        build_default_registry(),
-        stub_environment(raw),
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
-    )
+    return resolve_config(raw, builtin_definitions(), stub_environment(raw))
 
 
 def assert_fresh_template(path: Path) -> None:
@@ -122,30 +161,25 @@ def assert_fresh_template(path: Path) -> None:
         "openai_main",
         "antigravity",
     ]
-    native = {
-        (interface, name): table[interface]["extra_body"]
-        for name, table in providers.items()
-        if table.get("type") != "llm"
-        for interface in ("web", "academic", "fetch", "resolve")
-        if "extra_body" in table.get(interface, {})
-    }
-    assert native == {
-        ("web", "linkup"): {"depth": "standard"},
-        ("academic", "alphaxiv"): {"difficulty": 5},
-        ("academic", "dblp"): {"app": "agent-search-gateway_" + agent_search_gateway.__version__},
-    }
+    expected = expected_template_instances(free_youcom=False)
+    for instance_key, endpoint, interface, enabled, _, defaults in expected:
+        if endpoint is None:
+            continue
+        rows = providers[instance_key.provider][endpoint]
+        [row] = [item for item in rows if item.get("name", endpoint) == instance_key.instance]
+        fields: dict[str, object] = {"enabled": enabled}
+        if instance_key.instance != endpoint:
+            fields.update(name=instance_key.instance, interface=interface)
+        if defaults:
+            fields["extra_body"] = defaults
+        assert row == fields, instance_key
     assert providers["arxiv"]["query_fields"] == ["ti", "abs"]
-    registry = build_default_registry()
     fetch_endpoints = {
         "tinyfish": "https://api.fetch.tinyfish.ai",
         "apify": "https://web-fetch.apify.actor",
     }
-    operations = len(academic) + 1  # Unpaywall
-    for name, search, fetch, key, endpoint in _WEB:
+    for name, _, _, key, endpoint in _WEB:
         table = providers[name]
-        assert table["web"]["enabled"] is search and table["fetch"]["enabled"] is fetch, name
-        capabilities = registry.require(name).capabilities
-        operations += int(capabilities.search) + int(capabilities.fetch)
         [member] = table["credentials"]
         assert member.get("api_key_env") == key, name
         if name in fetch_endpoints:
@@ -153,9 +187,7 @@ def assert_fresh_template(path: Path) -> None:
             assert member["fetch_api_url"] == fetch_endpoints[name]
         else:
             assert member["api_url"] == endpoint, name
-    assert operations == 61
-    for name, enabled, key, endpoint in _ACADEMIC:
-        assert providers[name]["academic"]["enabled"] is enabled, name
+    for name, _, key, endpoint in _ACADEMIC:
         [member] = providers[name]["credentials"]
         assert member.get("api_key_env") == key and member["api_url"] == endpoint, name
         assert "contact_email_env" not in member
@@ -183,49 +215,51 @@ def assert_fresh_template(path: Path) -> None:
                 "max_concurrency": 2,
             }
         ],
-        "web": {"enabled": True, "model": "gpt-4o-mini", "extra_body": {}},
+        "instances": [
+            {"interface": role, "enabled": True, "model": "gpt-4o-mini", "extra_body": {}}
+            for role in ("web", "processing")
+        ],
     }
     assert raw["fetch_llm"] == {
         "provider_strategy": "round_robin",
-        "providers": [{"provider": "openai_main", "model": "gpt-4o-mini", "extra_body": {}}],
+        "providers": [{"provider": "openai_main", "instance": "processing"}],
     }
     assert providers["antigravity"] == {
         "command": "agy",
         "max_concurrency": 1,
         "timeout_seconds": 300,
         "pass_env": [],
-        "web": {"enabled": True},
+        "instances": [{"interface": "web", "enabled": True}],
     }
 
     unpaywall = providers["unpaywall"]
     contact = "UNPAYWALL_CONTACT_EMAIL"
-    assert unpaywall["resolve"]["enabled"] is False
+    assert unpaywall["doi"][0]["enabled"] is False
     [member] = unpaywall["credentials"]
     assert member["api_url"] == "https://api.unpaywall.org/v2"
     assert member["contact_email_env"] == contact
     env = stub_environment(raw)
     del env[contact]
-    academic_registry = build_default_academic_registry()
-    resolvers = build_default_oa_resolver_registry()
-    fresh = resolve_config(
-        raw, registry, env, academic_registry=academic_registry, oa_resolver_registry=resolvers
+    registry = builtin_definitions()
+    fresh = resolve_config(raw, registry, env)
+    assert [
+        (row.key, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
+        for provider in fresh.providers
+        for row in provider.instances
+    ] == expected
+    assert fresh.fetch_order == tuple(
+        key for key, _, role, enabled, _, _ in expected if role == "fetch" and enabled
     )
-    assert not any("resolve" in p.interfaces for p in fresh.providers)
-    assert fresh.fetch_order == tuple(name for name, _, fetch, *_ in _WEB if fetch)
-    assert [p.name for p in fresh.providers if "web" in p.interfaces] == [
-        *(name for name, search, *_ in _WEB if search),
-        "openai_main",
-        "antigravity",
-    ]
-    assert [p.name for p in fresh.providers if "academic" in p.interfaces] == [
-        name for name, enabled, *_ in _ACADEMIC if enabled
-    ]
 
-    unpaywall["resolve"]["enabled"] = True
+    unpaywall["doi"][0]["enabled"] = True
     with pytest.raises(ConfigFailure) as error:
-        resolve_config(raw, registry, env, oa_resolver_registry=resolvers)
+        resolve_config(raw, registry, env)
     assert error.value.code == "config_error"
     env[contact] = "docs@example.test"
-    active = resolve_config(raw, registry, env, oa_resolver_registry=resolvers)
-    [resolver] = [p for p in active.providers if "resolve" in p.interfaces]
+    active = resolve_config(raw, registry, env)
+    [resolver] = [
+        p
+        for p in active.providers
+        if any(row.enabled and row.interface == "resolve" for row in p.instances)
+    ]
     assert resolver.name == "unpaywall" and resolver.credentials[0].contact_email is not None

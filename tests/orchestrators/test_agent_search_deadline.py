@@ -7,9 +7,10 @@ from time import monotonic
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
+from agent_search_gateway.contracts.results import OAResolution
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import AgentInvocation, OAResolution, SearchEntry, SearchRequest
-from agent_search_gateway.providers.contracts import ChatMessage
 from tests.support.agent_search import (
     SHARED_PAPER_ROW,
     WaitingAcademicProvider,
@@ -139,7 +140,7 @@ async def test_queued_invocation_gets_its_own_budget_after_old_deadline(
 
     search = agent_orchestrator(
         tmp_path,
-        [AgentInvocation("a")],
+        [AgentInvocation("a", "first"), AgentInvocation("a", "second")],
         {"a": runner},
     )
 
@@ -151,8 +152,8 @@ async def test_queued_invocation_gets_its_own_budget_after_old_deadline(
                     question="q",
                     providers={
                         "a": (
-                            SearchEntry(model="first", interface="web"),
-                            SearchEntry(model="second", interface="web"),
+                            SearchEntry(instance="first"),
+                            SearchEntry(instance="second"),
                         )
                     },
                 ),
@@ -270,15 +271,17 @@ async def test_external_cancellation_remains_cancellation_and_awaits_cleanup(
             cleaned.append(model)
         return web_markdown()
 
-    search = agent_orchestrator(tmp_path, [AgentInvocation("a")], {"a": runner})
+    search = agent_orchestrator(
+        tmp_path, [AgentInvocation("a", "first"), AgentInvocation("a", "second")], {"a": runner}
+    )
     task = asyncio.create_task(
         search.search(
             SearchRequest(
                 question="q",
                 providers={
                     "a": (
-                        SearchEntry(model="first", interface="web"),
-                        SearchEntry(model="second", interface="web"),
+                        SearchEntry(instance="first"),
+                        SearchEntry(instance="second"),
                     )
                 },
             ),
@@ -304,14 +307,14 @@ async def test_single_agent_timeout_keeps_partial_success_semantics(tmp_path: Pa
             )
         return web_markdown()
 
-    search = agent_orchestrator(tmp_path, [AgentInvocation("a")], {"a": runner})
+    search = agent_orchestrator(
+        tmp_path, [AgentInvocation("a"), AgentInvocation("a", "slow")], {"a": runner}
+    )
     path = Path(
         await search.search(
             SearchRequest(
                 question="q",
-                providers={
-                    "a": (SearchEntry(interface="web"), SearchEntry(model="slow", interface="web"))
-                },
+                providers={"a": (SearchEntry(instance="web"), SearchEntry(instance="slow"))},
             ),
             request_id="11111111",
         )

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -7,37 +8,41 @@ import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import (
-    AgentInvocation,
-    LLMInvocation,
-    OAResolution,
-    SearchRequest,
-    URLStatus,
-)
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
+    AgentInvocation,
     AgentTextRunner,
     ChatMessage,
-    KeywordSearchHit,
+    LLMInvocation,
     OAResolver,
-    PaperSearchHit,
 )
-from agent_search_gateway.result_writer import ResultWriter
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import (
+    SearchRequest,
+    URLFetchRequest,
+    parse_search_request,
+)
+from agent_search_gateway.contracts.results import KeywordSearchHit, OAResolution, PaperSearchHit
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.search.execution import SearchExecutor
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
-from tests.orchestrators.test_keyword_search_pipeline import _stages
 from tests.support.fakes import (
     FakeAcademicSearchProvider,
     FakeKeywordSearchProvider,
     FakeLLMClient,
     FakeOAResolver,
 )
-from tests.support.llm_stages import make_llm_stages
+from tests.support.llm_stages import pooled_test_llm
 from tests.support.logging import structured_test_logger
+from tests.support.search_view import (
+    agent_instance,
+    llm_instance,
+    paper_instance,
+    search_view,
+    web_instance,
+)
 
 PRIORITY = ("arxiv", "semantic_scholar", "openalex", "dblp", "crossref", "core")
 
@@ -66,22 +71,19 @@ def _hit(
 
 def _orchestrator(
     tmp_path: Path,
-    providers: list[object],
+    providers: Sequence[AcademicSearchProvider],
     *,
-    resolver: object | None = None,
+    resolver: OAResolver | None = None,
     store: URLStore | None = None,
-    logger: object | None = None,
-) -> SearchOrchestrator:
-    return SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=(),
-        stages=_stages(),
-        academic_providers=providers,  # type: ignore[arg-type]
+    logger: logging.Logger | None = None,
+) -> SearchExecutor:
+    return SearchExecutor(
+        search_view=search_view(*(paper_instance(p) for p in providers)),
         paper_aggregator=PaperAggregator(PRIORITY),
-        paper_resolver=resolver,  # type: ignore[arg-type]
+        paper_resolver=resolver,
         store=store or URLStore(),
         result_writer=ResultWriter(tmp_path),
-        logger=logger,  # type: ignore[arg-type]
+        logger=logger or logging.getLogger("agent_search_gateway.search.execution"),
     )
 
 
@@ -136,8 +138,10 @@ async def test_valyu_and_semantic_scholar_merge_strong_ids_and_keep_sparse_resul
     tmp_path: Path,
 ) -> None:
     from agent_search_gateway.observability import SecretValue
-    from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
-    from agent_search_gateway.providers.academic.valyu import ValyuProvider
+    from agent_search_gateway.providers.native.semantic_scholar.paper_search import (
+        SemanticScholarProvider,
+    )
+    from agent_search_gateway.providers.native.valyu.search import ValyuProvider
     from tests.support.http import RecordingJsonExecutor
 
     doi, arxiv = "10.1000/tides", "2401.00001"
@@ -185,7 +189,7 @@ async def test_valyu_and_semantic_scholar_merge_strong_ids_and_keep_sparse_resul
             }
         ]
     )
-    providers = [
+    providers: list[AcademicSearchProvider] = [
         SemanticScholarProvider(scholar_http),
         ValyuProvider(valyu_http, api_key=SecretValue("fixture")),
     ]
@@ -255,6 +259,103 @@ _PDF = "https://publisher.test/paper.pdf"
 _QUERY = SearchRequest(keywords=("topic",), question="topic")
 
 
+@pytest.mark.parametrize("with_resolver", [False, True])
+async def test_two_bound_instances_contribute_to_one_source(
+    tmp_path: Path, with_resolver: bool
+) -> None:
+    import tomllib
+    from contextlib import aclosing
+
+    import httpx
+
+    from agent_search_gateway.config.resolve import resolve_config
+    from agent_search_gateway.contracts import requests
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from agent_search_gateway.runtime import build_bindings
+    from agent_search_gateway.search.execution import SearchExecutor
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+    providers = """
+        [providers.openalex]
+        credentials = [{api_key_env = "SEARCH_KEY"}]
+        works = [
+            {enabled = true, name = "first", extra_body = {page = 1}},
+            {enabled = true, name = "second", extra_body = {page = 2}},
+        ]
+        [providers.semantic_scholar]
+        credentials = [{api_key_env = "SEARCH_KEY"}]
+        paper_search = [{enabled = true}]
+        [providers.tavily]
+        credentials = [{api_key_env = "SEARCH_KEY", api_url = "https://web.test"}]
+        search = [{enabled = true}]
+    """
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML + providers)
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "p", "SEARCH_KEY": "s"})
+    calls: list[str] = []
+    page = "https://example.test/web"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/works":
+            number = request.url.params["page"]
+            calls.append("works" + number)
+            hit: dict[str, object] = {"id": "W1", "title": "Primary", "doi": _DOI}
+            if number == "1":
+                hit["primary_location"] = {"landing_page_url": _LANDING}
+            else:
+                hit["abstract_inverted_index"] = {"Supplement": [0]}
+            return httpx.Response(200, json={"results": [hit]})
+        if request.url.path.endswith("/paper/search"):
+            calls.append("scholar")
+            paper = {
+                "paperId": "ABCDEF44",
+                "title": "Secondary",
+                "url": "https://other.test/work",
+                "externalIds": {"DOI": _DOI.upper()},
+                "citationCount": 11,
+            }
+            return httpx.Response(200, json={"data": [paper]})
+        if request.url.path == "/search":
+            calls.append("web")
+            rows = [
+                {"url": page, "content": "First"},
+                {"url": _LANDING, "content": "Landing"},
+                {"url": "https://EXAMPLE.test/web", "content": "Later", "raw_content": "Body"},
+            ]
+            return httpx.Response(200, json={"results": rows})
+        pytest.fail(f"unexpected endpoint {request.url.path}")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    store = URLStore()
+    upstream = FakeOAResolver(OAResolution(None, None, True))
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        executor = SearchExecutor(
+            search_view=bindings.search_view,
+            store=store,
+            result_writer=ResultWriter(tmp_path),
+            paper_resolver=CachedOAResolver(upstream) if with_resolver else None,
+        )
+        request = requests.parse_search_request({"keywords": ["K"]})
+        first = await executor.search(request, request_id="ac002801")
+        second = await executor.search(request, request_id="ac002802")
+
+    assert sorted(calls) == sorted(["works1", "works2", "scholar", "web"] * 2)
+    assert upstream.calls == ([_DOI] if with_resolver else [])
+    assert Path(first).read_bytes() == Path(second).read_bytes()
+    rows = [json.loads(line) for line in Path(first).read_bytes().splitlines()]
+    assert [row["type"] for row in rows] == ["web", "paper"]
+    web, paper = rows
+    assert web == {"type": "web", "url": page, "abstract": "First"}
+    assert paper["type"] == "paper" and paper["sources"] == ["openalex", "semantic_scholar"]
+    assert paper["title"] == "Primary" and paper["abstract"] == "Supplement"
+    assert paper["url"] == _LANDING and paper["citation_counts"] == {"semantic_scholar": 11}
+    assert paper["is_open_access"] is (True if with_resolver else None)
+    assert "instance" not in paper
+    record = store.get(normalize_url(page))
+    assert record is not None and record.raw_content == "Body"
+
+
 def _generated(title: str = "Generated", doi: str = _DOI, url: str = _LANDING) -> str:
     return (
         f"## Paper\nTitle: {title}\nAuthors: Model\nAbstract: Summary\nDOI: {doi}\narXiv:\n"
@@ -272,31 +373,34 @@ def _generated_search(
     native: Sequence[AcademicSearchProvider] = (),
     web: Sequence[FakeKeywordSearchProvider] = (),
     resolver: OAResolver | None = None,
-) -> SearchOrchestrator:
+) -> SearchExecutor:
     papers = LLMInvocation("custom", "papers")
-    agents = (AgentInvocation("antigravity", "papers"),) if runner else ()
-    stages = make_llm_stages(
-        {"custom": FakeLLMClient("custom", text_result=markdown)},
-        judge=papers,
-        safety=papers,
-        content_clean=papers,
-        focus_summary=papers,
-        agent_runners={"antigravity": runner} if runner else {},
+    client = pooled_test_llm(FakeLLMClient("custom", text_result=markdown))
+    agents = (
+        [
+            agent_instance(
+                runner,
+                AgentInvocation("antigravity", "papers"),
+                instance="papers",
+                interface="academic",
+            )
+        ]
+        if runner
+        else []
     )
-    return SearchOrchestrator(
-        keyword_providers=web,
-        academic_providers=native,
-        llm_invocations=(),
-        academic_llm_invocations=(papers,),
-        llm_protocols={"custom": ("openai", "chat_completions")},
-        academic_agent_invocations=agents,
-        provider_order=(
-            "custom",
-            *(agent.provider for agent in agents),
-            *(provider.name for provider in web),
-            *(provider.name for provider in native),
+    return SearchExecutor(
+        search_view=search_view(
+            llm_instance(
+                client,
+                papers,
+                instance="papers",
+                interface="academic",
+                api_endpoint="chat_completions",
+            ),
+            *agents,
+            *(web_instance(p) for p in web),
+            *(paper_instance(p) for p in native),
         ),
-        stages=stages,
         paper_resolver=resolver,
         store=store,
         result_writer=ResultWriter(tmp_path),
@@ -502,11 +606,11 @@ async def test_generated_publication_failure_keeps_committed_url_and_doi(
     if failure == "collision":
         target.write_text("winner")
     elif failure in {"write", "close"}:
-        handle = target.open("x", encoding="utf-8")
+        handle = target.open("xb")
         write, close = handle.write, handle.close
 
-        def fail_paper(line: str) -> int:
-            if '"type":"paper"' in line:
+        def fail_paper(line: bytes) -> int:
+            if b'"type":"paper"' in line:
                 raise OSError("write")
             return write(line)
 
@@ -609,8 +713,8 @@ async def test_duplicate_hits_merge_then_resolve_doi_once_and_admit_only_landing
 async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetch(
     tmp_path: Path, abstract: str
 ) -> None:
-    from agent_search_gateway.models import URLRecord, URLStatus
-    from agent_search_gateway.providers.contracts import URLFetchCandidate
+    from agent_search_gateway.contracts.results import URLFetchCandidate
+    from agent_search_gateway.storage.url_store import URLRecord, URLStatus
     from tests.orchestrators.test_url_fetch_flow import _build as build_fetch
     from tests.orchestrators.test_url_fetch_flow import _FlowClient
     from tests.support.fakes import FakeURLFetchProvider
@@ -628,7 +732,7 @@ async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetc
     )
     client = _FlowClient()
     fetch = build_fetch(store, client, [web])
-    assert await fetch.url_fetch(landing) == "landing body"
+    assert await fetch.url_fetch(URLFetchRequest(landing)) == "landing body"
 
     path = Path(await search.search(SearchRequest(keywords=("query",)), request_id="ac001812"))
     row = json.loads(path.read_text())
@@ -645,7 +749,7 @@ async def test_paper_backfills_direct_landing_and_lists_pdf_before_explicit_fetc
     assert store.get(pdf) is None and web.calls == [landing]
 
     web.result = URLFetchCandidate(raw_content="PDF extracted text")
-    assert await fetch.url_fetch(pdf) == client.clean_output
+    assert await fetch.url_fetch(URLFetchRequest(pdf)) == client.clean_output
     assert store.get(pdf) == URLRecord(
         pdf, "PDF extracted text", client.clean_output, "", URLStatus.READY
     )
@@ -691,16 +795,17 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
 
     import httpx
 
-    from agent_search_gateway.config import ResolvedRatePolicy
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-    from agent_search_gateway.providers.academic.core import CoreProvider
-    from agent_search_gateway.providers.academic.crossref import CrossrefProvider
-    from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
-    from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
-    from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
     from agent_search_gateway.providers.http import HttpExecutor
-    from agent_search_gateway.rate_limit import RateGate
+    from agent_search_gateway.providers.native.core.search_works import CoreProvider
+    from agent_search_gateway.providers.native.crossref.works import CrossrefProvider
+    from agent_search_gateway.providers.native.openalex.works import OpenAlexProvider
+    from agent_search_gateway.providers.native.semantic_scholar.paper_search import (
+        SemanticScholarProvider,
+    )
+    from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
 
     caplog.set_level(logging.DEBUG)
     gate = RateGate(ResolvedRatePolicy(min_interval_seconds=60))
@@ -739,7 +844,7 @@ async def test_json_adapter_summaries_stay_local_before_paper_aggregation(
         def executor(name: str) -> HttpExecutor:
             return HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=name)
 
-        providers: list[object] = [
+        providers: list[AcademicSearchProvider] = [
             CrossrefProvider(executor("crossref"), api_url="https://crossref.test"),
             OpenAlexProvider(
                 executor("openalex"),
@@ -806,10 +911,10 @@ async def test_oa_outage_keeps_paper_search_completion_and_all_papers(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-    from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
     from agent_search_gateway.providers.http import HttpExecutor
+    from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
 
     caplog.set_level(logging.DEBUG)
     provider = FakeAcademicSearchProvider(

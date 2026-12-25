@@ -5,11 +5,11 @@
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
-**Breaking change in v11.0.0.** [Migrate provider tables and Search selectors](#provider-configuration-migration) before upgrading. Interfaces that use the same API key now share limits within a daemon. Omitting `interface` can trigger additional paid Search calls.
+**Breaking change in this checkout.** [Migrate provider declarations, Search selectors, Fetch options and Status consumers](#provider-configuration-migration) together. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
 
 **Breaking change in v10.0.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. For v9.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/README.md).
 
-The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently and lists the public interfaces enabled in the running daemon.
+The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently and lists the public instances enabled in the running daemon.
 
 ## Installation
 
@@ -34,7 +34,7 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 ### Version-matched configuration
 
-These examples use the unified provider configuration. For v10.1.0, follow its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/README.md) and [tagged configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/config.example.toml). For this checkout, use its [template](config.example.toml) and [migrate existing files manually](#provider-configuration-migration). The downloader below requires a matching official release with unified provider tables.
+This checkout uses provider instances. The v11.2.0 release still uses interface tables. If you installed that release, use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/README.md) and [template](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/config.example.toml). For v10.1.0, follow its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/README.md) and [tagged configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/config.example.toml). For this checkout, use its [template](config.example.toml) and follow the [one-time provider instance migration](#provider-configuration-migration). The downloader below requires an official release that matches the installed version and ships an instance template.
 
 Upgrading to v10.0.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v8 provider options migration](#provider-options-migration).
 
@@ -68,6 +68,70 @@ def fetch(url):
         return data
 
 
+def rows(table, key):
+    items = table.get(key) if isinstance(table, dict) else None
+    if not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items):
+        raise ValueError(f"Expected a nonempty array of tables for {key}")
+    return items
+
+
+def nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def check_instances(providers):
+    for provider in providers.values():
+        if not isinstance(provider, dict):
+            raise ValueError("Invalid provider")
+        # An endpoint called fetch uses an array. A legacy interface uses a table.
+        if any(isinstance(provider.get(k), dict) for k in ("web", "academic", "fetch", "resolve")):
+            raise ValueError("Obsolete provider interface")
+    for name in ("tavily", "openai_main"):
+        for member in rows(providers.get(name), "credentials"):
+            if not nonblank(member.get("api_url")) or not nonblank(member.get("api_key_env")):
+                raise ValueError(f"Incomplete credentials for {name}")
+
+    if not any(
+        row.get("enabled") is True and row.get("interface", "web") == "web"
+        and row.get("name", "search") == "search"
+        for row in rows(providers["tavily"], "search")
+    ):
+        raise ValueError("Missing enabled Tavily search instance")
+
+    main = providers["openai_main"]
+    if main.get("type") != "llm" or {"model", "extra_body"}.intersection(main):
+        raise ValueError("Expected openai_main to define LLM instances")
+    enabled = {}
+    names = set()
+    for row in rows(main, "instances"):
+        role = row.get("interface")
+        name = row.get("name", role)
+        if not nonblank(name) or name in names:
+            raise ValueError("Invalid or duplicate openai_main instance name")
+        names.add(name)
+        if row.get("enabled") is True:
+            if not nonblank(row.get("model")):
+                raise ValueError("Missing openai_main instance model")
+            enabled[name] = role
+    if "web" not in enabled.values() or "processing" not in enabled.values():
+        raise ValueError("Missing enabled openai_main web or processing instance")
+    return enabled
+
+
+def check_pool(pool, enabled):
+    if not isinstance(pool, dict) or {"model", "provider", "extra_body"}.intersection(pool):
+        raise ValueError("Obsolete or missing processing pool")
+    seen = set()
+    for entry in rows(pool, "providers"):
+        name = entry.get("instance")
+        if (
+            entry.keys() != {"provider", "instance"} or entry["provider"] != "openai_main"
+            or not nonblank(name) or enabled.get(name) != "processing" or name in seen
+        ):
+            raise ValueError("Expected a unique reference to an enabled processing instance")
+        seen.add(name)
+
+
 def template():
     cli = "agent-search-gateway"
     output = subprocess.check_output([cli, "--version"], text=True)
@@ -95,29 +159,18 @@ def template():
     providers = config.get("providers")
     if not isinstance(providers, dict):
         raise ValueError("Missing providers")
-    for name in ("tavily", "openai_main"):
-        provider = providers.get(name)
-        web = provider.get("web") if isinstance(provider, dict) else None
-        if not isinstance(web, dict) or web.get("enabled") is not True:
-            raise ValueError(f"Missing enabled providers.{name}.web")
-        members = provider.get("credentials")
-        if not isinstance(members, list) or not members:
-            raise ValueError(f"Missing credentials for {name}")
-    main = providers["openai_main"]
-    model = main["web"].get("model")
-    if main.get("type") != "llm" or not isinstance(model, str) or not model.strip():
-        raise ValueError("Missing providers.openai_main type or Web model")
-    fetch_pool = config.get("fetch_llm")
-    entries = fetch_pool.get("providers") if isinstance(fetch_pool, dict) else None
-    if not isinstance(entries, list) or not entries or not all(
-        isinstance(entry, dict) and entry.get("provider") == "openai_main"
-        and isinstance(entry.get("model"), str) and entry["model"].strip()
-        for entry in entries
-    ):
-        raise ValueError("Missing fetch_llm providers")
+    enabled = check_instances(providers)
+    pool = config.get("fetch_llm")
+    check_pool(pool, enabled)
+    for stage in ("judge", "safety", "content_clean", "focus_summary"):
+        if stage in pool:
+            check_pool(pool[stage], enabled)
     retry = config.get("retry")
-    keys = {"max_attempts", "base_delay_seconds", "max_delay_seconds", "request_timeout_seconds"}
-    if not isinstance(retry, dict) or not all(type(retry.get(k)) in (int, float) for k in keys):
+    keys = ("base_delay_seconds", "max_delay_seconds", "request_timeout_seconds")
+    attempts = retry.get("max_attempts") if isinstance(retry, dict) else None
+    if type(attempts) is not int or attempts < 1:
+        raise ValueError("Invalid retry attempts")
+    if not all(type(retry.get(k)) in (int, float) and 0 < retry[k] < float("inf") for k in keys):
         raise ValueError("Incomplete retry settings")
     return data
 
@@ -126,11 +179,11 @@ dest = Path.home() / ".config/agent-search-gateway-cli/config.toml"
 if os.path.lexists(dest):
     print("Keeping", dest)
 else:
+    data = template()
     dest.parent.mkdir(parents=True, exist_ok=True)
     temp = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
     try:
         with temp:
-            data = template()
             if temp.write(data) != len(data):
                 raise OSError("Incomplete template write")
             temp.flush()
@@ -144,7 +197,7 @@ else:
 PY
 ```
 
-If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `10.1.0` always selects the official `v10.1.0` template here, which predates unified provider tables and fails this downloader’s checks.
+If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `11.2.0` always selects the official `v11.2.0` template here. The script rejects its old interface tables before creating a file. Use the checkout’s own template when testing the unreleased changes.
 
 Adjust the enabled providers in your file. Only providers that require credentials use `api_key_env` in the default template. Providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only. Credential values remain in the daemon process environment.
 
@@ -193,7 +246,7 @@ Upgrade and uninstall preserve your configuration and saved results. Apply any m
 
 ### Configuration doctor
 
-`doctor` validates TOML, resolved configuration and required environment variables, then checks the socket parent, results and log directories for writability or creatability. It uses temporary filesystem probes with cleanup, so it is not strictly filesystem-read-only. Directory checks still run when configuration fails. Each enabled or referenced HTTP credential member is diagnosed separately by provider name, enabled interfaces and array index; a successful member cannot hide another member's configuration or health failure.
+`doctor` validates TOML, resolved configuration and required environment variables, then checks the socket parent, results and log directories for writability or creatability. It uses temporary filesystem probes with cleanup, so it is not strictly filesystem-read-only. Directory checks still run when configuration fails. Each enabled or referenced HTTP credential member is diagnosed separately by provider name, enabled instances and array index; a successful member cannot hide another member's configuration or health failure.
 
 It makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch member endpoint; one failed probe gives exit code 1. Invalid configuration skips these dependency requests. A healthy response confirms open-webSearch daemon liveness only. Search engine and browser readiness, cloud API key validity, permissions, quotas and service availability, and Agent executable availability and login remain unverified. These health checks do not perform paid Search or Fetch or measure balances. Some Web provider option values, including their types, are validated when the runtime is built.
 
@@ -205,7 +258,7 @@ Normal doctor reports go to stdout. Any `[fail]` check gives exit code 1; a repo
 
 `asg status` and `agent-search-gateway status` take no arguments. Each checks the normal runtime path, `~/.cache/agent-search-gateway-cli/daemon.sock`, once. On connection it sends one `{"type":"status"}` control frame followed by a newline and reads the reply on that connection. It sends no business frame and makes no upstream calls. The separate daemon startup probe writes no bytes.
 
-Status does not read configuration or credentials, initialize providers or contact open-webSearch. It creates no directories, repairs nothing and never starts or stops a process. The list reflects the configuration loaded at startup. Editing, deleting or breaking the TOML file leaves it unchanged until the daemon restarts. Cooldowns, busy providers and incompatible search inputs do not remove enabled interfaces.
+Status does not read configuration or credentials, initialize providers or contact open-webSearch. It creates no directories, repairs nothing and never starts or stops a process. The list reflects the configuration loaded at startup. Editing, deleting or breaking the TOML file leaves it unchanged until the daemon restarts. Cooldowns, busy providers and incompatible search inputs do not remove enabled instances.
 
 The two-second limit for connection establishment is followed by a separate shared two-second budget for writing, draining and reading. Neither limit is an end-to-end deadline. There is no retry. An accepting listener gives a point-in-time liveness signal. Another process can accept the connection. Even a valid list cannot establish Gateway identity, provider health, business readiness, remaining quota, model availability or future availability.
 
@@ -222,16 +275,18 @@ This example shows a running daemon with two public providers.
 
 ```text
 [ok] daemon running
-Enabled providers:
-  dblp  academic
-  decodo  web, fetch
+Enabled public instances:
+  provider="dblp" type=native instance="search_publ" interface=academic endpoint="search_publ"
+  provider="decodo" type=native instance="search" interface=web endpoint="search"
+  provider="decodo" type=native instance="scrape" interface=fetch endpoint="scrape"
+Read-only snapshot. Restart after configuration changes. This list does not indicate health or remaining quota.
 ```
 
-Only enabled public names appear, once each, in declaration order. Internal-only stages, OA resolver interfaces, credentials, endpoints, models and private options stay out of the list. Labels appear in the order `web`, `academic`, `fetch`. The first two select Search interfaces. The `fetch` label means Fetch is enabled for that name. You cannot choose a Fetch provider. Names with characters outside `[A-Za-z0-9_.-]` appear as quoted JSON strings. Choose non-sensitive aliases because callers in the same trust domain can see them.
+Status lists enabled public instances in declaration order. Copy the exact provider and instance names for Search. The type, interface, native endpoint name and configured model describe the instance. Fetch priority comes from configuration. Internal processing and OA resolution, credentials, URLs and options stay private. Choose non-sensitive aliases and model names because callers in the same trust domain can see them. A model name does not guarantee current access.
 
-- A valid empty list adds `Enabled providers: (none)` after the running line.
+- A valid empty list adds `Enabled public instances: (none)` after the running line.
 - A missing socket produces only `[info] daemon not running`.
-- An older peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line. The CLI still exits 0. The enabled interfaces are unknown.
+- An older peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line. The CLI still exits 0. The enabled instances are unknown.
 
 For a valid invocation, only `LIVE` exits 0. Every other classified state exits 1. The informational `[info]` prefix for `MISSING` still exits 1. All classified outcomes write to stdout and leave stderr empty. Unexpected internal exceptions produce only `[fail] status internal error` followed by a newline to stderr and exit code 1, without a normal status line or traceback. Cancellation and interruption propagate. Ordinary argparse usage errors for invalid syntax retain exit code 2.
 
@@ -266,28 +321,28 @@ Use the CLI and MCP only with callers in a single trust domain. They share cache
 
 Pass each JSON object as the named tool's arguments. Keep secrets out of inputs.
 
-Call `status` for the current names and interfaces. This check is optional.
+Call `status` for the current provider and instance names. This check is optional.
 
 ```json
 {}
 ```
 
-For broad discovery, call `search` with terms and a complete question about the same topic. Each compatible enabled Search interface can incur charges. Read the returned JSONL text directly. Snippets may be incomplete and generated results may be unverified.
+For broad discovery, call `search` with terms and a complete question about the same topic. Each compatible enabled Search instance can incur charges. Read the returned JSONL text directly. Snippets may be incomplete and generated results may be unverified.
 
 ```json
 {"keywords":["graph neural networks","molecular properties"],"question":"How do graph neural networks predict molecular properties?"}
 ```
 
-If `dblp` has `academic` enabled, this `search` requests up to five records from that interface alone.
+If dblp's `search_publ` instance is enabled, request up to five records from that instance alone.
 
 ```json
-{"keywords":["graph neural networks"],"providers":{"dblp":[{"interface":"academic","extra_body":{"h":5}}]}}
+{"keywords":["graph neural networks"],"providers":{"dblp":[{"instance":"search_publ","extra_body":{"h":5}}]}}
 ```
 
 If `decodo` has `fetch` enabled, call `fetch` directly with the following arguments to request main content if the gateway tries Decodo. A cache hit or another provider's success can avoid the call. Options cannot force Decodo or bypass safety checks.
 
 ```json
-{"url":"https://example.org/","options":{"decodo":{"main_content":true}}}
+{"url":"https://example.org/","options":{"decodo":{"extra_body":{"main_content":true}}}}
 ```
 
 ## Configuration and runtime paths
@@ -312,23 +367,110 @@ The results directory is created by the daemon as needed. The debug log is creat
 
 ### Provider configuration migration
 
-Work on a copy of `~/.config/agent-search-gateway-cli/config.toml`. The daemon and `doctor` reject even empty legacy roots and mixed layouts. Neither rewrites your file. Use one case-sensitive name per provider. Reserve built-in names and avoid colons.
+**Breaking change.** Stop the old daemon with `asg stop` before upgrading. Keep a private copy of `~/.config/agent-search-gateway-cli/config.toml` and the matching package version. Work on a copy. Neither the daemon nor `doctor` rewrites your file. Even empty legacy roots and mixed layouts are rejected.
 
-| Previous setting | Destination |
+| Before migration | Change to make |
 |---|---|
-| `web_providers.<name>` | `[providers.<name>]` with explicit `web.enabled` and `fetch.enabled` instead of `enable_search` and `enable_fetch` |
-| `academic_providers.<name>.enabled` | `providers.<name>.academic.enabled` |
-| `oa_resolvers.unpaywall.enabled` | `providers.unpaywall.resolve.enabled` for internal DOI lookup |
-| Native `extra_body.search`, `extra_body.fetch`, `extra_body.resolve` | Put `extra_body` under the matching `web`, `academic`, `fetch` or `resolve` interface. Keep provider options such as arXiv’s `query_fields` on the parent. |
-| `llm_providers.<name>` and its `.search` table | Add `type = "llm"` under `[providers.<name>]`. Keep both protocol fields. Move the model and options into `.web` and set `enabled = true`. Rename conflicting aliases and update every caller and public or stage pool reference. |
-| `agent_providers.antigravity_main` and its `.search` table | Pick one command, timeout, environment allowlist and process policy for `[providers.antigravity]`. Drop `harness`. Enable `.web` explicitly and move any model there. |
-| `web_providers.fetch_order` | `fetch.order` ranks enabled body providers. Retain complete `fetch_llm` calls for separate post-processing. |
+| Native `web`, `academic`, `fetch`, `resolve` tables or older `web_providers`, `academic_providers`, `oa_resolvers` | Declare an array row `[[providers.<name>.<endpoint>]]` per operation using the [endpoint and cost reference](docs/provider-rate-limits.md#native-request-options-and-costs). Even `fetch` as an endpoint requires double brackets. Remove unsupported disabled placeholders. Put `enabled` and `extra_body` directly on the row. |
+| Zhihu and Baidu Qianfan combined settings | Move each branch's options out of its wrapper. To preserve order, declare `zhihu_search` before `global_search` and `web_search` before `agentic_search`. Enable only the calls you want to pay for. |
+| alphaXiv Academic | Declare `discover_papers` before `lookup_paper`. Move `difficulty` and `prioritize` only to discovery. Use `get_paper_content` for Fetch. |
+| Valyu, Bright Data and ZenRows | Give each purpose a distinct `name` and `interface` on the shared endpoint (`search`, `request` or `scrape` respectively). Keep one credential array per provider. |
+| LLM or Agent interface tables, `llm_providers`, `agent_providers` or per-call models | Use `[[providers.<name>.instances]]` for each model and option set. Set `type = "llm"` and keep the protocol pair for LLMs. Keep Antigravity command, environment and process limits on the provider. |
+| `web_providers.fetch_order` or string entries in `fetch.order` | Use objects with `provider` and optional `instance`. A provider alone expands to all its Fetch instances. |
+| Flat Fetch options | Move fields into `options.<provider>.extra_body` or `options.<provider>.instances.<name>.extra_body`. |
+| `fetch_llm` pool models and parameters | Move them to enabled `processing` instances. Reference each by provider and instance. See [both migrations](#fetch-llm-configuration-migration). |
+| Search `interface` or `model` entries and family prefixes | Select by `instance` under the exact provider name. The gateway now preserves the original question, including leading and trailing whitespace. Keywords are still trimmed individually. |
+| Status consumers expecting arrays | Read each provider's `type` and `instances`. Keep all aliases and configured models safe to disclose. See the [public contract](docs/public-interface.md#named-instance-example). |
 
-Merge Valyu and alphaXiv by name. Check each account’s permissions, endpoints, regions, contacts and limits before choosing the ordered `credentials` array, `credential_strategy` and `use_proxy`. Every enabled interface can use every member. Combining old lists without checking can send requests to an unintended account.
+Native names default to the endpoint. LLM and Agent names default to the interface, which defaults to `web`. Every row defaults to disabled. Names must be nonblank, unique across the provider (even disabled rows) and match case exactly. Review credentials, zones, regions, contact information and limits when combining previously separate services. Enable at most one OA resolver.
 
-Change `{"academic:valyu":[{}]}` to `{"valyu":[{"interface":"academic"}]}`. To keep one Web call for a model or Agent, specify `"interface":"web"`. Omitting `interface` can trigger additional paid calls. See the [complete TOML and Search request](docs/public-interface.md#unified-provider-migration-example) and the [unified Search migration](#unified-search-migration).
+Install the matching package, CLI and optional MCP server together. Put the hand-edited configuration in place and run `asg doctor`. Resolve errors before starting `asg start` in the foreground. In another terminal, run `asg status`. Restart MCP, refresh client tool lists and check the expected calls before sending paid requests. If verification fails, stop the new daemon and restore **both** the previous package and its matching configuration. Run the previous version's doctor, start and status checks.
 
-Keep a backup when placing the edited file at the configuration path. Run `asg doctor` with the matching version. After it succeeds, run `asg stop`, then `asg start` in the foreground. Check `asg status` from another terminal. Restart MCP with the same version. To roll back, restore the old file and matching programs together. Restart after rotating keys. A restart clears local counters and cooldowns while upstream limits may still apply.
+### Named instance example
+
+This separate example enables ten instances, including paid calls. It assumes your existing credential arrays and connection settings for Tavily, Valyu, Jina and OpenAI. Replace `local_model` with an available model and configure the Antigravity CLI. Use these declarations in place of the corresponding template rows. The template has different names and enablement.
+
+```toml
+[[providers.tavily.search]]
+name = "fast"
+enabled = true
+extra_body.search_depth = "basic"
+
+[[providers.tavily.search]]
+name = "deep"
+enabled = true
+extra_body.search_depth = "advanced"
+
+[[providers.tavily.extract]]
+name = "basic"
+enabled = true
+extra_body.extract_depth = "basic"
+
+[[providers.tavily.extract]]
+name = "advanced"
+enabled = true
+extra_body.extract_depth = "advanced"
+
+[[providers.valyu.search]]
+name = "general"
+interface = "web"
+enabled = true
+
+[[providers.valyu.search]]
+name = "papers"
+interface = "academic"
+enabled = true
+
+[[providers.jina.reader]]
+enabled = true
+
+[providers.openai_main]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+
+[[providers.openai_main.instances]]
+name = "papers"
+interface = "academic"
+model = "local_model"
+enabled = true
+
+[[providers.openai_main.instances]]
+name = "processor"
+interface = "processing"
+model = "local_model"
+enabled = true
+
+[providers.antigravity]
+command = "agy"
+max_concurrency = 1
+
+[[providers.antigravity.instances]]
+name = "general"
+enabled = true
+
+[fetch]
+order = [
+  { provider = "tavily", instance = "basic" },
+  { provider = "jina" },
+  { provider = "tavily", instance = "advanced" },
+]
+
+[fetch_llm]
+provider_strategy = "round_robin"
+
+[[fetch_llm.providers]]
+provider = "openai_main"
+instance = "processor"
+```
+
+```bash
+asg status
+asg search --keywords retrieval evaluation --question '有哪些公开的检索评测方法？' --providers '{"tavily":[{"instance":"deep","extra_body":{"max_results":5}}],"valyu":[{"instance":"papers"}]}' --include-others
+asg fetch https://example.org/article --options '{"tavily":{"extra_body":{"format":"markdown"},"instances":{"advanced":{"extra_body":{"format":"text"}}}}}'
+```
+
+Compare the [MCP inputs and Status result](docs/public-interface.md#named-instance-example). Search schedules Tavily `deep`, Valyu `papers`, OpenAI `papers` and Antigravity `general` in that order. Without `--include-others` only the first two run. Without `--providers` all six search instances can run, including `fast` and Valyu `general`. On a cold URL with all candidates ready, Fetch tries Tavily `basic` (Markdown), Jina `reader` and Tavily `advanced` (text) until one succeeds. Each attempt and each processing stage can incur a charge.
 
 ### HTTP provider proxies and TLS
 
@@ -347,19 +489,23 @@ Set `type = "llm"` and choose one `protocol` and `api_endpoint` pair for each cu
 | `anthropic` | `messages` | `https://api.anthropic.com` | `/v1/messages` | `x-api-key` |
 | `gemini` | `interactions` | `https://generativelanguage.googleapis.com` | `/v1beta/interactions` | `x-goog-api-key` |
 
-The active LLM example uses Chat Completions. To enable another endpoint, uncomment its alias, credential and Search invocation in [config.example.toml](config.example.toml). Select a model available to your account. For post-processing, put its invocation in the public Fetch pool or a stage pool. To generate a body, enable its `fetch` interface separately. Each invocation supplies its own native options in `extra_body`. For Anthropic Messages, set a positive integer `max_tokens` on every invocation, for example `extra_body = { max_tokens = 8192 }`.
+The active LLM example uses Chat Completions. To enable another endpoint, uncomment its alias, credential and Search invocation in [config.example.toml](config.example.toml). Select a model available to your account. For post-processing, declare a processing instance and reference it in the shared Fetch pool or a stage pool. To generate a body, enable a separate `fetch` instance. Each invocation supplies its own native options in `extra_body`. For Anthropic Messages, set a positive integer `max_tokens` on every invocation, for example `extra_body = { max_tokens = 8192 }`.
 
 The commented examples show optional provider-hosted search tools. Keep the `tools` field to request one when the model supports it, or omit it for plain generation. Responses, Messages and Interactions use synchronous, single-turn calls and require a completed text result. Streaming, background polling, conversation continuation and client-executed tools are unsupported. Responses and Interactions always send `store = false`.
 
 ### Credential pools, provider limits and input sizes
 
-Each enabled or referenced Web, academic, OA and LLM provider uses a `credentials` array, even when authentication is not required. Keep capability switches, `use_proxy`, and provider-specific shared request options at the logical provider level. LLM aliases also keep `protocol` and `api_endpoint`. Configure an independent model and options on each enabled LLM interface. Set post-processing invocations in `[[fetch_llm.providers]]` or `[[fetch_llm.<stage>.providers]]`. TinyFish's two endpoint URLs belong to each credential. Bright Data's `search_zone` and `fetch_zone` may be shared provider defaults and overridden per credential. Put endpoint URLs, authentication environment references, and limits in each credential entry. For example, edit the existing Tavily configuration to use two members:
+Each enabled or referenced Web, academic, OA and LLM provider uses a `credentials` array, even when authentication is not required. Keep `use_proxy` and provider-specific shared request options at the logical provider level. LLM aliases also keep `protocol` and `api_endpoint`. Configure an independent model and options on each enabled LLM instance. List processing instance references in `[[fetch_llm.providers]]` or `[[fetch_llm.<stage>.providers]]`. TinyFish's two endpoint URLs belong to each credential. Bright Data's `search_zone` and `fetch_zone` may be shared provider defaults and overridden per credential. Put endpoint URLs, authentication environment references, and limits in each credential entry. For example, edit the existing Tavily configuration to use two members:
 
 ```toml
 [providers.tavily]
-web.enabled = true
-fetch.enabled = true
 credential_strategy = "round_robin" # or "fill_first"
+
+[[providers.tavily.search]]
+enabled = true
+
+[[providers.tavily.extract]]
+enabled = true
 
 [[providers.tavily.credentials]]
 api_url = "https://api.tavily.com"
@@ -378,13 +524,13 @@ Members may use different compatible endpoint URLs. `round_robin` (the default) 
 
 **Bright Data migration.** If a `[[providers.brightdata.credentials]]` entry uses `https://api.brightdata.com`, change only that entry's `api_url` to `https://ub.api.brightdata.com` and restart the foreground daemon. Keep the API key reference, Search and Fetch zones, enable flags, and rate and concurrency limits unchanged. Leave custom origins in place. The gateway uses each configured origin without automatically rewriting it or falling back to the old host.
 
-In `[fetch]`, optionally set `order = ["jina", "firecrawl", "tavily"]`. Only enabled Fetch providers participate; unlisted enabled providers are appended in declaration order. Omit the list to retain declaration-order priority. Search fan-out is unchanged.
+In `[fetch]`, optionally set `order = [{ provider = "jina" }, { provider = "firecrawl" }, { provider = "tavily" }]`. Append unlisted enabled Fetch instances in declaration order. An explicit instance must be enabled. Duplicate or overlapping references fail. Priority applies among ready, URL-compatible candidates. This list leaves Search unchanged.
 
-For each HTTP credential, optionally set `rate_limits` to an array of `{ requests = N, period_seconds = T }` windows. All configured windows and any `min_interval_seconds` between starts must permit each physical attempt, including retries and internal parallel branches. `max_concurrency` counts concurrent logical operations, holding capacity through retries. Each omitted limit is unrestricted. HTTPX has no active connection cap (20 idle keepalive connections per client). Upstream account and organization limits can still be shared between keys.
+For each HTTP credential, optionally set `rate_limits` to an array of `{ requests = N, period_seconds = T }` windows. All configured windows and any `min_interval_seconds` between starts must permit each physical attempt, including retries and parallel endpoint calls. `max_concurrency` counts concurrent logical operations, holding capacity through retries. Each omitted limit is unrestricted. HTTPX has no active connection cap (20 idle keepalive connections per client). Upstream account and organization limits can still be shared between keys.
 
 Within one daemon, **equal API key values share limits** across providers, environment variables, endpoints, interfaces and model calls. Anonymous members share by service name, except `open_websearch` instances, which share by normalized base URL. Members sharing a quota must agree on all three settings. Window order does not matter. An omitted limit conflicts with an explicit limit. HTTP 429 with a valid `Retry-After` extends the shared cooldown even on a final attempt or without static limits.
 
-Initial member selection and first-permit waiting share a per-provider `[retry].request_timeout_seconds` budget for capacity and rate. Subsequent physical attempts retain their normal rate-wait timeout. Execution, HTTP retries/backoff, and Judge are outside that selection budget. Fetch tries the first provider in priority order with an available member; when none is available it waits for availability rather than dispatching duplicate network requests. A returned body rejected by Judge advances to the next logical provider, not another member of the same provider.
+Each Fetch instance gets its own `[retry].request_timeout_seconds` selection budget. Initial member selection and the first rate permit share that budget. Subsequent attempts keep their normal rate-wait timeout. Execution, HTTP backoff and Judge run outside the selection budget. Fetch uses the first ready instance in priority order or waits if none is ready. A body rejected by Judge advances to the next instance. A Judge dependency failure stops processing.
 
 The [provider rate reference](docs/provider-rate-limits.md) gives account and endpoint conditions, sources and optional configurations for all 40 unique Web, academic and OA service names. Some limits are unpublished. The count describes source coverage and does not certify live success. Edit your existing credential entries to adopt the settings that fit your account.
 
@@ -392,7 +538,7 @@ Under `[input_limits]`, `llm_request_body_bytes` defaults to **131072** for the 
 
 ### Web provider capabilities
 
-The gateway has 42 registrations across 33 Web providers, 8 Academic providers and 1 open-access resolver. There are 40 unique built-in names. Valyu appears in both provider families with Web Search, Academic Search and Fetch. alphaXiv appears in both with Academic Search and Fetch.
+The 40 native providers expose 65 endpoints and 68 endpoint/interface combinations. Valyu supports Web and Academic Search plus Fetch. alphaXiv supports Academic Search and Fetch.
 
 | Provider | Search | Fetch |
 |---|---:|---:|
@@ -430,15 +576,15 @@ The gateway has 42 registrations across 33 Web providers, 8 Academic providers a
 | alphaXiv | no | yes |
 | Epochal | yes | yes |
 
-Parallel accepts Search `mode` values `turbo`, `fast`, `basic` or `advanced` in `web.extra_body`. Omitting `mode` leaves Parallel to choose `advanced`, which can cost more than the v9 sample’s `turbo`. The service chooses the result count unless you set `advanced_settings.max_results`. Results beyond ten can add charges. Search and Extract accept separate `advanced_settings.fetch_policy` objects inside `web.extra_body` and `fetch.extra_body`. Their optional fields are integer `max_age_seconds` (at least 600), numeric `timeout_seconds` and boolean `disable_cache_fallback`. The gateway omits each policy unless supplied. Extract always requests full content internally. Set `api_key_env` in each credential. See [provider options](#provider-options) for a nested override.
+Parallel accepts Search `mode` values `turbo`, `fast`, `basic` or `advanced` in `extra_body`. Omitting `mode` leaves Parallel to choose `advanced`, which can cost more than the v9 sample’s `turbo`. The service chooses the result count unless you set `advanced_settings.max_results`. Results beyond ten can add charges. Search and Extract accept separate `advanced_settings.fetch_policy` objects in the `extra_body` of each `search` and `extract` row. Their optional fields are integer `max_age_seconds` (at least 600), numeric `timeout_seconds` and boolean `disable_cache_fallback`. The gateway omits each policy unless supplied. Extract always requests full content internally. Set `api_key_env` in each credential. See [provider options](#provider-options) for a nested override.
 
 Jina Reader is a credential-free, fetch-only provider, so its configuration must omit `api_key_env`. Each actual Jina Reader request sends `X-No-Cache: true` to refresh Reader-side content. This does not bypass content already prepared by the gateway: a URL with a ready body still short-circuits before provider dispatch, and the gateway exposes no force-refresh option. Use `fetch.order` to give Jina priority when free-first behavior is desired.
 
-All enabled interfaces of one provider use its ordered credential pool and cursor. LLM models and post-processing stages also use that pool.
+All enabled instances of one provider use its ordered credential pool and cursor. LLM models and post-processing stages also use that pool.
 
 #### ZenRows and Decodo
 
-Both providers support independent Search and Fetch. In `[providers.zenrows]` or `[providers.decodo]`, set `web.enabled`, `fetch.enabled`, or both to `true`; the examples disable both. Set the chosen environment variable in the daemon's environment and restart the daemon to apply your configuration.
+Both providers support independent Search and Fetch. ZenRows uses two `[[providers.zenrows.scrape]]` rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Both start disabled. Set `enabled = true` on the desired rows, supply the chosen environment variable and restart the daemon.
 
 | Provider | Credential `api_url` | Example `api_key_env` | Example member limit |
 |---|---|---|---|
@@ -447,7 +593,7 @@ Both providers support independent Search and Fetch. In `[providers.zenrows]` or
 
 Use the origin without an API suffix; the adapter appends its endpoint paths. These environment names are examples resolved through `api_key_env`. Append another member to the provider's `credentials` array for additional keys, each with its own origin and optional limits. The existing provider-level `credential_strategy` and `use_proxy` settings apply.
 
-Search returns URL/title/snippet metadata only. Use `asg search --keywords example --providers '{"zenrows":[{"interface":"web"}]}'` or `--providers '{"decodo":[{"interface":"web"}]}'` to select the Search provider. Fetch uses the enabled Fetch providers and `fetch.order`; enable Fetch only for the intended provider to isolate it. Both request native Markdown and use the existing Fetch pipeline. Google goto links may remain opaque under the shared URL handling policy.
+Search returns URL/title/snippet metadata only. Use `asg search --keywords example --providers '{"zenrows":[{"instance":"web"}]}'` or `--providers '{"decodo":[{"instance":"search"}]}'` to select the Search provider. Fetch uses the enabled Fetch providers and `fetch.order`; enable Fetch only for the intended provider to isolate it. Both request native Markdown and use the existing Fetch pipeline. Google goto links may remain opaque under the shared URL handling policy.
 
 Existing Decodo users must manually replace the legacy origin and Basic token with `https://data.decodo.com` and a Web Data API key for Bearer authentication, then restart the daemon. There is no automatic migration or legacy fallback. See the [migration guide](https://help.decodo.com/docs/web-data-api-migration-guide).
 
@@ -455,8 +601,8 @@ Decodo chooses the Search format per response. With `description` set to `First.
 
 Two examples under `[providers.decodo]` are commented out, so default requests stay unchanged. To opt in, edit the table before its credentials and restart.
 
-- `web.extra_body.limit = 20` requests up to 20 results on [updated Search](https://help.decodo.com/docs/web-data-api-search-introduction). The [range is 1–20](https://help.decodo.com/docs/web-data-api-search-parameters) and the upstream default is 10. `geo` takes precedence over `gl`. Updated Search ignores `page`, `locale`, `uule`, `url` and `input_encoding`. The gateway keeps protected fields locked and does not simulate pagination.
-- `fetch.extra_body.main_content = true` asks [real-time universal Fetch](https://help.decodo.com/docs/web-data-api-scrape-parameters) to omit surrounding material. This is off by default. Filtering can remove navigation and useful links.
+- `extra_body.limit = 20` requests up to 20 results on [updated Search](https://help.decodo.com/docs/web-data-api-search-introduction). The [range is 1–20](https://help.decodo.com/docs/web-data-api-search-parameters) and the upstream default is 10. `geo` takes precedence over `gl`. Updated Search ignores `page`, `locale`, `uule`, `url` and `input_encoding`. The gateway keeps protected fields locked and does not simulate pagination.
+- `extra_body.main_content = true` asks [real-time universal Fetch](https://help.decodo.com/docs/web-data-api-scrape-parameters) to omit surrounding material. This is off by default. Filtering can remove navigation and useful links.
 
 On 2026-12-23 the tested account returned eight `organic` rows and one 156-character Markdown Fetch, both HTTP 200. Only offline fixtures covered updated Search. The template shares 10 requests/s per key across both operations. Check [rates reviewed on 2026-12-23](docs/provider-rate-limits.md#native-request-options-and-costs) against your account.
 
@@ -464,7 +610,7 @@ ZenRows Search uses `extract=auto` for parsing and Fetch requests Markdown. Neit
 
 #### Enabling Nimble, Context.dev and Valyu
 
-The example configuration disables all three providers. Edit `[providers.nimble]`, `[providers.context_dev]` or `[providers.valyu]` to enable `web.enabled` and `fetch.enabled` independently. Set `academic.enabled = true` in `[providers.valyu]` to include Valyu in paper discovery. Supply the environment variable named by each enabled entry to the daemon, then run `agent-search-gateway stop` and `agent-search-gateway start` to load the changes.
+The examples start disabled. Set `enabled = true` independently on Nimble `search` and `extract`, Context.dev `web_search` and `web_scrape`, or Valyu `search` and `contents`. Valyu has two `search` rows named `web` and `academic`. Set the matching environment variables and restart the daemon.
 
 Web Search returns metadata. To retrieve a page body, call `fetch` explicitly. The daemon tries enabled Fetch providers according to `fetch.order`, followed by unlisted enabled providers in declaration order. To use a single Fetch provider, enable Fetch only for that provider. The `--providers` selector applies to Search.
 
@@ -472,14 +618,14 @@ Nimble Search leaves `search_depth` to the service unless you supply it. Its cur
 
 Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. Explicit `response_length` and `max_num_results` settings bound individual requests. Web, Academic and Fetch share one local credential pool. The gateway limits attempts per key. The upstream account can still incur charges across keys.
 
-Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"context_dev":[{"interface":"web"}]}'`, shorten an overlong query or select another enabled Search provider.
+Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"context_dev":[{"instance":"web_search"}]}'`, shorten an overlong query or select another enabled Search provider.
 
 #### Enabling Apify Web Search and Web Fetch
 
-In `[providers.apify]`, set `web.enabled`, `fetch.enabled`, or both to `true`. The example disables both. Set `APIFY_API_TOKEN` in the daemon's environment, then run `agent-search-gateway stop` and `agent-search-gateway start` to reload the configuration.
+In `[providers.apify]`, set `enabled = true` on the desired `web_search` or `web_fetch` instances. The example disables both. Set `APIFY_API_TOKEN` in the daemon's environment, then run `agent-search-gateway stop` and `agent-search-gateway start` to reload the configuration.
 
 ```bash
-agent-search-gateway search --keywords "example" --providers '{"apify":[{"interface":"web"}]}'
+agent-search-gateway search --keywords "example" --providers '{"apify":[{"instance":"web_search"}]}'
 agent-search-gateway fetch https://example.org/
 ```
 
@@ -501,11 +647,11 @@ The [example](config.example.toml) uses native DeepSeek with both operations dis
 > **Use Vercel only for trials with public, non-sensitive data.** Vercel and its model providers may receive prompts, queries, URLs and tool output. NVIDIA logs inputs and outputs on fallback. Keep production and business-critical workloads off this route. Tools and model tokens can incur [separate charges](docs/provider-rate-limits.md#vercel-ai-gateway-trial).
 
 1. Upgrade the gateway before switching. To try Vercel, replace both settings in the existing member. Keep only one pair of values. A Vercel-only member needs no native DeepSeek key.
-2. In `[providers.deepseek]`, set `web.enabled`, `fetch.enabled`, or both to `true`. Keep [Fetch post-processing](#fetch-llm-configuration-migration) configured separately.
+2. In `[providers.deepseek]`, set `enabled = true` on the desired `search` and `fetch` rows. Keep [Fetch post-processing](#fetch-llm-configuration-migration) configured separately.
 3. Set the chosen environment variable and run `agent-search-gateway doctor`. Fix any errors before restarting. If the daemon is running, run `agent-search-gateway stop` in another terminal and wait for the foreground process to exit. Then run `agent-search-gateway start`. To switch back, restore both native values, supply the native key and repeat this step.
 
 ```bash
-agent-search-gateway search --keywords example --providers '{"deepseek":[{"interface":"web"}]}'
+agent-search-gateway search --keywords example --providers '{"deepseek":[{"instance":"search"}]}'
 agent-search-gateway fetch https://example.org/
 ```
 
@@ -517,16 +663,17 @@ For [Vercel diagnostics](docs/public-interface.md#diagnosing-vercel-requests), u
 
 #### alphaXiv paper search and Fetch
 
-Enable either operation in [config.example.toml](config.example.toml) or copy its table and credentials into your configuration. Both start disabled. Each credential uses the **full MCP endpoint** `https://api.alphaxiv.org/mcp/v1` and an `api_key_env` such as `ALPHAXIV_API_KEY`. Supply the key to the daemon, run `asg doctor` and restart the daemon. Both interfaces share one credential pool and can spend the same [account allowance](docs/provider-rate-limits.md#alphaxiv-and-epochal-usage).
+Enable the desired instances in [config.example.toml](config.example.toml) or copy its table and credentials into your configuration. All three instances start disabled. Each credential uses the **full MCP endpoint** `https://api.alphaxiv.org/mcp/v1` and an `api_key_env` such as `ALPHAXIV_API_KEY`. Supply the key to the daemon, run `asg doctor` and restart the daemon. All three instances share one credential pool and can spend the same [account allowance](docs/provider-rate-limits.md#alphaxiv-and-epochal-usage).
 
 | Operation | Table | What to set |
 |---|---|---|
-| Paper Search | `[providers.alphaxiv]` | Set `academic.enabled = true` and keep `academic.extra_body.difficulty = 5` as a starting point. A configured value from 1 to 10 is required even for lookup alone. |
-| Paper Fetch | `[providers.alphaxiv]` | Set `fetch.enabled = true` and leave `web.enabled = false`. Fetch needs no discovery settings. |
+| Paper discovery | `[[providers.alphaxiv.discover_papers]]` | Set `enabled = true` and keep `extra_body.difficulty = 5`. A configured value from 1 to 10 is required, even with a request override. |
+| Paper lookup | `[[providers.alphaxiv.lookup_paper]]` | Set `enabled = true` for keyword lookup. |
+| Paper Fetch | `[[providers.alphaxiv.get_paper_content]]` | Set `enabled = true`. Fetch needs no discovery settings. |
 
 ```bash
-asg search --keywords DDPM --providers '{"alphaxiv":[{"interface":"academic"}]}'
-asg search --keywords RAG 'open-domain QA' --question 'Which RAG methods improve open-domain QA?' --providers '{"alphaxiv":[{"interface":"academic","extra_body":{"difficulty":5}}]}'
+asg search --keywords DDPM --providers '{"alphaxiv":[{"instance":"lookup_paper"}]}'
+asg search --keywords RAG 'open-domain QA' --question 'Which RAG methods improve open-domain QA?' --providers '{"alphaxiv":[{"instance":"discover_papers","extra_body":{"difficulty":5}},{"instance":"lookup_paper"}]}'
 asg fetch https://arxiv.org/abs/1706.03762
 ```
 
@@ -536,7 +683,7 @@ The last command works without a prior Search. On a cache miss, alphaXiv can rea
 
 ```toml
 [fetch]
-order = ["alphaxiv", "epochal"]
+order = [{provider = "alphaxiv"}, {provider = "epochal"}]
 ```
 
 The scheduler picks the first eligible provider with available capacity. Unlisted enabled providers follow in declaration order. A ready body avoids a new call. To isolate a Fetch, enable Fetch only for the intended provider.
@@ -545,11 +692,11 @@ The scheduler picks the first eligible provider with available capacity. Unliste
 
 Epochal currently [accepts requests only from the United States](https://docs.epochal.com/docs/resources/errors#outside-the-united-states). A daemon connecting from elsewhere gets HTTP 403 even with a valid key.
 
-In `[providers.epochal]`, set `web.enabled`, `fetch.enabled` or both to `true`. Both start disabled. Use the **origin** `https://api.epochal.com` as the credential’s `api_url`. The adapter appends `/v1/search` or `/v1/fetch`. Supply the variable named by `api_key_env` (the sample uses `EPOCHAL_API_KEY`) to the daemon and restart it. Explicitly set its value to `keyless` only if you want the limited shared service. A missing value fails activation.
+In `[providers.epochal]`, set `enabled = true` on the desired `search` and `fetch` rows. Both start disabled. Use the **origin** `https://api.epochal.com` as the credential’s `api_url`. The adapter appends `/v1/search` or `/v1/fetch`. Supply the variable named by `api_key_env` (the sample uses `EPOCHAL_API_KEY`) to the daemon and restart it. Explicitly set its value to `keyless` only if you want the limited shared service. A missing value fails activation.
 
 ```bash
-asg search --question 'Which datasets cover battery recycling?' --providers '{"epochal":[{"interface":"web","extra_body":{"num_results":10}}]}'
-asg fetch https://example.org/ --options '{"epochal":{"max_characters":100000}}'
+asg search --question 'Which datasets cover battery recycling?' --providers '{"epochal":[{"instance":"search","extra_body":{"num_results":10}}]}'
+asg fetch https://example.org/ --options '{"epochal":{"extra_body":{"max_characters":100000}}}'
 ```
 
 Search uses the question when supplied, otherwise the joined keywords. It returns metadata only. More than 10 results can cost more. Shorten snippets with `max_snippet_characters` to save context. Fetch requests Markdown. A character cap may truncate the page. `--options` applies only if the scheduler selects Epochal and cannot force a refresh. Epochal may store and reuse page copies. Check [pricing, keyless caps and retention](docs/provider-rate-limits.md#alphaxiv-and-epochal-usage) before sending sensitive URLs.
@@ -568,17 +715,17 @@ The gateway keeps Search web-only and reserves `sources` and `scrapeOptions`. It
 
 | Optional field | Accepted values |
 |---|---|
-| `web.extra_body.limit` | Integer from 1 through 100, excluding booleans |
-| `web.extra_body.highlights` | Boolean |
-| `fetch.extra_body.formats` | Nonempty list of unique `"markdown"` and/or `"rawHtml"` strings |
-| `fetch.extra_body.parsers` | List of unique `"pdf"` and/or `"image"` strings, possibly empty |
+| `extra_body.limit` | Integer from 1 through 100, excluding booleans |
+| `extra_body.highlights` | Boolean |
+| `extra_body.formats` | Nonempty list of unique `"markdown"` and/or `"rawHtml"` strings |
+| `extra_body.parsers` | List of unique `"pdf"` and/or `"image"` strings, possibly empty |
 
 **Check PDF costs before upgrading.** Omission currently enables both PDF text extraction and image OCR upstream. Use `["pdf"]` or `["image"]` for one parser, or `[]` to disable both as in v9. Images may fail without OCR. Firecrawl charges one credit per PDF page with parsing enabled. With parsing off it charges one per file up to 10 MB and one per page above that size. A base64-only PDF cannot supply usable text and can trigger another billable Fetch attempt. Check the [dated supplier terms](docs/provider-rate-limits.md#native-request-options-and-costs) against your plan.
 
 #### Doubao, You.com, Keenable, and open-webSearch
 
-These four examples are disabled by default. Set `web.enabled = true` and/or
-`fetch.enabled = true` in the corresponding `[providers.NAME]` table to enable
+These four examples are disabled by default. Set `enabled = true` in each
+corresponding endpoint array row in [the template](config.example.toml) to enable
 each capability independently. The REST configurations below use an API root;
 their adapters add the Search or Fetch path. You.com's free MCP alternative
 uses the complete endpoint shown below, without appending a REST path. Existing
@@ -598,8 +745,11 @@ alternative; do not append a duplicate table:
 
 ```toml
 [providers.youcom]
-web.enabled = true
-fetch.enabled = true
+[[providers.youcom.search]]
+enabled = true
+
+[[providers.youcom.contents]]
+enabled = true
 
 [[providers.youcom.credentials]]
 api_url = "https://api.you.com/mcp/free"
@@ -623,14 +773,16 @@ See the [free MCP guide](docs/youcom-free-mcp.md) and
 No new provider name, mode, SDK, or MCP service deployment is required.
 
 The `open_websearch` daemon determines which engines are available. To select
-two engines, edit the existing provider block and set `web.enabled` when ready.
+two engines, edit the existing Search instance and set `enabled = true` when ready.
 
 ```toml
 [providers.open_websearch]
-web.enabled = false
-fetch.enabled = false
-[providers.open_websearch.web.extra_body]
-engines = ["bing", "duckduckgo"]
+[[providers.open_websearch.search]]
+enabled = false
+extra_body.engines = ["bing", "duckduckgo"]
+
+[[providers.open_websearch.fetch_web]]
+enabled = false
 
 [[providers.open_websearch.credentials]]
 api_url = "http://127.0.0.1:3210"
@@ -656,20 +808,21 @@ The response's `data.engines` is the parsed/filtered request list, not a success
 list. Matching that list with no partial failures still does not prove that every
 engine succeeded; `results[*].engine` confirms only the engines with observed hits.
 
-Use `asg search --keywords query --providers '{"NAME":[{"interface":"web"}]}'` with the actual provider name.
+Use `asg search --keywords query --providers '{"open_websearch":[{"instance":"search"}]}'` for that Search instance.
 To isolate `fetch`, use a temporary configuration with only that Fetch provider enabled
 or the opt-in adapter checks below.
 
 #### Baidu Qianfan
 
-The single `baiduqianfan` provider calls both Web Search and Agentic Search for
-every logical search. To enable Search, add this block to your configuration if
-it is absent, or edit its existing block:
+Enable either Baidu Qianfan endpoint independently. To use both, add this block or edit the existing rows.
 
 ```toml
 [providers.baiduqianfan]
-web.enabled = true
-fetch.enabled = false
+[[providers.baiduqianfan.web_search]]
+enabled = true
+
+[[providers.baiduqianfan.agentic_search]]
+enabled = true
 
 [[providers.baiduqianfan.credentials]]
 api_url = "https://qianfan.baidubce.com"
@@ -678,7 +831,7 @@ rate_limits = [{ requests = 3, period_seconds = 1 }]
 ```
 
 Export `BAIDUQIANFAN_API_KEY` in the daemon environment and restart the daemon.
-One logical search normally sends two physical HTTP requests, one per API.
+Selecting both instances schedules two logical calls, one per API.
 Retries add physical attempts, and both APIs share the configured 3/1s local
 window. Other clients can consume the same upstream allowance, so the local
 limit cannot guarantee free billing quotas or prevent charges.
@@ -693,7 +846,7 @@ Results contain URLs, titles and snippets. Use the gateway's explicit Fetch comm
 to retrieve a page body through an enabled Fetch provider.
 
 The example disables LangSearch by default. Copy its `[providers.langsearch]`
-and credential blocks into your configuration if needed, set `web.enabled = true`,
+and credential blocks into your configuration if needed, set `enabled = true` on `[[providers.langsearch.web_search]]`,
 export `LANGSEARCH_API_KEY` in the daemon environment, then restart the daemon.
 LangSearch supports the existing `credential_strategy` and `use_proxy` settings.
 
@@ -710,8 +863,8 @@ Existing user configurations are not automatically updated when the package or t
 
 ```toml
 [providers.yuanbao]
-web.enabled = true
-fetch.enabled = false
+[[providers.yuanbao.search_pro]]
+enabled = true
 
 [[providers.yuanbao.credentials]]
 api_url = "https://api.wsa.cloud.tencent.com"
@@ -719,8 +872,11 @@ api_key_env = "YUANBAO_API_KEY"
 
 [providers.zhihu]
 use_proxy = false
-web.enabled = true
-fetch.enabled = false
+[[providers.zhihu.zhihu_search]]
+enabled = true
+
+[[providers.zhihu.global_search]]
+enabled = true
 
 [[providers.zhihu.credentials]]
 api_url = "https://developer.zhihu.com"
@@ -729,15 +885,15 @@ api_key_env = "ZHIHU_ACCESS_SECRET"
 
 `api_key_env` names the environment variable holding each credential in the daemon environment. `YUANBAO_API_KEY` and `ZHIHU_ACCESS_SECRET` are example names selected by this configuration; the adapters do not hardcode them. Export the named variables and restart the daemon after updating the configuration.
 
-Zhihu is one logical provider that concurrently calls the site-search and global-search APIs at `/api/v1/content/zhihu_search` and `/api/v1/content/global_search`. One logical search may consume two API quotas; retries can add physical requests. An ordinary failure in either branch preserves the successful sibling's results, including a successful empty result. Both branches failing makes the logical provider fail.
+Zhihu's `zhihu_search` and `global_search` instances call `/api/v1/content/zhihu_search` and `/api/v1/content/global_search` independently. Omitting `instance` can schedule both concurrently and consume both quotas. Retries add requests. A successful sibling, even an empty batch, survives an ordinary failure.
 
 Yuanbao sends a direct `POST /SearchPro` request authenticated with a Tencent service API key; it does not use a Tencent SDK or request signing. Its `content` and `passage` fields supply search summaries, not fetched page bodies. URLs admitted from these results remain eligible for a later `fetch` through an enabled Fetch provider. Keep both `api_url` values as base URLs; the adapters append the API paths.
 
 After enabling the providers, select either one for an individual request:
 
 ```bash
-agent-search-gateway search --keywords "query" --providers '{"zhihu":[{"interface":"web"}]}'
-agent-search-gateway search --keywords "query" --providers '{"yuanbao":[{"interface":"web"}]}'
+agent-search-gateway search --keywords "query" --providers '{"zhihu":[{"instance":"zhihu_search"}]}'
+agent-search-gateway search --keywords "query" --providers '{"yuanbao":[{"instance":"search_pro"}]}'
 ```
 
 #### TinyFish endpoint migration
@@ -762,7 +918,7 @@ ScraperAPI (`scraperapi`) and Scrape.do (`scrape_do`) can return Google `google.
 
 A recognized wrapper with a missing, duplicate, empty, malformed, or unsafe destination is discarded individually. Unknown URL shapes, including unsupported opaque formats outside this rule, pass through unchanged to the existing URL rules. The gateway does not follow network redirects, recursively unwrap destinations, or decode opaque tokens. This shared rule covers matching links from every Web provider; it does not rewrite LLM, Agent, or academic URLs, migrate previously admitted URLs, or establish that a particular provider has returned this shape in a live test.
 
-If unsupported wrapper formats affect your results, use another search provider or set `web.enabled = false` in the `[providers.scraperapi]` and `[providers.scrape_do]` blocks. Their `fetch.enabled` flags are independent and may remain enabled.
+If unsupported wrapper formats affect your results, set `enabled = false` on `[[providers.scraperapi.google_search]]` and `[[providers.scrape_do.google_search]]`. Their independent `scrape` instances may remain enabled.
 
 ## Provider options
 
@@ -770,53 +926,52 @@ Set defaults per operation in TOML. For Search, supply native fields in each inv
 
 ### Setting defaults
 
-Edit the matching tables in [config.example.toml](config.example.toml) or your own configuration. Replace the corresponding interface settings, including dotted keys such as `web.enabled`, with the blocks below. Keep the parent provider definitions and credentials. Preserve any custom enable flags and replace the public model entry in place. Never append duplicate tables.
+Edit the matching rows in [config.example.toml](config.example.toml) or your own configuration. Keep the parent provider definitions and credentials. Preserve custom enable flags and replace the processing pool reference in place. Never append duplicate rows.
 
 ```toml
-[providers.parallel.web]
+[[providers.parallel.search]]
 enabled = true
-[providers.parallel.web.extra_body]
-mode = "turbo"
+extra_body.mode = "turbo"
+extra_body.advanced_settings.fetch_policy = { max_age_seconds = 3600, timeout_seconds = 15 }
 
-[providers.parallel.web.extra_body.advanced_settings.fetch_policy]
-max_age_seconds = 3600
-timeout_seconds = 15
-
-[providers.semantic_scholar.academic]
+[[providers.semantic_scholar.paper_search]]
 enabled = true
-[providers.semantic_scholar.academic.extra_body]
-limit = 20
+extra_body.limit = 20
 
-[providers.unpaywall.resolve]
+[[providers.unpaywall.doi]]
 enabled = false
-[providers.unpaywall.resolve.extra_body]
-# Empty unless your resolver supports additional query fields.
 
-[providers.openai_main.web]
+[[providers.openai_main.instances]]
+interface = "web"
 enabled = true
 model = "gpt-4o-mini"
 extra_body = { temperature = 0.3 }
 
-[[fetch_llm.providers]]
-provider = "openai_main"
+[[providers.openai_main.instances]]
+interface = "processing"
+enabled = true
 model = "gpt-4o-mini"
 extra_body = { temperature = 0 }
+
+[[fetch_llm.providers]]
+provider = "openai_main"
+instance = "processing"
 ```
 
-Each interface has independent request defaults in `web.extra_body`, `academic.extra_body`, `fetch.extra_body` or `resolve.extra_body`. Keep these fields out of credential entries. Valyu and alphaXiv use one credential pool each. alphaXiv accepts no Fetch tuning.
+Each row has independent `extra_body` defaults. Keep these fields out of credential entries. Valyu and alphaXiv use one credential pool each. alphaXiv accepts no Fetch tuning.
 
-OA resolution and Fetch LLM stages are **configuration only**. Unpaywall uses `resolve.extra_body` on a normalized DOI cache miss. Its contact email still comes from a credential. Keep Fetch LLM settings on each public or [stage invocation](#fetch-llm-configuration-migration). Fetch options target enabled native or LLM Fetch interfaces and never change post-processing. Agent entries accept `interface` and an optional model.
+OA resolution and Fetch LLM stages are **configuration only**. Unpaywall uses the `doi` instance's `extra_body` on a normalized DOI cache miss. Its contact email comes from a credential. Bind processing defaults to a [processing instance](#fetch-llm-configuration-migration). Agent instances accept no native options.
 
 ### Overriding one request
 
 Pass one JSON object to `--providers` for Search or `--options` for Fetch. These commands assume the named services are enabled. The second can call **all eligible sources**, including academic providers.
 
 ```bash
-asg search --keywords retrieval --providers '{"parallel":[{"interface":"web","extra_body":{"objective":"Find benchmark reports","advanced_settings":{"fetch_policy":{"timeout_seconds":8}}}}]}'
-asg search --keywords retrieval --providers '{"parallel":[{"interface":"web","extra_body":{"mode":"fast"}}],"tavily":[{"interface":"web","extra_body":{"max_results":5}}]}' --include-others
-asg search --keywords retrieval --providers '{"semantic_scholar":[{"interface":"academic","extra_body":{"year":"2024-2025","limit":5}}]}'
-asg search --question retrieval --providers '{"openai_main":[{"interface":"web","model":"gpt-4o-mini","extra_body":{"temperature":0.2}}]}'
-asg fetch https://example.org/ --options '{"firecrawl":{"parsers":["pdf"]}}'
+asg search --keywords retrieval --providers '{"parallel":[{"instance":"search","extra_body":{"objective":"Find benchmark reports","advanced_settings":{"fetch_policy":{"timeout_seconds":8}}}}]}'
+asg search --keywords retrieval --providers '{"parallel":[{"instance":"search","extra_body":{"mode":"fast"}}],"tavily":[{"instance":"search","extra_body":{"max_results":5}}]}' --include-others
+asg search --keywords retrieval --providers '{"semantic_scholar":[{"instance":"paper_search","extra_body":{"year":"2024-2025","limit":5}}]}'
+asg search --question retrieval --providers '{"openai_main":[{"instance":"web","extra_body":{"temperature":0.2}}]}'
+asg fetch https://example.org/ --options '{"firecrawl":{"extra_body":{"parsers":["pdf"]}}}'
 ```
 
 The first command sends Parallel the original query in `search_queries` and adds an `objective`. It changes only `timeout_seconds` within the policy, from 15 to 8. The sibling `max_age_seconds` stays 3600 and `mode` stays `turbo`. Semantic Scholar gets its own year filter and a limit of 5. The next unmodified call uses 20. Without that TOML setting the gateway sends no limit, so the service chooses the page size.
@@ -827,7 +982,7 @@ For MCP, call `search` with these arguments for the first example.
 {
   "keywords": ["retrieval"],
   "providers": {
-    "parallel": [{"interface": "web", "extra_body": {
+    "parallel":[{"instance":"search", "extra_body": {
       "objective": "Find benchmark reports",
       "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}}
     }}]
@@ -840,15 +995,15 @@ The last command calls `fetch` with a provider map.
 ```json
 {
   "url": "https://example.org/",
-  "options": {"firecrawl": {"parsers": ["pdf"]}}
+  "options": {"firecrawl": {"extra_body": {"parsers": ["pdf"]}}}
 }
 ```
 
 ### Choosing targets and merging fields
 
-- Search maps each exact provider name to one or more entries. Use `interface` to target `web` or `academic`. Each entry starts from a fresh copy of its configured default. Web, academic and LLM entries accept `extra_body`. LLM and Agent entries accept `model` at the entry root.
-- Fetch uses an alias map of native objects. It changes no selection or priority. Unknown, disabled or unsupported targets fail before dispatch.
-- For Baidu Qianfan, put branch-specific fields under `web_search` and `agentic_search`. For Zhihu use `zhihu_search` and `global_search`. These wrappers belong inside the provider's Search object in TOML and requests. Both branches still run.
+- Each Search entry selects an optional `instance`. Only native and LLM instances accept `extra_body`. Each call starts from independent defaults.
+- Fetch applies `options.<provider>.extra_body` to all its enabled Fetch instances, then `options.<provider>.instances.<name>.extra_body` to that instance alone. Each layer must be valid for every target before cache lookup. Neither layer changes priority.
+- For Baidu Qianfan and Zhihu, put options directly on the matching endpoint row or in a named entry. Each selected endpoint has its own request and cost.
 - A You.com pool can mix REST and free MCP. Choose fields compatible with **every** eligible member. The same fields go into the REST body or MCP tool arguments on fallback. The RPC envelope and credentials stay under gateway control.
 
 **Precedence.** Start with the configured operation. Apply each Search entry or Fetch alias independently. The gateway omits optional fields absent from both layers. Objects merge recursively. Arrays replace whole arrays. Scalars, including `false`, `0` and empty strings, replace earlier values when valid. Omission preserves earlier fields. An empty object leaves an existing object unchanged. JSON `null` is a literal where supported. There is no deletion operator or cross-provider translation.
@@ -869,27 +1024,27 @@ Use nonblank string keys and finite JSON values. TOML dates and times are invali
 
 Each native object allows 32 levels of objects and arrays, counting its root as level 1 and excluding any alias map. The encoded daemon request, including options, must fit in 1 MiB before the newline. For HTTPX query parameters use supported non-null scalars. The limit is 65,536 characters for a constructed URL or 65,536 bytes for separately encoded parameters. Static endpoint query bindings are preserved and cannot be overridden. LLM body limits apply separately after merging.
 
-**Keep secrets out of requests.** Providers receive accepted fields. CLI arguments, including model overrides, can appear in shell history and process lists. Use the credential settings for authentication. The gateway suppresses body previews for private overrides. Results remain visible and separately enabled HTTPX INFO logging can expose query URLs.
+**Keep secrets out of requests.** Providers receive accepted fields. CLI arguments, including option values, can appear in shell history and process lists. Use the credential settings for authentication. The gateway suppresses body previews for private overrides. Results remain visible and separately enabled HTTPX INFO logging can expose query URLs.
 
 ### Provider options migration
 
-**Breaking change in v8.0.0.** Move the following 11 settings by hand in `~/.config/agent-search-gateway-cli/config.toml`. The paths in the middle columns are relative to the provider table in the first column. Keep your values and the exact new casing. Remove each old key or subtable, even on disabled providers. The gateway rejects old locations, including files that contain both spellings. Upgrades never rewrite the file.
+**Breaking change in v8.0.0.** Move the following 11 settings by hand in `~/.config/agent-search-gateway-cli/config.toml`. The replacement column names the endpoint followed by the field to set on its instance row. Keep your values and the exact casing. Remove each old key or subtable, even on disabled providers. The gateway rejects old locations, including files containing both spellings. Upgrades never rewrite the file.
 
 | Provider table | Removed path | Replacement path | If omitted in v8 and v9 |
 |---|---|---|---|
-| `providers.parallel` | `mode` | `web.extra_body.mode` | Send no mode |
-| `providers.parallel` | `search_fetch_policy` | `web.extra_body.advanced_settings.fetch_policy` | Send no Search policy |
-| `providers.parallel` | `extract_fetch_policy` | `fetch.extra_body.advanced_settings.fetch_policy` | Send no Extract policy and keep full content |
-| `providers.firecrawl` | `search_limit` | `web.extra_body.limit` | `10` |
-| `providers.firecrawl` | `search_highlights` | `web.extra_body.highlights` | `true` |
-| `providers.firecrawl` | `scrape_formats` | `fetch.extra_body.formats` | `["markdown"]` |
-| `providers.firecrawl` | `scrape_parsers` | `fetch.extra_body.parsers` | `[]` |
-| `providers.open_websearch` | `engines` | `web.extra_body.engines` | Send no engines or implicit limit |
-| `providers.arxiv` | `max_results` | `academic.extra_body.max_results` | `10` |
-| `providers.arxiv` | `sort_by` | `academic.extra_body.sortBy` | `"relevance"` |
-| `providers.arxiv` | `sort_order` | `academic.extra_body.sortOrder` | `"descending"` |
+| `providers.parallel` | `mode` | `search.extra_body.mode` | Send no mode |
+| `providers.parallel` | `search_fetch_policy` | `search.extra_body.advanced_settings.fetch_policy` | Send no Search policy |
+| `providers.parallel` | `extract_fetch_policy` | `extract.extra_body.advanced_settings.fetch_policy` | Send no Extract policy and keep full content |
+| `providers.firecrawl` | `search_limit` | `search.extra_body.limit` | `10` |
+| `providers.firecrawl` | `search_highlights` | `search.extra_body.highlights` | `true` |
+| `providers.firecrawl` | `scrape_formats` | `scrape.extra_body.formats` | `["markdown"]` |
+| `providers.firecrawl` | `scrape_parsers` | `scrape.extra_body.parsers` | `[]` |
+| `providers.open_websearch` | `engines` | `search.extra_body.engines` | Send no engines or implicit limit |
+| `providers.arxiv` | `max_results` | `query.extra_body.max_results` | `10` |
+| `providers.arxiv` | `sort_by` | `query.extra_body.sortBy` | `"relevance"` |
+| `providers.arxiv` | `sort_order` | `query.extra_body.sortOrder` | `"descending"` |
 
-Keep arXiv `query_fields`, Bright Data zones, enablement, proxy settings, credential arrays, rate limits and Fetch order in their existing locations. Keep LLM `extra_body` on each invocation. The last column describes historical behavior. For current behavior, see the guide below.
+Use the replacement column as endpoint and field names. For example, put `extra_body.mode` in the `[[providers.parallel.search]]` row. Keep arXiv `query_fields` and common Bright Data zones on the provider. The last column records historical behavior.
 
 ## Migrating provider request options
 
@@ -899,79 +1054,135 @@ Keep arXiv `query_fields`, Bright Data zones, enablement, proxy settings, creden
 |---|---|
 | Existing file with omitted fields | Pin any v9 values you depend on. For example, a plain Brave search for `graph` now sends only `q=graph`. |
 | Existing file with explicit values | Keep the values you want, including any copied from the v9 sample. An existing engine list alone no longer adds a limit. Upgrades never rewrite your file. |
-| Fresh [template](config.example.toml) | Most optional examples are comments. The [dblp identifier](#migrating-dblp-to-v1) is active. Enable only the services and options you need. Enabled Linkup Search requires `web.extra_body.depth` and enabled academic alphaXiv requires `academic.extra_body.difficulty` at startup. |
+| Fresh [template](config.example.toml) | Most optional examples are comments. The [dblp identifier](#migrating-dblp-to-v1) is active. Enable only the services and options you need. Enabled Linkup Search requires `extra_body.depth` and enabled alphaXiv `discover_papers` requires `extra_body.difficulty` at startup. |
 
 Start with the configured fields for the operation. Each Web or academic Search entry and each eligible Fetch provider can override its own copy. A field absent from both is omitted upstream. OA uses configuration only. See [merging and protected fields](#choosing-targets-and-merging-fields) and [Fetch reuse](#when-an-override-takes-effect).
 
 ### Restore selected v9 values
 
-Edit `~/.config/agent-search-gateway-cli/config.toml` manually. The standalone TOML below shows full paths. **Copy only the settings you want.** Inside an existing provider table, drop its prefix and write the remaining key before any subtables or credentials. For example, under `[providers.brave]` write `web.extra_body.count = 10`. If you already have the Search subtable, edit `count` there. Never duplicate a key or table header.
+Edit `~/.config/agent-search-gateway-cli/config.toml` manually. **Copy only the settings you want.** Merge fields into existing endpoint rows. These standalone fragments deliberately omit `enabled`. Adding duplicate rows can cause a name collision or increase costs.
 
 ```toml
-providers.anysearch.web.extra_body.max_results = 10
-providers.baiduqianfan.web.extra_body.web_search.edition = "standard"
-providers.baiduqianfan.web.extra_body.web_search.resource_type_filter = [
+[[providers.anysearch.search]]
+extra_body.max_results = 10
+
+[[providers.baiduqianfan.web_search]]
+extra_body.edition = "standard"
+extra_body.resource_type_filter = [
   { type = "web", top_k = 20 },
   { type = "image", top_k = 10 },
   { type = "video", top_k = 10 },
 ]
-providers.baiduqianfan.web.extra_body.agentic_search.count = 10
-providers.brave.web.extra_body.count = 10
-providers.context_dev.web.extra_body.numResults = 10
-providers.context_dev.fetch.extra_body.sharedParams.mainContentOnly = true
-providers.firecrawl.web.extra_body.limit = 10
-providers.firecrawl.web.extra_body.highlights = true
-providers.firecrawl.fetch.extra_body.formats = ["markdown"]
-providers.firecrawl.fetch.extra_body.parsers = []
-providers.keenable.web.extra_body.max_results = 10
-providers.langsearch.web.extra_body.count = 10
-providers.linkup.fetch.extra_body.extractImages = false
-providers.nimble.web.extra_body.max_results = 10
-providers.nimble.web.extra_body.search_depth = "lite"
-# v9 added this shared limit only with an engine list.
-providers.open_websearch.web.extra_body.limit = 50
-providers.valyu.web.extra_body.max_num_results = 10
-providers.valyu.web.extra_body.response_length = 1000
-providers.valyu.fetch.extra_body.extract_effort = "normal"
-providers.valyu.fetch.extra_body.response_length = "short"
-providers.youcom.web.extra_body.count = 10
-# Omit all manual js_render and premium_proxy flags with auto.
-providers.zenrows.web.extra_body.mode = "auto"
-providers.zenrows.fetch.extra_body.mode = "auto"
 
-providers.arxiv.academic.extra_body.max_results = 10
-providers.arxiv.academic.extra_body.sortBy = "relevance"
-providers.arxiv.academic.extra_body.sortOrder = "descending"
-providers.core.academic.extra_body.limit = 10
-providers.core.academic.extra_body.offset = 0
-providers.crossref.academic.extra_body.rows = 10
-providers.crossref.academic.extra_body.sort = "relevance"
-providers.crossref.academic.extra_body.order = "desc"
-providers.dblp.academic.extra_body.h = 10
-providers.openalex.academic.extra_body.per_page = 10
-providers.semantic_scholar.academic.extra_body.limit = 10
-providers.valyu.academic.extra_body.max_num_results = 10
-providers.valyu.academic.extra_body.response_length = 1000
+[[providers.baiduqianfan.agentic_search]]
+extra_body.count = 10
 
-# Separate choices explicitly set by the v9 sample.
-providers.open_websearch.web.extra_body.engines = [
+[[providers.brave.web_search]]
+extra_body.count = 10
+
+[[providers.context_dev.web_search]]
+extra_body.numResults = 10
+
+[[providers.context_dev.web_scrape]]
+extra_body.sharedParams.mainContentOnly = true
+
+[[providers.firecrawl.search]]
+extra_body.limit = 10
+extra_body.highlights = true
+
+[[providers.firecrawl.scrape]]
+extra_body.formats = ["markdown"]
+extra_body.parsers = []
+
+[[providers.keenable.search]]
+extra_body.max_results = 10
+
+[[providers.langsearch.web_search]]
+extra_body.count = 10
+
+[[providers.linkup.fetch]]
+extra_body.extractImages = false
+
+[[providers.nimble.search]]
+extra_body.max_results = 10
+extra_body.search_depth = "lite"
+
+[[providers.open_websearch.search]]
+extra_body.limit = 50
+extra_body.engines = [
   "bing", "duckduckgo", "brave", "startpage", "baidu", "sogou",
   "exa", "keenable", "csdn", "juejin", "hackernews",
 ]
-providers.parallel.web.extra_body.mode = "turbo"
-providers.parallel.web.extra_body.advanced_settings.fetch_policy = { max_age_seconds = 3600, timeout_seconds = 15, disable_cache_fallback = false }
-providers.parallel.fetch.extra_body.advanced_settings.fetch_policy = { max_age_seconds = 600, timeout_seconds = 30, disable_cache_fallback = true }
+
+[[providers.valyu.search]]
+name = "web"
+interface = "web"
+extra_body.max_num_results = 10
+extra_body.response_length = 1000
+
+[[providers.valyu.contents]]
+extra_body.extract_effort = "normal"
+extra_body.response_length = "short"
+
+[[providers.youcom.search]]
+extra_body.count = 10
+
+[[providers.zenrows.scrape]]
+name = "web"
+interface = "web"
+extra_body.mode = "auto"
+
+[[providers.zenrows.scrape]]
+name = "fetch"
+interface = "fetch"
+extra_body.mode = "auto"
+
+[[providers.arxiv.query]]
+extra_body.max_results = 10
+extra_body.sortBy = "relevance"
+extra_body.sortOrder = "descending"
+
+[[providers.core.search_works]]
+extra_body.limit = 10
+extra_body.offset = 0
+
+[[providers.crossref.works]]
+extra_body.rows = 10
+extra_body.sort = "relevance"
+extra_body.order = "desc"
+
+[[providers.dblp.search_publ]]
+extra_body.h = 10
+
+[[providers.openalex.works]]
+extra_body.per_page = 10
+
+[[providers.semantic_scholar.paper_search]]
+extra_body.limit = 10
+
+[[providers.valyu.search]]
+name = "academic"
+interface = "academic"
+extra_body.max_num_results = 10
+extra_body.response_length = 1000
+
+[[providers.parallel.search]]
+extra_body.mode = "turbo"
+extra_body.advanced_settings.fetch_policy = { max_age_seconds = 3600, timeout_seconds = 15, disable_cache_fallback = false }
+
+[[providers.parallel.extract]]
+extra_body.advanced_settings.fetch_policy = { max_age_seconds = 600, timeout_seconds = 30, disable_cache_fallback = true }
 ```
 
-With [engines only](#doubao-youcom-keenable-and-open-websearch), the daemon chooses the result budget. For the previous shared budget, add `web.extra_body.limit = 50` under the provider. This command requests seven results across those engines for one entry. The next plain call uses the configured 50 again.
+With [engines only](#doubao-youcom-keenable-and-open-websearch), the daemon chooses the result budget. For the previous shared budget, add `extra_body.limit = 50` under the provider. This command requests seven results across those engines for one entry. The next plain call uses the configured 50 again.
 
 ```bash
-asg search --keywords retrieval --providers '{"open_websearch":[{"interface":"web","extra_body":{"limit":7}}]}'
+asg search --keywords retrieval --providers '{"open_websearch":[{"instance":"search","extra_body":{"limit":7}}]}'
 ```
 
 To keep ZenRows adaptive access on every credential, including backups, choose one approach for the whole pool.
 
-- **Provider settings.** Remove `mode` from every credential URL. Under `[providers.zenrows]`, set `web.extra_body.mode = "auto"` and `fetch.extra_body.mode = "auto"`. Set just one if you want adaptive access only for that operation.
+- **Instance settings.** Remove `mode` from every credential URL. In each `[[providers.zenrows.scrape]]` row, set `extra_body.mode = "auto"` only for operations requiring adaptive access.
 - **Credential URLs.** Set `mode=auto` on every credential URL. This applies to both operations. Omit `mode` from the provider settings and from request overrides.
 
 A mixed pool can leave a backup without adaptive access. If even one URL supplies `mode`, a shared setting or request override for that key conflicts with it. When using adaptive access, remove `js_render` and `premium_proxy` for that operation from the credential URLs, settings and requests, even when false.
@@ -1013,7 +1224,7 @@ Check configuration and dependency readiness before starting the Gateway:
 agent-search-gateway doctor
 ```
 
-Check Gateway liveness and [list enabled interfaces](#gateway-status).
+Check Gateway liveness and [list enabled instances](#gateway-status).
 
 ```bash
 agent-search-gateway status
@@ -1025,11 +1236,11 @@ Review the enabled providers before running these examples. The first search can
 
 ```bash
 asg search --keywords GRPO DAPO --question 'Compare the published evidence on GRPO and DAPO'
-asg search --keywords '"retrieval evaluation"' --providers '{"arxiv":[{"interface":"academic"}]}'
-asg search --keywords=-literal --providers '{"brave":[{"interface":"web"}]}'
-asg search --keywords graph sampling --providers '{"parallel":[{"interface":"web","extra_body":{"objective":"Find benchmark reports"}}]}' --include-others
-asg search --question 'Which sources compare graph sampling methods?' --providers '{"main":[{"interface":"web","model":"small"},{"interface":"web","model":"large"}]}'
-asg fetch https://example.org/paper --options '{"tavily":{"extract_depth":"basic"}}' 'evaluation method'
+asg search --keywords '"retrieval evaluation"' --providers '{"arxiv":[{"instance":"query"}]}'
+asg search --keywords=-literal --providers '{"brave":[{"instance":"web_search"}]}'
+asg search --keywords graph sampling --providers '{"parallel":[{"instance":"search","extra_body":{"objective":"Find benchmark reports"}}]}' --include-others
+asg search --question 'Which sources compare graph sampling methods?' --providers '{"main":[{"instance":"small"},{"instance":"large"}]}'
+asg fetch https://example.org/paper --options '{"tavily":{"extra_body":{"extract_depth":"basic"}}}' 'evaluation method'
 ```
 
 The first search builds one expression, `GRPO DAPO`. Supply one argument for an existing expression such as `'site:example.org "graph sampling"'`. Shell quotes group words, while the inner quotes above survive as literal characters. Each adapter chooses the input it can use. arXiv requires keywords. LLMs and Agents need a question. Their Web interfaces return Web records and their Academic interfaces produce structured papers. A model result can be generated without consulting any source.
@@ -1038,71 +1249,76 @@ The second and third searches each target one service. The fourth calls Parallel
 
 ### Selecting sources
 
-Each line restricts one search. Enable the named capability first. Specify the Valyu interface to control how many requests you send.
+Each line restricts one search. Enable the named instance first. For the last command add a second OpenAI Web instance named `alternate` with the required model and restart.
 
 ```bash
-agent-search-gateway search --keywords query --providers '{"tavily":[{"interface":"web"}]}'
-agent-search-gateway search --keywords query --providers '{"nimble":[{"interface":"web"}]}'
-agent-search-gateway search --keywords query --providers '{"context_dev":[{"interface":"web"}]}'
-agent-search-gateway search --keywords query --providers '{"valyu":[{"interface":"web"}]}'
-agent-search-gateway search --keywords query --providers '{"arxiv":[{"interface":"academic"}]}'
-agent-search-gateway search --keywords query --providers '{"valyu":[{"interface":"academic"}]}'
-agent-search-gateway search --question prompt --providers '{"openai_main":[{"interface":"web"}]}'
-agent-search-gateway search --question prompt --providers '{"openai_main":[{"interface":"web","model":"gpt-5"}]}'
+agent-search-gateway search --keywords query --providers '{"tavily":[{"instance":"search"}]}'
+agent-search-gateway search --keywords query --providers '{"nimble":[{"instance":"search"}]}'
+agent-search-gateway search --keywords query --providers '{"context_dev":[{"instance":"web_search"}]}'
+agent-search-gateway search --keywords query --providers '{"valyu":[{"instance":"web"}]}'
+agent-search-gateway search --keywords query --providers '{"arxiv":[{"instance":"query"}]}'
+agent-search-gateway search --keywords query --providers '{"valyu":[{"instance":"academic"}]}'
+agent-search-gateway search --question prompt --providers '{"openai_main":[{"instance":"web"}]}'
+agent-search-gateway search --question prompt --providers '{"openai_main":[{"instance":"alternate"}]}'
 ```
 
-Provider names are case-sensitive and cannot contain a colon. Each entry can specify `interface` as `web` or `academic`. **Omitting `interface` can increase paid calls.** With both interfaces enabled, `{"valyu":[{},{"interface":"web"}]}` requests Web, Academic and Web in that order. An override must be valid for every interface that its entry selects. Unknown names, disabled interfaces and invalid entries fail the entire request before dispatch.
+Names are case-sensitive. Use `instance` for an enabled Web or Academic instance. **Omitting `instance` can increase paid calls.** With both template Valyu searches enabled, `{"valyu":[{},{"instance":"web"}]}` requests Web, Academic and Web in that order. Repeated entries run independently. Unknown or disabled instances and unsupported overrides fail the entire request before any call, even if some targets lack required inputs.
 
-Omitting `providers` runs all eligible interfaces. With `--include-others`, a request for Valyu Web also runs other eligible providers but leaves Valyu Academic out, even if Valyu Web cannot use the input. Selection does not bypass startup validation, retries or normal OA enrichment. See the [public contract](docs/public-interface.md#search-and-fetch) for input rules and errors.
+Omitting `providers` runs all eligible instances. With `--include-others`, a request for Valyu Web also runs other eligible providers but leaves Valyu Academic out, even if Valyu Web cannot use the input. Selection does not bypass startup validation, retries or normal OA enrichment. See the [public contract](docs/public-interface.md#search-and-fetch) for input rules and errors.
 
 ### Unified search migration
 
-**Provider selection has changed.** Remove every family prefix from the `providers` keys. Move the intended interface into each entry, for example `{"valyu":[{"interface":"academic"}]}`. To keep a single LLM or Agent Web call, specify `"interface":"web"`. Combine entries targeting the same name in one array. Update CLI, daemon and MCP server together.
+Remove family prefixes and combine each provider's entries into one array. Use `asg status` to check the exact instance names. Configure another instance for each additional model. CLI, daemon and MCP server must agree on the new protocol.
 
 **Breaking change in v9.0.0.** The old commands, tools, request fields and Search lists are rejected. There is no compatibility mode.
 
 | Previous interface | Replacement |
 |---|---|
-| `keyword-search`, `keyword_search` | Use `search` with the old query as one keyword and set `"interface":"web"` on each selected entry. |
-| `paper-search`, `paper_search` | Supply `keywords` and set `"interface":"academic"` on each selected entry. |
-| `llm-search`, `llm_search`, `agent-search`, `agent_search` | Move the prompt to `question` and select each model provider with `"interface":"web"`. |
-| `--scope`, `scope` | Remove this field. For model-generated papers enable the provider’s Academic interface and set `"interface":"academic"` on the entry. |
+| `keyword-search`, `keyword_search` | Supply the old query as one keyword and select a Web instance. |
+| `paper-search`, `paper_search` | Supply `keywords` and select an Academic instance. |
+| `llm-search`, `llm_search`, `agent-search`, `agent_search` | Move the prompt to `question` and select the configured instance. |
+| `--scope`, `scope` | Remove the field. For generated papers select an Academic instance. |
 | `--provider`, Search `--options` and corresponding MCP fields | Use `--providers` or MCP `providers`. Put each native object under that entry’s `extra_body`. Add `--include-others` or `include_others: true` to retain other eligible sources across **all** families. For the old family-only set, list each desired alias explicitly. |
-| `--model` or top-level `model` | List the desired aliases and models explicitly. Entry `model` overrides the configured value for one invocation. Model-only discovery and filtering are gone. |
+| `--model`, top-level or entry `model` | Bind each model in TOML. Select the instance by its name. |
 | `url-fetch`, `url_fetch` | Use `fetch` with the same URL, optional focus, provider options map and text response. |
 | Per-family JSONL filenames and untagged rows | Read `search-<request_id>.jsonl` and inspect every row’s `type`, even for a single provider. MCP returns the file contents. |
 
-1. Back up `~/.config/agent-search-gateway-cli/config.toml`. Prepare matching CLI, daemon and MCP versions. [Migrate provider definitions](#provider-configuration-migration) on a copy.
-2. Edit your configuration by hand. Move each `[[search_llm.providers]]` entry to `[providers.<name>.web]` and each `[[search_agent.providers]]` entry to `[providers.antigravity.web]`. Remove the old lists and their `provider` fields. For repeated aliases deliberately choose **one complete default**. To repeat calls, send an array and specify each difference from that default, including native options. Omitted fields inherit the default, with no deletion syntax.
-3. LLM Search needs a model. Agent Search can omit it. Missing interfaces and interfaces without `enabled = true` stay off. Configure Linkup depth for enabled Search even if requests override it. This fragment assumes existing connections named `main` and `antigravity`. Edit matching tables in place.
+1. Stop the old daemon and [migrate provider definitions](#provider-configuration-migration) on a private copy.
+2. Move each `[[search_llm.providers]]` or `[[search_agent.providers]]` entry into the corresponding provider's `instances` array. Remove the old lists and choose unique instance names.
+3. Every enabled LLM instance needs a model. Agent instances may omit it. The following fragment assumes existing connections named `main` and `antigravity` and a separate processing pool. Edit matching rows in place.
 
 ```toml
-[providers.linkup.web]
+[[providers.linkup.search]]
 enabled = true
-[providers.linkup.web.extra_body]
-depth = "standard"
+extra_body.depth = "standard"
 
-[providers.main.web]
+[[providers.main.instances]]
+name = "small"
 enabled = true
 model = "small"
 extra_body = { temperature = 0.2 }
 
-[providers.antigravity.web]
+[[providers.main.instances]]
+name = "large"
+enabled = true
+model = "large"
+
+[[providers.antigravity.instances]]
 enabled = true
 # The configured harness supplies its own model when omitted.
 ```
 
-4. Check the earlier [provider options migration](#provider-options-migration) and [Fetch migration](#fetch-llm-configuration-migration) as applicable. Run `asg doctor`, fix reported errors, then stop the old daemon with `asg stop` and run `asg start` in the foreground. Check `asg status` in another terminal and restart MCP. Update scripts and rediscover tools before sending requests. For diagnosis, correlate the file’s eight-hex-character request ID with the daemon's [DEBUG events](#debug-tracing).
+4. Review the [provider options migration](#provider-options-migration) and [Fetch migration](#fetch-llm-configuration-migration). Run `asg doctor`, then `asg start` in the foreground. Check `asg status` in another terminal and restart MCP. Update scripts and rediscover tools before sending requests.
 
 ### Fetch LLM configuration migration
 
 If upgrading from a release before v4.0.0, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
 
-First [move the custom LLM definitions](#provider-configuration-migration) and keep their ordered `credentials` arrays. In each Fetch LLM invocation, `provider` is that exact alias, `model` is required, and `extra_body` is optional with default `{}`. Each invocation is complete: fields are never inherited or merged from a public invocation, another stage, or a Search entry. Preserve the old **resolved** provider, model and complete extra body when migrating; copying only an old stage override can change its meaning.
+First [move your custom LLM definitions](#provider-configuration-migration) and retain their ordered credentials. Create an enabled `processing` instance for each distinct **resolved** model and complete set of options. Copy the full values after any historical inheritance. Each pool entry now contains only `provider` and `instance`. Fields are never inherited from another instance.
 
 Fetch has an ordered public array, `[[fetch_llm.providers]]`, and four independent ordered stage arrays: `[[fetch_llm.judge.providers]]`, `[[fetch_llm.safety.providers]]`, `[[fetch_llm.content_clean.providers]]` and `[[fetch_llm.focus_summary.providers]]`. Selection first considers currently ready stage candidates, then ready unshadowed public candidates. If stage candidates are temporarily limited while a public candidate is ready, the public candidate runs immediately; the scheduler waits only when all remaining candidates are temporarily unavailable. Either pool may be omitted or empty, but each of the four stages must have at least one effective candidate.
 
-Each pool has its own `provider_strategy`: `round_robin` (default) rotates the starting position across selections, while `fill_first` scans from the first entry each time. Both skip currently unavailable candidates. A stage's strategy does not inherit the public strategy. All four stages share the public pool's cursor; each stage has its own cursor. Identity is the exact case-sensitive `(provider, model)` pair, ignoring `extra_body`. Repeating an identity within one pool is a configuration error. A stage entry shadows the same public identity for the entire stage call, even after the stage entry fails, is blocked, or times out; different extra bodies do not make the public copy a fallback.
+Each pool has its own `provider_strategy`: `round_robin` (default) rotates the starting position across selections, while `fill_first` scans from the first entry each time. Both skip currently unavailable candidates. A stage's strategy does not inherit the public strategy. All four stages share the public pool's cursor; each stage has its own cursor. Identity is the exact case-sensitive `(provider, instance)` pair, ignoring `extra_body`. Repeating an identity within one pool is a configuration error. A stage entry shadows the same public identity for the entire stage call, even after the stage entry fails, is blocked, or times out; separate instances using the same model can both run and incur charges.
 
 Only one invocation is active at a time within a stage call. Its existing HTTP/protocol retries and complete credential fallback run before a different invocation is tried. A terminal dependency execution failure or expected stage-output validation failure can select another candidate with the same original input; independent stage calls can run concurrently. An alias's physical credential pool and rate/capacity gates remain shared across models, stages and Search. This adds no global concurrency cap, overall deadline or health history. Shared HTTP cooldowns still apply.
 
@@ -1143,31 +1359,42 @@ api_endpoint = "chat_completions"
 api_url = "https://api.openai.com"
 api_key_env = "MIGRATION_REVIEW_API_KEY"
 
-[fetch_llm]
-provider_strategy = "fill_first"
+[[providers.openai_main.instances]]
+interface = "web"
+enabled = true
+model = "gpt-4o-mini"
 
-[[fetch_llm.providers]]
-provider = "openai_main"
+[[providers.openai_main.instances]]
+name = "shared"
+interface = "processing"
+enabled = true
 model = "gpt-4o-mini"
 extra_body = { temperature = 0 }
 
-[[fetch_llm.judge.providers]]
-provider = "openai_review"
-model = "gpt-4o"
-extra_body = { temperature = 0.1 }
-
-[fetch_llm.content_clean]
-provider_strategy = "fill_first"
-
-[[fetch_llm.content_clean.providers]]
-provider = "openai_main"
+[[providers.openai_main.instances]]
+name = "clean"
+interface = "processing"
+enabled = true
 model = "gpt-4o"
 extra_body = { temperature = 0.2 }
 
-[providers.openai_main.web]
+[[providers.openai_review.instances]]
+name = "review"
+interface = "processing"
 enabled = true
-model = "gpt-4o-mini"
-# extra_body is omitted and resolves to {}, independently of Fetch.
+model = "gpt-4o"
+extra_body = { temperature = 0.1 }
+
+[fetch_llm]
+provider_strategy = "fill_first"
+providers = [{provider = "openai_main", instance = "shared"}]
+
+[fetch_llm.judge]
+providers = [{provider = "openai_review", instance = "review"}]
+
+[fetch_llm.content_clean]
+provider_strategy = "fill_first"
+providers = [{provider = "openai_main", instance = "clean"}]
 ```
 
 #### Migration B: Preserve fixed stage invocations
@@ -1193,35 +1420,48 @@ api_endpoint = "chat_completions"
 api_url = "https://api.openai.com"
 api_key_env = "MIGRATION_REVIEW_API_KEY"
 
-[[fetch_llm.judge.providers]]
-provider = "openai_review"
-model = "gpt-4o"
-extra_body = { temperature = 0.1 }
+[[providers.openai_main.instances]]
+interface = "web"
+enabled = true
+model = "gpt-4o-mini"
 
-[[fetch_llm.safety.providers]]
-provider = "openai_main"
+[[providers.openai_main.instances]]
+name = "shared"
+interface = "processing"
+enabled = true
 model = "gpt-4o-mini"
 extra_body = { temperature = 0 }
 
-[[fetch_llm.content_clean.providers]]
-provider = "openai_main"
+[[providers.openai_main.instances]]
+name = "clean"
+interface = "processing"
+enabled = true
 model = "gpt-4o"
 extra_body = { temperature = 0.2 }
 
-[[fetch_llm.focus_summary.providers]]
-provider = "openai_main"
-model = "gpt-4o-mini"
-extra_body = { temperature = 0 }
-
-[providers.openai_main.web]
+[[providers.openai_review.instances]]
+name = "review"
+interface = "processing"
 enabled = true
-model = "gpt-4o-mini"
-# extra_body is omitted and resolves to {}, independently of Fetch.
+model = "gpt-4o"
+extra_body = { temperature = 0.1 }
+
+[fetch_llm.judge]
+providers = [{provider = "openai_review", instance = "review"}]
+
+[fetch_llm.safety]
+providers = [{provider = "openai_main", instance = "shared"}]
+
+[fetch_llm.content_clean]
+providers = [{provider = "openai_main", instance = "clean"}]
+
+[fetch_llm.focus_summary]
+providers = [{provider = "openai_main", instance = "shared"}]
 ```
 
 For old Search lists, also follow the [unified search migration](#unified-search-migration).
 
-Remove the `global_default_llm` table itself, including an empty table. Its presence is rejected, as are direct `provider`, `model` or `extra_body` fields on `fetch_llm` or any of its four stage tables, including mixed old/new configurations and empty values (or `None` in programmatically supplied configuration). Startup and Doctor diagnostics point to this migration section. They do not print credentials or complete extra-body values and never rewrite your configuration automatically. All referenced aliases and their credentials must pass the existing resolver validation; this does not broaden validation of unreferenced aliases. Agent invocation `model` remains optional and still uses the Harness default when omitted.
+Remove the `global_default_llm` table itself, including an empty table. Its presence is rejected, as are direct `provider`, `model` or `extra_body` fields on `fetch_llm` or any of its four stage tables, including mixed old/new configurations and empty values (or `None` in programmatically supplied configuration). Startup and Doctor diagnostics identify the removed fields. They do not print credentials or complete extra-body values and never rewrite your configuration automatically. All referenced aliases and their credentials must pass the existing resolver validation; this does not broaden validation of unreferenced aliases. Agent invocation `model` remains optional and still uses the Harness default when omitted.
 
 ## Agent search
 
@@ -1235,17 +1475,18 @@ max_concurrency = 1
 timeout_seconds = 300
 pass_env = []
 
-[providers.antigravity.web]
+[[providers.antigravity.instances]]
+interface = "web"
 enabled = true
 # Omit model to use the Harness default.
 # model = "MODEL"
 ```
 
 ```bash
-agent-search-gateway search --question "Find sources about agent evaluation" --providers '{"antigravity":[{"interface":"web"}]}'
+agent-search-gateway search --question "Find sources about agent evaluation" --providers '{"antigravity":[{"instance":"web"}]}'
 ```
 
-Each selected interface starts a fresh Agent process. Web and Academic results go into the same typed file as other Search results. Agent and LLM search settings are independent.
+Each selected instance starts a fresh Agent process. Web and Academic results go into the same typed file as other Search results. Agent and LLM search settings are independent.
 
 ### Agent configuration and selection
 
@@ -1259,12 +1500,12 @@ The provider name is fixed at `antigravity`. Its shared process limits cover Web
 | `min_interval_seconds` | Optional positive number, no default limit | Minimum time between CLI spawns |
 | `timeout_seconds` | Number, `300` | Representable finite positive number; no Gateway-imposed upper bound |
 | `pass_env` | Array of strings, `[]` | Additional environment-variable names, never values |
-| `web`, `academic`, `fetch` | Optional interface tables | Set `enabled = true` on each desired interface |
-| `model` on an interface | Optional string | A nonblank model slug, otherwise omit for the Harness default |
+| `instances` | Array of tables | Choose `web`, `academic` or `fetch` and set `enabled = true` for each desired instance. |
+| `model` on an instance | Optional string | A nonblank model slug, otherwise omit for the Harness default |
 
 Each of the four `fetch_llm` stages (judge, safety, content_clean, focus_summary)
 requires at least one invocation in its stage pool or the shared public pool.
-Omit `[providers.antigravity.web]` to disable Agent Web search.
+Omit the Web instance to disable Agent Web Search.
 An Agent-only search setup still needs valid Fetch LLM configuration.
 
 Install, authenticate, and choose a saved default model in Antigravity before use.
@@ -1272,15 +1513,13 @@ The gateway does not install it, log in, or discover models. An Agent invocation
 with an omitted model uses the Harness default. `doctor` validates Agent configuration locally without
 checking executable availability, authentication, or model access.
 
-To pin a model, obtain its exact slug from your installed version's `agy models`
-and set `model` in the interface table. To override it for one call, replace
-`MODEL` with an available slug in this example.
+To pin a model, obtain its exact slug from `agy models`. Add another `[[providers.antigravity.instances]]` row with `name = "pinned"`, `enabled = true` and `model` set to that slug. Restart the daemon, confirm the instance in `asg status` and select it by name.
 
 ```bash
-agent-search-gateway search --question "Find sources about agent evaluation" --providers '{"antigravity":[{"interface":"web","model":"MODEL"}]}'
+agent-search-gateway search --question "Find sources about agent evaluation" --providers '{"antigravity":[{"instance":"pinned"}]}'
 ```
 
-The override is a single validated model argument. A request cannot change the executable,
+The model is fixed by the instance. A request cannot change the executable,
 flags, environment or authentication. An unknown alias fails before any Agent starts.
 Duplicate entries run independently and share the configured limits.
 
@@ -1344,27 +1583,27 @@ paths, temporary-directory variables, and locale variables, plus explicitly name
 `pass_env` entries that exist in the daemon environment. It does not copy arbitrary
 gateway credentials. Use `pass_env` only for variables your Harness needs; configuration
 contains names, not secret values. DEBUG events can record configured models,
-timing, counts and failure classifications. A private model override suppresses
-model details and body previews. For other calls, previews can include the prompt and captured stdout.
+timing, counts and failure classifications. Keep model names safe to disclose. Debug previews can include the prompt and captured stdout.
 See [DEBUG tracing](#debug-tracing) for the content and redaction rules.
 
 ## Academic paper search
 
 Direct paper discovery queries enabled academic providers concurrently and merges records by DOI, arXiv id, provider-native id, then a conservative bibliographic fallback. Enabled searches follow TOML order. The built-in academic registrations are arXiv, Semantic Scholar, OpenAlex, dblp, Crossref, CORE, Valyu and [alphaXiv](#alphaxiv-paper-search-and-fetch). Unpaywall is not a discovery provider; it runs after deduplication and only for DOI-bearing papers.
 
-**Academic Valyu** supports paper discovery through `asg search --keywords query --providers '{"valyu":[{"interface":"academic"}]}'`. Bibliographic fields may be sparse. When Valyu supplies a native ID, the adapter retains it internally as `source_id`. The public paper record gains no Valyu-specific identifier. An opaque ID alone establishes neither that the hit represents a whole paper nor that its ID remains stable across searches. Only an explicit upstream abstract populates `abstract`. The gateway discards descriptions and content excerpts.
+**Academic Valyu** supports paper discovery through `asg search --keywords query --providers '{"valyu":[{"instance":"academic"}]}'`. Bibliographic fields may be sparse. When Valyu supplies a native ID, the adapter retains it internally as `source_id`. The public paper record gains no Valyu-specific identifier. An opaque ID alone establishes neither that the hit represents a whole paper nor that its ID remains stable across searches. Only an explicit upstream abstract populates `abstract`. The gateway discards descriptions and content excerpts.
 
 ### Migrating dblp to v1
 
 With no explicit `api_url`, publication searches use `https://api.dblp.org/v1/search/publ/api`. Paper links still point to `https://dblp.org/rec/…`. Upgrades leave your TOML untouched. The gateway uses an explicit old or custom endpoint unchanged, including after errors. Review the identifier and quotas before copying settings to a custom service.
 
 1. Edit the existing `[providers.dblp]` and `[[providers.dblp.credentials]]` tables in place. Set the credential's `api_url` to the v1 URL above. See [dblp's migration guidance](https://blog.dblp.org/2026/12/16/introducing-our-new-dedicated-home-for-automated-api-access-to-dblp/).
-2. Choose **one** policy. For identified requests, use the [academic example below](#academic-configuration). Set `academic.extra_body.app` before the credential table, then replace both `min_interval_seconds` and `rate_limits`. The [release steps](RELEASING.md) keep the template identifier aligned with the package version. Update copied identifiers manually. The adapter never adds one on its own.
-3. For **anonymous** access instead, remove `academic.extra_body.app` and use the complete replacement below. After either change, restart the daemon. To disable dblp, set `academic.enabled = false` in the existing provider table and restart.
+2. Choose **one** policy. For identified requests, use the [academic example below](#academic-configuration). Set `extra_body.app` in `[[providers.dblp.search_publ]]` before the credential table, then replace both `min_interval_seconds` and `rate_limits`. The [release steps](RELEASING.md) keep the template identifier aligned with the package version. Update copied identifiers manually. The adapter never adds one on its own.
+3. For **anonymous** access instead, remove `extra_body.app` and use the complete replacement below. After either change, restart the daemon. To disable dblp, set `enabled = false` in the `[[providers.dblp.search_publ]]` row and restart.
 
 ```toml
 [providers.dblp]
-academic.enabled = true
+[[providers.dblp.search_publ]]
+enabled = true
 
 [[providers.dblp.credentials]]
 api_url = "https://api.dblp.org/v1/search/publ/api"
@@ -1384,18 +1623,17 @@ On 2026-12-23, three v1 GETs with `h=2` spaced at least three seconds apart retu
 
 Larger result pages can add OA requests. Without explicit sizes, the services currently choose 100 results for Semantic Scholar, 25 for OpenAlex, 30 for dblp and 20 for Crossref. Enabled Unpaywall may make a separate call for each uncached, eligible DOI. See [page sizes and costs](docs/provider-rate-limits.md#native-request-options-and-costs).
 
-Use `academic.enabled` for paper discovery and `resolve.enabled` for internal DOI enrichment. This example deliberately pins the three historical arXiv request values.
+Set `enabled = true` on the desired academic endpoints. Enable at most one internal DOI resolver. The following example pins three historical arXiv values. The seven providers below can omit `api_url`. Explicit overrides require an absolute HTTPS URL without userinfo.
 
 ```toml
 [providers.arxiv]
 use_proxy = true
 query_fields = ["ti", "abs"]
-academic.enabled = true
-
-[providers.arxiv.academic.extra_body]
-max_results = 10
-sortBy = "relevance"
-sortOrder = "descending"
+[[providers.arxiv.query]]
+enabled = true
+extra_body.max_results = 10
+extra_body.sortBy = "relevance"
+extra_body.sortOrder = "descending"
 
 [[providers.arxiv.credentials]]
 max_concurrency = 1
@@ -1403,22 +1641,25 @@ min_interval_seconds = 3
 api_url = "https://export.arxiv.org/api/query"
 
 [providers.semantic_scholar]
-academic.enabled = true
+[[providers.semantic_scholar.paper_search]]
+enabled = true
 
 [[providers.semantic_scholar.credentials]]
 api_url = "https://api.semanticscholar.org/graph/v1"
 
 [providers.openalex]
-academic.enabled = true
+[[providers.openalex.works]]
+enabled = true
 
 [[providers.openalex.credentials]]
 api_key_env = "OPENALEX_API_KEY"
 api_url = "https://api.openalex.org"
 
 [providers.dblp]
-academic.enabled = true
-academic.extra_body.app = "agent-search-gateway_11.2.0"
-# academic.extra_body.h = 10
+[[providers.dblp.search_publ]]
+enabled = true
+extra_body.app = "agent-search-gateway_11.2.0"
+# extra_body.h = 10
 
 [[providers.dblp.credentials]]
 api_url = "https://api.dblp.org/v1/search/publ/api"
@@ -1429,42 +1670,45 @@ rate_limits = [
 ]
 
 [providers.crossref]
-academic.enabled = true
+[[providers.crossref.works]]
+enabled = true
 
 [[providers.crossref.credentials]]
 api_url = "https://api.crossref.org"
 
 [providers.core]
-academic.enabled = true
+[[providers.core.search_works]]
+enabled = true
 
 [[providers.core.credentials]]
 api_url = "https://api.core.ac.uk/v3"
 api_key_env = "CORE_API_KEY"
 
 [providers.unpaywall]
-resolve.enabled = false
+[[providers.unpaywall.doi]]
+enabled = false
 
 [[providers.unpaywall.credentials]]
 api_url = "https://api.unpaywall.org/v2"
 contact_email_env = "UNPAYWALL_CONTACT_EMAIL"
 ```
 
-The gateway uses `query_fields` to compile arXiv's protected `search_query`. Change the field list in the provider table. Set the count and ordering in `academic.extra_body` or override them for one paper search.
+The gateway uses `query_fields` to compile arXiv's protected `search_query`. Change the field list in the provider table. Set the count and ordering in `extra_body` or override them for one paper search.
 
 arXiv compiles ordinary words as AND-connected terms, with OR across the selected fields for each term. For example, `graph transformers` becomes `(ti:graph OR abs:graph) AND (ti:transformers OR abs:transformers)`. A quoted phrase such as `"graph neural networks"` stays one phrase in each selected field. These follow the [official arXiv query syntax](https://info.arxiv.org/help/api/user-manual.html).
 
 | arXiv option | When omitted | Accepted values |
 |---|---|---|
 | `query_fields` | `["ti", "abs"]` | Nonempty, ordered list of unique `"ti"` and/or `"abs"` strings |
-| `academic.extra_body.max_results` | Omitted upstream | Integer from 1 through 100; booleans are rejected |
-| `academic.extra_body.sortBy` | Omitted upstream | `"relevance"`, `"submittedDate"` or `"lastUpdatedDate"` |
-| `academic.extra_body.sortOrder` | Omitted upstream | `"ascending"` or `"descending"` |
+| `extra_body.max_results` | Omitted upstream | Integer from 1 through 100; booleans are rejected |
+| `extra_body.sortBy` | Omitted upstream | `"relevance"`, `"submittedDate"` or `"lastUpdatedDate"` |
+| `extra_body.sortOrder` | Omitted upstream | `"ascending"` or `"descending"` |
 
 A long natural-language query can lose recall because every term must match. Use a shorter query or an intentional quoted phrase as appropriate. The gateway performs one logical query, with existing HTTP retries; it adds no LLM rewriting or second retrieval pass and does not guarantee improved relevance. Literal input that the upstream grammar cannot represent without changing its meaning (for example, a double quote inside a word) fails only the arXiv provider with `PROTOCOL_ERROR` before sending; other selected providers can still return results.
 
 arXiv and dblp require no API keys. The dblp example identifies the application and sets local limits on its credential. Semantic Scholar may set `api_key_env`; omitting it selects unauthenticated mode for that member. There is no implicit authentication fallback after a configured credential is rejected; any fallback member must be explicitly configured. CORE requires `api_key_env`, and the named environment variable must exist. OpenAlex and Crossref may set `contact_email_env`. Unpaywall is disabled by default; enabling it requires `contact_email_env`, and the named environment variable must exist. Configuration values reference environment-variable names rather than embedding API keys or contact values in TOML.
 
-**OpenAlex migration.** Enabled OpenAlex now requires an API key. In your existing credential entry add the environment-variable name shown above, then supply that variable from your credential store to the daemon and restart it. Alternatively, set `academic.enabled = false` to skip OpenAlex. An optional contact email cannot satisfy the key requirement. The gateway sends the key as a Bearer credential and never falls back to anonymous access. This is a gateway requirement even though OpenAlex still permits some basic anonymous queries.
+**OpenAlex migration.** Enabled OpenAlex now requires an API key. In your existing credential entry add the environment-variable name shown above, then supply that variable from your credential store to the daemon and restart it. Alternatively, set `enabled = false` to skip OpenAlex. An optional contact email cannot satisfy the key requirement. The gateway sends the key as a Bearer credential and never falls back to anonymous access. This is a gateway requirement even though OpenAlex still permits some basic anonymous queries.
 
 ## Fetch and results
 
@@ -1538,7 +1782,7 @@ DEBUG diagnostics cover Web search and Fetch providers, JSON/XML academic provid
 
 Candidate summaries keep adapter parsing (`phase=adapter`) separate from Web admission preparation (`phase=staging`). Each phase reports received, accepted, rejected, grouped rejection reasons, and rewritten counts where relevant. Early termination distinguishes processed from unprocessed candidates rather than calling untouched candidates rejected. Unpaywall HTTP 404 is a completed OA lookup with no match, not a provider failure. Agent diagnostics include safe process classifications, exit status, and stdout/stderr byte counts after cleanup.
 
-Search events identify the provider, interface and zero-based entry ordinal. Events retain request ID, provider, stage, public model metadata, timing, scheduler/quota decisions, and safe URL components. HTTP member operations and gates include namespace, logical provider and zero-based `credential_index` when a member is known; Agent aliases have no HTTP credential index. Target URL path/query/fragment values are filtered before logging: paths may remain, while query and fragment are omitted. URI userinfo is stripped from logged URLs; HTTP transport endpoint fields follow the same rule. Upstream error text is redacted before sanitizing and truncating: code/status/type fields are capped at 128 characters and messages at 512. Message length and truncation metadata can explain omitted detail.
+Search events identify the provider, instance, interface and zero-based entry ordinal. Events retain request ID, provider, stage, public model metadata, timing, scheduler/quota decisions, and safe URL components. HTTP member operations and gates include namespace, logical provider and zero-based `credential_index` when a member is known; Agent aliases have no HTTP credential index. Target URL path/query/fragment values are filtered before logging: paths may remain, while query and fragment are omitted. URI userinfo is stripped from logged URLs; HTTP transport endpoint fields follow the same rule. Upstream error text is redacted before sanitizing and truncating: code/status/type fields are capped at 128 characters and messages at 512. Message length and truncation metadata can explain omitted detail.
 
 Ordinary mode emits no body previews. In DEBUG mode each actual HTTP send (including each retry) and each Agent spawn attempt produces one `upstream_body_preview` with request and response sides. The response side shows the HTTP body or captured Agent stdout. A missing response has a null preview. A preparation failure or rate wait that prevents the call produces no preview event.
 
@@ -1633,7 +1877,7 @@ Run the Baidu Qianfan check with `BAIDUQIANFAN_API_KEY` set:
 env WEB_SEARCH_RUN_INTEGRATION=1 uv run pytest tests/integration/test_live_baiduqianfan.py -v -rs -rP
 ```
 
-This command calls only Baidu Qianfan. One logical search normally sends two HTTP
+This command calls only Baidu Qianfan. Selecting both instances schedules two HTTP
 requests, one to Web Search and one to Agentic Search. Retries consume additional
 requests. The two APIs may share a free allowance, and calls may incur charges.
 Both branches must successfully parse their results. A verified empty result is
@@ -1648,7 +1892,7 @@ env WEB_SEARCH_RUN_INTEGRATION=1 uv run --extra mcp pytest tests/integration/tes
 Avoid running the entire `tests/integration` directory with this opt-in enabled,
 because other live checks can call additional providers. The test starts a private
 daemon with temporary socket and result paths, runs `search` with
-`--providers '{"langsearch":[{"interface":"web"}]}'`, and closes its clients and socket on exit. It requests
+`--providers '{"langsearch":[{"instance":"web_search"}]}'`, and closes its clients and socket on exit. It requests
 10 results without page bodies. A pass requires a successful LangSearch HTTP
 request and at least one admitted HTTP(S) URL whose title or snippet supplies
 the abstract. Each returned URL must still need Fetch and have empty body fields.

@@ -3,10 +3,11 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.web.exa import ExaAdapter
+from agent_search_gateway.providers.native.exa.contents import ExaContents
+from agent_search_gateway.providers.native.exa.search import ExaSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 
@@ -35,7 +36,7 @@ async def test_exa_search_requests_highlights_without_full_text(
     executor = RecordingJsonExecutor(
         [{"results": [{"url": "https://example.com/exa", "title": "Exa result", **summary_fields}]}]
     )
-    adapter = ExaAdapter(
+    adapter = ExaSearch(
         name="exa",
         api_url="https://exa.example.test",
         secret=SecretValue("x"),
@@ -51,13 +52,19 @@ async def test_exa_search_requests_highlights_without_full_text(
 
 async def test_exa_adapter_maps_search_and_contents_without_deprecated_fields() -> None:
     executor = RecordingJsonExecutor([_fixture("search.json"), _fixture("contents.json")])
-    adapter = ExaAdapter(
+    web = ExaSearch(
         name="exa",
         api_url="https://exa.example.test/",
         secret=SecretValue("x"),
         http_executor=executor,
     )
-    hits = await adapter.search("query")
+    reader = ExaContents(
+        name="exa",
+        api_url="https://exa.example.test/",
+        secret=SecretValue("x"),
+        http_executor=executor,
+    )
+    hits = await web.search("query")
     assert hits == [
         KeywordSearchHit(
             "https://example.com/exa",
@@ -67,7 +74,7 @@ async def test_exa_adapter_maps_search_and_contents_without_deprecated_fields() 
             "Full Exa text",
         )
     ]
-    candidate = await adapter.fetch(normalize_url("https://example.com/exa"))
+    candidate = await reader.fetch(normalize_url("https://example.com/exa"))
     assert candidate == URLFetchCandidate("Fetched Exa text", "Fetched Exa text")
 
     search_request, fetch_request = executor.requests
@@ -83,7 +90,7 @@ async def test_exa_adapter_maps_search_and_contents_without_deprecated_fields() 
         assert deprecated not in str(search_request.json_body)
         assert deprecated not in str(fetch_request.json_body)
 
-    bad = ExaAdapter(
+    bad = ExaContents(
         name="exa",
         api_url="https://exa.example.test",
         secret=SecretValue("x"),
@@ -108,7 +115,7 @@ async def test_fetch_reports_safe_response_diagnostics(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -132,7 +139,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = ExaAdapter(
+        adapter = ExaContents(
             name="exa",
             api_url="https://exa.example.test",
             secret=SecretValue("PRIVATE_AUTH"),

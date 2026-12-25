@@ -7,19 +7,34 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts import requests
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import ChatMessage
-from agent_search_gateway.result_writer import ResultWriter
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.search.execution import SearchExecutor
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
-from tests.orchestrators.test_llm_invocation_selection import _invocations
 from tests.support.agent_search import SHARED_PAPER_ROW, shared_paper
 from tests.support.fakes import FakeAcademicSearchProvider, FakeLLMClient, FakeOAResolver
-from tests.support.llm_stages import make_llm_stages
+from tests.support.llm_stages import pooled_test_llm
 from tests.support.logging import structured_test_logger
+from tests.support.search_view import llm_instance, paper_instance, search_view
+
+_INVALID_PROVIDERS = (
+    "Invalid search providers. Entries accept only instance and extra_body. "
+    "Use 'asg status' to choose an instance."
+)
+
+
+def _invocations() -> tuple[LLMInvocation, ...]:
+    return (
+        LLMInvocation("openai_main", "gpt-5", {"temperature": 0.1}),
+        LLMInvocation("openai_main", "gpt-5-mini", {"temperature": 0.1}),
+        LLMInvocation("deepseek_main", "deepseek-v3"),
+        LLMInvocation("azure_main", "gpt-5"),
+        LLMInvocation("azure_main", "another"),
+    )
 
 
 class RecordingClient(FakeLLMClient):
@@ -57,24 +72,28 @@ def _build(
     *,
     academic: FakeAcademicSearchProvider | None = None,
     logger: logging.Logger | None = None,
-) -> tuple[SearchOrchestrator, dict[str, RecordingClient], FakeOAResolver]:
+) -> tuple[SearchExecutor, dict[str, RecordingClient], FakeOAResolver]:
     selected_invocations = _invocations() if invocations is None else invocations
     clients = {
         name: RecordingClient(name)
         for name in ("openai_main", "deepseek_main", "azure_main", "fetch_only")
     }
-    fallback = LLMInvocation("fetch_only", "global-model")
-    stages = make_llm_stages(
-        clients, judge=fallback, safety=fallback, content_clean=fallback, focus_summary=fallback
-    )
+    pooled = {name: pooled_test_llm(client) for name, client in clients.items()}
     resolver = FakeOAResolver()
-    orchestrator = SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=selected_invocations,
-        academic_providers=() if academic is None else (academic,),
-        llm_protocols={name: ("openai", "chat_completions") for name in clients},
-        logger=logger,
-        stages=stages,
+    orchestrator = SearchExecutor(
+        search_view=search_view(
+            *(
+                llm_instance(
+                    pooled[item.provider],
+                    item,
+                    instance=item.model,
+                    api_endpoint="chat_completions",
+                )
+                for item in selected_invocations
+            ),
+            *([paper_instance(academic)] if academic else []),
+        ),
+        logger=logger or logging.getLogger("agent_search_gateway.search.execution"),
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
         paper_resolver=resolver,
@@ -86,8 +105,8 @@ def _row(identity: str) -> dict[str, str]:
     return {"type": "web", "url": f"https://example.com/web/{identity}", "abstract": identity}
 
 
-MAIN = (SearchEntry(interface="web"), SearchEntry(model="gpt-5-mini", interface="web"))
-DEFAULTS = ["openai_main/gpt-5", "deepseek_main/deepseek-v3", "azure_main/gpt-5"]
+MAIN = (SearchEntry(instance="gpt-5"), SearchEntry(instance="gpt-5-mini"))
+DEFAULTS = [f"{item.provider}/{item.model}" for item in _invocations()]
 
 
 @pytest.mark.parametrize(
@@ -97,8 +116,8 @@ DEFAULTS = ["openai_main/gpt-5", "deepseek_main/deepseek-v3", "azure_main/gpt-5"
         (
             {
                 "openai_main": MAIN,
-                "deepseek_main": (SearchEntry(interface="web"),),
-                "azure_main": (SearchEntry(interface="web"),),
+                "deepseek_main": (SearchEntry(),),
+                "azure_main": (SearchEntry(instance="gpt-5"),),
             },
             [
                 "openai_main/gpt-5",
@@ -110,12 +129,12 @@ DEFAULTS = ["openai_main/gpt-5", "deepseek_main/deepseek-v3", "azure_main/gpt-5"
         ({"openai_main": MAIN}, ["openai_main/gpt-5", "openai_main/gpt-5-mini"]),
         (
             {
-                "azure_main": (SearchEntry(model="gpt-5", interface="web"),),
-                "openai_main": (SearchEntry(model="gpt-5", interface="web"),),
+                "azure_main": (SearchEntry(instance="gpt-5"),),
+                "openai_main": (SearchEntry(instance="gpt-5"),),
             },
             ["openai_main/gpt-5", "azure_main/gpt-5"],
         ),
-        ({"openai_main": (SearchEntry(model="gpt-5", interface="web"),)}, ["openai_main/gpt-5"]),
+        ({"openai_main": (SearchEntry(instance="gpt-5"),)}, ["openai_main/gpt-5"]),
     ],
 )
 async def test_llm_search_uses_only_selected_invocations(
@@ -141,7 +160,7 @@ async def test_llm_search_uses_only_selected_invocations(
         _row(identity) for identity in expected
     ]
     assert resolver.calls == []
-    for identity in [*DEFAULTS, "openai_main/gpt-5-mini", "fetch_only/global-model"]:
+    for identity in [*DEFAULTS, "fetch_only/global-model"]:
         admitted = orchestrator._store.get(normalize_url(_row(identity)["url"]))
         assert (admitted is not None) is (identity in expected)
     assert invocations == _invocations()
@@ -151,12 +170,20 @@ async def test_llm_search_uses_only_selected_invocations(
     ("selector", "entry", "message"),
     [
         ("missing", {}, "Search selector has no enabled match"),
-        ("missing", {"model": "missing-model"}, "Search selector has no enabled match"),
-        ("missing", {"model": "gpt-5"}, "Search selector has no enabled match"),
+        ("missing", {"instance": "missing-model"}, "Search selector has no enabled match"),
+        ("missing", {"instance": "gpt-5"}, "Search selector has no enabled match"),
         ("fetch_only", {"extra_body": {}}, "Search selector has no enabled match"),
         ("openai", {}, "Search selector has no enabled match"),
-        ("", {}, "Invalid search providers"),
-        ("openai_main", {"model": " \t "}, "Invalid search providers"),
+        (
+            "",
+            {},
+            _INVALID_PROVIDERS,
+        ),
+        (
+            "openai_main",
+            {"instance": " \t "},
+            _INVALID_PROVIDERS,
+        ),
     ],
 )
 async def test_llm_invalid_selection_never_starts_work(
@@ -168,7 +195,7 @@ async def test_llm_invalid_selection_never_starts_work(
             parse_search_request(
                 {
                     "question": "prompt",
-                    "providers": {"azure_main": [{"interface": "web"}], selector: [entry]},
+                    "providers": {"azure_main": [{}], selector: [entry]},
                 }
             ),
             request_id="11111111",
@@ -180,23 +207,20 @@ async def test_llm_invalid_selection_never_starts_work(
     assert not list((tmp_path / "results").glob("*"))
     assert all(
         orchestrator._store.get(normalize_url(_row(identity)["url"])) is None
-        for identity in [*DEFAULTS, "openai_main/gpt-5-mini"]
+        for identity in DEFAULTS
     )
 
 
 @pytest.mark.parametrize(
     "model", ["missing-model", "deepseek-v3", "global-model", "GPT-5", " gpt-5 "]
 )
-async def test_llm_model_override_never_expands_to_other_aliases(
-    tmp_path: Path, model: str
-) -> None:
-    search, clients, _ = _build(tmp_path)
-    request = parse_search_request(
-        {"question": "q", "providers": {"openai_main": [{"interface": "web", "model": model}]}}
-    )
-    await search.search(request, request_id="11111111")
-    assert [item.model for item, _ in clients["openai_main"].text_calls] == [model]
-    assert all(not client.text_calls for name, client in clients.items() if name != "openai_main")
+def test_llm_model_override_is_rejected(model: str) -> None:
+    with pytest.raises(InputFailure, match="instance") as caught:
+        requests.parse_search_request(
+            {"question": "q", "providers": {"openai_main": [{"instance": "web", "model": model}]}}
+        )
+    assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert model not in caught.value.message
 
 
 async def test_llm_empty_runtime_and_empty_prompt_priority(tmp_path: Path) -> None:
@@ -205,12 +229,12 @@ async def test_llm_empty_runtime_and_empty_prompt_priority(tmp_path: Path) -> No
         await orchestrator.search(SearchRequest(question="prompt"), request_id="11111111")
     assert error.value.code is ErrorCode.NO_SEARCH_PROVIDERS
     with pytest.raises(InputFailure) as empty:
-        parse_search_request({"providers": {"missing": [{"interface": "web"}]}})
+        parse_search_request({"providers": {"missing": [{}]}})
     assert empty.value.code is ErrorCode.EMPTY_QUERY
 
 
 def _request(
-    question: str = "prompt", entries: tuple[SearchEntry, ...] = (SearchEntry(interface="web"),)
+    question: str = "prompt", entries: tuple[SearchEntry, ...] = (SearchEntry(instance="gpt-5"),)
 ) -> SearchRequest:
     return SearchRequest(question=question, providers={"openai_main": entries})
 
@@ -229,7 +253,7 @@ async def test_llm_selected_failure_does_not_fall_back(tmp_path: Path) -> None:
 
 
 async def test_llm_partial_selected_success_and_duplicate_execution(tmp_path: Path) -> None:
-    duplicate = SearchEntry(extra_body={"temperature": 0.9}, interface="web")
+    duplicate = SearchEntry(instance="gpt-5", extra_body={"temperature": 0.9})
     orchestrator, clients, _ = _build(tmp_path)
     clients["openai_main"].fail_models.add("gpt-5-mini")
     path = Path(
@@ -271,8 +295,8 @@ async def test_llm_keeps_selected_other_family_success(tmp_path: Path, failed_fa
             SearchRequest(
                 question="prompt",
                 providers={
-                    "openai_main": (SearchEntry(interface="web"),),
-                    "crossref": (SearchEntry(interface="academic"),),
+                    "openai_main": (SearchEntry(instance="gpt-5"),),
+                    "crossref": (SearchEntry(),),
                 },
             ),
             request_id="11111111",
@@ -299,8 +323,8 @@ async def test_llm_concurrent_selectors_and_next_default_request_are_isolated(
                 question="second",
                 providers={
                     "azure_main": (
-                        SearchEntry(interface="web"),
-                        SearchEntry(model="another", interface="web"),
+                        SearchEntry(instance="gpt-5"),
+                        SearchEntry(instance="another"),
                     )
                 },
             ),
@@ -368,8 +392,8 @@ async def test_llm_debug_events_name_only_selected_search_invocation(tmp_path: P
     await orchestrator.search(
         _request(
             entries=(
-                SearchEntry(interface="web"),
-                SearchEntry(model="PRIVATE_MODEL", interface="web"),
+                SearchEntry(instance="gpt-5"),
+                SearchEntry(instance="gpt-5-mini", extra_body={"vendor": "PRIVATE_OPTION"}),
             )
         ),
         request_id="11111111",
@@ -377,8 +401,6 @@ async def test_llm_debug_events_name_only_selected_search_invocation(tmp_path: P
     started = [line for line in stream.getvalue().splitlines() if "event=provider_started" in line]
     assert len(started) == 2
     assert all("provider=openai_main" in line for line in started)
-    assert "model=gpt-5" in started[0] and "model=-" in started[1]
-    assert "PRIVATE_MODEL" not in stream.getvalue()
-    assert not any(
-        "azure_main" in line or "deepseek_main" in line or "gpt-5-mini" in line for line in started
-    )
+    assert "model=gpt-5" in started[0] and "model=gpt-5-mini" in started[1]
+    assert "PRIVATE_OPTION" not in stream.getvalue()
+    assert not any("azure_main" in line or "deepseek_main" in line for line in started)

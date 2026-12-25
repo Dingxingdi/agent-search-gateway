@@ -1,4 +1,5 @@
 import asyncio
+import json
 import socket
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -6,16 +7,23 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from agent_search_gateway import status
-from agent_search_gateway.errors import ProtocolFailure
-from agent_search_gateway.models import SuccessResponse
-from agent_search_gateway.protocol import (
+from agent_search_gateway.contracts import inventory
+from agent_search_gateway.contracts.results import SuccessResponse
+from agent_search_gateway.daemon import status
+from agent_search_gateway.daemon.protocol import (
     _MAX_RESPONSE_FRAME_BYTES,
     encode_response,
     open_daemon_stream,
     parse_response_frame,
 )
-from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
+from agent_search_gateway.daemon.socket_probe import SocketProbeResult, SocketState
+from agent_search_gateway.errors import ProtocolFailure
+
+_EXPECTED = (inventory.PublicProvider("A", "agent", (inventory.PublicInstance("a", "web"),)),)
+_SNAPSHOT = (
+    '{"running":true,"providers":{"A":{"type":"agent","instances":{"a":{"interface":"web"}}}}}'
+)
+_REPLY = encode_response(SuccessResponse(_SNAPSHOT))
 
 
 def _success_text(text: str) -> str:
@@ -24,11 +32,93 @@ def _success_text(text: str) -> str:
     return response.text
 
 
+def test_public_status_preserves_order_and_escapes_display_text() -> None:
+    text = (
+        r'{"running":true,"providers":{" 未知\n名 ":{"type":"native","instances":'
+        r'{" x:y\u001b":{"interface":"fetch","endpoint":"read"}}},'
+        r'"z":{"type":"llm","instances":{"P":{"interface":"academic","model":" \t模\n "}}},'
+        r'"A":{"type":"agent","instances":{"w":{"interface":"web","model":"chosen"},'
+        r'"W":{"interface":"web"}}}}}'
+    )
+    parsed = inventory.parse_inventory(_success_text(text))
+    assert parsed is not None
+    encoded = inventory.encode_inventory(parsed)
+    payload = json.loads(encoded)
+    assert payload == json.loads(text)
+    assert list(payload["providers"]) == [" 未知\n名 ", "z", "A"]
+    assert list(payload["providers"]["A"]["instances"]) == ["w", "W"]
+    assert "\n" not in encoded and "\x1b" not in encoded
+    assert inventory.parse_inventory('{"running":true,"providers":{}}') == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{",
+        "null",
+        '{"running":true}',
+        '{"running":false,"providers":{}}',
+        '{"running":1,"providers":{}}',
+        '{"running":true,"providers":[]}',
+        '{"running":true,"providers":{},"extra":true}',
+        r'{"running":true,"providers":{},"provid\u0065rs":{}}',
+        "[" * 2000 + "]" * 2000,
+    ],
+)
+def test_public_status_requires_a_running_daemon_snapshot(text: str) -> None:
+    assert inventory.parse_inventory(_success_text(text)) is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '"x":["web"]',
+        '"x":null',
+        '"x":{"instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"agent"}',
+        '"x":{"type":"agent","instances":[]}',
+        '"x":{"type":"agent","instances":{}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web"}},"command":"agy"}',
+        '"x":{"type":"agent","type":"agent","instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":[],"instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"other","instances":{"a":{"interface":"web"}}}',
+        '" ":{"type":"agent","instances":{"a":{"interface":"web"}}}',
+        '"x:y":{"type":"agent","instances":{"a":{"interface":"web"}}}',
+        r'"\u0041":{"type":"agent","instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"agent","instances":{" ":{"interface":"web"}}}',
+        r'"x":{"type":"agent","instances":{"a":{"interface":"web"},"\u0061":{"interface":"web"}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web","interface":"web"}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web"},"b":[]}}',
+        '"x":{"type":"agent","instances":{"a":{}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":[]}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"WEB"}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web","model":null}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web","model":" "}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web","endpoint":"run"}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"resolve","endpoint":"doi"}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":" "}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":false}}}',
+        '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":"e","model":"m"}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"processing","model":"m"}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"web"}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":{}}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":" "}}}',
+        r'"x":{"type":"llm","instances":{"a":{"interface":"web","model":"\udfff"}}}',
+        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":"m","options":{}}}}',
+    ],
+)
+def test_one_invalid_entry_discards_the_entire_public_inventory(bad: str) -> None:
+    valid = '"A":{"type":"agent","instances":{"a":{"interface":"web"}}}'
+    text = '{"running":true,"providers":{' + valid + "," + bad + "}}"
+    assert inventory.parse_inventory(_success_text(text)) is None
+
+
 def test_status_rejects_one_bad_row_after_a_valid_row() -> None:
-    good = '{"running":true,"providers":{"Good":["web"]}}'
-    bad = '{"running":true,"providers":{"Good":["web"],"Bad":["resolve"]}}'
-    assert status.parse_inventory(_success_text(good)) == (("Good", ("web",)),)
-    assert status.parse_inventory(_success_text(bad)) is None
+    good = _SNAPSHOT
+    bad = good[:-2] + ',"Bad":{"type":"agent","instances":{"a":{"interface":"resolve"}}}}}'
+    assert inventory.parse_inventory(_success_text(good)) == _EXPECTED
+    assert inventory.parse_inventory(_success_text(bad)) is None
 
 
 @pytest.mark.parametrize(
@@ -111,31 +201,30 @@ def test_invalid_status_envelope_fails_before_inventory_parsing(frame: bytes) ->
     ],
 )
 def test_status_rejects_invalid_inventory(text: str) -> None:
-    assert status.parse_inventory(_success_text(text)) is None
+    assert inventory.parse_inventory(_success_text(text)) is None
 
 
 def test_status_preserves_exact_names_and_wire_order() -> None:
     text = (
-        r'{"providers":{"Z":["fetch","web","academic"],"z":["academic"],'
-        r'" 例\n名 ":["web"]},"running":true}'
+        r'{"providers":{"Z":{"type":"agent","instances":{"third":{"interface":"fetch"},'
+        r'"second":{"interface":"web"},"first":{"interface":"academic"}}},'
+        r'"z":{"type":"agent","instances":{"a":{"interface":"academic"}}},'
+        r'" 例\n名 ":{"type":"agent","instances":{"a":{"interface":"web"}}}},"running":true}'
     )
-    assert status.parse_inventory(_success_text(text)) == (
-        ("Z", ("fetch", "web", "academic")),
-        ("z", ("academic",)),
-        (" 例\n名 ", ("web",)),
-    )
+    providers = inventory.parse_inventory(_success_text(text))
+    assert providers is not None
+    assert [row.name for row in providers] == ["Z", "z", " 例\n名 "]
+    assert [row.name for row in providers[0].instances] == ["third", "second", "first"]
+    assert [row.interface for row in providers[0].instances] == ["fetch", "web", "academic"]
 
 
 def test_status_distinguishes_empty_inventory_from_unavailable_on_live_socket() -> None:
     probe = SocketProbeResult(SocketState.LIVE)
-    empty = status.parse_inventory(_success_text('{"running":true,"providers":{}}'))
+    empty = inventory.parse_inventory(_success_text('{"running":true,"providers":{}}'))
     assert empty == ()
     observation = status.StatusObservation(probe, empty)
     assert observation != status.StatusObservation(probe, None)
     assert not observation.shutting_down
-
-
-_REPLY = encode_response(SuccessResponse('{"running":true,"providers":{"A":["web"]}}'))
 
 
 async def test_read_status_exchanges_one_frame_on_the_checked_connection(tmp_path: Path) -> None:
@@ -164,7 +253,7 @@ async def test_read_status_exchanges_one_frame_on_the_checked_connection(tmp_pat
     assert trailing == [b""]
     assert observation == status.StatusObservation(
         SocketProbeResult(SocketState.LIVE, (identity.st_dev, identity.st_ino)),
-        (("A", ("web",)),),
+        _EXPECTED,
     )
 
 
@@ -224,11 +313,33 @@ async def test_status_does_not_follow_or_modify_paths(
     connect.assert_not_awaited()
 
 
+async def test_live_empty_snapshot_is_available(
+    socket_file: Path, streams: tuple[asyncio.StreamReader, Mock]
+) -> None:
+    reader, _ = streams
+    reader.feed_data(encode_response(SuccessResponse('{"running":true,"providers":{}}')))
+    observation = await status.read_status(socket_file)
+    assert observation.probe.state is SocketState.LIVE
+    assert observation.providers == ()
+    assert not observation.shutting_down
+
+
 @pytest.mark.parametrize(
     ("reply", "shutting_down"),
     [
         (b"", False),
         (_REPLY[:-1], False),
+        (encode_response(SuccessResponse('{"running":true,"providers":{"A":["web"]}}')), False),
+        (
+            encode_response(
+                SuccessResponse(
+                    '{"running":true,"providers":{"ok":{"type":"agent","instances":'
+                    '{"a":{"interface":"web"}}},"hidden":{"type":"llm","instances":'
+                    '{"x":{"interface":"processing","model":"secret"}}}}}'
+                )
+            ),
+            False,
+        ),
         (b"\xff\n", False),
         (b'{"ok":true,"text":"{}"}\n', False),
         (b'{"ok":false,"error":"bad_request","message":"private"}\n', False),
@@ -248,7 +359,7 @@ async def test_status_on_unavailable_reply_stays_live(
     assert observation.shutting_down is shutting_down
 
 
-@pytest.mark.parametrize("size", [65537, 8 << 20, (8 << 20) + 1])
+@pytest.mark.parametrize("size", [65537, (8 << 20) - 1, 8 << 20, (8 << 20) + 1])
 async def test_status_obeys_response_limit_before_newline(
     socket_file: Path, streams: tuple[asyncio.StreamReader, Mock], size: int
 ) -> None:
@@ -256,7 +367,7 @@ async def test_status_obeys_response_limit_before_newline(
     reader.feed_data(_REPLY[:-1].ljust(size) + b"\n")
     observation = await status.read_status(socket_file)
     assert observation.probe.state is SocketState.LIVE
-    assert observation.providers == ((("A", ("web",)),) if size <= 8 << 20 else None)
+    assert observation.providers == (_EXPECTED if size <= 8 << 20 else None)
 
 
 @pytest.mark.parametrize("phase", ["write", "drain", "read"])
@@ -317,7 +428,7 @@ async def test_status_shares_one_deadline_for_write_drain_and_slow_fragments(
         observation = await task
     assert observation.probe.state is SocketState.LIVE
     if fragment_delay == 0.2:
-        assert observation.providers == (("A", ("web",)),)
+        assert observation.providers == _EXPECTED
     else:
         assert observation.providers is None
 
@@ -334,7 +445,7 @@ async def test_status_bounds_cleanup_and_keeps_the_reply(
         getattr(writer, phase).side_effect = RuntimeError("cleanup failed")
     async with asyncio.timeout(1):
         observation = await status.read_status(socket_file)
-    assert observation.providers == (("A", ("web",)),)
+    assert observation.providers == _EXPECTED
     if phase != "close":
         writer.wait_closed.assert_awaited_once()
 

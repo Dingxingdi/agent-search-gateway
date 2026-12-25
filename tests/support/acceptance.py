@@ -4,22 +4,22 @@ from collections.abc import Mapping, Sequence
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import LLMInvocation, OAResolution, ProviderInventory
-from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.contracts import (
-    ChatMessage,
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.inventory import PublicInstance, PublicInventory, PublicProvider
+from agent_search_gateway.contracts.results import (
     KeywordSearchHit,
+    OAResolution,
     PaperSearchHit,
     URLFetchCandidate,
 )
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.runtime import OptionPrivacy
-from agent_search_gateway.scheduler.fetch import FetchScheduler
+from agent_search_gateway.search.execution import SearchExecutor
+from agent_search_gateway.search.selection import SelectionIndex
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.fakes import (
     FakeAcademicSearchProvider,
     FakeKeywordSearchProvider,
@@ -28,7 +28,9 @@ from tests.support.fakes import (
     FakeURLFetchProvider,
     pooled_web,
 )
-from tests.support.llm_stages import make_llm_stages
+from tests.support.fetch_view import fetch_workflow
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm
+from tests.support.search_view import llm_instance, paper_instance, search_view, web_instance
 
 
 class _AcceptanceLLMClient:
@@ -61,15 +63,20 @@ class _AcceptanceLLMClient:
 
 
 class AcceptanceRuntime:
-    public_providers: ProviderInventory = (
-        ("keyword", ("web",)),
-        ("fetch", ("fetch",)),
-        ("openalex", ("academic",)),
-        ("crossref", ("academic",)),
-        ("core", ("academic",)),
-        ("llm", ("web",)),
+    public_providers: PublicInventory = (
+        PublicProvider("keyword", "native", (PublicInstance("search", "web", endpoint="search"),)),
+        PublicProvider("fetch", "native", (PublicInstance("fetch", "fetch", endpoint="fetch"),)),
+        PublicProvider(
+            "openalex", "native", (PublicInstance("search", "academic", endpoint="search"),)
+        ),
+        PublicProvider(
+            "crossref", "native", (PublicInstance("search", "academic", endpoint="search"),)
+        ),
+        PublicProvider(
+            "core", "native", (PublicInstance("search", "academic", endpoint="search"),)
+        ),
+        PublicProvider("llm", "llm", (PublicInstance("web", "web", model="search-model"),)),
     )
-    option_privacy = OptionPrivacy()
 
     def __init__(self, paths: RuntimePaths) -> None:
         self.store = URLStore()
@@ -155,21 +162,23 @@ class AcceptanceRuntime:
         )
         result_writer = ResultWriter(paths.results_dir)
         paper_aggregator = PaperAggregator(("openalex", "crossref", "core"))
-        self.search_orchestrator = SearchOrchestrator(
-            keyword_providers=[keyword_provider],
-            academic_providers=self.academic_providers,
-            llm_invocations=[search],
-            llm_protocols={"llm": ("openai", "chat_completions")},
-            stages=stages,
+        view = search_view(
+            web_instance(keyword_provider),
+            *(paper_instance(p) for p in self.academic_providers),
+            llm_instance(pooled_test_llm(client), search, api_endpoint="chat_completions"),
+        )
+        self.option_privacy = OptionPrivacy(SelectionIndex.from_view(view), frozenset(), False)
+        self.search_orchestrator = SearchExecutor(
+            search_view=view,
             store=self.store,
             result_writer=result_writer,
             paper_aggregator=paper_aggregator,
             paper_resolver=self.oa_resolver,
         )
-        self.fetch_orchestrator = FetchOrchestrator(
-            store=self.store,
-            scheduler=FetchScheduler([pooled_web(self.fetch_provider, CapacityGate(2))], stages),
-            stages=stages,
+        self.fetch_orchestrator = fetch_workflow(
+            self.store,
+            stages,
+            pooled_web(self.fetch_provider, CapacityGate(2), adapter_key=("fetch", "fetch")),
         )
         self.close_calls = 0
 
@@ -213,8 +222,9 @@ class _DebugAcceptanceLLMClient:
 
 
 class DebugAcceptanceRuntime:
-    public_providers: ProviderInventory = (("keyword", ("web",)),)
-    option_privacy = OptionPrivacy()
+    public_providers: PublicInventory = (
+        PublicProvider("keyword", "native", (PublicInstance("search", "web", endpoint="search"),)),
+    )
 
     def __init__(self, paths: RuntimePaths) -> None:
         store = URLStore()
@@ -244,18 +254,14 @@ class DebugAcceptanceRuntime:
             focus_summary=invocation,
         )
         result_writer = ResultWriter(paths.results_dir)
-        self.search_orchestrator = SearchOrchestrator(
-            keyword_providers=[self.keyword_provider],
-            llm_invocations=(),
-            stages=stages,
+        view = search_view(web_instance(self.keyword_provider))
+        self.option_privacy = OptionPrivacy(SelectionIndex.from_view(view), frozenset(), False)
+        self.search_orchestrator = SearchExecutor(
+            search_view=view,
             store=store,
             result_writer=result_writer,
         )
-        self.fetch_orchestrator = FetchOrchestrator(
-            store=store,
-            scheduler=FetchScheduler([], stages),
-            stages=stages,
-        )
+        self.fetch_orchestrator = fetch_workflow(store, stages)
         self.close_calls = 0
         self.credential_sentinel = DEBUG_CREDENTIAL_SENTINEL
 
@@ -270,17 +276,29 @@ def build_debug_acceptance_runtime(paths: RuntimePaths) -> DebugAcceptanceRuntim
 class FilteringAcceptanceRuntime:
     """A separate multi-provider runtime for request selector acceptance tests."""
 
-    public_providers: ProviderInventory = (
-        ("alpha", ("web",)),
-        ("beta", ("web",)),
-        ("arxiv", ("academic",)),
-        ("openalex", ("academic",)),
-        ("openai_main", ("web",)),
-        ("deepseek_main", ("web",)),
-        ("azure_main", ("web",)),
-        ("fetch", ("fetch",)),
+    public_providers: PublicInventory = (
+        PublicProvider("alpha", "native", (PublicInstance("search", "web", endpoint="search"),)),
+        PublicProvider("beta", "native", (PublicInstance("search", "web", endpoint="search"),)),
+        PublicProvider(
+            "arxiv", "native", (PublicInstance("search", "academic", endpoint="search"),)
+        ),
+        PublicProvider(
+            "openalex", "native", (PublicInstance("search", "academic", endpoint="search"),)
+        ),
+        PublicProvider(
+            "openai_main",
+            "llm",
+            (
+                PublicInstance("mini", "web", model="gpt-5-mini"),
+                PublicInstance("web", "web", model="gpt-5"),
+            ),
+        ),
+        PublicProvider(
+            "deepseek_main", "llm", (PublicInstance("web", "web", model="deepseek-v3"),)
+        ),
+        PublicProvider("azure_main", "llm", (PublicInstance("web", "web", model="gpt-5"),)),
+        PublicProvider("fetch", "native", (PublicInstance("fetch", "fetch", endpoint="fetch"),)),
     )
-    option_privacy = OptionPrivacy()
 
     def __init__(self, paths: RuntimePaths) -> None:
         self.store = URLStore()
@@ -338,23 +356,36 @@ class FilteringAcceptanceRuntime:
         self.oa_resolver = FakeOAResolver()
         result_writer = ResultWriter(paths.results_dir)
         aggregator = PaperAggregator(("arxiv", "openalex"))
-        self.search_orchestrator = SearchOrchestrator(
-            keyword_providers=self.keyword_providers,
-            academic_providers=self.academic_providers,
-            llm_invocations=self.llm_invocations,
-            llm_protocols={
-                item.provider: ("openai", "chat_completions") for item in self.llm_invocations
-            },
-            stages=stages,
+        view = search_view(
+            *(web_instance(p) for p in self.keyword_providers),
+            *(paper_instance(p) for p in self.academic_providers),
+            llm_instance(
+                pooled_test_llm(self.llm_clients["openai_main"]),
+                LLMInvocation("openai_main", "gpt-5-mini"),
+                instance="mini",
+                api_endpoint="chat_completions",
+            ),
+            *(
+                llm_instance(
+                    pooled_test_llm(self.llm_clients[item.provider]),
+                    item,
+                    api_endpoint="chat_completions",
+                )
+                for item in self.llm_invocations
+            ),
+        )
+        self.option_privacy = OptionPrivacy(SelectionIndex.from_view(view), frozenset(), False)
+        self.search_orchestrator = SearchExecutor(
+            search_view=view,
             store=self.store,
             result_writer=result_writer,
             paper_aggregator=aggregator,
             paper_resolver=self.oa_resolver,
         )
-        self.fetch_orchestrator = FetchOrchestrator(
-            store=self.store,
-            scheduler=FetchScheduler([pooled_web(self.fetch_provider, CapacityGate(2))], stages),
-            stages=stages,
+        self.fetch_orchestrator = fetch_workflow(
+            self.store,
+            stages,
+            pooled_web(self.fetch_provider, CapacityGate(2), adapter_key=("fetch", "fetch")),
         )
         self.close_calls = 0
 

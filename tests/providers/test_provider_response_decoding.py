@@ -12,36 +12,38 @@ from uuid import UUID
 import httpx
 import pytest
 
-from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
-from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.arxiv import ArxivProvider
-from agent_search_gateway.providers.academic.core import CoreProvider
-from agent_search_gateway.providers.academic.crossref import CrossrefProvider
-from agent_search_gateway.providers.academic.dblp import DblpProvider
-from agent_search_gateway.providers.academic.openalex import OpenAlexProvider
-from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
-from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-from agent_search_gateway.providers.academic.valyu import ValyuProvider
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
-    KeywordSearchHit,
     KeywordSearchProvider,
-    URLFetchCandidate,
+    LLMInvocation,
     URLFetchProvider,
 )
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.errors import ErrorCode, ProtocolFailure
+from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.web import youcom
-from agent_search_gateway.providers.web._youcom_mcp import decode_tool_response
-from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
+from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
+from agent_search_gateway.providers.native.core.search_works import CoreProvider
+from agent_search_gateway.providers.native.crossref.works import CrossrefProvider
+from agent_search_gateway.providers.native.dblp.search_publ import DblpProvider
+from agent_search_gateway.providers.native.openalex.works import OpenAlexProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.native.semantic_scholar.paper_search import (
+    SemanticScholarProvider,
+)
+from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
+from agent_search_gateway.providers.native.valyu.search import ValyuProvider
+from agent_search_gateway.providers.native.youcom import common as youcom
+from agent_search_gateway.providers.native.youcom.mcp import decode_tool_response
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import (
     assert_candidate_counts,
     assert_response_classification,
     event_fields,
 )
+from tests.support.endpoint_cases import BINDING_KEYS
 from tests.support.http import provider_response
 from tests.support.provider_option_cases import linkup_search_options
 from tests.support.response_decoding import json_decode_calls, wire_decode_counts
@@ -91,16 +93,23 @@ async def test_deepseek_diagnostics_and_result_share_one_decode(
     )
     response = httpx.Response(200, json=payload)
     async with provider_response("deepseek", response) as executor:
-        adapter = DeepSeekAdapter(
-            name="deepseek",
-            api_url="https://api.example.org",
-            secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=executor,
+        adapter = (
+            builtin_definitions()["deepseek"]
+            .endpoints[stage]
+            .bindings["web" if stage == "search" else "fetch"]
+            .factory(
+                name="deepseek",
+                api_url="https://api.example.org",
+                secret=SecretValue("PRIVATE_AUTH"),
+                http_executor=executor,
+            )
         )
         with wire_decode_counts(response) as counts:
             if stage == "search":
+                assert isinstance(adapter, KeywordSearchProvider)
                 assert await adapter.search("graph") == [KeywordSearchHit(url, snippet="Summary")]
             else:
+                assert isinstance(adapter, URLFetchProvider)
                 assert await adapter.fetch(normalize_url(url)) == URLFetchCandidate(
                     "PRIVATE_BODY", "PRIVATE_BODY"
                 )
@@ -117,7 +126,9 @@ async def test_deepseek_diagnostics_and_result_share_one_decode(
     assert counts == [1]
 
 
-def _web_adapter(name: str, executor: HttpExecutor) -> object:
+def _web_adapter(name: str, executor: HttpExecutor, stage: str) -> object:
+    interface = "web" if stage == "search" else "fetch"
+    [key] = [k for k in BINDING_KEYS if k[0] == name and k[2] == interface]
     options: dict[str, object] = {"api_url": "https://api.example.test"}
     if name in {"apify", "tinyfish"}:
         options = {
@@ -129,7 +140,10 @@ def _web_adapter(name: str, executor: HttpExecutor) -> object:
     if name not in {"open_websearch", "jina"}:
         options["secret"] = SecretValue("PRIVATE_AUTH")
     return (
-        build_default_registry().require(name).factory(name=name, http_executor=executor, **options)
+        builtin_definitions()[name]
+        .endpoints[key[1]]
+        .bindings[key[2]]
+        .factory(name=name, http_executor=executor, **options)
     )
 
 
@@ -260,7 +274,7 @@ async def test_web_search_shares_one_decode(
     caplog.set_level(logging.DEBUG)
     response = _wire_response(provider, fixture)
     async with provider_response(provider, response) as executor:
-        adapter = _web_adapter(provider, executor)
+        adapter = _web_adapter(provider, executor, "search")
         assert isinstance(adapter, KeywordSearchProvider)
         with wire_decode_counts(response) as counts:
             options = linkup_search_options() if provider == "linkup" else None
@@ -418,7 +432,7 @@ async def test_web_fetch_shares_one_decode(
     url = normalize_url(f"https://{target}")
     response = _wire_response(provider, fixture)
     async with provider_response(provider, response) as executor:
-        adapter = _web_adapter(provider, executor)
+        adapter = _web_adapter(provider, executor, "fetch")
         assert isinstance(adapter, URLFetchProvider)
         with wire_decode_counts(response) as counts:
             candidate = await adapter.fetch(url)
@@ -445,7 +459,7 @@ async def test_web_status_only_callbacks_skip_decode(
     caplog.set_level(logging.DEBUG)
     response = httpx.Response(403, content=b"not JSON")
     async with provider_response(provider, response) as executor:
-        adapter = _web_adapter(provider, executor)
+        adapter = _web_adapter(provider, executor, stage)
         with wire_decode_counts(response) as counts, pytest.raises(HttpStatusFailure) as caught:
             if stage == "search":
                 assert isinstance(adapter, KeywordSearchProvider)
@@ -604,12 +618,20 @@ async def test_youcom_mcp_skips_standard_decode(
 
     monkeypatch.setattr(youcom, "decode_tool_response", track)
     async with provider_response("youcom", response) as executor:
-        adapter = youcom.YouComAdapter(name="youcom", api_url=endpoint, http_executor=executor)
+        endpoint_name = "search" if stage == "search" else "contents"
+        binding = (
+            builtin_definitions()["youcom"]
+            .endpoints[endpoint_name]
+            .bindings["web" if stage == "search" else "fetch"]
+        )
+        adapter = binding.factory(name="youcom", api_url=endpoint, http_executor=executor)
         with json_decode_calls() as calls:
             if stage == "search":
+                assert isinstance(adapter, KeywordSearchProvider)
                 hits = await adapter.search("neutral query")
                 assert [hit.title for hit in hits] == [f"Example page {i}" for i in range(1, 11)]
             else:
+                assert isinstance(adapter, URLFetchProvider)
                 result = await adapter.fetch(normalize_url("https://example.test/page"))
                 markdown = "  # Synthetic page\n\nSynthetic full page body.\n "
                 assert result == URLFetchCandidate(markdown, markdown)
@@ -639,7 +661,7 @@ async def test_decodo_fetch_skips_standard_decode(
         else httpx.Response(200, text=body)
     )
     async with provider_response("decodo", response) as executor:
-        adapter = _web_adapter("decodo", executor)
+        adapter = _web_adapter("decodo", executor, "fetch")
         assert isinstance(adapter, URLFetchProvider)
         with wire_decode_counts(response) as counts:
             result = await adapter.fetch(normalize_url("https://example.com"))
@@ -657,7 +679,7 @@ async def test_text_fetch_does_not_infer_json(provider: str) -> None:
     body = '{"page": "unchanged"}\n'
     response = httpx.Response(200, content=body, headers={"content-type": "application/json"})
     async with provider_response(provider, response) as executor:
-        adapter = _web_adapter(provider, executor)
+        adapter = _web_adapter(provider, executor, "fetch")
         assert isinstance(adapter, URLFetchProvider)
         with wire_decode_counts(response) as counts:
             result = await adapter.fetch(normalize_url("https://example.test/page"))
@@ -677,7 +699,7 @@ async def test_alphaxiv_mcp_skips_standard_decode() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
-        adapter = _web_adapter("alphaxiv", executor)
+        adapter = _web_adapter("alphaxiv", executor, "fetch")
         assert isinstance(adapter, URLFetchProvider)
         with json_decode_calls() as decodes:
             result = await adapter.fetch(normalize_url("https://arxiv.org/abs/1706.03762"))
@@ -687,7 +709,7 @@ async def test_alphaxiv_mcp_skips_standard_decode() -> None:
 
 
 def test_registered_web_capabilities_match_wire_cases() -> None:
-    registry = build_default_registry()
+    registry = builtin_definitions()
     # Native dual searches live in test_baiduqianfan and test_zhihu. DeepSeek
     # and the Decodo custom codec have dedicated real-executor tests above.
     search = {case[0] for case in _WEB_SEARCH_CASES} | {"baiduqianfan", "zhihu", "deepseek"}
@@ -697,8 +719,16 @@ def test_registered_web_capabilities_match_wire_cases() -> None:
         "decodo",
         "alphaxiv",
     }
-    assert {item.name for item in registry.for_stage("search")} == search
-    assert {item.name for item in registry.for_stage("fetch")} == fetch
+    web_keys = {
+        (name, endpoint, interface)
+        for name, definition in registry.items()
+        for endpoint, target in definition.endpoints.items()
+        for interface in target.bindings
+        if interface in {"web", "fetch"}
+    }
+    assert web_keys == {key for key in BINDING_KEYS if key[2] in {"web", "fetch"}}
+    assert {name for name, _, interface in web_keys if interface == "web"} == search
+    assert {name for name, _, interface in web_keys if interface == "fetch"} == fetch
 
 
 def test_standard_callbacks_do_not_parse_the_wire_body() -> None:
@@ -706,9 +736,9 @@ def test_standard_callbacks_do_not_parse_the_wire_body() -> None:
     # nested Yuanbao pages, model output, preview scanning and event observers
     # operate on other representations outside these functions.
     root = Path(__file__).parents[2] / "src" / "agent_search_gateway" / "providers"
-    for group in ("web", "academic", "llm"):
+    for group in ("native", "llm"):
         checked = 0
-        for path in (root / group).glob("*.py"):
+        for path in (root / group).rglob("*.py"):
             module = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(module):
                 if isinstance(node, ast.FunctionDef):

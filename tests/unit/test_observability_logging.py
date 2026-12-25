@@ -24,7 +24,7 @@ from agent_search_gateway.observability import (
     log_event,
     target_url_for_log,
 )
-from agent_search_gateway.request_ids import bind_request_id
+from agent_search_gateway.observability.request_ids import bind_request_id
 
 
 def _isolated_logger(name: str, stream: io.StringIO, redactor: SecretRedactor) -> logging.Logger:

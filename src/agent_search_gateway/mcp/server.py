@@ -4,7 +4,7 @@ import asyncio
 import sys
 from collections.abc import Mapping
 from ipaddress import ip_address
-from typing import Annotated, Literal
+from typing import Annotated
 
 from mcp import types
 from mcp.server import Server
@@ -16,20 +16,20 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, with_config
 from starlette.applications import Starlette
 from typing_extensions import TypedDict
 
-from ..errors import InputFailure
-from ..paths import RuntimePaths
-from ..provider_options import OptionError
+from ..contracts.options import OptionError
+from ..errors import ErrorCode, InputFailure
+from ..storage.paths import RuntimePaths
 from .adapter import AdapterFailure, GatewayAdapter
 
 
 @with_config(strict=True, extra="forbid")
 class _SearchEntry(TypedDict, total=False):
-    model: Annotated[
+    instance: Annotated[
         str,
         Field(
             description=(
-                "Model override for this LLM or Agent call. Put it directly in the entry. Native "
-                "search providers reject model overrides."
+                "Exact web or academic instance name from status. Omit it to select every "
+                "enabled search instance of this provider."
             )
         ),
     ]
@@ -39,15 +39,6 @@ class _SearchEntry(TypedDict, total=False):
             description=(
                 "Provider-specific options for this call, merged over its configured defaults. "
                 "Supported for native and LLM searches. Agent searches reject this field."
-            )
-        ),
-    ]
-    interface: Annotated[
-        Literal["web", "academic"],
-        Field(
-            description=(
-                "Select web or academic for this entry. Leave it out to try both where enabled. "
-                "Check that any overrides apply to every selected interface."
             )
         ),
     ]
@@ -80,12 +71,12 @@ class _SearchArgs(TypedDict, total=False):
         dict[str, Annotated[list[_SearchEntry], Field(min_length=1)]],
         Field(
             min_length=1,
-            examples=[{"dblp": [{"interface": "academic", "extra_body": {"h": 5}}]}],
+            examples=[{"tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}]}],
             description=(
-                "Optional object mapping each exact, case-sensitive provider name to a nonempty "
-                "array of call entries. Each entry can make separate calls. By default only named "
-                "providers run when this object is supplied. Omit unused fields. If dblp is "
-                'enabled, {"dblp":[{"interface":"academic"}]} selects its academic interface.'
+                "Map each exact, case-sensitive provider name to a nonempty array. "
+                'For example, {"tavily":[{"instance":"deep","extra_body":{"max_results":5}}]} '
+                "selects only deep once. An empty entry {} selects all search instances of "
+                "that provider. Every target must accept the override before any calls run."
             ),
         ),
     ]
@@ -93,15 +84,31 @@ class _SearchArgs(TypedDict, total=False):
         bool,
         Field(
             description=(
-                "With providers set, pass true to also run eligible providers whose names you "
-                "omitted. Defaults to false for an explicit selection. This leaves the interfaces "
-                "selected for named providers unchanged."
+                "With providers set, true adds all search instances of unlisted providers. "
+                "It never adds other instances of a named provider. Defaults to false."
             )
         ),
     ]
 
 
 _SEARCH_ARGS = TypeAdapter(_SearchArgs)
+
+
+@with_config(strict=True, extra="forbid")
+class _FetchInstance(TypedDict, total=False):
+    extra_body: Annotated[
+        dict[str, object], Field(description="Overrides for this instance alone.")
+    ]
+
+
+@with_config(strict=True, extra="forbid")
+class _FetchProvider(TypedDict, total=False):
+    extra_body: Annotated[
+        dict[str, object], Field(description="Overrides for all Fetch instances of this provider.")
+    ]
+    instances: Annotated[
+        dict[str, _FetchInstance], Field(description="Map exact instance names to overrides.")
+    ]
 
 
 class _FetchArgs(BaseModel, strict=True, extra="forbid"):
@@ -115,13 +122,22 @@ class _FetchArgs(BaseModel, strict=True, extra="forbid"):
             "receive the accepted content without this summary step."
         ),
     )
-    options: dict[str, object] = Field(
+    options: dict[str, _FetchProvider] = Field(
         default_factory=dict,
+        examples=[
+            {
+                "tavily": {
+                    "extra_body": {"format": "markdown"},
+                    "instances": {"advanced": {"extra_body": {"format": "text"}}},
+                }
+            }
+        ],
         description=(
-            "Object mapping exact provider names to Fetch option objects. Values apply only if the "
-            "gateway tries that provider. Use objects directly, without Search entry arrays or an "
-            'extra_body wrapper. For enabled Decodo Fetch, use {"decodo":{"main_content":true}} to '
-            "request main content."
+            "Map exact provider names to native or LLM overrides. Apply instance defaults, "
+            "then provider extra_body, then instances.<name>.extra_body. Objects merge "
+            "recursively. Arrays and scalars replace earlier values. To change only advanced, "
+            'use {"tavily":{"instances":{"advanced":{"extra_body":{"format":"text"}}}}}. '
+            "Each target must accept its overrides, even on cache hits."
         ),
     )
 
@@ -129,31 +145,32 @@ class _FetchArgs(BaseModel, strict=True, extra="forbid"):
 _TOOLS = {
     "search": (
         _SEARCH_ARGS.json_schema(),
-        "Find web sources and academic papers for one information need. Supply keywords, a "
-        "question, or both. For broad coverage, supply both concise terms and a complete question. "
-        "Omit providers by default. This runs every enabled search interface that can use the "
-        "input. Use status for exact provider names and enabled interfaces. Omitting interface in "
-        "an entry tries all enabled search interfaces for that name, which can increase costs. "
-        "Return JSONL text with web and paper rows, or an empty string for no results. Snippets "
-        "can be incomplete and generated results may be unverified. Keep secrets out of queries "
-        "and options.",
+        "Find web sources and academic papers. Supply keywords, a question or both for one "
+        "information need. Use status for exact provider and instance names. Omit providers to "
+        "select each enabled web or academic instance once. Repeated entries run independently. "
+        "Each call or retry may cost extra. Missing required input skips a call. If none can run "
+        "or all fail, the tool returns an error. Success returns JSONL text with web and paper "
+        "rows, or an empty string for no results. Snippets may be incomplete. Verify "
+        "generated results against sources. Keep secrets out of queries and options.",
     ),
     "fetch": (
         _FetchArgs.model_json_schema(),
-        "Fetch an HTTP(S) URL directly, including a URL you already know. Omit focus for the "
-        "accepted page text. Supply focus for a model-generated summary about that topic. The "
-        "result is text and may report that the URL is unavailable. The gateway can reuse cached "
-        "content. Use status to find enabled Fetch providers. Native or LLM options are keyed by "
-        "exact provider name and cannot select a provider, change post-processing or bypass the "
-        "cache. Never include secrets.",
+        "Fetch an HTTP(S) URL directly. Returns accepted page text or, with focus, a "
+        "model-generated summary. Verify generated content. An unavailable message means "
+        "the page was rejected. A dependency failure returns a tool error. Use status for exact "
+        "provider and instance names with interface fetch. Options cannot select providers, "
+        "change priority or configure post-processing. An earlier candidate may succeed, cached "
+        "URL content may be reused, and requests with the same URL and focus may share in-flight "
+        "work even with different options. Never include secrets.",
     ),
     "status": (
         {"type": "object", "properties": {}, "additionalProperties": False},
-        "Check the local gateway and list enabled provider names and interfaces. Takes no "
-        "arguments. Returns JSON text with running and providers. Use web and academic for Search "
-        "selection. The fetch label indicates Fetch support. The list reflects the configuration "
-        "loaded by the daemon. This read-only check makes no upstream requests and cannot verify "
-        "provider health or remaining quota.",
+        "Check the local gateway without arguments. Returns JSON text with running and providers. "
+        "Copy case-sensitive provider names and the keys under instances. Type, interface, "
+        "endpoint and model are display fields only. Use web and academic instances for Search "
+        "and fetch instances for Fetch options. After configuration changes, restart the daemon "
+        "and call status again. This read-only snapshot makes no upstream requests and cannot "
+        "verify provider health or remaining quota.",
     ),
 }
 
@@ -165,6 +182,19 @@ def _text_result(text: str, *, is_error: bool) -> types.CallToolResult:
 
 
 def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
+    async def dispatch(name: str, arguments: object) -> str:
+        if name == "search":
+            return await adapter.search(_SEARCH_ARGS.validate_python(arguments))
+        if name == "fetch":
+            args = _FetchArgs.model_validate(arguments)
+            return await adapter.fetch(args.url, args.focus, options=args.options)
+        if name == "status":
+            return await adapter.status()
+        raise RuntimeError("Unimplemented gateway tool.")
+
+    selector_hint = (
+        " Use status to choose an instance. Model and interface are display fields only."
+    )
     tools = {
         name: types.Tool(name=name, description=description, input_schema=schema)
         for name, (schema, description) in _TOOLS.items()
@@ -192,20 +222,14 @@ def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
         ):
             raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments.")
         try:
-            if params.name == "search":
-                fields = _SEARCH_ARGS.validate_python(params.arguments)
-                text = await adapter.search(fields)
-            elif params.name == "status":
-                text = await adapter.status()
-            elif params.name == "fetch":
-                args = _FetchArgs.model_validate(params.arguments)
-                text = await adapter.fetch(args.url, args.focus, options=args.options)
-            else:
-                raise RuntimeError("Unimplemented gateway tool.")
+            arguments = params.arguments if "arguments" in params.model_fields_set else {}
+            text = await dispatch(params.name, arguments)
         except (ValidationError, InputFailure, OptionError):
             pass
         except AdapterFailure as exc:
             message = exc.safe_message
+            if exc.code is ErrorCode.BAD_REQUEST:
+                message += selector_hint
             if exc.code is not None:
                 message = f"{exc.code.value}: {message}"
             return _text_result(message, is_error=True)
@@ -215,7 +239,7 @@ def create_server(adapter: GatewayAdapter) -> Server[dict[str, object]]:
         else:
             return _text_result(text, is_error=False)
         # A validation error can retain the entire input, even with `raise ... from None`.
-        raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments.")
+        raise MCPError(types.INVALID_PARAMS, "Invalid tool arguments." + selector_hint)
 
     return Server(
         "agent-search-gateway",

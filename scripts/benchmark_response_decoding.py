@@ -59,7 +59,7 @@ class Workload:
 
 
 def workloads() -> list[Workload]:
-    from agent_search_gateway.providers.contracts import (
+    from agent_search_gateway.contracts.results import (
         KeywordSearchHit,
         PaperSearchHit,
         URLFetchCandidate,
@@ -113,10 +113,10 @@ def workloads() -> list[Workload]:
 
 def operation(case: Workload, executor: HttpExecutor) -> Operation:
     from agent_search_gateway.observability import SecretValue
-    from agent_search_gateway.providers.academic.arxiv import ArxivProvider
-    from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
-    from agent_search_gateway.providers.web.keenable import KeenableAdapter
-    from agent_search_gateway.providers.web.tavily import TavilyAdapter
+    from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
+    from agent_search_gateway.providers.native.deepseek.fetch import DeepSeekFetch
+    from agent_search_gateway.providers.native.keenable.search import KeenableSearch
+    from agent_search_gateway.providers.native.tavily.search import TavilySearch
     from agent_search_gateway.url_normalization import normalize_url
 
     if case.provider == "arxiv":
@@ -124,12 +124,12 @@ def operation(case: Workload, executor: HttpExecutor) -> Operation:
         return lambda: arxiv.search("graph")
     secret = SecretValue("synthetic")
     if case.provider == "deepseek":
-        deepseek = DeepSeekAdapter(
+        deepseek = DeepSeekFetch(
             name="deepseek", api_url=ORIGIN, secret=secret, http_executor=executor
         )
         target = normalize_url(TARGET)
         return lambda: deepseek.fetch(target)
-    adapter = (KeenableAdapter if case.provider == "keenable" else TavilyAdapter)(
+    adapter = (KeenableSearch if case.provider == "keenable" else TavilySearch)(
         name=case.provider, api_url=ORIGIN, secret=secret, http_executor=executor
     )
     return lambda: adapter.search("graph")
@@ -223,8 +223,8 @@ def verify_transcript(
 
 
 async def preflight(case: Workload, level: int = logging.DEBUG) -> list[int]:
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-    from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
     from tests.support.response_decoding import wire_decode_counts
 
@@ -271,8 +271,8 @@ async def preflight(case: Workload, level: int = logging.DEBUG) -> list[int]:
 
 async def measure(case: Workload, args: argparse.Namespace) -> dict[str, object]:
     """Warm up, then time or trace batches without the spy or DEBUG logging."""
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ProtocolFailure
-    from agent_search_gateway.models import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
 
     async def no_sleep(delay: float) -> None:

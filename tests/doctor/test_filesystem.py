@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -6,9 +8,9 @@ from agent_search_gateway.doctor import (
     DoctorCheck,
     DoctorStatus,
     probe_directory_writable,
-    run_doctor,
 )
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.doctor.checks import run_doctor
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 def test_directory_probe_is_transient_for_existing_and_missing_directories(tmp_path: Path) -> None:
@@ -56,6 +58,30 @@ def test_directory_probe_rejects_dangling_symlink_targets_and_parents(tmp_path: 
     assert parent_check.status is DoctorStatus.FAIL
     assert str(dangling_parent) in parent_check.message
     assert dangling_parent.is_symlink()
+
+
+async def test_doctor_inspection_denied_still_checks_all_directories_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    exists = Path.exists
+
+    def denied(path: Path) -> bool:
+        if path == paths.config_file:
+            raise PermissionError("private diagnostic")
+        return exists(path)
+
+    monkeypatch.setattr(Path, "exists", denied)
+    health = AsyncMock(side_effect=AssertionError("unexpected health check"))
+    monkeypatch.setattr("agent_search_gateway.doctor.checks._probe_open_websearch_health", health)
+    report = await run_doctor(paths, environ={})
+    assert report.exit_code == 1
+    assert report.checks[0] == DoctorCheck(DoctorStatus.FAIL, "unable to inspect config file")
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
+    health.assert_not_called()
 
 
 async def test_doctor_aggregates_directory_failures_and_leaves_no_runtime_artifacts(
@@ -115,3 +141,33 @@ def test_doctor_directory_probe_cleanup_failure_is_reported(
         for probe in owned_probes:
             original_unlink(probe, missing_ok=True)
     assert list(directory.iterdir()) == []
+
+
+def test_probe_leaves_replaced_entry_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write = os.write
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"foreign file")
+
+    def replace_probe(fd: int, data: bytes) -> int:
+        (probe,) = tmp_path.glob(".agent-search-gateway-doctor-*")
+        replacement.replace(probe)
+        return write(fd, data)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(os, "write", replace_probe)
+        check = probe_directory_writable(tmp_path)
+    assert check.status is DoctorStatus.FAIL
+    (preserved,) = tmp_path.iterdir()
+    assert preserved.read_bytes() == b"foreign file"
+
+
+def test_probe_detects_failed_readback_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as guard:
+        guard.setattr(os, "read", lambda fd, size: b"")
+        check = probe_directory_writable(tmp_path)
+    assert check.status is DoctorStatus.FAIL
+    assert list(tmp_path.iterdir()) == []

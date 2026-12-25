@@ -19,23 +19,27 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 import pytest
 
-from agent_search_gateway import cli
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.cli.parser import build_parser
 from agent_search_gateway.concurrency import join_cleanup
-from agent_search_gateway.config import ResolvedConfig
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.results import StageDecision
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import StageDecision, URLStatus
-from agent_search_gateway.paths import RuntimePaths
 from agent_search_gateway.providers.http import _parse_retry_after
-from agent_search_gateway.providers.web._json_projection import (
+from agent_search_gateway.providers.native.json_projection import (
     parse_json_integer,
     shallow_json_projection,
 )
-from agent_search_gateway.runtime import HttpClientFactory, Runtime
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.runtime.resources import HttpClientFactory
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
 from tests.support.live_config import build_live_config, key_env
@@ -503,9 +507,12 @@ def _verified_output(
 def _resolved(provider: str, stage: str, key: str) -> ResolvedConfig:
     # Google requires adaptive access. Keep the additional cost confined to this probe.
     adaptive = provider == "zenrows" and stage == "search"
+    if provider == "zenrows":
+        instance = "web" if stage == "search" else "fetch"
+    else:
+        instance = "search" if stage == "search" else "scrape"
     return build_live_config(
-        provider,
-        "web" if stage == "search" else "fetch",
+        InstanceKey(provider, instance),
         {_KEYS[provider]: key},
         attempts=1,
         timeout=_REQUEST_TIMEOUT[provider],
@@ -780,14 +787,16 @@ async def _run_case(
                                     )
                         if category != "preexisting_record":
                             argv = (
-                                _search_argv(provider, _QUERY)
+                                _search_argv(
+                                    provider, _QUERY, "web" if provider == "zenrows" else "search"
+                                )
                                 if stage == "search"
                                 else ["fetch", _TARGET]
                             )
                             stdout, stderr = io.StringIO(), io.StringIO()
                             commands += 1
                             code = await cli.run_command(
-                                cli.build_parser().parse_args(argv),
+                                build_parser().parse_args(argv),
                                 paths,
                                 stdout=stdout,
                                 stderr=stderr,

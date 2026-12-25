@@ -8,13 +8,13 @@ import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.contracts.execution import AgentInvocation, ChatMessage
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
+from agent_search_gateway.contracts.results import OAResolution
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import AgentInvocation, OAResolution, SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import ChatMessage
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.search.execution import SearchExecutor
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.agent_search import (
     MERGED_PAPER_ROW,
     SHARED_PAPER_ROW,
@@ -28,7 +28,7 @@ from tests.support.fakes import FakeAcademicSearchProvider, FakeOAResolver
 
 
 async def test_agent_web_search_writes_typed_web_schema(tmp_path: Path) -> None:
-    assert hasattr(SearchOrchestrator, "search"), "Agent search workflow must be present"
+    assert hasattr(SearchExecutor, "search"), "Agent search workflow must be present"
     runner, store = RecordingRunner(), URLStore()
     search = agent_orchestrator(
         tmp_path, [AgentInvocation("agent")], {"agent": runner}, store=store
@@ -43,13 +43,13 @@ async def test_agent_web_search_writes_typed_web_schema(tmp_path: Path) -> None:
     assert store.get(normalize_url("https://example.test/web")) is not None
     explicit = Path(
         await search.search(
-            SearchRequest(question="query", providers={"agent": (SearchEntry(interface="web"),)}),
+            SearchRequest(question="query", providers={"agent": (SearchEntry(),)}),
             request_id="22222222",
         )
     )
     assert explicit.read_bytes() == path.read_bytes()
     assert [call[0] for call in runner.calls] == [None, None]
-    assert runner.calls[0][1][-1]["content"] == "query"
+    assert runner.calls[0][1][-1]["content"] == " query "
 
 
 async def test_agent_web_preserves_order_and_admits_only_complete_parsed_results(
@@ -162,9 +162,7 @@ async def test_agent_and_academic_results_share_aggregation_and_admission(tmp_pa
     assert store.get(normalize_url("https://example.test/open")) is None
     assert first.calls == second.calls == broken.calls == ["papers"]
     again = await search.search(
-        SearchRequest(
-            question="again", providers={"openalex": (SearchEntry(interface="academic"),)}
-        ),
+        SearchRequest(question="again", providers={"openalex": (SearchEntry(),)}),
         request_id="22222222",
     )
     assert json.loads(Path(again).read_text()) == {
@@ -281,13 +279,15 @@ async def test_agent_repeated_calls_share_the_provider_gate(tmp_path: Path, limi
             await release.wait()
             return web_markdown()
 
-    search = agent_orchestrator(tmp_path, [AgentInvocation("a")], {"a": runner})
+    search = agent_orchestrator(
+        tmp_path, [AgentInvocation("a", "first"), AgentInvocation("a", "second")], {"a": runner}
+    )
     request = SearchRequest(
         question="q",
         providers={
             "a": (
-                SearchEntry(model="first", interface="web"),
-                SearchEntry(model="second", interface="web"),
+                SearchEntry(instance="first"),
+                SearchEntry(instance="second"),
             )
         },
     )

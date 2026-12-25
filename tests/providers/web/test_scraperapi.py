@@ -4,20 +4,21 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.common import HttpRequester
-from agent_search_gateway.providers.web.scraperapi import ScraperAPIAdapter
+from agent_search_gateway.providers.native.scraperapi.google_search import ScraperAPIGoogleSearch
+from agent_search_gateway.providers.native.scraperapi.scrape import ScraperAPIScrape
+from agent_search_gateway.providers.native.web_common import HttpRequester
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 
 
-def _adapter(executor: HttpRequester) -> ScraperAPIAdapter:
-    return ScraperAPIAdapter(
+def _adapter(executor: HttpRequester) -> ScraperAPIGoogleSearch:
+    return ScraperAPIGoogleSearch(
         name="scraperapi",
         api_url="https://api.scraperapi.test",
         secret=SecretValue("secret"),
@@ -278,7 +279,9 @@ async def test_scraperapi_diagnostic_selection_failure_keeps_original_business_f
     def broken(error: object) -> dict[str, object]:
         raise ValueError("PRIVATE_DIAGNOSTIC_FAILURE")
 
-    monkeypatch.setattr("agent_search_gateway.providers.web.common.selected_error_fields", broken)
+    monkeypatch.setattr(
+        "agent_search_gateway.providers.native.web_common.selected_error_fields", broken
+    )
     with pytest.raises(ExecutionFailure) as caught:
         await _search_payload({"error": "Vendor failure", "organic_results": []})
 
@@ -296,7 +299,7 @@ async def test_scraperapi_search_uses_synchronous_structured_google_endpoint() -
             }
         ]
     )
-    adapter = ScraperAPIAdapter(
+    adapter = ScraperAPIGoogleSearch(
         name="scraperapi",
         api_url="https://api.scraperapi.test/",
         secret=SecretValue("secret"),
@@ -318,7 +321,7 @@ async def test_scraperapi_search_uses_synchronous_structured_google_endpoint() -
 
 async def test_scraperapi_fetch_uses_synchronous_scrape_endpoint() -> None:
     executor = RecordingHttpExecutor(text_responses=["<html>page</html>"])
-    adapter = ScraperAPIAdapter(
+    adapter = ScraperAPIScrape(
         name="scraperapi",
         api_url="https://api.scraperapi.test/",
         secret=SecretValue("secret"),
@@ -339,7 +342,7 @@ async def test_scraperapi_fetch_uses_synchronous_scrape_endpoint() -> None:
 
 @pytest.mark.parametrize("body", ["", " \n"])
 async def test_scraperapi_fetch_rejects_empty_body(body: str) -> None:
-    adapter = ScraperAPIAdapter(
+    adapter = ScraperAPIScrape(
         name="scraperapi",
         api_url="https://api.scraperapi.test",
         secret=SecretValue("secret"),
@@ -352,7 +355,7 @@ async def test_scraperapi_fetch_rejects_empty_body(body: str) -> None:
 @pytest.mark.parametrize("api_url", ["", "   ", 1])
 def test_scraperapi_requires_non_empty_api_url(api_url: object) -> None:
     with pytest.raises(TypeError):
-        ScraperAPIAdapter(
+        ScraperAPIGoogleSearch(
             name="scraperapi",
             api_url=api_url,  # type: ignore[arg-type]
             secret=SecretValue("secret"),
@@ -376,7 +379,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_text_fetch_diagnostics(
         caplog,
         "scraperapi",
-        lambda executor: ScraperAPIAdapter(
+        lambda executor: ScraperAPIScrape(
             name="scraperapi",
             api_url="https://scraperapi.example.test",
             secret=SecretValue("PRIVATE_AUTH"),

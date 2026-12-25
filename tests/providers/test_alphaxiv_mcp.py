@@ -6,14 +6,19 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+    SelectionBudget,
+    initial_rate_budget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers import _alphaxiv_mcp as mcp
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
+from agent_search_gateway.providers.native.alphaxiv import transport as mcp
 from tests.support.alphaxiv import AlphaXivRecorder, ToolCall, read_call, tool_response
 from tests.support.controlled import ManualClock
 from tests.support.response_decoding import json_decode_calls

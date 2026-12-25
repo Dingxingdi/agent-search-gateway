@@ -8,18 +8,19 @@ import pytest
 from mcp import types
 from mcp.shared.exceptions import MCPError
 
-from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.errors import ErrorCode
-from agent_search_gateway.models import (
-    ErrorResponse,
+from agent_search_gateway.contracts.requests import (
+    FetchInstanceOverride,
+    FetchOverrides,
     Request,
     SearchEntry,
     SearchRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import decode_request_frame, encode_response
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.daemon.protocol import decode_request_frame, encode_response
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.errors import ErrorCode
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _running_daemon
 from tests.mcp._support import (
     ClientMode,
@@ -43,7 +44,7 @@ async def test_stdio_lifecycle(mcp_home: Path, args: tuple[str, ...]) -> None:
                     "search",
                     {
                         "keywords": ["find article"],
-                        "providers": {"keyword": [{"interface": "web"}]},
+                        "providers": {"keyword": [{"instance": "search"}]},
                     },
                 )
                 assert "Keyword abstract" in _text(result)
@@ -64,7 +65,7 @@ async def test_stdio_lifecycle(mcp_home: Path, args: tuple[str, ...]) -> None:
                 "--keywords",
                 "still running",
                 "--providers",
-                '{"keyword":[{"interface":"web"}]}',
+                '{"keyword":[{"instance":"search"}]}',
             ],
         )
         assert code == 0 and errors == ""
@@ -84,29 +85,30 @@ def _text(result: types.CallToolResult, *, error: bool = False) -> str:
 
 _DESCRIPTIONS = {
     "search": (
-        "Find web sources and academic papers for one information need. Supply keywords, a "
-        "question, or both. For broad coverage, supply both concise terms and a complete question. "
-        "Omit providers by default. This runs every enabled search interface that can use the "
-        "input. Use status for exact provider names and enabled interfaces. Omitting interface in "
-        "an entry tries all enabled search interfaces for that name, which can increase costs. "
-        "Return JSONL text with web and paper rows, or an empty string for no results. Snippets "
-        "can be incomplete and generated results may be unverified. Keep secrets out of queries "
-        "and options."
+        "Find web sources and academic papers. Supply keywords, a question or both for one "
+        "information need. Use status for exact provider and instance names. Omit providers to "
+        "select each enabled web or academic instance once. Repeated entries run independently. "
+        "Each call or retry may cost extra. Missing required input skips a call. If none can run "
+        "or all fail, the tool returns an error. Success returns JSONL text with web and paper "
+        "rows, or an empty string for no results. Snippets may be incomplete. Verify "
+        "generated results against sources. Keep secrets out of queries and options."
     ),
     "fetch": (
-        "Fetch an HTTP(S) URL directly, including a URL you already know. Omit focus for the "
-        "accepted page text. Supply focus for a model-generated summary about that topic. The "
-        "result is text and may report that the URL is unavailable. The gateway can reuse cached "
-        "content. Use status to find enabled Fetch providers. Native or LLM options are keyed by "
-        "exact provider name and cannot select a provider, change post-processing or bypass the "
-        "cache. Never include secrets."
+        "Fetch an HTTP(S) URL directly. Returns accepted page text or, with focus, a "
+        "model-generated summary. Verify generated content. An unavailable message means "
+        "the page was rejected. A dependency failure returns a tool error. Use status for exact "
+        "provider and instance names with interface fetch. Options cannot select providers, "
+        "change priority or configure post-processing. An earlier candidate may succeed, cached "
+        "URL content may be reused, and requests with the same URL and focus may share in-flight "
+        "work even with different options. Never include secrets."
     ),
     "status": (
-        "Check the local gateway and list enabled provider names and interfaces. Takes no "
-        "arguments. Returns JSON text with running and providers. Use web and academic for Search "
-        "selection. The fetch label indicates Fetch support. The list reflects the configuration "
-        "loaded by the daemon. This read-only check makes no upstream requests and cannot verify "
-        "provider health or remaining quota."
+        "Check the local gateway without arguments. Returns JSON text with running and providers. "
+        "Copy case-sensitive provider names and the keys under instances. Type, interface, "
+        "endpoint and model are display fields only. Use web and academic instances for Search "
+        "and fetch instances for Fetch options. After configuration changes, restart the daemon "
+        "and call status again. This read-only snapshot makes no upstream requests and cannot "
+        "verify provider health or remaining quota."
     ),
 }
 
@@ -132,10 +134,12 @@ def _assert_schemas(tools: list[types.Tool]) -> None:
                     "to receive the accepted content without this summary step."
                 ),
                 "options": (
-                    "Object mapping exact provider names to Fetch option objects. Values apply "
-                    "only if the gateway tries that provider. Use objects directly, without Search "
-                    "entry arrays or an extra_body wrapper. For enabled Decodo Fetch, use "
-                    '{"decodo":{"main_content":true}} to request main content.'
+                    "Map exact provider names to native or LLM overrides. Apply instance defaults, "
+                    "then provider extra_body, then instances.<name>.extra_body. Objects merge "
+                    "recursively. Arrays and scalars replace earlier values. To change only "
+                    "advanced, use "
+                    '{"tavily":{"instances":{"advanced":{"extra_body":{"format":"text"}}}}}. '
+                    "Each target must accept its overrides, even on cache hits."
                 ),
             }
             assert schema["required"] == ["url"] and properties["url"]["type"] == "string"
@@ -156,16 +160,14 @@ def _assert_schemas(tools: list[types.Tool]) -> None:
                     "required input are skipped."
                 ),
                 "providers": (
-                    "Optional object mapping each exact, case-sensitive provider name to a "
-                    "nonempty array of call entries. Each entry can make separate calls. By "
-                    "default only named providers run when this object is supplied. Omit unused "
-                    'fields. If dblp is enabled, {"dblp":[{"interface":"academic"}]} selects its '
-                    "academic interface."
+                    "Map each exact, case-sensitive provider name to a nonempty array. "
+                    'For example, {"tavily":[{"instance":"deep","extra_body":{"max_results":5}}]} '
+                    "selects only deep once. An empty entry {} selects all search instances of "
+                    "that provider. Every target must accept the override before any calls run."
                 ),
                 "include_others": (
-                    "With providers set, pass true to also run eligible providers whose names you "
-                    "omitted. Defaults to false for an explicit selection. This leaves the "
-                    "interfaces selected for named providers unchanged."
+                    "With providers set, true adds all search instances of unlisted providers. "
+                    "It never adds other instances of a named provider. Defaults to false."
                 ),
             }
             assert "anyOf" not in schema
@@ -177,27 +179,23 @@ def _assert_schemas(tools: list[types.Tool]) -> None:
             assert properties["include_others"]["type"] == "boolean"
             providers = properties["providers"]
             assert providers.get("examples") == [
-                {"dblp": [{"interface": "academic", "extra_body": {"h": 5}}]}
+                {"tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}]}
             ]
             assert "propertyNames" not in providers and "enum" not in providers
             ref = providers["additionalProperties"]["items"]["$ref"]
             assert ref.startswith("#/$defs/")
             entry = schema["$defs"][ref.split("/")[-1]]
             assert {k: v.get("description") for k, v in entry["properties"].items()} == {
-                "interface": (
-                    "Select web or academic for this entry. Leave it out to try both where "
-                    "enabled. Check that any overrides apply to every selected interface."
-                ),
-                "model": (
-                    "Model override for this LLM or Agent call. Put it directly in the entry. "
-                    "Native search providers reject model overrides."
+                "instance": (
+                    "Exact web or academic instance name from status. Omit it to select every "
+                    "enabled search instance of this provider."
                 ),
                 "extra_body": (
                     "Provider-specific options for this call, merged over its configured defaults. "
                     "Supported for native and LLM searches. Agent searches reject this field."
                 ),
             }
-            assert entry["properties"]["interface"]["enum"] == ["web", "academic"]
+            assert entry["properties"]["instance"]["type"] == "string"
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
@@ -205,7 +203,7 @@ async def test_transport_recovery_and_handshake(
     frontend: Frontend, mcp_home: Path, mode: ClientMode
 ) -> None:
     paths = RuntimePaths.from_home(mcp_home)
-    arguments = {"keywords": ["find article"], "providers": {"keyword": [{"interface": "web"}]}}
+    arguments = {"keywords": ["find article"], "providers": {"keyword": [{"instance": "search"}]}}
     async with asyncio.timeout(25), frontend(mode) as client:
         if mode == "legacy":
             assert client.protocol_version == "2025-11-25"
@@ -244,11 +242,11 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         "keywords": ["GRPO", "DAPO"],
         "question": "Compare the published evidence on GRPO and DAPO",
         "providers": {
-            "tavily": [{"interface": "web", "extra_body": {"max_results": 8}}],
-            "arxiv": [{"interface": "academic"}],
+            "tavily": [{"instance": "deep", "extra_body": {"max_results": 8}}],
+            "arxiv": [{"instance": "papers"}],
             "main": [
-                {"interface": "web", "model": "small"},
-                {"interface": "web", "model": "large"},
+                {"instance": "small"},
+                {"instance": "large"},
             ],
         },
         "include_others": False,
@@ -261,11 +259,11 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
                 ("GRPO", "DAPO"),
                 "Compare the published evidence on GRPO and DAPO",
                 {
-                    "tavily": (SearchEntry(extra_body={"max_results": 8}, interface="web"),),
-                    "arxiv": (SearchEntry(interface="academic"),),
+                    "tavily": (SearchEntry("deep", {"max_results": 8}),),
+                    "arxiv": (SearchEntry(instance="papers"),),
                     "main": (
-                        SearchEntry("small", interface="web"),
-                        SearchEntry("large", interface="web"),
+                        SearchEntry("small"),
+                        SearchEntry("large"),
                     ),
                 },
                 False,
@@ -274,31 +272,43 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         ),
         (
             "search",
-            {"keywords": [" papers "], "providers": {"core": [{"interface": "academic"}]}},
-            SearchRequest(("papers",), providers={"core": (SearchEntry(interface="academic"),)}),
+            {"keywords": [" papers "], "providers": {"core": [{"instance": "papers"}]}},
+            SearchRequest(("papers",), providers={"core": (SearchEntry(instance="papers"),)}),
             "",
         ),
         (
             "search",
             {
                 "question": " p ",
-                "providers": {"llm": [{"interface": "web", "model": "m", "extra_body": {}}]},
+                "providers": {"llm": [{"instance": "m", "extra_body": {}}]},
             },
-            SearchRequest(
-                question="p", providers={"llm": (SearchEntry("m", {}, interface="web"),)}
-            ),
+            SearchRequest(question=" p ", providers={"llm": (SearchEntry("m", {}),)}),
             ' {"abstract":"雪"}\r\n',
         ),
         (
             "search",
-            {"question": " a ", "providers": {"agent": [{"interface": "web", "model": "m2"}]}},
-            SearchRequest(question="a", providers={"agent": (SearchEntry("m2", interface="web"),)}),
+            {"question": " a ", "providers": {"agent": [{"instance": "m2"}]}},
+            SearchRequest(question=" a ", providers={"agent": (SearchEntry("m2"),)}),
             '{"type":"paper"}\n{"type":"web"}\n',
         ),
         (
             "fetch",
-            {"url": "https://example.org/", "focus": " focus "},
-            URLFetchRequest("https://example.org/", "focus"),
+            {
+                "url": "https://example.org/",
+                "focus": " focus ",
+                "options": {
+                    "tavily": {"instances": {"advanced": {"extra_body": {"format": "text"}}}}
+                },
+            },
+            URLFetchRequest(
+                "https://example.org/",
+                "focus",
+                options={
+                    "tavily": FetchOverrides(
+                        instances={"advanced": FetchInstanceOverride({"format": "text"})}
+                    )
+                },
+            ),
             " full text\r\nsecond line\n",
         ),
         (
@@ -313,7 +323,10 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
         socket_peer(paths.socket_file) as connections,
         frontend("auto") as client,
     ):
-        _assert_schemas((await client.list_tools()).tools)
+        tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
+        assert set(tools) == {"search", "fetch", "status"}
+        assert "instance" in tools["search"]["properties"]["providers"]["examples"][0]["tavily"][0]
+        assert "instances" in tools["fetch"]["properties"]["options"]["examples"][0]["tavily"]
         assert connections.empty()
         # Bypass the SDK's typed CallToolRequestParams to send malformed wire values.
         for value in (None, False, 0, [], "", "private-marker", ["private-marker"]):
@@ -342,14 +355,27 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
             {"question": "q", "options": ["private-marker"]},
             {"question": "q", "include_others": 1},
             {"question": "q", "providers": None},
+            {"question": "q", "providers": {"P": [{"interface": "web"}]}},
+            {"question": "q", "providers": {"P": [{"model": "private-marker"}]}},
             {"question": "q", "providers": {"P": [{"extra_body": None}]}},
         ):
             with pytest.raises(MCPError) as rejected:
                 await client.call_tool("search", invalid)
             assert rejected.value.code == types.INVALID_PARAMS
-            assert rejected.value.message == "Invalid tool arguments."
+            assert rejected.value.message == (
+                "Invalid tool arguments."
+                " Use status to choose an instance. Model and interface are display fields only."
+            )
             assert rejected.value.data is None
             assert connections.empty()
+        bad_url = await client.call_tool("fetch", {"url": "https://example.test:private-marker/"})
+        assert _text(bad_url, error=True) == "invalid_url: URL must be a valid HTTP or HTTPS URL"
+        with pytest.raises(MCPError) as rejected:
+            await client.call_tool(
+                "fetch", {"url": "https://example.org/", "options": {"P": {"raw": True}}}
+            )
+        assert rejected.value.code == types.INVALID_PARAMS
+        assert connections.empty()
         for name, arguments, expected, text in cases:
             async with asyncio.TaskGroup() as tasks:
                 call = tasks.create_task(client.call_tool(name, arguments))
@@ -371,7 +397,8 @@ async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) 
             (SuccessResponse(str(result)), "Search result unavailable or invalid"),
             (
                 ErrorResponse(ErrorCode.BAD_REQUEST, "private-marker"),
-                "bad_request: Invalid request. Check the supplied selectors and options.",
+                "bad_request: Invalid request. Check the supplied selectors and options."
+                " Use status to choose an instance. Model and interface are display fields only.",
             ),
         ):
             async with asyncio.TaskGroup() as tasks:

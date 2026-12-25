@@ -16,28 +16,26 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.academic.arxiv import ArxivProvider
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.web.firecrawl import FirecrawlAdapter
-from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
+from agent_search_gateway.providers.native.firecrawl.scrape import FirecrawlScrape
+from agent_search_gateway.providers.native.firecrawl.search import FirecrawlSearch
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
+from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.runtime.conftest import only_member
-from tests.runtime.test_runtime_assembly import _config, _environment
+from tests.support.instance_config import runtime_config, runtime_environment
 
 
 def _proxy_config(*direct: str, disabled_direct: bool = False) -> ResolvedConfig:
-    raw = _config()
+    raw = runtime_config()
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers["brave"]["use_proxy"] = "brave" not in direct
@@ -48,12 +46,13 @@ def _proxy_config(*direct: str, disabled_direct: bool = False) -> ResolvedConfig
         "type": "llm",
         "protocol": "openai",
         "api_endpoint": "chat_completions",
+        "instances": [{"enabled": False}],
         "use_proxy": not disabled_direct,
     }
     providers.update(
         {
             "arxiv": {
-                "academic": {"enabled": "arxiv" in direct},
+                "query": [{"enabled": "arxiv" in direct}],
                 "credentials": [{}],
                 "use_proxy": "arxiv" not in direct and not disabled_direct,
             }
@@ -62,7 +61,7 @@ def _proxy_config(*direct: str, disabled_direct: bool = False) -> ResolvedConfig
     providers.update(
         {
             "unpaywall": {
-                "resolve": {"enabled": "unpaywall" in direct},
+                "doi": [{"enabled": "unpaywall" in direct}],
                 "use_proxy": "unpaywall" not in direct and not disabled_direct,
                 "credentials": [{"contact_email_env": "TEST_CONTACT"}],
             }
@@ -70,10 +69,8 @@ def _proxy_config(*direct: str, disabled_direct: bool = False) -> ResolvedConfig
     )
     return resolve_config(
         raw,
-        build_default_registry(),
-        {**_environment(), "TEST_CONTACT": "test@example.org"},
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
+        builtin_definitions(),
+        {**runtime_environment(), "TEST_CONTACT": "test@example.org"},
     )
 
 
@@ -266,36 +263,37 @@ async def test_proxy_factory_receives_only_limits_without_prepared_ssl_context(
 
 def _mixed_config() -> ResolvedConfig:
 
-    raw = _config(
+    raw = runtime_config(
         {
             "zhihu": {
-                "web": {"enabled": True},
+                "zhihu_search": [{"enabled": True}],
+                "global_search": [{"enabled": True}],
                 "credentials": [{"api_key_env": "ENV_A"}],
                 "use_proxy": False,
             },
             "firecrawl": {
-                "web": {"enabled": True},
-                "fetch": {"enabled": True},
+                "search": [{"enabled": True}],
+                "scrape": [{"enabled": True}],
                 "credentials": [
                     {"api_key_env": "ENV_B", "api_url": "https://firecrawl.example.test"}
                 ],
                 "use_proxy": True,
             },
-            "brave": {"web": {"enabled": False}, "use_proxy": False},
+            "brave": {"web_search": [{"enabled": False}], "use_proxy": False},
         }
     )
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers.update(
         {
-            "arxiv": {"academic": {"enabled": True}, "use_proxy": True, "credentials": [{}]},
-            "openalex": {"academic": {"enabled": False}, "use_proxy": False},
+            "arxiv": {"query": [{"enabled": True}], "use_proxy": True, "credentials": [{}]},
+            "openalex": {"works": [{"enabled": False}], "use_proxy": False},
         }
     )
     providers.update(
         {
             "unpaywall": {
-                "resolve": {"enabled": True},
+                "doi": [{"enabled": True}],
                 "credentials": [{"contact_email_env": "TEST_CONTACT"}],
                 "use_proxy": False,
             },
@@ -307,26 +305,35 @@ def _mixed_config() -> ResolvedConfig:
         "type": "llm",
         "protocol": "openai",
         "api_endpoint": "chat_completions",
+        "instances": [{"enabled": False}],
         "use_proxy": False,
     }
     raw["retry"] = {"max_attempts": 2, "base_delay_seconds": 0.001, "max_delay_seconds": 0.001}
     return resolve_config(
         raw,
-        build_default_registry(),
-        {**_environment(), "TEST_CONTACT": "test@example.org"},
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
+        builtin_definitions(),
+        {**runtime_environment(), "TEST_CONTACT": "test@example.org"},
     )
 
 
 def _mixed_executors(runtime: Runtime) -> dict[str, HttpExecutor]:
-    zhihu, firecrawl = runtime.web_search_providers
-    (arxiv,) = runtime.academic_search_providers
-    zhihu, firecrawl = only_member(zhihu).adapter.web, only_member(firecrawl).adapter.web
-    arxiv = only_member(arxiv).adapter.academic
-    resolver = only_member(runtime.oa_resolver).adapter.resolve
-    assert isinstance(zhihu, ZhihuAdapter)
-    assert isinstance(firecrawl, FirecrawlAdapter)
+    view = runtime.bindings.search_view
+    zhihu = only_member(view[InstanceKey("zhihu", "zhihu_search")].target).adapter.require_web(
+        ("zhihu_search", "web")
+    )
+    global_search = only_member(
+        view[InstanceKey("zhihu", "global_search")].target
+    ).adapter.require_web(("global_search", "web"))
+    firecrawl = only_member(view[InstanceKey("firecrawl", "search")].target).adapter.require_web(
+        ("search", "web")
+    )
+    arxiv = only_member(view[InstanceKey("arxiv", "query")].target).adapter.require_academic(
+        ("query", "academic")
+    )
+    resolver = only_member(runtime.bindings.resolver).adapter.require_resolver(("doi", "resolve"))
+    assert isinstance(zhihu, ZhihuSearch)
+    assert global_search._http is zhihu._http
+    assert isinstance(firecrawl, FirecrawlSearch)
     assert isinstance(arxiv, ArxivProvider)
     assert isinstance(resolver, UnpaywallResolver)
     executors = {
@@ -335,8 +342,11 @@ def _mixed_executors(runtime: Runtime) -> dict[str, HttpExecutor]:
         "academic:arxiv": cast(HttpExecutor, arxiv._executor),
         "oa:unpaywall": cast(HttpExecutor, resolver._executor),
     }
-    for name, client in runtime.llm_clients.items():
-        client = only_member(client).adapter
+    for key, bound in runtime.bindings.directory.items():
+        if bound.resolved.kind != "llm":
+            continue
+        name = key.provider
+        client = only_member(bound.target).adapter
         assert isinstance(client, OpenAIChatCompletionsClient)
         executors[f"llm:{name}"] = client._executor
     return executors
@@ -411,12 +421,13 @@ async def test_families_mixed_modes_bind_each_client_to_its_provider(tmp_path: P
             assert client.request_count == 1
         assert isinstance(contexts[0], ssl.SSLContext)
         assert all(context is contexts[0] for context in contexts)
-        assert len(runtime.web_fetch_providers) == 1
-        assert cast(object, runtime.web_fetch_providers[0]) is runtime.web_search_providers[1]
-        assert (
-            executors["web:firecrawl"]
-            is only_member(runtime.web_fetch_providers[0]).adapter.web._http
-        )
+        assert tuple(runtime.bindings.fetch_view) == (InstanceKey("firecrawl", "scrape"),)
+        fetch = runtime.bindings.fetch_view[InstanceKey("firecrawl", "scrape")].target
+        search = runtime.bindings.search_view[InstanceKey("firecrawl", "search")].target
+        assert only_member(fetch) is only_member(search)
+        scrape = only_member(fetch).adapter.require_web(("scrape", "fetch"))
+        assert isinstance(scrape, FirecrawlScrape)
+        assert executors["web:firecrawl"] is scrape._http
     finally:
         await runtime.aclose()
 
@@ -731,19 +742,20 @@ async def test_provider_http_routing_uses_environment_or_direct_connection(
             if no_proxy:
                 environment.setenv("NO_PROXY", "127.0.0.1")
 
-            raw = _config(
+            raw = runtime_config(
                 {
                     "brave": {
-                        "web": {"enabled": True},
+                        "web_search": [{"enabled": True}],
                         "credentials": [{"api_key_env": "ENV_B", "api_url": target_url}],
                         "use_proxy": use_proxy,
                     }
                 }
             )
-            config = resolve_config(raw, build_default_registry(), _environment())
+            config = resolve_config(raw, builtin_definitions(), runtime_environment())
             runtime = await Runtime.build(config, RuntimePaths.from_home(tmp_path))
             try:
-                executor = only_member(runtime.web_search_providers[0]).adapter.web._http
+                brave = runtime.bindings.search_view[InstanceKey("brave", "web_search")].target
+                executor = only_member(brave).adapter.require_web(("web_search", "web"))._http
                 url = f"{target_url}/routing?source=provider"
                 async with asyncio.timeout(3):
                     response = await executor._client.get(url)
@@ -758,3 +770,39 @@ async def test_provider_http_routing_uses_environment_or_direct_connection(
             finally:
                 await asyncio.wait_for(runtime.aclose(), timeout=3)
     assert all(os.environ.get(name) == value for name, value in original_environment.items())
+
+
+@pytest.mark.parametrize("setting", [{"use_proxy": 1}, {"credential_strategy": "bad"}])
+def test_instance_connection_settings_checked_even_if_disabled(setting: dict[str, object]) -> None:
+    from tests.support.instance_config import connect
+
+    with pytest.raises(ConfigFailure) as failure:
+        connect({"providers": {"tavily": setting}}, {})
+    assert f"providers.tavily.{next(iter(setting))}" in failure.value.message
+
+
+def test_instance_proxy_and_zone_overrides_are_shared_in_member_order() -> None:
+    from tests.support.instance_config import connect
+
+    first = {"api_url": "https://first.test", "api_key_env": "A", "fetch_zone": "custom"}
+    second = {"api_url": "https://second.test", "api_key_env": "B", "search_zone": "second"}
+    table = {
+        "use_proxy": False,
+        "credential_strategy": "fill_first",
+        "search_zone": "search",
+        "fetch_zone": "fetch",
+        "request": [
+            {"name": "query", "enabled": True},
+            {"name": "body", "interface": "fetch", "enabled": True},
+        ],
+        "credentials": [first, second],
+    }
+    data = {"providers": {"brightdata": table}}
+    (provider,) = connect(data, {"A": "synthetic", "B": "other"})
+    first.clear()
+    second.clear()
+    assert not provider.use_proxy and provider.credential_strategy == "fill_first"
+    assert [dict(c.options) for c in provider.credentials] == [
+        {"api_url": "https://first.test", "search_zone": "search", "fetch_zone": "custom"},
+        {"api_url": "https://second.test", "search_zone": "second", "fetch_zone": "fetch"},
+    ]

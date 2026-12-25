@@ -8,24 +8,33 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from logging.handlers import BufferingHandler
+from pathlib import Path
 
 import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.llm.prompts import focus_summary_messages
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import ChatMessage, PreparedLLMClient
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
-from agent_search_gateway.providers.pooled import PooledLLMClient
-from agent_search_gateway.rate_limit import RateGate
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.search.plan import LLMCall, prepare_plan
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.logging import structured_test_logger
+from tests.support.native_config import resolve_with_postprocessor
 from tests.support.response_decoding import wire_decode_counts
 
 _AUTH_HEADERS = {"authorization", "x-api-key", "x-goog-api-key"}
@@ -33,6 +42,42 @@ _AUTH_HEADERS = {"authorization", "x-api-key", "x-goog-api-key"}
 
 async def _unexpected_rate_wait(delay: float) -> None:
     pytest.fail(f"Unexpected rate-gate wait of {delay} seconds")
+
+
+@asynccontextmanager
+async def native_web_call(
+    tmp_path: Path,
+    protocol: str,
+    endpoint: str,
+    options: Mapping[str, object],
+    respond: Callable[[httpx.Request], httpx.Response],
+) -> AsyncIterator[LLMCall]:
+    """Resolve and plan one named web instance with a recording transport."""
+    provider = {
+        "type": "llm",
+        "protocol": protocol,
+        "api_endpoint": endpoint,
+        "instances": [
+            {"name": "lookup", "enabled": True, "model": "m", "extra_body": dict(options)}
+        ],
+        "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
+    }
+    config = resolve_with_postprocessor(
+        {"providers": {"proxy": provider}, "retry": {"max_attempts": 1}},
+        {"TEST_TOKEN": "fixture"},
+    )
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        request = SearchRequest(question="u", providers={"proxy": (SearchEntry("lookup"),)})
+        (call,) = prepare_plan(request, runtime.bindings.search_view).require_calls()
+        assert isinstance(call, LLMCall)
+        yield call
+    finally:
+        await runtime.aclose()
 
 
 class NativeContract:

@@ -7,12 +7,12 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
+from agent_search_gateway.contracts.options import prepare_options
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.provider_options import prepare_options
-from agent_search_gateway.providers.academic import dblp
-from agent_search_gateway.providers.academic.dblp import DblpProvider
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.dblp import search_publ as dblp
+from agent_search_gateway.providers.native.dblp.search_publ import DblpProvider
 from agent_search_gateway.providers.response import ResponseContext
 from tests.support.academic_diagnostics import (
     academic_response,

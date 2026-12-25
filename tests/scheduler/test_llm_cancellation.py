@@ -8,31 +8,37 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, CapacityLease
-from agent_search_gateway.config import ResolvedRatePolicy
-from agent_search_gateway.credential_pool import (
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.credentials.pool import (
     CredentialMember,
     CredentialPool,
     CredentialReservation,
 )
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    SelectionBudget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.fetch.processing import ProcessingScheduler
 from agent_search_gateway.input_limits import PreparedInput
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import ChatMessage, PreparedLLMClient
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.pooled import PooledLLMClient
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from tests.scheduler.test_llm import client, execute_text, pool, stage_result
 from tests.scheduler.test_llm_wait import Candidate, running, scheduler, until
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger
 
 
-def primary_and_backup(clock: ManualClock) -> tuple[Candidate, Candidate, FetchLLMScheduler]:
+def primary_and_backup(
+    clock: ManualClock,
+) -> tuple[Candidate, Candidate, ProcessingScheduler[InstanceKey]]:
     a, b = Candidate("A", clock), Candidate("B", clock)
-    return a, b, scheduler(clock, stage=(a,), public=(b,))
+    return a, b, scheduler(clock, stage=(a,), public=(a, b))
 
 
 def cancel_stage() -> None:
@@ -124,10 +130,10 @@ async def test_cancelled_candidate_failure_prevents_next_selection(
     calls: list[LLMInvocation] = []
     a, b = client("A", calls), client("B", calls)
     logger, stream = structured_test_logger("tests.llm.pending-failure-cancel")
-    router = FetchLLMScheduler(
-        {"A": a, "B": b},
-        stage_pools={"judge": pool("A")},
-        public_pool=pool("B"),
+    clients = {"A": a, "B": b}
+    router = ProcessingScheduler(
+        stage_pools={"judge": pool(clients, "A")},
+        public_pool=pool(clients, "B"),
         request_timeout_seconds=1,
         logger=logger,
     )
@@ -205,6 +211,8 @@ async def test_failed_cleanup_stops_fallback_and_preserves_primary(
     assert getattr(records[0], "gateway_fields", None) == {
         "stage": "judge",
         "provider": "A",
+        "instance": "processor",
+        "interface": "processing",
         "model": "model",
         "reason": "reservation_release",
     }
@@ -233,7 +241,7 @@ async def test_cleanup_diagnostic_logger_failure_preserves_primary(
     with monkeypatch.context() as patch:
         patch.setattr(a.capacity, "_release", release_then_fail)
         patch.setattr(
-            "agent_search_gateway.scheduler.llm.log_event",
+            "agent_search_gateway.fetch.processing.log_event",
             Mock(side_effect=RuntimeError("logger failed")),
         )
         with pytest.raises(ValueError) as caught:
@@ -363,7 +371,8 @@ async def test_repeated_cancellation_waits_for_first_release(
     prepare = Mock(side_effect=asyncio.CancelledError("preflight"))
     baseline = asyncio.all_tasks()
     with monkeypatch.context() as patch:
-        patch.setattr(a.capacity, "_release", hold_release)
+        release_once = AsyncMock(side_effect=hold_release)
+        patch.setattr(a.capacity, "_release", release_once)
         patch.setattr(a.client, "prepare_request", prepare)
         async with running(router) as task:
             try:
@@ -377,6 +386,7 @@ async def test_repeated_cancellation_waits_for_first_release(
                 finish.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
+    release_once.assert_awaited_once_with()
     assert asyncio.all_tasks() == baseline and a.capacity.in_use == 0
     a.adapter.complete_text_prepared.assert_not_awaited()
     b.adapter.complete_text_prepared.assert_not_awaited()
@@ -431,7 +441,7 @@ async def test_logger_failure_after_selection_releases_first_and_stops_fallback(
     a, b, router = primary_and_backup(clock)
     failure = RuntimeError("logger failed")
     with monkeypatch.context() as patch:
-        patch.setattr("agent_search_gateway.credential_pool.log_event", Mock(side_effect=failure))
+        patch.setattr("agent_search_gateway.credentials.pool.log_event", Mock(side_effect=failure))
         with pytest.raises(RuntimeError) as caught:
             await stage_result(router, "judge")
 
@@ -520,10 +530,9 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
                 strategy="fill_first",
             )
             clients[alias] = PooledLLMClient(credentials, adapters[0].prepare_request)
-        router = FetchLLMScheduler(
-            clients,
-            stage_pools={"judge": pool("A")},
-            public_pool=pool("B"),
+        router = ProcessingScheduler(
+            stage_pools={"judge": pool(clients, "A")},
+            public_pool=pool(clients, "B"),
             request_timeout_seconds=5,
         )
         if boundary == "credential_fallback":

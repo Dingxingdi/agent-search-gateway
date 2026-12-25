@@ -13,19 +13,16 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
+from agent_search_gateway.daemon.protocol import encode_request
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.fetch import workflow as fetch
 from agent_search_gateway.llm.stages import cheap_check
-from agent_search_gateway.models import SearchEntry, SearchRequest, URLStatus
-from agent_search_gateway.orchestrators import fetch
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import encode_request
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import (
     _filtering_cli,
@@ -46,6 +43,67 @@ _ATOM = Path(__file__).parents[1] / "fixtures/providers/academic/arxiv/search.xm
 @pytest.fixture
 def paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
+
+
+_OPERATIONS: dict[str, dict[str, str]] = {
+    "parallel": {"web": "search", "fetch": "extract"},
+    "tavily": {"web": "search", "fetch": "extract"},
+    "firecrawl": {"web": "search", "fetch": "scrape"},
+    "exa": {"web": "search", "fetch": "contents"},
+    "linkup": {"web": "search", "fetch": "fetch"},
+    "brightdata": {"web": "request", "fetch": "request"},
+    "zenrows": {"web": "scrape", "fetch": "scrape"},
+    "decodo": {"web": "search", "fetch": "scrape"},
+    "apify": {"web": "web_search", "fetch": "web_fetch"},
+    "deepseek": {"web": "search", "fetch": "fetch"},
+    "jina": {"fetch": "reader"},
+    "brave": {"web": "web_search"},
+    "langsearch": {"web": "web_search"},
+    "nimble": {"web": "search", "fetch": "extract"},
+    "context_dev": {"web": "web_search", "fetch": "web_scrape"},
+    "valyu": {"web": "search", "academic": "search", "fetch": "contents"},
+    "core": {"academic": "search_works"},
+    "crossref": {"academic": "works"},
+    "arxiv": {"academic": "query"},
+    "openalex": {"academic": "works"},
+    "tinyfish": {"web": "search", "fetch": "fetch"},
+    "youcom": {"web": "search", "fetch": "contents"},
+    "scraperapi": {"web": "google_search", "fetch": "scrape"},
+    "scrape_do": {"web": "google_search", "fetch": "scrape"},
+    "scrapingant": {"fetch": "markdown"},
+    "baiduqianfan": {"web": "web_search"},
+}
+
+STAGES = ("judge", "content_clean", "safety", "focus_summary")
+
+
+def processing_instances() -> list[dict[str, object]]:
+    return [
+        {"name": stage, "interface": "processing", "model": stage, "enabled": True}
+        for stage in STAGES
+    ]
+
+
+def native_case(
+    name: str, settings: Mapping[str, object], *, enable_pair: bool = False
+) -> dict[str, object]:
+    """Build explicit endpoint rows for the independent Search/Fetch fixture matrix."""
+    table = dict(settings)
+    endpoints: dict[str, list[dict[str, object]]] = {}
+    for interface, endpoint in _OPERATIONS[name].items():
+        if isinstance(table.get(endpoint), list):
+            continue
+        row = table.pop(interface, None)
+        if row is None and (not enable_pair or interface == "academic"):
+            continue
+        assert row is None or isinstance(row, dict)
+        endpoints.setdefault(endpoint, []).append(
+            {"name": interface, "interface": interface, "enabled": True, **(row or {})}
+        )
+    for unsupported in ("web", "fetch", "academic"):
+        if isinstance(table.get(unsupported), dict):
+            assert table.pop(unsupported) == {"enabled": False}
+    return {**table, **endpoints}
 
 
 @asynccontextmanager
@@ -72,35 +130,45 @@ async def _gateway(
         },
     )
     assert isinstance(additional, dict)
+    if "fetch_llm" not in (overrides or {}):
+        chat = dict(additional["chat"])
+        chat["instances"] = [*chat.get("instances", []), *processing_instances()]
+        additional = {**additional, "chat": chat}
     raw: dict[str, object] = {
         "providers": {
             **{
-                name: {
-                    "web": {"enabled": True},
-                    "fetch": {"enabled": True},
-                    "credentials": [{"api_url": f"https://{name}.test", "api_key_env": "TEST_KEY"}],
-                    **(web_options or {}).get(name, {}),
-                }
+                name: native_case(
+                    name,
+                    {
+                        "credentials": [
+                            {"api_url": f"https://{name}.test", "api_key_env": "TEST_KEY"}
+                        ],
+                        **(web_options or {}).get(name, {}),
+                    },
+                    enable_pair=True,
+                )
                 for name in web
             },
-            **(academic or {}),
+            **{
+                name: native_case(name, options)
+                for name, options in (academic or {}).items()
+                if isinstance(options, dict)
+            },
             **additional,
         },
         "fetch_llm": {
-            stage: {"providers": [{"provider": "chat", "model": stage}]}
+            stage: {"providers": [{"provider": "chat", "instance": stage}]}
             for stage in ("judge", "content_clean", "safety", "focus_summary")
         },
         "retry": {"max_attempts": 1},
     }
     if fetch_order is not None:
-        raw["fetch"] = {"order": fetch_order}
+        raw["fetch"] = {"order": [{"provider": name} for name in fetch_order]}
     raw.update({name: value for name, value in (overrides or {}).items() if name != "providers"})
     config = resolve_config(
         raw,
-        build_default_registry(),
+        builtin_definitions(),
         {"TEST_KEY": "x", "POSTPROCESSOR": "offline-llm", **(environ or {})},
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
     )
 
     class ObservedClient(httpx.AsyncClient):
@@ -177,7 +245,7 @@ async def _keyword(paths: RuntimePaths, provider: str) -> None:
                 "--keywords",
                 "article",
                 "--providers",
-                json.dumps({provider: [{"interface": "web"}]}),
+                json.dumps({provider: [{"instance": "web"}]}),
             ],
         )
     )
@@ -232,7 +300,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
     query = ["search", "--keywords", "retrieval"]
     async with _gateway(paths, upstream, web=("parallel",), web_options={"parallel": defaults}):
         for raw, message in (
-            ('{"Parallel":[{"interface":"web"}]}', "Search selector has no enabled match"),
+            ('{"Parallel":[{"instance":"web"}]}', "Search selector has no enabled match"),
             (
                 '{"parallel":[{"extra_body":{"search_queries":["private-marker"]}}]}',
                 "Invalid provider options",
@@ -241,7 +309,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
             assert await _filtering_cli(paths, [*query, "--providers", raw]) == (
                 1,
                 "",
-                message + "\n",
+                message + " Use 'asg status' to check instance names.\n",
             )
         assert calls == []
 
@@ -271,7 +339,7 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
             },
         }
 
-        selected = [*query, "--providers", '{"parallel":[{"interface":"web"}]}']
+        selected = [*query, "--providers", '{"parallel":[{"instance":"web"}]}']
         _successful_path(await _filtering_cli(paths, selected))
         assert len(calls) == 2
         assert json.loads(calls[1].content) == {
@@ -286,7 +354,10 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
             },
         }
 
-        fetch_options = '{"parallel":{"advanced_settings":{"fetch_policy":{"timeout_seconds":6}}}}'
+        fetch_options = (
+            '{"parallel":{"extra_body":{"advanced_settings":'
+            '{"fetch_policy":{"timeout_seconds":6}}}}}'
+        )
         argv = ["fetch", fresh, "--options", fetch_options]
         assert await _filtering_cli(paths, argv) == (0, "Article\n", "")
         assert json.loads(calls[2].content) == {
@@ -545,7 +616,7 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
                     "--keywords",
                     query,
                     "--providers",
-                    '{"arxiv":[{"interface":"academic"}]}',
+                    '{"arxiv":[{"instance":"academic"}]}',
                 ],
             )
         )
@@ -593,7 +664,7 @@ async def test_unrepresentable_arxiv_query_preserves_other_provider_results(
         calls, {_CROSSREF: httpx.Response(200, json={"message": {"items": [item]}})}
     )
     query = 'a"b'
-    caplog.set_level("DEBUG", logger="agent_search_gateway.orchestrators.search")
+    caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     async with _gateway(paths, upstream, academic=_academic({})):
         output = _successful_path(await _filtering_cli(paths, ["search", "--keywords", query]))
     [failure] = [
@@ -642,7 +713,7 @@ async def test_client_disconnect_does_not_cancel_running_workflow(
                 encode_request(
                     SearchRequest(
                         keywords=("article",),
-                        providers={"firecrawl": (SearchEntry(interface="web"),)},
+                        providers={"firecrawl": (SearchEntry(instance="web"),)},
                     )
                 )
             )

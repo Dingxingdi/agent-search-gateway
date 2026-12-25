@@ -6,7 +6,7 @@ import pytest
 
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.crossref import CrossrefProvider
+from agent_search_gateway.providers.native.crossref.works import CrossrefProvider
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_json_candidates,

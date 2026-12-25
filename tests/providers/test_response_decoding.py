@@ -7,13 +7,13 @@ import logging
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
+from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
 from tests.support.http import provider_response
 from tests.support.response_decoding import wire_decode_counts
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
@@ -27,7 +27,7 @@ async def test_standard_json_diagnostics_and_result_share_one_decode(
     response = httpx.Response(200, json={"results": [{"url": url, "content": "Summary"}]})
     transport = httpx.MockTransport(lambda request: response)
     async with httpx.AsyncClient(transport=transport) as client:
-        adapter = TavilyAdapter(
+        adapter = TavilySearch(
             name="tavily",
             api_url="https://api.example.org",
             secret=SecretValue("PRIVATE_AUTH"),

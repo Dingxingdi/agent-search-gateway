@@ -9,22 +9,23 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     HttpStatusFailure,
     ProviderResponseFailure,
 )
-from agent_search_gateway.providers.web import youcom
-from agent_search_gateway.providers.web._youcom_mcp import decode_tool_response
-from agent_search_gateway.providers.web.youcom import YouComAdapter
+from agent_search_gateway.providers.native.youcom import common as youcom
+from agent_search_gateway.providers.native.youcom.contents import YouComContents
+from agent_search_gateway.providers.native.youcom.mcp import decode_tool_response
+from agent_search_gateway.providers.native.youcom.search import YouComSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.response_decoding import json_decode_calls
-from tests.support.web_diagnostics import assert_safe_response_diagnostic
+from tests.support.web_diagnostics import WebEndpoints, assert_safe_response_diagnostic
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "youcom"
 
@@ -39,7 +40,7 @@ def _fixture(name: str) -> object:
 )
 def test_youcom_accepts_exact_keyless_mcp_endpoint(api_url: str) -> None:
     http = RecordingJsonExecutor([])
-    adapter = YouComAdapter(name="youcom", api_url=api_url, http_executor=http)
+    adapter = YouComSearch(name="youcom", api_url=api_url, http_executor=http)
     assert adapter.name == "youcom"
     assert http.requests == []
 
@@ -48,7 +49,7 @@ def test_youcom_accepts_exact_keyless_mcp_endpoint(api_url: str) -> None:
 def test_youcom_rejects_invalid_api_url(api_url: str) -> None:
     http = RecordingJsonExecutor([])
     with pytest.raises(ConfigFailure) as caught:
-        YouComAdapter(
+        YouComSearch(
             name="youcom", api_url=api_url, secret=SecretValue("PRIVATE_KEY"), http_executor=http
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
@@ -68,7 +69,7 @@ def test_youcom_rejects_conflicting_protocol_credentials(
 ) -> None:
     http = RecordingJsonExecutor([])
     with pytest.raises(ConfigFailure) as caught:
-        YouComAdapter(name="youcom", api_url=api_url, secret=secret, http_executor=http)
+        YouComSearch(name="youcom", api_url=api_url, secret=secret, http_executor=http)
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert "PRIVATE_" not in str(caught.value)
     assert http.requests == []
@@ -105,7 +106,7 @@ def test_youcom_rejects_unsupported_official_mcp_urls(
 ) -> None:
     http = RecordingJsonExecutor([])
     with pytest.raises(ConfigFailure) as caught:
-        YouComAdapter(name="youcom", api_url=api_url, secret=secret, http_executor=http)
+        YouComSearch(name="youcom", api_url=api_url, secret=secret, http_executor=http)
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert "PRIVATE_" not in str(caught.value)
     assert http.requests == []
@@ -119,15 +120,13 @@ def test_youcom_rejects_idna_dot_in_official_mcp_host(separator: str, trailing: 
     assert httpx.URL(api_url).raw_host == (b"api.you.com." if trailing else b"api.you.com")
     http = RecordingJsonExecutor([])
     with pytest.raises(ConfigFailure, match="Unsupported You.com MCP endpoint"):
-        YouComAdapter(
-            name="youcom", api_url=api_url, secret=SecretValue("test"), http_executor=http
-        )
+        YouComSearch(name="youcom", api_url=api_url, secret=SecretValue("test"), http_executor=http)
     assert http.requests == []
 
 
 async def test_search_joins_top_level_result_snippets() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComSearch(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     assert await adapter.search("合成查询") == [
         KeywordSearchHit("https://EXAMPLE.com/one#section", "First page", "first\n\nsecond"),
         KeywordSearchHit("https://example.com/two", "Second page", "third"),
@@ -137,7 +136,7 @@ async def test_search_joins_top_level_result_snippets() -> None:
 async def test_search_omits_optional_extraction() -> None:
     adapter_key = "synthetic-key"
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComSearch(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     await adapter.search("合成查询")
     assert len(http.requests) == 1
     request = http.requests[0]
@@ -169,14 +168,14 @@ async def test_search_accepts_optional_snippets(extra: dict[str, object]) -> Non
             }
         ]
     )
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComSearch(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     assert await adapter.search("合成查询") == [KeywordSearchHit("https://example.com/optional")]
 
 
 async def test_search_rejects_only_invalid_records(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     http = RecordingJsonExecutor([_fixture("search_partial.json")])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComSearch(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     assert await adapter.search("合成查询") == [
         KeywordSearchHit("https://example.com/good", "Good", "kept")
     ]
@@ -211,7 +210,7 @@ async def test_search_rejects_defensive_200_error(caplog: pytest.LogCaptureFixtu
         return httpx.Response(200, json=_fixture("search_error.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = YouComAdapter(
+        adapter = YouComSearch(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
@@ -260,7 +259,7 @@ async def test_search_errors_are_terminal_and_safe(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = YouComAdapter(
+        adapter = YouComSearch(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
@@ -286,7 +285,7 @@ async def test_search_errors_are_terminal_and_safe(
 )
 async def test_search_parser_rejects_explicit_error_with_results(error: object) -> None:
     http = RecordingJsonExecutor([{"error": error, "results": {"web": []}}])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComSearch(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.search("PRIVATE_QUERY")
     assert caught.value.diagnostics["semantic_result"] == "error"
@@ -303,7 +302,7 @@ async def test_search_parser_rejects_explicit_error_with_results(error: object) 
 )
 async def test_search_uses_custom_root(root: str) -> None:
     http = RecordingJsonExecutor([_fixture("search_empty.json")])
-    adapter = YouComAdapter(
+    adapter = YouComSearch(
         name="custom",
         api_url=root,
         secret=SecretValue("synthetic-key"),
@@ -329,7 +328,7 @@ async def test_search_uses_custom_root(root: str) -> None:
 )
 async def test_search_rejects_invalid_envelopes(payload: object) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComSearch(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure):
         await adapter.search("合成查询")
 
@@ -353,7 +352,7 @@ async def test_search_does_not_misclassify_normal_metadata(
             lambda request: httpx.Response(200, json={"results": {"web": []}, **metadata})
         )
     ) as client:
-        adapter = YouComAdapter(
+        adapter = YouComSearch(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
@@ -388,7 +387,7 @@ async def test_search_classifies_response_diagnostics(
             )
         )
     ) as client:
-        adapter = YouComAdapter(
+        adapter = YouComSearch(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
@@ -412,7 +411,7 @@ async def test_search_leaves_non_200_status_to_executor() -> None:
         return httpx.Response(401, json={"error": "unauthorized"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = YouComAdapter(
+        adapter = YouComSearch(
             name="youcom",
             secret=SecretValue("synthetic-key"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
@@ -426,7 +425,7 @@ async def test_search_leaves_non_200_status_to_executor() -> None:
 async def test_fetch_selects_matching_markdown_from_root_array() -> None:
     adapter_key = "synthetic-key"
     http = RecordingJsonExecutor([_fixture("fetch_success.json")])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue(adapter_key), http_executor=http)
+    adapter = YouComContents(name="youcom", secret=SecretValue(adapter_key), http_executor=http)
     target = normalize_url("https://example.com/page")
     markdown = "  # Page\n\nSelected body.\n"
     assert await adapter.fetch(target) == URLFetchCandidate(markdown, markdown)
@@ -452,7 +451,7 @@ async def test_fetch_selects_matching_markdown_from_root_array() -> None:
 )
 async def test_fetch_uses_custom_root_and_normalized_match(root: str) -> None:
     http = RecordingJsonExecutor([[{"url": " https://EXAMPLE.com/page ", "markdown": "body"}]])
-    adapter = YouComAdapter(
+    adapter = YouComContents(
         name="custom", api_url=root, secret=SecretValue("synthetic-key"), http_executor=http
     )
     assert await adapter.fetch(normalize_url("https://example.com/page")) == URLFetchCandidate(
@@ -475,7 +474,7 @@ async def test_fetch_uses_custom_root_and_normalized_match(root: str) -> None:
 )
 async def test_fetch_rejects_unusable_markdown(record: dict[str, object]) -> None:
     http = RecordingJsonExecutor([[{"url": "https://example.com/page", **record}]])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComContents(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure):
         await adapter.fetch(normalize_url("https://example.com/page"))
 
@@ -487,7 +486,7 @@ async def test_fetch_rejects_unusable_markdown(record: dict[str, object]) -> Non
 async def test_fetch_skips_invalid_records_before_valid_match(item: object) -> None:
     target = normalize_url("https://example.com/page")
     http = RecordingJsonExecutor([[item, {"url": str(target), "markdown": "body"}]])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComContents(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     assert await adapter.fetch(target) == URLFetchCandidate("body", "body")
 
 
@@ -512,7 +511,7 @@ async def test_fetch_skips_invalid_records_before_valid_match(item: object) -> N
 )
 async def test_fetch_rejects_payload_without_usable_matching_record(payload: object) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComContents(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure):
         await adapter.fetch(normalize_url("https://example.com/page"))
 
@@ -522,7 +521,7 @@ async def test_fetch_accepts_later_nonempty_matching_record() -> None:
     http = RecordingJsonExecutor(
         [[{"url": str(target), "markdown": "  "}, {"url": str(target), "markdown": "body"}]]
     )
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComContents(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     assert await adapter.fetch(target) == URLFetchCandidate("body", "body")
 
 
@@ -536,7 +535,7 @@ async def test_fetch_reports_array_success_diagnostics(caplog: pytest.LogCapture
             )
         )
     ) as client:
-        adapter = YouComAdapter(
+        adapter = YouComContents(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
@@ -567,7 +566,7 @@ async def test_fetch_classifies_unsuccessful_payload_diagnostics(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = YouComAdapter(
+        adapter = YouComContents(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom"),
@@ -604,7 +603,7 @@ async def test_fetch_rejects_defensive_200_error(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = YouComAdapter(
+        adapter = YouComContents(
             name="youcom",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="youcom"),
@@ -635,7 +634,7 @@ async def test_fetch_rejects_defensive_200_error(
 )
 async def test_fetch_parser_rejects_safe_business_errors(payload: object, code: str) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = YouComAdapter(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
+    adapter = YouComContents(name="youcom", secret=SecretValue("synthetic-key"), http_executor=http)
     with pytest.raises(ExecutionFailure) as caught:
         await adapter.fetch(normalize_url("https://example.com/page?key=PRIVATE_QUERY"))
     assert caught.value.diagnostics["category"] == "provider_response"
@@ -646,13 +645,146 @@ async def test_fetch_parser_rejects_safe_business_errors(payload: object, code: 
     assert "PRIVATE_" not in caught.value.message
 
 
+async def test_one_search_endpoint_supports_rest_and_free_mcp() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider
+    from agent_search_gateway.contracts.inputs import SearchInputs
+    from agent_search_gateway.contracts.instances import InstanceKey
+    from agent_search_gateway.contracts.options import prepare_options
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    key = InstanceKey("youcom", "general")
+    catalog = builtin_definitions()
+    assert key.provider in catalog
+    definition = catalog[key.provider]
+    assert tuple(definition.endpoints) == ("search", "contents")
+    assert definition.authentication == "optional"
+    assert definition.transport_kind is not None
+    binding = definition.endpoints["search"].bindings["web"]
+    assert binding.bind_search is not None and binding.policy is not None
+    rest_url, free_url = "https://ydc-index.io", "https://api.you.com/mcp/free"
+    kinds = (
+        definition.transport_kind({"api_url": rest_url}, True),
+        definition.transport_kind({"api_url": free_url}, False),
+    )
+    assert kinds == ("rest", "free_mcp")
+    options = prepare_options(binding.policy, {}, {"count": 1}, transport_kinds=kinds)
+    bound = binding.bind_search(SearchInputs("terms", "goal"), options, binding.policy)
+    assert bound is not None
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        result = {"results": {"web": [{"url": "https://example.test/page", "title": "Page"}]}}
+        if request.url.path == "/mcp/free":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": json.loads(request.content)["id"],
+                    "result": {"structuredContent": result, "content": []},
+                },
+            )
+        return httpx.Response(200, json=result)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=key.provider)
+        for url, secret in ((rest_url, SecretValue("synthetic")), (free_url, None)):
+            member = binding.factory(
+                name=key.provider, api_url=url, secret=secret, http_executor=executor
+            )
+            assert isinstance(member, KeywordSearchProvider)
+            assert member.name == key.provider
+            assert await member.search(bound.query, effective_options=bound.options) == [
+                KeywordSearchHit("https://example.test/page", "Page", "")
+            ]
+
+    rest, free = calls
+    assert rest.method == free.method == "POST"
+    assert str(rest.url) == rest_url + "/v1/search"
+    assert rest.headers["x-api-key"] == "synthetic"
+    arguments = {"query": "goal", "count": 1}
+    assert json.loads(rest.content) == arguments
+    assert str(free.url) == free_url
+    assert "x-api-key" not in free.headers
+    rpc = json.loads(free.content)
+    assert rpc["method"] == "tools/call"
+    assert rpc["params"]["name"] == "you-search"
+    assert rpc["params"]["arguments"] == arguments
+
+
+@pytest.mark.parametrize("endpoint", ["search", "contents"])
+def test_free_member_blocks_transport_controls_in_either_order(endpoint: str) -> None:
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    definition = builtin_definitions()["youcom"]
+    operation = definition.endpoints[endpoint]
+    policy = operation.bindings[operation.default_interface].policy
+    assert policy is not None and definition.transport_kind is not None
+    paid = definition.transport_kind({}, True)
+    free = definition.transport_kind({"api_url": "https://api.you.com/mcp/free"}, False)
+    override = {"mcp_session_id": "private"}
+    assert prepare_options(policy, {}, override, transport_kinds=(paid,)).values == override
+    for kinds in ((paid, free), (free, paid)):
+        with pytest.raises(OptionError, match="Protected MCP control"):
+            prepare_options(policy, {}, override, transport_kinds=kinds)
+
+
+@pytest.mark.parametrize("free", [False, True])
+async def test_registered_contents_selects_transport_per_member(free: bool) -> None:
+    from agent_search_gateway.contracts.execution import URLFetchProvider
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    binding = builtin_definitions()["youcom"].endpoints["contents"].bindings["fetch"]
+    assert binding.supports_url is None and binding.result_type is URLFetchCandidate
+    calls: list[httpx.Request] = []
+    target = normalize_url("https://example.test/page")
+    markdown = "  # Synthetic page\n\nSynthetic full page body.\n "
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if free:
+            return httpx.Response(
+                200, json=_mcp_fixture_reply(request, "mcp_fetch_structured.json")
+            )
+        return httpx.Response(200, json=[{"url": str(target), "markdown": markdown}])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="youcom")
+        member = binding.factory(
+            name="youcom",
+            api_url="https://api.you.com/mcp/free" if free else "https://ydc-index.io",
+            secret=None if free else SecretValue("synthetic"),
+            http_executor=executor,
+        )
+        assert isinstance(member, URLFetchProvider)
+        assert await member.fetch(target) == URLFetchCandidate(markdown, markdown)
+    [request] = calls
+    body = json.loads(request.content)
+    if free:
+        assert request.url.path == "/mcp/free"
+        assert body["params"]["name"] == "you-extract"
+        assert body["params"]["arguments"] == {"url": str(target)}
+    else:
+        assert request.url.path == "/v1/contents"
+        assert body == {"urls": [str(target)], "formats": ["markdown"]}
+
+
 def _mcp_adapter(
     client: httpx.AsyncClient, api_url: str = "https://api.you.com/mcp/free", *, attempts: int = 1
-) -> YouComAdapter:
-    return YouComAdapter(
-        name="youcom",
-        api_url=api_url,
-        http_executor=HttpExecutor(client, RetryPolicy(attempts, 0, 0, 5), provider_name="youcom"),
+) -> WebEndpoints[YouComSearch, YouComContents]:
+    executor = HttpExecutor(client, RetryPolicy(attempts, 0, 0, 5), provider_name="youcom")
+    return WebEndpoints(
+        YouComSearch(
+            name="youcom",
+            api_url=api_url,
+            http_executor=executor,
+        ),
+        YouComContents(
+            name="youcom",
+            api_url=api_url,
+            http_executor=executor,
+        ),
     )
 
 
@@ -716,7 +848,7 @@ async def test_mcp_search_posts_only_you_search(api_url: str) -> None:
         return httpx.Response(200, json=_mcp_fixture_reply(request, "mcp_search_structured.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        hits = await _mcp_adapter(client, api_url).search("neutral query")
+        hits = await _mcp_adapter(client, api_url).web.search("neutral query")
     assert hits == [
         KeywordSearchHit(
             f"https://example.test/{i}", f"Example page {i}", f"Synthetic excerpt {i}."
@@ -752,9 +884,9 @@ async def test_mcp_requests_isolate_shared_client_defaults() -> None:
         params={"tenant": "synthetic"},
     ) as client:
         adapter = _mcp_adapter(client)
-        await adapter.search("neutral query")
-        await adapter.fetch(normalize_url("https://example.test/page"))
-        rest = YouComAdapter(
+        await adapter.web.search("neutral query")
+        await adapter.reader.fetch(normalize_url("https://example.test/page"))
+        rest = YouComSearch(
             name="youcom",
             api_url="https://api.you.com",
             secret=SecretValue("rest-key"),
@@ -782,7 +914,7 @@ async def test_mcp_search_maps_verified_tool_content(fixture: str) -> None:
             lambda request: httpx.Response(200, json=_mcp_fixture_reply(request, fixture))
         )
     ) as client:
-        assert await _mcp_adapter(client).search("neutral query") == [
+        assert await _mcp_adapter(client).web.search("neutral query") == [
             KeywordSearchHit(
                 f"https://example.test/{i}", f"Example page {i}", f"Synthetic excerpt {i}."
             )
@@ -827,7 +959,7 @@ async def test_mcp_search_uses_verified_snippet_fields(
         return httpx.Response(200, json=envelope)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await _mcp_adapter(client).search("neutral query") == [
+        assert await _mcp_adapter(client).web.search("neutral query") == [
             KeywordSearchHit(" https://EXAMPLE.test/page#part ", "", snippet)
         ]
 
@@ -868,7 +1000,7 @@ async def test_mcp_search_accepts_valid_empty_result_list() -> None:
         return httpx.Response(200, json=envelope)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await _mcp_adapter(client).search("neutral query") == []
+        assert await _mcp_adapter(client).web.search("neutral query") == []
 
 
 async def test_mcp_search_rejects_bad_candidates_without_losing_good_hits(
@@ -907,7 +1039,7 @@ async def test_mcp_search_rejects_bad_candidates_without_losing_good_hits(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        hits = await _mcp_adapter(client).search("PRIVATE_QUERY")
+        hits = await _mcp_adapter(client).web.search("PRIVATE_QUERY")
     for hit in hits:
         json.dumps([hit.url, hit.title, hit.snippet], ensure_ascii=False).encode("utf-8")
     assert hits == [KeywordSearchHit("https://EXAMPLE.test/good#part", "", "kept 🌍")]
@@ -968,7 +1100,7 @@ async def test_mcp_search_rejects_invalid_basic_envelopes(representation: str) -
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(ExecutionFailure) as caught:
-            await _mcp_adapter(client).search("PRIVATE_QUERY")
+            await _mcp_adapter(client).web.search("PRIVATE_QUERY")
     assert "PRIVATE_" not in caught.value.message
 
 
@@ -1005,7 +1137,7 @@ async def test_concurrent_mcp_calls_match_their_own_ids() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         adapter = _mcp_adapter(client)
         first, second = await asyncio.wait_for(
-            asyncio.gather(adapter.search("first"), adapter.search("second")), timeout=5
+            asyncio.gather(adapter.web.search("first"), adapter.web.search("second")), timeout=5
         )
     assert first == [KeywordSearchHit("https://example.test/first")]
     assert second == [KeywordSearchHit("https://example.test/second")]
@@ -1038,7 +1170,7 @@ async def test_mcp_search_suppresses_raw_request_and_response_previews(
         return httpx.Response(200, json=envelope)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await _mcp_adapter(client).search("PRIVATE_QUERY") == [
+        assert await _mcp_adapter(client).web.search("PRIVATE_QUERY") == [
             KeywordSearchHit(
                 "https://example.test/PRIVATE_PAGE", "PRIVATE_TITLE", "PRIVATE_SNIPPET"
             )
@@ -1054,7 +1186,7 @@ async def test_mcp_search_enforces_private_eight_mib_response_limit() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(ProtocolFailure, match="response exceeded byte limit"):
-            await _mcp_adapter(client).search("neutral query")
+            await _mcp_adapter(client).web.search("neutral query")
 
 
 @pytest.mark.parametrize("line_end", ["\n", "\r\n", "\r"])
@@ -1069,7 +1201,7 @@ async def test_mcp_sse_search_event_boundaries(line_end: str) -> None:
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await _mcp_adapter(client).search("neutral query") == [
+        assert await _mcp_adapter(client).web.search("neutral query") == [
             KeywordSearchHit("https://example.test/1", "Example page 1", "Synthetic excerpt 1.")
         ]
 
@@ -1106,9 +1238,9 @@ async def _assert_mcp_failure(
         ):
             adapter = _mcp_adapter(client, attempts=3)
             if stage == "search":
-                await adapter.search("PRIVATE_QUERY")
+                await adapter.web.search("PRIVATE_QUERY")
             else:
-                await adapter.fetch(normalize_url("https://example.test/PRIVATE_PAGE"))
+                await adapter.reader.fetch(normalize_url("https://example.test/PRIVATE_PAGE"))
     assert calls == []
     assert len(responses) == 1
     assert decode.call_count == int(responses[0].is_success)
@@ -1183,7 +1315,7 @@ async def test_mcp_sse_accepts_identical_repeated_final() -> None:
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
-        assert len(await _mcp_adapter(client).search("neutral query")) == 10
+        assert len(await _mcp_adapter(client).web.search("neutral query")) == 10
 
 
 @pytest.mark.parametrize(
@@ -1291,7 +1423,7 @@ async def test_mcp_result_type_supports_complete_and_omitted(result_type: str | 
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
-        assert len(await _mcp_adapter(client).search("neutral query")) == 10
+        assert len(await _mcp_adapter(client).web.search("neutral query")) == 10
 
 
 @pytest.mark.parametrize(
@@ -1440,7 +1572,7 @@ async def test_mcp_json_preserves_utf8_text(encoding: str) -> None:
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
-        result = await _mcp_adapter(client).fetch(normalize_url("https://example.test/page"))
+        result = await _mcp_adapter(client).reader.fetch(normalize_url("https://example.test/page"))
     assert result == URLFetchCandidate("café", "café")
 
 
@@ -1487,7 +1619,7 @@ async def test_mcp_fetch_calls_you_extract_with_url_only() -> None:
         return httpx.Response(200, json=_mcp_fixture_reply(request, "mcp_fetch_structured.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        candidate = await _mcp_adapter(client).fetch(target)
+        candidate = await _mcp_adapter(client).reader.fetch(target)
     assert candidate == URLFetchCandidate(
         "  # Synthetic page\n\nSynthetic full page body.\n ",
         "  # Synthetic page\n\nSynthetic full page body.\n ",
@@ -1510,7 +1642,7 @@ async def test_mcp_fetch_returns_verified_nonempty_body(
         return httpx.Response(200, content=wire.encode(), headers={"content-type": media_type})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await _mcp_adapter(client).fetch(normalize_url("https://example.test/page"))
+        result = await _mcp_adapter(client).reader.fetch(normalize_url("https://example.test/page"))
     body = "  # Synthetic page\n\nSynthetic full page body.\n "
     assert result == URLFetchCandidate(raw_content=body, content=body)
     diagnostic, _ = assert_safe_response_diagnostic(caplog, "success")
@@ -1542,7 +1674,7 @@ async def test_mcp_fetch_checks_returned_url_when_present(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await _mcp_adapter(client).fetch(
+        assert await _mcp_adapter(client).reader.fetch(
             normalize_url("https://example.test/page")
         ) == URLFetchCandidate(body, body)
 
@@ -1601,7 +1733,9 @@ async def test_mcp_fetch_rejects_empty_or_nonbody_output(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(ExecutionFailure) as caught:
-            await _mcp_adapter(client, attempts=3).fetch(normalize_url("https://example.test/page"))
+            await _mcp_adapter(client, attempts=3).reader.fetch(
+                normalize_url("https://example.test/page")
+            )
     assert len(calls) == 1
     assert caught.value.diagnostics["semantic_result"] == semantic
     assert "PRIVATE_" not in repr((caught.value, caught.value.diagnostics))
@@ -1659,7 +1793,7 @@ async def test_mcp_fetch_suppresses_page_and_target_previews(
         return httpx.Response(200, json=envelope)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        assert await _mcp_adapter(client).fetch(target) == URLFetchCandidate(
+        assert await _mcp_adapter(client).reader.fetch(target) == URLFetchCandidate(
             "PRIVATE_BODY", "PRIVATE_BODY"
         )
     assert_safe_response_diagnostic(caplog, "success")
@@ -1694,7 +1828,7 @@ async def test_mcp_fetch_concurrent_calls_keep_ids_and_diagnostics_independent(
         adapter = _mcp_adapter(client)
         targets = [normalize_url("https://example.test/" + name) for name in ("first", "second")]
         candidates = await asyncio.wait_for(
-            asyncio.gather(*(adapter.fetch(target) for target in targets)), timeout=5
+            asyncio.gather(*(adapter.reader.fetch(target) for target in targets)), timeout=5
         )
     assert candidates == [URLFetchCandidate(str(target), str(target)) for target in targets]
     assert len(set(ids)) == 2

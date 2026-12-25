@@ -2,7 +2,7 @@ from urllib.parse import quote
 
 import pytest
 
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )

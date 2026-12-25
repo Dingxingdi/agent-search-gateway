@@ -3,12 +3,12 @@ from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.contracts.options import prepare_options
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import prepare_options
-from agent_search_gateway.providers.academic.defaults import build_default_oa_resolver_registry
-from agent_search_gateway.providers.academic.unpaywall import UnpaywallResolver
 from agent_search_gateway.providers.http import HttpStatusFailure
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
 from tests.support.http import RecordingJsonExecutor
 from tests.support.native_config import resolve_with_postprocessor
 
@@ -30,12 +30,11 @@ FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "academic" / "
     ids=["doi", "email", "contact", "auth", "callback", "list", "object", "null"],
 )
 def test_disabled_unpaywall_validates_resolve_defaults(key: str, value: object) -> None:
-    table = {"resolve": {"enabled": False, "extra_body": {key: value}}}
-    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.resolve\.extra_body") as exc:
+    table = {"doi": [{"enabled": False, "extra_body": {key: value}}]}
+    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.doi\[0\]\.extra_body") as exc:
         resolve_with_postprocessor(
             {"providers": {"unpaywall": table}},
             {},
-            oa_resolver_registry=build_default_oa_resolver_registry(),
         )
     assert exc.value.code is ErrorCode.CONFIG_ERROR
     assert "private-marker" not in repr(exc.value)
@@ -48,13 +47,12 @@ def test_enabled_resolve_options_cannot_override_member_identity_or_query(key: s
             {"contact_email_env": "FIRST"},
             {"contact_email_env": "SECOND", "api_url": "https://oa.test/v2?ten%61nt=bound"},
         ],
-        "resolve": {"enabled": True, "extra_body": {key: "override"}},
+        "doi": [{"enabled": True, "extra_body": {key: "override"}}],
     }
-    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.resolve\.extra_body"):
+    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.doi\[0\]\.extra_body"):
         resolve_with_postprocessor(
             {"providers": {"unpaywall": resolver}},
             {"FIRST": "first@example.test", "SECOND": "second@example.test"},
-            oa_resolver_registry=build_default_oa_resolver_registry(),
         )
 
 
@@ -72,21 +70,16 @@ def test_resolve_defaults_fit_each_credential_query(static_query: bool) -> None:
             {"contact_email_env": "SHORT"},
             {"contact_email_env": "LONG", "api_url": endpoint},
         ],
-        "resolve": {"enabled": True, "extra_body": fields},
+        "doi": [{"enabled": True, "extra_body": fields}],
     }
     data = {"providers": {"unpaywall": resolver}}
     environ = {"SHORT": "a@example.test", "LONG": "long+tag@example.test"}
-    registry = build_default_oa_resolver_registry()
-    assert (
-        "resolve"
-        in resolve_with_postprocessor(data, environ, oa_resolver_registry=registry)
-        .providers[0]
-        .interfaces
-    )
+    [instance] = resolve_with_postprocessor(data, environ).providers[0].instances
+    assert instance.interface == "resolve" and instance.enabled
 
     fields["filter"] += "y"
-    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.resolve\.extra_body") as exc:
-        resolve_with_postprocessor(data, environ, oa_resolver_registry=registry)
+    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.doi\[0\]\.extra_body") as exc:
+        resolve_with_postprocessor(data, environ)
     assert "long+tag" not in str(exc.value)
     assert "filter" not in str(exc.value)
 
@@ -110,11 +103,11 @@ async def test_resolve_checks_actual_encoded_doi_before_sending_static_query() -
 
 
 async def test_resolve_parameters_keep_privacy_out_of_the_query() -> None:
-    registration = build_default_oa_resolver_registry().require("unpaywall")
-    assert set(registration.operation_policies) == {"resolve"}
-    options = prepare_options(
-        registration.operation_policies["resolve"], {"fixture_filter": False}, {}
-    )
+    endpoint = builtin_definitions()["unpaywall"].endpoints["doi"]
+    assert set(endpoint.bindings) == {"resolve"}
+    policy = endpoint.bindings["resolve"].policy
+    assert policy is not None
+    options = prepare_options(policy, {"fixture_filter": False}, {})
     executor = RecordingJsonExecutor([{"is_oa": True}, {"is_oa": False}])
     resolver = UnpaywallResolver(executor, contact_email=SecretValue("member@example.test"))
     await resolver.resolve("10.1000/one", effective_options=options)
@@ -315,7 +308,7 @@ async def test_unpaywall_response_diagnostics_classify_normal_404(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -357,7 +350,7 @@ async def test_unpaywall_response_diagnostics_count_location_skips_without_urls(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -425,7 +418,7 @@ async def test_unpaywall_invalid_envelope_has_safe_diagnostics(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 
@@ -459,7 +452,7 @@ async def test_unpaywall_invalid_json_has_decode_diagnostics(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
 
     caplog.set_level(logging.DEBUG)

@@ -13,10 +13,10 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from starlette.applications import Starlette
 
+from agent_search_gateway.contracts.results import SuccessResponse
 from agent_search_gateway.mcp import server as gateway_server
 from agent_search_gateway.mcp.adapter import GatewayAdapter
-from agent_search_gateway.models import SuccessResponse
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.mcp._support import RecordingClient, running_http
 
 
@@ -48,7 +48,11 @@ async def test_http_endpoint_discovers_tools_and_calls_without_daemon_probe(
                 with pytest.raises(MCPError) as rejected:
                     await client.call_tool(name, invalid)
                 assert rejected.value.code == types.INVALID_PARAMS
-                assert rejected.value.message == "Invalid tool arguments."
+                assert rejected.value.message == (
+                    "Invalid tool arguments."
+                    " Use status to choose an instance."
+                    " Model and interface are display fields only."
+                )
                 assert rejected.value.data is None and not rpc.calls
             result = await client.call_tool("fetch", {"url": "https://example.test/item"})
             assert not result.is_error

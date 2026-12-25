@@ -1,23 +1,29 @@
 import json
+import time
+from functools import partial
 
 import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_config
-from agent_search_gateway.errors import ConfigFailure, ProtocolFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry
+from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.contracts.options import OptionError
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
+from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, InputFailure, ProtocolFailure
+from agent_search_gateway.llm.stages import llm_search_markdown
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import OptionError
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.llm import options
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
 from agent_search_gateway.providers.llm.gemini_interactions import GeminiInteractionsClient
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.llm.options import prepare_llm_invocation
-from tests.support.llm_stages import make_llm_stages
+from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.search.plan import LLMCall, prepare_plan
+from tests.support.fakes import FakeLLMClient
+from tests.support.instance_config import declare
+from tests.support.llm_stages import pooled_test_llm
 from tests.support.logging import structured_test_logger
 from tests.support.native_config import resolve_with_postprocessor
 
@@ -56,11 +62,11 @@ def test_search_defaults_fail_before_request_options_can_repair_them(
         "protocol": protocol,
         "api_endpoint": endpoint,
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM_KEY"}],
-        "web": {"enabled": True, "model": "configured", "extra_body": body},
+        "instances": [{"enabled": True, "model": "configured", "extra_body": body}],
     }
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor({"providers": {"main": alias}}, {"LLM_KEY": "fixture"})
-    assert f"providers.main.web.extra_body.{field}" in str(caught.value)
+    assert f"providers.main.instances[0].extra_body.{field}" in str(caught.value)
     assert "private" not in str(caught.value)
 
 
@@ -72,21 +78,24 @@ def test_anthropic_partial_override_inherits_required_max_tokens(budget: int) ->
                 "type": "llm",
                 "protocol": "anthropic",
                 "api_endpoint": "messages",
-                "web": {
-                    "enabled": True,
-                    "model": "same",
-                    "extra_body": {"max_tokens": budget, "vendor": {"keep": [budget], "level": 1}},
-                },
+                "instances": [
+                    {
+                        "enabled": True,
+                        "model": "same",
+                        "extra_body": {
+                            "max_tokens": budget,
+                            "vendor": {"keep": [budget], "level": 1},
+                        },
+                    }
+                ],
                 "credentials": [{"api_url": "https://example.test", "api_key_env": "LLM_KEY"}],
             }
         },
-        "fetch_llm": {
-            "providers": [{"provider": "primary", "model": "same", "extra_body": {"max_tokens": 8}}]
-        },
     }
-    resolved = resolve_config(data, build_default_registry(), {"LLM_KEY": "test"})
-    (provider,) = resolved.providers
-    item = provider.interfaces["web"].invocation
+    resolved = resolve_with_postprocessor(data, {"LLM_KEY": "test"})
+    provider = resolved.providers[0]
+    (instance,) = provider.instances
+    item = instance.invocation
     assert isinstance(item, LLMInvocation)
     assert provider.protocol == "anthropic" and provider.api_endpoint == "messages"
     assert not item.options_supplied
@@ -154,13 +163,21 @@ def test_protected_fields_rejected_even_when_equal(
     protocol: str, endpoint: str, fields: tuple[str, ...]
 ) -> None:
     item = LLMInvocation("primary", "same", {"max_tokens": 64})
+    row = {"name": "query", "enabled": True, "model": "same", "extra_body": {"max_tokens": 64}}
+    table = {"type": "llm", "protocol": protocol, "api_endpoint": endpoint, "instances": [row]}
+    (provider,) = declare({"providers": {"primary": table}})
+    (instance,) = provider.instances
+    fake = FakeLLMClient("primary")
+    bound = BoundInstance(instance, pooled_test_llm(fake), protocol, endpoint)
     for field in fields:
         with pytest.raises(OptionError):
             prepare_llm_invocation(item, protocol, endpoint, {field: "same"})
-        with pytest.raises(OptionError):
-            options.prepare_search_llm_invocation(
-                item, protocol, endpoint, SearchEntry("same", {field: "same"})
-            )
+        entry = SearchEntry("query", {field: "same"})
+        request = SearchRequest(question="q", providers={"primary": (entry,)})
+        with pytest.raises(InputFailure) as caught:
+            prepare_plan(request, {instance.key: bound})
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert not fake.text_calls and not fake.json_calls
 
 
 @pytest.mark.parametrize(
@@ -227,6 +244,49 @@ def test_request_and_config_have_independent_validation_and_ownership(
         assert "marker" not in str(error.value)
 
 
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "defaults", "invalid"),
+    [
+        ("openai", "chat_completions", {}, {"model": "other", "messages": []}),
+        (
+            "openai",
+            "responses",
+            {"store": False},
+            {"input": [], "instructions": "", "stream": 0, "store": True, "background": 1},
+        ),
+        (
+            "anthropic",
+            "messages",
+            {"max_tokens": 1},
+            {"system": "", "messages": [], "stream": True, "max_tokens": True},
+        ),
+        (
+            "gemini",
+            "interactions",
+            {"background": False},
+            {"agent": "", "input": [], "store": 0, "background": True, "stream": "false"},
+        ),
+    ],
+)
+def test_processing_instance_and_request_enforce_same_protocol(
+    protocol: str, endpoint: str, defaults: dict[str, object], invalid: dict[str, object]
+) -> None:
+    row = {"interface": "processing", "enabled": True, "model": "fixed", "extra_body": defaults}
+    table = {"type": "llm", "protocol": protocol, "api_endpoint": endpoint, "instances": [row]}
+    data = {"providers": {"primary": table}}
+    (provider,) = declare(data)
+    item = provider.instances[0].invocation
+    assert isinstance(item, LLMInvocation)
+    assert prepare_llm_invocation(item, protocol, endpoint, {"temperature": 0}).model == "fixed"
+    for field, value in {"model": "fixed", **invalid}.items():
+        with pytest.raises(OptionError):
+            prepare_llm_invocation(item, protocol, endpoint, {field: value})
+        row.update(enabled=False, extra_body={**defaults, field: value})
+        with pytest.raises(ConfigFailure) as caught:
+            declare(data)
+        assert f"providers.primary.instances[0].extra_body.{field}" in str(caught.value)
+
+
 def test_native_depth_limit_applies_to_request_and_effective_body_only() -> None:
     deep: object = "leaf"
     for _ in range(32):
@@ -245,7 +305,18 @@ def test_native_depth_limit_applies_to_request_and_effective_body_only() -> None
     assert replaced.extra_body == {"vendor": []}
 
 
-def test_chat_reserved_defaults_stay_on_legacy_path_without_request() -> None:
+@pytest.mark.parametrize("model", ["configured", "private-model", None])
+def test_search_rejects_request_level_model_even_for_a_named_instance(model: str | None) -> None:
+    with pytest.raises(InputFailure, match="instance") as caught:
+        parse_search_request(
+            {"question": "q", "providers": {"main": [{"instance": "lookup", "model": model}]}}
+        )
+    assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert "private-model" not in repr(caught.value)
+    assert caught.value.__context__ is caught.value.__cause__ is None
+
+
+def test_chat_reserved_defaults_are_revalidated_on_override() -> None:
     item = LLMInvocation("primary", "same", {"model": "other"})
     assert prepare_llm_invocation(item, "openai", "chat_completions", {}) == item
     with pytest.raises(OptionError):
@@ -295,11 +366,12 @@ _WEB_SYSTEM = (
         ),
     ],
 )
-async def test_request_model_only_is_serialized_but_hidden_on_retry(
+async def test_selected_instance_model_and_private_defaults_survive_protocol_retries(
     protocol: str, endpoint: str, client_type: type[ProtocolLLMClient], tool: dict[str, object]
 ) -> None:
-    marker = "private-model/未配置"
-    extra: dict[str, object] = {"tools": [tool]}
+    marker = "private-option/仅限上游"
+    model = "configured/检索"
+    extra: dict[str, object] = {"tools": [tool], "vendor": marker}
     if endpoint == "messages":
         extra["max_tokens"] = 64
     alias = {
@@ -307,15 +379,16 @@ async def test_request_model_only_is_serialized_but_hidden_on_retry(
         "protocol": protocol,
         "api_endpoint": endpoint,
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM_KEY"}],
-        "web": {"enabled": True, "model": "configured", "extra_body": extra},
+        "instances": [
+            {"name": "default", "enabled": True, "model": "configured", "extra_body": extra},
+            {"name": "lookup", "enabled": True, "model": model, "extra_body": extra},
+        ],
     }
     resolved = resolve_with_postprocessor({"providers": {"main": alias}}, {"LLM_KEY": "fixture"})
-    default = resolved.providers[0].interfaces["web"].invocation
-    assert isinstance(default, LLMInvocation)
-    assert hasattr(options, "prepare_search_llm_invocation")
-    call = options.prepare_search_llm_invocation(default, protocol, endpoint, SearchEntry(marker))
+    default, selected = resolved.providers[0].instances
+    request = SearchRequest(question="what?", providers={"main": (SearchEntry("lookup"),)})
     user = {"role": "user", "content": "what?"}
-    expected = {"model": marker, **extra}
+    expected = {"model": model, **extra}
     block = {"type": "text", "text": marker}
     success: dict[str, object]
     if endpoint == "chat_completions":
@@ -362,18 +435,25 @@ async def test_request_model_only_is_serialized_but_hidden_on_retry(
             retry_policy=policy,
             logger=logger,
         )
-        stages = make_llm_stages(
-            {"main": adapter},
-            judge=default,
-            safety=default,
-            content_clean=default,
-            focus_summary=default,
+        pooled = pooled_test_llm(adapter)
+        view = {
+            instance.key: BoundInstance(instance, pooled, protocol, endpoint)
+            for instance in (default, selected)
+        }
+        (call,) = prepare_plan(request, view).require_calls()
+        assert isinstance(call, LLMCall) and call.key == selected.key
+        search = partial(
+            llm_search_markdown,
+            call.client,
+            call.invocation,
+            call.question,
+            call.interface,
             logger=logger,
+            monotonic=time.monotonic,
         )
-        assert await stages.llm_search_markdown(call, "what?") == marker
-
+        assert await search() == marker
         with pytest.raises(ProtocolFailure) as rejected:
-            await stages.llm_search_markdown(call, "what?")
+            await search()
         failure = rejected.value
         assert failure.__cause__ is failure.__context__ is None
         assert marker not in repr((str(failure), failure.args, vars(failure)))
@@ -381,12 +461,15 @@ async def test_request_model_only_is_serialized_but_hidden_on_retry(
 
     assert [json.loads(body) for body in bodies] == [expected] * 4
     assert len(set(bodies)) == 1
-    assert call.model_supplied and not call.options_supplied
-    assert default.model == "configured" and not default.model_supplied
-    assert marker not in repr(call) and "model_supplied" not in repr(call)
+    assert call.invocation.model == model and not call.invocation.options_supplied
+    assert call.invocation.private and call.invocation.search_prepared
+    assert default.model == "configured" and selected.model == model
+    assert marker not in repr(call) + repr(call.invocation) and model not in repr(call.invocation)
     logged = stream.getvalue()
-    assert "private-model" not in logged
+    assert "private-option" not in logged
     assert logged.count("event=provider_retrying") == 2
     assert logged.count("request_body_preview=null") == 4
     assert logged.count("response_body_preview=null") == 4
     assert "extra_body_keys=tools" not in logged
+    # Four protocol attempts, two retries and one successful completion.
+    assert logged.count("extra_body_keys=-") == 7

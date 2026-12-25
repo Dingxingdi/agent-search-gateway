@@ -6,15 +6,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_config
+from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.errors import ErrorCode, ProtocolFailure
-from agent_search_gateway.models import LLMInvocation
 from agent_search_gateway.observability import DiagnosticText
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
-from agent_search_gateway.runtime import Runtime
-from tests.support.native_llm import NativeContract
+from tests.support.native_llm import NativeContract, native_web_call
 
 
 def _message(*parts: object, **fields: object) -> dict[str, object]:
@@ -36,20 +32,7 @@ def _output(*items: object, **fields: object) -> dict[str, object]:
 
 
 async def test_responses_sends_stateless_input_and_returns_final_text(tmp_path: Path) -> None:
-    invocation = LLMInvocation("proxy", "m", {"temperature": 0.25})
-    raw = {
-        "providers": {
-            "proxy": {
-                "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "responses",
-                "web": {"enabled": True, "model": "m"},
-                "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
-            },
-        },
-        "fetch_llm": {"providers": [{"provider": "proxy", "model": "m"}]},
-        "retry": {"max_attempts": 1},
-    }
+    options = {"temperature": 0.25}
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -66,17 +49,11 @@ async def test_responses_sends_stateless_input_and_returns_final_text(tmp_path: 
             ),
         )
 
-    runtime = await Runtime.build(
-        resolve_config(raw, build_default_registry(), {"TEST_TOKEN": "fixture"}),
-        RuntimePaths.from_home(tmp_path),
-        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
-    )
-    try:
-        result = await runtime.llm_clients["proxy"].complete_text(
-            invocation, [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    async with native_web_call(tmp_path, "openai", "responses", options, respond) as call:
+        result = await call.client.complete_text(
+            call.invocation,
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
         )
-    finally:
-        await runtime.aclose()
     assert len(requests) == 1
     request = requests[0]
     assert request.method == "POST"

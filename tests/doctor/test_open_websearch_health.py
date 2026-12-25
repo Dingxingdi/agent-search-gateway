@@ -11,11 +11,76 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from agent_search_gateway import doctor
 from agent_search_gateway.config import load_toml
-from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, _probe_open_websearch_health
-from agent_search_gateway.paths import RuntimePaths
-from tests.doctor._support import environment_name, write_valid_config
+from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, health, render_doctor
+from agent_search_gateway.doctor import checks as doctor
+from agent_search_gateway.doctor.health import _probe_open_websearch_health
+from agent_search_gateway.storage.paths import RuntimePaths
+from tests.doctor._support import environment_name, write_instance_config
+
+
+async def test_multiple_instances_probe_each_member_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_search_gateway.config.resolve import resolve_config
+    from agent_search_gateway.errors import ConfigFailure
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True)
+    config = (
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + """
+        [providers.open_websearch]
+        search = [{name = "quick", enabled = true}, {name = "deep", enabled = true}]
+        fetch_web = [{name = "reader", enabled = true}]
+        credentials = [{}, {api_url = "https://second.test/base"}]
+    """
+    )
+    paths.config_file.write_text(config)
+    env = {"POST_KEY": "synthetic"}
+    resolve_config(load_toml(paths.config_file), builtin_definitions(), env)
+    requests: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, str(request.url)))
+        return httpx.Response(200, json={"status": "ok", "data": {"daemon": "running"}})
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    )
+    report = await doctor.run_doctor(paths, environ=env)
+    assert report.exit_code == 0
+    assert requests == [
+        ("GET", "http://127.0.0.1:3210/health"),
+        ("GET", "https://second.test/base/health"),
+    ]
+    messages = [check.message for check in report.checks]
+    for row in ("search[0]", "search[1]", "fetch_web[0]"):
+        assert sum(msg.startswith(f"providers.open_websearch.{row}:") for msg in messages) == 1
+    for index in range(2):
+        assert (
+            messages.count(f"providers.open_websearch.credentials[{index}]: configuration valid")
+            == 1
+        )
+
+    requests.clear()
+    invalid = config.replace("reader", "quick")
+    paths.config_file.write_text(invalid)
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(load_toml(paths.config_file), builtin_definitions(), env)
+    report = await doctor.run_doctor(paths, environ=env)
+    assert report.exit_code == 1
+    assert report.checks[0].message == f"configuration invalid: {caught.value.message}"
+    assert "providers.open_websearch.fetch_web[0]" in report.checks[0].message
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
+    assert requests == []
+    assert paths.config_file.read_text() == invalid
 
 
 def _member_health(check: DoctorCheck) -> DoctorCheck:
@@ -40,7 +105,7 @@ async def test_doctor_probes_enabled_open_websearch_once(
     expected_url: str | None,
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     # TOML has no null literal. Supply parsed data so explicit None reaches the real resolver.
     data = load_toml(paths.config_file)
     providers = data["providers"]
@@ -48,8 +113,8 @@ async def test_doctor_probes_enabled_open_websearch_once(
     providers.update(
         {
             "open_websearch": {
-                "web": {"enabled": search},
-                "fetch": {"enabled": fetch},
+                "search": [{"enabled": search}],
+                "fetch_web": [{"enabled": fetch}],
                 "credentials": [options],
             }
         }
@@ -84,10 +149,10 @@ async def test_doctor_health_failure_determines_exit_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, healthy: bool
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[providers.open_websearch]\nsearch = [{enabled = true}]\n"
             "[[providers.open_websearch.credentials]]\n"
         )
     status = DoctorStatus.OK if healthy else DoctorStatus.FAIL
@@ -117,10 +182,10 @@ async def test_doctor_reports_malformed_health_response_and_finishes(
     reason: str,
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[providers.open_websearch]\nsearch = [{enabled = true}]\n"
             "[[providers.open_websearch.credentials]]\n"
         )
 
@@ -273,7 +338,7 @@ async def test_health_sends_no_credentials_body_or_redirected_request(
         follow_redirects=False,
         trust_env=False,
         timeout=2.0,
-        event_hooks={"response": [doctor._check_health_status]},
+        event_hooks={"response": [health._check_health_status]},
     )
 
 
@@ -312,10 +377,10 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nweb.enabled = true\n"
+            "[providers.open_websearch]\nsearch = [{enabled = true}]\n"
             "[[providers.open_websearch.credentials]]\n"
         )
 
@@ -436,7 +501,7 @@ async def test_health_has_total_deadline_without_retry(
     blocked_health_request: tuple[httpx.AsyncClient, asyncio.Event, list[httpx.Request]],
 ) -> None:
     client, _, requests = blocked_health_request
-    monkeypatch.setattr("agent_search_gateway.doctor._OPEN_WEBSEARCH_HEALTH_TIMEOUT", 0.02)
+    monkeypatch.setattr("agent_search_gateway.doctor.health._OPEN_WEBSEARCH_HEALTH_TIMEOUT", 0.02)
 
     async with asyncio.timeout(0.5) as watchdog:
         result = await _probe_open_websearch_health("https://example.test")
@@ -466,10 +531,11 @@ async def test_doctor_checks_each_open_websearch_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nweb.enabled = true\nfetch.enabled = true\n"
+            "[providers.open_websearch]\nsearch = [{enabled = true}]\n"
+            "fetch_web = [{enabled = true}]\n"
             '[[providers.open_websearch.credentials]]\napi_url = "https://healthy.example.test/base"\n'
             '[[providers.open_websearch.credentials]]\napi_url = "https://failed.example.test/base"\n'
         )
@@ -503,7 +569,7 @@ async def test_doctor_checks_each_open_websearch_endpoint(
         ),
     )
     rendered = StringIO()
-    doctor.render_doctor(report, rendered)
+    render_doctor(report, rendered)
     assert all(
         value not in repr(report) and value not in rendered.getvalue()
         for value in (

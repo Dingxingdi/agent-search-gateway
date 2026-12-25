@@ -6,24 +6,27 @@ from datetime import date
 from pathlib import Path
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
-from agent_search_gateway.models import AgentInvocation, LLMInvocation
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
+    AgentInvocation,
     AgentTextRunner,
     ChatMessage,
     OAResolver,
-    PaperSearchHit,
 )
-from agent_search_gateway.result_writer import ResultWriter
-from agent_search_gateway.url_store import URLStore
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.results import PaperSearchHit
+from agent_search_gateway.search.execution import SearchExecutor
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from tests.support.fakes import FakeAcademicSearchProvider
-from tests.support.llm_stages import make_llm_stages
-
-
-def web_markdown(url: str = "https://example.test/web", abstract: str = "Agent result") -> str:
-    return f"## Result\nURL: {url}\nAbstract: {abstract}\n"
+from tests.support.search_markdown import VALID_BLOCK as VALID_BLOCK
+from tests.support.search_markdown import web_markdown as web_markdown
+from tests.support.search_view import (
+    SearchRunnerAdapter,
+    agent_instance,
+    paper_instance,
+    search_view,
+)
 
 
 def shared_paper() -> PaperSearchHit:
@@ -112,26 +115,19 @@ def agent_orchestrator(
     aggregator: PaperAggregator | None = None,
     resolver: OAResolver | None = None,
     logger: logging.Logger | None = None,
-) -> SearchOrchestrator:
-    fallback = LLMInvocation("unused-fetch", "fetch-model")
-    stages = make_llm_stages(
-        {},
-        judge=fallback,
-        safety=fallback,
-        content_clean=fallback,
-        focus_summary=fallback,
-        agent_runners=runners,
-        logger=logger,
-    )
-    return SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=(),
-        agent_invocations=invocations,
-        stages=stages,
+) -> SearchExecutor:
+    targets = {name: SearchRunnerAdapter(run) for name, run in runners.items()}
+    return SearchExecutor(
+        search_view=search_view(
+            *(
+                agent_instance(targets[call.provider], call, instance=call.model or "web")
+                for call in invocations
+            ),
+            *(paper_instance(provider) for provider in academic_providers),
+        ),
         store=store if store is not None else URLStore(),
         result_writer=ResultWriter(directory),
-        academic_providers=academic_providers,
         paper_aggregator=aggregator,
         paper_resolver=resolver,
-        logger=logger,
+        logger=logger or logging.getLogger("agent_search_gateway.search.execution"),
     )

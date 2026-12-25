@@ -11,28 +11,26 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from agent_search_gateway.config import load_toml, resolve_config
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import (
-    NativeOptions,
-    OptionError,
-    PreparedOptions,
-    prepare_selected_options,
-)
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.academic.registry import AcademicProviderRegistry
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.providers.registry import ProviderRegistry
-from agent_search_gateway.providers.search_inputs import SearchInputs
-from agent_search_gateway.runtime import Runtime
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.config.loader import load_toml
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.options import NativeOptions, OptionError, PreparedOptions
+from agent_search_gateway.contracts.requests import FetchOverrides, parse_search_request
+from agent_search_gateway.errors import InputFailure
+from agent_search_gateway.fetch.options import FetchPreflight
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.provider_default_cases import OPEN_WEBSEARCH_ENGINES, V9_FIELDS, V9Field
-from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
+from tests.support.endpoint_cases import CaseKey
+from tests.support.provider_default_cases import (
+    OPEN_WEBSEARCH_ENGINES,
+    V9_FIELDS,
+    V9Field,
+)
+from tests.support.provider_option_cases import CASES, OperationCase
 from tests.support.search_input_cases import FIXTURES, assert_request
 
 _INERT_STAGES = """
@@ -42,8 +40,13 @@ protocol = "openai"
 api_endpoint = "chat_completions"
 credentials = [{ api_url = "https://llm.test", api_key_env = "LLM" }]
 
+[[providers.llm.instances]]
+interface = "processing"
+model = "test"
+enabled = true
+
 [fetch_llm]
-providers = [{ provider = "llm", model = "test" }]
+providers = [{ provider = "llm", instance = "processing" }]
 
 [retry]
 max_attempts = 1
@@ -54,12 +57,12 @@ def _fields(rows: tuple[V9Field, ...], *, alternate: bool = False) -> NativeOpti
     fields: NativeOptions = {}
     for row in rows:
         parent = fields
-        for name in row.path[:-1]:
+        for name in row.option_path[:-1]:
             child = parent.setdefault(name, {})
             assert isinstance(child, dict)
             parent = child
-        assert row.path[-1] not in parent
-        parent[row.path[-1]] = deepcopy(row.override if alternate else row.former)
+        assert row.option_path[-1] not in parent
+        parent[row.option_path[-1]] = deepcopy(row.override if alternate else row.former)
     return fields
 
 
@@ -87,25 +90,21 @@ def _check_snapshot(options: PreparedOptions, *inputs: object) -> Iterator[None]
 
 
 async def _send(runtime: Runtime, key: CaseKey, supplied: NativeOptions) -> object:
-    family, name, operation = key
+    name, endpoint, interface = key
     target = CASES[key].target
-    if operation == "fetch":
-        [fetch] = runtime.web_fetch_providers
-        assert isinstance(fetch, PooledWebProvider)
+    selected = InstanceKey(name, endpoint)
+    search = runtime.bindings.directory[selected].target
+    if interface == "fetch":
+        assert isinstance(search, PooledWebProvider)
         url = normalize_url(target)
-        options = prepare_selected_options([fetch], "fetch", {name: supplied}, target=url)[name]
-        with _check_snapshot(options, supplied, fetch._configured):
-            return await fetch.fetch(url, effective_options=options)
+        options = FetchPreflight(runtime.bindings.fetch_view).prepare_fetch_options(
+            {name: FetchOverrides(extra_body=supplied)}, url=url
+        )[selected]
+        with _check_snapshot(options, supplied, search._configured):
+            return await search.fetch(url, effective_options=options)
 
-    if family == "academic":
-        [paper] = runtime.academic_search_providers
-        assert isinstance(paper, PooledAcademicProvider)
-        search: PooledAcademicProvider | PooledWebProvider = paper
-    else:
-        [web] = runtime.web_search_providers
-        assert isinstance(web, PooledWebProvider)
-        search = web
-    fields: dict[str, object] = {"interface": family}
+    assert isinstance(search, PooledAcademicProvider | PooledWebProvider)
+    fields: dict[str, object] = {"instance": endpoint}
     if supplied:
         fields["extra_body"] = supplied
     request = parse_search_request(
@@ -116,7 +115,8 @@ async def _send(runtime: Runtime, key: CaseKey, supplied: NativeOptions) -> obje
     )
     assert request.providers is not None
     [entry] = request.providers[name]
-    binding = search.prepare_search(SearchInputs(target, None), entry)
+    prepared = search.prepare_search_options(entry.extra_body)
+    binding = search.bind_prepared_search(SearchInputs(target, None), prepared)
     assert binding is not None and binding.options is not None
     with _check_snapshot(binding.options, supplied, entry.extra_body, search._configured):
         return await search.search(binding.query, effective_options=binding.options)
@@ -126,38 +126,38 @@ async def _send(runtime: Runtime, key: CaseKey, supplied: NativeOptions) -> obje
 async def _runtime(
     home: Path, key: CaseKey, pins: tuple[V9Field, ...]
 ) -> AsyncIterator[tuple[Runtime, list[httpx.Request]]]:
-    family, name, operation = key
+    name, endpoint, interface = key
     case = CASES[key]
-    web = ProviderRegistry()
-    academic = AcademicProviderRegistry()
-    oa = build_default_oa_resolver_registry()
-    if family == "academic":
-        source = build_default_academic_registry().require(name)
-        factory = Mock(wraps=source.factory)
-        academic.register(replace(source, factory=factory))
-        interface = "academic"
-        keyed = source.authentication != "none"
-        contact = source.contact != "none"
+    catalog = dict(builtin_definitions())
+    source = catalog[name]
+    operation = source.endpoints[endpoint]
+    binding = operation.bindings[interface]
+    factory = Mock(wraps=binding.factory)
+    wrapped = replace(binding, factory=factory)
+    observed = replace(operation, bindings={**operation.bindings, interface: wrapped})
+    catalog[name] = replace(source, endpoints={**source.endpoints, endpoint: observed})
+    keyed = source.authentication != "none" or name == "youcom"
+    contact = source.contact != "none"
+    if interface == "academic":
         kwargs = {"executor", "api_url"}
         if keyed:
             kwargs.add("api_key")
         if contact:
             kwargs.add("contact_email")
     else:
-        adapter = build_default_registry().require(name)
-        factory = Mock(wraps=adapter.factory)
-        web.register(replace(adapter, factory=factory))
-        interface = "web" if operation == "search" else "fetch"
-        keyed = adapter.requires_api_key or name == "youcom"
-        contact = False
         kwargs = {"name", "http_executor", "api_url"}
         if keyed:
             kwargs.add("secret")
 
     table = f"providers.{name}"
-    lines = [_INERT_STAGES, f"[{table}]", f"{interface}.enabled = true"]
+    lines = [
+        _INERT_STAGES,
+        f"[[{table}.{endpoint}]]",
+        f'interface = "{interface}"',
+        "enabled = true",
+    ]
     for row in pins:
-        lines.append(f"{interface}.extra_body.{'.'.join(row.path)} = {row.toml_value}")
+        lines.append(f"extra_body.{'.'.join(row.option_path)} = {row.toml_value}")
     lines.extend([f"[[{table}.credentials]]", f'api_url = "{case.api_url}"'])
     if keyed:
         lines.append('api_key_env = "KEY"')
@@ -170,34 +170,29 @@ async def _runtime(
     before = deepcopy(raw)
     config = resolve_config(
         raw,
-        web,
+        catalog,
         {"LLM": "llm", "KEY": "PRIVATE_AUTH", "CONTACT": "contact@example.test"},
-        academic_registry=academic,
-        oa_resolver_registry=oa,
     )
     [provider] = (p for p in config.providers if p.name == name)
     [member] = provider.credentials
     assert member.options == {"api_url": case.api_url}
-    assert list(provider.interfaces) == [interface]
+    [instance] = provider.instances
+    assert instance.interface == interface and instance.key == InstanceKey(name, endpoint)
     configured = _fields(pins)
-    assert next(iter(provider.interfaces.values())).extra_body == configured
+    assert instance.defaults == configured
 
-    directory = FIXTURES / "academic" if family == "academic" and name != "valyu" else FIXTURES
-    branches = (case,) if case.second_branch is None else (case, case.second_branch)
-    responses = {branch.path: branch.response_bytes(directory / name) for branch in branches}
+    directory = FIXTURES / "academic" if interface == "academic" and name != "valyu" else FIXTURES
+    response = case.response_bytes(directory / name)
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, content=responses[request.url.path])
+        return httpx.Response(200, content=response)
 
     transport = httpx.MockTransport(respond)
     runtime = await Runtime.build(
         config,
         RuntimePaths.from_home(home),
-        registry=web,
-        academic_registry=academic,
-        oa_resolver_registry=oa,
         http_client_factory=lambda **_: httpx.AsyncClient(transport=transport),
     )
     try:
@@ -206,7 +201,7 @@ async def _runtime(
         assert set(factory.call_args.kwargs) == kwargs
         yield runtime, requests
         assert raw == before
-        assert next(iter(provider.interfaces.values())).extra_body == configured
+        assert instance.defaults == configured
     finally:
         await runtime.aclose()
 
@@ -217,32 +212,18 @@ async def _exercise(
     pins: tuple[V9Field, ...],
     overrides: tuple[NativeOptions, ...],
 ) -> None:
-    case = CASES[key]
     configured = _fields(pins)
-    second = case.second_branch
-    branches = (case,) if second is None else (case, second)
-    result = case.result
-    if second is not None:
-        assert isinstance(result, list) and isinstance(second.result, list)
-        result = [*result, *second.result]
+    case = CASES[key]
     async with _runtime(home, key, pins) as (runtime, requests):
 
-        async def check(supplied: NativeOptions) -> dict[str, tuple[httpx.URL, bytes]]:
+        async def check(supplied: NativeOptions) -> tuple[httpx.URL, bytes]:
             snapshot = deepcopy(supplied)
-            assert await _send(runtime, key, supplied) == result
+            assert await _send(runtime, key, supplied) == case.result
             assert supplied == snapshot
-            by_path = {request.url.path: request for request in requests}
-            assert len(by_path) == len(requests) == len(branches)
-            for branch in branches:
-                explicit = {**configured, **snapshot}
-                if second is not None:
-                    name = branch.path.rsplit("/", 1)[1]
-                    fields = explicit.get(name, {})
-                    assert isinstance(fields, dict)
-                    explicit = fields
-                assert_request(by_path[branch.path], branch, _expected(branch, explicit))
+            [request] = requests
+            assert_request(request, case, _expected(case, {**configured, **snapshot}))
             requests.clear()
-            return {path: (request.url, request.content) for path, request in by_path.items()}
+            return request.url, request.content
 
         first = await check({})
         for override in overrides:
@@ -285,7 +266,8 @@ def test_provider_default_inventory() -> None:
     assert len(ordinary) == 20 and sum(ordinary.values()) == 31
     assert counts == ordinary | additional
     assert len(counts) == 24
-    assert counts.keys() <= CASES.keys()
+    bindings = {row.binding for row in V9_FIELDS}
+    assert len(bindings) == 25 and bindings <= CASES.keys()
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
@@ -293,14 +275,14 @@ def test_provider_default_inventory() -> None:
 async def test_zenrows_manual_options_and_conflicts(
     tmp_path: Path, operation: str, flag: str
 ) -> None:
-    key = ("web", "zenrows", operation)
+    auto = next(row for row in V9_FIELDS if row.key == ("web", "zenrows", operation))
+    key = auto.binding
     case = CASES[key]
-    auto = next(row for row in V9_FIELDS if row.key == key)
-    manual = V9Field(key, (flag,), False, True, "false")
+    manual = V9Field(auto.key, (flag,), False, True, "false")
     await _exercise(tmp_path / "manual", key, (), ({flag: True}, {flag: False}))
     for pin, conflict in ((auto, manual), (manual, auto)):
         async with _runtime(tmp_path / pin.path[0], key, (pin,)) as (runtime, requests):
-            with pytest.raises(OptionError):
+            with pytest.raises(InputFailure if operation == "fetch" else OptionError):
                 await _send(runtime, key, _fields((conflict,)))
             assert not requests
             assert await _send(runtime, key, {}) == case.result
@@ -313,24 +295,24 @@ async def test_provider_default_path(tmp_path: Path, row: V9Field) -> None:
     rows = (row,)
     former = _fields(rows)
     alternate = _fields(rows, alternate=True)
-    if row.key == OPEN_WEBSEARCH_ENGINES.key:
+    if row.binding == OPEN_WEBSEARCH_ENGINES.binding:
         trigger = (OPEN_WEBSEARCH_ENGINES,)
         engines = _fields(trigger)
         await _exercise(
             tmp_path / "entry",
-            row.key,
+            row.binding,
             (),
             (engines, _fields(trigger, alternate=True), {**engines, **alternate}),
         )
-        await _exercise(tmp_path / "engines", row.key, trigger, (former, alternate))
-        await _exercise(tmp_path / "both", row.key, trigger + rows, (alternate,))
-    await _exercise(tmp_path / "plain", row.key, (), (former, alternate))
-    await _exercise(tmp_path / "pinned", row.key, rows, (deepcopy(alternate),))
+        await _exercise(tmp_path / "engines", row.binding, trigger, (former, alternate))
+        await _exercise(tmp_path / "both", row.binding, trigger + rows, (alternate,))
+    await _exercise(tmp_path / "plain", row.binding, (), (former, alternate))
+    await _exercise(tmp_path / "pinned", row.binding, rows, (deepcopy(alternate),))
 
 
-@pytest.mark.parametrize("key", dict.fromkeys(row.key for row in V9_FIELDS), ids="-".join)
+@pytest.mark.parametrize("key", dict.fromkeys(row.binding for row in V9_FIELDS), ids="-".join)
 async def test_complete_v9_request(tmp_path: Path, key: CaseKey) -> None:
-    rows = tuple(row for row in V9_FIELDS if row.key == key)
-    if key == OPEN_WEBSEARCH_ENGINES.key:
+    rows = tuple(row for row in V9_FIELDS if row.binding == key)
+    if key == OPEN_WEBSEARCH_ENGINES.binding:
         rows = (OPEN_WEBSEARCH_ENGINES, *rows)
     await _exercise(tmp_path / "complete", key, (), (_fields(rows),))

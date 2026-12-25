@@ -7,25 +7,19 @@ import os
 import stat
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import TypeAlias
 
+from ..contracts.inventory import encode_inventory
+from ..contracts.requests import Request, parse_fetch_request, parse_search_request
+from ..contracts.results import ErrorResponse, Response, SuccessResponse
+from ..daemon.protocol import send_request
+from ..daemon.socket_probe import SocketState
+from ..daemon.status import read_status
 from ..errors import DaemonUnavailable, ErrorCode, GatewayError, InputFailure
-from ..models import (
-    ErrorResponse,
-    Request,
-    Response,
-    SearchRequest,
-    SuccessResponse,
-    URLFetchRequest,
-)
-from ..paths import RuntimePaths
-from ..protocol import send_request
-from ..provider_options import validate_options_map
-from ..request_ids import result_filename
-from ..search_request import parse_search_request
-from ..socket_probe import SocketState
-from ..status import read_status
+from ..observability.request_ids import result_filename
+from ..storage.paths import RuntimePaths
 from ..url_normalization import normalize_url
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,8 +56,12 @@ def _gateway_failure(code: ErrorCode) -> AdapterFailure:
 _OMITTED = object()
 
 
-def _focus(value: str | None) -> str | None:
-    return (value or "").strip() or None
+def _normalized_url(url: str) -> str:
+    try:
+        return normalize_url(url)
+    except InputFailure as exc:
+        failure = _gateway_failure(exc.code)
+    raise failure
 
 
 def _read_result(results_dir: Path, path_text: str) -> str:
@@ -101,6 +99,47 @@ def _read_result(results_dir: Path, path_text: str) -> str:
     raise AdapterFailure(None, "Search result unavailable or invalid")
 
 
+def _status_text(state: SocketState, shutting_down: bool, payload: str | None) -> str:
+    if state is SocketState.MISSING:
+        return json.dumps({"running": False, "providers": {}})
+    if state is not SocketState.LIVE:
+        raise AdapterFailure(None, "Unable to determine gateway status. Check the local daemon.")
+    if shutting_down:
+        raise _gateway_failure(ErrorCode.DAEMON_SHUTTING_DOWN)
+    if payload is None:
+        raise AdapterFailure(
+            None,
+            "Provider list unavailable. Check that the daemon is running a compatible version.",
+        )
+    return payload
+
+
+async def _execute(operation: Awaitable[Response], results_dir: Path | None = None) -> str:
+    try:
+        response = await operation
+        if isinstance(response, ErrorResponse):
+            raise _gateway_failure(response.error)
+        if not isinstance(response, SuccessResponse):
+            raise _gateway_failure(ErrorCode.PROTOCOL_ERROR)
+        if results_dir is None:
+            return response.text
+        return await asyncio.to_thread(_read_result, results_dir, response.text)
+    except AdapterFailure:
+        raise
+    except GatewayError as exc:
+        failure = _gateway_failure(exc.code)
+    except DaemonUnavailable:
+        failure = AdapterFailure(None, "Daemon unavailable. Run agent-search-gateway start.")
+    except OSError:
+        failure = AdapterFailure(None, "Communication with the daemon failed.")
+    except Exception:
+        _LOGGER.error("Unexpected gateway adapter failure")
+        failure = AdapterFailure(
+            None, "Unexpected gateway failure. Check the MCP server diagnostics."
+        )
+    raise failure
+
+
 class GatewayAdapter:
     def __init__(self, paths: RuntimePaths, client: SocketClient = send_request) -> None:
         self._paths = paths
@@ -108,45 +147,9 @@ class GatewayAdapter:
 
     async def status(self) -> str:
         observation = await read_status(self._paths.socket_file)
-        if observation.probe.state is SocketState.MISSING:
-            return json.dumps({"running": False, "providers": {}})
-        if observation.probe.state is not SocketState.LIVE:
-            raise AdapterFailure(
-                None, "Unable to determine gateway status. Check the local daemon."
-            )
-        if observation.shutting_down:
-            raise _gateway_failure(ErrorCode.DAEMON_SHUTTING_DOWN)
-        if observation.providers is None:
-            raise AdapterFailure(
-                None,
-                "Provider list unavailable. Check that the daemon is running a compatible version.",
-            )
-        return json.dumps({"running": True, "providers": dict(observation.providers)})
-
-    async def _execute(self, request: SearchRequest | URLFetchRequest) -> str:
-        try:
-            response = await self._client(self._paths.socket_file, request)
-            if isinstance(response, ErrorResponse):
-                raise _gateway_failure(response.error)
-            if not isinstance(response, SuccessResponse):
-                raise _gateway_failure(ErrorCode.PROTOCOL_ERROR)
-            if isinstance(request, URLFetchRequest):
-                return response.text
-            return await asyncio.to_thread(_read_result, self._paths.results_dir, response.text)
-        except AdapterFailure:
-            raise
-        except GatewayError as exc:
-            failure = _gateway_failure(exc.code)
-        except DaemonUnavailable:
-            failure = AdapterFailure(None, "Daemon unavailable. Run agent-search-gateway start.")
-        except OSError:
-            failure = AdapterFailure(None, "Communication with the daemon failed.")
-        except Exception:
-            _LOGGER.error("Unexpected gateway adapter failure")
-            failure = AdapterFailure(
-                None, "Unexpected gateway failure. Check the MCP server diagnostics."
-            )
-        raise failure
+        providers = observation.providers
+        payload = encode_inventory(providers) if providers is not None else None
+        return _status_text(observation.probe.state, observation.shutting_down, payload)
 
     async def search(self, fields: Mapping[str, object]) -> str:
         try:
@@ -155,15 +158,15 @@ class GatewayAdapter:
             if exc.code is not ErrorCode.EMPTY_QUERY:
                 raise
         else:
-            return await self._execute(request)
+            return await _execute(
+                self._client(self._paths.socket_file, request), self._paths.results_dir
+            )
         raise _gateway_failure(ErrorCode.EMPTY_QUERY)
 
     async def fetch(self, url: str, focus: str | None = None, *, options: object = _OMITTED) -> str:
-        try:
-            normalized = normalize_url(url)
-        except InputFailure as exc:
-            failure = _gateway_failure(exc.code)
-        else:
-            native = {} if options is _OMITTED else validate_options_map(options)
-            return await self._execute(URLFetchRequest(normalized, _focus(focus), options=native))
-        raise failure
+        fields: dict[str, object] = {"url": url, "focus": (focus or "").strip() or None}
+        if options is not _OMITTED:
+            fields["options"] = options
+        request = parse_fetch_request(fields)
+        normalized = replace(request, url=_normalized_url(request.url))
+        return await _execute(self._client(self._paths.socket_file, normalized))

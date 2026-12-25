@@ -6,20 +6,21 @@ from urllib.parse import quote, quote_plus, urlparse
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
-from agent_search_gateway.providers.web.decodo import DecodoAdapter
-from agent_search_gateway.providers.web.zenrows import ZenRowsAdapter
+from agent_search_gateway.providers.native.decodo.scrape import DecodoScrape
+from agent_search_gateway.providers.native.decodo.search import DecodoSearch
+from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 
 
 @pytest.mark.parametrize(
-    ("provider", "adapter_type"),
-    [("zenrows", ZenRowsAdapter), ("decodo", DecodoAdapter)],
+    ("provider", "web_type", "fetch_type"),
+    [("zenrows", ZenRowsSearch, ZenRowsFetch), ("decodo", DecodoSearch, DecodoScrape)],
     ids=["zenrows", "decodo"],
 )
 @pytest.mark.parametrize(
@@ -36,7 +37,8 @@ from tests.support.logging import structured_test_logger, without_debug_body_pre
 )
 async def test_native_redaction_with_registered_secret(
     provider: str,
-    adapter_type: type[ZenRowsAdapter] | type[DecodoAdapter],
+    web_type: type[ZenRowsSearch] | type[DecodoSearch],
+    fetch_type: type[ZenRowsFetch] | type[DecodoScrape],
     stage: str,
     outcome: str,
     caplog: pytest.LogCaptureFixture,
@@ -47,7 +49,7 @@ async def test_native_redaction_with_registered_secret(
     credential = secret.reveal()
     logger, stream = structured_test_logger(f"tests.{provider}.native-redaction", secrets=[secret])
     monkeypatch.setattr(logger, "propagate", True)
-    monkeypatch.setattr(f"agent_search_gateway.providers.web.{provider}._LOGGER", logger)
+    monkeypatch.setattr(f"{web_type.search.__module__}._LOGGER", logger)
     caplog.set_level(logging.DEBUG)
     requests: list[httpx.Request] = []
     response_bodies: list[str] = []
@@ -103,7 +105,13 @@ async def test_native_redaction_with_registered_secret(
         executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name=provider, logger=logger
         )
-        adapter = adapter_type(
+        web = web_type(
+            name=provider,
+            api_url=f"https://{provider}.example.test",
+            secret=secret,
+            http_executor=executor,
+        )
+        reader = fetch_type(
             name=provider,
             api_url=f"https://{provider}.example.test",
             secret=secret,
@@ -112,10 +120,8 @@ async def test_native_redaction_with_registered_secret(
 
         async def invoke() -> list[KeywordSearchHit] | URLFetchCandidate:
             if stage == "search":
-                return await adapter.search("PRIVATE_QUERY")
-            return await adapter.fetch(
-                normalize_url("https://example.com/page?query=PRIVATE_QUERY")
-            )
+                return await web.search("PRIVATE_QUERY")
+            return await reader.fetch(normalize_url("https://example.com/page?query=PRIVATE_QUERY"))
 
         if outcome == "success":
             result = await invoke()

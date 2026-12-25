@@ -7,22 +7,70 @@ import pytest
 
 from agent_search_gateway import config
 from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config.references import ResolvedProcessingPool
+from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.models import AgentInvocation, LLMInvocation
-from agent_search_gateway.providers.registry import ProviderRegistry
 from tests.support.native_config import resolve_with_postprocessor
+
+
+def test_same_model_has_separate_search_and_processing_defaults() -> None:
+    from tests.support.instance_config import declare
+
+    search_body = {"tools": [{"type": "web_search"}]}
+    rows = [
+        {"enabled": True, "model": "same", "extra_body": search_body},
+        {
+            "enabled": True,
+            "interface": "processing",
+            "model": "same",
+            "extra_body": {"tools": []},
+        },
+    ]
+    table = {"type": "llm", "protocol": "openai", "api_endpoint": "responses", "instances": rows}
+    (provider,) = declare({"providers": {"primary": table}})
+    assert provider.kind == "llm" and provider.active
+    assert (provider.protocol, provider.api_endpoint) == ("openai", "responses")
+    web, processing = provider.instances
+    assert [(i.order, i.key.instance, i.interface, i.model) for i in provider.instances] == [
+        (0, "web", "web", "same"),
+        (1, "processing", "processing", "same"),
+    ]
+    assert all(i.kind == "llm" and i.endpoint is None for i in provider.instances)
+    invocation = web.invocation
+    assert isinstance(invocation, LLMInvocation)
+    tools = invocation.extra_body["tools"]
+    assert isinstance(tools, list)
+    tools.append({"type": "request"})
+    search_body["tools"].clear()
+    assert web.defaults == {"tools": [{"type": "web_search"}]}
+    assert processing.defaults == {"tools": []}
 
 
 def _web_invocations(resolved: ResolvedConfig) -> tuple[LLMInvocation, ...]:
     return tuple(
         item
         for provider in resolved.providers
-        if "web" in provider.interfaces
-        and isinstance(item := provider.interfaces["web"].invocation, LLMInvocation)
+        for instance in provider.instances
+        if instance.interface == "web" and isinstance(item := instance.invocation, LLMInvocation)
     )
 
 
-def test_alias_search_tables_opt_in_once_in_declaration_order(tmp_path: Path) -> None:
+def _processing_invocations(
+    resolved: ResolvedConfig, pool: ResolvedProcessingPool
+) -> tuple[LLMInvocation, ...]:
+    instances = {item.key: item for provider in resolved.providers for item in provider.instances}
+    invocations = []
+    for key in pool.keys:
+        instance = instances[key]
+        assert instance.enabled and instance.interface == "processing"
+        invocation = instance.invocation
+        assert isinstance(invocation, LLMInvocation)
+        invocations.append(invocation)
+    return tuple(invocations)
+
+
+def test_web_instances_opt_in_in_provider_declaration_order(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(
         """
@@ -31,6 +79,11 @@ def test_alias_search_tables_opt_in_once_in_declaration_order(tmp_path: Path) ->
         credentials = [{ api_url = "https://fetch.test", api_key_env = "FETCH" }]
         protocol = "openai"
         api_endpoint = "chat_completions"
+
+        [[providers.fetch.instances]]
+        interface = "processing"
+        model = "fetch-only"
+        enabled = true
 
         [providers.zeta]
         type = "llm"
@@ -44,33 +97,32 @@ def test_alias_search_tables_opt_in_once_in_declaration_order(tmp_path: Path) ->
         protocol = "anthropic"
         api_endpoint = "messages"
 
-        [providers.alpha.web]
+        [[providers.alpha.instances]]
         enabled = true
         model = "second"
         extra_body.max_tokens = 32
 
-        [providers.zeta.web]
+        [[providers.zeta.instances]]
         enabled = true
         model = "first"
 
         [fetch_llm]
-        providers = [{ provider = "fetch", model = "fetch-only" }]
+        providers = [{ provider = "fetch", instance = "processing" }]
 
-        [providers.antigravity.web]
+        [[providers.antigravity.instances]]
         enabled = true
         """,
         encoding="utf-8",
     )
     data = config.load_toml(path)
     original = copy.deepcopy(data)
-    resolved = resolve_config(data, ProviderRegistry(), {"FETCH": "a", "ZETA": "b", "ALPHA": "c"})
+    resolved = resolve_config(data, {}, {"FETCH": "a", "ZETA": "b", "ALPHA": "c"})
     assert _web_invocations(resolved) == (
         LLMInvocation("zeta", "first"),
         LLMInvocation("alpha", "second", {"max_tokens": 32}),
     )
-    assert resolved.providers[-1].interfaces["web"].invocation == AgentInvocation(
-        "antigravity", None
-    )
+    assert resolved.fetch_llm.public_pool.keys == (InstanceKey("fetch", "processing"),)
+    assert resolved.providers[-1].instances[0].invocation == AgentInvocation("antigravity", None)
     assert data == original
 
 
@@ -89,13 +141,18 @@ def test_alias_search_tables_opt_in_once_in_declaration_order(tmp_path: Path) ->
         pytest.param({"model": "m", "extra_body": []}, ".extra_body", id="array-body"),
     ],
 )
-def test_llm_alias_requires_one_complete_default(search: object, suffix: str) -> None:
+def test_llm_instance_requires_one_complete_default(search: object, suffix: str) -> None:
     web = {"enabled": True, **search} if isinstance(search, dict) else search
-    alias = {"type": "llm", "protocol": "openai", "api_endpoint": "chat_completions", "web": web}
+    alias = {
+        "type": "llm",
+        "protocol": "openai",
+        "api_endpoint": "chat_completions",
+        "instances": [web],
+    }
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor({"providers": {"main": alias}}, {})
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert f"providers.main.web{suffix}" in str(caught.value)
+    assert f"providers.main.instances[0]{suffix}" in str(caught.value)
     assert "private-value" not in str(caught.value)
 
 
@@ -104,7 +161,7 @@ def test_search_requires_nonblank_parent_aliases() -> None:
         "type": "llm",
         "protocol": "openai",
         "api_endpoint": "responses",
-        "web": {"enabled": True, "model": "m"},
+        "instances": [{"enabled": True, "model": "m"}],
     }
     for name in (" ", ""):
         with pytest.raises(ConfigFailure, match="name must be non-empty"):
@@ -116,30 +173,33 @@ def test_llm_search_checks_the_parent_protocol() -> None:
         "type": "llm",
         "protocol": "openai",
         "api_endpoint": "messages",
-        "web": {"enabled": True, "model": "m"},
+        "instances": [{"enabled": True, "model": "m"}],
     }
     with pytest.raises(ConfigFailure, match=r"providers\.main.*protocol/endpoint"):
         resolve_with_postprocessor({"providers": {"main": alias}}, {})
 
 
 def test_llm_search_owns_trusted_tools_without_reading_unused_aliases_or_fetch() -> None:
-    body = {"tools": [{"type": "web_search"}], "vendor": {"credentials": "configured"}}
+    body = {"tools": [{"type": "web_search"}], "vendor": {"mode": "configured"}}
     alias = {
         "type": "llm",
         "protocol": "openai",
         "api_endpoint": "responses",
-        "web": {"enabled": True, "model": "m", "extra_body": body},
+        "instances": [
+            {"enabled": True, "model": "m", "extra_body": body},
+            _processor("common", "fetch"),
+        ],
         "credentials": [{"api_url": "https://main.test", "api_key_env": "MAIN"}],
     }
     data = {
         "providers": {
-            "ignored": {**alias, "web": {}, "credentials": [{"api_key_env": "MISSING"}]},
+            "ignored": {**alias, "instances": [{}], "credentials": [{"api_key_env": "MISSING"}]},
             "main": alias,
         },
-        "fetch_llm": {"providers": [{"provider": "main", "model": "fetch"}]},
+        "fetch_llm": {"providers": [{"provider": "main", "instance": "common"}]},
     }
     original = copy.deepcopy(data)
-    resolved = resolve_config(data, ProviderRegistry(), {"MAIN": "test"})
+    resolved = resolve_config(data, {}, {"MAIN": "test"})
     assert not resolved.providers[0].active
     (item,) = _web_invocations(resolved)
     assert item == LLMInvocation("main", "m", body)
@@ -157,9 +217,11 @@ def test_removed_search_lists_need_explicit_migration(kind: str, count: int) -> 
     entry = {"provider": "primary", "model": "private-model"}
     data[f"search_{kind}"] = {"providers": [entry] * count}
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
-    assert f"search_{kind}.providers" in str(caught.value)
-    assert "providers.<name>.web" in str(caught.value)
+        resolve_config(data, {}, _environment())
+    target = "<name>" if kind == "llm" else "antigravity"
+    assert f"search_{kind} was removed. Migrate to [[providers.{target}.instances]]." in str(
+        caught.value
+    )
     assert "private-model" not in str(caught.value)
 
 
@@ -174,9 +236,24 @@ def test_duplicate_search_table_is_a_parse_error(tmp_path: Path, kind: str) -> N
     assert "removed" not in str(caught.value)
 
 
+def _processor(name: str, model: str, **fields: object) -> dict[str, object]:
+    return {"interface": "processing", "enabled": True, "name": name, "model": model, **fields}
+
+
 def _config(*, search: bool = True) -> dict[str, object]:
+    primary = [_processor("common", "fetch-model", extra_body={"scope": {"name": "fetch"}})]
+    secondary = [
+        _processor("common", "fetch-model", extra_body={"scope": {"name": "fetch"}}),
+        _processor("judge", "judge-model", extra_body={"scope": {"name": "judge"}}),
+    ]
+    if search:
+        primary.append({"enabled": True, "model": "search-one", "extra_body": {"entry": {"id": 1}}})
+        secondary.append(
+            {"enabled": True, "model": "global-model", "extra_body": {"scope": {"name": "global"}}}
+        )
     aliases: dict[str, dict[str, object]] = {
         "primary": {
+            "instances": primary,
             "type": "llm",
             "protocol": "openai",
             "api_endpoint": "chat_completions",
@@ -185,6 +262,7 @@ def _config(*, search: bool = True) -> dict[str, object]:
             ],
         },
         "secondary": {
+            "instances": secondary,
             "type": "llm",
             "protocol": "openai",
             "api_endpoint": "chat_completions",
@@ -197,46 +275,13 @@ def _config(*, search: bool = True) -> dict[str, object]:
             ],
         },
     }
-    if search:
-        aliases["primary"]["web"] = {
-            "enabled": True,
-            "model": "search-one",
-            "extra_body": {"entry": {"id": 1}},
-        }
-        aliases["secondary"]["web"] = {
-            "enabled": True,
-            "model": "global-model",
-            "extra_body": {"scope": {"name": "global"}},
-        }
     return {
         "providers": aliases,
         "fetch_llm": {
-            "providers": [
-                {
-                    "provider": "secondary",
-                    "model": "fetch-model",
-                    "extra_body": {"scope": {"name": "fetch"}},
-                }
-            ],
-            "judge": {
-                "providers": [
-                    {
-                        "provider": "secondary",
-                        "model": "judge-model",
-                        "extra_body": {"scope": {"name": "judge"}},
-                    }
-                ]
-            },
+            "providers": [{"provider": "secondary", "instance": "common"}],
+            "judge": {"providers": [{"provider": "secondary", "instance": "judge"}]},
             "safety": {},
-            "content_clean": {
-                "providers": [
-                    {
-                        "provider": "primary",
-                        "model": "fetch-model",
-                        "extra_body": {"scope": {"name": "fetch"}},
-                    }
-                ]
-            },
+            "content_clean": {"providers": [{"provider": "primary", "instance": "common"}]},
             "focus_summary": {},
         },
     }
@@ -260,8 +305,14 @@ def _native_config(protocol: str, endpoint: str, options: dict[str, object]) -> 
     credentials[0].update(
         api_url="https://proxy.example.test/v1", max_concurrency=3, min_interval_seconds=0.25
     )
-    entry = {"provider": "primary", "model": "arbitrary-model", "extra_body": options}
-    alias["web"] = {"enabled": True, "model": "arbitrary-model", "extra_body": options}
+    aliases = data["providers"]
+    assert isinstance(aliases, dict)
+    aliases["secondary"]["instances"] = []
+    alias["instances"] = [
+        {"enabled": True, "model": "arbitrary-model", "extra_body": options},
+        _processor("common", "arbitrary-model", extra_body=options),
+    ]
+    entry = {"provider": "primary", "instance": "common"}
     data["fetch_llm"] = {
         "provider_strategy": "fill_first",
         "providers": [entry],
@@ -286,7 +337,7 @@ def test_native_pair_resolves_for_referenced_alias(
     aliases = data["providers"]
     assert isinstance(aliases, dict)
     aliases["secondary"].update(protocol="anthropic", api_endpoint="messages")
-    resolved = resolve_config(data, ProviderRegistry(), {"LLM_A_ENV": "test-identity"})
+    resolved = resolve_config(data, {}, {"LLM_A_ENV": "test-identity"})
     provider, inactive = resolved.providers
     assert not inactive.active and not inactive.credentials
     assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
@@ -304,11 +355,16 @@ def test_native_pair_resolves_for_referenced_alias(
         "arbitrary-model",
         options,
     )
-    assert first.extra_body is not resolved.fetch_llm.public_pool.invocations[0].extra_body
-    assert resolved.fetch_llm.public_pool.invocations == (first,)
+    pool = resolved.fetch_llm.public_pool
+    assert pool.keys == (InstanceKey("primary", "common"),)
+    (common,) = _processing_invocations(resolved, pool)
+    assert first.extra_body is not common.extra_body
+    assert common == first
     assert resolved.fetch_llm.public_pool.provider_strategy == "fill_first"
     for stage in _STAGES:
-        assert getattr(resolved.fetch_llm, stage).invocations == (first,)
+        stage_pool = getattr(resolved.fetch_llm, stage)
+        assert stage_pool.keys == pool.keys
+        assert _processing_invocations(resolved, stage_pool) == (first,)
 
 
 @pytest.mark.parametrize("stage", ["", "judge"])
@@ -327,7 +383,7 @@ def test_fetch_llm_rejects_unknown_fields(stage: str, invocation: bool, field: s
         path += ".providers[0]"
     table[field] = "private-value"
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert path in caught.value.message
     assert "private" not in caught.value.message
@@ -338,9 +394,9 @@ def _assert_native_option_error(
 ) -> None:
     data = _native_config(protocol, endpoint, options)
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert f"providers.primary.web.extra_body.{field}" in str(caught.value)
+    assert f"providers.primary.instances[0].extra_body.{field}" in str(caught.value)
     assert "private-value" not in str(caught.value)
 
 
@@ -362,22 +418,25 @@ def test_native_owned_fields_are_rejected(
 
 
 @pytest.mark.parametrize("scope", ["fetch_llm", *[f"fetch_llm.{s}" for s in _STAGES]])
-def test_native_options_validate_original_pool_positions(scope: str) -> None:
+def test_native_options_validate_referenced_processing_instances(scope: str) -> None:
     data = _native_config("openai", "responses", {})
     fetch = data["fetch_llm"]
     assert isinstance(fetch, dict)
     table = fetch if scope == "fetch_llm" else fetch[scope.split(".")[1]]
     assert isinstance(table, dict)
-    invalid = {"provider": "primary", "model": "shadowed", "extra_body": {"input": "private-value"}}
+    instances = _primary(data)["instances"]
+    assert isinstance(instances, list)
     if scope == "fetch_llm":
+        instances.append(_processor("valid", "shadowed", extra_body={}))
         for stage in _STAGES:
-            fetch[stage]["providers"].append({**invalid, "extra_body": {}})
-    index = len(table["providers"])
-    table["providers"].append(invalid)
+            fetch[stage]["providers"].append({"provider": "primary", "instance": "valid"})
+    index = len(instances)
+    instances.append(_processor("invalid", "shadowed", extra_body={"input": "private-value"}))
+    table["providers"].append({"provider": "primary", "instance": "invalid"})
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert f"{scope}.providers[{index}].extra_body.input" in str(caught.value)
+    assert f"providers.primary.instances[{index}].extra_body.input" in str(caught.value)
     assert "private-value" not in str(caught.value)
 
 
@@ -397,7 +456,7 @@ def test_native_flags_accept_only_literal_false(
         options = {"max_tokens": 5, field: value}
         if value is False:
             resolved = resolve_config(
-                _native_config(protocol, endpoint, options), ProviderRegistry(), _environment()
+                _native_config(protocol, endpoint, options), {}, _environment()
             )
             assert _web_invocations(resolved)[0].extra_body[field] is False
         else:
@@ -434,21 +493,26 @@ def test_messages_requires_budget_in_each_configured_pool(scope: str) -> None:
     assert isinstance(fetch, dict)
     table = fetch[scope.split(".")[1]] if "." in scope else data[scope]
     assert isinstance(table, dict)
-    table["providers"][0] = {"provider": "primary", "model": "missing-budget"}
+    instances = _primary(data)["instances"]
+    assert isinstance(instances, list)
+    instances.append(_processor("missing", "missing-budget"))
+    table["providers"][0] = {"provider": "primary", "instance": "missing"}
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
-    assert f"{scope}.providers[0].extra_body.max_tokens" in str(caught.value)
+        resolve_config(data, {}, _environment())
+    assert "providers.primary.instances[2].extra_body.max_tokens" in str(caught.value)
 
 
 def test_unknown_native_invocation_reports_path_without_alias_value() -> None:
     data = _native_config("openai", "responses", {})
     fetch = data["fetch_llm"]
     assert isinstance(fetch, dict)
-    fetch["providers"].append({"provider": "private-alias-value", "model": "private-model"})
+    fetch["providers"].append({"provider": "private-alias-value", "instance": "private-model"})
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert "fetch_llm.providers[1].provider" in str(caught.value)
+    assert "fetch_llm.providers[1] must reference an enabled LLM processing instance" in str(
+        caught.value
+    )
     assert "private-alias-value" not in str(caught.value)
     assert "private-model" not in str(caught.value)
 
@@ -462,7 +526,7 @@ def test_native_pair_requires_both_nonempty_strings(key: str, fields: dict[str, 
     if fields:
         primary[key] = fields["value"]
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert f"providers.primary.{key}" in str(caught.value)
 
@@ -471,22 +535,28 @@ def test_native_pair_requires_both_nonempty_strings(key: str, fields: dict[str, 
 def test_stage_pools_can_supply_all_four_models_without_public_entries(
     public: dict[str, object],
 ) -> None:
+    aliases = _config(search=False)["providers"]
+    assert isinstance(aliases, dict)
+    aliases["primary"]["instances"] = []
+    aliases["secondary"]["instances"] = [_processor(stage, stage) for stage in _STAGES]
     data = {
-        "providers": _config(search=False)["providers"],
+        "providers": aliases,
         "fetch_llm": {
             **public,
             **{
-                stage: {"providers": [{"provider": "secondary", "model": stage}]}
+                stage: {"providers": [{"provider": "secondary", "instance": stage}]}
                 for stage in _STAGES
             },
         },
     }
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
-    assert not resolved.fetch_llm.public_pool.invocations
+    resolved = resolve_config(data, {}, _environment())
+    assert not resolved.fetch_llm.public_pool.keys
     assert _web_invocations(resolved) == ()
     assert [provider.name for provider in resolved.providers if provider.active] == ["secondary"]
     for stage in _STAGES:
-        (member,) = getattr(resolved.fetch_llm, stage).invocations
+        pool = getattr(resolved.fetch_llm, stage)
+        assert pool.keys == (InstanceKey("secondary", stage),)
+        (member,) = _processing_invocations(resolved, pool)
         assert (member.provider, member.model, member.extra_body) == ("secondary", stage, {})
 
 
@@ -494,13 +564,13 @@ def test_fetch_strategies_belong_to_their_own_pools() -> None:
     data = {
         "providers": _config()["providers"],
         "fetch_llm": {
-            "providers": [{"provider": "primary", "model": "m"}],
+            "providers": [{"provider": "primary", "instance": "common"}],
             "provider_strategy": "fill_first",
             "safety": {"provider_strategy": "round_robin"},
             "content_clean": {"provider_strategy": "fill_first"},
         },
     }
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
     assert resolved.fetch_llm.public_pool.provider_strategy == "fill_first"
     assert (
         resolved.fetch_llm.judge.provider_strategy
@@ -512,38 +582,48 @@ def test_fetch_strategies_belong_to_their_own_pools() -> None:
 
 @pytest.mark.parametrize("missing", [None, *_STAGES])
 def test_every_fetch_stage_needs_effective_candidates(missing: str | None) -> None:
-    data = {
-        "providers": _config()["providers"],
-        "fetch_llm": {
-            stage: {"providers": [{"provider": "primary", "model": stage}]}
-            for stage in _STAGES
-            if missing is not None and stage != missing
-        },
+    data = _config()
+    _primary(data)["instances"] = [_processor(stage, stage) for stage in _STAGES]
+    data["fetch_llm"] = {
+        stage: {"providers": [{"provider": "primary", "instance": stage}]}
+        for stage in _STAGES
+        if missing is not None and stage != missing
     }
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"fetch_llm.{missing or 'judge'}" in str(caught.value)
     assert "providers" in str(caught.value)
 
 
 @pytest.mark.parametrize("stage", [None, *_STAGES])
-def test_same_fetch_pool_rejects_duplicate_identity_despite_different_body(
-    stage: str | None,
-) -> None:
-    member = {"provider": "primary", "model": "m"}
-    duplicates = {"providers": [member, {**member, "extra_body": {"private": "payload-marker"}}]}
-    fetch = duplicates if stage is None else {"providers": [member], stage: duplicates}
+def test_same_fetch_pool_rejects_duplicate_instance_references(stage: str | None) -> None:
+    data = _config()
+    _primary(data)["instances"] = [
+        _processor("common", "m", extra_body={"private": "payload-marker"})
+    ]
+    member = {"provider": "primary", "instance": "common"}
+    duplicates = {"providers": [member, dict(member)]}
+    data["fetch_llm"] = duplicates if stage is None else {"providers": [member], stage: duplicates}
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(
-            {"providers": _config()["providers"], "fetch_llm": fetch},
-            ProviderRegistry(),
-            _environment(),
-        )
+        resolve_config(data, {}, _environment())
     path = "fetch_llm" if stage is None else f"fetch_llm.{stage}"
     assert caught.value.code == ErrorCode.CONFIG_ERROR
-    assert f"{path}.providers[1]" in str(caught.value)
-    assert "duplicate" in str(caught.value)
+    assert f"{path}.providers[1] duplicates {path}.providers[0]" in str(caught.value)
+    assert "payload-marker" not in str(caught.value)
+
+
+@pytest.mark.parametrize("stage", [None, *_STAGES])
+def test_processing_references_cannot_override_the_same_instance_body(stage: str | None) -> None:
+    data = _config()
+    member = {"provider": "primary", "instance": "common"}
+    overrides = {"providers": [member, {**member, "extra_body": {"private": "payload-marker"}}]}
+    data["fetch_llm"] = overrides if stage is None else {"providers": [member], stage: overrides}
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, {}, _environment())
+    path = "fetch_llm" if stage is None else f"fetch_llm.{stage}"
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"{path}.providers[1].extra_body was removed" in str(caught.value)
     assert "payload-marker" not in str(caught.value)
 
 
@@ -557,7 +637,7 @@ def test_same_fetch_pool_rejects_duplicate_identity_despite_different_body(
         ([None], "[0]"),
         ([[]], "[0]"),
         *[
-            ([{"model": "m", **fields}], "[0].provider")
+            ([{"instance": "common", **fields}], "[0].provider")
             for fields in (
                 {},
                 {"provider": ""},
@@ -566,17 +646,21 @@ def test_same_fetch_pool_rejects_duplicate_identity_despite_different_body(
             )
         ],
         *[
-            ([{"provider": "primary", **fields}], "[0].model")
+            ([{"provider": "primary", **fields}], "[0].instance")
             for fields in (
                 {},
-                {"model": ""},
-                {"model": " "},
-                {"model": 2},
+                {"instance": ""},
+                {"instance": " "},
+                {"instance": 2},
             )
         ],
         *[
-            ([{"provider": "primary", "model": "m", "extra_body": value}], "[0].extra_body")
+            ([{"provider": "primary", "instance": "common", "extra_body": value}], "[0].extra_body")
             for value in (None, ["bad"], "private-marker", False)
+        ],
+        *[
+            ([{"provider": "primary", "model": value}], "[0].model was removed")
+            for value in ("", " ", 2, "m")
         ],
     ],
 )
@@ -584,14 +668,14 @@ def test_invalid_invocation_reports_field_without_values(
     scope: str, entries: object, suffix: str
 ) -> None:
     table = {"providers": entries}
-    fetch: dict[str, object] = {"providers": [{"provider": "primary", "model": "m"}]}
+    fetch: dict[str, object] = {"providers": [{"provider": "primary", "instance": "common"}]}
     data = {"providers": _config()["providers"], "fetch_llm": fetch}
     if scope == "fetch_llm.judge":
         fetch["judge"] = table
     else:
         data[scope] = table
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"{scope}.providers{suffix}" in str(caught.value)
     assert "private-marker" not in str(caught.value)
@@ -601,16 +685,15 @@ def test_invalid_invocation_reports_field_without_values(
     "legacy", [{}, None, {"default_max_concurrency": 2}, {"extra_body": "private-marker"}]
 )
 def test_global_default_presence_requires_explicit_migration(legacy: object) -> None:
-    data = {
-        "global_default_llm": legacy,
-        "fetch_llm": {"providers": [{"provider": "primary", "model": "m"}]},
-    }
+    data = _config()
+    data["global_default_llm"] = legacy
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code == ErrorCode.CONFIG_ERROR
-    assert "global_default_llm" in str(caught.value)
-    assert "providers.<name>.web" in str(caught.value)
-    assert "README.md#fetch-llm-configuration-migration" in str(caught.value)
+    assert (
+        "global_default_llm was removed. Migrate to explicit LLM instances and fetch_llm pools."
+        in str(caught.value)
+    )
     assert "private-marker" not in str(caught.value)
 
 
@@ -625,66 +708,83 @@ def test_legacy_fetch_fields_require_migration_even_with_new_entries(
 ) -> None:
     legacy: dict[str, object] = {key: value}
     if mixed:
-        legacy["providers"] = [{"provider": "primary", "model": "m"}]
-    data = {
-        "fetch_llm": legacy if stage is None else {stage: legacy},
-    }
+        legacy["providers"] = [{"provider": "primary", "instance": "common"}]
+    data = _config()
+    fetch = data["fetch_llm"]
+    assert isinstance(fetch, dict)
+    if stage is None:
+        data["fetch_llm"] = legacy
+    else:
+        fetch[stage] = legacy
     path = "fetch_llm" if stage is None else f"fetch_llm.{stage}"
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code == ErrorCode.CONFIG_ERROR
-    assert f"{path}.{key}" in str(caught.value)
-    assert f"{path}.providers" in str(caught.value)
-    assert "README.md#fetch-llm-configuration-migration" in str(caught.value)
+    assert f"{path}.{key} was removed. Configure an LLM processing instance" in str(caught.value)
+    assert "reference it by provider and instance in the pool's providers array." in str(
+        caught.value
+    )
     assert "marker-value" not in str(caught.value)
 
 
 def test_invocation_identity_and_extra_body_are_scoped_to_each_pool() -> None:
     nested = ["public"]
-    entry = {"provider": "primary", "model": "m", "extra_body": {"nested": nested}}
-    stage_entry = {**entry, "extra_body": {"nested": ["stage"]}}
+    public_body = {"nested": nested}
+    stage_body = {"nested": ["stage"]}
     aliases = _config()["providers"]
     assert isinstance(aliases, dict)
-    aliases["primary"]["web"] = {"enabled": True, "model": "m", "extra_body": entry["extra_body"]}
-    aliases["secondary"]["web"] = {
-        "enabled": True,
-        "model": "m",
-        "extra_body": stage_entry["extra_body"],
-    }
+    aliases["primary"]["instances"] = [
+        {"enabled": True, "model": "m", "extra_body": public_body},
+        _processor("common", "m", extra_body=public_body),
+        _processor("Common", "M"),
+        _processor("judge", "m", extra_body=stage_body),
+    ]
+    aliases["secondary"]["instances"] = [{"enabled": True, "model": "m", "extra_body": stage_body}]
     aliases["Primary"] = aliases["primary"]
     data = {
         "providers": aliases,
         "fetch_llm": {
             "providers": [
-                entry,
-                {"provider": "primary", "model": "M"},
-                {"provider": "Primary", "model": "m"},
+                {"provider": "primary", "instance": "common"},
+                {"provider": "primary", "instance": "Common"},
+                {"provider": "Primary", "instance": "common"},
             ],
-            "judge": {"providers": [stage_entry]},
+            "judge": {"providers": [{"provider": "primary", "instance": "judge"}]},
             "safety": {"providers": []},
         },
     }
     original = copy.deepcopy(data)
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
     assert data == original
-    assert [(item.provider, item.model) for item in resolved.fetch_llm.public_pool.invocations] == [
+    assert resolved.fetch_llm.public_pool.keys == (
+        InstanceKey("primary", "common"),
+        InstanceKey("primary", "Common"),
+        InstanceKey("Primary", "common"),
+    )
+    assert resolved.fetch_llm.judge.keys == (InstanceKey("primary", "judge"),)
+    assert [
+        (item.provider, item.model)
+        for item in _processing_invocations(resolved, resolved.fetch_llm.public_pool)
+    ] == [
         ("primary", "m"),
         ("primary", "M"),
         ("Primary", "m"),
     ]
-    assert (
-        resolved.fetch_llm.safety.invocations == resolved.fetch_llm.focus_summary.invocations == ()
-    )
+    assert resolved.fetch_llm.safety.keys == resolved.fetch_llm.focus_summary.keys == ()
     assert resolved.fetch_llm.public_pool.provider_strategy == "round_robin"
-    assert resolved.fetch_llm.judge.invocations[0].extra_body == {"nested": ["stage"]}
-    assert resolved.fetch_llm.public_pool.invocations[1].extra_body == {}
+    assert _processing_invocations(resolved, resolved.fetch_llm.judge)[0].extra_body == {
+        "nested": ["stage"]
+    }
+    assert _processing_invocations(resolved, resolved.fetch_llm.public_pool)[1].extra_body == {}
     assert [item.extra_body for item in _web_invocations(resolved)] == [
         {"nested": ["public"]},
         {"nested": ["stage"]},
         {"nested": ["public"]},
     ]
     nested.append("changed")
-    assert resolved.fetch_llm.public_pool.invocations[0].extra_body == {"nested": ["public"]}
+    assert _processing_invocations(resolved, resolved.fetch_llm.public_pool)[0].extra_body == {
+        "nested": ["public"]
+    }
     assert _web_invocations(resolved)[0].extra_body == {"nested": ["public"]}
     assert (
         _web_invocations(resolved)[0].extra_body["nested"]
@@ -695,14 +795,14 @@ def test_invocation_identity_and_extra_body_are_scoped_to_each_pool() -> None:
 @pytest.mark.parametrize("stage", [None, *_STAGES])
 @pytest.mark.parametrize("value", [None, True, 1, [], {}, "", "private-marker"])
 def test_invalid_fetch_strategy_reports_its_pool(stage: str | None, value: object) -> None:
-    fetch: dict[str, object] = {"providers": [{"provider": "primary", "model": "m"}]}
+    fetch: dict[str, object] = {"providers": [{"provider": "primary", "instance": "common"}]}
     if stage is None:
         fetch["provider_strategy"] = value
     else:
         fetch[stage] = {"provider_strategy": value}
     data = {"providers": _config()["providers"], "fetch_llm": fetch}
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     path = "fetch_llm" if stage is None else f"fetch_llm.{stage}"
     assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"{path}.provider_strategy" in str(caught.value)
@@ -716,39 +816,48 @@ def test_fetch_only_alias_resolves_and_validates_every_credential(stage: str | N
     aliases["secondary"]["credentials"].append(
         {"api_url": "https://backup.example.test", "api_key_env": "BACKUP_ENV"}
     )
-    only = {"providers": [{"provider": "secondary", "model": "m"}]}
+    aliases["secondary"]["instances"] = [_processor("common", "m")]
+    aliases["primary"]["instances"] = [] if stage is None else [_processor("common", "m")]
+    only = {"providers": [{"provider": "secondary", "instance": "common"}]}
     fetch = (
         only
         if stage is None
         else {
-            "providers": [{"provider": "primary", "model": "m"}],
+            "providers": [{"provider": "primary", "instance": "common"}],
             stage: only,
         }
     )
     data = {"providers": aliases, "fetch_llm": fetch}
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert "providers.secondary.credentials[1].api_key_env" in str(caught.value)
-    resolved = resolve_config(
-        data, ProviderRegistry(), {**_environment(), "BACKUP_ENV": "synthetic"}
-    )
+    resolved = resolve_config(data, {}, {**_environment(), "BACKUP_ENV": "synthetic"})
     (provider,) = [item for item in resolved.providers if item.name == "secondary"]
     assert [item.api_key_env for item in provider.credentials] == ["LLM_B_ENV", "BACKUP_ENV"]
 
 
 def test_llm_config_accepts_public_pool_and_explicit_search() -> None:
     data = _config(search=False)
-    _primary(data)["web"] = {"enabled": True, "model": "m-search"}
+    aliases = data["providers"]
+    assert isinstance(aliases, dict)
+    aliases["primary"]["instances"] = [
+        {"enabled": True, "model": "m-search"},
+        _processor("common", "m-a"),
+    ]
+    aliases["secondary"]["instances"] = [_processor("common", "m-b")]
     data["fetch_llm"] = {
         "providers": [
-            {"provider": "secondary", "model": "m-b"},
-            {"provider": "primary", "model": "m-a"},
+            {"provider": "secondary", "instance": "common"},
+            {"provider": "primary", "instance": "common"},
         ]
     }
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
 
-    assert [(item.provider, item.model) for item in resolved.fetch_llm.public_pool.invocations] == [
+    assert [
+        (item.provider, item.model)
+        for item in _processing_invocations(resolved, resolved.fetch_llm.public_pool)
+    ] == [
         ("secondary", "m-b"),
         ("primary", "m-a"),
     ]
@@ -757,13 +866,13 @@ def test_llm_config_accepts_public_pool_and_explicit_search() -> None:
     ]
     assert {provider.name for provider in resolved.providers} == {"primary", "secondary"}
     with pytest.raises(FrozenInstanceError):
-        resolved.fetch_llm.public_pool.invocations = ()  # type: ignore[misc]
+        resolved.fetch_llm.public_pool.keys = ()  # type: ignore[misc]
 
 
 def test_llm_config_preserves_independent_search_and_fetch_invocations() -> None:
     data = _config()
     original = copy.deepcopy(data)
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
 
     assert [
         (provider.name, provider.credentials[0].max_concurrency) for provider in resolved.providers
@@ -779,9 +888,9 @@ def test_llm_config_preserves_independent_search_and_fetch_invocations() -> None
     assert _web_invocations(resolved)[0].extra_body == {"entry": {"id": 1}}
     assert _web_invocations(resolved)[1].extra_body == {"scope": {"name": "global"}}
 
-    (judge,) = resolved.fetch_llm.judge.invocations
-    (common,) = resolved.fetch_llm.public_pool.invocations
-    (clean,) = resolved.fetch_llm.content_clean.invocations
+    (judge,) = _processing_invocations(resolved, resolved.fetch_llm.judge)
+    (common,) = _processing_invocations(resolved, resolved.fetch_llm.public_pool)
+    (clean,) = _processing_invocations(resolved, resolved.fetch_llm.content_clean)
     assert (judge.provider, judge.model, judge.extra_body) == (
         "secondary",
         "judge-model",
@@ -797,13 +906,11 @@ def test_llm_config_preserves_independent_search_and_fetch_invocations() -> None
         "fetch-model",
         {"scope": {"name": "fetch"}},
     )
-    assert (
-        resolved.fetch_llm.safety.invocations == resolved.fetch_llm.focus_summary.invocations == ()
-    )
+    assert resolved.fetch_llm.safety.keys == resolved.fetch_llm.focus_summary.keys == ()
     assert data == original
     aliases = data["providers"]
     assert isinstance(aliases, dict)
-    aliases["secondary"]["web"]["extra_body"]["scope"]["name"] = "mutated"
+    aliases["secondary"]["instances"][2]["extra_body"]["scope"]["name"] = "mutated"
     assert _web_invocations(resolved)[1].extra_body == {"scope": {"name": "global"}}
     assert _web_invocations(resolved)[1].extra_body is not common.extra_body
 
@@ -815,7 +922,10 @@ def test_referenced_llm_alias_resolves_ordered_credentials() -> None:
                 "type": "llm",
                 "protocol": "openai",
                 "api_endpoint": "chat_completions",
-                "web": {"enabled": True, "model": "search-model"},
+                "instances": [
+                    {"enabled": True, "model": "search-model"},
+                    _processor("common", "global-model"),
+                ],
                 "credentials": [
                     {"api_url": "https://first.example.test", "api_key_env": "LLM_A_ENV"},
                     {
@@ -828,10 +938,10 @@ def test_referenced_llm_alias_resolves_ordered_credentials() -> None:
                 ],
             },
         },
-        "fetch_llm": {"providers": [{"provider": "primary", "model": "global-model"}]},
+        "fetch_llm": {"providers": [{"provider": "primary", "instance": "common"}]},
     }
     original = copy.deepcopy(data)
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
     assert len(resolved.providers) == 1
     provider = resolved.providers[0]
     assert (provider.name, provider.protocol, provider.api_endpoint) == (
@@ -857,8 +967,13 @@ def test_referenced_llm_alias_resolves_ordered_credentials() -> None:
     ]
     assert second.rate_policy.min_interval_seconds == 0.5
     assert _web_invocations(resolved)[0].model == "search-model"
-    assert resolved.fetch_llm.public_pool.invocations[0].provider == provider.name
-    assert resolved.fetch_llm.public_pool.invocations[0].model == "global-model"
+    assert (
+        _processing_invocations(resolved, resolved.fetch_llm.public_pool)[0].provider
+        == provider.name
+    )
+    assert (
+        _processing_invocations(resolved, resolved.fetch_llm.public_pool)[0].model == "global-model"
+    )
     assert data == original
 
 
@@ -883,10 +998,7 @@ def test_llm_credential_strategy_defaults_and_valid_values(
 ) -> None:
     data = _config()
     _primary(data).update(fields)
-    assert (
-        resolve_config(data, ProviderRegistry(), _environment()).providers[0].credential_strategy
-        == expected
-    )
+    assert resolve_config(data, {}, _environment()).providers[0].credential_strategy == expected
 
 
 @pytest.mark.parametrize("key", ["credentials_strategy", "max_concurency"])
@@ -895,7 +1007,7 @@ def test_referenced_llm_alias_rejects_unknown_options(key: str) -> None:
     _primary(data)[key] = "fill_first"
 
     with pytest.raises(ConfigFailure, match=r"providers.primary.*unknown") as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
 
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert "fill_first" not in str(caught.value)
@@ -906,7 +1018,7 @@ def test_llm_credential_strategy_rejects_invalid_values(value: object) -> None:
     data = _config()
     _primary(data)["credential_strategy"] = value
     with pytest.raises(ConfigFailure, match=r"providers.primary.credential_strategy"):
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
 
 
 @pytest.mark.parametrize(
@@ -946,10 +1058,18 @@ def test_llm_legacy_alias_fields_are_rejected(key: str, referenced: bool, mixed:
         table.pop("credentials", None)
     table[key] = "[REDACTED_SECRET]"
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     alias = "primary" if referenced else "unused"
     assert f"providers.{alias}.{key}" in str(caught.value)
-    assert "removed" in str(caught.value)
+    target = {
+        "api_key": "api_key_env",
+        "secret": "api_key_env",
+        "contact_email": "contact_email_env",
+        "default_max_concurrency": "max_concurrency",
+    }.get(key, key)
+    assert f"is not allowed. Configure providers.{alias}.credentials[].{target} instead." in str(
+        caught.value
+    )
     assert "[REDACTED_SECRET]" not in str(caught.value)
 
 
@@ -959,7 +1079,7 @@ def test_llm_legacy_category_default_is_rejected() -> None:
     assert isinstance(tables, dict)
     tables["default_max_concurrency"] = 2
     with pytest.raises(ConfigFailure, match=r"providers.default_max_concurrency.*removed"):
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
 
 
 @pytest.mark.parametrize("value", [None, [], {}, "bad", True, [None], [{}]])
@@ -967,7 +1087,7 @@ def test_referenced_llm_credentials_require_nonempty_tables(value: object) -> No
     data = _config()
     _primary(data)["credentials"] = value
     with pytest.raises(ConfigFailure, match=r"providers.primary.credentials"):
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
 
 
 @pytest.mark.parametrize(
@@ -992,7 +1112,7 @@ def test_llm_credentials_reject_unknown_fields(key: str) -> None:
     assert isinstance(members, list)
     members[0][key] = "[REDACTED_SECRET]"
     with pytest.raises(ConfigFailure, match=r"providers.primary.credentials\[0\]") as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     if key == "default_max_concurrency":
         assert "removed" in str(caught.value)
 
@@ -1000,7 +1120,7 @@ def test_llm_credentials_reject_unknown_fields(key: str) -> None:
 @pytest.mark.parametrize(
     "path",
     [
-        ("providers", "primary", "web"),
+        ("providers", "primary", "instances", 1),
         ("fetch_llm",),
         ("fetch_llm", "providers", 0),
         ("fetch_llm", "judge", "providers", 0),
@@ -1020,21 +1140,55 @@ def test_llm_legacy_default_is_rejected_in_invocation_tables(path: tuple[str | i
     assert isinstance(table, dict)
     table["default_max_concurrency"] = 2
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
-    assert "default_max_concurrency" in str(caught.value)
-    assert "removed" in str(caught.value)
+        resolve_config(data, {}, _environment())
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    if path[0] == "providers":
+        assert "providers.primary.instances[1].default_max_concurrency is not allowed" in str(
+            caught.value
+        )
+        assert "Configure providers.primary.credentials[].max_concurrency instead." in str(
+            caught.value
+        )
+    else:
+        location = "".join(f"[{k}]" if isinstance(k, int) else f".{k}" for k in path).lstrip(".")
+        assert f"{location}.default_max_concurrency was removed" in str(caught.value)
+        assert "configure explicit max_concurrency" in str(caught.value)
 
 
-def test_llm_extra_body_and_unused_fields_keep_their_existing_boundary() -> None:
+@pytest.mark.parametrize("index", [1, 2], ids=["judge", "web"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"tools": [{"type": "web_search"}], "vendor": {"credentials": "configured"}},
+        {"default_max_concurrency": 3, "credentials": "vendor-payload"},
+        {"credentials": "vendor-payload"},
+        {"default_max_concurrency": 3},
+    ],
+)
+def test_llm_rejects_protected_defaults_before_pool_resolution(
+    index: int, body: dict[str, object]
+) -> None:
     data = _config()
     aliases = data["providers"]
-    fetch = data["fetch_llm"]
-    assert isinstance(aliases, dict) and isinstance(fetch, dict)
-    vendor_body = {"default_max_concurrency": 3, "credentials": "vendor-payload"}
-    aliases["secondary"]["web"]["extra_body"] = vendor_body
-    fetch["judge"]["providers"][0]["extra_body"] = vendor_body
+    assert isinstance(aliases, dict)
+    aliases["secondary"]["instances"][index]["extra_body"] = body
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, {}, _environment())
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"Invalid provider options at providers.secondary.instances[{index}].extra_body" in str(
+        caught.value
+    )
+    assert "vendor-payload" not in str(caught.value)
+    assert "configured" not in str(caught.value)
+
+
+def test_llm_vendor_defaults_and_unused_provider_settings_are_independent() -> None:
+    data = _config()
     tables = data["providers"]
     assert isinstance(tables, dict)
+    vendor_body = {"limit": 3, "metadata": "vendor-payload"}
+    tables["secondary"]["instances"][2]["extra_body"] = vendor_body
+    tables["secondary"]["instances"][1]["extra_body"] = vendor_body
     tables["unused"] = {
         "type": "llm",
         "protocol": "openai",
@@ -1050,11 +1204,11 @@ def test_llm_extra_body_and_unused_fields_keep_their_existing_boundary() -> None
         original = tables["unused"]
         tables["unused"] = {**original, key: value}
         with pytest.raises(ConfigFailure, match="providers.unused"):
-            resolve_config(data, ProviderRegistry(), _environment())
+            resolve_config(data, {}, _environment())
         tables["unused"] = original
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
     assert _web_invocations(resolved)[1].extra_body == vendor_body
-    assert resolved.fetch_llm.judge.invocations[0].extra_body == vendor_body
+    assert _processing_invocations(resolved, resolved.fetch_llm.judge)[0].extra_body == vendor_body
     assert [provider.name for provider in resolved.providers if provider.active] == [
         "primary",
         "secondary",
@@ -1122,7 +1276,7 @@ def test_llm_invalid_explicit_limits_report_credential_field_path(
         }
     )
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert f"providers.primary.credentials[1].{field}" in str(caught.value)
     assert "private-endpoint" not in str(caught.value)
@@ -1145,7 +1299,7 @@ def test_llm_credential_limits_are_independently_optional(
         member["rate_limits"] = [{"requests": 2, "period_seconds": 3}]
     if interval:
         member["min_interval_seconds"] = 0.25
-    resolved = resolve_config(data, ProviderRegistry(), _environment()).providers[0].credentials[0]
+    resolved = resolve_config(data, {}, _environment()).providers[0].credentials[0]
     assert resolved.max_concurrency == (7 if capacity else None)
     assert [(rule.requests, rule.period_seconds) for rule in resolved.rate_policy.windows] == (
         [(2, 3.0)] if window else []
@@ -1161,7 +1315,7 @@ def test_llm_credentials_require_endpoint_and_auth_strings(key: str, value: obje
     assert isinstance(members, list)
     members[0][key] = value
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert f"providers.primary.credentials[0].{key}" in str(caught.value)
 
 
@@ -1171,7 +1325,7 @@ def test_referenced_llm_validates_each_credential_environment() -> None:
     assert isinstance(members, list)
     members.append({"api_url": "https://second.example.test", "api_key_env": "MISSING_ENV"})
     with pytest.raises(ConfigFailure, match=r"providers.primary.credentials\[1\].api_key_env"):
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
 
 
 Mutator = Callable[[dict[str, object]], None]
@@ -1182,7 +1336,7 @@ def _missing_provider(data: dict[str, object]) -> None:
     assert isinstance(fetch, dict)
     providers = fetch["providers"]
     assert isinstance(providers, list)
-    providers.append({"provider": "missing", "model": "unknown-model"})
+    providers.append({"provider": "missing", "instance": "unknown-model"})
 
 
 def _bad_protocol(data: dict[str, object]) -> None:
@@ -1214,7 +1368,10 @@ def _bad_concurrency(data: dict[str, object]) -> None:
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
-        (_missing_provider, "must reference a custom LLM"),
+        (
+            _missing_provider,
+            "fetch_llm.providers[1] must reference an enabled LLM processing instance",
+        ),
         (_bad_protocol, "unsupported LLM provider protocol/endpoint"),
         (_bad_endpoint, "unsupported LLM provider protocol/endpoint"),
         (_bad_concurrency, "providers.primary.credentials[0].max_concurrency"),
@@ -1224,14 +1381,14 @@ def test_llm_config_rejects_invalid_referenced_provider(mutate: Mutator, message
     data = _config()
     mutate(data)
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert message in str(caught.value)
 
 
 def test_llm_config_allows_absent_search_tables() -> None:
     data = _config(search=False)
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
     assert _web_invocations(resolved) == ()
 
 
@@ -1244,7 +1401,7 @@ def test_input_limits_reject_non_tables_and_unknown_keys(value: object) -> None:
     data["input_limits"] = value
 
     with pytest.raises(ConfigFailure, match="input_limits") as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
 
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert "synthetic_input_limit_sentinel" not in str(caught.value)
@@ -1261,14 +1418,14 @@ def test_input_limits_reject_invalid_byte_budgets(key: str, value: object) -> No
     with pytest.raises(
         ConfigFailure, match=rf"input_limits\.{key} must be a positive integer"
     ) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
 
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert "synthetic_input_limit_sentinel" not in str(caught.value)
 
 
 def test_input_limits_default_to_128_kib_llm_and_96_kib_agent() -> None:
-    resolved = resolve_config(_config(), ProviderRegistry(), _environment())
+    resolved = resolve_config(_config(), {}, _environment())
 
     assert hasattr(resolved, "input_limits"), "resolve_config must expose input byte budgets"
     assert resolved.input_limits.llm_request_body_bytes == 131072
@@ -1281,7 +1438,7 @@ def test_input_limits_default_when_constructing_resolved_config(
 ) -> None:
     data = _config()
     data["input_limits"] = limits
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
 
     defaults = ResolvedConfig(
         resolved.providers, resolved.fetch_order, resolved.fetch_llm, resolved.retry
@@ -1299,12 +1456,14 @@ def test_input_limits_customize_llm_budget_without_changing_agent_default() -> N
     data["input_limits"] = {"llm_request_body_bytes": 2048}
     original = copy.deepcopy(data)
 
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
 
     assert resolved.input_limits.llm_request_body_bytes == 2048
     assert resolved.input_limits.agent_prompt_bytes == 98304
     assert _web_invocations(resolved)[0].extra_body == {"entry": {"id": 1}}
-    assert resolved.fetch_llm.judge.invocations[0].extra_body == {"scope": {"name": "judge"}}
+    assert _processing_invocations(resolved, resolved.fetch_llm.judge)[0].extra_body == {
+        "scope": {"name": "judge"}
+    }
     assert data == original
 
 
@@ -1322,19 +1481,21 @@ def test_llm_provider_use_proxy_defaults_and_boolean_values(
         table = tables[name]
         assert isinstance(table, dict)
         table.update(proxy_fields)
-    resolved = resolve_config(data, ProviderRegistry(), _environment())
+    resolved = resolve_config(data, {}, _environment())
     assert [provider.use_proxy for provider in resolved.providers] == [expected, expected]
     invocations = (
         *_web_invocations(resolved),
-        *resolved.fetch_llm.public_pool.invocations,
-        *resolved.fetch_llm.judge.invocations,
-        *resolved.fetch_llm.safety.invocations,
-        *resolved.fetch_llm.content_clean.invocations,
-        *resolved.fetch_llm.focus_summary.invocations,
+        *_processing_invocations(resolved, resolved.fetch_llm.public_pool),
+        *_processing_invocations(resolved, resolved.fetch_llm.judge),
+        *_processing_invocations(resolved, resolved.fetch_llm.safety),
+        *_processing_invocations(resolved, resolved.fetch_llm.content_clean),
+        *_processing_invocations(resolved, resolved.fetch_llm.focus_summary),
     )
     assert all("use_proxy" not in invocation.extra_body for invocation in invocations)
     assert _web_invocations(resolved)[0].extra_body == {"entry": {"id": 1}}
-    assert resolved.fetch_llm.judge.invocations[0].extra_body == {"scope": {"name": "judge"}}
+    assert _processing_invocations(resolved, resolved.fetch_llm.judge)[0].extra_body == {
+        "scope": {"name": "judge"}
+    }
 
 
 @pytest.mark.parametrize("name", ["primary", "secondary"])
@@ -1347,7 +1508,7 @@ def test_llm_provider_use_proxy_is_strict_boolean(name: str, value: object) -> N
     assert isinstance(table, dict)
     table["use_proxy"] = value
     with pytest.raises(ConfigFailure) as caught:
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert f"providers.{name}.use_proxy" in str(caught.value)
     assert "do-not-echo-proxy" not in str(caught.value)
@@ -1365,7 +1526,7 @@ def test_unreferenced_llm_provider_use_proxy_is_still_validated(value: object) -
         "use_proxy": value,
     }
     with pytest.raises(ConfigFailure, match="providers.unused.use_proxy"):
-        resolve_config(data, ProviderRegistry(), _environment())
+        resolve_config(data, {}, _environment())
 
 
 def test_llm_provider_use_proxy_and_credentials_are_frozen() -> None:
@@ -1373,7 +1534,7 @@ def test_llm_provider_use_proxy_and_credentials_are_frozen() -> None:
     members = _primary(data)["credentials"]
     assert isinstance(members, list)
     members[0].update(api_url="https://provider.example.test", max_concurrency=7)
-    provider = resolve_config(data, ProviderRegistry(), _environment()).providers[0]
+    provider = resolve_config(data, {}, _environment()).providers[0]
     (credential,) = provider.credentials
     assert credential.options["api_url"] == "https://provider.example.test"
     assert provider.credentials == (credential,)

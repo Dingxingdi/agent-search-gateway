@@ -2,45 +2,55 @@ import asyncio
 import json
 import logging
 import ssl
+import tomllib
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import replace
+from types import MappingProxyType
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
+from agent_search_gateway import runtime
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
+from agent_search_gateway.contracts.execution import LLMInvocation, NativeAdapters
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.instances import EndpointBinding, InstanceKey, NativeAdapter
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
-from agent_search_gateway.provider_config import ProviderSet, resolve_providers
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.contracts import NativeAdapters
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.runtime import _HTTPAssembly, _HTTPViews, _RuntimeResources
+from agent_search_gateway.fetch.sources import FetchScheduler
+from agent_search_gateway.llm.stages import LLMStages
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.bindings import bind_processing
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.alphaxiv import read_call, tool_response
+from tests.runtime.conftest import configured_capacity, only_member
+from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.controlled import ManualClock
+from tests.support.http import llm_text_response
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.unified_quotas import QuotaClock
 
 
-def _providers(**declarations: object) -> ProviderSet:
-    return resolve_providers(
+def _providers(**declarations: object) -> ResolvedConfig:
+    return resolve_config(
         {
             "providers": {
                 "model": {
                     "type": "llm",
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
+                    "instances": [{"interface": "processing", "model": "fixture", "enabled": True}],
                     "credentials": [{"api_url": "https://model.test", "api_key_env": "MODEL"}],
                 },
                 **declarations,
             },
-            "fetch_llm": {"providers": [{"provider": "model", "model": "fixture"}]},
+            "fetch_llm": {"providers": [{"provider": "model", "instance": "processing"}]},
         },
-        build_default_registry(),
+        builtin_definitions(),
         {"FIRST": "first", "SECOND": "second", "MODEL": "model", "CONTACT": "test@example.test"},
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
     )
 
 
@@ -53,20 +63,23 @@ def _credentials() -> list[dict[str, object]]:
 
 @asynccontextmanager
 async def _views(
-    providers: ProviderSet,
+    providers: ResolvedConfig,
     respond: Callable[[httpx.Request], httpx.Response],
     *,
     timeout: float = 1,
-) -> AsyncIterator[_HTTPViews]:
+) -> AsyncIterator[runtime.RuntimeBindings]:
     def factory(**kwargs: object) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(respond))
 
-    resources = _RuntimeResources()
-    assembly = _HTTPAssembly(resources, factory, None, RetryPolicy(1, 0, 0, timeout))
-    try:
-        yield await assembly.build_views(providers.providers, request_body_bytes=131072)
-    finally:
-        await resources.aclose()
+    config = replace(providers, retry=RetryPolicy(1, 0, 0, timeout))
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
+        yield views
+
+
+def _processor(views: runtime.RuntimeBindings) -> PooledLLMClient:
+    target = views.directory[InstanceKey("model", "processing")].target
+    assert isinstance(target, PooledLLMClient)
+    return target
 
 
 @pytest.mark.parametrize("prior_failure", [False, True])
@@ -86,11 +99,12 @@ async def test_shared_quota_race_spends_only_the_remaining_selection_budget(
             "type": "llm",
             "protocol": "openai",
             "api_endpoint": "chat_completions",
+            "instances": [{"interface": "processing", "model": "fixture", "enabled": True}],
             "credentials": [{**shared, "api_url": "https://model.test"}],
         },
         valyu={
             "credentials": credentials,
-            "academic": {"enabled": True},
+            "search": [{"enabled": True, "interface": "academic"}],
         },
     )
     clock = ManualClock()
@@ -115,15 +129,17 @@ async def test_shared_quota_race_spends_only_the_remaining_selection_budget(
         if not prior_failure or sent:
             selected.set()
             await resume.wait()
-        await member.require_academic().search("topic")
+        await member.require_academic(("search", "academic")).search("topic")
 
     async with _views(providers, respond, timeout=5) as views, asyncio.timeout(2):
-        llm = views.llm["model"]
+        llm = _processor(views)
         one, two = await llm.try_reserve(), await llm.try_reserve()
         assert one is not None and two is not None
         gate = one.member.rate
         assert gate is not None
-        pool = views.academic["valyu"]._pool
+        academic = views.search_view[InstanceKey("valyu", "search")].target
+        assert isinstance(academic, PooledAcademicProvider)
+        pool = academic._pool
         pool._monotonic = gate._monotonic = clock.monotonic
         pool._sleep = gate._sleep = sleep
         caplog.set_level(logging.DEBUG, logger="agent_search_gateway.providers.http")
@@ -169,7 +185,7 @@ async def test_duplicate_key_cannot_bypass_cooldown_but_another_key_can_send() -
     providers = _providers(
         valyu={
             "credentials": [first, {**first, "api_url": "https://alias.test"}, other],
-            "web": {"enabled": True},
+            "search": [{"enabled": True}],
         }
     )
     hosts: list[str] = []
@@ -181,21 +197,66 @@ async def test_duplicate_key_cannot_bypass_cooldown_but_another_key_can_send() -
         return httpx.Response(200, json={"success": True, "results": []})
 
     async with _views(providers, respond) as views, asyncio.timeout(2):
-        provider = views.web["valyu"]
+        provider = views.search_view[InstanceKey("valyu", "search")].target
+        assert isinstance(provider, PooledWebProvider)
         await provider.search("fallback")
         await provider.search("next")
     assert hosts == ["m0.test", "m1.test", "m1.test"]
 
 
-async def test_valyu_rotates_web_academic_and_fetch_on_one_cursor() -> None:
-    providers = _providers(
+def _native_config(
+    *, order: list[dict[str, str]] | None = None, **providers: object
+) -> ResolvedConfig:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"].update(providers)
+    if order is not None:
+        data["fetch"] = {"order": order}
+    config = resolve_config(
+        data,
+        builtin_definitions(),
+        {"FIRST": "first", "SECOND": "second", "POST_KEY": "model", "CONTACT": "a@test.org"},
+    )
+    # Exercise just the Native allocation boundary, excluding the mandatory processor.
+    return replace(config, providers=config.providers[1:])
+
+
+def _valyu_config(strategy: str) -> ResolvedConfig:
+    return _native_config(
         valyu={
             "credentials": _credentials(),
-            "web": {"enabled": True, "extra_body": {"max_num_results": 4}},
-            "academic": {"enabled": True, "extra_body": {"max_num_results": 5}},
-            "fetch": {"enabled": True, "extra_body": {"max_price": 2}},
+            "credential_strategy": strategy,
+            "search": [
+                {"enabled": True, "extra_body": {"max_num_results": 4}},
+                {
+                    "name": "papers",
+                    "interface": "academic",
+                    "enabled": True,
+                    "extra_body": {"max_num_results": 5},
+                },
+            ],
+            "contents": [{"enabled": True, "extra_body": {"max_price": 2}}],
         }
     )
+
+
+@asynccontextmanager
+async def _valyu_targets(
+    config: ResolvedConfig, respond: Callable[[httpx.Request], httpx.Response]
+) -> AsyncIterator[tuple[PooledWebProvider, PooledAcademicProvider, PooledWebProvider]]:
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
+        web, papers, fetch = (entry.target for entry in views.directory.values())
+        assert isinstance(web, PooledWebProvider)
+        assert isinstance(papers, PooledAcademicProvider)
+        assert isinstance(fetch, PooledWebProvider)
+        assert web._pool is papers._pool is fetch._pool
+        yield web, papers, fetch
+
+
+async def test_valyu_rotates_web_academic_and_fetch_on_one_cursor() -> None:
+    config = _valyu_config("round_robin")
     url = normalize_url("https://source.test/article")
     sent: list[tuple[str, str, object]] = []
 
@@ -206,10 +267,10 @@ async def test_valyu_rotates_web_academic_and_fetch_on_one_cursor() -> None:
             results.append({"url": str(url), "status": "success", "content": "text"})
         return httpx.Response(200, json={"success": True, "results": results})
 
-    async with _views(providers, respond) as views:
-        assert await views.web["valyu"].search("topic") == []
-        assert await views.academic["valyu"].search("paper") == []
-        assert (await views.fetch["valyu"].fetch(url)).raw_content == "text"
+    async with _valyu_targets(config, respond) as (web, academic, fetch):
+        assert await web.search("topic") == []
+        assert await academic.search("paper") == []
+        assert (await fetch.fetch(url)).raw_content == "text"
     assert sent == [
         ("m0.test", "/v1/search", {"query": "topic", "search_type": "web", "max_num_results": 4}),
         (
@@ -237,65 +298,70 @@ async def test_valyu_rotates_web_academic_and_fetch_on_one_cursor() -> None:
 
 
 async def test_fill_first_uses_second_member_only_while_first_is_reserved() -> None:
-    providers = _providers(
-        valyu={
-            "credentials": _credentials(),
-            "credential_strategy": "fill_first",
-            "web": {"enabled": True},
-            "academic": {"enabled": True},
-            "fetch": {"enabled": True},
-        }
-    )
+    config = _valyu_config("fill_first")
     hosts: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         hosts.append(request.url.host)
         return httpx.Response(200, json={"success": True, "results": []})
 
-    async with _views(providers, respond) as views:
-        await views.web["valyu"].search("one")
-        first = await views.fetch["valyu"].try_reserve_fetch()
+    async with _valyu_targets(config, respond) as (web, academic, fetch):
+        await web.search("one")
+        first = await fetch.try_reserve_fetch()
         assert first is not None and first.index == 0
         try:
-            await views.academic["valyu"].search("two")
+            await academic.search("two")
         finally:
             await first.release()
-        await views.academic["valyu"].search("three")
+        await academic.search("three")
     assert hosts == ["m0.test", "m1.test", "m0.test"]
 
 
 async def test_alphaxiv_shares_paper_and_content_cursor_without_web_search() -> None:
-    providers = _providers(
+    config = _native_config(
         alphaxiv={
             "credentials": _credentials(),
-            "academic": {"enabled": True, "extra_body": {"difficulty": 5}},
-            "fetch": {"enabled": True},
+            "lookup_paper": [{"enabled": True}],
+            "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
+            "get_paper_content": [{"enabled": True}],
         }
     )
-    calls: list[tuple[str, str]] = []
+    recorder = AlphaXivRecorder()
 
-    def respond(request: httpx.Request) -> httpx.Response:
-        tool = read_call(request).name
-        calls.append((request.url.host, tool))
-        if tool == "lookup_paper":
-            return tool_response(
-                request, "[ID=1] **Paper** (https://www.alphaxiv.org/abs/2401.12345)"
-            )
-        return tool_response(request, "paper content")
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(recorder))
 
-    async with _views(providers, respond) as views:
-        assert "alphaxiv" not in views.web
-        assert len(await views.academic["alphaxiv"].search("topic")) == 1
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
+        lookup, discover = (entry.target for entry in views.search_view.values())
+        (fetch,) = (entry.target for entry in views.fetch_view.values())
+        assert isinstance(lookup, PooledAcademicProvider)
+        assert isinstance(discover, PooledAcademicProvider)
+        assert isinstance(fetch, PooledWebProvider)
+        inputs = SearchInputs("topic", "Question?", ("topic",))
+        assert len(await lookup.search("topic")) == 1
         url = normalize_url("https://arxiv.org/abs/2401.12345")
-        assert (await views.fetch["alphaxiv"].fetch(url)).raw_content == "paper content"
-    assert calls == [("m0.test", "lookup_paper"), ("m1.test", "get_paper_content")]
+        assert fetch.supports_url(url) and not fetch.supports_url(normalize_url("https://test.org"))
+        assert (await fetch.fetch(url)).raw_content == "Synthetic paper text."
+        bound = discover.bind_prepared_search(inputs, discover.prepare_search_options(None))
+        assert bound is not None
+        assert len(await discover.search(bound.query, effective_options=bound.options)) == 1
+    assert [(call.request.url.host, call.name) for call in recorder.calls] == [
+        ("m0.test", "lookup_paper"),
+        ("m1.test", "get_paper_content"),
+        ("m0.test", "discover_papers"),
+    ]
+    assert recorder.calls[2].arguments == {
+        "keywords": ["topic"],
+        "question": "Question?",
+        "difficulty": 5,
+    }
 
 
 async def test_resolver_cache_and_postprocessing_only_pool_are_local_to_each_assembly() -> None:
     providers = _providers(
         unpaywall={
             "credentials": [{"contact_email_env": "CONTACT"}],
-            "resolve": {"enabled": True},
+            "doi": [{"enabled": True}],
         }
     )
     sends: list[str] = []
@@ -306,13 +372,13 @@ async def test_resolver_cache_and_postprocessing_only_pool_are_local_to_each_ass
 
     async with _views(providers, respond) as first, _views(providers, respond) as second:
         for views in (first, second):
-            assert not views.web and not views.fetch and not views.academic
-            assert views.resolve is not None
+            assert not views.search_view and not views.fetch_view
+            assert views.resolver is not None
             for _ in range(2):
-                assert await views.resolve.resolve("10.1234/example") is None
+                assert await views.resolver.resolve("10.1234/example") is None
         assert len(sends) == 2
-        one = await first.llm["model"].try_reserve()
-        two = await second.llm["model"].try_reserve()
+        one = await _processor(first).try_reserve()
+        two = await _processor(second).try_reserve()
         assert one is not None and two is not None
         try:
             assert one.member.rate is not two.member.rate
@@ -321,7 +387,9 @@ async def test_resolver_cache_and_postprocessing_only_pool_are_local_to_each_ass
             await two.release()
 
 
-async def test_equal_keys_share_quota_but_keep_clients_cursors_and_retry_routes() -> None:
+async def test_equal_keys_share_quota_but_keep_clients_cursors_and_retry_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     providers = _providers(
         model={
             "type": "llm",
@@ -332,9 +400,16 @@ async def test_equal_keys_share_quota_but_keep_clients_cursors_and_retry_routes(
                 {**member, "api_url": f"https://llm{i}.test"}
                 for i, member in enumerate(_credentials())
             ],
-            "web": {"enabled": True, "model": "fixture"},
+            "instances": [
+                {"enabled": True, "model": "fixture"},
+                {"enabled": True, "interface": "processing", "model": "fixture"},
+            ],
         },
-        valyu={"credentials": _credentials(), "fetch": {"enabled": True}, "web": {"enabled": True}},
+        valyu={
+            "credentials": _credentials(),
+            "contents": [{"enabled": True}],
+            "search": [{"enabled": True}],
+        },
     )
     direct = ssl.create_default_context()
     routes: list[bool] = []
@@ -367,17 +442,20 @@ async def test_equal_keys_share_quota_but_keep_clients_cursors_and_retry_routes(
 
         return httpx.AsyncClient(transport=httpx.MockTransport(respond))
 
-    resources = _RuntimeResources()
-    assembly = _HTTPAssembly(resources, factory, direct, RetryPolicy(2, 0, 0, 1))
-    try:
-        views = await assembly.build_views(providers.providers, request_body_bytes=131072)
+    monkeypatch.setattr(runtime.bindings, "_prepare_direct_ssl_context", lambda: direct)
+    config = replace(providers, retry=RetryPolicy(2, 0, 0, 1))
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
         assert routes == [False, False, True, True]
-        llm = views.llm["model"]
+        llm = _processor(views)
         invocation = LLMInvocation("model", "fixture")
         assert await llm.complete_text(invocation, [{"role": "user", "content": "q"}]) == "done"
-        await views.web["valyu"].search("topic")
+        web = views.search_view[InstanceKey("valyu", "search")].target
+        assert isinstance(web, PooledWebProvider)
+        await web.search("topic")
         assert sends == [(0, "llm0.test", True), (0, "llm0.test", True), (2, "m0.test", True)]
-        native = await views.fetch["valyu"].try_reserve_fetch()
+        fetch = views.fetch_view[InstanceKey("valyu", "contents")].target
+        assert isinstance(fetch, PooledWebProvider)
+        native = await fetch.try_reserve_fetch()
         assert native is not None and native.index == 1
         try:
             other = await llm.try_reserve()
@@ -389,13 +467,11 @@ async def test_equal_keys_share_quota_but_keep_clients_cursors_and_retry_routes(
         assert same is not None and same.index == 1
         assert same.member.rate is native.member.rate and same.member.rate is not None
         await same.release()
-    finally:
-        await resources.aclose()
 
 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_partial_assembly_closes_each_allocated_client_once(cancel: bool) -> None:
-    providers = _providers(valyu={"credentials": _credentials(), "web": {"enabled": True}})
+    providers = _providers(valyu={"credentials": _credentials(), "search": [{"enabled": True}]})
     closed: list[int] = []
     clients: list[httpx.AsyncClient] = []
     allocated = asyncio.Event()
@@ -417,19 +493,354 @@ async def test_partial_assembly_closes_each_allocated_client_once(cancel: bool) 
             allocated.set()
         return client
 
-    resources = _RuntimeResources()
-    assembly = _HTTPAssembly(resources, factory, None, RetryPolicy(1, 0, 0, 1))
-    task = asyncio.create_task(assembly.build_views(providers.providers, request_body_bytes=131072))
-    try:
-        if cancel:
-            await allocated.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        else:
-            with pytest.raises(RuntimeError, match="factory failed"):
-                await task
-        assert sorted(closed) == [0, 1]
-    finally:
-        await resources.aclose()
+    task = asyncio.create_task(runtime.build_bindings(providers, http_client_factory=factory))
+    if cancel:
+        await allocated.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(RuntimeError, match="factory failed"):
+            await task
     assert sorted(closed) == [0, 1]
+
+
+async def test_tavily_search_and_extract_instances_rotate_one_pool() -> None:
+    config = _native_config(
+        order=[{"provider": "tavily", "instance": "advanced"}],
+        tavily={
+            "credentials": _credentials(),
+            "search": [
+                {"name": "fast", "enabled": True, "extra_body": {"search_depth": "basic"}},
+                {"name": "deep", "enabled": True, "extra_body": {"search_depth": "advanced"}},
+                {"name": "off"},
+            ],
+            "extract": [
+                {"name": "basic", "enabled": True, "extra_body": {"extract_depth": "basic"}},
+                {"name": "advanced", "enabled": True, "extra_body": {"extract_depth": "advanced"}},
+            ],
+        },
+    )
+    url = normalize_url("https://source.test/article")
+    sent: list[tuple[int, str, str, object]] = []
+    clients: list[httpx.AsyncClient] = []
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        index = len(clients)
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            sent.append((index, request.url.host, request.url.path, json.loads(request.content)))
+            results = (
+                [] if request.url.path == "/search" else [{"url": str(url), "raw_content": "text"}]
+            )
+            return httpx.Response(200, json={"results": results})
+
+        clients.append(httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+        return clients[-1]
+
+    bindings = await runtime.build_bindings(config, http_client_factory=factory)
+    try:
+        assert len(clients) == 2 and not sent
+        keys = tuple(InstanceKey("tavily", name) for name in ("fast", "deep", "basic", "advanced"))
+        assert tuple(bindings.directory) == keys
+        assert tuple(bindings.search_view) == keys[:2]
+        assert tuple(bindings.fetch_view) == (keys[3], keys[2])
+        for view in (bindings.directory, bindings.fetch_view, bindings.search_view):
+            assert isinstance(view, MappingProxyType)
+        for key in keys:
+            bound = bindings.directory[key]
+            assert bound.resolved.key == key
+            assert isinstance(bound.target, PooledWebProvider)
+            if bound.resolved.interface == "web":
+                assert await bound.target.search("q") == []
+            else:
+                assert (await bound.target.fetch(url)).raw_content == "text"
+    finally:
+        await bindings.aclose()
+    assert all(client.is_closed for client in clients)
+    assert sent == [
+        (0, "m0.test", "/search", {"query": "q", "search_depth": "basic"}),
+        (1, "m1.test", "/search", {"query": "q", "search_depth": "advanced"}),
+        (0, "m0.test", "/extract", {"urls": [str(url)], "extract_depth": "basic"}),
+        (1, "m1.test", "/extract", {"urls": [str(url)], "extract_depth": "advanced"}),
+    ]
+
+
+async def test_resolver_only_cache_and_cursor_are_local_to_each_build() -> None:
+    config = _native_config(
+        unpaywall={
+            "credentials": [
+                {"contact_email_env": "CONTACT", "api_url": f"https://oa{i}.test"} for i in range(2)
+            ],
+            "doi": [{"name": "oa", "enabled": True}],
+        },
+        tavily={"search": [{"enabled": False}]},
+    )
+    clients: list[httpx.AsyncClient] = []
+    sends: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append(request.url.host)
+        return httpx.Response(404)
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        clients.append(httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+        return clients[-1]
+
+    async with (
+        aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as first,
+        aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as second,
+    ):
+        assert len(clients) == 4 and not sends
+        for views in (first, second):
+            assert not views.search_view and not views.fetch_view
+            assert views.resolver is not None
+            assert views.directory[InstanceKey("unpaywall", "oa")].target is views.resolver
+            for _ in range(2):
+                assert await views.resolver.resolve("10.1234/example") is None
+            await views.aclose()
+            if views is first:
+                assert [client.is_closed for client in clients] == [True, True, False, False]
+    assert sends == ["oa0.test", "oa0.test"]
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.parametrize("failure", ["factory", "adapter", "cancel"])
+async def test_native_partial_allocation_preserves_failure_and_closes_once(failure: str) -> None:
+    config = _valyu_config("round_robin")
+    clients: list[AsyncMock] = []
+    original = ValueError("synthetic failure")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        if failure == "factory" and clients:
+            raise original
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.aclose.side_effect = RuntimeError("close error")
+        clients.append(client)
+        return client
+
+    provider = config.providers[0]
+    search, *others = provider.instances
+    binding = search.binding
+    assert isinstance(binding, EndpointBinding)
+
+    def adapter(**kwargs: object) -> NativeAdapter:
+        if len(clients) == 2:
+            if failure == "cancel":
+                task = asyncio.current_task()
+                assert task is not None
+                task.cancel()
+            else:
+                raise original
+        return binding.factory(**kwargs)
+
+    search = replace(search, binding=replace(binding, factory=adapter))
+    config = replace(config, providers=(replace(provider, instances=(search, *others)),))
+    task = asyncio.create_task(runtime.build_bindings(config, http_client_factory=factory))
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(ValueError) as caught:
+            await task
+        assert caught.value is original
+    assert len(clients) == (1 if failure == "factory" else 2)
+    for client in clients:
+        client.aclose.assert_awaited_once_with()
+
+
+async def test_native_key_shares_gates_but_not_clients_or_instance_defaults(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    credential = _credentials()[0]
+    config = _native_config(
+        tavily={
+            "credentials": [credential],
+            "use_proxy": False,
+            "search": [
+                {"enabled": True, "name": name, "extra_body": {"include_domains": [domain]}}
+                for name, domain in (("first", "a.test"), ("second", "b.test"))
+            ],
+            "extract": [{"enabled": True}],
+        },
+        valyu={"credentials": [credential], "search": [{"enabled": True}]},
+    )
+    routes: list[bool] = []
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        routes.append(kwargs.get("trust_env") is not False)
+        return httpx.AsyncClient(transport=httpx.MockTransport(lambda request: pytest.fail()))
+
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
+        assert routes == [False, True]
+        first, second, fetch, other = (item.target for item in views.directory.values())
+        assert isinstance(first, PooledWebProvider)
+        assert isinstance(second, PooledWebProvider)
+        assert isinstance(fetch, PooledWebProvider)
+        assert isinstance(other, PooledWebProvider)
+        assert only_member(first) is only_member(second) is only_member(fetch)
+        assert only_member(other) is not only_member(first)
+        assert configured_capacity(first) is configured_capacity(other)
+        assert only_member(first).rate is only_member(other).rate is not None
+        endpoints = only_member(first).adapter.endpoints
+        assert tuple(endpoints) == (("search", "web"), ("extract", "fetch"))
+        assert endpoints["search", "web"]._http is endpoints["extract", "fetch"]._http
+        override = first.prepare_options("search", {"max_results": 5})
+        assert override.values == {"include_domains": ["a.test"], "max_results": 5}
+        domains = override.values["include_domains"]
+        assert isinstance(domains, list)
+        domains.append("mutation.test")
+        assert first.prepare_options("search", {}).values == {"include_domains": ["a.test"]}
+        assert second.prepare_options("search", {}).values == {"include_domains": ["b.test"]}
+        caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+        ticket = await fetch.try_reserve_fetch()
+        assert ticket is not None
+        try:
+            assert configured_capacity(other).in_use == 1
+        finally:
+            await ticket.release()
+        assert configured_capacity(other).in_use == 0
+        (acquired,) = _events(caplog, "quota_acquired")
+        (released,) = _events(caplog, "quota_released")
+        assert acquired["instance"] == released.get("instance") == "extract"
+
+
+async def test_shared_key_cooldown_follows_the_actual_instance_across_providers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    shared, independent = _credentials()
+    config = _native_config(
+        tavily={
+            "credentials": [shared],
+            "search": [{"enabled": True, "name": name} for name in ("fast", "deep")],
+        },
+        valyu={"credentials": [shared], "search": [{"enabled": True, "name": "peer"}]},
+        exa={"credentials": [independent], "search": [{"enabled": True, "name": "free"}]},
+    )
+    config = replace(config, retry=RetryPolicy(1, 0, 0, 30))
+    reading, resume = asyncio.Event(), asyncio.Event()
+    sent: list[tuple[str, float]] = []
+
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            reading.set()
+            await resume.wait()
+            yield b"{}"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((json.loads(request.content)["query"], clock.now))
+        if len(sent) == 1:
+            return httpx.Response(429, headers={"Retry-After": "10"}, stream=SlowBody())
+        return httpx.Response(200, json={"success": True, "results": []})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
+        fast, deep, peer, free = (bound.target for bound in views.search_view.values())
+        assert isinstance(fast, PooledWebProvider)
+        assert isinstance(deep, PooledWebProvider)
+        assert isinstance(peer, PooledWebProvider)
+        assert isinstance(free, PooledWebProvider)
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+
+            async def limited() -> None:
+                with pytest.raises(ExecutionFailure, match="429"):
+                    await fast.search("first")
+
+            group.create_task(limited())
+            await reading.wait()
+            await clock.advance_to(1)
+            group.create_task(deep.search("second"))
+            group.create_task(peer.search("other"))
+            await clock.wait_until_sleeping(10)
+            await clock.wait_until_sleeping(10)
+            await free.search("independent")
+            assert sent == [("first", 0), ("independent", 1)]
+            await clock.advance_to(10)
+            # Both wake up while the body still owns the single shared slot.
+            await clock.wait_until_sleeping(31)
+            await clock.wait_until_sleeping(31)
+            waits = _events(caplog, "credential_waiting")
+            resume.set()
+        assert sorted(sent[2:]) == [("other", 10), ("second", 10)]
+        assert not clock.sleepers
+        assert configured_capacity(fast).max_observed_in_use == 1
+        assert configured_capacity(fast).in_use == 0
+
+    for reason in ("rate", "capacity"):
+        assert sorted(
+            (w["provider"], w.get("instance")) for w in waits if w["reason"] == reason
+        ) == [("tavily", "deep"), ("valyu", "peer")]
+
+
+def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[dict[str, object]]:
+    return [
+        vars(record)["gateway_fields"]
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == event
+    ]
+
+
+@pytest.mark.parametrize("failure", [408, 429, 503, "transport"])
+async def test_retries_precede_member_and_instance_fallback(
+    failure: int | str, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["local"]["credentials"][0]["max_concurrency"] = 1
+    data["providers"]["tavily"] = {
+        "credentials": _credentials(),
+        "extract": [{"enabled": True, "name": name} for name in ("basic", "advanced")],
+    }
+    config = resolve_config(
+        data, builtin_definitions(), {"FIRST": "a", "SECOND": "b", "POST_KEY": "a"}
+    )
+    config = replace(config, retry=RetryPolicy(2, 0, 0, 1))
+    url = normalize_url("https://example.org/article")
+    sent: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.host)
+        if len(sent) <= 2:
+            if isinstance(failure, str):
+                raise httpx.ReadError("interrupted")
+            return httpx.Response(failure)
+        if len(sent) == 3:
+            return httpx.Response(400)
+        if len(sent) == 4:
+            return httpx.Response(200, json={"results": [{"url": url, "raw_content": "body"}]})
+        return llm_text_response(request, '{"ok":true}')
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    async with aclosing(await runtime.build_bindings(config, http_client_factory=factory)) as views:
+        processing = bind_processing(views.directory, config.fetch_llm, request_timeout_seconds=1)
+        scheduler = FetchScheduler(views.fetch_view, LLMStages(fetch_scheduler=processing))
+        async with asyncio.timeout(3):
+            outcome = await scheduler.fetch_until_accepted(url, prepared={})
+            assert outcome.kind == "accepted"
+    assert sent == ["m0.test", "m0.test", "m1.test", "m0.test", "post.test"]
+    assert [e.get("instance") for e in _events(caplog, "provider_selected")] == [
+        "basic",
+        "advanced",
+    ]
+    assert [e.get("instance") for e in _events(caplog, "http_retrying")] == ["basic"]
+    assert [e.get("instance") for e in _events(caplog, "credential_fallback")] == ["basic"]
+    assert [
+        (e.get("instance"), e["credential_index"]) for e in _events(caplog, "credential_selected")
+    ] == [("basic", 0), ("basic", 1), ("advanced", 0), ("A", 0)]
+    attempts = _events(caplog, "http_attempt_started")
+    assert [(e.get("instance"), e["attempt"]) for e in attempts] == [
+        ("basic", 1),
+        ("basic", 2),
+        ("basic", 1),
+        ("advanced", 1),
+        ("A", 1),
+    ]
+    assert [e.get("instance") for e in _events(caplog, "rate_gate_acquired")] == [
+        e["instance"] for e in attempts
+    ]

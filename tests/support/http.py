@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from agent_search_gateway.models import RetryPolicy
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.providers.http import (
     HttpExecutor,
     RequestHeaders,
@@ -34,6 +34,42 @@ def json_response_context(response: httpx.Response) -> ResponseContext[object]:
         buffered_body_size=lambda: len(response.content),
         decode=response.json,
     )
+
+
+def llm_text_response(request: httpx.Request, reply: str) -> httpx.Response:
+    """Return one completed generation in the selected protocol's envelope."""
+    path = request.url.path
+    if path == "/v1/chat/completions":
+        return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+    block = {"type": "text", "text": reply}
+    payload: dict[str, object]
+    if path == "/v1/responses":
+        payload = {
+            "status": "completed",
+            "output": [
+                {
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": reply}],
+                }
+            ],
+        }
+    elif path == "/v1/messages":
+        payload = {
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [block],
+        }
+    else:
+        assert path == "/v1beta/interactions"
+        payload = {
+            "id": "private-interaction-id",
+            "status": "completed",
+            "steps": [{"type": "model_output", "content": [block]}],
+        }
+    return httpx.Response(200, json=payload)
 
 
 def recording_response_transport(

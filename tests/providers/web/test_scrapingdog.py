@@ -2,10 +2,11 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.web.scrapingdog import ScrapingDogAdapter
+from agent_search_gateway.providers.native.scrapingdog.google import ScrapingDogGoogle
+from agent_search_gateway.providers.native.scrapingdog.scrape import ScrapingDogScrape
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 
@@ -20,7 +21,7 @@ async def test_scrapingdog_search_uses_google_endpoint_and_minimal_query() -> No
             }
         ]
     )
-    adapter = ScrapingDogAdapter(
+    adapter = ScrapingDogGoogle(
         name="scrapingdog",
         api_url="https://api.scrapingdog.test/",
         secret=SecretValue("secret"),
@@ -40,7 +41,7 @@ async def test_scrapingdog_search_uses_google_endpoint_and_minimal_query() -> No
 
 async def test_scrapingdog_fetch_uses_scrape_endpoint_and_maps_page_text() -> None:
     executor = RecordingHttpExecutor(text_responses=["<html>page</html>"])
-    adapter = ScrapingDogAdapter(
+    adapter = ScrapingDogScrape(
         name="scrapingdog",
         api_url="https://api.scrapingdog.test/",
         secret=SecretValue("secret"),
@@ -61,7 +62,7 @@ async def test_scrapingdog_fetch_uses_scrape_endpoint_and_maps_page_text() -> No
 
 @pytest.mark.parametrize("body", ["", " \n"])
 async def test_scrapingdog_fetch_rejects_empty_body(body: str) -> None:
-    adapter = ScrapingDogAdapter(
+    adapter = ScrapingDogScrape(
         name="scrapingdog",
         api_url="https://api.scrapingdog.test",
         secret=SecretValue("secret"),
@@ -74,7 +75,7 @@ async def test_scrapingdog_fetch_rejects_empty_body(body: str) -> None:
 @pytest.mark.parametrize("api_url", ["", "   ", 1])
 def test_scrapingdog_requires_non_empty_api_url(api_url: object) -> None:
     with pytest.raises(TypeError):
-        ScrapingDogAdapter(
+        ScrapingDogGoogle(
             name="scrapingdog",
             api_url=api_url,  # type: ignore[arg-type]
             secret=SecretValue("secret"),
@@ -98,7 +99,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_text_fetch_diagnostics(
         caplog,
         "scrapingdog",
-        lambda executor: ScrapingDogAdapter(
+        lambda executor: ScrapingDogScrape(
             name="scrapingdog",
             api_url="https://scrapingdog.example.test",
             secret=SecretValue("PRIVATE_AUTH"),

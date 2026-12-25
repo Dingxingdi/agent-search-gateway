@@ -14,18 +14,23 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from agent_search_gateway import cli
-from agent_search_gateway.config import ResolvedConfig
-from agent_search_gateway.daemon import ForegroundDaemon
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.cli.parser import build_parser
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import Request
+from agent_search_gateway.contracts.results import ErrorResponse, Response, StageDecision
+from agent_search_gateway.daemon.protocol import send_request
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import ErrorResponse, Request, Response, StageDecision, URLStatus
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import send_request
-from agent_search_gateway.runtime import HttpClientFactory, Runtime
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.runtime.resources import HttpClientFactory
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_nimble_context_valyu import _FETCH, _SEARCH
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
@@ -77,11 +82,17 @@ def _contract(case: Case, query: str) -> tuple[str, dict[str, object]]:
     return endpoint, body
 
 
+def _instance(provider: str, operation: str, family: str) -> str:
+    if provider == "valyu":
+        return "contents" if operation == "fetch" else family
+    if provider == "nimble":
+        return "extract" if operation == "fetch" else "search"
+    return "web_scrape" if operation == "fetch" else "web_search"
+
+
 def _resolved(case: Case, base: str | None, ref: str, key: str) -> ResolvedConfig:
-    interface = "web" if case.operation == "search" else "fetch"
     return build_live_config(
-        case.provider,
-        "academic" if case.family == "academic" else interface,
+        InstanceKey(case.provider, _instance(case.provider, case.operation, case.family)),
         {ref: key},
         attempts=2,
         timeout=15,
@@ -244,12 +255,16 @@ async def _command(paths: RuntimePaths, e: Evidence, arg: str) -> tuple[int, str
             e.control_error = response.error.value
         return response
 
-    argv = ["fetch", arg] if e.operation == "fetch" else _search_argv(e.provider, arg, e.family)
+    argv = (
+        ["fetch", arg]
+        if e.operation == "fetch"
+        else _search_argv(e.provider, arg, _instance(e.provider, e.operation, e.family))
+    )
     output = io.StringIO()
     e.commands += 1
     e.control_error = None
     code = await cli.run_command(
-        cli.build_parser().parse_args(argv),
+        build_parser().parse_args(argv),
         paths,
         client=observed,
         stdout=output,

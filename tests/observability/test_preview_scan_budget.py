@@ -6,7 +6,6 @@ from logging.handlers import BufferingHandler
 
 import pytest
 
-from agent_search_gateway.body_preview import BodyScrubber
 from agent_search_gateway.input_limits import (
     PreparedInput,
     PreviewScanBudgetExceeded,
@@ -17,6 +16,7 @@ from agent_search_gateway.observability import (
     log_upstream_body_preview,
     make_input_preview_projector,
 )
+from agent_search_gateway.observability.body_preview import BodyScrubber
 from tests.support.logging import structured_test_logger
 
 BUDGET = 256 * 1024
@@ -24,7 +24,7 @@ BUDGET = 256 * 1024
 
 @pytest.mark.parametrize("label", ["PRIVATE KEY", "RSA PRIVATE KEY", "4X-TEST PRIVATE KEY"])
 def test_incomplete_begin_markers_do_not_become_label_words(label: str) -> None:
-    from agent_search_gateway import body_preview
+    from agent_search_gateway.observability import body_preview
 
     prefix = "-----BEGIN " * 3
     text = prefix + f"-----BEGIN {label}-----"

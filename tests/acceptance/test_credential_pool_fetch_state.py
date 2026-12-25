@@ -8,20 +8,16 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agent_search_gateway import runtime as runtime_module
-from agent_search_gateway.credential_pool import CredentialPool
+from agent_search_gateway.contracts.requests import URLFetchRequest
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.credentials.pool import CredentialPool
+from agent_search_gateway.credentials.rate_limit import make_rate_gate
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ErrorCode
-from agent_search_gateway.models import (
-    ErrorResponse,
-    SuccessResponse,
-    URLFetchRequest,
-    URLRecord,
-    URLStatus,
-)
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import send_request
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.rate_limit import make_rate_gate
+from agent_search_gateway.runtime import resources as runtime_module
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLRecord, URLStatus
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.acceptance.test_gateway_workflows import _filtering_cli, _successful_path
 from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
@@ -35,7 +31,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _keyword,
     _metadata,
 )
-from tests.doctor._support import environment_name, write_valid_config
+from tests.doctor._support import environment_name, write_instance_config
 from tests.support.agent_search import web_markdown
 from tests.support.controlled import ManualClock
 
@@ -49,7 +45,7 @@ _RETRY = {"max_attempts": 2, "base_delay_seconds": 0.001, "max_delay_seconds": 0
 
 
 @pytest.mark.parametrize(
-    "provider_args", [[], ["--providers", '{"langsearch":[{"interface":"web"}]}']]
+    "provider_args", [[], ["--providers", '{"langsearch":[{"instance":"web"}]}']]
 )
 async def test_langsearch_search_requires_explicit_fetch(
     paths: RuntimePaths, provider_args: list[str]
@@ -101,7 +97,7 @@ async def test_langsearch_search_requires_explicit_fetch(
         record = runtime.store.get(normalize_url(_TARGET))
         assert record is not None and record.status is URLStatus.NEED_FETCH
         assert (record.raw_content, record.content) == ("", "")
-        assert [provider.name for provider in runtime.web_fetch_providers] == ["jina"]
+        assert [key.provider for key in runtime.bindings.fetch_view] == ["jina"]
         assert [str(request.url) for request in calls] == [search_url]
         assert stages == []
 
@@ -558,7 +554,10 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
     llm = {
         "type": "llm",
         "protocol": "openai",
-        "web": {"enabled": True, "model": "other"},
+        "instances": [
+            {"interface": "web", "model": "other", "enabled": True},
+            {"name": "lookup", "interface": "web", "model": "lookup", "enabled": True},
+        ],
         "api_endpoint": "chat_completions",
         "credentials": [
             dict(member, api_key_env=f"MEMBER_{index}")
@@ -566,7 +565,7 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
         ],
     }
     oa = {
-        "resolve": {"enabled": True},
+        "doi": [{"enabled": True}],
         "credentials": [dict(member, contact_email_env="CONTACT") for member in endpoints("oa")],
     }
     overrides = {
@@ -595,7 +594,7 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
                         "--keywords",
                         "papers",
                         "--providers",
-                        '{"crossref":[{"interface":"academic"}]}',
+                        '{"crossref":[{"instance":"academic"}]}',
                     ],
                 )
             )
@@ -611,7 +610,7 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
                     "--question",
                     "find",
                     "--providers",
-                    '{"chat":[{"interface":"web","model":"lookup"}]}',
+                    '{"chat":[{"instance":"lookup"}]}',
                 ],
             )
         )
@@ -638,7 +637,7 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
 async def test_stop_releases_retry_lease_and_pending_fetch_selection(
     paths: RuntimePaths, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("agent_search_gateway.daemon._SHUTDOWN_GRACE_SECONDS", 0.01)
+    monkeypatch.setattr("agent_search_gateway.daemon.server._SHUTDOWN_GRACE_SECONDS", 0.01)
     caplog.set_level("DEBUG", logger="agent_search_gateway")
     urls = [f"{_TARGET}/{index}" for index in range(2)]
     sends: list[str] = []
@@ -683,7 +682,11 @@ async def test_stop_releases_retry_lease_and_pending_fetch_selection(
         for code, stdout, stderr in await asyncio.gather(first, second):
             assert code != 0 and not stdout and stderr
         assert sends == urls[:1]
-        reservation = await runtime.web_fetch_providers[0].try_reserve_fetch()
+        reservation = (
+            await next(iter(runtime.bindings.fetch_view.values()))
+            .fetch_provider()
+            .try_reserve_fetch()
+        )
         assert reservation is not None
         await reservation.release()
         for url in urls:
@@ -721,7 +724,7 @@ async def test_cancelled_safety_resumes_from_its_stage_on_the_next_request(
 
     async with _gateway(paths, httpx.MockTransport(respond), web=("tavily",)) as runtime:
         await _keyword(paths, "tavily")
-        leader = asyncio.create_task(runtime.fetch_orchestrator.url_fetch(_TARGET))
+        leader = asyncio.create_task(runtime.fetch_orchestrator.url_fetch(URLFetchRequest(_TARGET)))
         try:
             await asyncio.wait_for(entered.wait(), 2)
         finally:
@@ -740,9 +743,9 @@ async def test_doctor_reports_each_member_and_rejects_legacy_schema(
 ) -> None:
     sentinel = "offline-diagnostic-value"
     monkeypatch.setenv(environment_name(), sentinel)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     valid = paths.config_file.read_text() + (
-        "\n[providers.jina]\nfetch.enabled = true\n"
+        "\n[providers.jina]\nreader = [{enabled=true}]\n"
         "[[providers.jina.credentials]]\napi_url = 'https://member-one.test'\n"
         "[[providers.jina.credentials]]\napi_url = 'https://member-two.test'\n"
     )

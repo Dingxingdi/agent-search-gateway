@@ -7,8 +7,8 @@ from collections.abc import Callable, Sequence
 import pytest
 
 from agent_search_gateway import input_limits
+from agent_search_gateway.contracts.execution import ChatMessage
 from agent_search_gateway.llm import prompts
-from agent_search_gateway.providers.contracts import ChatMessage
 
 MARKER = "[... truncated ...]"
 
@@ -455,38 +455,33 @@ def _focus_messages(body: str) -> tuple[ChatMessage, ...]:
 
 
 @pytest.mark.parametrize(
-    "build,prefix,stripped,system",
+    "build,prefix,system",
     [
         (
             prompts.judge_messages,
             "Candidate content:\n",
-            False,
             "Decide whether the supplied text is usable main-body content for the target "
             "web page. Return JSON with boolean field ok and optional short string field reason.",
         ),
         (
             prompts.safety_messages,
             "Final content:\n",
-            False,
             "Decide whether the supplied final page content is safe to return. "
             "Return JSON with boolean field ok and optional short string field reason.",
         ),
         (
             prompts.content_clean_messages,
             "",
-            False,
             "Return only the cleaned, readable main content from the supplied raw page text.",
         ),
         (
             _focus_messages,
             "Focus: " + _FOCUS.strip() + "\n\nPage content:\n",
-            False,
             "Summarize only the supplied page content, emphasizing the requested focus.",
         ),
         (
             prompts.llm_search_messages,
             "",
-            True,
             "Find relevant web results. Return only repeated blocks in this exact "
             "restricted format:\n## Result\nURL: https://example.com/page\n"
             "Abstract: concise non-empty summary\n"
@@ -496,15 +491,14 @@ def _focus_messages(body: str) -> tuple[ChatMessage, ...]:
     ids=["judge", "safety", "clean", "focus", "search"],
 )
 def test_builders_protect_explicit_segments_and_preserve_wire_text(
-    build: Callable[[str], tuple[ChatMessage, ...]], prefix: str, stripped: bool, system: str
+    build: Callable[[str], tuple[ChatMessage, ...]], prefix: str, system: str
 ) -> None:
     body = "  A\n" + "Focus:\n\nPage content:\nCandidate content:\nFinal content:\n" * 9 + "Z  "
     messages = build(body)
-    original_body = body.strip() if stripped else body
     system_message = {"role": "system", "content": system}
     assert [dict(message) for message in messages] == [
         system_message,
-        {"role": "user", "content": prefix + original_body},
+        {"role": "user", "content": prefix + body},
     ]
     minimum = _encode([system_message, {"role": "user", "content": prefix + MARKER}])
     result = input_limits.fit_messages_to_budget(messages, max_bytes=len(minimum), encode=_encode)
@@ -518,17 +512,19 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
     import httpx
 
     from agent_search_gateway.concurrency import CapacityGate
-    from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+    from agent_search_gateway.contracts.execution import PreparedLLMClient
+    from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
+    from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ExecutionFailure
-    from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry
     from agent_search_gateway.observability import SecretValue
-    from agent_search_gateway.providers.contracts import PreparedLLMClient
     from agent_search_gateway.providers.http import HttpExecutor
     from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-    from agent_search_gateway.providers.llm.options import prepare_search_llm_invocation
-    from agent_search_gateway.providers.pooled import PooledLLMClient
+    from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+    from agent_search_gateway.runtime.bindings import BoundInstance
+    from agent_search_gateway.search.plan import LLMCall, prepare_plan
+    from tests.support.instance_config import declare
 
-    default = LLMInvocation("main", "m")
     model = 'new/中"'
     messages = prompts.llm_search_messages("x" * 64)
     minimum = {
@@ -542,11 +538,22 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
         attempts.append(request.content)
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
-    def prepare(value: str) -> LLMInvocation:
-        return prepare_search_llm_invocation(
-            default, "openai", "chat_completions", SearchEntry(value)
-        )
-
+    (main,) = declare(
+        {
+            "providers": {
+                "main": {
+                    "type": "llm",
+                    "protocol": "openai",
+                    "api_endpoint": "chat_completions",
+                    "instances": [
+                        {"name": "default", "enabled": True, "model": "m"},
+                        {"name": "exact", "enabled": True, "model": model},
+                        {"name": "oversized", "enabled": True, "model": model + "x"},
+                    ],
+                }
+            }
+        }
+    )
     gate = CapacityGate(1)
     policy = RetryPolicy(1, 0, 0, 1)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
@@ -560,10 +567,20 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
         )
         pool = CredentialPool[PreparedLLMClient]("llm", "main", [CredentialMember(client, gate)])
         provider = PooledLLMClient(pool, client.prepare_request)
+        view = {
+            item.key: BoundInstance(item, provider, main.protocol, main.api_endpoint)
+            for item in main.instances
+        }
+        request = SearchRequest(
+            question="x" * 64, providers={"main": (SearchEntry("oversized"), SearchEntry("exact"))}
+        )
+        oversized, exact = prepare_plan(request, view).calls
+        assert isinstance(oversized, LLMCall) and isinstance(exact, LLMCall)
+        assert oversized.invocation.model == model + "x" and exact.invocation.model == model
         with pytest.raises(ExecutionFailure) as failure:
-            await provider.complete_text(prepare(model + "x"), messages)
+            await provider.complete_text(oversized.invocation, messages)
         assert failure.value.reason == "input_budget_unfit"
         assert not attempts and gate.max_observed_in_use == 0
-        assert await provider.complete_text(prepare(model), messages) == "ok"
+        assert await provider.complete_text(exact.invocation, messages) == "ok"
     assert attempts == [expected]
     assert gate.in_use == 0

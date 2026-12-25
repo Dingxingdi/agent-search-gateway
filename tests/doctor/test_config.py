@@ -5,41 +5,45 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from agent_search_gateway import doctor
-from agent_search_gateway.config import load_toml, resolve_config
-from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor, run_doctor
+from agent_search_gateway.config.loader import load_toml
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor
+from agent_search_gateway.doctor import checks as doctor
+from agent_search_gateway.doctor import run_doctor as run_cli_doctor
+from agent_search_gateway.doctor.checks import run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.paths import RuntimePaths
-from tests.doctor._support import environment_name, write_valid_config
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.storage.paths import RuntimePaths
+from tests.doctor._support import environment_name, write_instance_config
 from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
 
 
 @pytest.mark.parametrize(
     ("legacy", "target"),
     [
-        ("web_providers", "providers.<name>.web"),
-        ("academic_providers", "providers.<name>.academic"),
-        ("oa_resolvers", "providers.unpaywall.resolve"),
-        ("llm_providers", "providers.<name>.web"),
-        ("agent_providers", "providers.antigravity"),
+        ("web_providers", "Native endpoint arrays and fetch.order"),
+        ("academic_providers", "Native endpoint arrays"),
+        ("oa_resolvers", "[[providers.unpaywall.doi]]"),
+        ("llm_providers", "[[providers.<name>.instances]]"),
+        ("agent_providers", "[[providers.antigravity.instances]]"),
     ],
 )
 async def test_doctor_and_start_reject_each_legacy_root_without_rewriting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: str, target: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as config:
         config.write(f"\n[{legacy}]\n")
     before = paths.config_file.read_bytes()
     environ = {environment_name(): "private-marker"}
     build = AsyncMock(side_effect=AssertionError("unexpected runtime construction"))
-    monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
 
     launch = AsyncMock(side_effect=AssertionError("unexpected subprocess"))
     monkeypatch.setattr("asyncio.create_subprocess_exec", launch)
-    report = await run_doctor(paths, environ=environ)
+    report = await run_cli_doctor(paths, environ=environ)
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     daemon = ForegroundDaemon(paths, environ=environ)
@@ -72,20 +76,20 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            '[providers.primary.web]\nenabled = true\nmodel = "valid"\n'
+            '[[providers.primary.instances]]\nenabled = true\nmodel = "valid"\n'
             "[providers.antigravity]\n"
-            "[providers.antigravity.web]\nenabled = true\n"
+            "[[providers.antigravity.instances]]\nenabled = true\n"
             f'[[search_{kind}.providers]]\nprovider = "primary"\nmodel = "private-marker"\n'
         )
     original = paths.config_file.read_bytes()
     environ = {environment_name(): "fixture"}
     build = AsyncMock(side_effect=AssertionError("unexpected runtime construction"))
-    monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
 
-    report = await run_doctor(paths, environ=environ)
+    report = await run_cli_doctor(paths, environ=environ)
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     assert report.checks[1:] == tuple(
@@ -97,10 +101,9 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
         await daemon.start()
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     for message in (report.checks[0].message, str(caught.value)):
-        assert f"search_{kind}.providers" in message
-        assert "providers.<name>.web" in message
-        assert "one complete default" in message
-        assert "request" in message
+        name = "<name>" if kind == "llm" else "antigravity"
+        expected = f"search_{kind} was removed. Migrate to [[providers.{name}.instances]]."
+        assert message.removeprefix("configuration invalid: ") == expected
         assert "private-marker" not in message
     build.assert_not_awaited()
     assert not daemon.ready.is_set()
@@ -111,29 +114,29 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
 @pytest.mark.parametrize(
     ("settings", "path"),
     [
-        ("[providers.primary.web]\nenabled = true", "providers.primary.web.model"),
+        ("[[providers.primary.instances]]\nenabled = true", "providers.primary.instances[1].model"),
         ("[[providers.primary.web]]", "providers.primary.web"),
         (
-            '[providers.primary.web]\nenabled = true\nmodel = "ok"\n'
+            '[[providers.primary.instances]]\nenabled = true\nmodel = "ok"\n'
             'extra_body.model = "private-marker"',
-            "providers.primary.web.extra_body.model",
+            "providers.primary.instances[1].extra_body.model",
         ),
         (
             '[providers.messages]\ntype = "llm"\nprotocol = "anthropic"\n'
             'api_endpoint = "messages"\n'
-            '[providers.messages.web]\nenabled = true\nmodel = "ok"',
-            "providers.messages.web.extra_body.max_tokens",
+            '[[providers.messages.instances]]\nenabled = true\nmodel = "ok"',
+            "providers.messages.instances[0].extra_body.max_tokens",
         ),
         (
             "[providers.antigravity]\n"
-            '[providers.antigravity.web]\nenabled = true\nmodel = "--private-marker"',
-            "providers.antigravity.web.model",
+            '[[providers.antigravity.instances]]\nenabled = true\nmodel = "--private-marker"',
+            "providers.antigravity.instances[0].model",
         ),
         (
-            "[providers.linkup]\nweb.enabled = true\n"
+            "[providers.linkup]\nsearch = [{enabled = true}]\n"
             '[[providers.linkup.credentials]]\napi_url = "https://linkup.example.test"\n'
             f'api_key_env = "{environment_name()}"',
-            "providers.linkup.web.extra_body.depth",
+            "providers.linkup.search[0].extra_body.depth",
         ),
     ],
 )
@@ -141,12 +144,12 @@ async def test_incomplete_defaults_prevent_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: str, path: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(settings + "\n")
     original = paths.config_file.read_bytes()
     build = AsyncMock(side_effect=AssertionError("unexpected provider construction"))
-    monkeypatch.setattr("agent_search_gateway.daemon.Runtime.build", build)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
     environ = {environment_name(): "fixture"}
     daemon = ForegroundDaemon(paths, environ=environ)
     with pytest.raises(ConfigFailure) as caught:
@@ -162,7 +165,7 @@ async def test_incomplete_defaults_prevent_startup(
     def probe(directory: Path) -> DoctorCheck:
         return DoctorCheck(DoctorStatus.FAIL, f"synthetic directory failure: {directory}")
 
-    report = await run_doctor(paths, environ=environ, directory_probe=probe)
+    report = await run_cli_doctor(paths, environ=environ, directory_probe=probe)
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     assert path in report.checks[0].message
@@ -183,7 +186,6 @@ async def test_doctor_reports_removed_provider_option(
     paths.config_file.parent.mkdir(parents=True, exist_ok=True)
     original = migration.toml(variant)
     paths.config_file.write_bytes(original)
-
     report = await run_doctor(paths, environ={})
 
     assert report.exit_code == 1
@@ -226,7 +228,7 @@ async def test_doctor_resolves_real_config_and_mentions_only_environment_name(
     tmp_path: Path,
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     env_name = environment_name()
     opaque = "[REDACTED_SECRET]"
 
@@ -248,7 +250,7 @@ async def test_doctor_validates_mixed_native_protocols_locally(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: bool
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         for protocol, endpoint in (
             ("openai", "responses"),
@@ -261,7 +263,7 @@ async def test_doctor_validates_mixed_native_protocols_locally(
                 f"[[providers.{endpoint}.credentials]]\n"
                 'api_url = "https://proxy.example.test"\n'
                 f'api_key_env = "{environment_name()}"\n'
-                f"[providers.{endpoint}.web]\nenabled = true\n"
+                f"[[providers.{endpoint}.instances]]\nenabled = true\n"
                 'model = "custom-model"\n'
             )
             if endpoint == "messages":
@@ -274,7 +276,7 @@ async def test_doctor_validates_mixed_native_protocols_locally(
     assert report.exit_code == int(invalid)
     if invalid:
         assert report.checks[0].status is DoctorStatus.FAIL
-        assert "providers.messages.web.extra_body.max_tokens" in report.checks[0].message
+        assert "providers.messages.instances[0].extra_body.max_tokens" in report.checks[0].message
     else:
         assert report.checks[0] == DoctorCheck(DoctorStatus.OK, "configuration valid")
     assert "invalid-option-marker" not in repr(report)
@@ -285,10 +287,10 @@ async def test_doctor_resolves_config_once_and_passes_enabled_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nfetch.enabled = true\n"
+            "[providers.open_websearch]\nfetch_web = [{enabled = true}]\n"
             "[[providers.open_websearch.credentials]]\n"
             'api_url = "http://example.test"\n'
         )
@@ -331,14 +333,15 @@ async def test_doctor_skips_health_for_missing_disabled_or_invalid_config(
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     if case != "missing":
-        write_valid_config(paths.config_file)
+        write_instance_config(paths.config_file)
         with paths.config_file.open("a") as target:
             if case == "disabled":
                 target.write(
-                    "[providers.open_websearch]\nweb.enabled = false\nfetch.enabled = false\n"
+                    "[providers.open_websearch]\n"
+                    "search = [{enabled = false}]\nfetch_web = [{enabled = false}]\n"
                 )
             elif case != "unconfigured":
-                target.write("[providers.open_websearch]\nweb.enabled = true\n")
+                target.write("[providers.open_websearch]\nsearch = [{enabled = true}]\n")
                 if case == "malformed":
                     target.write("broken = [\n")
                 elif case == "unknown_option":
@@ -371,9 +374,9 @@ async def test_doctor_checks_youcom_protocol_credentials(
     tmp_path: Path, api_url: str | None, with_key: bool, status: DoctorStatus, message: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
-        target.write("[providers.youcom]\nweb.enabled = true\n")
+        target.write("[providers.youcom]\nsearch = [{enabled = true}]\n")
         target.write("[[providers.youcom.credentials]]\n")
         if api_url is not None:
             target.write(f'api_url = "{api_url}"\n')
@@ -394,7 +397,7 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: bool
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     data = load_toml(paths.config_file)
     member = {"api_url": "https://example.test/mcp/v1", "api_key_env": "KEY"}
     providers = data["providers"]
@@ -402,16 +405,18 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
     providers.update(
         {
             "alphaxiv": {
-                "academic": {
-                    "enabled": True,
-                    "extra_body": {"difficulty": 5} if configured else {},
-                },
-                "fetch": {"enabled": True},
+                "discover_papers": [
+                    {
+                        "enabled": True,
+                        "extra_body": {"difficulty": 5} if configured else {},
+                    }
+                ],
+                "get_paper_content": [{"enabled": True}],
                 "credentials": [member],
             },
             "epochal": {
-                "web": {"enabled": True},
-                "fetch": {"enabled": True},
+                "search": [{"enabled": True}],
+                "fetch": [{"enabled": True}],
                 "credentials": [{"api_url": "https://example.test", "api_key_env": "KEY"}],
             },
         }
@@ -425,8 +430,9 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
         assert report.exit_code == 0
         messages = [check.message for check in report.checks]
         assert (
-            "providers.alphaxiv: interfaces=academic, fetch, credential_strategy=round_robin"
-            in messages
+            "providers.alphaxiv.discover_papers[0]: interface=academic" in messages
+            and "providers.alphaxiv.get_paper_content[0]: interface=fetch" in messages
+            and "providers.alphaxiv: credential_strategy=round_robin" in messages
         )
         for key in (
             "providers.alphaxiv",
@@ -435,27 +441,30 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
             assert f"{key}.credentials[0]: configuration valid" in messages
     else:
         assert report.exit_code == 1
-        assert "providers.alphaxiv.academic.extra_body.difficulty" in report.checks[0].message
+        assert (
+            "providers.alphaxiv.discover_papers[0].extra_body.difficulty"
+            in report.checks[0].message
+        )
 
 
 async def test_doctor_reports_missing_linkup_depth(tmp_path: Path) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.linkup]\nweb.enabled = true\n"
+            "[providers.linkup]\nsearch = [{enabled = true}]\n"
             "[[providers.linkup.credentials]]\n"
             'api_url = "https://linkup.example.test"\napi_key_env = "KEY"\n'
         )
     report = await run_doctor(paths, environ={environment_name(): "present", "KEY": "fixture"})
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
-    assert "providers.linkup.web.extra_body.depth" in report.checks[0].message
+    assert "providers.linkup.search[0].extra_body.depth" in report.checks[0].message
 
 
 async def test_doctor_surfaces_real_config_resolution_failure_safely(tmp_path: Path) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
 
     report = await run_doctor(paths, environ={})
 
@@ -470,11 +479,11 @@ async def test_doctor_surfaces_real_config_resolution_failure_safely(tmp_path: P
 )
 async def test_doctor_reports_invalid_agent_configuration(tmp_path: Path, model_line: str) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
             "[providers.antigravity]\n"
-            "[providers.antigravity.web]\nenabled = true\n" + model_line + "\n"
+            "[[providers.antigravity.instances]]\nenabled = true\n" + model_line + "\n"
         )
     report = await run_doctor(
         paths,
@@ -493,7 +502,7 @@ async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reference: str, invalid: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     data = load_toml(paths.config_file)
     providers = data["providers"]
     assert isinstance(providers, dict)
@@ -502,8 +511,8 @@ async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
     primary = providers["primary"]
     members = [dict(primary["credentials"][0]), dict(primary["credentials"][0])]
     providers["fetch_only"] = {**primary, "credentials": members}
-    primary["web"] = {"enabled": True, "model": "search"}
-    candidate = {"provider": "fetch_only", "model": "unprobed-model"}
+    primary["instances"] = [*primary["instances"], {"enabled": True, "model": "search"}]
+    candidate = {"provider": "fetch_only", "instance": "processing"}
     if reference == "public":
         fetch["providers"].append(candidate)
     else:
@@ -536,7 +545,7 @@ async def test_doctor_reports_invalid_second_credential(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     data = load_toml(paths.config_file)
     providers = data["providers"]
     assert isinstance(providers, dict)
@@ -567,19 +576,19 @@ async def test_doctor_reports_members_without_merging_shared_environment_referen
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     data = load_toml(paths.config_file)
     providers = data["providers"]
     assert isinstance(providers, dict)
     members = providers["primary"]["credentials"]
     members.append(dict(members[0]))
     providers["jina"] = {
-        "fetch": {"enabled": True},
+        "reader": [{"enabled": True}],
         "credentials": [{"api_url": "https://jina.test"}],
     }
-    providers["arxiv"] = {"academic": {"enabled": True}, "credentials": [{}]}
+    providers["arxiv"] = {"query": [{"enabled": True}], "credentials": [{}]}
     providers["unpaywall"] = {
-        "resolve": {"enabled": True},
+        "doi": [{"enabled": True}],
         "credentials": [{"contact_email_env": environment_name()}],
     }
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
@@ -604,7 +613,7 @@ async def test_doctor_renders_member_checks_without_authentication_values(
     invalid_member: bool,
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     first = "SYNTHETIC_FIRST_MEMBER_VALUE"
     second = "SYNTHETIC_SECOND_MEMBER_VALUE"
     email = "synthetic-contact@example.test"
@@ -617,7 +626,7 @@ async def test_doctor_renders_member_checks_without_authentication_values(
             f'\n[[providers.primary.credentials]]\napi_url = "{endpoint}"\n'
             f'api_key_env = "{second_name}"\n'
             f"{invalid_limit}"
-            "[providers.unpaywall]\nresolve.enabled = true\n"
+            "[providers.unpaywall]\ndoi = [{enabled = true}]\n"
             "[[providers.unpaywall.credentials]]\n"
             f'contact_email_env = "{email_name}"\n'
         )
@@ -667,17 +676,18 @@ async def test_doctor_and_start_mask_unreadable_toml(tmp_path: Path, invalid: by
 
 async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_path: Path) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as config:
         config.write(
-            "[providers.deepseek]\nweb.enabled=true\n[[providers.deepseek.credentials]]\n"
+            "[providers.deepseek]\nsearch = [{enabled = true}]\n"
+            "[[providers.deepseek.credentials]]\n"
             'api_url="https://api.deepseek.com"\napi_key_env="OTHER"\nmax_concurrency=1\n'
         )
     env = {environment_name(): "private-marker", "OTHER": "private-marker"}
     report = await run_doctor(paths, environ=env)
     assert report.exit_code == 1
     with pytest.raises(ConfigFailure) as caught:
-        await ForegroundDaemon(paths, environ=env).start()
+        resolve_config(load_toml(paths.config_file), builtin_definitions(), env)
     for message in (report.checks[0].message, str(caught.value)):
         for expected in (
             "providers.primary.credentials[0]",
@@ -687,3 +697,65 @@ async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_
             assert expected in message
         assert "private-marker" not in message
     assert (await run_doctor(paths, environ={**env, "OTHER": "distinct"})).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("settings", "location"),
+    [
+        ("[providers.tavily.web]", "[[providers.tavily.search]]"),
+        ("[providers.primary.web]", "[[providers.primary.instances]]"),
+        ("[search_agent]", "[[providers.antigravity.instances]]"),
+        ("[providers.tavily]\nsearch = [{enabled = true}]", "providers.tavily.credentials"),
+        ('[fetch]\norder = ["private-marker"]', "fetch.order[0]"),
+        (
+            '[fetch]\norder = [{provider = "open_websearch", instance = "private-marker"}]',
+            "fetch.order[0].instance",
+        ),
+        (
+            '[fetch]\norder = [{provider = "open_websearch", instance = "search"}]',
+            "fetch.order[0].instance",
+        ),
+        (
+            '[fetch]\norder = [{provider = "open_websearch", instance = "disabled"}]',
+            "fetch.order[0].instance",
+        ),
+        (
+            '[[fetch_llm.judge.providers]]\nprovider = "primary"\ninstance = "private-marker"',
+            "fetch_llm.judge.providers[0]",
+        ),
+        (
+            "[providers.unpaywall]\n"
+            'doi = [{enabled = true}, {name = "private-marker", enabled = true}]',
+            "providers.unpaywall.doi[1]",
+        ),
+    ],
+)
+async def test_invalid_instances_match_startup_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: str, location: str
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_instance_config(paths.config_file)
+    with paths.config_file.open("a") as target:
+        target.write(
+            "[providers.open_websearch]\nsearch = [{enabled = true}]\ncredentials = [{}]\n"
+            'fetch_web = [{name = "disabled", enabled = false}]\n' + settings
+        )
+    before = paths.config_file.read_bytes()
+    env = {environment_name(): "private-marker"}
+    client = Mock(side_effect=AssertionError("unexpected health request"))
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(load_toml(paths.config_file), builtin_definitions(), env)
+    report = await run_doctor(paths, environ=env)
+    assert report.exit_code == 1
+    assert location in caught.value.message
+    assert report.checks[0] == DoctorCheck(
+        DoctorStatus.FAIL, f"configuration invalid: {caught.value.message}"
+    )
+    assert "private-marker" not in repr(report)
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
+    assert paths.config_file.read_bytes() == before
+    client.assert_not_called()

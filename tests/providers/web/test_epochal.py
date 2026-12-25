@@ -10,19 +10,25 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.contracts.inputs import SearchInputs, prefer_question
+from agent_search_gateway.contracts.options import OptionError, prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+    SelectionBudget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.provider_options import OptionError, prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.search_inputs import SearchInputs, prefer_question
-from agent_search_gateway.providers.web.epochal import EpochalAdapter
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget
+from agent_search_gateway.providers.native.epochal.fetch import EpochalFetch
+from agent_search_gateway.providers.native.epochal.search import EpochalSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
+from tests.support.web_diagnostics import WebEndpoints
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/epochal"
 _TARGET = normalize_url("https://example.com/a?PRIVATE_URL")
@@ -31,7 +37,7 @@ _TARGET = normalize_url("https://example.com/a?PRIVATE_URL")
 @asynccontextmanager
 async def _record(
     payload: object,
-) -> AsyncIterator[tuple[EpochalAdapter, list[httpx.Request]]]:
+) -> AsyncIterator[tuple[WebEndpoints[EpochalSearch, EpochalFetch], list[httpx.Request]]]:
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -46,11 +52,20 @@ async def _record(
         cookies={"cookie": "unused"},
         params={"client": "unused"},
     ) as client:
-        adapter = EpochalAdapter(
-            name="epochal",
-            api_url="https://epochal.test/prefix/",
-            secret=SecretValue("PRIVATE_AUTH"),
-            http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="epochal"),
+        executor = HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="epochal")
+        adapter = WebEndpoints(
+            EpochalSearch(
+                name="epochal",
+                api_url="https://epochal.test/prefix/",
+                secret=SecretValue("PRIVATE_AUTH"),
+                http_executor=executor,
+            ),
+            EpochalFetch(
+                name="epochal",
+                api_url="https://epochal.test/prefix/",
+                secret=SecretValue("PRIVATE_AUTH"),
+                http_executor=executor,
+            ),
         )
         yield adapter, requests
 
@@ -67,9 +82,9 @@ def _assert_request(requests: list[httpx.Request], stage: str, body: dict[str, o
 
 async def test_search_sends_only_the_bound_query_by_default() -> None:
     async with _record((_FIXTURES / "search.json").read_bytes()) as (adapter, requests):
-        bound = prefer_question(SearchInputs("words", "问题？"), None, adapter.search_policy)
+        bound = prefer_question(SearchInputs("words", "问题？"), None, adapter.web.search_policy)
         assert bound is not None
-        hits = await adapter.search(bound.query, effective_options=bound.options)
+        hits = await adapter.web.search(bound.query, effective_options=bound.options)
 
     _assert_request(requests, "search", {"query": "问题？"})
     assert hits == [
@@ -84,7 +99,7 @@ async def test_search_sends_only_the_bound_query_by_default() -> None:
 async def test_search_preserves_unicode_characters(length: int) -> None:
     query = "文" * length
     async with _record({"results": []}) as (adapter, requests):
-        assert await adapter.search(query) == []
+        assert await adapter.web.search(query) == []
     _assert_request(requests, "search", {"query": query})
 
 
@@ -92,7 +107,7 @@ async def test_search_preserves_unicode_characters(length: int) -> None:
 async def test_search_rejects_invalid_query_before_http(query: str) -> None:
     async with _record({"results": []}) as (adapter, requests):
         with pytest.raises(ExecutionFailure):
-            await adapter.search(query)
+            await adapter.web.search(query)
     assert requests == []
 
 
@@ -101,11 +116,11 @@ async def test_search_rejects_invalid_query_before_http(query: str) -> None:
 async def test_search_sends_native_limits(count: int, limit: int) -> None:
     async with _record({"results": []}) as (adapter, requests):
         options = prepare_options(
-            adapter.search_policy,
+            adapter.web.search_policy,
             {"num_results": count},
             {"max_snippet_characters": limit, "custom": {"enabled": True}},
         )
-        assert await adapter.search("q", effective_options=options) == []
+        assert await adapter.web.search("q", effective_options=options) == []
     _assert_request(
         requests,
         "search",
@@ -133,7 +148,7 @@ async def test_search_sends_native_limits(count: int, limit: int) -> None:
 async def test_search_rejects_invalid_or_declared_failure(payload: object) -> None:
     async with _record(payload) as (adapter, requests):
         with pytest.raises(ExecutionFailure):
-            await adapter.search("q")
+            await adapter.web.search("q")
     assert len(requests) == 1
 
 
@@ -151,7 +166,7 @@ async def test_search_counts_malformed_records_and_leaves_url_staging_to_coordin
             ]
         )
     async with _record({"results": results}) as (adapter, _):
-        hits = await adapter.search("q")
+        hits = await adapter.web.search("q")
     expected = [
         KeywordSearchHit(url="https://example.com/c", title="", snippet=""),
         KeywordSearchHit(url="not an absolute URL", title="Second", snippet=""),
@@ -175,7 +190,7 @@ async def test_search_skips_unencodable_metadata_before_admission(
     rows = [{**good, field: good[field] + "\ud800"} for field in ("url", "title", "snippet")]
     rows.append({**good, "text": "\ud800"})
     async with _record(json.dumps({"results": rows}).encode()) as (adapter, requests):
-        assert await adapter.search("q") == [KeywordSearchHit(**good)]
+        assert await adapter.web.search("q") == [KeywordSearchHit(**good)]
     assert len(requests) == 1
     [counts] = [
         vars(record)["gateway_fields"]
@@ -194,7 +209,7 @@ async def test_fetch_rejects_page_error_despite_deceptive_content() -> None:
     }
     async with _record(payload) as (adapter, requests):
         with pytest.raises(ExecutionFailure):
-            await adapter.fetch(_TARGET)
+            await adapter.reader.fetch(_TARGET)
     _assert_request(requests, "fetch", {"url": str(_TARGET)})
 
 
@@ -219,7 +234,7 @@ async def test_fetch_rejects_page_error_despite_deceptive_content() -> None:
 async def test_fetch_needs_explicit_success_and_readable_content(payload: object) -> None:
     async with _record(payload) as (adapter, requests):
         with pytest.raises(ExecutionFailure) as caught:
-            await adapter.fetch(_TARGET)
+            await adapter.reader.fetch(_TARGET)
     assert len(requests) == 1
     assert caught.value.__cause__ is None and caught.value.__context__ is None
     assert "PRIVATE_" not in repr((caught.value.args, caught.value.diagnostics))
@@ -241,8 +256,8 @@ async def test_fetch_preserves_markdown_and_only_sends_supplied_limits(
     page.update(source=source, truncated=truncated)
     fields = {"max_characters": limit} if limit else {}
     async with _record(page) as (adapter, requests):
-        options = prepare_options(adapter.fetch_policy, {}, fields) if fields else None
-        candidate = await adapter.fetch(_TARGET, effective_options=options)
+        options = prepare_options(adapter.reader.fetch_policy, {}, fields) if fields else None
+        candidate = await adapter.reader.fetch(_TARGET, effective_options=options)
     _assert_request(requests, "fetch", {"url": str(_TARGET), **fields})
     text = "  # 阅读\n\nAn extracted page.\n"
     assert candidate == URLFetchCandidate(text, text)
@@ -255,9 +270,7 @@ async def test_fetch_preserves_markdown_and_only_sends_supplied_limits(
 def test_limits_validate_configuration_and_overrides_independently(
     field: str, maximum: int
 ) -> None:
-    policy = (
-        EpochalAdapter.fetch_policy if field == "max_characters" else EpochalAdapter.search_policy
-    )
+    policy = EpochalFetch.fetch_policy if field == "max_characters" else EpochalSearch.search_policy
     for value in (0, maximum + 1, 1.0, "1", True, False, None):
         with pytest.raises(OptionError):
             prepare_options(policy, {field: value}, {field: 1})
@@ -267,7 +280,7 @@ def test_limits_validate_configuration_and_overrides_independently(
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 def test_gateway_controls_are_protected_even_when_false(operation: str) -> None:
-    policy = EpochalAdapter.fetch_policy if operation == "fetch" else EpochalAdapter.search_policy
+    policy = EpochalFetch.fetch_policy if operation == "fetch" else EpochalSearch.search_policy
     for key in (
         "query",
         "keywords",
@@ -312,11 +325,11 @@ async def test_reflected_errors_are_private_even_without_options(
     async with _record(payload) as (adapter, _):
         with pytest.raises(ExecutionFailure) as caught:
             if stage == "search":
-                options = prepare_options(adapter.search_policy, {}, fields)
-                await adapter.search("PRIVATE_INPUT", effective_options=options)
+                options = prepare_options(adapter.web.search_policy, {}, fields)
+                await adapter.web.search("PRIVATE_INPUT", effective_options=options)
             else:
-                options = prepare_options(adapter.fetch_policy, {}, fields)
-                await adapter.fetch(_TARGET, effective_options=options)
+                options = prepare_options(adapter.reader.fetch_policy, {}, fields)
+                await adapter.reader.fetch(_TARGET, effective_options=options)
     failure = caught.value
     assert failure.__cause__ is None and failure.__context__ is None
     assert failure.diagnostics == {"category": "provider_response", "semantic_result": "error"}
@@ -396,7 +409,7 @@ async def test_retries_consume_permits_before_credential_fallback(
                 monotonic=clock.monotonic,
                 sleep=sleep,
             )
-            adapter = EpochalAdapter(
+            adapter = EpochalFetch(
                 name="epochal",
                 api_url="https://epochal.test",
                 secret=SecretValue(key),
@@ -457,7 +470,7 @@ async def test_interrupted_attempt_releases_capacity_and_recovers(phase: str) ->
         asyncio.timeout(3),
         httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
     ):
-        adapter = EpochalAdapter(
+        adapter = EpochalSearch(
             name="epochal",
             api_url="https://epochal.test",
             secret=SecretValue("PRIVATE_AUTH"),
@@ -472,7 +485,7 @@ async def test_interrupted_attempt_releases_capacity_and_recovers(phase: str) ->
         )
         pool = CredentialPool("web", "epochal", [CredentialMember(adapter, capacity, gate)])
 
-        async def search(member: EpochalAdapter) -> list[KeywordSearchHit]:
+        async def search(member: EpochalSearch) -> list[KeywordSearchHit]:
             if phase in ("permit", "timeout"):
                 # Simulate contention after selection but before the first physical request.
                 await gate.permit(timeout_seconds=0)
@@ -501,7 +514,7 @@ async def test_diagnostic_extraction_cannot_replace_results_or_swallow_cancellat
     stage: str,
 ) -> None:
     diagnostic = "_search_diagnostics" if stage == "search" else "fetch_response_diagnostics"
-    path = f"agent_search_gateway.providers.web.epochal.{diagnostic}"
+    path = f"agent_search_gateway.providers.native.epochal.{stage}.{diagnostic}"
     async with _record({"results": [], "status": "success", "content": "page"}) as (
         adapter,
         requests,
@@ -509,8 +522,8 @@ async def test_diagnostic_extraction_cannot_replace_results_or_swallow_cancellat
 
         async def invoke() -> object:
             if stage == "search":
-                return await adapter.search("q")
-            return await adapter.fetch(_TARGET)
+                return await adapter.web.search("q")
+            return await adapter.reader.fetch(_TARGET)
 
         expected: object = [] if stage == "search" else URLFetchCandidate("page", "page")
         with patch(path, side_effect=ValueError("PRIVATE_DIAGNOSTIC")) as broken:

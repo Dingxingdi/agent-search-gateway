@@ -2,7 +2,7 @@ from datetime import date
 from itertools import permutations
 
 from agent_search_gateway.academic.aggregator import PaperAggregator
-from agent_search_gateway.providers.contracts import PaperSearchHit
+from agent_search_gateway.contracts.results import PaperSearchHit
 
 PRIORITY = ("arxiv", "semantic_scholar", "openalex", "dblp", "crossref", "core")
 DOI = "10.1000/merged"
@@ -96,6 +96,15 @@ def test_merge_is_deterministic_across_input_permutations_and_unions_identifiers
     assert expected.identifiers.openalex_id == "W44"
     assert expected.identifiers.dblp_key == "conf/example/Paper24"
     assert expected.identifiers.core_id == "core-44"
+
+
+def test_repeated_source_keeps_its_first_rank() -> None:
+    hits = [hit for hit in _candidates() if hit.source in {"openalex", "dblp"}]
+    expected = PaperAggregator(("openalex", "dblp")).aggregate(hits)
+    assert expected[0].title == "OpenAlex title"
+    assert expected[0].sources == ("openalex", "dblp")
+    assert PaperAggregator(("openalex", "dblp", "openalex")).aggregate(hits) == expected
+    assert PaperAggregator((" OpenAlex ", "dblp", "OPENALEX")).aggregate(hits) == expected
 
 
 def test_citations_topics_and_sources_preserve_provenance_with_stable_union() -> None:

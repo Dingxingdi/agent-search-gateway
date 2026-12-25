@@ -2,14 +2,15 @@ import logging
 from collections.abc import Iterator
 from typing import Any
 
+import httpx
 import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.credential_pool import CredentialMember
-from agent_search_gateway.providers.pooled import (
+from agent_search_gateway.credentials.pool import CredentialMember
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+from agent_search_gateway.providers.native.pooled import (
     PooledAcademicProvider,
-    PooledLLMClient,
     PooledOAResolver,
     PooledWebProvider,
 )
@@ -49,3 +50,22 @@ def configured_capacity(provider: object) -> CapacityGate:
     gate = only_member(provider).capacity
     assert gate is not None
     return gate
+
+
+def openalex_response(*names: str) -> httpx.Response:
+    rows = []
+    for i, name in enumerate(names, 1):
+        location = {"landing_page_url": f"https://publisher.test/{name}"}
+        if name == "complete":
+            location.update(pdf_url="https://publisher.test/complete.pdf", license="original")
+        oa = {"is_oa": False, "oa_status": "closed"} if name == "complete" else {}
+        rows.append(
+            {
+                "id": f"W{i}",
+                "title": name,
+                "doi": f"10.1234/{name}",
+                "primary_location": location,
+                "open_access": oa,
+            }
+        )
+    return httpx.Response(200, json={"results": rows})

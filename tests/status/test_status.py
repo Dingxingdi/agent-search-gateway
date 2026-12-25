@@ -1,14 +1,36 @@
 import asyncio
 import json
+import tomllib
+from contextlib import aclosing
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from typing import cast
 
+import httpx
 import pytest
 
-from agent_search_gateway.models import ProviderInventory
-from agent_search_gateway.socket_probe import SocketProbeResult, SocketState
-from agent_search_gateway.status import StatusObservation, run_status
+from agent_search_gateway.cli.commands import run_status
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
+from agent_search_gateway.contracts.inventory import (
+    PublicInstance,
+    PublicInventory,
+    PublicProvider,
+    encode_inventory,
+    parse_inventory,
+)
+from agent_search_gateway.daemon.socket_probe import SocketProbeResult, SocketState
+from agent_search_gateway.daemon.status import StatusObservation
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.bindings import build_bindings
+from agent_search_gateway.runtime.inventory import public_inventory
+from tests.support.http import recording_response_transport
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+_NOTE = (
+    "Read-only snapshot. Restart after configuration changes. "
+    "This list does not indicate health or remaining quota.\n"
+)
 
 
 @pytest.mark.parametrize(
@@ -16,11 +38,29 @@ from agent_search_gateway.status import StatusObservation, run_status
     [
         (
             SocketState.LIVE,
-            (("A_1-.x", ("web", "academic", "fetch")),),
-            "[ok] daemon running\nEnabled providers:\n  A_1-.x  web, academic, fetch\n",
+            (
+                PublicProvider(
+                    "A_1-.x",
+                    "agent",
+                    (
+                        PublicInstance("default", "web"),
+                        PublicInstance("papers", "academic", model="chosen"),
+                        PublicInstance("page", "fetch"),
+                    ),
+                ),
+            ),
+            "[ok] daemon running\nEnabled public instances:\n"
+            '  provider="A_1-.x" type=agent instance="default" interface=web\n'
+            '  provider="A_1-.x" type=agent instance="papers" interface=academic model="chosen"\n'
+            '  provider="A_1-.x" type=agent instance="page" interface=fetch\n' + _NOTE,
             0,
         ),
-        (SocketState.LIVE, (), "[ok] daemon running\nEnabled providers: (none)\n", 0),
+        (
+            SocketState.LIVE,
+            (),
+            "[ok] daemon running\nEnabled public instances: (none)\n" + _NOTE,
+            0,
+        ),
         (
             SocketState.LIVE,
             None,
@@ -56,7 +96,7 @@ from agent_search_gateway.status import StatusObservation, run_status
 )
 async def test_status_maps_classified_state_once(
     state: SocketState,
-    providers: ProviderInventory | None,
+    providers: PublicInventory | None,
     expected_output: str,
     expected_exit: int,
     capsys: pytest.CaptureFixture[str],
@@ -86,6 +126,20 @@ async def test_status_maps_classified_state_once(
             " \r\ndenied\t" + "x" * 301,
             "unable to inspect daemon socket: denied " + "x" * 292 + "…",
             id="reason-whitespace-and-300-character-bound",
+        ),
+        pytest.param(
+            SocketState.OS_ERROR,
+            Path("/tmp/gateway.sock"),
+            "denied\x1b[2J\u202e",
+            r"unable to inspect daemon socket: denied\x1b[2J\u202e",
+            id="reason-terminal-controls",
+        ),
+        pytest.param(
+            SocketState.REFUSED,
+            Path("/tmp/\x1b[31m"),
+            "",
+            r"daemon socket is stale or refusing connections: /tmp/\x1b[31m",
+            id="path-terminal-controls",
         ),
         pytest.param(
             SocketState.REFUSED,
@@ -178,13 +232,181 @@ async def test_status_unusual_alias_is_one_lossless_ascii_row(name: str) -> None
     stdout = StringIO()
 
     async def read(_path: Path) -> StatusObservation:
-        return StatusObservation(SocketProbeResult(SocketState.LIVE), ((name, ("web",)),))
+        return StatusObservation(
+            SocketProbeResult(SocketState.LIVE),
+            (PublicProvider(name, "native", (PublicInstance(name, "web", endpoint=name),)),),
+        )
 
     code = await run_status(Path("/tmp/gateway.sock"), stdout=stdout, status_reader=read)
 
     assert code == 0
+    quoted = json.dumps(name, ensure_ascii=True)
     assert stdout.getvalue() == (
-        f"[ok] daemon running\nEnabled providers:\n  {json.dumps(name, ensure_ascii=True)}  web\n"
+        "[ok] daemon running\nEnabled public instances:\n"
+        f"  provider={quoted} type=native instance={quoted} interface=web endpoint={quoted}\n"
+        + _NOTE
     )
+    assert stdout.getvalue().isascii()
     row = stdout.getvalue().splitlines()[2]
-    assert json.loads(row.removeprefix("  ").removesuffix("  web")) == name
+    assert json.loads(row.split(" endpoint=", 1)[1]) == name
+
+
+async def _snapshot(config: ResolvedConfig, *, enabled: int) -> PublicInventory:
+    transport, sent = recording_response_transport(500, b"")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        assert len(bindings.directory) == enabled
+        snapshot = public_inventory(bindings.directory)
+    assert sent == []
+    return snapshot
+
+
+async def test_inventory_exposes_public_instances_in_declaration_order() -> None:
+    credentials = [{"api_url": "https://private.test", "api_key_env": "KEY"}]
+    data = {
+        "providers": {
+            "tavily": {
+                "credentials": credentials,
+                "search": [
+                    {"name": "fast", "enabled": True, "extra_body": {"search_depth": "basic"}},
+                    {"name": "deep", "enabled": True, "extra_body": {"search_depth": "advanced"}},
+                    {"name": "disabled", "enabled": False},
+                ],
+                "extract": [
+                    {"name": "basic", "enabled": True, "extra_body": {"extract_depth": "basic"}},
+                    {
+                        "name": "advanced",
+                        "enabled": True,
+                        "extra_body": {"extract_depth": "advanced"},
+                    },
+                ],
+            },
+            "valyu": {
+                "credentials": credentials,
+                "search": [
+                    {"name": "papers", "enabled": True, "interface": "academic"},
+                    {"name": "general", "enabled": True, "interface": "web"},
+                ],
+            },
+            "jina": {
+                "credentials": [{"api_url": "https://reader.test"}],
+                "reader": [{"enabled": True}],
+            },
+            "openai_main": {
+                "type": "llm",
+                "protocol": "openai",
+                "api_endpoint": "chat_completions",
+                "credentials": credentials,
+                "instances": [
+                    {
+                        "name": "papers",
+                        "enabled": True,
+                        "model": "local_model",
+                        "interface": "academic",
+                    },
+                    {
+                        "name": "processor",
+                        "enabled": True,
+                        "model": "local_model",
+                        "interface": "processing",
+                    },
+                ],
+            },
+            "antigravity": {
+                "command": "agy",
+                "max_concurrency": 1,
+                "instances": [{"name": "general", "enabled": True}],
+            },
+        },
+        "fetch": {
+            "order": [
+                {"provider": "tavily", "instance": "basic"},
+                {"provider": "jina"},
+                {"provider": "tavily", "instance": "advanced"},
+            ]
+        },
+        "fetch_llm": {"providers": [{"provider": "openai_main", "instance": "processor"}]},
+    }
+    expected = {
+        "tavily": {
+            "type": "native",
+            "instances": {
+                "fast": {"endpoint": "search", "interface": "web"},
+                "deep": {"endpoint": "search", "interface": "web"},
+                "basic": {"endpoint": "extract", "interface": "fetch"},
+                "advanced": {"endpoint": "extract", "interface": "fetch"},
+            },
+        },
+        "valyu": {
+            "type": "native",
+            "instances": {
+                "papers": {"endpoint": "search", "interface": "academic"},
+                "general": {"endpoint": "search", "interface": "web"},
+            },
+        },
+        "jina": {
+            "type": "native",
+            "instances": {"reader": {"endpoint": "reader", "interface": "fetch"}},
+        },
+        "openai_main": {
+            "type": "llm",
+            "instances": {"papers": {"interface": "academic", "model": "local_model"}},
+        },
+        "antigravity": {"type": "agent", "instances": {"general": {"interface": "web"}}},
+    }
+    config = resolve_config(data, builtin_definitions(), {"KEY": "synthetic"})
+    snapshot = await _snapshot(config, enabled=10)
+    encoded = encode_inventory(snapshot)
+    assert parse_inventory(encoded) == snapshot
+    payload = json.loads(encoded)
+    assert payload == {"running": True, "providers": expected}
+    assert list(payload["providers"]) == list(expected)
+    assert list(payload["providers"]["valyu"]["instances"]) == ["papers", "general"]
+    assert list(payload["providers"]["tavily"]["instances"]) == [
+        "fast",
+        "deep",
+        "basic",
+        "advanced",
+    ]
+    payload["providers"]["openai_main"]["instances"]["papers"]["model"] = "tampered"
+    assert json.loads(encode_inventory(snapshot)) == {"running": True, "providers": expected}
+
+
+@pytest.mark.parametrize("only_internal", [True, False])
+async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
+    only_internal: bool,
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    providers = data["providers"]
+    providers["unpaywall"] = {
+        "credentials": [{"api_url": "https://oa.test", "contact_email_env": "CONTACT"}],
+        "doi": [{"enabled": True}],
+    }
+    catalog = dict(builtin_definitions())
+    expected = {}
+    if not only_internal:
+        catalog["other"] = replace(catalog["jina"], name="other")
+        providers["other"] = {
+            "credentials": [{"api_url": "https://reader.test"}],
+            "reader": [{"name": " x:y\n", "enabled": True}],
+        }
+        providers["antigravity"] = {"instances": [{"enabled": True, "model": "chosen"}]}
+        expected = {
+            "other": {
+                "type": "native",
+                "instances": {" x:y\n": {"interface": "fetch", "endpoint": "reader"}},
+            },
+            "antigravity": {
+                "type": "agent",
+                "instances": {"web": {"interface": "web", "model": "chosen"}},
+            },
+        }
+
+    config = resolve_config(data, catalog, {"CONTACT": "a@test.org", "POST_KEY": "synthetic"})
+    snapshot = await _snapshot(config, enabled=2 if only_internal else 4)
+    encoded = encode_inventory(snapshot)
+    assert json.loads(encoded) == {"running": True, "providers": expected}
+    assert parse_inventory(encoded) == snapshot

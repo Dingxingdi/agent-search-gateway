@@ -6,7 +6,7 @@ import re
 import sys
 from collections.abc import Sequence
 
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 def _host(value: str) -> str:

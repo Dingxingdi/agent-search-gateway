@@ -16,14 +16,13 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 
-from agent_search_gateway import cli
+from agent_search_gateway.cli import commands as cli
 from agent_search_gateway.concurrency import join_cleanup
-from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.models import URLStatus
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.integration.test_live_zenrows_decodo import (
     _BASE,
     _KEYS,
@@ -96,7 +95,7 @@ def _force_integer_conversion_limit(monkeypatch: pytest.MonkeyPatch, number: str
     # Keep the real neutral parser and its opaque fallback; only the target token
     # reaches a conversion limit, independently of process-wide Python settings.
     monkeypatch.setattr(
-        "agent_search_gateway.providers.web._json_projection.int", parse_integer, raising=False
+        "agent_search_gateway.providers.native.json_projection.int", parse_integer, raising=False
     )
 
 
@@ -485,7 +484,8 @@ async def test_decodo_deep_envelope_evidence_rejects_broken_adapter(
     # Restore the original bug deliberately: transport still runs, but the adapter
     # accepts the whole envelope. The independent observer must reject its evidence.
     monkeypatch.setattr(
-        "agent_search_gateway.providers.web.decodo._fetch_content", lambda text, provider: text
+        "agent_search_gateway.providers.native.decodo.scrape._fetch_content",
+        lambda text, provider: text,
     )
     with pytest.raises(pytest.fail.Exception, match="scrape_schema"):
         await _run_case(
@@ -647,7 +647,8 @@ async def test_decodo_long_integer_evidence_rejects_broken_adapter(
     fields[field] = number
     body = '{"results":[{' + ",".join(f'"{key}":{value}' for key, value in fields.items()) + "}]}"
     monkeypatch.setattr(
-        "agent_search_gateway.providers.web.decodo._fetch_content", lambda text, provider: text
+        "agent_search_gateway.providers.native.decodo.scrape._fetch_content",
+        lambda text, provider: text,
     )
     with pytest.raises(pytest.fail.Exception, match=category):
         await _run_case(
@@ -1916,7 +1917,12 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     async def inspected(*args: Any, **kwargs: Any) -> Runtime:
         config = args[0]
         assert config.retry.max_attempts == 1
-        assert not any(p.interfaces for p in config.providers if p.kind in ("agent", "llm"))
+        assert [
+            row.interface
+            for p in config.providers
+            if p.kind in ("agent", "llm")
+            for row in p.instances
+        ] == ["processing"]
         assert config.retry.request_timeout_seconds == (200 if provider == "zenrows" else 170)
         runtime = await original(*args, **kwargs)
         built.append(runtime)
@@ -1945,7 +1951,8 @@ async def test_configuration_is_isolated_and_uses_one_attempt(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {provider: [{"interface": "web"}]}
+        instance = "web" if provider == "zenrows" else "search"
+        assert json.loads(args.providers) == {provider: [{"instance": instance}]}
         assert args.keywords == ["Python asyncio documentation"]
         assert args.question is args.include_others is None
 

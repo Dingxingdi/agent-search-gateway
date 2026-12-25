@@ -6,12 +6,15 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
-from agent_search_gateway.providers.web.brightdata import BrightDataAdapter
+from agent_search_gateway.providers.native.brightdata.request import (
+    BrightDataFetch,
+    BrightDataSearch,
+)
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -218,7 +221,7 @@ async def test_brightdata_search_uses_serp_zone_and_maps_organic_results(
             }
         ]
     )
-    adapter = BrightDataAdapter(
+    adapter = BrightDataSearch(
         name="brightdata",
         api_url=origin + suffix,
         search_zone="serp-zone",
@@ -253,7 +256,7 @@ async def test_brightdata_fetch_uses_fetch_zone_and_returns_markdown_text(
     origin: str, suffix: str
 ) -> None:
     executor = RecordingHttpExecutor(text_responses=["# fetched\nbody"])
-    adapter = BrightDataAdapter(
+    adapter = BrightDataFetch(
         name="brightdata",
         api_url=origin + suffix,
         search_zone="serp-zone",
@@ -284,7 +287,15 @@ async def test_brightdata_search_and_fetch_keep_zones_independent() -> None:
         json_responses=[{"organic": []}],
         text_responses=["body"],
     )
-    adapter = BrightDataAdapter(
+    web = BrightDataSearch(
+        name="brightdata",
+        api_url="https://api.brightdata.test",
+        search_zone="serp-zone",
+        fetch_zone="fetch-zone",
+        secret=SecretValue("secret"),
+        http_executor=executor,
+    )
+    reader = BrightDataFetch(
         name="brightdata",
         api_url="https://api.brightdata.test",
         search_zone="serp-zone",
@@ -293,8 +304,8 @@ async def test_brightdata_search_and_fetch_keep_zones_independent() -> None:
         http_executor=executor,
     )
 
-    await adapter.search("query")
-    await adapter.fetch(normalize_url("https://example.com"))
+    await web.search("query")
+    await reader.fetch(normalize_url("https://example.com"))
 
     search_request, fetch_request = executor.requests
     assert isinstance(search_request.json_body, dict)
@@ -313,7 +324,7 @@ def test_brightdata_requires_non_empty_configuration(field: str, value: object) 
     }
     values[field] = value
     with pytest.raises(TypeError):
-        BrightDataAdapter(
+        BrightDataSearch(
             name="brightdata",
             api_url=values["api_url"],  # type: ignore[arg-type]
             search_zone=values["search_zone"],  # type: ignore[arg-type]
@@ -325,7 +336,7 @@ def test_brightdata_requires_non_empty_configuration(field: str, value: object) 
 
 @pytest.mark.parametrize("body", ["", " \n\t"])
 async def test_brightdata_fetch_rejects_empty_body(body: str) -> None:
-    adapter = BrightDataAdapter(
+    adapter = BrightDataFetch(
         name="brightdata",
         api_url="https://api.brightdata.test",
         search_zone="serp-zone",
@@ -667,8 +678,8 @@ async def test_brightdata_header_events_expose_safe_metadata(
 
 def _brightdata_adapter(
     executor: HttpExecutor, *, secret: SecretValue | None = None
-) -> BrightDataAdapter:
-    return BrightDataAdapter(
+) -> BrightDataSearch:
+    return BrightDataSearch(
         name="brightdata",
         api_url="https://api.brightdata.test",
         search_zone="serp-zone",
@@ -1283,7 +1294,15 @@ async def test_brightdata_fetch_does_not_inherit_search_header_inspection() -> N
             provider_name="brightdata",
             sleep=no_retry,
         )
-        adapter = BrightDataAdapter(
+        web = BrightDataSearch(
+            name="brightdata",
+            api_url="https://ub.api.brightdata.com",
+            search_zone="serp-zone",
+            fetch_zone="fetch-zone",
+            secret=SecretValue("test-credential"),
+            http_executor=executor,
+        )
+        reader = BrightDataFetch(
             name="brightdata",
             api_url="https://ub.api.brightdata.com",
             search_zone="serp-zone",
@@ -1292,8 +1311,8 @@ async def test_brightdata_fetch_does_not_inherit_search_header_inspection() -> N
             http_executor=executor,
         )
         with wire_decode_counts(search, fetch) as counts:
-            assert await adapter.search("query") == []
-            assert await adapter.fetch(normalize_url("https://example.com")) == URLFetchCandidate(
+            assert await web.search("query") == []
+            assert await reader.fetch(normalize_url("https://example.com")) == URLFetchCandidate(
                 "# fetched\nbody", "# fetched\nbody"
             )
     assert counts == [1, 0]
@@ -1317,7 +1336,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_text_fetch_diagnostics(
         caplog,
         "brightdata",
-        lambda executor: BrightDataAdapter(
+        lambda executor: BrightDataFetch(
             name="brightdata",
             api_url="https://brightdata.example.test",
             secret=SecretValue("PRIVATE_AUTH"),
@@ -1329,3 +1348,61 @@ async def test_fetch_reports_safe_response_diagnostics(
         status,
         semantic,
     )
+
+
+async def test_request_binds_serp_and_unlocker_to_their_own_zones() -> None:
+    from agent_search_gateway.contracts.execution import KeywordSearchProvider, URLFetchProvider
+    from agent_search_gateway.contracts.options import OptionError, prepare_options
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+    catalog = builtin_definitions()
+    assert "brightdata" in catalog
+    endpoint = catalog["brightdata"].endpoints["request"]
+    assert endpoint.default_interface == "web"
+    serp = endpoint.bindings[endpoint.default_interface]
+    unlocker = endpoint.bindings["fetch"]
+    for binding in (serp, unlocker):
+        assert binding.policy is not None
+        for key in ("zone", "search_zone", "fetch_zone", "url", "format", "data_format"):
+            with pytest.raises(OptionError, match="Protected"):
+                prepare_options(binding.policy, {key: "other"}, {})
+            with pytest.raises(OptionError, match="Protected"):
+                prepare_options(binding.policy, {}, {key: "other"})
+
+    target = normalize_url("https://example.test/article")
+    executor = RecordingHttpExecutor(
+        json_responses=[{"organic": [{"link": target}]}, {"organic": {}}],
+        text_responses=["# Body"],
+    )
+    settings = dict(
+        name="brightdata",
+        secret=SecretValue("synthetic"),
+        api_url="https://bright.test",
+        search_zone="serp",
+        fetch_zone="unlocker",
+        http_executor=executor,
+    )
+    web = serp.factory(**settings)
+    fetch = unlocker.factory(**settings)
+    assert isinstance(web, KeywordSearchProvider) and not isinstance(web, URLFetchProvider)
+    assert isinstance(fetch, URLFetchProvider) and not isinstance(fetch, KeywordSearchProvider)
+    assert await web.search("A & B") == [KeywordSearchHit(target)]
+    assert await fetch.fetch(target) == URLFetchCandidate("# Body", "# Body")
+    with pytest.raises(ExecutionFailure):
+        await web.search("invalid")
+    first, second, failed = executor.requests
+    assert first.url == second.url == "https://bright.test/request"
+    assert first.headers == second.headers == {"Authorization": "Bearer synthetic"}
+    assert first.json_body == {
+        "zone": "serp",
+        "url": "https://www.google.com/search?q=A+%26+B&brd_json=1",
+        "format": "raw",
+    }
+    assert second.json_body == {
+        "zone": "unlocker",
+        "url": target,
+        "format": "raw",
+        "data_format": "markdown",
+    }
+    assert first.response_mode == failed.response_mode == "json"
+    assert second.response_mode == "text"

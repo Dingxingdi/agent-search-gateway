@@ -4,8 +4,8 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 
-from ...models import LLMInvocation, SearchEntry
-from ...provider_options import OperationPolicy, OptionError, merge_request_options
+from ...contracts.execution import LLMInvocation
+from ...contracts.options import NativeOptions, OperationPolicy, OptionError, merge_request_options
 
 CHAT_RESERVED_FIELDS = frozenset({"model", "messages"})
 _CHAT_PAIR = ("openai", "chat_completions")
@@ -29,6 +29,23 @@ _NATIVE_FORBIDDEN_FIELDS = {
     ),
 }
 LLM_PROTOCOL_PAIRS = frozenset({_CHAT_PAIR, *_NATIVE_FORBIDDEN_FIELDS})
+
+
+def llm_policy(protocol: str, endpoint: str) -> OperationPolicy:
+    """Use the same owned fields for configured instances and request overrides."""
+
+    def validate_layer(fields: NativeOptions) -> None:
+        error = native_llm_option_error(protocol, endpoint, fields, require_defaults=False)
+        if error is not None:
+            raise OptionError(error)
+
+    pair = protocol, endpoint
+    protected = CHAT_RESERVED_FIELDS if pair == _CHAT_PAIR else _NATIVE_FORBIDDEN_FIELDS[pair]
+    return OperationPolicy(
+        protected=tuple((name,) for name in protected),
+        validate_layer=validate_layer,
+        required_defaults=("max_tokens",) if pair == ("anthropic", "messages") else (),
+    )
 
 
 def native_llm_option_error(
@@ -87,27 +104,10 @@ def prepare_llm_invocation(
         if error is not None:
             raise OptionError(error)
     if override:
-        protected = CHAT_RESERVED_FIELDS if pair == _CHAT_PAIR else _NATIVE_FORBIDDEN_FIELDS[pair]
-        policy = OperationPolicy(protected=tuple((name,) for name in protected))
-        body = merge_request_options(policy, body, override)
+        body = merge_request_options(llm_policy(protocol, endpoint), body, override)
         error = native_llm_option_error(protocol, endpoint, body)
         if error is not None:
             raise OptionError(error)
     return replace(
         invocation, extra_body=body, options_supplied=invocation.options_supplied or bool(override)
-    )
-
-
-def prepare_search_llm_invocation(
-    invocation: LLMInvocation, protocol: str, endpoint: str, entry: SearchEntry
-) -> LLMInvocation:
-    """Bind a validated Search entry without changing this alias's Fetch or Search defaults."""
-    local = replace(
-        invocation,
-        model=invocation.model if entry.model is None else entry.model,
-        model_supplied=invocation.model_supplied or entry.model is not None,
-        search_prepared=True,
-    )
-    return prepare_llm_invocation(
-        local, protocol, endpoint, {} if entry.extra_body is None else entry.extra_body
     )

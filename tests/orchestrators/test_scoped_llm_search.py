@@ -4,22 +4,27 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
+    AgentInvocation,
     ChatMessage,
     LLMClient,
+    LLMInvocation,
     OAResolver,
 )
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.search.execution import SearchExecutor, run_generated
+from agent_search_gateway.search.plan import AgentCall, LLMCall
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.support.agent_search import (
     MERGED_PAPER_ROW,
     SHARED_PAPER_ROW,
@@ -27,10 +32,51 @@ from tests.support.agent_search import (
     shared_paper,
 )
 from tests.support.fakes import FakeAcademicSearchProvider, FakeLLMClient, FakeOAResolver
-from tests.support.llm_stages import make_llm_stages, pooled_test_llm
+from tests.support.llm_stages import pooled_test_llm
+from tests.support.logging import structured_test_logger
+from tests.support.search_view import llm_instance, paper_instance, search_view
 
 WEB_BLOCK = "## Result\nURL: https://example.com/web\nAbstract: Web abstract"
 WEB_ROW = {"type": "web", "url": "https://example.com/web", "abstract": "Web abstract"}
+
+
+@pytest.mark.parametrize("kind", ["llm", "agent"])
+@pytest.mark.parametrize("response", ["   ", {"value": "PRIVATE"}, "## PRIVATE", None])
+async def test_generated_failure_is_local_and_omits_payloads(kind: str, response: object) -> None:
+    logger, stream = structured_test_logger("tests.search.generated.failure")
+    key = InstanceKey("local", "papers")
+    target = AsyncMock(return_value=response)
+    client = FakeLLMClient("local")
+    call: LLMCall | AgentCall
+    if kind == "llm":
+        invocation = LLMInvocation("local", "fixed", {"vendor": "PRIVATE"}, search_prepared=True)
+        call = LLMCall(key, "academic", 0, 1, client, invocation, "PRIVATE")
+    else:
+        call = AgentCall(key, "academic", 0, 1, target, AgentInvocation("local"), "PRIVATE")
+    with patch.object(client, "complete_text", target), pytest.raises(ExecutionFailure):
+        await run_generated(call, logger=logger)
+    target.assert_awaited_once()
+    assert target.await_args is not None
+    argument = target.await_args.args[0]
+    assert argument is (call.invocation if isinstance(call, LLMCall) else None)
+    logged = stream.getvalue()
+    assert logged.count("event=provider_failed") == 1
+    assert "event=provider_completed" not in logged and "PRIVATE" not in logged
+
+
+@pytest.mark.parametrize("kind", ["llm", "agent"])
+async def test_generated_cancellation_propagates_without_resending(kind: str) -> None:
+    key = InstanceKey("local", "general")
+    target = AsyncMock(side_effect=asyncio.CancelledError)
+    client = FakeLLMClient("local")
+    call: LLMCall | AgentCall
+    if kind == "llm":
+        call = LLMCall(key, "web", 0, 0, client, LLMInvocation("local", "fixed"), "query")
+    else:
+        call = AgentCall(key, "web", 0, 0, target, AgentInvocation("local"), "query")
+    with patch.object(client, "complete_text", target), pytest.raises(asyncio.CancelledError):
+        await run_generated(call)
+    target.assert_awaited_once()
 
 
 def make_orchestrator(
@@ -40,19 +86,23 @@ def make_orchestrator(
     academic: Sequence[AcademicSearchProvider] = (),
     resolver: OAResolver | None = None,
     invocations: tuple[LLMInvocation, ...] | None = None,
-) -> SearchOrchestrator:
+) -> SearchExecutor:
     if invocations is None:
         invocations = tuple(LLMInvocation(name, f"{name}-model") for name in clients)
-    fallback = invocations[0]
-    stages = make_llm_stages(
-        clients, judge=fallback, safety=fallback, content_clean=fallback, focus_summary=fallback
-    )
-    return SearchOrchestrator(
-        keyword_providers=(),
-        academic_providers=academic,
-        llm_invocations=invocations,
-        llm_protocols={name: ("openai", "chat_completions") for name in clients},
-        stages=stages,
+    pooled = {name: pooled_test_llm(client) for name, client in clients.items()}
+    return SearchExecutor(
+        search_view=search_view(
+            *(
+                llm_instance(
+                    pooled[item.provider],
+                    item,
+                    instance=item.model,
+                    api_endpoint="chat_completions",
+                )
+                for item in invocations
+            ),
+            *(paper_instance(provider) for provider in academic),
+        ),
         store=URLStore(),
         result_writer=ResultWriter(tmp_path),
         paper_resolver=resolver,
@@ -67,14 +117,14 @@ async def test_one_invalid_invocation_prevents_all_selected_work(tmp_path: Path)
     search = make_orchestrator(
         tmp_path, {"first": first, "last": last}, academic=[paper], resolver=resolver
     )
-    valid = SearchEntry(extra_body={"temperature": 0.5}, interface="web")
+    valid = SearchEntry(extra_body={"temperature": 0.5})
     request = SearchRequest(
         question="prompt",
         providers={
             "first": (valid,),
             "last": (
-                SearchEntry(interface="web"),
-                SearchEntry(extra_body={"messages": []}, interface="web"),
+                SearchEntry(),
+                SearchEntry(extra_body={"messages": []}),
             ),
         },
         include_others=True,
@@ -121,20 +171,19 @@ async def test_llm_options_preserve_each_selected_invocation(
     clients = {alias: MutatingClient(alias) for alias in ("main", "other")}
     original = (
         LLMInvocation("main", "small", {"nested": {"a": 1}}),
+        LLMInvocation("main", "large", {"nested": {"a": 1}}),
         LLMInvocation("other", "small", {"nested": {"b": 2}}),
     )
     configured = deepcopy(original)
     entries = [
-        SearchEntry(extra_body={"nested": {"c": [5]}}, interface="web"),
-        SearchEntry(extra_body={"nested": {"a": 3, "c": [5]}}, interface="web"),
+        SearchEntry(instance="small", extra_body={"nested": {"c": [5]}}),
+        SearchEntry(instance="small", extra_body={"nested": {"a": 3, "c": [5]}}),
     ]
     if include_large:
-        entries.append(
-            SearchEntry(model="large", extra_body={"nested": {"a": 4, "c": [5]}}, interface="web")
-        )
+        entries.append(SearchEntry(instance="large", extra_body={"nested": {"a": 4, "c": [5]}}))
     request = SearchRequest(
         question="prompt",
-        providers={"main": tuple(entries), "other": (SearchEntry(interface="web"),)},
+        providers={"main": tuple(entries), "other": (SearchEntry(),)},
     )
     before = deepcopy(request)
     search = make_orchestrator(tmp_path, clients, invocations=configured)
@@ -162,7 +211,6 @@ async def test_llm_options_preserve_each_selected_invocation(
                 "large",
                 {"nested": {"a": 4, "c": [5]}},
                 options_supplied=True,
-                model_supplied=True,
                 search_prepared=True,
             )
         )
@@ -175,6 +223,7 @@ async def test_llm_options_preserve_each_selected_invocation(
     await search.search(SearchRequest(question="plain"), request_id="11223344")
     assert snapshots == [
         LLMInvocation("main", "small", {"nested": {"a": 1}}, search_prepared=True),
+        LLMInvocation("main", "large", {"nested": {"a": 1}}, search_prepared=True),
         LLMInvocation("other", "small", {"nested": {"b": 2}}, search_prepared=True),
     ]
     assert configured == original and request == before
@@ -200,8 +249,8 @@ async def test_unlimited_search_invocations_reach_barrier_concurrently(
     request = SearchRequest(
         question="prompt",
         providers={
-            "first": (SearchEntry(interface="web"),) * count,
-            "second": (SearchEntry(interface="web"),) * count,
+            "first": (SearchEntry(),) * count,
+            "second": (SearchEntry(),) * count,
         },
     )
     async with asyncio.timeout(1):
@@ -218,7 +267,7 @@ async def test_llm_implicit_and_explicit_entries_each_write_one_typed_web_row(
     default = Path(await search.search(SearchRequest(question="prompt"), request_id="11111111"))
     explicit = Path(
         await search.search(
-            SearchRequest(question="prompt", providers={"one": (SearchEntry(interface="web"),)}),
+            SearchRequest(question="prompt", providers={"one": (SearchEntry(),)}),
             request_id="22222222",
         )
     )
@@ -286,9 +335,7 @@ async def test_llm_and_academic_calls_overlap_and_write_web_then_paper(tmp_path:
     ]
     assert len(client.text_calls) == 1 and paper.calls == ["prompt"]
     again = await search.search(
-        SearchRequest(
-            question="again", providers={"crossref": (SearchEntry(interface="academic"),)}
-        ),
+        SearchRequest(question="again", providers={"crossref": (SearchEntry(),)}),
         request_id="66666666",
     )
     assert json.loads(Path(again).read_text()) == SHARED_PAPER_ROW
@@ -328,7 +375,7 @@ async def test_llm_and_academic_partial_success_matrix(
     search = make_orchestrator(tmp_path, {"one": client}, academic=[paper])
     request = SearchRequest(
         question="prompt",
-        providers={"one": (SearchEntry(extra_body={"temperature": 0.5}, interface="web"),)},
+        providers={"one": (SearchEntry(extra_body={"temperature": 0.5}),)},
         include_others=True,
     )
     if expected is None:

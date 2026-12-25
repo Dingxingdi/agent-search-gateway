@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import sysconfig
+import tomllib
 from contextlib import aclosing
 from functools import partial
 from importlib.metadata import version
@@ -21,6 +22,41 @@ _FETCH_URL = "https://example.com/article"
 _FETCH_TEXT = "Clean article for the wheel smoke test."
 _FETCH_FOCUS = "publication date"
 _FETCH_SUMMARY = "The article was published in December."
+_SELECTION = {"langsearch": [{"instance": "preferred"}]}
+_CONFIG = """
+[providers.langsearch]
+credentials = [{ api_url = "https://api.langsearch.com", api_key_env = "WHEEL_TEST" }]
+web_search = [
+    { name = "preferred", enabled = true },
+    { name = "other", enabled = true, extra_body = { count = 2 } },
+]
+
+[providers.tavily]
+credentials = [{ api_url = "https://tavily.invalid", api_key_env = "WHEEL_TEST" }]
+search = [{ enabled = true }]
+extract = [{ enabled = true }]
+
+[providers.chat]
+type = "llm"
+protocol = "openai"
+api_endpoint = "chat_completions"
+credentials = [{ api_url = "https://llm.invalid", api_key_env = "WHEEL_TEST" }]
+instances = [
+    { interface = "processing", name = "judge", model = "judge", enabled = true },
+    { interface = "processing", name = "clean", model = "content_clean", enabled = true },
+    { interface = "processing", name = "safe", model = "safety", enabled = true },
+    { interface = "processing", name = "focus", model = "focus_summary", enabled = true },
+]
+
+[fetch_llm]
+judge.providers = [{ provider = "chat", instance = "judge" }]
+content_clean.providers = [{ provider = "chat", instance = "clean" }]
+safety.providers = [{ provider = "chat", instance = "safe" }]
+focus_summary.providers = [{ provider = "chat", instance = "focus" }]
+
+[retry]
+max_attempts = 1
+"""
 _CLI_PROBE = """
 import sys
 import sysconfig
@@ -84,7 +120,7 @@ def _check_cli_parity(cli: Path, alias: Path, home: Path) -> None:
         assert _CLI in output and expected in output and not empty, flags
         if flags == ["search", "--help"]:
             help_text = " ".join(output.split())
-            assert "interface" in help_text and "extra charges" in help_text
+            assert "instance" in help_text and "extra charges" in help_text
         if status == 1:
             assert "Traceback" not in output and "/" not in output and "wheel smoke" not in output
 
@@ -125,10 +161,10 @@ async def _check_daemon_commands(
     import httpx
 
     from agent_search_gateway.config import resolve_config
-    from agent_search_gateway.daemon import ForegroundDaemon
-    from agent_search_gateway.paths import RuntimePaths
-    from agent_search_gateway.providers.defaults import build_default_registry
+    from agent_search_gateway.daemon.server import ForegroundDaemon
+    from agent_search_gateway.providers.native.registry import builtin_definitions
     from agent_search_gateway.runtime import Runtime
+    from agent_search_gateway.storage.paths import RuntimePaths
 
     query = "wheel smoke"
     article = {"url": "https://example.test/article", "name": "Article", "snippet": "Abstract"}
@@ -144,8 +180,8 @@ async def _check_daemon_commands(
         assert request.method == "POST"
         payload = json.loads(request.content)
         if str(request.url) == "https://api.langsearch.com/v1/web-search":
-            assert payload == {"query": query}
             events.append("search")
+            assert payload == {"query": query}
             return httpx.Response(
                 200, json={"code": 200, "data": {"webPages": {"value": [article]}}}
             )
@@ -164,42 +200,13 @@ async def _check_daemon_commands(
             assert _FETCH_FOCUS in payload["messages"][-1]["content"]
         return httpx.Response(200, json={"choices": [{"message": {"content": replies[stage]}}]})
 
-    # A second enabled provider makes a dropped --providers selector observable.
-    registry = build_default_registry()
+    # Additional instances and providers make either kind of dropped selector observable.
     config = resolve_config(
-        {
-            "providers": {
-                **{
-                    name: {
-                        "web": {"enabled": True},
-                        "fetch": {"enabled": name == "tavily"},
-                        "credentials": [{"api_url": endpoint, "api_key_env": "WHEEL_TEST"}],
-                    }
-                    for name, endpoint in (
-                        ("langsearch", "https://api.langsearch.com"),
-                        ("tavily", "https://tavily.invalid"),
-                    )
-                },
-                "chat": {
-                    "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
-                    "credentials": [
-                        {"api_url": "https://llm.invalid", "api_key_env": "WHEEL_TEST"}
-                    ],
-                },
-            },
-            "fetch_llm": {
-                stage: {"providers": [{"provider": "chat", "model": stage}]} for stage in replies
-            },
-            "retry": {"max_attempts": 1},
-        },
-        registry,
-        {"WHEEL_TEST": "fixture"},
+        tomllib.loads(_CONFIG), builtin_definitions(), {"WHEEL_TEST": "fixture"}
     )
     paths = RuntimePaths.from_home(home)
     factory = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
-    runtime = await Runtime.build(config, paths, registry=registry, http_client_factory=factory)
+    runtime = await Runtime.build(config, paths, http_client_factory=factory)
     async with aclosing(runtime), asyncio.TaskGroup() as tasks:
         daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime, environ={})
         serving = tasks.create_task(daemon.start())
@@ -209,8 +216,17 @@ async def _check_daemon_commands(
                 result = await asyncio.to_thread(_run, home, str(executable), "status")
                 assert (result.returncode, result.stderr) == (0, "")
                 assert result.stdout == (
-                    "[ok] daemon running\nEnabled providers:\n"
-                    "  langsearch  web\n  tavily  web, fetch\n"
+                    "[ok] daemon running\nEnabled public instances:\n"
+                    '  provider="langsearch" type=native instance="preferred" interface=web '
+                    'endpoint="web_search"\n'
+                    '  provider="langsearch" type=native instance="other" interface=web '
+                    'endpoint="web_search"\n'
+                    '  provider="tavily" type=native instance="search" interface=web '
+                    'endpoint="search"\n'
+                    '  provider="tavily" type=native instance="extract" interface=fetch '
+                    'endpoint="extract"\n'
+                    "Read-only snapshot. Restart after configuration changes. "
+                    "This list does not indicate health or remaining quota.\n"
                 )
                 assert not events
             for executable in (cli, alias):
@@ -223,7 +239,7 @@ async def _check_daemon_commands(
                     "--keywords",
                     query,
                     "--providers",
-                    '{"langsearch":[{"interface":"web"}]}',
+                    json.dumps(_SELECTION),
                 )
                 assert result.returncode == 0 and not result.stderr, result.stderr
                 assert events == ["search"]
@@ -259,23 +275,43 @@ async def _check_mcp(executable: Path, home: Path, *, serving: bool = False) -> 
         tools = (await client.list_tools()).tools
         assert sorted(tool.name for tool in tools) == ["fetch", "search", "status"]
         search = next(tool for tool in tools if tool.name == "search")
-        assert "costs" in (search.description or "")
+        assert "cost extra" in (search.description or "")
         schema = search.input_schema
         items = schema["properties"]["providers"]["additionalProperties"]["items"]
         entry = schema["$defs"][items["$ref"].split("/")[-1]]
-        assert entry["properties"]["interface"]["enum"] == ["web", "academic"]
+        assert set(entry["properties"]) == {"instance", "extra_body"}
+        assert entry["properties"]["instance"]["type"] == "string"
         status = await client.call_tool("status", {})
         assert not status.is_error and status.structured_content is None
         (block,) = status.content
         assert isinstance(block, types.TextContent)
         observed = json.loads(block.text)
-        expected = {"langsearch": ["web"], "tavily": ["web", "fetch"]} if serving else {}
+        expected = (
+            {
+                "langsearch": {
+                    "type": "native",
+                    "instances": {
+                        "preferred": {"interface": "web", "endpoint": "web_search"},
+                        "other": {"interface": "web", "endpoint": "web_search"},
+                    },
+                },
+                "tavily": {
+                    "type": "native",
+                    "instances": {
+                        "search": {"interface": "web", "endpoint": "search"},
+                        "extract": {"interface": "fetch", "endpoint": "extract"},
+                    },
+                },
+            }
+            if serving
+            else {}
+        )
         assert observed == {"running": serving, "providers": expected}
         assert list(observed["providers"]) == list(expected)
         if serving:
             result = await client.call_tool(
                 "search",
-                {"keywords": ["wheel smoke"], "providers": {"langsearch": [{"interface": "web"}]}},
+                {"keywords": ["wheel smoke"], "providers": _SELECTION},
             )
             assert not result.is_error and result.structured_content is None
             (message,) = result.content
@@ -310,7 +346,7 @@ def main() -> None:
 
     with TemporaryDirectory(dir="/tmp", prefix="asg-") as directory:
         home = Path(directory)
-        from agent_search_gateway.paths import RuntimePaths
+        from agent_search_gateway.storage.paths import RuntimePaths
 
         offline_home = home / "offline"
         config = RuntimePaths.from_home(offline_home).config_file

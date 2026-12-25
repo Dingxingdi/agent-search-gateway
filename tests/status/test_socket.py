@@ -8,10 +8,10 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from agent_search_gateway.models import SuccessResponse
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import encode_response
-from agent_search_gateway.status import run_status
+from agent_search_gateway.cli.commands import run_status
+from agent_search_gateway.contracts.results import SuccessResponse
+from agent_search_gateway.daemon.protocol import encode_response
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 @pytest.fixture
@@ -67,7 +67,11 @@ async def test_status_live_prints_all_public_rows(
             received.append(await reader.readline())
             if received[-1]:
                 payload = (
-                    '{"running":true,"providers":{"tavily":["web","fetch"],"dblp":["academic"]}}'
+                    '{"running":true,"providers":{"tavily":{"type":"native","instances":'
+                    '{"fast":{"interface":"web","endpoint":"search"},'
+                    '"basic":{"interface":"fetch","endpoint":"extract"}}},'
+                    '"dblp":{"type":"native","instances":'
+                    '{"papers":{"interface":"academic","endpoint":"search_publ"}}}}}'
                 )
                 writer.write(encode_response(SuccessResponse(payload)))
                 await writer.drain()
@@ -84,7 +88,13 @@ async def test_status_live_prints_all_public_rows(
         await asyncio.wait_for(handled.wait(), timeout=1.0)
 
         assert stdout.getvalue() == (
-            "[ok] daemon running\nEnabled providers:\n  tavily  web, fetch\n  dblp  academic\n"
+            "[ok] daemon running\nEnabled public instances:\n"
+            '  provider="tavily" type=native instance="fast" interface=web endpoint="search"\n'
+            '  provider="tavily" type=native instance="basic" interface=fetch endpoint="extract"\n'
+            '  provider="dblp" type=native instance="papers" '
+            'interface=academic endpoint="search_publ"\n'
+            "Read-only snapshot. Restart after configuration changes. "
+            "This list does not indicate health or remaining quota.\n"
         )
         assert exit_code == 0
         assert capsys.readouterr().err == ""
@@ -199,3 +209,46 @@ async def test_status_invalid_path_preserves_entry(
         if server is not None:
             await server.wait_closed()
             target.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"running":true,"providers":{"private-marker":["web"]}}',
+        '{"running":true,"providers":{"private-marker":{"type":"agent","instances":'
+        '{"valid":{"interface":"web"},"invalid":{"interface":"processing"}}}}}',
+        '{"running":true,"providers":{},"providers":{}}',
+        None,
+    ],
+)
+async def test_connected_with_invalid_or_timed_out_inventory_displays_no_rows(
+    socket_directory: Path, monkeypatch: pytest.MonkeyPatch, payload: str | None
+) -> None:
+    from agent_search_gateway.daemon import status
+
+    if payload is None:
+        monkeypatch.setattr(status, "_EXCHANGE_TIMEOUT_SECONDS", 0.05)
+
+    socket_file = socket_directory / "s.sock"
+    request = []
+    done = asyncio.Event()
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request.append(await reader.readline())
+            if payload is None:
+                await reader.read()
+            else:
+                writer.write(encode_response(SuccessResponse(payload)))
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            done.set()
+
+    stdout = StringIO()
+    async with await asyncio.start_unix_server(respond, path=socket_file):
+        assert await run_status(socket_file, stdout=stdout) == 0
+        await asyncio.wait_for(done.wait(), 1)
+    assert request == [b'{"type":"status"}\n']
+    assert stdout.getvalue() == "[ok] daemon running\n[info] provider list unavailable\n"

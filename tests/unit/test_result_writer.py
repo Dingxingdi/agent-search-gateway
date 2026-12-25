@@ -5,9 +5,9 @@ from unittest.mock import patch
 
 import pytest
 
-from agent_search_gateway.models import PaperIdentifiers, PaperRecord, SearchRecord
-from agent_search_gateway.request_ids import RequestIdRegistry
-from agent_search_gateway.result_writer import ResultWriter
+from agent_search_gateway.contracts.results import PaperIdentifiers, PaperRecord, SearchRecord
+from agent_search_gateway.observability.request_ids import RequestIdRegistry
+from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 
 
@@ -248,6 +248,36 @@ def test_search_validates_id_and_both_batches_before_creating_directory(tmp_path
     assert not (tmp_path / "missing").exists()
 
 
+def test_search_serializes_utf8_before_creating_directory(tmp_path: Path) -> None:
+    writer = ResultWriter(tmp_path / "missing")
+    web = SearchRecord(normalize_url("https://example.org/a"), "A")
+    with pytest.raises(UnicodeEncodeError):
+        writer.write_mixed_results([web], [_paper(title="bad\ud800")], request_id="abcd0001")
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_search_resolution_failure_cleans_only_its_own_file(tmp_path: Path, replace: bool) -> None:
+    target = tmp_path / "search-abcd0001.jsonl"
+    replacement = tmp_path / "other"
+    replacement.write_bytes(b"replacement")
+
+    def fail_resolution() -> Path:
+        if replace:
+            replacement.replace(target)
+        raise OSError("resolve failed")
+
+    with (
+        patch.object(Path, "resolve", side_effect=fail_resolution),
+        pytest.raises(OSError, match="resolve failed"),
+    ):
+        ResultWriter(tmp_path).write_mixed_results([], [], request_id="abcd0001")
+    if replace:
+        assert target.read_bytes() == b"replacement"
+    else:
+        assert not target.exists()
+
+
 def test_search_exclusive_create_loses_race_without_removing_winner(tmp_path: Path) -> None:
     registry = RequestIdRegistry(tmp_path, factory=lambda: "abcd0001")
     with registry.reserve(may_write_search_result=True) as request_id:
@@ -259,9 +289,38 @@ def test_search_exclusive_create_loses_race_without_removing_winner(tmp_path: Pa
     assert list(tmp_path.iterdir()) == [winner]
 
 
+def test_search_does_not_publish_a_replacement_file(tmp_path: Path) -> None:
+    target = tmp_path / "search-abcd0001.jsonl"
+    replacement = tmp_path / "other"
+    replacement.write_bytes(b"replacement")
+
+    def replace_during_resolution() -> Path:
+        return replacement.replace(target)
+
+    with (
+        patch.object(Path, "resolve", side_effect=replace_during_resolution),
+        pytest.raises(OSError, match="replaced"),
+    ):
+        ResultWriter(tmp_path).write_mixed_results([], [], request_id="abcd0001")
+    assert target.read_bytes() == b"replacement"
+
+
+def test_search_short_write_removes_partial(tmp_path: Path) -> None:
+    target = tmp_path / "search-abcd0001.jsonl"
+    web = SearchRecord(normalize_url("https://example.org/a"), "A")
+    with (
+        target.open("xb") as handle,
+        patch.object(Path, "open", return_value=handle),
+        patch.object(handle, "write", return_value=1),
+        pytest.raises(OSError, match="incomplete"),
+    ):
+        ResultWriter(tmp_path).write_mixed_results([web], [], request_id="abcd0001")
+    assert not target.exists()
+
+
 def test_search_close_failure_removes_partial(tmp_path: Path) -> None:
     target = tmp_path / "search-abcd0001.jsonl"
-    handle = target.open("x")
+    handle = target.open("xb")
     close = handle.close
 
     def failed_close() -> None:
@@ -281,9 +340,9 @@ def test_search_preserves_write_error_when_close_and_cleanup_fail(tmp_path: Path
     target = tmp_path / "search-abcd0001.jsonl"
     web = SearchRecord(normalize_url("https://example.org/a"), "A")
     with (
-        target.open("x") as handle,
+        target.open("xb") as handle,
         patch.object(Path, "open", return_value=handle),
-        patch.object(handle, "write", side_effect=[1, InterruptedError("write failed")]),
+        patch.object(handle, "write", side_effect=InterruptedError("write failed")),
         patch.object(handle, "close", side_effect=OSError("close failed")),
         patch.object(Path, "unlink", side_effect=PermissionError("cleanup failed")) as cleanup,
         pytest.raises(InterruptedError, match="write failed"),
@@ -295,7 +354,7 @@ def test_search_preserves_write_error_when_close_and_cleanup_fail(tmp_path: Path
 def test_interrupted_search_leaves_replacement_intact(tmp_path: Path) -> None:
     target = tmp_path / "search-abcd0001.jsonl"
 
-    def replace_then_interrupt(line: str) -> int:
+    def replace_then_interrupt(line: bytes) -> int:
         target.unlink()
         with open(target, "xb") as replacement:
             replacement.write(b"replacement")
@@ -303,7 +362,7 @@ def test_interrupted_search_leaves_replacement_intact(tmp_path: Path) -> None:
 
     web = SearchRecord(normalize_url("https://example.org/a"), "A")
     with (
-        target.open("x") as handle,
+        target.open("xb") as handle,
         patch.object(Path, "open", return_value=handle),
         patch.object(handle, "write", replace_then_interrupt),
         pytest.raises(InterruptedError, match="write failed"),

@@ -6,7 +6,9 @@ import pytest
 
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.academic.semantic_scholar import SemanticScholarProvider
+from agent_search_gateway.providers.native.semantic_scholar.paper_search import (
+    SemanticScholarProvider,
+)
 from tests.support.academic_diagnostics import (
     academic_response,
     assert_json_candidates,
@@ -27,7 +29,7 @@ def _fixture(name: str) -> object:
 async def test_semantic_scholar_honors_shared_retry_after() -> None:
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.providers.http import HttpExecutor
 
     requests: list[httpx.Request] = []
@@ -169,7 +171,7 @@ async def test_scalar_error_diagnostics_preserve_public_envelope_failure(
 
     import httpx
 
-    from agent_search_gateway.models import RetryPolicy
+    from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.observability import DiagnosticText, KeyValueFormatter, SecretRedactor
     from agent_search_gateway.providers.http import HttpExecutor
 

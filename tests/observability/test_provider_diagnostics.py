@@ -11,9 +11,15 @@ from typing import cast
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.contracts.options import prepare_options
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import (
     DiagnosticText,
     KeyValueFormatter,
@@ -21,9 +27,7 @@ from agent_search_gateway.observability import (
     SecretValue,
     log_event,
 )
-from agent_search_gateway.provider_options import prepare_options
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
-from agent_search_gateway.providers.diagnostics import (
+from agent_search_gateway.observability.diagnostics import (
     CandidateCounts,
     best_effort_diagnostics,
     diagnostic_fields_from_failure,
@@ -35,11 +39,14 @@ from agent_search_gateway.providers.http import (
     HttpStatusFailure,
     ProviderResponseFailure,
 )
-from agent_search_gateway.providers.web.doubao import DoubaoAdapter
-from agent_search_gateway.providers.web.keenable import KeenableAdapter
-from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
-from agent_search_gateway.providers.web.youcom import YouComAdapter
-from agent_search_gateway.rate_limit import RateGate
+from agent_search_gateway.providers.native.doubao.fetch import DoubaoFetch
+from agent_search_gateway.providers.native.doubao.web_search import DoubaoWebSearch
+from agent_search_gateway.providers.native.keenable.fetch import KeenableFetch
+from agent_search_gateway.providers.native.keenable.search import KeenableSearch
+from agent_search_gateway.providers.native.open_websearch.fetch_web import OpenWebFetch
+from agent_search_gateway.providers.native.open_websearch.search import OpenWebSearch
+from agent_search_gateway.providers.native.youcom.contents import YouComContents
+from agent_search_gateway.providers.native.youcom.search import YouComSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger
@@ -503,20 +510,33 @@ _NEW_WEB_MARKERS = (
     "synthetic_code_sentinel",
     "synthetic_engine_sentinel",
 )
-NewWebAdapter = DoubaoAdapter | YouComAdapter | KeenableAdapter | OpenWebSearchAdapter
+NewWebSearch = DoubaoWebSearch | YouComSearch | KeenableSearch | OpenWebSearch
+NewWebFetch = DoubaoFetch | YouComContents | KeenableFetch | OpenWebFetch
+NewWebAdapter = NewWebSearch | NewWebFetch
 
 
-def _new_web_adapter(provider: str, executor: HttpExecutor) -> NewWebAdapter:
+def _new_web_adapter(provider: str, stage: str, executor: HttpExecutor) -> NewWebAdapter:
     if provider == "open_websearch":
-        return OpenWebSearchAdapter(
+        factory = OpenWebSearch if stage == "search" else OpenWebFetch
+        return factory(
             name=provider,
             api_url="https://provider.example.com",
             http_executor=executor,
         )
-    factories: dict[str, type[DoubaoAdapter] | type[YouComAdapter] | type[KeenableAdapter]] = {
-        "doubao": DoubaoAdapter,
-        "youcom": YouComAdapter,
-        "keenable": KeenableAdapter,
+    factories: dict[
+        str,
+        type[
+            DoubaoWebSearch
+            | YouComSearch
+            | KeenableSearch
+            | DoubaoFetch
+            | YouComContents
+            | KeenableFetch
+        ],
+    ] = {
+        "doubao": DoubaoWebSearch if stage == "search" else DoubaoFetch,
+        "youcom": YouComSearch if stage == "search" else YouComContents,
+        "keenable": KeenableSearch if stage == "search" else KeenableFetch,
     }
     return factories[provider](
         name=provider,
@@ -530,6 +550,7 @@ def _new_web_adapter(provider: str, executor: HttpExecutor) -> NewWebAdapter:
 async def _new_web_http(
     caplog: pytest.LogCaptureFixture,
     provider: str,
+    stage: str,
     respond: Callable[[httpx.Request, int], httpx.Response],
 ) -> AsyncIterator[tuple[NewWebAdapter, list[httpx.Request], list[float]]]:
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
@@ -547,14 +568,16 @@ async def _new_web_http(
         executor = HttpExecutor(
             client, RetryPolicy(3, 0.01, 0.02, 5), provider_name=provider, sleep=sleep
         )
-        yield _new_web_adapter(provider, executor), requests, delays
+        yield _new_web_adapter(provider, stage, executor), requests, delays
 
 
 async def _new_web_call(
     adapter: NewWebAdapter, stage: str
 ) -> list[KeywordSearchHit] | URLFetchCandidate:
     if stage == "search":
+        assert isinstance(adapter, NewWebSearch)
         return await adapter.search(_NEW_WEB_QUERY)
+    assert isinstance(adapter, NewWebFetch)
     return await adapter.fetch(normalize_url(_NEW_WEB_URL))
 
 
@@ -676,6 +699,7 @@ async def test_new_web_terminal_http_status_is_single_and_safe(
     async with _new_web_http(
         caplog,
         provider,
+        stage,
         lambda _request, _attempt: httpx.Response(status, json=_new_web_error(provider)),
     ) as (adapter, requests, delays):
         with pytest.raises(HttpStatusFailure) as caught:
@@ -701,9 +725,9 @@ async def test_new_web_retryable_http_status_recovers_with_shared_budget(
             return httpx.Response(status, json=_new_web_error(provider))
         return httpx.Response(200, json=_new_web_success(provider, stage))
 
-    async with _new_web_http(caplog, provider, respond) as (adapter, requests, delays):
+    async with _new_web_http(caplog, provider, stage, respond) as (adapter, requests, delays):
         result: list[KeywordSearchHit] | URLFetchCandidate
-        if isinstance(adapter, OpenWebSearchAdapter) and stage == "search":
+        if isinstance(adapter, OpenWebSearch) and stage == "search":
             options = prepare_options(
                 adapter.search_policy, {"engines": ["bing", "duckduckgo", "bing"]}, {}
             )
@@ -737,7 +761,7 @@ async def test_new_web_retries_stop_at_shared_attempt_budget(
             raise httpx.ConnectError(" ".join(_NEW_WEB_MARKERS), request=request)
         return httpx.Response(int(failure_kind), json=_new_web_error(provider))
 
-    async with _new_web_http(caplog, provider, respond) as (adapter, requests, delays):
+    async with _new_web_http(caplog, provider, stage, respond) as (adapter, requests, delays):
         with pytest.raises(ExecutionFailure) as caught:
             await _new_web_call(adapter, stage)
     assert len(requests) == 3 and delays == [0.01, 0.02]
@@ -788,7 +812,7 @@ async def test_new_web_doubao_business_retry_shares_http_attempt_budget(
         )
 
     failure: ExecutionFailure | None = None
-    async with _new_web_http(caplog, "doubao", respond) as (adapter, requests, delays):
+    async with _new_web_http(caplog, "doubao", stage, respond) as (adapter, requests, delays):
         if recovers:
             assert await _new_web_call(adapter, stage)
         else:
@@ -827,6 +851,7 @@ async def test_new_web_200_business_error_is_terminal_and_drops_untrusted_prose(
     async with _new_web_http(
         caplog,
         provider,
+        stage,
         lambda _request, _attempt: httpx.Response(200, json=_new_web_error(provider)),
     ) as (adapter, requests, delays):
         with pytest.raises(ProviderResponseFailure) as caught:
@@ -859,7 +884,7 @@ async def test_new_web_non_json_reaches_shared_decode_failure_without_retry(
         else b""
     )
     async with _new_web_http(
-        caplog, provider, lambda _request, _attempt: httpx.Response(200, content=body)
+        caplog, provider, stage, lambda _request, _attempt: httpx.Response(200, content=body)
     ) as (adapter, requests, delays):
         with pytest.raises(ProtocolFailure) as caught:
             await _new_web_call(adapter, stage)
@@ -884,7 +909,7 @@ async def test_new_web_invalid_schema_has_diagnostic_without_http_failure_or_ret
 ) -> None:
     payload = {"unexpected": " ".join(_NEW_WEB_MARKERS)}
     async with _new_web_http(
-        caplog, provider, lambda _request, _attempt: httpx.Response(200, json=payload)
+        caplog, provider, stage, lambda _request, _attempt: httpx.Response(200, json=payload)
     ) as (adapter, requests, delays):
         with pytest.raises(ExecutionFailure) as caught:
             await _new_web_call(adapter, stage)
@@ -903,8 +928,9 @@ async def test_new_web_empty_fetch_does_not_promote_metadata_to_content(
 ) -> None:
     payload = _new_web_success(provider, "fetch", body=" \t\n")
     async with _new_web_http(
-        caplog, provider, lambda _request, _attempt: httpx.Response(200, json=payload)
+        caplog, provider, "fetch", lambda _request, _attempt: httpx.Response(200, json=payload)
     ) as (adapter, requests, delays):
+        assert isinstance(adapter, NewWebFetch)
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.fetch(normalize_url(_NEW_WEB_URL))
     assert len(requests) == 1 and delays == []
@@ -945,10 +971,12 @@ async def test_new_web_search_counts_partition_only_response_candidates(
     async with _new_web_http(
         caplog,
         provider,
+        "search",
         lambda _request, _attempt: httpx.Response(
             200, json=_new_web_search_payload(provider, records)
         ),
     ) as (adapter, requests, delays):
+        assert isinstance(adapter, NewWebSearch)
         hits = await adapter.search(_NEW_WEB_QUERY)
     assert hits == (
         [KeywordSearchHit(_NEW_WEB_URL, _NEW_WEB_BODY, _NEW_WEB_BODY)] if accepted else []
@@ -987,7 +1015,7 @@ async def test_new_web_cancellation_keeps_identity_and_never_retries(
     def respond(_request: httpx.Request, _attempt: int) -> httpx.Response:
         raise cancellation
 
-    async with _new_web_http(caplog, provider, respond) as (adapter, requests, delays):
+    async with _new_web_http(caplog, provider, stage, respond) as (adapter, requests, delays):
         with pytest.raises(asyncio.CancelledError) as caught:
             await _new_web_call(adapter, stage)
     assert caught.value is cancellation
@@ -1020,8 +1048,9 @@ async def test_new_web_partial_engine_failures_preserve_results_and_safe_local_c
         },
     }
     async with _new_web_http(
-        caplog, provider, lambda _request, _attempt: httpx.Response(200, json=payload)
+        caplog, provider, "search", lambda _request, _attempt: httpx.Response(200, json=payload)
     ) as (adapter, requests, delays):
+        assert isinstance(adapter, NewWebSearch)
         hits = await adapter.search(_NEW_WEB_QUERY)
     assert hits == (
         [KeywordSearchHit(_NEW_WEB_URL, _NEW_WEB_BODY, _NEW_WEB_BODY)] if has_results else []
@@ -1064,7 +1093,7 @@ async def _youcom_mcp_http(
     caplog: pytest.LogCaptureFixture,
     stage: str,
     respond: Callable[[httpx.Request, int], httpx.Response],
-) -> AsyncIterator[tuple[YouComAdapter, list[float]]]:
+) -> AsyncIterator[tuple[YouComSearch | YouComContents, list[float]]]:
     clock = ManualClock()
     delays: list[float] = []
     requests: list[httpx.Request] = []
@@ -1125,7 +1154,9 @@ async def _youcom_mcp_http(
                 monotonic=clock.monotonic,
             )
             yield (
-                YouComAdapter(name="youcom", api_url=_MCP_ENDPOINT, http_executor=executor),
+                (YouComSearch if stage == "search" else YouComContents)(
+                    name="youcom", api_url=_MCP_ENDPOINT, http_executor=executor
+                ),
                 delays,
             )
     finally:
@@ -1168,6 +1199,7 @@ async def test_youcom_mcp_status_retries_and_search_candidate_counts(
         )
 
     async with _youcom_mcp_http(caplog, "search", respond) as (adapter, delays):
+        assert isinstance(adapter, YouComSearch)
         if recovers:
             assert await adapter.search("PRIVATE_QUERY") == [
                 KeywordSearchHit(_MCP_URL, "", "PRIVATE_BODY")
@@ -1269,6 +1301,7 @@ async def test_youcom_mcp_terminal_fetch_diagnostics(
         return response
 
     async with _youcom_mcp_http(caplog, "fetch", respond) as (adapter, delays):
+        assert isinstance(adapter, YouComContents)
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.fetch(normalize_url(_MCP_URL))
     failure = caught.value
@@ -1329,6 +1362,7 @@ async def test_youcom_mcp_transport_failures_exhaust_budget_and_close_streams(
         return httpx.Response(200, stream=BrokenStream(), headers=_MCP_HEADERS)
 
     async with _youcom_mcp_http(caplog, "fetch", respond) as (adapter, delays):
+        assert isinstance(adapter, YouComContents)
         with pytest.raises(ExecutionFailure) as caught:
             await adapter.fetch(normalize_url(_MCP_URL))
     assert caught.value.message == "youcom/fetch: HTTP transport failure"

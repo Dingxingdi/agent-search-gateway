@@ -15,7 +15,7 @@ from typing import cast
 
 import pytest
 
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 def test_lazy_import_entrypoint_is_available() -> None:

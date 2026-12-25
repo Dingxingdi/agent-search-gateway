@@ -11,9 +11,9 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from agent_search_gateway import cli
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_nimble_context_valyu import _FETCH, _SEARCH, _markdown
 from tests.integration import test_live_context_dev as context_dev
@@ -106,13 +106,15 @@ async def test_live_valyu_drivers_target_disjoint_search_namespaces(
     assert build.await_args is not None
     config = build.await_args.args[0]
     native, postprocessor = config.providers
-    assert native.name == "valyu" and set(native.interfaces) == {family}
-    assert postprocessor.kind == "llm" and not postprocessor.interfaces
+    assert native.name == "valyu" and [row.interface for row in native.instances] == [family]
+    assert postprocessor.kind == "llm" and [row.interface for row in postprocessor.instances] == [
+        "processing"
+    ]
     command.assert_awaited_once()
     assert command.await_args is not None
     args = command.await_args.args[0]
     assert args.command == "search" and args.keywords == [query]
-    assert json.loads(args.providers) == {"valyu": [{"interface": family}]}
+    assert json.loads(args.providers) == {"valyu": [{"instance": family}]}
     assert args.question is args.include_others is None
     _, body = _SEARCH["valyu"]
     assert isinstance(body, dict)
@@ -168,9 +170,9 @@ async def test_verified_contract_through_private_cli(
                 **({"urls": [_TARGET]} if provider == "valyu" else {"url": _TARGET}),
             }
         else:
-            family = "academic" if label == "L7" else "web"
+            instance = {"L1": "search", "L3": "web_search", "L5": "web", "L7": "academic"}[label]
             assert args.command == "search" and args.include_others is None
-            assert json.loads(args.providers) == {provider: [{"interface": family}]}
+            assert json.loads(args.providers) == {provider: [{"instance": instance}]}
             assert args.question is None and len(args.keywords) == 1
             route, expected = _SEARCH[provider]
             assert isinstance(expected, dict)

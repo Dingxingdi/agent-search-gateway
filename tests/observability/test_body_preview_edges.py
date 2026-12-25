@@ -86,7 +86,7 @@ def test_repeated_pem_headers_scan_footer_text_once(monkeypatch: pytest.MonkeyPa
     import re
     from collections.abc import Iterator
 
-    from agent_search_gateway import body_preview
+    from agent_search_gateway.observability import body_preview
 
     footer_pattern = body_preview._PRIVATE_KEY_FOOTER
     scanned = 0

@@ -4,32 +4,49 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import Literal
 from unittest.mock import create_autospec
 
 import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy
-from agent_search_gateway.credential_pool import (
+from agent_search_gateway.contracts.execution import (
+    FetchLLMStage,
+    LLMInvocation,
+    PreparedLLMClient,
+    StageScheduler,
+)
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.credentials.pool import (
     CredentialMember,
     CredentialPool,
     CredentialReservation,
 )
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    SelectionBudget,
+    consume_initial_rate_budget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
+from agent_search_gateway.fetch.processing import (
+    ProcessingCandidate,
+    ProcessingPool,
+    ProcessingScheduler,
+)
 from agent_search_gateway.input_limits import PreparedInput
-from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.providers.contracts import PreparedLLMClient
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.pooled import PooledLLMClient
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, consume_initial_rate_budget
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
-from tests.scheduler.test_llm import pool, stage_result
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+from tests.scheduler.test_llm import stage_result
 from tests.support.controlled import ManualClock
+from tests.support.llm_stages import same_model_scheduler
 
 
 class Candidate:
     def __init__(self, name: str, clock: ManualClock, *, interval: float = 1) -> None:
+        self.invocation = LLMInvocation(name, "model")
         self.capacity = CapacityGate(1)
         self.rate = RateGate(
             ResolvedRatePolicy(min_interval_seconds=interval),
@@ -55,18 +72,33 @@ def scheduler(
     stage: tuple[Candidate, ...] = (),
     public: tuple[Candidate, ...],
     timeout: float = 2,
-) -> FetchLLMScheduler:
-    return FetchLLMScheduler(
-        {c.client.name: c.client for c in (*stage, *public)},
-        stage_pools={"judge": pool(*(c.client.name for c in stage))},
-        public_pool=pool(*(c.client.name for c in public)),
+    strategy: Literal["round_robin", "fill_first"] = "round_robin",
+    phase: FetchLLMStage = "judge",
+) -> ProcessingScheduler[InstanceKey]:
+    def bind(candidates: tuple[Candidate, ...]) -> ProcessingPool[InstanceKey]:
+        return ProcessingPool(
+            tuple(
+                ProcessingCandidate(
+                    InstanceKey(c.client.name, "processor"),
+                    c.invocation,
+                    c.client,
+                    index,
+                )
+                for index, c in enumerate(candidates)
+            ),
+            strategy,
+        )
+
+    return ProcessingScheduler(
+        stage_pools={phase: bind(stage)},
+        public_pool=bind(public),
         request_timeout_seconds=timeout,
         monotonic=clock.monotonic,
     )
 
 
 @asynccontextmanager
-async def running(router: FetchLLMScheduler) -> AsyncIterator[asyncio.Task[str]]:
+async def running(router: StageScheduler) -> AsyncIterator[asyncio.Task[str]]:
     task = asyncio.create_task(stage_result(router, "judge"))
     try:
         async with asyncio.timeout(2):
@@ -86,7 +118,7 @@ async def until(task: asyncio.Task[str], predicate: Callable[[], bool]) -> None:
 async def test_all_blocked_candidates_wait_then_rescan_stage_priority(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.scheduler.llm")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.fetch.processing")
     clock = ManualClock()
     stage, public = Candidate("S", clock), Candidate("G", clock)
     router = scheduler(clock, stage=(stage,), public=(public,))
@@ -115,7 +147,9 @@ async def test_all_blocked_candidates_wait_then_rescan_stage_priority(
     assert not clock.sleepers
     assert asyncio.all_tasks() == baseline
     records = [
-        record for record in caplog.records if record.name == "agent_search_gateway.scheduler.llm"
+        record
+        for record in caplog.records
+        if record.name == "agent_search_gateway.fetch.processing"
     ]
     assert [getattr(record, "gateway_event", None) for record in records] == [
         "llm_stage_waiting",
@@ -130,7 +164,7 @@ async def test_all_blocked_candidates_wait_then_rescan_stage_priority(
 async def test_timed_out_stage_identity_stays_shadowed_while_ready_public_continues(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.scheduler.llm")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.fetch.processing")
     clock = ManualClock()
     stage, public = Candidate("S", clock), Candidate("G", clock, interval=2)
     router = scheduler(clock, stage=(stage,), public=(stage, public))
@@ -166,7 +200,9 @@ async def test_timed_out_stage_identity_stays_shadowed_while_ready_public_contin
     assert public.adapter.complete_text_prepared.await_count == 1
     assert not clock.sleepers
     records = [
-        record for record in caplog.records if record.name == "agent_search_gateway.scheduler.llm"
+        record
+        for record in caplog.records
+        if record.name == "agent_search_gateway.fetch.processing"
     ]
     assert [getattr(record, "gateway_event", None) for record in records] == [
         "llm_stage_waiting",
@@ -531,13 +567,24 @@ async def test_network_time_and_unattempted_wait_preserve_b_budget_and_last_fail
     assert not clock.sleepers
 
 
-@pytest.mark.parametrize(("interval", "succeeds"), [(0.5, True), (1.5, False)])
+@pytest.mark.parametrize(
+    ("interval", "succeeds", "prior_failure"),
+    [(0.5, True, False), (1.5, False, False), (1.5, False, True)],
+)
 async def test_first_http_permit_race_uses_remaining_budget_in_reserved_task(
-    interval: float, succeeds: bool
+    interval: float, succeeds: bool, prior_failure: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     clock = ManualClock()
     candidate = Candidate("A", clock, interval=interval)
-    router = scheduler(clock, public=(candidate,))
+    earlier = Candidate("earlier", clock)
+    earlier.invocation = LLMInvocation(
+        "earlier", "judge-model", {"vendor": "private-option"}, options_supplied=True
+    )
+    earlier.adapter.complete_text_prepared.side_effect = ExecutionFailure(
+        ErrorCode.PROTOCOL_ERROR, "private response"
+    )
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.fetch.processing")
+    router = scheduler(clock, stage=(earlier,) if prior_failure else (), public=(candidate,))
     sends: list[float] = []
     selected, competitor_sent = asyncio.Event(), asyncio.Event()
 
@@ -579,7 +626,24 @@ async def test_first_http_permit_race_uses_remaining_budget_in_reserved_task(
             else:
                 with pytest.raises(ExecutionFailure) as caught:
                     await task
-                assert caught.value.reason == "rate_limit_wait_timeout"
+                if prior_failure:
+                    assert caught.value.code is ErrorCode.PROTOCOL_ERROR
+                    assert str(caught.value) == "Invalid judge reply"
+                    assert caught.value.__context__ is None
+                    [fields] = [
+                        getattr(record, "gateway_fields", {})
+                        for record in caplog.records
+                        if getattr(record, "gateway_event", None) == "llm_stage_failed"
+                    ]
+                    assert fields["provider"] == "earlier" and fields["model"] == "judge-model"
+                    assert fields["instance"] == "processor"
+                    assert (
+                        "private-option" not in caplog.text
+                        and "private response" not in caplog.text
+                    )
+                    assert fields["pool_tier"] == "stage"
+                else:
+                    assert caught.value.reason == "rate_limit_wait_timeout"
     assert sends == ([2] if succeeds else [])
     # A timed-out first send leaves the competitor's original permit timestamp intact.
     last_send = 2 if succeeds else 1.5
@@ -627,3 +691,56 @@ async def test_registration_order_determines_simultaneous_unexpected_observer_er
             await task
     assert completed == list(reversed(names))
     assert caught.value is errors["S1"]
+
+
+@pytest.mark.parametrize("phase", ["judge", "safety", "content_clean", "focus_summary"])
+@pytest.mark.parametrize("strategy", ["round_robin", "fill_first"])
+async def test_ready_backup_yields_to_stage_after_cooldown(
+    phase: FetchLLMStage, strategy: Literal["round_robin", "fill_first"]
+) -> None:
+    clock = ManualClock()
+    a, b = Candidate("A", clock), Candidate("B", clock)
+    router = scheduler(clock, stage=(a,), public=(a, b), strategy=strategy, phase=phase)
+    await a.rate.permit(timeout_seconds=0)
+    assert await stage_result(router, phase) == "b"
+    assert clock.monotonic() == 0
+    await clock.advance_to(1)
+    assert await stage_result(router, phase) == "a"
+    assert not clock.sleepers
+
+
+async def test_shared_quota_blocks_both_instances_with_separate_wait_budgets(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = ManualClock()
+    shared = Candidate("local", clock, interval=5)
+    router = same_model_scheduler(shared.client, "judge", "round_robin", monotonic=clock.monotonic)
+    await shared.rate.permit(timeout_seconds=0)
+    budgets: list[SelectionBudget] = []
+    wait = shared.client.wait_available
+
+    async def observe(budget: SelectionBudget) -> None:
+        budgets.append(budget)
+        await wait(budget)
+
+    monkeypatch.setattr(shared.client, "wait_available", observe)
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.fetch.processing")
+    async with running(router) as task:
+        await until(task, lambda: len(clock.sleepers) == 2)
+        await clock.advance_to(1)
+        with pytest.raises(ExecutionFailure) as caught:
+            await task
+    assert caught.value.reason == "rate_limit_wait_timeout"
+    assert len(budgets) == 2 and budgets[0] is not budgets[1]
+    assert all(budget.remaining_seconds == 0 for budget in budgets)
+    assert not clock.sleepers
+    shared.adapter.complete_text_prepared.assert_not_awaited()
+    timed_out = [
+        getattr(record, "gateway_fields", {})
+        for record in caplog.records
+        if getattr(record, "gateway_event", "") == "llm_candidate_wait_timed_out"
+    ]
+    assert [(entry["pool_tier"], entry["model"]) for entry in timed_out] == [
+        ("stage", "same"),
+        ("public", "same"),
+    ]

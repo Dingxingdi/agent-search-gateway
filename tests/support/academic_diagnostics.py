@@ -82,7 +82,7 @@ def assert_json_candidates(
     accepted: int,
     rejected: int,
 ) -> None:
-    from agent_search_gateway.providers.contracts import PaperSearchHit
+    from agent_search_gateway.contracts.results import PaperSearchHit
 
     assert len(hits) == accepted
     if hits:

@@ -1,26 +1,144 @@
 import asyncio
 import json
+import tomllib
 from collections.abc import Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 
-from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, SearchEntry, SearchRequest
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts import requests
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.requests import (
+    SearchEntry,
+    SearchRequest,
+    URLFetchRequest,
+    parse_search_request,
+)
+from agent_search_gateway.contracts.results import PaperSearchHit, SearchRecord
+from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure, ParserFailure
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.orchestrators.search import SearchOrchestrator
-from agent_search_gateway.providers.contracts import ChatMessage
+from agent_search_gateway.observability.request_ids import bind_request_id
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.request_ids import bind_request_id
-from agent_search_gateway.result_writer import ResultWriter
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import build_bindings
+from agent_search_gateway.search.execution import SearchExecutor, run_generated
+from agent_search_gateway.search.plan import LLMCall, prepare_plan
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
-from tests.support.llm_stages import make_llm_stages
+from tests.support.agent_search import VALID_BLOCK, web_markdown
+from tests.support.http import llm_text_response
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.llm_stages import pooled_test_llm
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.search_view import llm_instance, search_view
+
+
+@pytest.mark.parametrize(
+    "protocol,endpoint,path,owned",
+    [
+        ("openai", "chat_completions", "/v1/chat/completions", "messages"),
+        ("openai", "responses", "/v1/responses", "instructions"),
+        ("anthropic", "messages", "/v1/messages", "system"),
+        ("gemini", "interactions", "/v1beta/interactions", "system_instruction"),
+    ],
+)
+async def test_same_model_instances_use_their_own_prompt_and_parser(
+    protocol: str, endpoint: str, path: str, owned: str
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    local = data["providers"]["local"]
+    local.update(protocol=protocol, api_endpoint=endpoint)
+    local["credentials"] = [
+        {"api_url": f"https://member{i}.test", "api_key_env": f"KEY{i}"} for i in range(2)
+    ]
+    required = {"max_tokens": 256} if protocol == "anthropic" else {}
+    local["instances"][0]["extra_body"] = required
+    rows = [("web", "academic", 0.1), ("academic", "web", 0.2), ("alternate", "web", 0.3)]
+    for name, interface, temperature in rows:
+        local["instances"].append(
+            {
+                "name": name,
+                "interface": interface,
+                "enabled": True,
+                "model": "same",
+                "extra_body": {**required, "temperature": temperature},
+            }
+        )
+    config = resolve_config(data, builtin_definitions(), {"KEY0": "first", "KEY1": "second"})
+    sent: list[httpx.Request] = []
+    replies = [web_markdown(), VALID_BLOCK, VALID_BLOCK, web_markdown(), web_markdown()]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return llm_text_response(request, replies.pop(0))
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    question = "  Which studies?  "
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as views:
+        skipped = prepare_plan(requests.SearchRequest(keywords=("K",)), views.search_view)
+        assert not skipped.calls
+        assert [item.key.instance for item in skipped.skipped] == ["academic", "alternate", "web"]
+        for field in (owned, "model"):
+            bad = requests.SearchEntry(extra_body={field: "private"})
+            with pytest.raises(InputFailure, match="Invalid provider options"):
+                prepare_plan(
+                    requests.SearchRequest(keywords=("K",), providers={"local": (bad,)}),
+                    views.search_view,
+                )
+        assert not sent
+
+        def select(instance: str) -> LLMCall:
+            request = requests.parse_search_request(
+                {
+                    "question": question,
+                    "providers": {"local": [{"instance": instance, "extra_body": {"top_p": 0.8}}]},
+                }
+            )
+            (call,) = prepare_plan(request, views.search_view).require_calls()
+            assert isinstance(call, LLMCall) and call.key.instance == instance
+            return call
+
+        # A valid envelope with the opposite grammar must not rotate to another member.
+        for count, instance in enumerate(("web", "academic"), 1):
+            with pytest.raises(ParserFailure):
+                await run_generated(select(instance))
+            assert len(sent) == count
+        for count, (instance, interface, temperature) in enumerate(rows, 3):
+            (record,) = await run_generated(select(instance))
+            assert len(sent) == count and sent[-1].url.path == path
+            body = json.loads(sent[-1].content)
+            assert body["model"] == "same" and body["temperature"] == temperature
+            assert body["top_p"] == 0.8
+            if endpoint == "chat_completions":
+                system, user = body["messages"]
+                prompt = system["content"]
+                assert user == {"role": "user", "content": question}
+            else:
+                prompt = body[owned]
+                if endpoint == "messages":
+                    assert body["max_tokens"] == 256
+                    assert body["messages"] == [{"role": "user", "content": question}]
+                else:
+                    assert body["input"] == question
+            if interface == "academic":
+                assert "## Paper" in prompt and "## Result" not in prompt
+                assert isinstance(record, PaperSearchHit)
+                assert record.source == "llm:local" and record.url == "https://example.com/paper"
+            else:
+                assert "## Result" in prompt and "## Paper" not in prompt
+                assert record == SearchRecord(
+                    normalize_url("https://example.test/web"), "Agent result"
+                )
+    assert not replies
 
 
 class _SearchClient:
@@ -72,20 +190,16 @@ def _orchestrator(
     invocations: tuple[LLMInvocation, ...],
     clients: dict[str, _SearchClient],
     store: URLStore | None = None,
-) -> SearchOrchestrator:
-    fallback = invocations[0] if invocations else LLMInvocation("unused", "model", {})
-    stages = make_llm_stages(
-        clients,
-        judge=fallback,
-        safety=fallback,
-        content_clean=fallback,
-        focus_summary=fallback,
-    )
-    return SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=invocations,
-        llm_protocols={item.provider: ("openai", "chat_completions") for item in invocations},
-        stages=stages,
+) -> SearchExecutor:
+    return SearchExecutor(
+        search_view=search_view(
+            *(
+                llm_instance(
+                    pooled_test_llm(clients[item.provider]), item, api_endpoint="chat_completions"
+                )
+                for item in invocations
+            )
+        ),
         store=store or URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
     )
@@ -97,12 +211,13 @@ def _orchestrator(
 async def test_web_searches_share_first_abstract_after_direct_fetch(
     tmp_path: Path, first: str, second: str
 ) -> None:
-    from agent_search_gateway.models import AgentInvocation, URLRecord, URLStatus
-    from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
+    from agent_search_gateway.contracts.execution import AgentInvocation
+    from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+    from agent_search_gateway.storage.url_store import URLRecord, URLStatus
     from tests.orchestrators.test_keyword_provider_filtering import _build as build_keyword
     from tests.orchestrators.test_url_fetch_flow import _build as build_fetch
     from tests.orchestrators.test_url_fetch_flow import _FlowClient
-    from tests.support.agent_search import RecordingRunner, agent_orchestrator, web_markdown
+    from tests.support.agent_search import RecordingRunner, agent_orchestrator
     from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
 
     url = normalize_url("https://example.org/shared")
@@ -110,7 +225,7 @@ async def test_web_searches_share_first_abstract_after_direct_fetch(
     keyword_provider = FakeKeywordSearchProvider(
         "web", [KeywordSearchHit(url, snippet="keyword abstract"), KeywordSearchHit(missing)]
     )
-    keyword, store, _, _ = build_keyword(tmp_path, [keyword_provider])
+    keyword, store, _ = build_keyword(tmp_path, [keyword_provider])
     invalid = web_markdown(missing, "")
     invocation = LLMInvocation("llm", "model")
     llm_client = _SearchClient("llm", web_markdown(url, "llm abstract") + invalid)
@@ -122,7 +237,7 @@ async def test_web_searches_share_first_abstract_after_direct_fetch(
     web = FakeURLFetchProvider("fetch", URLFetchCandidate(raw_content="raw", content="direct body"))
     fetch = build_fetch(store, client, [web])
     for target in (url, missing):
-        assert await fetch.url_fetch(target) == "direct body"
+        assert await fetch.url_fetch(URLFetchRequest(target)) == "direct body"
     before = store.get(missing)
     assert before == URLRecord(missing, "raw", "direct body", "", URLStatus.READY)
 
@@ -144,10 +259,9 @@ async def test_web_searches_share_first_abstract_after_direct_fetch(
 
 
 async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -> None:
-    from agent_search_gateway.config import ResolvedLLMInvocationPool
+    from agent_search_gateway.fetch.processing import ProcessingScheduler
     from agent_search_gateway.llm.stages import LLMStages
-    from agent_search_gateway.scheduler.llm import FetchLLMScheduler
-    from tests.support.llm_stages import pooled_test_llm
+    from tests.support.llm_stages import processing_pool
 
     calls: list[LLMInvocation] = []
     fetch_a = LLMInvocation("a", "fetch-a")
@@ -167,20 +281,19 @@ async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -
             return "## Result\nURL: https://example.com/result\nAbstract: Result"
 
     clients = {name: pooled_test_llm(Client(name)) for name in ("a", "b", "c")}
-    scheduler = FetchLLMScheduler(
-        clients,
-        public_pool=ResolvedLLMInvocationPool((fetch_a, fetch_b)),
-        stage_pools={"judge": ResolvedLLMInvocationPool((fetch_only,))},
+    scheduler = ProcessingScheduler(
+        public_pool=processing_pool(clients, ("first", fetch_a), ("second", fetch_b)),
+        stage_pools={"judge": processing_pool(clients, ("judge", fetch_only))},
         request_timeout_seconds=1,
     )
-    stages = LLMStages(clients, fetch_scheduler=scheduler)
-    orchestrator = SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=(search_first, search_failed),
-        llm_protocols={
-            item.provider: ("openai", "chat_completions") for item in (search_first, search_failed)
-        },
-        stages=stages,
+    stages = LLMStages(fetch_scheduler=scheduler)
+    orchestrator = SearchExecutor(
+        search_view=search_view(
+            *(
+                llm_instance(clients[item.provider], item, api_endpoint="chat_completions")
+                for item in (search_first, search_failed)
+            )
+        ),
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "results"),
     )
@@ -190,10 +303,10 @@ async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -
         question="find",
         providers={
             "a": (
-                SearchEntry(interface="web"),
-                SearchEntry(extra_body={"temperature": 0.9}, interface="web"),
+                SearchEntry(),
+                SearchEntry(extra_body={"temperature": 0.9}),
             ),
-            "b": (SearchEntry(interface="web"),),
+            "b": (SearchEntry(),),
         },
     )
     path = Path(await orchestrator.search(request, request_id="10101010"))
@@ -332,22 +445,15 @@ async def test_llm_search_debug_events_cover_invocations_parse_failures_and_pers
             ),
         ),
     }
-    fallback = good
-    stages = make_llm_stages(
-        clients,
-        judge=fallback,
-        safety=fallback,
-        content_clean=fallback,
-        focus_summary=fallback,
-        logger=logger,
-    )
-    orchestrator = SearchOrchestrator(
-        keyword_providers=(),
-        llm_invocations=(good, malformed, failed),
-        llm_protocols={
-            item.provider: ("openai", "chat_completions") for item in (good, malformed, failed)
-        },
-        stages=stages,
+    orchestrator = SearchExecutor(
+        search_view=search_view(
+            *(
+                llm_instance(
+                    pooled_test_llm(clients[item.provider]), item, api_endpoint="chat_completions"
+                )
+                for item in (good, malformed, failed)
+            )
+        ),
         store=URLStore(),
         result_writer=ResultWriter(tmp_path / "search-debug-results"),
         logger=logger,
@@ -438,19 +544,10 @@ async def test_protocol_retry_has_one_provider_terminal_outcome(
             sleep=no_sleep,
             logger=logger,
         )
-        stages = make_llm_stages(
-            {"openai": client},
-            judge=invocation,
-            safety=invocation,
-            content_clean=invocation,
-            focus_summary=invocation,
-            logger=logger,
-        )
-        orchestrator = SearchOrchestrator(
-            keyword_providers=(),
-            llm_invocations=(invocation,),
-            llm_protocols={item.provider: ("openai", "chat_completions") for item in (invocation,)},
-            stages=stages,
+        orchestrator = SearchExecutor(
+            search_view=search_view(
+                llm_instance(pooled_test_llm(client), invocation, api_endpoint="chat_completions")
+            ),
             store=URLStore(),
             result_writer=ResultWriter(tmp_path / "results"),
             logger=logger,

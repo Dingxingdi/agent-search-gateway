@@ -4,12 +4,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from agent_search_gateway import doctor
 from agent_search_gateway.config import load_toml
-from agent_search_gateway.doctor import run_doctor
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.runtime import Runtime
-from tests.doctor._support import environment_name, write_valid_config
+from agent_search_gateway.doctor import checks as doctor
+from agent_search_gateway.doctor.checks import run_doctor
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from tests.doctor._support import environment_name, write_instance_config
 
 
 @pytest.fixture(autouse=True)
@@ -31,14 +31,17 @@ async def test_doctor_without_enabled_open_websearch_skips_runtime_and_http_clie
     web_provider: str | None,
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     if web_provider == "open_websearch":
         with paths.config_file.open("a") as target:
-            target.write("[providers.open_websearch]\nweb.enabled = false\nfetch.enabled = false\n")
+            target.write(
+                "[providers.open_websearch]\n"
+                "search = [{enabled = false}]\nfetch_web = [{enabled = false}]\n"
+            )
     elif web_provider == "langsearch":
         with paths.config_file.open("a") as target:
             target.write(
-                "[providers.langsearch]\nweb.enabled = true\nfetch.enabled = false\n"
+                "[providers.langsearch]\nweb_search = [{enabled = true}]\n"
                 "[[providers.langsearch.credentials]]\n"
                 'api_url = "https://langsearch.example.test"\n'
                 'api_key_env = "TEST_LANGSEARCH"\n'
@@ -79,12 +82,12 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
     import subprocess
 
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
             "[providers.antigravity]\n"
             'command = "/missing/agy"\n'
-            "[providers.antigravity.web]\nenabled = true\n"
+            "[[providers.antigravity.instances]]\nenabled = true\n"
         )
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -105,23 +108,32 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     field = "api_" + "key_env"
     with paths.config_file.open("a") as target:
         target.write(
-            '[providers.primary.web]\nenabled = true\nmodel = "search"\n'
-            '[[fetch_llm.providers]]\nprovider = "public_only"\nmodel = "unknown-public-model"\n'
+            '[[providers.primary.instances]]\nenabled = true\nmodel = "search"\n'
+            '[[fetch_llm.providers]]\nprovider = "public_only"\ninstance = "processing"\n'
         )
         for stage in ("judge", "safety", "content_clean", "focus_summary"):
             target.write(
-                f'[[fetch_llm.{stage}.providers]]\nprovider = "stage_only"\n'
-                f'model = "unknown-{stage}-model"\n'
+                f'[[fetch_llm.{stage}.providers]]\nprovider = "stage_only"\ninstance = "{stage}"\n'
             )
         for alias in ("public_only", "stage_only"):
             target.write(
                 f'[providers.{alias}]\ntype = "llm"\nprotocol = "openai"\n'
                 'api_endpoint = "chat_completions"\n'
             )
+            names = (
+                ("processing",)
+                if alias == "public_only"
+                else ("judge", "safety", "content_clean", "focus_summary")
+            )
+            for name in names:
+                target.write(
+                    f'[[providers.{alias}.instances]]\nname = "{name}"\n'
+                    f'interface = "processing"\nenabled = true\nmodel = "unknown-{name}-model"\n'
+                )
             for index in range(2):
                 target.write(
                     f"[[providers.{alias}.credentials]]\n"
@@ -161,7 +173,7 @@ async def test_doctor_disabled_and_unreferenced_credentials_stay_local(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     data = load_toml(paths.config_file)
     dormant = {
         "api_key_env": "MISSING_ENV",
@@ -173,14 +185,17 @@ async def test_doctor_disabled_and_unreferenced_credentials_stay_local(
     llm.update(
         {
             "open_websearch": {
-                "web": {"enabled": False},
-                "fetch": {"enabled": False},
+                "search": [{"enabled": False}],
+                "fetch_web": [{"enabled": False}],
                 "credentials": [{"api_url": "https://unused.example.test"}],
             },
-            "tavily": {"web": {"enabled": False}, "credentials": [{"api_key_env": "MISSING_ENV"}]},
-            "openalex": {"academic": {"enabled": False}, "credentials": [dormant]},
+            "tavily": {
+                "search": [{"enabled": False}],
+                "credentials": [{"api_key_env": "MISSING_ENV"}],
+            },
+            "openalex": {"works": [{"enabled": False}], "credentials": [dormant]},
             "unpaywall": {
-                "resolve": {"enabled": False},
+                "doi": [{"enabled": False}],
                 "credentials": [
                     {
                         "contact_email_env": "MISSING_CONTACT",

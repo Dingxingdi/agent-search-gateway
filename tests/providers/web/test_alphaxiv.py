@@ -8,17 +8,22 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+from agent_search_gateway.contracts.execution import URLFetchProvider
+from agent_search_gateway.contracts.options import OptionError, prepare_options
+from agent_search_gateway.contracts.results import URLFetchCandidate
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.provider_options import OptionError, prepare_options
-from agent_search_gateway.providers._alphaxiv_url import paper_id
-from agent_search_gateway.providers.contracts import URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.alphaxiv import AlphaXivFetchAdapter
-from agent_search_gateway.rate_limit import RateGate
+from agent_search_gateway.providers.native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
+from agent_search_gateway.providers.native.alphaxiv.urls import paper_id
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.alphaxiv import AlphaXivRecorder, ToolCall, read_call, tool_response
 from tests.support.controlled import ManualClock
@@ -269,3 +274,30 @@ async def test_full_text_retry_then_member_failover_preserves_request_and_privac
     assert sum(r.gateway_event == "http_attempt_started" for r in events) == 3
     assert all(vars(r)["gateway_fields"].get("upstream_body_preview") is None for r in events)
     assert "PRIVATE_" not in repr([vars(r) for r in events]) + caplog.text
+
+
+async def test_native_content_binding_skips_web_and_fetches_one_paper() -> None:
+    endpoints = builtin_definitions()["alphaxiv"].endpoints
+    assert "get_paper_content" in endpoints
+    binding = endpoints["get_paper_content"].bindings["fetch"]
+    assert binding.result_type is URLFetchCandidate
+    assert binding.policy is AlphaXivFetchAdapter.fetch_policy
+    assert binding.supports_url is AlphaXivFetchAdapter.supports_url
+    assert binding.bind_search is None
+    recorder = AlphaXivRecorder()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
+        adapter = binding.factory(
+            name="alphaxiv",
+            api_url="https://paper.example.test/mcp",
+            secret=SecretValue("key"),
+            http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv"),
+        )
+        assert isinstance(adapter, URLFetchProvider)
+        assert not binding.supports_url(normalize_url("https://example.test"))
+        assert binding.supports_url(normalize_url(_PDF))
+        result = await adapter.fetch(normalize_url(_PDF))
+    assert result == URLFetchCandidate("Synthetic paper text.", "Synthetic paper text.")
+    [call] = recorder.calls
+    assert call.name == "get_paper_content"
+    assert call.arguments == {"url": _PDF, "fullText": True}
+    assert call.arguments["fullText"] is True

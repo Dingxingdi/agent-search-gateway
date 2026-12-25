@@ -1,9 +1,8 @@
-"""Validate Agent arguments and bind search overrides."""
+"""Validate the configured Agent command and model argument."""
 
 import re
 
-from ...models import AgentInvocation, SearchEntry
-from ...provider_options import OptionError
+_INVALID_ARGV = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def is_safe_agent_command(command: str) -> bool:
@@ -11,7 +10,7 @@ def is_safe_agent_command(command: str) -> bool:
     return not (
         not command
         or command != command.strip()
-        or any(ord(character) < 32 or ord(character) == 127 for character in command)
+        or _INVALID_ARGV.search(command)
         or any(character in command for character in "|&;<>`$()")
         or re.search(r"(?:^|\s)-", command)
         or ("/" not in command and any(character.isspace() for character in command))
@@ -23,20 +22,5 @@ def is_safe_agent_model(model: str) -> bool:
     return (
         bool(model.strip())
         and not model.lstrip().startswith("-")
-        and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", model)
-    )
-
-
-def prepare_search_agent_invocation(
-    invocation: AgentInvocation, entry: SearchEntry
-) -> AgentInvocation:
-    if entry.extra_body is not None:
-        raise OptionError("Agent search does not accept extra_body")
-    model = invocation.model if entry.model is None else entry.model
-    if model is not None and not is_safe_agent_model(model):
-        raise OptionError("Invalid Agent model argument")
-    return AgentInvocation(
-        invocation.provider,
-        model,
-        model_supplied=invocation.model_supplied or entry.model is not None,
+        and not _INVALID_ARGV.search(model)
     )

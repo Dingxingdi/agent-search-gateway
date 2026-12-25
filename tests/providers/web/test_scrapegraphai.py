@@ -1,12 +1,13 @@
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.scrapegraphai import ScrapeGraphAIAdapter
+from agent_search_gateway.providers.native.scrapegraphai.scrape import ScrapeGraphAIScrape
+from agent_search_gateway.providers.native.scrapegraphai.search import ScrapeGraphAISearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
@@ -27,7 +28,7 @@ async def test_scrapegraphai_search_uses_v2_search_and_sgai_apikey() -> None:
             }
         ]
     )
-    adapter = ScrapeGraphAIAdapter(
+    adapter = ScrapeGraphAISearch(
         name="scrapegraphai",
         api_url="https://v2-api.scrapegraph.test/",
         secret=SecretValue("secret"),
@@ -55,7 +56,7 @@ async def test_scrapegraphai_fetch_uses_v2_scrape_markdown() -> None:
     executor = RecordingJsonExecutor(
         [{"id": "scrape-id", "results": {"markdown": {"data": ["# page\nbody"]}}}]
     )
-    adapter = ScrapeGraphAIAdapter(
+    adapter = ScrapeGraphAIScrape(
         name="scrapegraphai",
         api_url="https://v2-api.scrapegraph.test/",
         secret=SecretValue("secret"),
@@ -84,7 +85,7 @@ async def test_scrapegraphai_fetch_uses_v2_scrape_markdown() -> None:
     ],
 )
 async def test_scrapegraphai_fetch_rejects_missing_or_empty_markdown(payload: object) -> None:
-    adapter = ScrapeGraphAIAdapter(
+    adapter = ScrapeGraphAIScrape(
         name="scrapegraphai",
         api_url="https://v2-api.scrapegraph.test",
         secret=SecretValue("secret"),
@@ -98,7 +99,7 @@ async def test_scrapegraphai_fetch_rejects_missing_or_empty_markdown(payload: ob
 @pytest.mark.parametrize("api_url", ["", "   ", 1])
 def test_scrapegraphai_requires_non_empty_api_url(api_url: object) -> None:
     with pytest.raises(TypeError):
-        ScrapeGraphAIAdapter(
+        ScrapeGraphAISearch(
             name="scrapegraphai",
             api_url=api_url,  # type: ignore[arg-type]
             secret=SecretValue("secret"),
@@ -130,7 +131,7 @@ async def test_scrapegraphai_selects_only_known_error_fields(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     ) as client:
-        adapter = ScrapeGraphAIAdapter(
+        adapter = ScrapeGraphAISearch(
             name="scrapegraphai",
             api_url="https://scrapegraph.example.test",
             secret=SecretValue("x"),
@@ -190,7 +191,7 @@ async def test_fetch_reports_safe_response_diagnostics(
     await assert_json_fetch_diagnostics(
         caplog,
         "scrapegraphai",
-        lambda executor: ScrapeGraphAIAdapter(
+        lambda executor: ScrapeGraphAIScrape(
             name="scrapegraphai",
             api_url="https://scrapegraphai.example.test",
             secret=SecretValue("PRIVATE_AUTH"),

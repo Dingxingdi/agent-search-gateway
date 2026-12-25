@@ -2,26 +2,35 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlencode
 
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy
+from agent_search_gateway.contracts.execution import KeywordSearchProvider
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.options import (
+    EncodedQueryTooLarge,
+    OptionError,
+    prepare_options,
+)
+from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit, KeywordSearchProvider
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.native.zhihu import common
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.providers.web import zhihu
-from agent_search_gateway.providers.web.zhihu import ZhihuAdapter
-from agent_search_gateway.rate_limit import RateGate
+from tests.support.academic_diagnostics import event_fields
 from tests.support.controlled import ManualClock
+from tests.support.endpoint_cases import ENDPOINT_CASES
 from tests.support.http import RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
+from tests.support.native_search import run_web_plan, web_view
 from tests.support.response_decoding import wire_decode_counts
 
 _FIXTURES = Path(__file__).parents[2] / "fixtures/providers/zhihu"
@@ -60,15 +69,14 @@ async def test_zhihu_search_combines_both_official_endpoints(
         return responses[branch]
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        registration = build_default_registry().require("zhihu")
-        adapter = registration.factory(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("access-secret"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
-        assert isinstance(adapter, KeywordSearchProvider)
         with wire_decode_counts(*responses.values()) as counts:
-            hits = await adapter.search(query)
+            hits = await run_web_plan(view, query)
 
     assert len(requests) == 2
     assert {request.url.path.rsplit("/", 1)[-1] for request in requests} == set(_BRANCHES)
@@ -92,7 +100,6 @@ async def test_zhihu_search_combines_both_official_endpoints(
     }
     assert counts == [1, 1]
     assert stages == set(_BRANCHES)
-    assert not hasattr(adapter, "fetch")
 
 
 async def test_zhihu_rate_gate_spaces_branches_and_refreshes_queued_timestamp(
@@ -102,9 +109,7 @@ async def test_zhihu_rate_gate_spaces_branches_and_refreshes_queued_timestamp(
     gate = RateGate(
         ResolvedRatePolicy(min_interval_seconds=2), monotonic=clock.monotonic, sleep=clock.sleep
     )
-    monkeypatch.setattr(
-        "agent_search_gateway.providers.web.zhihu.time.time", lambda: 1_800_000_000 + clock.now
-    )
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000 + clock.now)
     sends: list[tuple[str, float, int]] = []
     first = asyncio.Event()
 
@@ -115,14 +120,15 @@ async def test_zhihu_rate_gate_spaces_branches_and_refreshes_queued_timestamp(
         return httpx.Response(200, json=_fixture(branch))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu", rate_gate=gate
             ),
         )
-        task = asyncio.create_task(adapter.search("query"))
+        task = asyncio.create_task(run_web_plan(view, "query"))
         try:
             await asyncio.wait_for(first.wait(), 1)
             assert len(sends) == 1
@@ -150,14 +156,13 @@ async def test_zhihu_starts_both_branches_before_either_finishes(first: str) -> 
         return httpx.Response(200, json=_fixture(branch))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        registration = build_default_registry().require("zhihu")
-        adapter = registration.factory(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
-        assert isinstance(adapter, KeywordSearchProvider)
-        search = asyncio.create_task(adapter.search("query"))
+        search = asyncio.create_task(run_web_plan(view, "query"))
         try:
             async with asyncio.timeout(1):
                 await asyncio.gather(*(event.wait() for event in entered.values()))
@@ -213,10 +218,10 @@ async def test_zhihu_branch_cancellation_cancels_and_awaits_sibling(
             finally:
                 cleaned.set()
 
-    adapter = ZhihuAdapter(
-        name="zhihu", secret=SecretValue("x"), http_executor=ControlledRequester()
+    view = web_view(
+        "zhihu", _BRANCHES, secret=SecretValue("x"), http_executor=ControlledRequester()
     )
-    search = asyncio.create_task(adapter.search("query"))
+    search = asyncio.create_task(run_web_plan(view, "query"))
     try:
         async with asyncio.timeout(1):
             await asyncio.gather(*(event.wait() for event in entered.values()))
@@ -233,10 +238,12 @@ async def test_zhihu_branch_cancellation_cancels_and_awaits_sibling(
                     "provider_partial_failure",
                     "provider_candidates_summary",
                     "provider_completed",
-                    "provider_failed",
                 }
                 for record in caplog.records
             )
+            failed = event_fields(caplog.records, "provider_failed")
+            assert len(failed) == 2 and {item["endpoint"] for item in failed} == set(_BRANCHES)
+            assert all(item["error_type"] == "CancelledError" for item in failed)
     finally:
         for task in (search, *tasks.values()):
             if not task.done():
@@ -276,12 +283,13 @@ async def test_zhihu_caller_cancellation_awaits_asynchronous_branch_cleanup(
             cleaned[branch].set()
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
-        search = asyncio.create_task(adapter.search("query"))
+        search = asyncio.create_task(run_web_plan(view, "query"))
         try:
             async with asyncio.timeout(1):
                 await asyncio.gather(*(event.wait() for event in entered.values()))
@@ -314,11 +322,13 @@ async def test_zhihu_caller_cancellation_awaits_asynchronous_branch_cleanup(
             "provider_partial_failure",
             "provider_candidates_summary",
             "provider_completed",
-            "provider_failed",
             "http_attempt_completed",
         }
         for record in caplog.records
     )
+    failed = event_fields(caplog.records, "provider_failed")
+    assert len(failed) == 2 and {item["endpoint"] for item in failed} == set(_BRANCHES)
+    assert all(item["error_type"] == "CancelledError" for item in failed)
 
 
 @pytest.mark.parametrize("cancellation_source", ["branch", "caller"])
@@ -354,14 +364,15 @@ async def test_zhihu_retry_after_sleep_cancellation_stops_later_requests(
         return httpx.Response(200, json=_fixture(branch))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu", sleep=sleep
             ),
         )
-        search = asyncio.create_task(adapter.search("query"))
+        search = asyncio.create_task(run_web_plan(view, "query"))
         try:
             async with asyncio.timeout(1):
                 await sleep_entered.wait()
@@ -387,15 +398,19 @@ async def test_zhihu_retry_after_sleep_cancellation_stops_later_requests(
         vars(record)["gateway_fields"]
         for record in caplog.records
         if getattr(record, "gateway_event", None) == "provider_candidates_summary"
+        and vars(record)["gateway_fields"]["phase"] == "adapter"
     ]
     assert len(summaries) == 1
     assert summaries[0]["stage"] == "global_search"
     assert summaries[0]["accepted"] == 1
     assert not any(
-        getattr(record, "gateway_event", None)
-        in {"provider_partial_failure", "provider_completed", "provider_failed", "http_failed"}
+        getattr(record, "gateway_event", None) in {"provider_partial_failure", "http_failed"}
         for record in caplog.records
     )
+    [completed] = event_fields(caplog.records, "provider_completed")
+    assert completed["endpoint"] == "global_search" and completed["results"] == 1
+    [cancelled] = event_fields(caplog.records, "provider_failed")
+    assert cancelled["endpoint"] == "zhihu_search" and cancelled["error_type"] == "CancelledError"
 
 
 @pytest.mark.parametrize("retrying_branch", _BRANCHES)
@@ -406,7 +421,7 @@ async def test_zhihu_refreshes_timestamp_after_retry_after(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     now = [1_800_000_000.75]
-    monkeypatch.setattr("agent_search_gateway.providers.web.zhihu.time.time", lambda: now[0])
+    monkeypatch.setattr(time, "time", lambda: now[0])
     query = "中文 & original /?"
     attempts = dict.fromkeys(_BRANCHES, 0)
     timestamps: list[int] = []
@@ -428,14 +443,15 @@ async def test_zhihu_refreshes_timestamp_after_retry_after(
         return httpx.Response(200, json=_fixture(branch))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("synthetic-zhihu-key"),
             http_executor=HttpExecutor(
                 client, RetryPolicy(2, 0.1, 1, 5), provider_name="zhihu", sleep=sleep
             ),
         )
-        hits = await adapter.search(query)
+        hits = await run_web_plan(view, query)
 
     assert timestamps == [1_800_000_000, 1_800_000_900]
     assert sleeps == [900.0]
@@ -444,6 +460,8 @@ async def test_zhihu_refreshes_timestamp_after_retry_after(
     events = [getattr(record, "gateway_event", None) for record in caplog.records]
     assert events.count("http_retrying") == 1
     assert "provider_partial_failure" not in events
+    assert "provider_failed" not in events
+    assert events.count("provider_completed") == 2
     assert "http_failed" not in events
 
 
@@ -451,7 +469,7 @@ async def test_zhihu_refreshes_timestamp_immediately_before_each_branch_and_sear
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [1_800_000_000.75]
-    monkeypatch.setattr("agent_search_gateway.providers.web.zhihu.time.time", lambda: now[0])
+    monkeypatch.setattr(time, "time", lambda: now[0])
     timestamps: list[tuple[str, str]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -461,15 +479,16 @@ async def test_zhihu_refreshes_timestamp_immediately_before_each_branch_and_sear
         return httpx.Response(200, json=_fixture(branch, empty=True))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         now[0] += 10
-        await adapter.search("first")
+        await run_web_plan(view, "first")
         now[0] += 10
-        await adapter.search("second")
+        await run_web_plan(view, "second")
 
     assert timestamps == [
         ("zhihu_search", "1800000010"),
@@ -491,12 +510,13 @@ async def test_zhihu_encodes_query_without_changing_its_meaning(query: str) -> N
         return httpx.Response(200, json=_fixture(branch, empty=True))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
-        await adapter.search(query)
+        await run_web_plan(view, query)
 
     assert seen == set(_BRANCHES)
 
@@ -524,13 +544,14 @@ async def test_zhihu_appends_both_paths_to_default_or_custom_base(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         options = {} if api_url is None else {"api_url": api_url}
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
             **options,
         )
-        await adapter.search("query")
+        await run_web_plan(view, "query")
 
     assert seen == set(_BRANCHES)
 
@@ -547,18 +568,20 @@ async def test_zhihu_accepts_both_successful_empty_lists(
         return httpx.Response(200, json=_fixture(branch, empty=True))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
-        assert await adapter.search("query") == []
+        assert await run_web_plan(view, "query") == []
 
     assert seen == set(_BRANCHES)
     summaries = [
         vars(record)["gateway_fields"]
         for record in caplog.records
         if getattr(record, "gateway_event", None) == "provider_candidates_summary"
+        and vars(record)["gateway_fields"]["phase"] == "adapter"
     ]
     assert len(summaries) == 2
     assert {fields["stage"] for fields in summaries} == set(_BRANCHES)
@@ -566,9 +589,9 @@ async def test_zhihu_accepts_both_successful_empty_lists(
         assert fields["received"] == fields["accepted"] == fields["rejected"] == 0
         assert fields["processed"] == fields["unprocessed"] == fields["rewritten"] == 0
         assert fields["rejection_counts"] == {}
+    assert len(event_fields(caplog.records, "provider_completed")) == 2
     assert not any(
-        getattr(record, "gateway_event", None)
-        in {"provider_partial_failure", "provider_completed", "provider_failed"}
+        getattr(record, "gateway_event", None) in {"provider_partial_failure", "provider_failed"}
         for record in caplog.records
     )
 
@@ -593,12 +616,13 @@ async def test_zhihu_defaults_absent_optional_title_and_summary_to_empty_strings
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
-        hits = await adapter.search("query")
+        hits = await run_web_plan(view, "query")
 
     assert len(hits) == 2
     assert all(hit.title == hit.snippet == hit.raw_content == hit.content == "" for hit in hits)
@@ -618,12 +642,13 @@ async def test_zhihu_preserves_duplicate_urls_from_both_branches() -> None:
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
-        hits = await adapter.search("query")
+        hits = await run_web_plan(view, "query")
 
     assert [hit.url for hit in hits] == [url, url]
     assert [hit.title for hit in hits] == ["示例标题", "全网示例标题"]
@@ -648,39 +673,39 @@ async def test_zhihu_preserves_successful_branch_after_sibling_failure(
         return httpx.Response(200, json={"Code": 0, "Data": {"Items": {}}})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="zhihu"),
         )
-        hits = await adapter.search("query")
+        hits = await run_web_plan(view, "query")
 
     expected_title = "示例标题" if successful_branch == "zhihu_search" else "全网示例标题"
     assert [hit.title for hit in hits] == ([] if empty else [expected_title])
     assert attempts[successful_branch] == 1
     assert attempts[failing_branch] == (2 if failing_branch == "global_search" else 1)
-    partials = [
+    failures = [
         record
         for record in caplog.records
-        if getattr(record, "gateway_event", None) == "provider_partial_failure"
+        if getattr(record, "gateway_event", None) == "provider_failed"
     ]
-    assert len(partials) == 1
-    assert partials[0].name == "agent_search_gateway.providers.web.zhihu"
-    fields = vars(partials[0])["gateway_fields"]
+    assert len(failures) == 1
+    assert failures[0].name == "agent_search_gateway.search.execution"
+    fields = vars(failures[0])["gateway_fields"]
     assert fields["provider"] == "zhihu"
     assert fields["stage"] == "search"
-    assert fields["branch"] == failing_branch
+    assert fields["endpoint"] == failing_branch
     assert fields["error_type"] == (
         "HttpStatusFailure" if failing_branch == "global_search" else "ExecutionFailure"
     )
     assert fields["reason"] in {"execution_failure", "invalid_results_envelope"}
-    assert not any(
-        getattr(record, "gateway_event", None) in {"provider_completed", "provider_failed"}
-        for record in caplog.records
-    )
+    [completed] = event_fields(caplog.records, "provider_completed")
+    assert completed["endpoint"] == successful_branch and completed["results"] == int(not empty)
+    assert not event_fields(caplog.records, "provider_partial_failure")
 
 
-async def test_zhihu_aggregates_two_failures_using_fixed_first_branch(
+async def test_zhihu_all_failures_keep_both_endpoint_diagnostics(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
@@ -695,27 +720,30 @@ async def test_zhihu_aggregates_two_failures_using_fixed_first_branch(
         return httpx.Response(503)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu"),
         )
         with pytest.raises(ExecutionFailure) as caught:
-            await adapter.search("query")
+            await run_web_plan(view, "query")
 
     exc = caught.value
     assert exc.code == ErrorCode.ALL_PROVIDERS_FAILED
-    assert exc.message == "zhihu/search: both search branches failed"
-    assert exc.reason == "execution_failure"
-    assert exc.diagnostics["status"] == 401
-    assert exc.diagnostics["http_status"] == 401
-    assert isinstance(exc.__cause__, ExecutionFailure)
-    assert exc.__cause__.diagnostics["status"] == 401
-    assert not any(
-        getattr(record, "gateway_event", None)
-        in {"provider_partial_failure", "provider_completed", "provider_failed"}
-        for record in caplog.records
-    )
+    assert exc.message == "All search providers failed"
+    assert exc.reason is None and exc.diagnostics == {}
+    assert exc.__cause__ is None
+    failures = event_fields(caplog.records, "provider_failed")
+    assert len(failures) == 2
+    assert {item["endpoint"]: item["http_status"] for item in failures} == {
+        "zhihu_search": 401,
+        "global_search": 503,
+    }
+    assert all(item["reason"] == "execution_failure" for item in failures)
+    assert all(item["error_type"] == "HttpStatusFailure" for item in failures)
+    assert not event_fields(caplog.records, "provider_completed")
+    assert not event_fields(caplog.records, "provider_partial_failure")
 
 
 @pytest.mark.parametrize("failing_branch", _BRANCHES)
@@ -737,26 +765,27 @@ async def test_zhihu_rejects_non_success_codes_even_with_items(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
-        assert await adapter.search("query") == []
+        assert await run_web_plan(view, "query") == []
 
     assert attempts == dict.fromkeys(_BRANCHES, 1)
-    partials = [
+    failures = [
         vars(record)["gateway_fields"]
         for record in caplog.records
-        if getattr(record, "gateway_event", None) == "provider_partial_failure"
+        if getattr(record, "gateway_event", None) == "provider_failed"
     ]
-    assert len(partials) == 1
-    assert partials[0]["branch"] == failing_branch
-    assert partials[0]["upstream_message"] == DiagnosticText("Synthetic business failure", 512)
+    assert len(failures) == 1
+    assert failures[0]["endpoint"] == failing_branch
+    assert failures[0]["upstream_message"] == DiagnosticText("Synthetic business failure", 512)
     if type(code) in (int, str):
-        assert partials[0]["upstream_code"] == DiagnosticText(str(code), 128)
+        assert failures[0]["upstream_code"] == DiagnosticText(str(code), 128)
     else:
-        assert "upstream_code" not in partials[0]
+        assert "upstream_code" not in failures[0]
 
 
 @pytest.mark.parametrize("failing_branch", _BRANCHES)
@@ -792,20 +821,21 @@ async def test_zhihu_invalid_envelope_is_a_branch_failure(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
-        assert await adapter.search("query") == []
+        assert await run_web_plan(view, "query") == []
 
-    partials = [
+    failures = [
         vars(record)["gateway_fields"]
         for record in caplog.records
-        if getattr(record, "gateway_event", None) == "provider_partial_failure"
+        if getattr(record, "gateway_event", None) == "provider_failed"
     ]
-    assert len(partials) == 1
-    assert partials[0]["branch"] == failing_branch
+    assert len(failures) == 1
+    assert failures[0]["endpoint"] == failing_branch
     assert attempts == dict.fromkeys(_BRANCHES, 1)
 
 
@@ -843,12 +873,13 @@ async def test_zhihu_keeps_valid_siblings_and_counts_each_branch(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
-        hits = await adapter.search("query")
+        hits = await run_web_plan(view, "query")
 
     assert hits == [
         KeywordSearchHit("https://example.test/first", "First", "First summary"),
@@ -859,9 +890,10 @@ async def test_zhihu_keeps_valid_siblings_and_counts_each_branch(
         record
         for record in caplog.records
         if getattr(record, "gateway_event", None) == "provider_candidates_summary"
+        and vars(record)["gateway_fields"]["phase"] == "adapter"
     ]
     assert len(summaries) == 2
-    assert all(record.name == "agent_search_gateway.providers.web.zhihu" for record in summaries)
+    assert all(record.name == common.__name__ for record in summaries)
     by_branch = {
         vars(record)["gateway_fields"]["stage"]: vars(record)["gateway_fields"]
         for record in summaries
@@ -870,6 +902,13 @@ async def test_zhihu_keeps_valid_siblings_and_counts_each_branch(
         populated = branch == populated_branch
         assert by_branch[branch] == {
             "provider": "zhihu",
+            "interface": "web",
+            "instance": branch,
+            "endpoint": branch,
+            "ordinal": 0,
+            "position": _BRANCHES.index(branch),
+            "namespace": "native",
+            "credential_index": 0,
             "stage": branch,
             "phase": "adapter",
             "received": 12 if populated else 0,
@@ -886,9 +925,9 @@ async def test_zhihu_keeps_valid_siblings_and_counts_each_branch(
             "processed": 12 if populated else 0,
             "unprocessed": 0,
         }
+    assert len(event_fields(caplog.records, "provider_completed")) == 2
     assert not any(
-        getattr(record, "gateway_event", None)
-        in {"provider_partial_failure", "provider_completed", "provider_failed"}
+        getattr(record, "gateway_event", None) in {"provider_partial_failure", "provider_failed"}
         for record in caplog.records
     )
 
@@ -924,16 +963,17 @@ async def test_zhihu_response_diagnostics_classifies_only_known_envelope(
             lambda _: httpx.Response(200, text=body, headers={"Content-Type": "application/json"})
         )
     ) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
         if semantic_result == "success":
-            assert await adapter.search("query") == []
+            assert await run_web_plan(view, "query") == []
         else:
             with pytest.raises(ExecutionFailure):
-                await adapter.search("query")
+                await run_web_plan(view, "query")
 
     responses = [
         vars(record)["gateway_fields"]
@@ -952,6 +992,7 @@ async def test_zhihu_response_diagnostics_classifies_only_known_envelope(
         record
         for record in caplog.records
         if getattr(record, "gateway_event", None) == "provider_candidates_summary"
+        and vars(record)["gateway_fields"]["phase"] == "adapter"
     ]
     assert len(summaries) == (2 if semantic_result == "success" else 0)
 
@@ -961,7 +1002,7 @@ async def test_zhihu_success_logs_omit_query_items_and_unaudited_fields(
 ) -> None:
     credential = SecretValue("synthetic-zhihu-success-credential")
     logger, stream = structured_test_logger("test.zhihu.success", secrets=[credential])
-    monkeypatch.setattr(zhihu, "_LOGGER", logger)
+    monkeypatch.setattr(common, "_LOGGER", logger)
     query = "ZHIHU_QUERY_SENTINEL"
     body = "ZHIHU_ITEM_BODY_SENTINEL"
     payload = {
@@ -981,19 +1022,22 @@ async def test_zhihu_success_logs_omit_query_items_and_unaudited_fields(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
     ) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=credential,
             http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu", logger=logger
             ),
         )
-        hits = await adapter.search(query)
+        hits = await run_web_plan(view, query, logger=logger)
 
     assert hits == [KeywordSearchHit("https://example.test/success", snippet=body)] * 2
     rendered = stream.getvalue()
     assert rendered.count("event=provider_response_diagnostic") == 2
-    assert rendered.count("event=provider_candidates_summary") == 2
+    assert rendered.count("event=provider_candidates_summary") == 4
+    assert rendered.count("phase=adapter") == 2
+    assert rendered.count("phase=staging") == 2
     assert "received=2" in rendered and "accepted=1" in rendered and "rejected=1" in rendered
     assert "ZHIHU_" not in without_debug_body_previews(rendered)
     assert credential.reveal() not in rendered
@@ -1006,7 +1050,7 @@ async def test_zhihu_partial_logs_redact_and_bound_selected_vendor_text(
 ) -> None:
     credential = SecretValue("synthetic-zhihu-partial-credential")
     logger, stream = structured_test_logger("test.zhihu.partial", secrets=[credential])
-    monkeypatch.setattr(zhihu, "_LOGGER", logger)
+    monkeypatch.setattr(common, "_LOGGER", logger)
     payload = {
         "Code": 7,
         "Message": credential.reveal() + "界" * 513 + "MESSAGE_TAIL_SENTINEL",
@@ -1028,21 +1072,23 @@ async def test_zhihu_partial_logs_redact_and_bound_selected_vendor_text(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=credential,
             http_executor=HttpExecutor(
                 client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu", logger=logger
             ),
         )
-        assert await adapter.search("ZHIHU_REQUEST_QUERY_SENTINEL") == []
+        assert await run_web_plan(view, "ZHIHU_REQUEST_QUERY_SENTINEL", logger=logger) == []
 
     assert attempts == dict.fromkeys(_BRANCHES, 1)
     rendered = stream.getvalue()
-    assert rendered.count("event=provider_partial_failure") == 1
+    assert rendered.count("event=provider_failed") == 1
     assert rendered.count("event=provider_response_diagnostic") == 2
-    assert rendered.count("event=provider_candidates_summary") == 1
-    assert f"branch={failing_branch}" in rendered
+    assert rendered.count("event=provider_candidates_summary") == 2
+    assert rendered.count("phase=adapter") == 1
+    assert f"endpoint={failing_branch}" in rendered
     assert "upstream_code=7" in rendered
     assert "upstream_message=<redacted>" in rendered
     assert "upstream_message_truncated=true" in rendered
@@ -1052,8 +1098,8 @@ async def test_zhihu_partial_logs_redact_and_bound_selected_vendor_text(
     assert "ZHIHU_" not in without_debug_body_previews(rendered)
     assert "MESSAGE_TAIL_SENTINEL" not in without_debug_body_previews(rendered)
     assert "Traceback" not in rendered
-    assert "event=provider_completed" not in rendered
-    assert "event=provider_failed" not in rendered
+    assert rendered.count("event=provider_completed") == 1
+    assert "event=provider_partial_failure" not in rendered
 
 
 async def test_zhihu_double_failure_logs_keep_safe_diagnostics(
@@ -1061,7 +1107,7 @@ async def test_zhihu_double_failure_logs_keep_safe_diagnostics(
 ) -> None:
     credential = SecretValue("synthetic-zhihu-double-credential")
     logger, stream = structured_test_logger("test.zhihu.double", secrets=[credential])
-    monkeypatch.setattr(zhihu, "_LOGGER", logger)
+    monkeypatch.setattr(common, "_LOGGER", logger)
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/zhihu_search"):
@@ -1078,22 +1124,21 @@ async def test_zhihu_double_failure_logs_keep_safe_diagnostics(
         return httpx.Response(503, text="ZHIHU_DOUBLE_HTTP_BODY_SENTINEL")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=credential,
             http_executor=HttpExecutor(
                 client, RetryPolicy(1, 0, 0, 5), provider_name="zhihu", logger=logger
             ),
         )
         with pytest.raises(ExecutionFailure) as caught:
-            await adapter.search("ZHIHU_DOUBLE_REQUEST_QUERY_SENTINEL")
+            await run_web_plan(view, "ZHIHU_DOUBLE_REQUEST_QUERY_SENTINEL", logger=logger)
 
-    assert caught.value.message == "zhihu/search: both search branches failed"
-    assert caught.value.diagnostics == {
-        "upstream_code": DiagnosticText("11", 128),
-        "upstream_message": DiagnosticText("Synthetic site failure", 512),
-    }
-    assert isinstance(caught.value.__cause__, ExecutionFailure)
+    assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
+    assert caught.value.message == "All search providers failed"
+    assert caught.value.diagnostics == {}
+    assert caught.value.__cause__ is None
     rendered = stream.getvalue()
     assert rendered.count("event=provider_response_diagnostic") == 2
     assert "upstream_code=11" in rendered
@@ -1101,11 +1146,16 @@ async def test_zhihu_double_failure_logs_keep_safe_diagnostics(
     assert credential.reveal() not in rendered
     assert "ZHIHU_" not in without_debug_body_previews(rendered)
     assert "Traceback" not in rendered
+    failures = [line for line in rendered.splitlines() if "event=provider_failed" in line]
+    assert len(failures) == 2
+    (site,) = [line for line in failures if "endpoint=zhihu_search" in line]
+    assert "upstream_code=11" in site and 'upstream_message="Synthetic site failure"' in site
+    (web,) = [line for line in failures if "endpoint=global_search" in line]
+    assert "http_status=503" in web
     for event in (
         "provider_partial_failure",
         "provider_candidates_summary",
         "provider_completed",
-        "provider_failed",
     ):
         assert f"event={event}" not in rendered
 
@@ -1129,28 +1179,29 @@ async def test_zhihu_ordinary_failure_never_renders_arbitrary_exception_text(
         ]
     )
     logger, stream = structured_test_logger("test.zhihu.ordinary")
-    monkeypatch.setattr(zhihu, "_LOGGER", logger)
-    adapter = ZhihuAdapter(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    monkeypatch.setattr(common, "_LOGGER", logger)
+    view = web_view("zhihu", _BRANCHES, secret=SecretValue("x"), http_executor=executor)
     if both_fail:
         with pytest.raises(ExecutionFailure) as caught:
-            await adapter.search("ZHIHU_QUERY_SENTINEL")
-        assert caught.value.__cause__ is first
+            await run_web_plan(view, "ZHIHU_QUERY_SENTINEL", logger=logger)
+        assert caught.value.__cause__ is None
         assert caught.value.diagnostics == {}
-        assert caught.value.reason == "execution_failure"
+        assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
+        assert caught.value.reason is None
     else:
-        assert await adapter.search("ZHIHU_QUERY_SENTINEL") == []
+        assert await run_web_plan(view, "ZHIHU_QUERY_SENTINEL", logger=logger) == []
 
     assert len(executor.requests) == 2
     rendered = stream.getvalue()
-    assert rendered.count("event=provider_partial_failure") == (0 if both_fail else 1)
-    if not both_fail:
-        assert "branch=zhihu_search" in rendered
-        assert "error_type=UnsafeError" in rendered
-        assert "reason=execution_failure" in rendered
+    assert rendered.count("event=provider_failed") == (2 if both_fail else 1)
+    assert "endpoint=zhihu_search" in rendered
+    assert "error_type=UnsafeError" in rendered
+    assert "reason=execution_failure" in rendered
+    assert ("error_type=RuntimeError" in rendered) is both_fail
     assert "ZHIHU_" not in rendered
     assert "Traceback" not in rendered
-    assert "event=provider_completed" not in rendered
-    assert "event=provider_failed" not in rendered
+    assert rendered.count("event=provider_completed") == (0 if both_fail else 1)
+    assert "event=provider_partial_failure" not in rendered
 
 
 async def test_zhihu_diagnostic_callback_failure_does_not_change_success(
@@ -1164,25 +1215,131 @@ async def test_zhihu_diagnostic_callback_failure_does_not_change_success(
         calls.append(response)
         raise RuntimeError("synthetic diagnostic-only failure")
 
-    monkeypatch.setattr(zhihu, "_response_diagnostics", broken_diagnostics)
+    monkeypatch.setattr(common, "_response_diagnostics", broken_diagnostics)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json=_fixture(request.url.path.rsplit("/", 1)[-1]))
         )
     ) as client:
-        adapter = ZhihuAdapter(
-            name="zhihu",
+        view = web_view(
+            "zhihu",
+            _BRANCHES,
             secret=SecretValue("x"),
             http_executor=HttpExecutor(client, RetryPolicy(3, 0, 0, 5), provider_name="zhihu"),
         )
-        hits = await adapter.search("query")
+        hits = await run_web_plan(view, "query")
 
     assert [hit.title for hit in hits] == ["示例标题", "全网示例标题"]
     assert len(calls) == 2
     assert (
         sum(
             getattr(record, "gateway_event", None) == "provider_candidates_summary"
+            and vars(record)["gateway_fields"]["phase"] == "adapter"
             for record in caplog.records
         )
         == 2
     )
+
+
+def test_zhihu_exposes_two_search_endpoints_with_an_optional_base_url() -> None:
+    provider = builtin_definitions()["zhihu"]
+    assert provider.authentication == "required"
+    assert provider.allowed_config_keys == provider.credential_option_keys == {"api_url"}
+    assert not provider.required_config_keys
+    assert [
+        (name, endpoint.default_interface, tuple(endpoint.bindings))
+        for name, endpoint in provider.endpoints.items()
+    ] == [
+        (case.endpoint, case.default_interface, case.interfaces)
+        for case in ENDPOINT_CASES
+        if case.provider == "zhihu"
+    ]
+
+
+async def test_site_endpoint_sends_only_the_keyword_query() -> None:
+    binding = builtin_definitions()["zhihu"].endpoints["zhihu_search"].bindings["web"]
+    assert binding.policy and binding.bind_search
+    options = prepare_options(binding.policy, {"Count": 2}, {"Count": 5})
+    bound = binding.bind_search(SearchInputs("K", "Q"), options, binding.policy)
+    assert bound
+    executor = RecordingJsonExecutor([_fixture("zhihu_search")])
+    adapter = binding.factory(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    hits = await adapter.search(bound.query, effective_options=bound.options)
+    [request] = executor.requests
+    assert request.method == "GET"
+    assert request.url == "https://developer.zhihu.com/api/v1/content/zhihu_search?Query=K&Count=5"
+    assert request.private_options
+    assert [hit.title for hit in hits] == ["示例标题"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "terms", "question", "expected"),
+    [
+        ("global_search", "K", "Q", "Q"),
+        ("global_search", "K", None, "K"),
+        ("zhihu_search", None, "Q", "Q"),
+    ],
+)
+async def test_endpoint_selects_and_falls_back_to_available_input(
+    endpoint: str, terms: str | None, question: str | None, expected: str
+) -> None:
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    assert binding.policy and binding.bind_search
+    bound = binding.bind_search(SearchInputs(terms, question), None, binding.policy)
+    assert bound
+    data = _fixture(endpoint)["Data"]
+    assert isinstance(data, dict)
+    executor = RecordingJsonExecutor([{"Code": 0, "Data": {"Items": [None, {}, *data["Items"]]}}])
+    adapter = binding.factory(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    [hit] = await adapter.search(bound.query, effective_options=bound.options)
+    assert hit.title == ("示例标题" if endpoint == "zhihu_search" else "全网示例标题")
+    [request] = executor.requests
+    assert request.method == "GET"
+    assert request.url == f"https://developer.zhihu.com/api/v1/content/{endpoint}?Query={expected}"
+    assert request.stage == endpoint
+    assert not request.private_options
+
+
+@pytest.mark.parametrize("endpoint", _BRANCHES)
+def test_endpoint_rejects_wrappers_and_protected_query_parameters(endpoint: str) -> None:
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    assert binding.policy
+    policy = replace(binding.policy, endpoint_query_keys=frozenset({"tenant"}))
+    for fields in (
+        {"Query": "other"},
+        {"tenant": "other"},
+        {endpoint: {"Count": 5}},
+        {"zhihu_search": 2},
+        {"global_search": 3},
+        {"Count": [1, 2]},
+    ):
+        with pytest.raises(OptionError):
+            prepare_options(policy, {}, fields)
+        with pytest.raises(OptionError):
+            prepare_options(policy, fields, {})
+
+
+@pytest.mark.parametrize("endpoint", _BRANCHES)
+async def test_endpoint_failure_does_not_trigger_another_request(endpoint: str) -> None:
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    executor = RecordingJsonExecutor([{"Code": 1}])
+    adapter = binding.factory(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    assert isinstance(adapter, KeywordSearchProvider)
+    with pytest.raises(ExecutionFailure) as caught:
+        await adapter.search("K")
+    assert caught.value.message == f"zhihu/{endpoint}: provider reported failure"
+    assert [request.stage for request in executor.requests] == [endpoint]
+
+
+@pytest.mark.parametrize("endpoint", _BRANCHES)
+def test_endpoint_checks_encoded_length_before_dispatch(endpoint: str) -> None:
+    binding = builtin_definitions()["zhihu"].endpoints[endpoint].bindings["web"]
+    assert binding.policy
+    executor = RecordingJsonExecutor([])
+    adapter = binding.factory(name="zhihu", secret=SecretValue("x"), http_executor=executor)
+    assert hasattr(adapter, "validate_query")
+    with pytest.raises(EncodedQueryTooLarge):
+        adapter.validate_query("search", "中" * 8000, prepare_options(binding.policy, {}, {}))
+    assert executor.requests == []

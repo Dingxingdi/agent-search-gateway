@@ -57,6 +57,9 @@ def test_source_aware_upgrade_and_removal() -> None:
 def test_site_and_release_guides_link_to_tested_installation() -> None:
     site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
     assert "/main/config.example.toml" not in site
+    assert "/blob/v11.2.0/README.md" in site
+    assert "/blob/v11.2.0/config.example.toml" in site
+    assert site.index("The v11.2.0 CLI rejects this syntax") < site.index("&quot;deep&quot;")
     assert "agent-search-gateway#version-matched-configuration" in site
     assert "agent-search-gateway#installation" in site
     for path in ("README.md", "docs/site/index.html"):
@@ -73,8 +76,8 @@ def test_site_options_example_builds_a_canonical_request() -> None:
     import html
     import shlex
 
-    from agent_search_gateway.cli import _request_from_args, build_parser
-    from agent_search_gateway.models import SearchEntry, SearchRequest
+    from agent_search_gateway.cli.parser import build_parser, request_from_args
+    from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
 
     site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
     section = site.split('<section id="provider-options">', 1)[1].split("</section>", 1)[0]
@@ -92,14 +95,10 @@ def test_site_options_example_builds_a_canonical_request() -> None:
     assert example, "Missing search example"
     executable, *argv = shlex.split(html.unescape(example.group(1)))
     assert executable == "asg"
-    request = _request_from_args(build_parser().parse_args(argv))
+    request = request_from_args(build_parser().parse_args(argv))
     assert request == SearchRequest(
-        ("retrieval",),
-        providers={
-            "parallel": (
-                SearchEntry(extra_body={"objective": "Find benchmark reports"}, interface="web"),
-            )
-        },
+        question="Which studies evaluate retrieval?",
+        providers={"tavily": (SearchEntry(instance="deep", extra_body={"max_results": 5}),)},
     )
 
 
@@ -223,9 +222,14 @@ def mcp_request_examples() -> dict[str, dict[str, object]]:
 async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> None:
     import json
 
-    from agent_search_gateway.models import SearchEntry, SearchRequest, URLFetchRequest
-    from agent_search_gateway.paths import RuntimePaths
-    from tests.mcp._support import RecordingClient, gateway_client, successful_response
+    from agent_search_gateway.contracts.requests import (
+        FetchOverrides,
+        SearchEntry,
+        SearchRequest,
+        URLFetchRequest,
+    )
+    from agent_search_gateway.storage.paths import RuntimePaths
+    from tests.mcp._support import RecordingClient, instance_client, successful_response
 
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     section = _section(readme, "### Overriding one request")
@@ -233,7 +237,7 @@ async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> N
     assert len(examples) == 2
     paths = RuntimePaths.from_home(tmp_path)
     rpc = RecordingClient()
-    async with gateway_client(paths, rpc) as client:
+    async with instance_client(paths, rpc) as client:
         tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
         assert tools.keys() == {"search", "fetch", "status"}
         for name, example in zip(("search", "fetch"), examples, strict=True):
@@ -255,12 +259,14 @@ async def test_provider_option_examples_match_mcp_discovery(tmp_path: Path) -> N
                             "objective": "Find benchmark reports",
                             "advanced_settings": {"fetch_policy": {"timeout_seconds": 8}},
                         },
-                        interface="web",
+                        instance="search",
                     ),
                 )
             },
         ),
-        URLFetchRequest("https://example.org/", options={"firecrawl": {"parsers": ["pdf"]}}),
+        URLFetchRequest(
+            "https://example.org/", options={"firecrawl": FetchOverrides({"parsers": ["pdf"]})}
+        ),
     ]
 
 
@@ -269,8 +275,8 @@ def test_provider_options_are_documented_at_both_entry_points() -> None:
     policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
     assert "README.md#provider-options-migration" in policy
     assert "(../README.md#migrating-provider-request-options)" in policy
-    assert "providers.linkup.web.extra_body.depth" in policy
-    assert "providers.alphaxiv.academic.extra_body.difficulty" in policy
+    assert "Enabled Linkup `search` requires `extra_body.depth`" in policy
+    assert "alphaXiv `discover_papers` requires `extra_body.difficulty`" in policy
     assert "adapter defaults" not in policy.lower() and "adapter defaults" not in readme.lower()
     before, after = readme.split("### Provider options migration", 1)
     for document in (before + after.split("\n## ", 1)[1], policy):
@@ -287,10 +293,10 @@ def test_provider_options_are_documented_at_both_entry_points() -> None:
             assert f"`{removed}`" not in document
         for term in (
             "--options",
-            "web.extra_body",
-            "academic.extra_body",
-            "fetch.extra_body",
-            "resolve.extra_body",
+            "options.<provider>.extra_body",
+            "options.<provider>.instances.<name>.extra_body",
+            "processing",
+            "instance",
             "32",
             "1 MiB",
             "65,536",
@@ -399,7 +405,10 @@ def test_diagnostics_document_status_control_frame_scope(path: str) -> None:
         "startup probe",
         "writes no bytes",
         "shared two-second budget",
-        "Enabled providers: (none)",
+        "Enabled public instances: (none)",
+        'instance="search_publ"',
+        "configured model",
+        "remaining quota",
         "non-sensitive aliases",
         "multiple lines",
         "[info] provider list unavailable",

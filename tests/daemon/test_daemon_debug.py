@@ -11,27 +11,29 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import resolve_config
-from agent_search_gateway.credential_pool import CredentialPool
-from agent_search_gateway.daemon import ForegroundDaemon, _private_workflow
-from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
-from agent_search_gateway.models import (
-    ErrorResponse,
-    ProviderInventory,
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.inventory import PublicInventory
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
     SearchEntry,
     SearchRequest,
     StatusRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
+from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
+from agent_search_gateway.credentials.pool import CredentialPool
+from agent_search_gateway.credentials.rate_limit import RateGate
+from agent_search_gateway.daemon.protocol import encode_request, parse_response_frame, send_request
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import SecretValue, configure_debug_logging, log_event
-from agent_search_gateway.orchestrators.search_plan import SearchKey
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import encode_request, parse_response_frame, send_request
-from agent_search_gateway.provider_options import OptionsMap, PreparedOptions
-from agent_search_gateway.providers.defaults import build_default_registry
-from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.rate_limit import RateGate
-from agent_search_gateway.runtime import OptionPrivacy, Runtime
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.runtime.privacy import OptionPrivacy
+from agent_search_gateway.search.selection import SelectionIndex
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.test_academic_runtime_assembly import build_oa_runtime
 from tests.runtime.test_provider_options import _config
@@ -43,15 +45,13 @@ class _Search:
 
 
 class _Fetch:
-    async def url_fetch(
-        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
-    ) -> str:
-        return url
+    async def url_fetch(self, request: URLFetchRequest) -> str:
+        return request.url
 
 
 class _Runtime:
-    public_providers: ProviderInventory = ()
-    option_privacy = OptionPrivacy()
+    public_providers: PublicInventory = ()
+    option_privacy = OptionPrivacy(SelectionIndex.from_view({}), frozenset(), False)
 
     def __init__(self) -> None:
         self.search_orchestrator = _Search()
@@ -164,44 +164,26 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
         ),
     )
     registry = object()
-    expected_academic_registry = object()
-    expected_resolver_registry = object()
     runtime = _Runtime()
 
-    monkeypatch.setattr("agent_search_gateway.daemon.build_default_registry", lambda: registry)
-    monkeypatch.setattr(
-        "agent_search_gateway.daemon.build_default_academic_registry",
-        lambda: expected_academic_registry,
-    )
-    monkeypatch.setattr(
-        "agent_search_gateway.daemon.build_default_oa_resolver_registry",
-        lambda: expected_resolver_registry,
-    )
-    monkeypatch.setattr("agent_search_gateway.daemon.load_toml", lambda path: {})
+    monkeypatch.setattr("agent_search_gateway.daemon.server.builtin_definitions", lambda: registry)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.load_toml", lambda path: {})
 
     def fake_resolve(
         data: object,
         received_registry: object,
         environ: object,
-        *,
-        academic_registry: object,
-        oa_resolver_registry: object,
     ) -> object:
         assert received_registry is registry
-        assert academic_registry is expected_academic_registry
-        assert oa_resolver_registry is expected_resolver_registry
         return config
 
-    monkeypatch.setattr("agent_search_gateway.daemon.resolve_config", fake_resolve)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.resolve_config", fake_resolve)
 
     async def fake_build(
         config_value: object,
         runtime_paths: RuntimePaths,
-        *,
-        registry: object,
-        academic_registry: object,
-        oa_resolver_registry: object,
     ) -> _Runtime:
+        assert config_value is config and runtime_paths is paths
         log_event(
             logging.getLogger("agent_search_gateway.runtime"),
             logging.DEBUG,
@@ -239,12 +221,12 @@ async def _option_runtime(
     raw["providers"] = {
         **providers,
         "tavily": {
-            "web": {"enabled": True, "extra_body": configured},
-            "fetch": {"enabled": True},
+            "search": [{"enabled": True, "extra_body": configured}],
+            "extract": [{"enabled": True}],
             "credentials": [{"api_url": "https://web.test", "api_key_env": "WEB"}],
         },
     }
-    config = resolve_config(raw, build_default_registry(), {"WEB": "web", "LLM": "llm"})
+    config = resolve_config(raw, builtin_definitions(), {"WEB": "web", "LLM": "llm"})
 
     def respond(request: httpx.Request) -> httpx.Response:
         calls.append(request)
@@ -278,7 +260,9 @@ async def test_status_never_touches_business_state_or_logs_payloads(
         async with asyncio.timeout(3):
             await daemon.ready.wait()
             assert await send_request(paths.socket_file, StatusRequest()) == SuccessResponse(
-                '{"running":true,"providers":{"tavily":["web","fetch"]}}'
+                '{"running":true,"providers":{"tavily":{"type":"native","instances":{'
+                '"search":{"interface":"web","endpoint":"search"},'
+                '"extract":{"interface":"fetch","endpoint":"extract"}}}}}'
             )
             reader, writer = await asyncio.open_unix_connection(paths.socket_file)
             try:
@@ -317,26 +301,26 @@ async def test_socket_policy_failures_keep_error_precedence_and_release_ids(
         paths, runtime_factory=lambda: runtime, request_id_factory=lambda: "ba5eba11"
     )
     task = asyncio.create_task(daemon.start())
-    foreign: OptionsMap = {"PRIVATE_ALIAS": {}}
-    missing = {"PRIVATE_ALIAS": (SearchEntry(interface="web"),)}
+    foreign = {"PRIVATE_ALIAS": FetchOverrides()}
+    missing = {"PRIVATE_ALIAS": (SearchEntry(instance="web"),)}
     protected = SearchEntry(extra_body={"query": "PRIVATE_QUERY"})
     failures = (
         (SearchRequest(providers=missing), ErrorCode.EMPTY_QUERY),
         (SearchRequest(("q",), providers=missing), ErrorCode.BAD_REQUEST),
         (
-            SearchRequest(("q",), providers={"tavily": (SearchEntry(interface="web"),), **missing}),
+            SearchRequest(
+                ("q",), providers={"tavily": (SearchEntry(instance="search"),), **missing}
+            ),
             ErrorCode.BAD_REQUEST,
         ),
         (SearchRequest(("q",), providers={"tavily": (protected,)}), ErrorCode.BAD_REQUEST),
         (
-            SearchRequest(
-                ("q",), providers={"PRIVATE_ALIAS": (SearchEntry(interface="academic"),)}
-            ),
+            SearchRequest(("q",), providers={"PRIVATE_ALIAS": (SearchEntry(instance="academic"),)}),
             ErrorCode.BAD_REQUEST,
         ),
         (
             SearchRequest(
-                question="q", providers={"PRIVATE_ALIAS": (SearchEntry(interface="web"),)}
+                question="q", providers={"PRIVATE_ALIAS": (SearchEntry(instance="web"),)}
             ),
             ErrorCode.BAD_REQUEST,
         ),
@@ -391,7 +375,7 @@ async def test_debug_preflight_failure_keeps_private_options_out_of_tracebacks(
     native: dict[str, object] = {"PRIVATE_NAME": {"nested": ["PRIVATE_VALUE"]}}
     runtime = await _option_runtime(paths, native if configured else {}, calls)
     entry = SearchEntry(extra_body=None if configured else native)
-    provider = runtime.web_search_providers[0]
+    provider = runtime.bindings.search_view[InstanceKey("tavily", "search")].target
     assert isinstance(provider, PooledWebProvider)
     prepare = provider.prepare_options
 
@@ -433,21 +417,26 @@ async def test_debug_preflight_failure_keeps_private_options_out_of_tracebacks(
 
 
 @pytest.mark.parametrize("include_others", [False, True])
-def test_private_defaults_respect_declared_interface_and_claimed_names(
+def test_private_defaults_respect_selected_instance_and_claimed_names(
     include_others: bool,
 ) -> None:
-    defaults = OptionPrivacy(search=frozenset({SearchKey("valyu", "academic")}))
+    public = InstanceKey("valyu", "web")
+    papers = InstanceKey("valyu", "academic")
+    other = InstanceKey("other", "web")
+    index = SelectionIndex(
+        {"valyu": (public, papers), "other": (other,)}, frozenset({public, papers, other})
+    )
+    defaults = OptionPrivacy(index, frozenset({papers}), False)
 
     def private(name: str, *entries: SearchEntry) -> bool:
-        return _private_workflow(
-            SearchRequest(("q",), providers={name: entries}, include_others=include_others),
-            defaults,
+        return defaults.is_private(
+            SearchRequest(("q",), providers={name: entries}, include_others=include_others)
         )
 
-    web = SearchEntry(interface="web")
+    web = SearchEntry(instance="web")
     assert not private("valyu", web)
     assert private("valyu", web, SearchEntry())
-    assert private("valyu", SearchEntry(interface="academic"))
+    assert private("valyu", SearchEntry(instance="academic"))
     assert private("other", web) is include_others
 
 
@@ -470,7 +459,7 @@ async def test_failed_plan_hides_model_and_oa_defaults_before_binding(
     def fail_plan(*args: object) -> None:
         raise RuntimeError("PRIVATE_CONTENT") from ValueError("PRIVATE_CHAIN")
 
-    monkeypatch.setattr("agent_search_gateway.orchestrators.search.prepare_plan", fail_plan)
+    monkeypatch.setattr("agent_search_gateway.search.execution.prepare_plan", fail_plan)
     stderr = StringIO()
     session = configure_debug_logging(paths.debug_log_file, stderr=stderr)
     daemon = ForegroundDaemon(
@@ -479,9 +468,9 @@ async def test_failed_plan_hides_model_and_oa_defaults_before_binding(
     task = asyncio.create_task(daemon.start())
     requests = (
         SearchRequest(question="implicit"),
-        SearchRequest(("q",), providers={"openalex": (SearchEntry(interface="academic"),)}),
-        SearchRequest(question="agent", providers={"antigravity": (SearchEntry(interface="web"),)}),
-        SearchRequest(question="llm", providers={"secondary": (SearchEntry(interface="web"),)}),
+        SearchRequest(("q",), providers={"openalex": (SearchEntry(instance="works"),)}),
+        SearchRequest(question="agent", providers={"antigravity": (SearchEntry(instance="web"),)}),
+        SearchRequest(question="llm", providers={"secondary": (SearchEntry(instance="web"),)}),
         SearchRequest(question="all", providers={"missing": (SearchEntry(),)}, include_others=True),
         SearchRequest(question="late", providers={"missing": (SearchEntry(), SearchEntry("x"))}),
     )

@@ -7,13 +7,9 @@ from collections.abc import Mapping
 import httpx
 import pytest
 
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.provider_config import ProviderSet, resolve_providers
-from agent_search_gateway.providers.academic.defaults import (
-    build_default_academic_registry,
-    build_default_oa_resolver_registry,
-)
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.providers.native.registry import builtin_definitions
 
 _KEY = "Synthetic-Identity-Only"
 _URL = "https://first.example"
@@ -27,14 +23,14 @@ def _resolve(
     endpoint: str = "https://second.example",
     stage_only: bool = False,
     duplicate: bool = False,
-) -> ProviderSet:
+) -> ResolvedConfig:
     first = {"api_key_env": "KEY_A", "api_url": _URL, **(first_policy or {})}
     other = {"api_key_env": "KEY_B", "api_url": endpoint, **(second_policy or {})}
-    return resolve_providers(
+    return resolve_config(
         {
             "providers": {
                 "deepseek": {
-                    "web": {"enabled": True},
+                    "search": [{"enabled": True}],
                     "use_proxy": False,
                     "credentials": [first, other] if duplicate else [first],
                 },
@@ -43,16 +39,17 @@ def _resolve(
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "use_proxy": True,
-                    "web": {"enabled": not stage_only, "model": "custom-model"},
+                    "instances": [
+                        {"enabled": not stage_only, "model": "custom-model"},
+                        {"interface": "processing", "enabled": True, "model": "judge"},
+                    ],
                     "credentials": [other],
                 },
             },
-            "fetch_llm": {"providers": [{"provider": "deepseek_llm", "model": "judge"}]},
+            "fetch_llm": {"providers": [{"provider": "deepseek_llm", "instance": "processing"}]},
         },
-        build_default_registry(),
+        builtin_definitions(),
         {"KEY_A": _KEY, "KEY_B": second},
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
     )
 
 
@@ -68,7 +65,7 @@ def test_matching_secret_values_share_one_reference_across_names() -> None:
 def test_duplicate_members_and_stage_only_credentials_keep_separate_authentication() -> None:
     native, custom = _resolve(duplicate=True, stage_only=True).providers
     first, second = native.credentials
-    assert not custom.interfaces
+    assert [item.interface for item in custom.instances if item.enabled] == ["processing"]
     assert first.api_key is not second.api_key
     assert first.quota_ref is second.quota_ref is custom.credentials[0].quota_ref
 
@@ -161,8 +158,8 @@ def _assert_invalid_limit(field: str, invalid: object) -> None:
     assert exc.value.__context__ is None
 
 
-def _native(**providers: object) -> ProviderSet:
-    return resolve_providers(
+def _native(**providers: object) -> ResolvedConfig:
+    return resolve_config(
         {
             "providers": {
                 **providers,
@@ -171,19 +168,18 @@ def _native(**providers: object) -> ProviderSet:
                     "protocol": "openai",
                     "api_endpoint": "chat_completions",
                     "credentials": [{"api_key_env": "KEY", "api_url": _URL}],
+                    "instances": [{"interface": "processing", "enabled": True, "model": "judge"}],
                 },
             },
-            "fetch_llm": {"providers": [{"provider": "judge", "model": "judge"}]},
+            "fetch_llm": {"providers": [{"provider": "judge", "instance": "processing"}]},
         },
-        build_default_registry(),
+        builtin_definitions(),
         {"KEY": _KEY, "MAIL_A": "a@example.test", "MAIL_B": "b@example.test"},
-        academic_registry=build_default_academic_registry(),
-        oa_resolver_registry=build_default_oa_resolver_registry(),
     )
 
 
 def _web(*members: Mapping[str, object]) -> dict[str, object]:
-    return {"web": {"enabled": True}, "credentials": list(members)}
+    return {"search": [{"enabled": True}], "credentials": list(members)}
 
 
 @pytest.mark.parametrize(
@@ -240,7 +236,7 @@ def test_public_quota_ignores_contact_email_and_separates_keyed_members() -> Non
     youcom, crossref, judge = _native(
         youcom=_web(free, free, {"api_key_env": "KEY"}),
         crossref={
-            "academic": {"enabled": True},
+            "works": [{"enabled": True}],
             "credentials": [{"contact_email_env": "MAIL_A"}, {"contact_email_env": "MAIL_B"}],
         },
     ).providers
@@ -302,9 +298,9 @@ def test_anonymous_policy_conflicts(name: str, field: str, missing: bool) -> Non
         del other[field]
     else:
         other[field] = [_LONG] if field == "rate_limits" else 3
-    interface = "web" if name == "open_websearch" else "academic"
+    endpoint = "search" if name == "open_websearch" else "works"
     with pytest.raises(ConfigFailure) as exc:
-        _native(**{name: {interface: {"enabled": True}, "credentials": [_POLICY, other]}})
+        _native(**{name: {endpoint: [{"enabled": True}], "credentials": [_POLICY, other]}})
     assert exc.value.message == (
         f"providers.{name}.credentials[0] and providers.{name}.credentials[1] disagree on {field}"
     )
@@ -314,15 +310,101 @@ def test_agent_limits_belong_to_one_process_provider_outside_http_credentials() 
     agent, judge = _native(
         antigravity={
             **_POLICY,
-            "web": {"enabled": True},
-            "academic": {"enabled": True},
-            "fetch": {"enabled": True},
+            "instances": [
+                {"interface": interface, "enabled": True}
+                for interface in ("web", "academic", "fetch")
+            ],
         }
     ).providers
-    assert set(agent.interfaces) == {"web", "academic", "fetch"}
+    assert {item.interface for item in agent.instances if item.enabled} == {
+        "web",
+        "academic",
+        "fetch",
+    }
     assert not agent.credentials
     assert agent.agent is not None
     assert agent.agent.name == "antigravity"
     assert agent.agent.max_concurrency == 2
     assert agent.agent.rate_policy.min_interval_seconds == 1
     assert judge.credentials[0].max_concurrency is None
+
+
+def test_instance_quota_matches_actual_key_across_processing_and_optional_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_search_gateway.credentials.quota import QuotaIndex
+    from tests.support.instance_config import connect
+
+    cleared = []
+    clear = QuotaIndex.clear
+
+    def record_clear(index: QuotaIndex) -> None:
+        clear(index)
+        cleared.append(index)
+
+    monkeypatch.setattr(QuotaIndex, "clear", record_clear)
+    member = {"api_key_env": "B", "api_url": _URL, **_POLICY}
+    data = {
+        "providers": {
+            "semantic_scholar": {
+                "paper_search": [{"enabled": True}],
+                "credentials": [{}, {}, {"api_key_env": "A", **_POLICY}, {"api_key_env": "C"}],
+            },
+            "reviewer": {
+                "type": "llm",
+                "protocol": "openai",
+                "api_endpoint": "responses",
+                "instances": [{"interface": "processing", "enabled": True, "model": "review"}],
+                "credentials": [member],
+            },
+        }
+    }
+    env = {"A": _KEY, "B": _KEY, "C": "different"}
+    native, llm = connect(data, env)
+    first, second, keyed, other = native.credentials
+    assert first.quota_ref is second.quota_ref
+    assert first.quota_ref is not keyed.quota_ref
+    assert keyed.quota_ref is llm.credentials[0].quota_ref
+    assert keyed.quota_ref is not other.quota_ref
+    assert len(cleared) == 1
+    member["max_concurrency"] = 3
+    with pytest.raises(ConfigFailure) as failure:
+        connect(data, env)
+    assert failure.value.message == (
+        "providers.semantic_scholar.credentials[2] and "
+        "providers.reviewer.credentials[0] disagree on max_concurrency"
+    )
+    assert len(cleared) == 2 and cleared[0] is not cleared[1]
+
+
+def test_instance_anonymous_quota_uses_normalized_open_websearch_base_only() -> None:
+    from tests.support.instance_config import connect
+
+    members = [
+        {"api_url": endpoint}
+        for endpoint in (
+            "https://FIRST.example:443/path/?token=PRIVATE",
+            "https://first.example/path",
+            "https://first.example/other",
+        )
+    ]
+    web, academic = connect(
+        {
+            "providers": {
+                "open_websearch": {"search": [{"enabled": True}], "credentials": members},
+                "arxiv": {
+                    "query": [{"enabled": True}],
+                    "query_fields": ["ti", "abs"],
+                    "credentials": [{}, {"api_url": _URL}],
+                },
+            }
+        },
+        {},
+    )
+    first, second, third = web.credentials
+    assert first.quota_ref is second.quota_ref
+    assert first.quota_ref is not third.quota_ref
+    left, right = academic.credentials
+    assert left.options["query_fields"] == ("ti", "abs")
+    assert left.quota_ref is right.quota_ref
+    assert left.quota_ref is not first.quota_ref

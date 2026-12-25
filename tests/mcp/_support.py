@@ -22,10 +22,11 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from starlette.applications import Starlette
 
+from agent_search_gateway.contracts.requests import Request
+from agent_search_gateway.contracts.results import Response, SuccessResponse
 from agent_search_gateway.mcp.adapter import GatewayAdapter
 from agent_search_gateway.mcp.server import create_http_app, create_server
-from agent_search_gateway.models import Request, Response, SuccessResponse
-from agent_search_gateway.paths import RuntimePaths
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 class RecordingClient:
@@ -54,7 +55,7 @@ def successful_response(paths: RuntimePaths, tool_name: str, text: str) -> Succe
     return SuccessResponse(str(result))
 
 
-def gateway_client(paths: RuntimePaths, rpc: RecordingClient) -> Client:
+def instance_client(paths: RuntimePaths, rpc: RecordingClient) -> Client:
     """Connect an SDK client to the production server with an isolated socket boundary."""
     return Client(create_server(GatewayAdapter(paths, rpc)), cache=None)
 
@@ -215,7 +216,8 @@ async def http_session(url: str, mode: ClientMode = "auto") -> AsyncIterator[Cli
 
 @asynccontextmanager
 async def http_frontend(home: Path, mode: ClientMode = "auto") -> AsyncIterator[Client]:
-    server = create_server(GatewayAdapter(RuntimePaths.from_home(home)))
+    paths = RuntimePaths.from_home(home)
+    server = create_server(GatewayAdapter(paths))
     async with (
         running_http(create_http_app(server, "127.0.0.1")) as url,
         http_session(url, mode) as client,

@@ -6,20 +6,24 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.models import LLMInvocation, OAResolution
-from agent_search_gateway.provider_options import NativeOptions, OperationPolicy, PreparedOptions
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts.execution import (
     ChatMessage,
-    KeywordSearchHit,
+    LLMInvocation,
     NativeAdapters,
-    PaperSearchHit,
-    URLFetchCandidate,
     WebAdapter,
 )
-from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.rate_limit import RateGate
+from agent_search_gateway.contracts.instances import AdapterKey, InstanceKey
+from agent_search_gateway.contracts.options import NativeOptions, OperationPolicy, PreparedOptions
+from agent_search_gateway.contracts.results import (
+    KeywordSearchHit,
+    OAResolution,
+    PaperSearchHit,
+    URLFetchCandidate,
+)
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import RateGate
+from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.url_normalization import NormalizedURL
 
 
@@ -157,6 +161,7 @@ def pooled_web(
     capacity: CapacityGate | None = None,
     rate: RateGate | None = None,
     *,
+    adapter_key: AdapterKey,
     policies: Mapping[str, OperationPolicy] | None = None,
     extra_body: Mapping[str, NativeOptions] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
@@ -166,10 +171,12 @@ def pooled_web(
         CredentialPool(
             "web",
             adapter.name,
-            [CredentialMember(NativeAdapters(web=adapter), capacity, rate)],
+            [CredentialMember(NativeAdapters({adapter_key: adapter}), capacity, rate)],
             monotonic=monotonic,
             sleep=sleep,
         ),
+        key=InstanceKey(adapter.name, adapter_key[0]),
+        adapter_key=adapter_key,
         policies=policies,
         extra_body=extra_body,
     )

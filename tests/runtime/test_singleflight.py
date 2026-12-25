@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from agent_search_gateway.concurrency import PerKeyLockPool, SingleflightGroup
-from agent_search_gateway.request_ids import bind_request_id, current_request_id
+from agent_search_gateway.observability.request_ids import bind_request_id, current_request_id
 
 
 async def test_singleflight_shares_same_key_result_and_exception_but_allows_different_keys() -> (

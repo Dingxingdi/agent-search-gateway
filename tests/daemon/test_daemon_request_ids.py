@@ -1,20 +1,20 @@
 import asyncio
 from pathlib import Path
 
-from agent_search_gateway.daemon import ForegroundDaemon
-from agent_search_gateway.models import (
-    ProviderInventory,
+from agent_search_gateway.contracts.inventory import PublicInventory
+from agent_search_gateway.contracts.requests import (
     SearchRequest,
     ShutdownRequest,
     StatusRequest,
-    SuccessResponse,
     URLFetchRequest,
 )
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.protocol import send_request
-from agent_search_gateway.provider_options import OptionsMap
-from agent_search_gateway.request_ids import current_request_id
-from agent_search_gateway.runtime import OptionPrivacy
+from agent_search_gateway.contracts.results import SuccessResponse
+from agent_search_gateway.daemon.protocol import send_request
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.observability.request_ids import current_request_id
+from agent_search_gateway.runtime.privacy import OptionPrivacy
+from agent_search_gateway.search.selection import SelectionIndex
+from agent_search_gateway.storage.paths import RuntimePaths
 
 
 class _RecordingSearch:
@@ -30,16 +30,14 @@ class _RecordingFetch:
     def __init__(self) -> None:
         self.calls: list[str | None] = []
 
-    async def url_fetch(
-        self, url: str, focus: str | None = None, *, options: OptionsMap | None = None
-    ) -> str:
+    async def url_fetch(self, request: URLFetchRequest) -> str:
         self.calls.append(current_request_id())
-        return url
+        return request.url
 
 
 class _Runtime:
-    public_providers: ProviderInventory = ()
-    option_privacy = OptionPrivacy()
+    public_providers: PublicInventory = ()
+    option_privacy = OptionPrivacy(SelectionIndex.from_view({}), frozenset(), False)
 
     def __init__(self) -> None:
         self.search_orchestrator = _RecordingSearch()

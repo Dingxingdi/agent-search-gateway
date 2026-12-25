@@ -2,7 +2,9 @@ import asyncio
 import json
 import logging
 import xml.etree.ElementTree as ET
+from contextlib import aclosing
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
@@ -10,45 +12,46 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx
 import pytest
 
-from agent_search_gateway import provider_options
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import (
-    ResolvedRatePolicy,
-    resolve_config,
-)
-from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
-from agent_search_gateway.errors import ConfigFailure, ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
-from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.academic.defaults import build_default_academic_registry
-from agent_search_gateway.providers.academic.registry import (
-    AcademicProviderRegistration,
-    OAResolverRegistration,
-)
-from agent_search_gateway.providers.catalog import ProviderInterface
-from agent_search_gateway.providers.contracts import (
+from agent_search_gateway.contracts import options as provider_options
+from agent_search_gateway.contracts.execution import (
     AcademicSearchProvider,
-    KeywordSearchHit,
     KeywordSearchProvider,
     NativeAdapters,
-    ProviderCapabilities,
-    URLFetchCandidate,
     URLFetchProvider,
 )
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.contracts.inputs import SearchInputs
+from agent_search_gateway.contracts.instances import (
+    EndpointBinding,
+    EndpointDefinition,
+    InstanceKey,
+    NativeInterface,
+    ProviderDefinition,
+)
+from agent_search_gateway.contracts.requests import parse_search_request
+from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+from agent_search_gateway.credentials.retry import RetryPolicy
+from agent_search_gateway.errors import (
+    ConfigFailure,
+    ExecutionFailure,
+    InputFailure,
+    ProtocolFailure,
+)
+from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
-from agent_search_gateway.providers.pooled import PooledAcademicProvider, PooledWebProvider
-from agent_search_gateway.providers.registry import ProviderRegistry, WebProviderRegistration
-from agent_search_gateway.providers.search_inputs import SearchInputs
-from agent_search_gateway.providers.web import youcom
-from agent_search_gateway.providers.web.tavily import TavilyAdapter
-from agent_search_gateway.rate_limit import RateGate
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.native.tavily.search import TavilySearch
+from agent_search_gateway.providers.native.youcom import common as youcom
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.academic_diagnostics import event_fields
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.controlled import ManualClock
+from tests.support.endpoint_cases import CaseKey
 from tests.support.http import (
     RecordingJsonExecutor,
     provider_response,
@@ -56,33 +59,59 @@ from tests.support.http import (
 )
 from tests.support.logging import structured_test_logger
 from tests.support.native_config import resolve_with_postprocessor
-from tests.support.provider_option_cases import CASES, CaseKey, OperationCase
+from tests.support.provider_option_cases import CASES, OperationCase, operation_keys
 from tests.support.response_decoding import wire_decode_counts
 from tests.support.search_input_cases import FIXTURES as _FIXTURES
 from tests.support.search_input_cases import REFLECTION as _REFLECTION
 from tests.support.search_input_cases import YOU_FREE as _YOU_FREE
 from tests.support.search_input_cases import YOU_HITS as _YOU_HITS
-from tests.support.search_input_cases import academic_adapter as _academic_adapter
 from tests.support.search_input_cases import assert_request as _assert_request
 from tests.support.search_input_cases import assert_youcom_rpc as _assert_youcom_rpc
+from tests.support.search_input_cases import native_adapter
 from tests.support.search_input_cases import unique_fields as _unique_fields
-from tests.support.search_input_cases import web_adapter as _web_adapter
 from tests.support.search_input_cases import youcom_reply as _youcom_reply
+
+
+def _binding(key: CaseKey) -> EndpointBinding:
+    name, endpoint, interface = key
+    return builtin_definitions()[name].endpoints[endpoint].bindings[interface]
+
+
+def _policy(key: CaseKey) -> provider_options.OperationPolicy:
+    policy = _binding(key).policy
+    assert policy is not None
+    return policy
+
+
+def _case_key(name: str, interface: str) -> CaseKey:
+    [key] = operation_keys(name, interface)
+    return key
+
+
+def _web_key(name: str, operation: str) -> CaseKey:
+    return _case_key(name, "web" if operation == "search" else operation)
+
+
+def _interfaces(name: str) -> set[NativeInterface]:
+    return {
+        interface
+        for endpoint in builtin_definitions()[name].endpoints.values()
+        for interface in endpoint.bindings
+    }
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 def test_youcom_validate_declared_options_and_free_transport_controls(operation: str) -> None:
-    registry = build_default_registry()
-    registration = registry.require("youcom")
-    policy = registration.operation_policies[operation]
+    case_key = _web_key("youcom", operation)
+    endpoint = case_key[1]
+    policy = _policy(case_key)
     marker = {"future": {"name": "ordinary sibling", "id": 2}}
-    interface: ProviderInterface = "web" if operation == "search" else "fetch"
-    table: dict[str, object] = {interface: {"extra_body": marker}}
+    table: dict[str, object] = {endpoint: [{"extra_body": marker}]}
     raw = {"providers": {"youcom": table}}
-    [disabled, _] = resolve_with_postprocessor(raw, {}, registry=registry).providers
+    [disabled, _] = resolve_with_postprocessor(raw, {}).providers
     assert disabled.credentials == ()
     assert disabled.transport_kinds == ()
-    assert not disabled.active and not disabled.interfaces
+    assert not disabled.active and not disabled.instances[0].enabled
     for key in (
         "jsonrpc",
         "method",
@@ -99,24 +128,25 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         "X-API-Key",
     ):
         fields = {key: _REFLECTION}
-        table[interface] = {"extra_body": fields}
-        with pytest.raises(ConfigFailure, match=f"youcom.{interface}.extra_body") as config:
-            resolve_with_postprocessor(raw, {}, registry=registry)
+        table[endpoint] = [{"extra_body": fields}]
+        with pytest.raises(ConfigFailure, match=rf"youcom\.{endpoint}\[0\]\.extra_body") as config:
+            resolve_with_postprocessor(raw, {})
         with pytest.raises(provider_options.OptionError) as request:
             provider_options.prepare_options(policy, {}, fields)
         assert _REFLECTION not in str(config.value) + str(request.value)
 
     table.update(
-        web={"enabled": True},
-        fetch={"enabled": True},
+        search=[{"enabled": True}],
+        contents=[{"enabled": True}],
         credentials=[{"api_key_env": "PAID"}, {"api_url": _YOU_FREE}],
     )
-    table[interface] = {"enabled": True, "extra_body": marker}
+    table[endpoint] = [{"enabled": True, "extra_body": marker}]
     env = {"PAID": "PRIVATE_AUTH"}
     with patch.object(youcom, "_use_free_mcp", wraps=youcom._use_free_mcp) as classify:
-        [mixed, _] = resolve_with_postprocessor(raw, env, registry=registry).providers
+        [mixed, _] = resolve_with_postprocessor(raw, env).providers
     assert classify.call_count == 2
-    assert mixed.interfaces[interface].extra_body == marker
+    [selected] = [item for item in mixed.instances if item.endpoint == endpoint]
+    assert selected.defaults == marker
     assert mixed.transport_kinds == ("rest", "free_mcp")
     for key in (
         "Accept",
@@ -130,9 +160,9 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         "io.modelcontextprotocol/clientInfo",
         "io.modelcontextprotocol/protocolVersion",
     ):
-        table[interface] = {"enabled": True, "extra_body": {key: _REFLECTION}}
-        with pytest.raises(ConfigFailure, match=f"youcom.{interface}.extra_body") as config:
-            resolve_with_postprocessor(raw, env, registry=registry)
+        table[endpoint] = [{"enabled": True, "extra_body": {key: _REFLECTION}}]
+        with pytest.raises(ConfigFailure, match=rf"youcom\.{endpoint}\[0\]\.extra_body") as config:
+            resolve_with_postprocessor(raw, env)
         assert _REFLECTION not in str(config.value)
 
 
@@ -171,33 +201,27 @@ async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    registry = build_default_registry()
-    assert operation in registry.require("youcom").operation_policies
+    case_key = _web_key("youcom", operation)
+    assert _binding(case_key).policy is not None
     credentials = [{"api_key_env": "PAID"}, {"api_url": _YOU_FREE}]
     if free_first:
         credentials.reverse()
     raw = {
         "providers": {
             "youcom": {
-                "web": {"enabled": True, "extra_body": configured if operation == "search" else {}},
-                "fetch": {
-                    "enabled": True,
-                    "extra_body": configured if operation == "fetch" else {},
-                },
+                "search": [
+                    {"enabled": True, "extra_body": configured if operation == "search" else {}}
+                ],
+                "contents": [
+                    {"enabled": True, "extra_body": configured if operation == "fetch" else {}}
+                ],
                 "credential_strategy": "fill_first",
                 "credentials": credentials,
             },
-            "llm": {
-                "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
-                "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM"}],
-            },
         },
-        "fetch_llm": {"providers": [{"provider": "llm", "model": "test"}]},
         "retry": {"max_attempts": 2},
     }
-    resolved = resolve_config(raw, registry, {"PAID": "PRIVATE_AUTH", "LLM": "other"})
+    resolved = resolve_with_postprocessor(raw, {"PAID": "PRIVATE_AUTH"})
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -207,20 +231,22 @@ async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
         if not free_first:
             return httpx.Response(200, json={"error": {"message": _REFLECTION}})
         if operation == "search":
-            case = CASES["web", "youcom", operation]
+            case = CASES[case_key]
             return httpx.Response(200, content=case.response_bytes(_FIXTURES / "youcom"))
         return httpx.Response(200, json=[{"url": "https://example.test/page", "markdown": "ok"}])
 
     runtime = await Runtime.build(
         resolved,
         RuntimePaths.from_home(tmp_path),
-        registry=registry,
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        provider = runtime.web_search_providers[0]
+        web = runtime.bindings.directory[InstanceKey("youcom", "search")].target
+        reader = runtime.bindings.directory[InstanceKey("youcom", "contents")].target
+        assert isinstance(web, PooledWebProvider) and isinstance(reader, PooledWebProvider)
+        assert web is not reader and web._pool is reader._pool
+        provider = runtime.bindings.directory[InstanceKey("youcom", case_key[1])].target
         assert isinstance(provider, PooledWebProvider)
-        assert provider is runtime.web_fetch_providers[0]
         with pytest.raises(provider_options.OptionError):
             provider.prepare_options(operation, {"Mcp-Name": "other"})
         assert not event_fields(caplog.records, "credential_selected")
@@ -229,7 +255,7 @@ async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
         target = normalize_url("https://example.test/page")
         if operation == "search":
             hits = await provider.search("graph", effective_options=prepared)
-            assert hits == (CASES["web", "youcom", operation].result if free_first else _YOU_HITS)
+            assert hits == (CASES[case_key].result if free_first else _YOU_HITS)
             tool = "you-search"
             arguments = {"query": "graph", **fields}
             expected = arguments
@@ -271,11 +297,10 @@ async def test_youcom_private_tool_arguments_and_plain_followup(
         requests.append(request)
         return _youcom_reply(request, operation, wire, error=len(requests) == 4)
 
-    registry = build_default_registry()
-    registration = registry.require("youcom")
-    assert operation in registration.operation_policies
-    policy = registration.operation_policies[operation]
-    case = CASES["web", "youcom", operation]
+    case_key = _web_key("youcom", operation)
+    registration = _binding(case_key)
+    policy = _policy(case_key)
+    case = CASES[case_key]
     expected: list[KeywordSearchHit] | URLFetchCandidate
     baseline: dict[str, object]
     if operation == "search":
@@ -330,8 +355,9 @@ async def test_brightdata_options_cannot_enter_embedded_google_url(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    registration = build_default_registry().require("brightdata")
-    assert "search" in registration.operation_policies
+    case_key: CaseKey = ("brightdata", "request", "web")
+    registration = _binding(case_key)
+    assert registration.policy is not None
     requests: list[httpx.Request] = []
     clock = ManualClock()
     times: list[float] = []
@@ -369,10 +395,14 @@ async def test_brightdata_options_cannot_enter_embedded_google_url(
                 http_executor=executor,
             )
             assert isinstance(adapter, KeywordSearchProvider)
-            members.append(CredentialMember(NativeAdapters(web=adapter), CapacityGate(1), rate))
+            members.append(
+                CredentialMember(NativeAdapters({case_key[1:]: adapter}), CapacityGate(1), rate)
+            )
         gateway = PooledWebProvider(
             CredentialPool("web", "brightdata", members),
-            policies=registration.operation_policies,
+            key=InstanceKey(case_key[0], case_key[1]),
+            adapter_key=case_key[1:],
+            policies={"search": _policy(case_key)},
             extra_body={"search": {"country": "us"}},
         )
         for key in ("zone", "search_zone", "searchZone", "url", "format", "brd_json", "q"):
@@ -406,9 +436,10 @@ async def test_brightdata_options_cannot_enter_embedded_google_url(
 
 
 async def test_brave_query_values_survive_one_encoding() -> None:
-    registration = build_default_registry().require("brave")
-    assert set(registration.operation_policies) == {"search"}
-    policy = registration.operation_policies["search"]
+    assert _interfaces("brave") == {"web"}
+    case_key = _web_key("brave", "search")
+    registration = _binding(case_key)
+    policy = _policy(case_key)
     transport, requests = recording_response_transport(200, b'{"web":{"results":[]}}')
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="brave")
@@ -437,9 +468,10 @@ async def test_brave_query_values_survive_one_encoding() -> None:
 
 
 async def test_semantic_scholar_limit_is_encoded_once() -> None:
-    registration = build_default_academic_registry().require("semantic_scholar")
-    assert set(registration.operation_policies) == {"search"}
-    policy = registration.operation_policies["search"]
+    assert _interfaces("semantic_scholar") == {"academic"}
+    case_key = _case_key("semantic_scholar", "academic")
+    registration = _binding(case_key)
+    policy = _policy(case_key)
     configured = {"limit": 20}
     override = {"limit": 5, "year": "2020-2024"}
     transport, requests = recording_response_transport(200, b'{"data":[]}')
@@ -502,12 +534,12 @@ _ACADEMIC_PROVIDERS = (*_ACADEMIC_QUERY_PROVIDERS, "valyu")
 )
 @pytest.mark.parametrize("value", [None, [], ["one"], {"filter": 1}])
 def test_query_requires_one_scalar(provider: str, operation: str, value: object) -> None:
-    registration: AcademicProviderRegistration | WebProviderRegistration
-    if provider in _ACADEMIC_QUERY_PROVIDERS:
-        registration = build_default_academic_registry().require(provider)
-    else:
-        registration = build_default_registry().require(provider)
-    policy = registration.operation_policies[operation]
+    case_key = (
+        _case_key(provider, "academic")
+        if provider in _ACADEMIC_QUERY_PROVIDERS
+        else _web_key(provider, operation)
+    )
+    policy = _policy(case_key)
     fields = {"future": value}
     with pytest.raises(provider_options.OptionError, match="scalar"):
         provider_options.prepare_options(policy, fields, {"future": "repair"})
@@ -527,7 +559,7 @@ def test_query_requires_one_scalar(provider: str, operation: str, value: object)
     ],
 )
 def test_academic_reserved_parameters(provider: str, reserved: tuple[str, ...]) -> None:
-    policy = build_default_academic_registry().require(provider).operation_policies["search"]
+    policy = _policy(_case_key(provider, "academic"))
     controls = (
         "format",
         "output",
@@ -557,23 +589,25 @@ async def test_private_academic_parser_failure(provider: str, pooled: bool) -> N
     executor = RecordingJsonExecutor(
         [ET.ParseError(marker) if provider == "dblp" else {"error": marker}]
     )
-    registration = build_default_academic_registry().require(provider)
-    assert "search" in registration.operation_policies
-    adapter = _academic_adapter(registration, executor, CASES["academic", provider, "search"])
+    case_key = _case_key(provider, "academic")
+    adapter = native_adapter(case_key, _binding(case_key), executor, CASES[case_key])
+    assert isinstance(adapter, AcademicSearchProvider)
     with pytest.raises(ProtocolFailure) as caught:
         if pooled:
             source = PooledAcademicProvider(
                 CredentialPool(
                     "academic",
                     provider,
-                    [CredentialMember(NativeAdapters(academic=adapter), CapacityGate(1))],
+                    [CredentialMember(NativeAdapters({case_key[1:]: adapter}), CapacityGate(1))],
                 ),
-                policies=registration.operation_policies,
+                key=InstanceKey(case_key[0], case_key[1]),
+                adapter_key=case_key[1:],
+                policies={"search": _policy(case_key)},
                 extra_body={"search": fields},
             )
             await source.search("query")
         else:
-            policy = registration.operation_policies["search"]
+            policy = _policy(case_key)
             options = provider_options.prepare_options(policy, {}, fields)
             await adapter.search("query", effective_options=options)
     [request] = executor.requests
@@ -593,13 +627,14 @@ async def test_academic_options_share_one_decode(
     provider: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    registration = build_default_academic_registry().require(provider)
-    case = CASES["academic", provider, "search"]
+    case_key = _case_key(provider, "academic")
+    case = CASES[case_key]
     directory = _FIXTURES if provider == "valyu" else _FIXTURES / "academic"
     response = httpx.Response(200, content=case.response_bytes(directory / provider))
-    options, _ = _prepare_probe(case, registration.operation_policies["search"], "override")
+    options, _ = _prepare_probe(case, _policy(case_key), "override")
     async with provider_response(provider, response) as executor:
-        adapter = _academic_adapter(registration, executor, case)
+        adapter = native_adapter(case_key, _binding(case_key), executor, case)
+        assert isinstance(adapter, AcademicSearchProvider)
         with wire_decode_counts(response) as counts:
             assert await adapter.search(case.target, effective_options=options) == case.result
     assert counts == [1]
@@ -609,44 +644,43 @@ async def test_academic_options_share_one_decode(
 
 
 @pytest.mark.parametrize(
-    ("provider", "operation"),
+    "case_key",
     [
-        ("serpapi", "search"),
-        ("brave", "search"),
-        ("tinyfish", "search"),
-        ("zhihu", "search"),
-        ("keenable", "fetch"),
-        *_PROXY_QUERY_OPERATIONS,
-        *((name, "search") for name in _ACADEMIC_QUERY_PROVIDERS),
+        ("serpapi", "search", "web"),
+        ("brave", "web_search", "web"),
+        ("tinyfish", "search", "web"),
+        ("zhihu", "zhihu_search", "web"),
+        ("zhihu", "global_search", "web"),
+        ("keenable", "fetch", "fetch"),
+        *(_web_key(name, operation) for name, operation in _PROXY_QUERY_OPERATIONS),
+        *(_case_key(name, "academic") for name in _ACADEMIC_QUERY_PROVIDERS),
     ],
+    ids=lambda key: "-".join(key),
 )
-def test_private_query_size_includes_encoded_target(provider: str, operation: str) -> None:
+def test_private_query_size_includes_encoded_target(case_key: CaseKey) -> None:
     http = RecordingJsonExecutor([])
+    provider, _, interface = case_key
+    operation = "fetch" if interface == "fetch" else "search"
     gateway: PooledWebProvider | PooledAcademicProvider
-    if provider in _ACADEMIC_QUERY_PROVIDERS:
-        academic = build_default_academic_registry().require(provider)
-        paper = _academic_adapter(academic, http, CASES["academic", provider, operation])
-        gateway = PooledAcademicProvider(
-            CredentialPool(
-                "academic", provider, [CredentialMember(NativeAdapters(academic=paper))]
-            ),
-            policies=academic.operation_policies,
-        )
-    else:
-        web = build_default_registry().require(provider)
-        adapter = _web_adapter(web, http, CASES["web", provider, operation])
-        assert isinstance(adapter, KeywordSearchProvider | URLFetchProvider)
-        gateway = PooledWebProvider(
-            CredentialPool("web", provider, [CredentialMember(NativeAdapters(web=adapter))]),
-            policies=web.operation_policies,
-        )
-    # This scalar fits on its own. Encoding the target adds at least 240 bytes.
+    adapter = native_adapter(case_key, _binding(case_key), http, CASES[case_key])
+    pool = CredentialPool(
+        "web" if case_key[2] != "academic" else "academic",
+        provider,
+        [CredentialMember(NativeAdapters({case_key[1:]: adapter}))],
+    )
+    factory = PooledAcademicProvider if case_key[2] == "academic" else PooledWebProvider
+    gateway = factory(
+        pool,
+        key=InstanceKey(provider, case_key[1]),
+        adapter_key=case_key[1:],
+        policies={operation: _policy(case_key)},
+    )
     fields: dict[str, object] = {"foo": "x" * 65_400}
-    if provider == "zhihu":
-        fields = {"global_search": fields}
     target = ("https://example.test/" if operation == "fetch" else "") + "é" * 40
     assert gateway.prepare_options(operation, fields).private
-    assert not gateway.prepare_options(operation, {}, target="x" * 65_537).private
+    assert not gateway.prepare_options(operation, {}, target=target).private
+    with pytest.raises(provider_options.OptionError, match="too large"):
+        gateway.prepare_options(operation, {}, target="x" * 65_537)
     with pytest.raises(provider_options.OptionError, match="too large"):
         gateway.prepare_options(operation, fields, target=target)
     assert not http.requests
@@ -657,16 +691,14 @@ async def test_deepseek_native_fields_preserve_metadata_and_private_previews(
     operation: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    registration = build_default_registry().require("deepseek")
-    assert operation in registration.operation_policies
+    case_key = _web_key("deepseek", operation)
+    assert _binding(case_key).policy is not None
     marker = f"private-{operation}-value"
-    case = CASES["web", "deepseek", operation]
-    options, expected = _prepare_probe(
-        case, registration.operation_policies[operation], "synthetic"
-    )
+    case = CASES[case_key]
+    options, expected = _prepare_probe(case, _policy(case_key), "synthetic")
     response = httpx.Response(200, content=case.response_bytes(_FIXTURES / "deepseek"))
     async with provider_response("deepseek", response) as executor:
-        adapter = _web_adapter(registration, executor, case)
+        adapter = native_adapter(case_key, _binding(case_key), executor, case)
         target = case.target if operation == "search" else normalize_url(case.target)
         with wire_decode_counts(response) as counts:
             invoke = getattr(adapter, operation)
@@ -699,10 +731,10 @@ async def test_private_json_payload_decodes_once(
     provider: str, operation: str, malformed: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    registration = build_default_registry().require(provider)
-    assert operation in registration.operation_policies
-    case = CASES["web", provider, operation]
-    options, _ = _prepare_probe(case, registration.operation_policies[operation], "override")
+    case_key = _web_key(provider, operation)
+    assert _binding(case_key).policy is not None
+    case = CASES[case_key]
+    options, _ = _prepare_probe(case, _policy(case_key), "override")
     if malformed:
         response = httpx.Response(200, content=b'{"results":')
     elif operation == "search":
@@ -729,7 +761,7 @@ async def test_private_json_payload_decodes_once(
     else:
         response = httpx.Response(200, json={"url": case.target})
     async with provider_response(provider, response) as executor:
-        adapter = _web_adapter(registration, executor, case)
+        adapter = native_adapter(case_key, _binding(case_key), executor, case)
         invoke = getattr(adapter, operation)
         target = case.target if operation == "search" else normalize_url(case.target)
         with wire_decode_counts(response) as counts:
@@ -756,8 +788,8 @@ async def test_decodo_private_native_fetch_error_retains_classification(
     pooled: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    registration = build_default_registry().require("decodo")
-    case = CASES["web", "decodo", "fetch"]
+    case_key: CaseKey = ("decodo", "scrape", "fetch")
+    case = CASES["decodo", "scrape", "fetch"]
     target = normalize_url(case.target)
     fields: dict[str, object] = {"future": _REFLECTION}
     response = httpx.Response(
@@ -765,7 +797,7 @@ async def test_decodo_private_native_fetch_error_retains_classification(
         json={"results": [{"task_id": _REFLECTION, "status_code": 403, "content": _REFLECTION}]},
     )
     async with provider_response("decodo", response) as executor:
-        adapter = _web_adapter(registration, executor, case)
+        adapter = native_adapter(case_key, _binding(case_key), executor, case)
         assert isinstance(adapter, URLFetchProvider)
         with wire_decode_counts(response) as counts, pytest.raises(ExecutionFailure) as caught:
             if pooled:
@@ -773,14 +805,20 @@ async def test_decodo_private_native_fetch_error_retains_classification(
                     CredentialPool(
                         "web",
                         "decodo",
-                        [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                        [
+                            CredentialMember(
+                                NativeAdapters({case_key[1:]: adapter}), CapacityGate(1)
+                            )
+                        ],
                     ),
-                    policies=registration.operation_policies,
+                    key=InstanceKey(case_key[0], case_key[1]),
+                    adapter_key=case_key[1:],
+                    policies={"fetch": _policy(case_key)},
                     extra_body={"fetch": fields},
                 )
                 await gateway.fetch(target)
             else:
-                policy = registration.operation_policies["fetch"]
+                policy = _policy(case_key)
                 options = provider_options.prepare_options(policy, {}, fields)
                 await adapter.fetch(target, effective_options=options)
     assert counts == [0]
@@ -796,9 +834,9 @@ async def test_private_jina_fetch_retains_json_looking_text(
     pooled: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    registration = build_default_registry().require("jina")
-    assert set(registration.operation_policies) == {"fetch"}
-    case = CASES["web", "jina", "fetch"]
+    case_key: CaseKey = ("jina", "reader", "fetch")
+    assert _interfaces("jina") == {"fetch"}
+    case = CASES["jina", "reader", "fetch"]
     response = httpx.Response(
         200,
         content=case.response_bytes(_FIXTURES / "jina"),
@@ -806,7 +844,7 @@ async def test_private_jina_fetch_retains_json_looking_text(
     )
     target = normalize_url(case.target)
     async with provider_response("jina", response) as executor:
-        adapter = _web_adapter(registration, executor, case)
+        adapter = native_adapter(case_key, _binding(case_key), executor, case)
         assert isinstance(adapter, URLFetchProvider)
         with wire_decode_counts(response) as counts:
             if pooled:
@@ -814,16 +852,20 @@ async def test_private_jina_fetch_retains_json_looking_text(
                     CredentialPool(
                         "web",
                         "jina",
-                        [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                        [
+                            CredentialMember(
+                                NativeAdapters({case_key[1:]: adapter}), CapacityGate(1)
+                            )
+                        ],
                     ),
-                    policies=registration.operation_policies,
+                    key=InstanceKey(case_key[0], case_key[1]),
+                    adapter_key=case_key[1:],
+                    policies={"fetch": _policy(case_key)},
                     extra_body={"fetch": case.configured.fields},
                 )
                 result = await gateway.fetch(target)
             else:
-                options, _ = _prepare_probe(
-                    case, registration.operation_policies["fetch"], "configured"
-                )
+                options, _ = _prepare_probe(case, _policy(case_key), "configured")
                 result = await adapter.fetch(target, effective_options=options)
     assert result == case.result
     assert counts == [0]
@@ -894,11 +936,11 @@ _WEB_PARSER_ERRORS: dict[tuple[str, str], object] = {
 @pytest.mark.parametrize(("provider", "operation"), _WEB_PARSER_ERRORS)
 @pytest.mark.parametrize("pooled", [False, True])
 async def test_private_web_parser_failure(provider: str, operation: str, pooled: bool) -> None:
-    registration = build_default_registry().require(provider)
-    assert operation in registration.operation_policies
+    case_key = _web_key(provider, operation)
+    assert _binding(case_key).policy is not None
     http = RecordingJsonExecutor([_WEB_PARSER_ERRORS[provider, operation]])
-    case = CASES["web", provider, operation]
-    adapter = _web_adapter(registration, http, case)
+    case = CASES[case_key]
+    adapter = native_adapter(case_key, _binding(case_key), http, case)
     assert isinstance(adapter, KeywordSearchProvider | URLFetchProvider)
     target = normalize_url(case.target) if operation == "fetch" else case.target
     fields: dict[str, object] = {"future": _REFLECTION}
@@ -908,14 +950,16 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
                 CredentialPool(
                     "web",
                     provider,
-                    [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
+                    [CredentialMember(NativeAdapters({case_key[1:]: adapter}), CapacityGate(1))],
                 ),
-                policies=registration.operation_policies,
+                key=InstanceKey(case_key[0], case_key[1]),
+                adapter_key=case_key[1:],
+                policies={operation: _policy(case_key)},
                 extra_body={operation: {**case.required_defaults, **fields}},
             )
             await getattr(gateway, operation)(target)
         else:
-            policy = registration.operation_policies[operation]
+            policy = _policy(case_key)
             options = provider_options.prepare_options(policy, case.required_defaults, fields)
             await getattr(adapter, operation)(target, effective_options=options)
     [request] = http.requests
@@ -969,12 +1013,11 @@ async def test_private_web_parser_failure(provider: str, operation: str, pooled:
     ],
 )
 def test_web_protected_inputs(provider: str, operation: str, keys: tuple[str, ...]) -> None:
-    registration = build_default_registry().require(provider)
     if provider in {"anysearch", "yuanbao", "langsearch", "brave", "serpapi"}:
-        assert set(registration.operation_policies) == {"search"}
-    policy = registration.operation_policies[operation]
+        assert _interfaces(provider) == {"web"}
     if provider == "jina":
-        assert set(registration.operation_policies) == {"fetch"}
+        assert _interfaces(provider) == {"fetch"}
+    policy = _policy(_web_key(provider, operation))
     if provider in {"apify", "tinyfish"}:
         for endpoint in ("search_api_url", "fetch_api_url", "searchApiUrl", "fetchApiUrl"):
             with pytest.raises(provider_options.OptionError):
@@ -987,19 +1030,20 @@ def test_web_protected_inputs(provider: str, operation: str, keys: tuple[str, ..
 
 
 def test_scrapingant_options_cannot_enable_search() -> None:
-    registry = build_default_registry()
-    registration = registry.require("scrapingant")
-    assert set(registration.operation_policies) == {"fetch"}
-    assert registration not in registry.for_stage("search")
-    data = {"providers": {"scrapingant": {"web": {"extra_body": {"country": "us"}}}}}
-    with pytest.raises(ConfigFailure, match="scrapingant.web"):
-        resolve_with_postprocessor(data, {}, registry=registry)
+    assert _interfaces("scrapingant") == {"fetch"}
+    data = {
+        "providers": {
+            "scrapingant": {"markdown": [{"interface": "web", "extra_body": {"country": "us"}}]}
+        }
+    }
+    with pytest.raises(ConfigFailure, match=r"scrapingant\.markdown\[0\]\.interface"):
+        resolve_with_postprocessor(data, {})
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 @pytest.mark.parametrize("mode", [None, "", "manual", "AUTO", "auto ", {}, [], True, False, 1])
 def test_zenrows_mode_requires_exact_auto(operation: str, mode: object) -> None:
-    policy = build_default_registry().require("zenrows").operation_policies[operation]
+    policy = _policy(_web_key("zenrows", operation))
     invalid = {"mode": mode}
     for config, request in ((invalid, {}), ({}, invalid), (invalid, {"mode": "auto"})):
         with pytest.raises(provider_options.OptionError):
@@ -1012,8 +1056,7 @@ def test_zenrows_mode_requires_exact_auto(operation: str, mode: object) -> None:
 def test_zenrows_manual_controls_conflict_by_presence(
     operation: str, flag: str, value: bool
 ) -> None:
-    registry = build_default_registry()
-    policy = registry.require("zenrows").operation_policies[operation]
+    policy = _policy(_web_key("zenrows", operation))
     auto: provider_options.NativeOptions = {"mode": "auto"}
     manual: provider_options.NativeOptions = {flag: value}
     both = {**auto, **manual}
@@ -1022,23 +1065,36 @@ def test_zenrows_manual_controls_conflict_by_presence(
             provider_options.prepare_options(policy, config, request)
 
     interface = "web" if operation == "search" else "fetch"
-    interfaces: dict[str, dict[str, object]] = {
-        "web": {"enabled": True, "extra_body": auto if interface == "web" else manual},
-        "fetch": {"enabled": True, "extra_body": auto if interface == "fetch" else manual},
+    rows: list[dict[str, object]] = [
+        {
+            "name": "web",
+            "interface": "web",
+            "enabled": True,
+            "extra_body": auto if interface == "web" else manual,
+        },
+        {
+            "name": "fetch",
+            "interface": "fetch",
+            "enabled": True,
+            "extra_body": auto if interface == "fetch" else manual,
+        },
+    ]
+    table = {
+        "scrape": rows,
+        "credentials": [{"api_key_env": "ZEN", "api_url": "https://zen.test"}],
     }
-    table = {**interfaces, "credentials": [{"api_key_env": "ZEN", "api_url": "https://zen.test"}]}
     raw = {"providers": {"zenrows": table}}
-    provider, _ = resolve_with_postprocessor(raw, {"ZEN": "test"}, registry=registry).providers
-    assert provider.interfaces["web"].extra_body == interfaces["web"]["extra_body"]
-    assert provider.interfaces["fetch"].extra_body == interfaces["fetch"]["extra_body"]
-    interfaces[interface]["extra_body"] = both
-    with pytest.raises(ConfigFailure, match=f"zenrows.{interface}.extra_body"):
-        resolve_with_postprocessor(raw, {"ZEN": "test"}, registry=registry)
+    provider, _ = resolve_with_postprocessor(raw, {"ZEN": "test"}).providers
+    assert [item.defaults for item in provider.instances] == [row["extra_body"] for row in rows]
+    index = 0 if interface == "web" else 1
+    rows[index]["extra_body"] = both
+    with pytest.raises(ConfigFailure, match=rf"zenrows\.scrape\[{index}\]\.extra_body"):
+        resolve_with_postprocessor(raw, {"ZEN": "test"})
 
 
 @pytest.mark.parametrize(("provider", "operation"), _PROXY_OPERATIONS)
 def test_proxy_options_bind_target_and_parser(provider: str, operation: str) -> None:
-    policy = build_default_registry().require(provider).operation_policies[operation]
+    policy = _policy(_web_key(provider, operation))
     reserved = {
         "brightdata": (
             "zone",
@@ -1100,11 +1156,9 @@ async def test_private_proxy_failure_hides_echoes(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    registration = build_default_registry().require(provider)
-    case = CASES["web", provider, operation]
-    options = provider_options.prepare_options(
-        registration.operation_policies[operation], {}, {"future": _REFLECTION}
-    )
+    case_key = _web_key(provider, operation)
+    case = CASES[case_key]
+    options = provider_options.prepare_options(_policy(case_key), {}, {"future": _REFLECTION})
     logger, stream = structured_test_logger("tests.private.proxy")
     monkeypatch.setattr(logger, "propagate", True)
     logger.setLevel(level)
@@ -1113,7 +1167,7 @@ async def test_private_proxy_failure_hides_echoes(
         executor = HttpExecutor(
             client, RetryPolicy(1, 0, 0, 5), provider_name=provider, logger=logger
         )
-        adapter = _web_adapter(registration, executor, case)
+        adapter = native_adapter(case_key, _binding(case_key), executor, case)
         target = normalize_url(case.target) if operation == "fetch" else case.target
         with pytest.raises(ExecutionFailure) as caught:
             await getattr(adapter, operation)(target, effective_options=options)
@@ -1146,19 +1200,21 @@ _REFLECTED_URL = f"https://example.com:{_REFLECTION}/"
 async def test_private_fetch_has_no_reflected_url_cause(
     provider: str, payload: object, pooled: bool
 ) -> None:
-    registration = build_default_registry().require(provider)
-    options = provider_options.prepare_options(
-        registration.operation_policies["fetch"], {}, {"future": _REFLECTION}
-    )
+    case_key = _web_key(provider, "fetch")
+    options = provider_options.prepare_options(_policy(case_key), {}, {"future": _REFLECTION})
     http = RecordingJsonExecutor([payload])
-    adapter = _web_adapter(registration, http, CASES["web", provider, "fetch"])
+    adapter = native_adapter(case_key, _binding(case_key), http, CASES[case_key])
     assert isinstance(adapter, URLFetchProvider)
     if pooled:
         adapter = PooledWebProvider(
             CredentialPool(
-                "web", provider, [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
+                "web",
+                provider,
+                [CredentialMember(NativeAdapters({case_key[1:]: adapter}), CapacityGate(1))],
             ),
-            policies=registration.operation_policies,
+            key=InstanceKey(case_key[0], case_key[1]),
+            adapter_key=case_key[1:],
+            policies={"fetch": _policy(case_key)},
         )
     with pytest.raises(ExecutionFailure, match="result URL is invalid") as caught:
         await adapter.fetch(normalize_url("https://example.com/"), effective_options=options)
@@ -1177,8 +1233,9 @@ async def test_private_fetch_has_no_reflected_url_cause(
     ],
 )
 async def test_concurrent_web_fetch_preserves_nested_options(configured: dict[str, object]) -> None:
-    case = CASES["web", "context_dev", "fetch"]
-    registration = build_default_registry().require("context_dev")
+    case = CASES["context_dev", "web_scrape", "fetch"]
+    case_key: CaseKey = ("context_dev", "web_scrape", "fetch")
+    registration = _binding(case_key)
     original = deepcopy(configured)
     siblings = original.get("sharedParams", {})
     assert isinstance(siblings, dict)
@@ -1208,9 +1265,11 @@ async def test_concurrent_web_fetch_preserves_nested_options(configured: dict[st
             CredentialPool(
                 "web",
                 "context_dev",
-                [CredentialMember(NativeAdapters(web=adapter), CapacityGate(2))],
+                [CredentialMember(NativeAdapters({case_key[1:]: adapter}), CapacityGate(2))],
             ),
-            policies=registration.operation_policies,
+            key=InstanceKey(case_key[0], case_key[1]),
+            adapter_key=case_key[1:],
+            policies={"fetch": _policy(case_key)},
             extra_body={"fetch": configured},
         )
         url = normalize_url(case.target)
@@ -1242,44 +1301,44 @@ async def test_concurrent_web_fetch_preserves_nested_options(configured: dict[st
 
 
 async def test_web_and_academic_valyu_keep_separate_options() -> None:
-    web = build_default_registry().require("valyu")
-    academic = build_default_academic_registry().require("valyu")
-    assert set(web.operation_policies) == {"search", "fetch"}
-    assert set(academic.operation_policies) == {"search"}
-    search = CASES["web", "valyu", "search"]
-    paper = CASES["academic", "valyu", "search"]
-    fetch = CASES["web", "valyu", "fetch"]
+    assert _interfaces("valyu") == {"web", "academic", "fetch"}
+    search = CASES["valyu", "search", "web"]
+    paper = CASES["valyu", "search", "academic"]
+    fetch = CASES["valyu", "contents", "fetch"]
     responses = [
         json.loads(case.response_bytes(_FIXTURES / "valyu")) for case in (search, paper, fetch)
     ]
     http = RecordingJsonExecutor(responses * 2)
-    adapter = web.factory(
-        name="valyu",
-        api_url=search.api_url,
-        secret=SecretValue("PRIVATE_AUTH"),
-        http_executor=http,
+    web_key: CaseKey = ("valyu", "search", "web")
+    paper_key: CaseKey = ("valyu", "search", "academic")
+    fetch_key: CaseKey = ("valyu", "contents", "fetch")
+    endpoints = NativeAdapters(
+        {
+            key[1:]: native_adapter(key, _binding(key), http, CASES[key])
+            for key in (web_key, paper_key, fetch_key)
+        }
     )
-    assert isinstance(adapter, KeywordSearchProvider)
+    pool = CredentialPool("web", "valyu", [CredentialMember(endpoints, CapacityGate(1))])
     gateway = PooledWebProvider(
-        CredentialPool(
-            "web", "valyu", [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
-        ),
-        policies=web.operation_policies,
-        extra_body={"search": search.configured.fields, "fetch": fetch.configured.fields},
+        pool,
+        key=InstanceKey("valyu", "general"),
+        adapter_key=web_key[1:],
+        policies={"search": _policy(web_key)},
+        extra_body={"search": search.configured.fields},
     )
     papers = PooledAcademicProvider(
-        CredentialPool(
-            "academic",
-            "valyu",
-            [
-                CredentialMember(
-                    NativeAdapters(academic=_academic_adapter(academic, http, paper)),
-                    CapacityGate(1),
-                )
-            ],
-        ),
-        policies=academic.operation_policies,
+        pool,
+        key=InstanceKey("valyu", "papers"),
+        adapter_key=paper_key[1:],
+        policies={"search": _policy(paper_key)},
         extra_body={"search": paper.configured.fields},
+    )
+    reader = PooledWebProvider(
+        pool,
+        key=InstanceKey("valyu", "contents"),
+        adapter_key=fetch_key[1:],
+        policies={"fetch": _policy(fetch_key)},
+        extra_body={"fetch": fetch.configured.fields},
     )
     url = normalize_url(fetch.target)
     await gateway.search(
@@ -1288,12 +1347,12 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
     await papers.search(
         paper.target, effective_options=papers.prepare_options("search", paper.override.fields)
     )
-    await gateway.fetch(
-        url, effective_options=gateway.prepare_options("fetch", fetch.override.fields)
+    await reader.fetch(
+        url, effective_options=reader.prepare_options("fetch", fetch.override.fields)
     )
     await gateway.search(search.target)
     await papers.search(paper.target)
-    await gateway.fetch(url)
+    await reader.fetch(url)
     assert [request.json_body for request in http.requests] == [
         search.override.expected,
         paper.override.expected,
@@ -1305,15 +1364,8 @@ async def test_web_and_academic_valyu_keep_separate_options() -> None:
 
 
 async def test_baidu_branches_receive_only_their_own_fields() -> None:
-    registration = build_default_registry().require("baiduqianfan")
-    assert "search" in registration.operation_policies
-    policy = registration.operation_policies["search"]
     payloads: list[object] = [{"references": []}, {"web_page_result": {"web_pages": []}}]
     http = RecordingJsonExecutor(payloads * 5)
-    adapter = registration.factory(
-        name="baiduqianfan", secret=SecretValue("fixture-key"), http_executor=http
-    )
-    assert isinstance(adapter, KeywordSearchProvider)
     for web_fields, agentic in (
         ({"marker": "web"}, {"marker": "agentic"}),
         ({"marker": "web"}, None),
@@ -1321,13 +1373,14 @@ async def test_baidu_branches_receive_only_their_own_fields() -> None:
         ({}, {}),
         (None, None),
     ):
-        fields: dict[str, object] = {}
-        if web_fields is not None:
-            fields["web_search"] = web_fields
-        if agentic is not None:
-            fields["agentic_search"] = agentic
-        options = provider_options.prepare_options(policy, {}, fields)
-        assert await adapter.search("graph", effective_options=options) == []
+        for endpoint, options in zip(
+            _DUAL_SEARCH["baiduqianfan"], (web_fields, agentic), strict=True
+        ):
+            key: CaseKey = ("baiduqianfan", endpoint, "web")
+            adapter = native_adapter(key, _binding(key), http, CASES[key])
+            assert isinstance(adapter, KeywordSearchProvider)
+            prepared = provider_options.prepare_options(_policy(key), {}, options or {})
+            assert await adapter.search("graph", effective_options=prepared) == []
         assert len(http.requests) == 2
         bodies = {request.stage: request.json_body for request in http.requests}
         assert bodies == {
@@ -1338,19 +1391,15 @@ async def test_baidu_branches_receive_only_their_own_fields() -> None:
             },
             "agentic_search": {"query": "graph", **(agentic or {})},
         }
-        assert all(request.private_options is bool(fields) for request in http.requests)
+        assert [request.private_options for request in http.requests] == [
+            bool(web_fields),
+            bool(agentic),
+        ]
         http.requests.clear()
 
 
 async def test_zhihu_branches_receive_only_their_own_fields() -> None:
-    registration = build_default_registry().require("zhihu")
-    assert "search" in registration.operation_policies
-    policy = registration.operation_policies["search"]
     http = RecordingJsonExecutor([{"Code": 0, "Data": {"Items": []}}] * 10)
-    adapter = registration.factory(
-        name="zhihu", secret=SecretValue("fixture-key"), http_executor=http
-    )
-    assert isinstance(adapter, KeywordSearchProvider)
     for site, wide in (
         ({"marker": "site"}, {"marker": "global"}),
         (None, {"marker": "global"}),
@@ -1358,20 +1407,19 @@ async def test_zhihu_branches_receive_only_their_own_fields() -> None:
         ({}, {}),
         (None, None),
     ):
-        fields: dict[str, object] = {}
-        if site is not None:
-            fields["zhihu_search"] = site
-        if wide is not None:
-            fields["global_search"] = wide
-        options = provider_options.prepare_options(policy, {}, fields)
-        assert await adapter.search("graph", effective_options=options) == []
+        for endpoint, options in zip(_DUAL_SEARCH["zhihu"], (site, wide), strict=True):
+            key: CaseKey = ("zhihu", endpoint, "web")
+            adapter = native_adapter(key, _binding(key), http, CASES[key])
+            assert isinstance(adapter, KeywordSearchProvider)
+            prepared = provider_options.prepare_options(_policy(key), {}, options or {})
+            assert await adapter.search("graph", effective_options=prepared) == []
         assert len(http.requests) == 2
         queries = {r.stage: parse_qsl(urlsplit(r.url).query) for r in http.requests}
         assert queries == {
             "zhihu_search": [("Query", "graph"), *(site or {}).items()],
             "global_search": [("Query", "graph"), *(wide or {}).items()],
         }
-        assert all(request.private_options is bool(fields) for request in http.requests)
+        assert [request.private_options for request in http.requests] == [bool(site), bool(wide)]
         http.requests.clear()
 
 
@@ -1384,16 +1432,7 @@ _DUAL_SEARCH = {
 @pytest.mark.parametrize("provider", _DUAL_SEARCH)
 def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> None:
     first, second = _DUAL_SEARCH[provider]
-    registration = build_default_registry().require(provider)
     http = RecordingJsonExecutor([])
-    adapter = _web_adapter(registration, http, CASES["web", provider, "search"])
-    assert isinstance(adapter, KeywordSearchProvider)
-    gateway = PooledWebProvider(
-        CredentialPool(
-            "web", provider, [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))]
-        ),
-        policies=registration.operation_policies,
-    )
     invalid: list[dict[str, object]] = [
         {"unknown": {}},
         {first: False},
@@ -1401,35 +1440,60 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
         {second: []},
         {second: "not an object"},
     ]
+    for row in invalid:
+        with pytest.raises(InputFailure):
+            parse_search_request({"question": "q", "providers": {provider: [row]}})
+        with pytest.raises(ConfigFailure, match=rf"providers\.{provider}"):
+            resolve_with_postprocessor(
+                {
+                    "providers": {
+                        provider: {name: [{"extra_body": value}] for name, value in row.items()}
+                    }
+                },
+                {},
+            )
     for branch in (first, second):
+        key: CaseKey = (provider, branch, "web")
+        adapter = native_adapter(key, _binding(key), http, CASES[key])
+        assert isinstance(adapter, KeywordSearchProvider)
+        gateway = PooledWebProvider(
+            CredentialPool(
+                "web",
+                provider,
+                [CredentialMember(NativeAdapters({key[1:]: adapter}), CapacityGate(1))],
+            ),
+            key=InstanceKey(provider, branch),
+            adapter_key=key[1:],
+            policies={"search": _policy(key)},
+        )
         protected = [*_OUT_OF_BAND_FIELDS, "provider", "authorization"]
+        bad: list[dict[str, object]] = []
         if provider == "zhihu":
             protected.extend(["Query", "X-Request-Timestamp", "Content-Type"])
             invalid_scalars: tuple[object, ...] = (None, {}, [], [2])
-            invalid.extend({branch: {"future": value}} for value in invalid_scalars)
+            bad.extend({"future": value} for value in invalid_scalars)
         else:
             protected.extend(["messages", "search_source", "query", "stream"])
-        invalid.extend({branch: {field: "other"}} for field in protected)
-    for bad in invalid:
-        fields: dict[str, object] = {first: {"future": True}, **bad}
-        with pytest.raises(provider_options.OptionError):
-            gateway.prepare_options("search", fields)
-        table = {"web": {"extra_body": fields}}
-        with pytest.raises(ConfigFailure, match="web.extra_body"):
-            resolve_with_postprocessor(
-                {"providers": {provider: table}}, {}, registry=build_default_registry()
-            )
+        bad.extend({field: "other"} for field in protected)
+        for fields in bad:
+            with pytest.raises(provider_options.OptionError):
+                gateway.prepare_options("search", fields)
+            with pytest.raises(ConfigFailure, match=rf"{branch}\[0\]\.extra_body"):
+                resolve_with_postprocessor(
+                    {"providers": {provider: {branch: [{"extra_body": fields}]}}}, {}
+                )
     assert not http.requests
 
 
-def test_baidu_depth_limit_counts_the_operation_and_branch_objects() -> None:
-    policy = build_default_registry().require("baiduqianfan").operation_policies["search"]
+@pytest.mark.parametrize("endpoint", _DUAL_SEARCH["baiduqianfan"])
+def test_baidu_depth_limit_counts_endpoint_options(endpoint: str) -> None:
+    policy = _policy(("baiduqianfan", endpoint, "web"))
     nested: object = 1
-    for _ in range(30):
+    for _ in range(31):
         nested = [nested]
-    provider_options.prepare_options(policy, {}, {"web_search": {"future": nested}})
+    provider_options.prepare_options(policy, {}, {"future": nested})
     with pytest.raises(provider_options.OptionError, match="nesting"):
-        provider_options.prepare_options(policy, {}, {"web_search": {"future": [nested]}})
+        provider_options.prepare_options(policy, {}, {"future": [nested]})
 
 
 @pytest.mark.parametrize("provider", _DUAL_SEARCH)
@@ -1440,12 +1504,10 @@ async def test_private_branch_failures_keep_only_safe_diagnostics(
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     first, second = _DUAL_SEARCH[provider]
-    registration = build_default_registry().require(provider)
-    case = CASES["web", provider, "search"]
-    sibling = case.second_branch
-    assert sibling is not None
+    case = CASES[provider, first, "web"]
+    sibling = CASES[provider, second, "web"]
     success = sibling.response_bytes(_FIXTURES / provider)
-    fields: dict[str, object] = {first: {"marker": _REFLECTION}}
+    fields: dict[str, object] = {"marker": _REFLECTION}
     requests: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -1458,35 +1520,35 @@ async def test_private_branch_failures_keep_only_safe_diagnostics(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
-        adapter = _web_adapter(registration, executor, case)
-        assert isinstance(adapter, KeywordSearchProvider)
-        if pooled:
-            gateway = PooledWebProvider(
-                CredentialPool(
-                    "web",
-                    provider,
-                    [CredentialMember(NativeAdapters(web=adapter), CapacityGate(1))],
-                ),
-                policies=registration.operation_policies,
-                extra_body={"search": fields},
-            )
-            search = gateway.search(case.target)
-        else:
-            policy = registration.operation_policies["search"]
-            prepared = provider_options.prepare_options(policy, {}, fields)
-            search = adapter.search(case.target, effective_options=prepared)
-        if both_fail:
-            with pytest.raises(ExecutionFailure) as caught:
-                await search
-            error = caught.value
+
+        async def invoke(endpoint: str) -> list[KeywordSearchHit]:
+            key: CaseKey = (provider, endpoint, "web")
+            adapter = native_adapter(key, _binding(key), executor, CASES[key])
+            assert isinstance(adapter, KeywordSearchProvider)
+            if pooled:
+                gateway = PooledWebProvider(
+                    CredentialPool(
+                        "web",
+                        provider,
+                        [CredentialMember(NativeAdapters({key[1:]: adapter}), CapacityGate(1))],
+                    ),
+                    key=InstanceKey(provider, endpoint),
+                    adapter_key=key[1:],
+                    policies={"search": _policy(key)},
+                    extra_body={"search": fields},
+                )
+                return await gateway.search(case.target)
+            prepared = provider_options.prepare_options(_policy(key), {}, fields)
+            return await adapter.search(case.target, effective_options=prepared)
+
+        results = await asyncio.gather(invoke(first), invoke(second), return_exceptions=True)
+        for error in results[: 2 if both_fail else 1]:
+            assert isinstance(error, ExecutionFailure)
             assert _REFLECTION not in repr((vars(error), error.__cause__, error.__context__))
             assert not {"upstream_code", "upstream_message"} & error.diagnostics.keys()
-            assert not event_fields(caplog.records, "provider_partial_failure")
-        else:
-            assert await search == sibling.result
-            [partial] = event_fields(caplog.records, "provider_partial_failure")
-            assert partial["branch"] == first
-            assert not {"upstream_code", "upstream_message"} & partial.keys()
+        if not both_fail:
+            assert results[1] == sibling.result
+        assert not event_fields(caplog.records, "provider_partial_failure")
 
     assert sorted(requests) == sorted((case.path, sibling.path))
     attempts = event_fields(caplog.records, "http_attempt_completed")
@@ -1498,12 +1560,10 @@ async def test_private_branch_failures_keep_only_safe_diagnostics(
 
 
 @pytest.mark.parametrize("provider", _DUAL_SEARCH)
-async def test_cancelling_private_search_waits_for_both_branch_finalizers(provider: str) -> None:
+async def test_cancelling_private_search_waits_for_both_branch_finalizers(
+    provider: str, tmp_path: Path
+) -> None:
     first, second = _DUAL_SEARCH[provider]
-    registration = build_default_registry().require(provider)
-    case = CASES["web", provider, "search"]
-    policy = registration.operation_policies["search"]
-    prepared = provider_options.prepare_options(policy, {}, {first: {"marker": _REFLECTION}})
     pending: set[str] = set()
     cleaned: set[str] = set()
     started = asyncio.Event()
@@ -1525,14 +1585,28 @@ async def test_cancelling_private_search_waits_for_both_branch_finalizers(provid
             await release.wait()
             cleaned.add(branch)
 
-    async with (
-        asyncio.timeout(5),
-        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
-    ):
-        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
-        adapter = _web_adapter(registration, executor, case)
-        assert isinstance(adapter, KeywordSearchProvider)
-        task = asyncio.create_task(adapter.search(case.target, effective_options=prepared))
+    config = resolve_with_postprocessor(
+        {
+            "providers": {
+                provider: {
+                    "credentials": [{"api_key_env": "KEY"}],
+                    first: [{"enabled": True, "extra_body": {"marker": _REFLECTION}}],
+                    second: [{"enabled": True}],
+                }
+            }
+        },
+        {"KEY": "fixture"},
+    )
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    async with asyncio.timeout(5), aclosing(runtime):
+        request = parse_search_request({"question": "graph"})
+        task = asyncio.create_task(
+            runtime.search_orchestrator.search(request, request_id="ca113311")
+        )
         try:
             await started.wait()
             assert pending == {first, second}
@@ -1549,9 +1623,9 @@ async def test_cancelling_private_search_waits_for_both_branch_finalizers(provid
 
 
 async def test_tavily_search_forwards_only_native_fields() -> None:
-    registration = build_default_registry().require("tavily")
-    policies = registration.operation_policies
-    assert set(policies) == {"search", "fetch"}
+    registration = _binding(("tavily", "search", "web"))
+    assert registration.policy is not None
+    assert _interfaces("tavily") == {"web", "fetch"}
 
     fixture = {"results": [{"url": "https://example.com/a", "content": "Summary"}]}
     http = RecordingJsonExecutor([fixture, fixture])
@@ -1561,9 +1635,9 @@ async def test_tavily_search_forwards_only_native_fields() -> None:
         secret=SecretValue("selected"),
         http_executor=http,
     )
-    assert isinstance(adapter, TavilyAdapter)
+    assert isinstance(adapter, TavilySearch)
     options = provider_options.prepare_options(
-        policies["search"], {"future": {"count": 3}}, {"future": {"kinds": ["news"]}}
+        registration.policy, {"future": {"count": 3}}, {"future": {"kinds": ["news"]}}
     )
     expected = [KeywordSearchHit("https://example.com/a", snippet="Summary")]
     assert await adapter.search("graph", effective_options=options) == expected
@@ -1575,98 +1649,62 @@ async def test_tavily_search_forwards_only_native_fields() -> None:
     assert normal.private_options is False
 
 
-@pytest.mark.parametrize(
-    "registration_type", [AcademicProviderRegistration, OAResolverRegistration]
-)
-def test_existing_registrations_have_no_implicit_policies(
-    registration_type: type[AcademicProviderRegistration] | type[OAResolverRegistration],
-) -> None:
-    registration = registration_type("legacy", object, frozenset({"api_url"}), "none", "required")
-    assert registration.operation_policies == {}
+@pytest.mark.parametrize("key", [("arxiv", "query", "academic"), ("unpaywall", "doi", "resolve")])
+def test_existing_registrations_have_no_implicit_policies(key: CaseKey) -> None:
+    binding = replace(_binding(key), policy=None)
+    registration = ProviderDefinition(
+        "custom",
+        {key[1]: EndpointDefinition.single(key[2], binding)},
+        authentication="none",
+        contact="required",
+    )
+    assert registration.endpoints[key[1]].bindings[key[2]].policy is None
     assert registration.credential_option_keys == {"api_url"}
 
 
 def test_operation_cases_equal_registered_capabilities() -> None:
-    registry = build_default_registry()
-    web = registry.list_in_registration_order()
-    academics = build_default_academic_registry()
-    academic = academics.list_in_registration_order()
-    assert len(web) == 33
-    assert sum(item.capabilities.search for item in web) == 30
-    assert sum(item.capabilities.fetch for item in web) == 26
-    assert len(academic) == 8
-
-    expected: set[CaseKey] = set()
-    for item in web:
-        supported = set()
-        if item.capabilities.search:
-            supported.add("search")
-        if item.capabilities.fetch:
-            supported.add("fetch")
-        assert set(item.operation_policies) == supported
-        expected.update(("web", item.name, operation) for operation in supported)
-        for operation in {"search", "fetch", "resolve"} - supported:
-            interface = "web" if operation == "search" else operation
-            table: dict[str, object] = {interface: {"extra_body": {}}}
-            with pytest.raises(ConfigFailure, match=f"{item.name}.{interface} is not supported"):
-                resolve_with_postprocessor({"providers": {item.name: table}}, {}, registry=registry)
-        assert (item in registry.for_stage("search")) == item.capabilities.search
-        assert (item in registry.for_stage("fetch")) == item.capabilities.fetch
-
-    for source in academic:
-        assert set(source.operation_policies) == {"search"}
-        expected.add(("academic", source.name, "search"))
-        for operation in ("fetch", "resolve"):
-            table = {operation: {"extra_body": {}}}
-            with pytest.raises(ConfigFailure, match=f"{source.name}.{operation} is not supported"):
-                resolve_with_postprocessor(
-                    {"providers": {source.name: table}},
-                    {},
-                    registry=ProviderRegistry(),
-                    academic_registry=academics,
-                )
-
-    assert len(expected) == 64
-    assert set(CASES) == expected
-    branches = {
-        (key, case.path, case.second_branch.path)
-        for key, case in CASES.items()
-        if case.second_branch is not None
+    registry = builtin_definitions()
+    actual = {
+        (name, endpoint, interface)
+        for name, definition in registry.items()
+        for endpoint, target in definition.endpoints.items()
+        for interface in target.bindings
     }
-    assert branches == {
-        (
-            ("web", "baiduqianfan", "search"),
-            "/v2/ai_search/web_search",
-            "/v2/ai_search/agentic_search",
-        ),
-        (
-            ("web", "zhihu", "search"),
-            "/api/v1/content/zhihu_search",
-            "/api/v1/content/global_search",
-        ),
-    }
-    you = registry.require("youcom")
+    assert actual == set(CASES)
+    assert len(actual) == 68
+    assert len({name for name, _, i in actual if i in {"web", "fetch"}}) == 33
+    assert len({name for name, _, i in actual if i == "web"}) == 30
+    assert len({name for name, _, i in actual if i == "academic"}) == 8
+    assert sum(i == "web" for _, _, i in actual) == 32
+    assert sum(i == "fetch" for _, _, i in actual) == 26
+    assert sum(i == "academic" for _, _, i in actual) == 9
+    assert sum(i == "resolve" for _, _, i in actual) == 1
+    for name, definition in registry.items():
+        for endpoint, target in definition.endpoints.items():
+            assert all(binding.policy is not None for binding in target.bindings.values())
+            for unsupported in {"web", "academic", "fetch", "resolve"} - target.bindings.keys():
+                table = {endpoint: [{"interface": unsupported, "extra_body": {}}]}
+                with pytest.raises(ConfigFailure, match=rf"{name}\.{endpoint}\[0\]\.interface"):
+                    resolve_with_postprocessor({"providers": {name: table}}, {})
+    you = registry["youcom"]
     classify = you.transport_kind
     assert classify is not None
     variants = {
         (operation, classify(settings, has_key))
-        for operation in you.operation_policies
+        for operation in you.endpoints
         for settings, has_key in (({}, True), ({"api_url": _YOU_FREE}, False))
     }
     assert variants == {
         ("search", "rest"),
         ("search", "free_mcp"),
-        ("fetch", "rest"),
-        ("fetch", "free_mcp"),
+        ("contents", "rest"),
+        ("contents", "free_mcp"),
     }
 
 
 def test_synthetic_operation_uses_registration_constraints() -> None:
-    registry = ProviderRegistry()
-    legacy = WebProviderRegistration(
-        "legacy", ProviderCapabilities(True, False), object, frozenset()
-    )
-    assert legacy.operation_policies == {}
+    base = _binding(("tavily", "search", "web"))
+    assert replace(base, policy=None).policy is None
 
     def validate(fields: dict[str, object]) -> None:
         if "palette" in fields and fields["palette"] not in ("light", "dark"):
@@ -1676,16 +1714,11 @@ def test_synthetic_operation_uses_registration_constraints() -> None:
         protected=(("paint", "canvas"),),
         validate=validate,
     )
-    registry.register(
-        WebProviderRegistration(
-            "ochre",
-            ProviderCapabilities(True, False),
-            object,
-            frozenset(),
-            operation_policies={"search": policy},
-        )
+    definition = ProviderDefinition(
+        "ochre", {"search": EndpointDefinition.single("web", replace(base, policy=policy))}
     )
-    registered = registry.require("ochre").operation_policies["search"]
+    registered = definition.endpoints["search"].bindings["web"].policy
+    assert registered is policy
     baseline = provider_options.prepare_options(registered, {}, {})
     assert baseline.private is False
     assert baseline.values == {}
@@ -1729,57 +1762,57 @@ def _prepare_probe(
 _PROXY_OPTION_BYTES = b"&future=%E9%9B%AA+%2B%25%26&blank=&futureFlag=False"
 _PROXY_URL_BYTES = b"url=https%3A%2F%2Fexample.test%2Fpage%3Ftag%3D%E9%9B%AA%2B%2525%26tag%3D"
 _SYNTHETIC_QUERY_BYTES = {
-    ("web", "scrape_do", "search"): b"token=PRIVATE_AUTH&q=%E9%9B%AA+%2B%25%26"
+    ("scrape_do", "google_search", "web"): b"token=PRIVATE_AUTH&q=%E9%9B%AA+%2B%25%26"
     + _PROXY_OPTION_BYTES,
-    ("web", "scrape_do", "fetch"): b"token=PRIVATE_AUTH&"
+    ("scrape_do", "scrape", "fetch"): b"token=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + b"&output=markdown"
     + _PROXY_OPTION_BYTES,
-    ("web", "zenrows", "search"): (
+    ("zenrows", "scrape", "web"): (
         b"apikey=PRIVATE_AUTH&url=https%3A%2F%2Fwww.google.com%2Fsearch%3F"
         b"q%3D%25E9%259B%25AA%2B%252B%2525%2526&extract=auto"
     )
     + _PROXY_OPTION_BYTES,
-    ("web", "zenrows", "fetch"): b"apikey=PRIVATE_AUTH&"
+    ("zenrows", "scrape", "fetch"): b"apikey=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + b"&response_type=markdown"
     + _PROXY_OPTION_BYTES,
-    ("web", "scrapingdog", "search"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
+    ("scrapingdog", "google", "web"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
     + _PROXY_OPTION_BYTES,
-    ("web", "scrapingdog", "fetch"): b"api_key=PRIVATE_AUTH&"
+    ("scrapingdog", "scrape", "fetch"): b"api_key=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + _PROXY_OPTION_BYTES,
-    ("web", "scraperapi", "search"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
+    ("scraperapi", "google_search", "web"): b"api_key=PRIVATE_AUTH&query=%E9%9B%AA+%2B%25%26"
     + _PROXY_OPTION_BYTES,
-    ("web", "scraperapi", "fetch"): b"api_key=PRIVATE_AUTH&"
+    ("scraperapi", "scrape", "fetch"): b"api_key=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + _PROXY_OPTION_BYTES,
-    ("web", "scrapingant", "fetch"): _PROXY_URL_BYTES
+    ("scrapingant", "markdown", "fetch"): _PROXY_URL_BYTES
     + b"&x-api-key=PRIVATE_AUTH"
     + _PROXY_OPTION_BYTES,
-    ("web", "serpapi", "search"): (
+    ("serpapi", "search", "web"): (
         b"engine=google&q=%E9%9B%AA+%2B%25%26&api_key=PRIVATE_AUTH"
         b"&futureSearch=%E9%9B%AA+%2B%25%26&blank="
     ),
-    ("web", "tinyfish", "search"): (
+    ("tinyfish", "search", "web"): (
         b"query=%E9%9B%AA+%2B%25%26&futureSearch=%E9%9B%AA+%2B%25%26&blank=&futureFlag=False"
     ),
-    ("web", "keenable", "fetch"): (
+    ("keenable", "fetch", "fetch"): (
         b"url=https%3A%2F%2Fexample.com%2Ffinal%3Ftag%3D%E9%9B%AA%2B%2525%26tag%3D"
         b"&futureFetch=%E9%9B%AA+%2B%25%26&blank=&futureFlag=True"
     ),
 }
 
 
-async def _check_search_branches(
-    registration: WebProviderRegistration,
-    first: OperationCase,
-    second: OperationCase,
+@pytest.mark.parametrize("provider", _DUAL_SEARCH)
+@pytest.mark.parametrize("probe", ["omitted", "configured", "override", "synthetic", "protected"])
+async def test_independent_search_endpoints_complete_in_reverse_order(
+    provider: str,
     probe: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    provider = registration.name
-    policy = registration.operation_policies["search"]
+    caplog.set_level(logging.DEBUG)
+    first, second = (CASES[provider, endpoint, "web"] for endpoint in _DUAL_SEARCH[provider])
     branches = {case.path.rsplit("/", 1)[1]: case for case in (first, second)}
     assert first.target == second.target
     assert isinstance(first.result, list) and isinstance(second.result, list)
@@ -1823,76 +1856,86 @@ async def _check_search_branches(
         httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
     ):
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
-        adapter = _web_adapter(registration, executor, first)
-        assert isinstance(adapter, KeywordSearchProvider)
+
+        async def invoke(branch: str, case: OperationCase, mode: str) -> list[KeywordSearchHit]:
+            key: CaseKey = (provider, branch, "web")
+            adapter = native_adapter(key, _binding(key), executor, case)
+            assert isinstance(adapter, KeywordSearchProvider)
+            if mode == "omitted":
+                return await adapter.search(case.target)
+            prepared, _ = _prepare_probe(case, _policy(key), mode)
+            snapshot = deepcopy(prepared.values)
+            hits = await adapter.search(case.target, effective_options=prepared)
+            assert prepared.values == snapshot
+            return hits
+
+        async def check(mode: str) -> None:
+            batches = await asyncio.gather(
+                *(invoke(name, case, mode) for name, case in branches.items())
+            )
+            assert [hit for batch in batches for hit in batch] == expected_hits
+            check_requests(mode)
+
         if probe == "protected":
             for branch, case in branches.items():
                 with pytest.raises(provider_options.OptionError):
-                    provider_options.prepare_options(policy, {}, {branch: case.protected})
+                    provider_options.prepare_options(
+                        _policy((provider, branch, "web")), {}, case.protected
+                    )
             assert not requests
         elif probe != "omitted":
-            config: dict[str, object] = {}
-            override: dict[str, object] = {}
-            if probe in {"configured", "override"}:
-                config = {name: case.configured.fields for name, case in branches.items()}
-            if probe in {"override", "synthetic"}:
-                override = {name: getattr(case, probe).fields for name, case in branches.items()}
-            prepared = provider_options.prepare_options(policy, config, override)
-            snapshot = deepcopy(prepared.values)
-            assert await adapter.search(first.target, effective_options=prepared) == expected_hits
-            assert prepared.values == snapshot
-            check_requests(probe)
-        assert await adapter.search(first.target) == expected_hits
-        check_requests("omitted")
+            await check(probe)
+        await check("omitted")
 
 
 async def _check_alphaxiv_options(
-    registration: AcademicProviderRegistration | WebProviderRegistration,
+    key: CaseKey,
+    binding: EndpointBinding,
     case: OperationCase,
     probe: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     recorder = AlphaXivRecorder()
-    academic = isinstance(registration, AcademicProviderRegistration)
-    policy = registration.operation_policies["search" if academic else "fetch"]
+    _, endpoint, interface = key
+    policy = binding.policy
+    assert policy is not None
     async with httpx.AsyncClient(transport=httpx.MockTransport(recorder)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="alphaxiv")
+
+        adapter = native_adapter(key, binding, executor, case)
 
         async def check(
             options: provider_options.PreparedOptions, expected: dict[str, object]
         ) -> None:
             start = len(recorder.calls)
-            if isinstance(registration, AcademicProviderRegistration):
-                provider = _academic_adapter(registration, executor, case)
-                binding = registration.bind_search(
+            if interface == "academic":
+                assert isinstance(adapter, AcademicSearchProvider)
+                assert binding.bind_search is not None
+                bound = binding.bind_search(
                     SearchInputs(case.target, "Which graphs?", (case.target,)), options, policy
                 )
-                assert binding is not None
+                assert bound is not None
                 assert (
-                    await provider.search(binding.query, effective_options=binding.options)
+                    await adapter.search(bound.query, effective_options=bound.options)
                     == case.result
                 )
-                tools = {"lookup_paper": {"query": case.target}, "discover_papers": expected}
             else:
-                fetch = _web_adapter(registration, executor, case)
-                assert isinstance(fetch, URLFetchProvider)
+                assert isinstance(adapter, URLFetchProvider)
                 assert (
-                    await fetch.fetch(normalize_url(case.target), effective_options=options)
+                    await adapter.fetch(normalize_url(case.target), effective_options=options)
                     == case.result
                 )
-                tools = {"get_paper_content": expected}
-            calls = recorder.calls[start:]
-            assert len(calls) == len(tools)
-            assert len({call.id for call in recorder.calls}) == len(recorder.calls)
-            for call in calls:
-                assert call.request.method == case.method and str(call.request.url) == case.api_url
-                for name, value in case.headers.items():
-                    assert call.request.headers.get_list(name) == [value]
-            assert json.dumps({c.name: c.arguments for c in calls}, sort_keys=True) == json.dumps(
-                tools, sort_keys=True
+            [call] = recorder.calls[start:]
+            assert len({item.id for item in recorder.calls}) == len(recorder.calls)
+            assert call.request.method == case.method and str(call.request.url) == case.api_url
+            for name, value in case.headers.items():
+                assert call.request.headers.get_list(name) == [value]
+            assert call.name == endpoint
+            assert json.dumps(call.arguments, sort_keys=True) == json.dumps(
+                expected, sort_keys=True
             )
 
-        if probe == "protected" or (not academic and probe != "omitted"):
+        if probe == "protected" or (endpoint != "discover_papers" and probe != "omitted"):
             fields = case.protected if probe == "protected" else getattr(case, probe).fields
             with pytest.raises(provider_options.OptionError):
                 provider_options.prepare_options(policy, case.required_defaults, fields)
@@ -1920,34 +1963,25 @@ async def test_operation_options(
     key: CaseKey, probe: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    category, provider, operation = key
+    provider, endpoint, interface = key
     case = CASES[key]
-    registration: AcademicProviderRegistration | WebProviderRegistration
-    if category == "academic":
-        registration = build_default_academic_registry().require(provider)
-        directory = _FIXTURES if provider == "valyu" else _FIXTURES / "academic"
-    else:
-        assert category == "web"
-        registration = build_default_registry().require(provider)
-        directory = _FIXTURES
-    assert operation in registration.operation_policies
-    policy = registration.operation_policies[operation]
+    binding = builtin_definitions()[provider].endpoints[endpoint].bindings[interface]
+    policy = binding.policy
+    assert policy is not None
     if provider == "alphaxiv":
-        await _check_alphaxiv_options(registration, case, probe, caplog)
+        await _check_alphaxiv_options(key, binding, case, probe, caplog)
         return
-    if case.second_branch is not None:
-        assert isinstance(registration, WebProviderRegistration) and operation == "search"
-        await _check_search_branches(registration, case, case.second_branch, probe, caplog)
-        return
+    operation = "search" if interface in ("academic", "web") else interface
+    directory = (
+        _FIXTURES / "academic"
+        if interface in ("academic", "resolve") and provider != "valyu"
+        else _FIXTURES
+    )
     fixture = case.response_bytes(directory / provider)
     transport, requests = recording_response_transport(200, fixture)
     async with httpx.AsyncClient(transport=transport) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name=provider)
-        adapter: object
-        if isinstance(registration, AcademicProviderRegistration):
-            adapter = _academic_adapter(registration, executor, case)
-        else:
-            adapter = _web_adapter(registration, executor, case)
+        adapter = native_adapter(key, binding, executor, case)
         invoke = getattr(adapter, operation)
         target = normalize_url(case.target) if operation == "fetch" else case.target
 
@@ -1986,11 +2020,11 @@ async def test_operation_options(
         assert await baseline() == case.result
         [normal] = requests
         _assert_request(normal, case, case.baseline)
-        endpoint = event_fields(caplog.records, "http_attempt_completed")[-1].get("endpoint")
+        logged_endpoint = event_fields(caplog.records, "http_attempt_completed")[-1].get("endpoint")
         if case.required_defaults or provider == "epochal":
-            assert endpoint is None
+            assert logged_endpoint is None
         else:
-            assert endpoint
+            assert logged_endpoint
 
 
 @pytest.mark.parametrize(
@@ -2003,15 +2037,16 @@ async def test_operation_options(
 def test_tavily_rejects_even_identical_targets(
     operation: str, protected: dict[str, object]
 ) -> None:
-    policy = build_default_registry().require("tavily").operation_policies[operation]
+    policy = _policy(_web_key("tavily", operation))
     with pytest.raises(provider_options.OptionError, match="Protected"):
         provider_options.prepare_options(policy, protected, {})
 
 
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 async def test_tavily_private_parser_failure_does_not_echo_options(operation: str) -> None:
-    registration = build_default_registry().require("tavily")
-    policy = registration.operation_policies[operation]
+    case_key = _web_key("tavily", operation)
+    registration = _binding(case_key)
+    policy = _policy(case_key)
     marker = "private-future-option"
     options = provider_options.prepare_options(policy, {}, {"future": marker})
     http = RecordingJsonExecutor([{"results": marker, "error": {"message": marker}}])
@@ -2057,7 +2092,7 @@ async def test_tavily_private_parser_failure_does_not_echo_options(operation: st
 def test_firecrawl_protects_targets_and_metadata_only_search(
     operation: str, keys: list[str]
 ) -> None:
-    policy = build_default_registry().require("firecrawl").operation_policies[operation]
+    policy = _policy(_web_key("firecrawl", operation))
     for key in keys:
         fields = {key: {"formats": ["markdown"]}}
         for configured, override in [(fields, {}), ({}, fields)]:
@@ -2069,7 +2104,7 @@ def test_firecrawl_protects_targets_and_metadata_only_search(
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 @pytest.mark.parametrize("field", _OUT_OF_BAND_FIELDS)
 def test_rejects_out_of_band_actions(provider: str, operation: str, field: str) -> None:
-    policy = build_default_registry().require(provider).operation_policies[operation]
+    policy = _policy(_web_key(provider, operation))
     fields = {field: "https://other.test/"}
     for configured, override in [(fields, {}), ({}, fields)]:
         with pytest.raises(provider_options.OptionError, match="Protected"):

@@ -16,11 +16,14 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from agent_search_gateway import cli
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.cli.parser import build_parser
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import InputFailure
-from agent_search_gateway.models import StageDecision, URLStatus
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration._live_nimble_context_valyu import _private_daemon, opt_in
 from tests.integration.test_live_langsearch import _admitted, _search_argv
@@ -265,8 +268,7 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
     start = datetime.now(UTC).isoformat(timespec="seconds")
     try:
         config = build_live_config(
-            "apify",
-            "web" if stage == "search" else "fetch",
+            InstanceKey("apify", "web_search" if stage == "search" else "web_fetch"),
             {_KEY: token},
             attempts=1,
             timeout=45,
@@ -288,11 +290,11 @@ async def _live(stage: str, tmp_path: Path, transport: httpx.MockTransport | Non
                         )
                     argv = ["fetch", _TARGET]
                 else:
-                    argv = _search_argv("apify", _QUERY)
+                    argv = _search_argv("apify", _QUERY, "web_search")
                 stdout, stderr = io.StringIO(), io.StringIO()
                 commands += 1
                 code = await cli.run_command(
-                    cli.build_parser().parse_args(argv), paths, stdout=stdout, stderr=stderr
+                    build_parser().parse_args(argv), paths, stdout=stdout, stderr=stderr
                 )
                 cli_ok = code == 0 and not stderr.getvalue()
                 category, count = _verified_output(probe, paths, runtime, cli_ok, stdout.getvalue())
@@ -355,5 +357,5 @@ async def test_private_workflow_evidence(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {"apify": [{"interface": "web"}]}
+        assert json.loads(args.providers) == {"apify": [{"instance": "web_search"}]}
         assert args.keywords == [_QUERY] and args.question is args.include_others is None

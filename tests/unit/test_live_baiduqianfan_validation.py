@@ -157,7 +157,7 @@ async def test_baidu_smoke_skips_missing_credentials_without_network() -> None:
 async def test_baidu_smoke_restores_logger_after_branch_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    logger = logging.getLogger("agent_search_gateway.providers.web.baiduqianfan")
+    logger = logging.getLogger("agent_search_gateway.providers.native.baiduqianfan.common")
     monkeypatch.setattr(logger, "disabled", True)
     before = (logger.level, tuple(logger.handlers), logger.propagate, logger.disabled)
 

@@ -1,31 +1,43 @@
 import asyncio
 import json
 import logging
+import tomllib
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import aclosing, nullcontext
 from inspect import signature
 
 import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config import ResolvedLLMInvocationPool
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
+from agent_search_gateway.contracts.options import PreparedOptions
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
+    URLFetchRequest,
+    parse_fetch_request,
+)
+from agent_search_gateway.contracts.results import URLFetchCandidate
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.fetch.processing import ProcessingScheduler
+from agent_search_gateway.fetch.sources import FetchScheduler
+from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.models import LLMInvocation, RetryPolicy, URLStatus
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.orchestrators.fetch import FetchOrchestrator
-from agent_search_gateway.provider_options import PreparedOptions
-from agent_search_gateway.providers.contracts import ChatMessage, URLFetchCandidate
+from agent_search_gateway.observability.request_ids import bind_request_id, current_request_id
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.web.parallel import ParallelAdapter
-from agent_search_gateway.request_ids import bind_request_id, current_request_id
-from agent_search_gateway.scheduler.fetch import FetchScheduler
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.bindings import build_bindings
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
-from agent_search_gateway.url_store import URLStore
+from tests.support.controlled import ControlledProvider
 from tests.support.fakes import FakeLLMClient, pooled_web
-from tests.support.llm_stages import make_llm_stages, pooled_test_llm
+from tests.support.fetch_view import fetch_view
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.llm_stages import make_llm_stages, pooled_test_llm, processing_pool
 from tests.support.logging import structured_test_logger
 
 _WAIT_TIMEOUT_SECONDS = 5.0
@@ -122,40 +134,105 @@ async def _await_focus(client: _SingleflightClient, focus: str) -> None:
     await asyncio.wait_for(client.entered_event(focus).wait(), timeout=_WAIT_TIMEOUT_SECONDS)
 
 
+def _stages(client: _SingleflightClient, logger: logging.Logger | None = None) -> LLMStages:
+    return make_llm_stages(
+        {"llm": client},
+        judge=LLMInvocation("llm", "judge-model", {}),
+        safety=LLMInvocation("llm", "safety-model", {}),
+        content_clean=LLMInvocation("llm", "clean-model", {}),
+        focus_summary=LLMInvocation("llm", "focus-model", {}),
+        logger=logger,
+    )
+
+
 def _build(
     store: URLStore,
     client: _SingleflightClient,
     provider: _ControlledFetch,
     *,
     logger: logging.Logger | None = None,
-) -> FetchOrchestrator:
-    judge = LLMInvocation("llm", "judge-model", {})
-    safety = LLMInvocation("llm", "safety-model", {})
-    clean = LLMInvocation("llm", "clean-model", {})
-    focus = LLMInvocation("llm", "focus-model", {})
-    stages = make_llm_stages(
-        {"llm": client},
-        judge=judge,
-        safety=safety,
-        content_clean=clean,
-        focus_summary=focus,
-        logger=logger,
-    )
-    scheduler = FetchScheduler(
-        [pooled_web(provider, CapacityGate(2))],
-        stages,
-        logger=logger,
-    )
-    return FetchOrchestrator(
+) -> FetchWorkflow:
+    stages = _stages(client, logger)
+    view = fetch_view(pooled_web(provider, CapacityGate(2), adapter_key=("fetch", "fetch")))
+    return FetchWorkflow(
         store=store,
-        scheduler=scheduler,
+        fetch_view=view,
+        scheduler=FetchScheduler(view, stages, logger=logger),
         stages=stages,
         logger=logger,
     )
 
 
+async def test_different_valid_instance_options_share_the_first_fetch() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["tavily"] = {
+        "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
+        "extract": [{"name": "basic", "enabled": True}, {"name": "tail", "enabled": True}],
+    }
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})
+    logger, _ = structured_test_logger("tests.fetch.instance-options")
+    joined = _event_signal(logger, "singleflight_joined")
+    url = normalize_url("https://example.com/page")
+    source = ControlledProvider()
+    bodies: list[object] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return await source.run(
+            httpx.Response(200, json={"results": [{"url": url, "raw_content": "article"}]})
+        )
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    def request(address: str, focus: str, fmt: str) -> URLFetchRequest:
+        overrides = {"basic": {"extra_body": {"format": fmt}}}
+        return parse_fetch_request(
+            {"url": address, "focus": focus, "options": {"tavily": {"instances": overrides}}}
+        )
+
+    store = URLStore()
+    client = _SingleflightClient()
+    client.release_event("pricing").set()
+    stages = _stages(client)
+    first = request(" HTTPS://EXAMPLE.COM/page ", " pricing ", "text")
+    second = request(str(url), "pricing", "markdown")
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        flow = FetchWorkflow(
+            store=store,
+            scheduler=FetchScheduler(bindings.fetch_view, stages),
+            stages=stages,
+            fetch_view=bindings.fetch_view,
+            logger=logger,
+        )
+        async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            leader = tasks.create_task(flow.url_fetch(first))
+            await source.entered.wait()
+            follower = tasks.create_task(flow.url_fetch(second))
+            await joined.wait()
+            joined.clear()
+            cancelled = tasks.create_task(flow.url_fetch(second))
+            await joined.wait()
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert source.active == 1 and not leader.done() and not follower.done()
+            source.release.set()
+            assert await leader == await follower == "summary:pricing"
+
+        ready = store.get(url)
+        assert ready is not None and ready.status is URLStatus.READY
+        assert await flow.url_fetch(request(str(url), " ", "markdown")) == "cleaned"
+        assert store.get(url) is ready
+
+    assert bodies == [{"urls": [url], "format": "text"}]
+    assert client.judge_calls == client.safety_calls == 1
+    assert client.focus_calls == ["pricing"]
+
+
 async def test_invalid_override_cannot_join_a_valid_fetch_leader() -> None:
-    assert "options" in signature(FetchOrchestrator.url_fetch).parameters
+    assert tuple(signature(FetchWorkflow.url_fetch).parameters) == ("self", "request")
+    assert "options" in signature(URLFetchRequest).parameters
     store = URLStore()
     url = normalize_url("https://example.com/page")
     gate = CapacityGate(1)
@@ -182,32 +259,56 @@ async def test_invalid_override_cannot_join_a_valid_fetch_leader() -> None:
         focus_summary=invocation,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        adapter = ParallelAdapter(
+        adapter = ParallelExtract(
             name="p",
             api_url="https://api.example.test",
             secret=SecretValue("synthetic"),
             http_executor=HttpExecutor(http, RetryPolicy(1, 0, 0, 5), provider_name="p"),
         )
-        provider = pooled_web(adapter, gate, policies={"fetch": adapter.fetch_policy})
-        fetch = FetchOrchestrator(
-            store=store, scheduler=FetchScheduler([provider], stages), stages=stages, logger=logger
+        provider = pooled_web(
+            adapter,
+            gate,
+            policies={"fetch": adapter.fetch_policy},
+            adapter_key=("extract", "fetch"),
+        )
+        view = fetch_view(provider)
+        fetch = FetchWorkflow(
+            fetch_view=view,
+            store=store,
+            scheduler=FetchScheduler(view, stages),
+            stages=stages,
+            logger=logger,
         )
 
         async def invoke(marker: str, focus: str = " pricing ") -> str:
             return await fetch.url_fetch(
-                "https://EXAMPLE.com/page", focus, options={"p": {"objective": marker}}
+                URLFetchRequest(
+                    "https://EXAMPLE.com/page",
+                    focus,
+                    options={"p": FetchOverrides(extra_body={"objective": marker})},
+                )
             )
 
         async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
             leader = tasks.create_task(invoke("leader-marker"))
             await entered.wait()
             follower = tasks.create_task(
-                fetch.url_fetch(str(url), "pricing", options={"p": {"objective": "other-marker"}})
+                fetch.url_fetch(
+                    URLFetchRequest(
+                        str(url),
+                        "pricing",
+                        options={"p": FetchOverrides(extra_body={"objective": "other-marker"})},
+                    )
+                )
             )
             await joined.wait()
             pending = store.get(url)
             with pytest.raises(InputFailure) as bad:
-                await fetch.url_fetch(str(url), "pricing", options={"missing-marker": {}})
+                await fetch.url_fetch(
+                    URLFetchRequest(
+                        str(url), "pricing", options={"missing-marker": FetchOverrides()}
+                    )
+                )
             assert bad.value.code is ErrorCode.BAD_REQUEST
             assert "missing-marker" not in str(bad.value)
             assert stream.getvalue().count("event=singleflight_joined ") == 1
@@ -254,12 +355,12 @@ async def test_url_fetch_singleflight_shares_exact_request_and_serializes_differ
     joined = _event_signal(logger, "singleflight_joined")
     orchestrator = _build(store, client, provider, logger=logger)
 
-    first = asyncio.create_task(orchestrator.url_fetch(str(url)))
+    first = asyncio.create_task(orchestrator.url_fetch(URLFetchRequest(str(url))))
     await provider.entered.wait()
-    second = asyncio.create_task(orchestrator.url_fetch(str(url)))
+    second = asyncio.create_task(orchestrator.url_fetch(URLFetchRequest(str(url))))
     await asyncio.wait_for(joined.wait(), timeout=_WAIT_TIMEOUT_SECONDS)
     joined.clear()
-    departing = asyncio.create_task(orchestrator.url_fetch(str(url)))
+    departing = asyncio.create_task(orchestrator.url_fetch(URLFetchRequest(str(url))))
     await asyncio.wait_for(joined.wait(), timeout=_WAIT_TIMEOUT_SECONDS)
     departing.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -274,10 +375,14 @@ async def test_url_fetch_singleflight_shares_exact_request_and_serializes_differ
     assert client.safety_calls == 1
 
     client.release_event("pricing")
-    same_focus_first = asyncio.create_task(orchestrator.url_fetch(str(url), "pricing"))
+    same_focus_first = asyncio.create_task(
+        orchestrator.url_fetch(URLFetchRequest(str(url), "pricing"))
+    )
     await _await_focus(client, "pricing")
     joined.clear()
-    same_focus_second = asyncio.create_task(orchestrator.url_fetch(str(url), " pricing "))
+    same_focus_second = asyncio.create_task(
+        orchestrator.url_fetch(URLFetchRequest(str(url), " pricing "))
+    )
     await asyncio.wait_for(joined.wait(), timeout=_WAIT_TIMEOUT_SECONDS)
     client.release_event("pricing").set()
     assert tuple(await asyncio.gather(same_focus_first, same_focus_second)) == (
@@ -287,11 +392,11 @@ async def test_url_fetch_singleflight_shares_exact_request_and_serializes_differ
     assert client.focus_calls.count("pricing") == 1
 
     client.release_event("alpha")
-    alpha = asyncio.create_task(orchestrator.url_fetch(str(url), "alpha"))
+    alpha = asyncio.create_task(orchestrator.url_fetch(URLFetchRequest(str(url), "alpha")))
     await _await_focus(client, "alpha")
     client.release_event("beta")
     next_leader = _event_signal(logger, "singleflight_leader")
-    beta = asyncio.create_task(orchestrator.url_fetch(str(url), "beta"))
+    beta = asyncio.create_task(orchestrator.url_fetch(URLFetchRequest(str(url), "beta")))
     await asyncio.wait_for(next_leader.wait(), timeout=_WAIT_TIMEOUT_SECONDS)
     assert "beta" not in client.focus_entered
     client.release_event("alpha").set()
@@ -303,10 +408,10 @@ async def test_url_fetch_singleflight_shares_exact_request_and_serializes_differ
     other = normalize_url("https://example.com/other")
     await store.admit_candidate(other, "known", content="content-other")
     client.release_event("one")
-    one = asyncio.create_task(orchestrator.url_fetch(str(url), "one"))
+    one = asyncio.create_task(orchestrator.url_fetch(URLFetchRequest(str(url), "one")))
     await _await_focus(client, "one")
     client.release_event("two")
-    two = asyncio.create_task(orchestrator.url_fetch(str(other), "two"))
+    two = asyncio.create_task(orchestrator.url_fetch(URLFetchRequest(str(other), "two")))
     await _await_focus(client, "two")
     assert client.active == 2
     client.release_event("one").set()
@@ -318,7 +423,7 @@ async def test_url_fetch_singleflight_shares_exact_request_and_serializes_differ
 async def test_direct_fetch_shares_normalized_focus_and_serializes_other_focus(
     failure: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.url_store")
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.storage.url_store")
     store = URLStore()
     url = normalize_url("https://example.com/direct")
     logger, _ = structured_test_logger("tests.fetch.direct-focus")
@@ -331,7 +436,7 @@ async def test_direct_fetch_shares_normalized_focus_and_serializes_other_focus(
 
     async def summarize(address: str, focus: str) -> str | ExecutionFailure:
         try:
-            return await fetch.url_fetch(address, focus)
+            return await fetch.url_fetch(URLFetchRequest(address, focus))
         except ExecutionFailure as exc:
             return exc
 
@@ -362,7 +467,7 @@ async def test_direct_fetch_shares_normalized_focus_and_serializes_other_focus(
         assert await other == "summary:beta"
         assert client.focus_calls == ["alpha", "beta"]
         client.failing_focus = None
-        assert await fetch.url_fetch(str(url), "alpha") == "summary:alpha"
+        assert await fetch.url_fetch(URLFetchRequest(str(url), "alpha")) == "summary:alpha"
 
     final = store.get(url)
     assert final is not None
@@ -396,7 +501,7 @@ async def test_cancelled_direct_leader_retries_from_last_committed_state(
     fetch = _build(store, client, provider, logger=logger)
     async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
         async with store.serialization(url) if before_creation else nullcontext():
-            request = tasks.create_task(fetch.url_fetch(str(url)))
+            request = tasks.create_task(fetch.url_fetch(URLFetchRequest(str(url))))
             await (leader if before_creation else provider.entered).wait()
             request.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -414,7 +519,7 @@ async def test_cancelled_direct_leader_retries_from_last_committed_state(
             assert client.judge_calls == client.safety_calls == 0
 
         provider.release.set()
-        assert await fetch.url_fetch(str(url)) == f"content:{url}"
+        assert await fetch.url_fetch(URLFetchRequest(str(url))) == f"content:{url}"
     assert provider.calls == ([url] if before_creation else [url, url])
     assert client.judge_calls == client.safety_calls == 1
     final = store.get(url)
@@ -430,10 +535,10 @@ async def test_independent_direct_urls_enter_provider_before_either_returns() ->
     second = normalize_url("https://example.com/second")
 
     async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
-        one = tasks.create_task(fetch.url_fetch(str(first)))
+        one = tasks.create_task(fetch.url_fetch(URLFetchRequest(str(first))))
         await provider.entered.wait()
         provider.entered.clear()
-        two = tasks.create_task(fetch.url_fetch(str(second)))
+        two = tasks.create_task(fetch.url_fetch(URLFetchRequest(str(second))))
         await provider.entered.wait()
         assert provider.calls == [first, second]
         for url in (first, second):
@@ -464,12 +569,12 @@ async def test_cancelled_focus_leader_releases_url_for_waiting_focus_and_retry()
     fetch = _build(store, client, provider, logger=logger)
 
     async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
-        leader = tasks.create_task(fetch.url_fetch(str(url), "alpha"))
+        leader = tasks.create_task(fetch.url_fetch(URLFetchRequest(str(url), "alpha")))
         await _await_focus(client, "alpha")
-        follower = tasks.create_task(fetch.url_fetch(str(url), " alpha "))
+        follower = tasks.create_task(fetch.url_fetch(URLFetchRequest(str(url), " alpha ")))
         await joined.wait()
         next_leader = _event_signal(logger, "singleflight_leader")
-        independent = tasks.create_task(fetch.url_fetch(str(url), "beta"))
+        independent = tasks.create_task(fetch.url_fetch(URLFetchRequest(str(url), "beta")))
         await next_leader.wait()
         assert client.focus_calls == ["alpha"]
 
@@ -482,7 +587,7 @@ async def test_cancelled_focus_leader_releases_url_for_waiting_focus_and_retry()
         assert await independent == "summary:beta"
 
         client.release_event("alpha").set()
-        assert await fetch.url_fetch(str(url), "alpha") == "summary:alpha"
+        assert await fetch.url_fetch(URLFetchRequest(str(url), "alpha")) == "summary:alpha"
 
     final = store.get(url)
     assert final is not None
@@ -526,28 +631,27 @@ async def test_distinct_url_fetches_share_quota_and_cursor_but_keep_request_stat
     waiting = _event_signal(logger, "quota_waiting")
     gate = CapacityGate(1, logger=logger)
     client = FocusClient("llm")
-    pool = ResolvedLLMInvocationPool(
-        tuple(LLMInvocation("llm", model, {}) for model in ("a", "b")),
-        "round_robin",
-    )
-    llm = FetchLLMScheduler(
-        {"llm": pooled_test_llm(client, gate)},
-        public_pool=pool,
+    clients = {"llm": pooled_test_llm(client, gate)}
+    llm = ProcessingScheduler(
+        public_pool=processing_pool(
+            clients, ("first", LLMInvocation("llm", "a")), ("second", LLMInvocation("llm", "b"))
+        ),
         stage_pools={},
         request_timeout_seconds=_WAIT_TIMEOUT_SECONDS,
         logger=logger,
     )
-    stages = LLMStages({"llm": client}, fetch_scheduler=llm, logger=logger)
-    fetch = FetchOrchestrator(
+    stages = LLMStages(fetch_scheduler=llm)
+    fetch = FetchWorkflow(
         store=store,
-        scheduler=FetchScheduler([], stages),
+        scheduler=FetchScheduler({}, stages),
+        fetch_view={},
         stages=stages,
         logger=logger,
     )
 
     async def invoke(url: NormalizedURL, request_id: str) -> str:
         with bind_request_id(request_id):
-            return await fetch.url_fetch(str(url), "pricing")
+            return await fetch.url_fetch(URLFetchRequest(str(url), "pricing"))
 
     async with asyncio.timeout(_WAIT_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
         one = tasks.create_task(invoke(first, "11111111"))
@@ -591,7 +695,7 @@ async def test_url_fetch_singleflight_preserves_leader_provider_correlation() ->
 
     async def invoke(request_id: str) -> str:
         with bind_request_id(request_id):
-            return await orchestrator.url_fetch(str(url))
+            return await orchestrator.url_fetch(URLFetchRequest(str(url)))
 
     leader = asyncio.create_task(invoke("11111111"))
     await provider.entered.wait()

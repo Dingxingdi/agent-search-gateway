@@ -7,39 +7,58 @@ import tomllib
 from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
-from typing import cast
 
 import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import SearchRequest
+from agent_search_gateway.credentials.rate_limit import make_rate_gate
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
-from agent_search_gateway.models import SearchRequest
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.defaults import build_default_registry
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.pooled import PooledWebProvider
-from agent_search_gateway.providers.web.apify import ApifyAdapter
-from agent_search_gateway.providers.web.context_dev import ContextDevAdapter
-from agent_search_gateway.providers.web.deepseek import DeepSeekAdapter
-from agent_search_gateway.providers.web.doubao import DoubaoAdapter
-from agent_search_gateway.providers.web.keenable import KeenableAdapter
-from agent_search_gateway.providers.web.langsearch import LangSearchAdapter
-from agent_search_gateway.providers.web.nimble import NimbleAdapter
-from agent_search_gateway.providers.web.open_websearch import OpenWebSearchAdapter
-from agent_search_gateway.providers.web.valyu import ValyuAdapter
-from agent_search_gateway.providers.web.youcom import YouComAdapter
-from agent_search_gateway.rate_limit import make_rate_gate
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.apify.web_fetch import ApifyWebFetch
+from agent_search_gateway.providers.native.apify.web_search import ApifyWebSearch
+from agent_search_gateway.providers.native.context_dev.common import ContextDevClient
+from agent_search_gateway.providers.native.deepseek.common import DeepSeekClient
+from agent_search_gateway.providers.native.doubao.fetch import DoubaoFetch
+from agent_search_gateway.providers.native.doubao.web_search import DoubaoWebSearch
+from agent_search_gateway.providers.native.keenable.fetch import KeenableFetch
+from agent_search_gateway.providers.native.keenable.search import KeenableSearch
+from agent_search_gateway.providers.native.langsearch.web_search import LangSearchAdapter
+from agent_search_gateway.providers.native.nimble.common import NimbleClient
+from agent_search_gateway.providers.native.open_websearch.fetch_web import OpenWebFetch
+from agent_search_gateway.providers.native.open_websearch.search import OpenWebSearch
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.providers.native.valyu.common import ValyuClient
+from agent_search_gateway.providers.native.youcom.contents import YouComContents
+from agent_search_gateway.providers.native.youcom.search import YouComSearch
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
 from tests.support.controlled import ManualClock
+from tests.support.instance_config import runtime_config, runtime_environment
+from tests.support.instance_gateway import CountingAsyncClient, HTTPHandler
 
-_ADAPTERS: dict[str, type[object]] = {
-    "doubao": DoubaoAdapter,
-    "youcom": YouComAdapter,
-    "keenable": KeenableAdapter,
-    "open_websearch": OpenWebSearchAdapter,
+_ADAPTERS = {
+    "doubao": (DoubaoWebSearch, DoubaoFetch),
+    "youcom": (YouComSearch, YouComContents),
+    "keenable": (KeenableSearch, KeenableFetch),
+    "open_websearch": (OpenWebSearch, OpenWebFetch),
+}
+_OPERATIONS = {
+    "doubao": ("web_search", "fetch"),
+    "youcom": ("search", "contents"),
+    "keenable": ("search", "fetch"),
+    "open_websearch": ("search", "fetch_web"),
+    "apify": ("web_search", "web_fetch"),
+    "deepseek": ("search", "fetch"),
+    "tinyfish": ("search", "fetch"),
+    "nimble": ("search", "extract"),
+    "context_dev": ("web_search", "web_scrape"),
+    "valyu": ("search", "contents"),
 }
 _ENDPOINTS = {
     "doubao": ("https://open.feedcoopapi.com/search_api", "/web_search", "/fetch"),
@@ -55,23 +74,13 @@ def _unexpected_request(request: httpx.Request) -> httpx.Response:
     raise AssertionError("Assembly must not issue HTTP requests")
 
 
-class _CountingAsyncClient(httpx.AsyncClient):
-    def __init__(self, transport: httpx.MockTransport) -> None:
-        super().__init__(transport=transport)
-        self.close_calls = 0
-
-    async def aclose(self) -> None:
-        self.close_calls += 1
-        await super().aclose()
-
-
 class _ClientFactory:
     def __init__(self) -> None:
-        self.transport = httpx.MockTransport(_unexpected_request)
-        self.clients: list[_CountingAsyncClient] = []
+        self.handler: HTTPHandler = _unexpected_request
+        self.clients: list[CountingAsyncClient] = []
 
     def __call__(self, **kwargs: object) -> httpx.AsyncClient:
-        client = _CountingAsyncClient(self.transport)
+        client = CountingAsyncClient(self.handler)
         self.clients.append(client)
         return client
 
@@ -96,39 +105,50 @@ def _provider_config(name: str, **options: object) -> dict[str, object]:
     ):
         if field in options:
             credential[field] = options.pop(field)
-    return {
-        "web": {
-            "enabled": options.pop("search", True),
-            **({"extra_body": options.pop("web_defaults")} if "web_defaults" in options else {}),
-        },
-        "fetch": {"enabled": options.pop("fetch", True)},
-        "credentials": [credential],
-        **options,
-    }
+    search = options.pop("search", True)
+    fetch = options.pop("fetch", True)
+    assert isinstance(search, bool) and isinstance(fetch, bool)
+    instances: dict[str, list[dict[str, object]]]
+    if name == "baiduqianfan":
+        assert not fetch
+        instances = {"web_search": [{"enabled": search}], "agentic_search": [{"enabled": search}]}
+    elif name == "langsearch":
+        assert not fetch
+        instances = {"web_search": [{"enabled": search}]}
+    else:
+        instances = _instances(name, search, fetch)
+    if "web_defaults" in options:
+        instances[_OPERATIONS[name][0]][0]["extra_body"] = options.pop("web_defaults")
+    return {**instances, "credentials": [credential], **options}
+
+
+def _instances(
+    name: str, search: bool = True, fetch: bool = True
+) -> dict[str, list[dict[str, object]]]:
+    if name == "brightdata":
+        return {
+            "request": [
+                {"interface": "web", "name": "find", "enabled": search},
+                {"interface": "fetch", "name": "read", "enabled": fetch},
+            ]
+        }
+    find, read = _OPERATIONS[name]
+    return {find: [{"enabled": search}], read: [{"enabled": fetch}]}
 
 
 def _config(web: dict[str, object]) -> dict[str, object]:
-    return {
-        "providers": {
-            **web,
-            **{
-                name: {
-                    "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
-                    **(
-                        {"web": {"enabled": True, "model": "search"}} if name == "secondary" else {}
-                    ),
-                    "credentials": [
-                        {"api_url": f"https://{name}.example.test", "api_key_env": "TEST_LLM"}
-                    ],
-                }
-                for name in ("primary", "secondary")
-            },
-        },
-        "fetch_llm": {"providers": [{"provider": "primary", "model": "global"}]},
-        "retry": {"max_attempts": 1},
-    }
+    return {**runtime_config(web), "retry": {"max_attempts": 1}}
+
+
+def _pair(runtime: Runtime, name: str) -> tuple[PooledWebProvider, PooledWebProvider]:
+    find, read = ("find", "read") if name == "brightdata" else _OPERATIONS[name]
+    search = runtime.bindings.search_view[InstanceKey(name, find)].target
+    fetch = runtime.bindings.fetch_view[InstanceKey(name, read)].target
+    assert isinstance(search, PooledWebProvider)
+    assert isinstance(fetch, PooledWebProvider)
+    assert search is not fetch
+    assert search._pool is fetch._pool
+    return search, fetch
 
 
 async def _build_runtime(
@@ -139,16 +159,15 @@ async def _build_runtime(
     order: tuple[str, ...] = (),
     **web_keys: str,
 ) -> Runtime:
-    registry = build_default_registry()
+    registry = builtin_definitions()
     resolved = resolve_config(
-        {**_config(web), "fetch": {"order": list(order)}},
+        {**_config(web), "fetch": {"order": [{"provider": name} for name in order]}},
         registry,
-        {"TEST_WEB": "x", "TEST_LLM": "fixture-llm", **web_keys},
+        {**runtime_environment(), "TEST_WEB": "x", **web_keys},
     )
     return await Runtime.build(
         resolved,
         RuntimePaths.from_home(tmp_path),
-        registry=registry,
         http_client_factory=client_factory,
     )
 
@@ -173,7 +192,7 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
     ]
     runtime = await _build_runtime(tmp_path, {name: config}, client_factory)
     try:
-        provider = runtime.web_fetch_providers[0]
+        search, provider = _pair(runtime, name)
         assert isinstance(provider, PooledWebProvider)
         first = await provider.try_reserve_fetch()
         second = await provider.try_reserve_fetch()
@@ -186,7 +205,7 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
                 await rate.permit(timeout_seconds=1)
                 assert rate.next_available_in_seconds() > 0
             await reserved.release()
-        blocked = asyncio.create_task(runtime.web_search_providers[0].search("query"))
+        blocked = asyncio.create_task(search.search("query"))
         try:
             async with asyncio.timeout(1):
                 while not any(
@@ -220,7 +239,9 @@ async def test_gate_identity_is_known_before_selection_and_after_release(
         for record in caplog.records
         if getattr(record, "gateway_event", None) == "credential_cancelled"
     ]
-    assert cancelled == [{"namespace": "native", "provider": name}]
+    assert cancelled == [
+        {"namespace": "native", "provider": name, "interface": "web", "instance": "search"}
+    ]
 
 
 def _response(name: str, *, search: bool) -> httpx.Response:
@@ -244,16 +265,16 @@ def _response(name: str, *, search: bool) -> httpx.Response:
 
 
 @pytest.mark.parametrize("name", _ADAPTERS)
-async def test_new_web_provider_shares_adapter_and_closes_client_once(
+async def test_new_web_provider_shares_pool_and_closes_client_once(
     tmp_path: Path, name: str, client_factory: _ClientFactory
 ) -> None:
     runtime = await _build_runtime(tmp_path, {name: _provider_config(name)}, client_factory)
     try:
-        [search] = runtime.web_search_providers
-        [fetch] = runtime.web_fetch_providers
-        assert search is cast(object, fetch)
-        assert isinstance(only_member(search).adapter.web, _ADAPTERS[name])
-        assert configured_capacity(runtime.web_search_providers[0]).limit == 7
+        search, fetch = _pair(runtime, name)
+        find, read = _ADAPTERS[name]
+        assert isinstance(search._adapter(only_member(search).adapter), find)
+        assert isinstance(fetch._adapter(only_member(fetch).adapter), read)
+        assert configured_capacity(search).limit == 7
         assert len(client_factory.clients) == 3
         assert not any(client.close_calls for client in client_factory.clients)
     finally:
@@ -275,14 +296,15 @@ async def test_new_web_provider_routes_search_and_fetch_through_configured_execu
         requests.append(request)
         return _response(name, search=request.url.path.endswith(search_path))
 
-    client_factory.transport = httpx.MockTransport(handler)
+    client_factory.handler = handler
     options = {"api_url": root} if custom else {}
     runtime = await _build_runtime(
         tmp_path, {name: _provider_config(name, **options)}, client_factory
     )
     try:
-        assert await runtime.web_search_providers[0].search("runtime query") == []
-        candidate = await runtime.web_fetch_providers[0].fetch(_TARGET)
+        search, fetch = _pair(runtime, name)
+        assert await search.search("runtime query") == []
+        candidate = await fetch.fetch(_TARGET)
         assert candidate.content == _BODY
         search_request, fetch_request = requests
         assert search_request.method == "POST"
@@ -318,15 +340,18 @@ async def test_new_web_provider_obeys_capability_switches(
         client_factory,
     )
     try:
-        assert [provider.name for provider in runtime.web_search_providers] == (
-            [name] if search_enabled else []
+        find, read = _OPERATIONS[name]
+        assert tuple(runtime.bindings.search_view) == (
+            *((InstanceKey(name, find),) if search_enabled else ()),
+            InstanceKey("secondary", "web"),
         )
-        assert [provider.name for provider in runtime.web_fetch_providers] == (
-            [name] if fetch_enabled else []
+        assert tuple(runtime.bindings.fetch_view) == (
+            (InstanceKey(name, read),) if fetch_enabled else ()
         )
         assert len(client_factory.clients) == 2 + int(search_enabled or fetch_enabled)
-        for facade in (*runtime.web_search_providers, *runtime.web_fetch_providers):
-            assert configured_capacity(facade).limit == 7
+        for key, bound in runtime.bindings.directory.items():
+            if key.provider == name:
+                assert configured_capacity(bound.target).limit == 7
     finally:
         await runtime.aclose()
 
@@ -338,12 +363,10 @@ async def test_new_web_providers_together_own_four_clients_and_close_each_once(
         tmp_path, {name: _provider_config(name) for name in _ADAPTERS}, client_factory
     )
     try:
-        assert [provider.name for provider in runtime.web_search_providers] == list(_ADAPTERS)
-        assert [provider.name for provider in runtime.web_fetch_providers] == list(_ADAPTERS)
-        for search, fetch in zip(
-            runtime.web_search_providers, runtime.web_fetch_providers, strict=True
-        ):
-            assert search is cast(object, fetch)
+        assert [key.provider for key in runtime.bindings.search_view] == [*_ADAPTERS, "secondary"]
+        assert [key.provider for key in runtime.bindings.fetch_view] == list(_ADAPTERS)
+        for name in _ADAPTERS:
+            _pair(runtime, name)
         assert len(client_factory.clients) == 6
     finally:
         await runtime.aclose()
@@ -387,7 +410,7 @@ async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
         _, search_path, _ = _ENDPOINTS[name]
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "primary.example.test":
+        if request.url.host == "llm-primary.example.test":
             return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
         if request.url.path.endswith(search_path):
             search_entered.set()
@@ -396,13 +419,16 @@ async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
         fetch_entered.set()
         return _response(name, search=False)
 
-    client_factory.transport = httpx.MockTransport(handler)
+    client_factory.handler = handler
     runtime = await _build_runtime(tmp_path, {name: config}, client_factory)
-    logger = logging.getLogger("agent_search_gateway.scheduler.fetch")
+    logger = logging.getLogger("agent_search_gateway.fetch.sources")
     caplog.set_level(logging.DEBUG, logger=logger.name)
     waiting_handler = _SchedulerWaitingHandler(scheduler_waiting)
     logger.addHandler(waiting_handler)
     try:
+        search_target, fetch_target = _pair(runtime, name)
+        gate = configured_capacity(search_target)
+        assert configured_capacity(fetch_target) is gate
         async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
             search = tasks.create_task(
                 runtime.search_orchestrator.search(
@@ -411,17 +437,17 @@ async def test_new_web_provider_search_and_fetch_contend_for_runtime_quota(
             )
             await search_entered.wait()
             fetch = tasks.create_task(
-                runtime.fetch_orchestrator._scheduler.fetch_until_accepted(_TARGET)
+                runtime.fetch_orchestrator._scheduler.fetch_until_accepted(_TARGET, prepared={})
             )
             await scheduler_waiting.wait()
             assert not fetch_entered.is_set()
-            assert configured_capacity(runtime.web_search_providers[0]).in_use == 1
+            assert gate.in_use == 1
             release_search.set()
             await fetch_entered.wait()
         assert Path(search.result()).is_file()
         assert fetch.result().kind == "accepted"
-        assert configured_capacity(runtime.web_search_providers[0]).in_use == 0
-        assert configured_capacity(runtime.web_search_providers[0]).max_observed_in_use == 1
+        assert gate.in_use == 0
+        assert gate.max_observed_in_use == 1
     finally:
         release_search.set()
         logger.removeHandler(waiting_handler)
@@ -434,13 +460,16 @@ async def test_engines_only_config_does_not_retain_request_limit(
     parsed = tomllib.loads(
         """
 [providers.open_websearch]
-web.enabled = true
-fetch.enabled = true
 credentials = [{max_concurrency = 7}]
-[providers.open_websearch.web.extra_body]
+[[providers.open_websearch.fetch_web]]
+enabled = true
+[[providers.open_websearch.search]]
+enabled = true
+[providers.open_websearch.search.extra_body]
 engines = ["custom_z", "bing", "custom_z", " custom_a "]
 """
     )
+    name = "open_websearch"
     web = parsed["providers"]
     requests: list[httpx.Request] = []
 
@@ -448,13 +477,10 @@ engines = ["custom_z", "bing", "custom_z", " custom_a "]
         requests.append(request)
         return _response("open_websearch", search=request.url.path == "/search")
 
-    client_factory.transport = httpx.MockTransport(handler)
+    client_factory.handler = handler
     runtime = await _build_runtime(tmp_path, web, client_factory)
     try:
-        [search] = runtime.web_search_providers
-        [fetch] = runtime.web_fetch_providers
-        assert search is cast(object, fetch)
-        assert isinstance(search, PooledWebProvider)
+        search, fetch = _pair(runtime, name)
         options = search.prepare_options("search", {"limit": 7})
         await search.search("override", effective_options=options)
         await search.search("runtime query")
@@ -471,7 +497,7 @@ engines = ["custom_z", "bing", "custom_z", " custom_a "]
             },
             {"url": str(_TARGET)},
         ]
-        assert configured_capacity(runtime.web_search_providers[0]).limit == 7
+        assert configured_capacity(search).limit == 7
         assert len(client_factory.clients) == 3
     finally:
         await runtime.aclose()
@@ -490,7 +516,7 @@ async def test_invalid_engines_fail_before_client_creation(
         fetch=enabled,
         web_defaults={"engines": engines},
     )
-    with pytest.raises(ConfigFailure, match=r"providers\.open_websearch\.web\.extra_body"):
+    with pytest.raises(ConfigFailure, match=r"providers\.open_websearch\.search\[0\]\.extra_body"):
         await _build_runtime(tmp_path, {"open_websearch": table}, client_factory)
     assert client_factory.clients == []
 
@@ -501,7 +527,7 @@ async def test_invalid_web_factory_closes_client(
     def invalid_factory(self: object, **kwargs: object) -> None:
         raise TypeError("invalid factory configuration")
 
-    monkeypatch.setattr(OpenWebSearchAdapter, "__init__", invalid_factory)
+    monkeypatch.setattr(OpenWebSearch, "__init__", invalid_factory)
     with pytest.raises(
         ConfigFailure, match="Invalid configuration for web provider open_websearch"
     ) as caught:
@@ -517,7 +543,11 @@ async def test_new_web_provider_rejects_unknown_key_even_when_disabled(
     tmp_path: Path, client_factory: _ClientFactory
 ) -> None:
     with pytest.raises(
-        ConfigFailure, match=r"^providers\.open_websearch contains an unknown config key$"
+        ConfigFailure,
+        match=(
+            r"^providers\.open_websearch has an unsupported field\. "
+            r"Use endpoint arrays for search, fetch_web\.$"
+        ),
     ):
         await _build_runtime(
             tmp_path,
@@ -549,16 +579,30 @@ async def test_new_web_provider_builds_with_shared_rate_fields(
         client_factory,
     )
     try:
-        [search] = runtime.web_search_providers
-        [fetch] = runtime.web_fetch_providers
-        assert search is cast(object, fetch)
-        assert isinstance(only_member(search).adapter.web, _ADAPTERS[name])
-        assert configured_capacity(runtime.web_search_providers[0]).limit == 7
+        search, fetch = _pair(runtime, name)
+        find, read = _ADAPTERS[name]
+        assert isinstance(search._adapter(only_member(search).adapter), find)
+        assert isinstance(fetch._adapter(only_member(fetch).adapter), read)
+        assert configured_capacity(search).limit == 7
         gate = only_member(search).rate
         assert gate is not None
-        assert only_member(search).adapter.web._http._rate_gate is gate
+        search_http = only_member(search).adapter.require_web(search._adapter_key)._http
+        assert only_member(fetch).adapter.require_web(fetch._adapter_key)._http is search_http
+        assert isinstance(search_http, HttpExecutor)
+        assert search_http._rate_gate is gate
     finally:
         await runtime.aclose()
+
+
+def _baidu_endpoints(runtime: Runtime) -> tuple[PooledWebProvider, PooledWebProvider]:
+    web, agentic, secondary = runtime.bindings.search_view.values()
+    assert secondary.resolved.key == InstanceKey("secondary", "web")
+    assert web.resolved.key == InstanceKey("baiduqianfan", "web_search")
+    assert agentic.resolved.key == InstanceKey("baiduqianfan", "agentic_search")
+    assert isinstance(web.target, PooledWebProvider)
+    assert isinstance(agentic.target, PooledWebProvider)
+    assert web.target._pool is agentic.target._pool
+    return web.target, agentic.target
 
 
 async def test_baiduqianfan_runtime_owns_one_executor_and_gate(
@@ -575,7 +619,7 @@ async def test_baiduqianfan_runtime_owns_one_executor_and_gate(
         )
         return httpx.Response(200, json=payload)
 
-    client_factory.transport = httpx.MockTransport(respond)
+    client_factory.handler = respond
     runtime = await _build_runtime(
         tmp_path,
         {
@@ -589,16 +633,17 @@ async def test_baiduqianfan_runtime_owns_one_executor_and_gate(
         client_factory,
     )
     try:
-        [search] = runtime.web_search_providers
-        assert search.name == "baiduqianfan"
-        assert runtime.web_fetch_providers == ()
-        executor = only_member(search).adapter.web._http
+        search, agentic = _baidu_endpoints(runtime)
+        assert not runtime.bindings.fetch_view
+        executor = only_member(search).adapter.require_web(("web_search", "web"))._http
+        assert only_member(agentic).adapter.require_web(("agentic_search", "web"))._http is executor
         gate = only_member(search).rate
         assert gate is not None
         assert executor._rate_gate is gate
         assert len(client_factory.clients) == 3  # One Web client and two LLM clients.
         assert executor._client is client_factory.clients[0]
         assert await search.search("shared runtime executor") == []
+        assert await agentic.search("shared runtime executor") == []
         assert {request.url.path for request in requests} == {
             "/v2/ai_search/web_search",
             "/v2/ai_search/agentic_search",
@@ -617,7 +662,7 @@ async def test_baiduqianfan_without_rate_limits_has_no_hidden_three_request_wind
     clock = ManualClock()
     sends: list[float] = []
     monkeypatch.setattr(
-        "agent_search_gateway.runtime.make_rate_gate",
+        "agent_search_gateway.runtime.resources.make_rate_gate",
         partial(make_rate_gate, monotonic=clock.monotonic, sleep=clock.sleep),
     )
 
@@ -630,18 +675,21 @@ async def test_baiduqianfan_without_rate_limits_has_no_hidden_three_request_wind
         )
         return httpx.Response(200, json=payload)
 
-    client_factory.transport = httpx.MockTransport(respond)
+    client_factory.handler = respond
     runtime = await _build_runtime(
         tmp_path,
         {"baiduqianfan": _provider_config("baiduqianfan", fetch=False)},
         client_factory,
     )
     try:
-        [search] = runtime.web_search_providers
+        endpoints = _baidu_endpoints(runtime)
         async with asyncio.timeout(1), asyncio.TaskGroup() as tasks:
-            first = tasks.create_task(search.search("first unlimited query"))
-            second = tasks.create_task(search.search("second unlimited query"))
-        assert first.result() == second.result() == []
+            calls = [
+                tasks.create_task(endpoint.search(query))
+                for endpoint in endpoints
+                for query in ("first unlimited query", "second unlimited query")
+            ]
+        assert [call.result() for call in calls] == [[], [], [], []]
         assert sends == [0, 0, 0, 0]
         assert not clock.sleepers
     finally:
@@ -662,14 +710,13 @@ async def test_inactive_langsearch_skips_runtime_construction(
     web: dict[str, object] = {}
     if configured:
         web["langsearch"] = {
-            "web": {"enabled": False},
-            "fetch": {"enabled": False},
+            "web_search": [{"enabled": False}],
             "credentials": [{"api_key_env": "MISSING"}],
         }
     runtime = await _build_runtime(tmp_path, web, client_factory)
     try:
-        assert runtime.web_search_providers == ()
-        assert runtime.web_fetch_providers == ()
+        assert tuple(runtime.bindings.search_view) == (InstanceKey("secondary", "web"),)
+        assert not runtime.bindings.fetch_view
         assert len(client_factory.clients) == 2  # Only the two LLM clients.
     finally:
         await runtime.aclose()
@@ -695,8 +742,7 @@ async def test_apify_members_share_search_and_fetch(
     web: dict[str, object] = {
         "open_websearch": _provider_config("open_websearch"),
         "apify": {
-            "web": {"enabled": enable_search},
-            "fetch": {"enabled": enable_fetch},
+            **_instances("apify", enable_search, enable_fetch),
             "credential_strategy": "round_robin",
             "credentials": [
                 {
@@ -712,31 +758,44 @@ async def test_apify_members_share_search_and_fetch(
             ],
         },
     }
-    client_factory.transport = httpx.MockTransport(respond)
+    client_factory.handler = respond
     runtime = await _build_runtime(
         tmp_path, web, client_factory, order=("apify",), FIRST="one", SECOND="two"
     )
     try:
-        searches, fetches = runtime.web_search_providers, runtime.web_fetch_providers
-        assert [p.name for p in searches] == (
-            ["open_websearch", "apify"] if enable_search else ["open_websearch"]
+        name = "apify"
+        find, read = _OPERATIONS[name]
+        searches, fetches = runtime.bindings.search_view, runtime.bindings.fetch_view
+        assert tuple(searches) == (
+            InstanceKey("open_websearch", "search"),
+            *((InstanceKey(name, find),) if enable_search else ()),
+            InstanceKey("secondary", "web"),
         )
-        assert [p.name for p in fetches] == (["apify"] if enable_fetch else []) + ["open_websearch"]
+        assert tuple(fetches) == (
+            *((InstanceKey(name, read),) if enable_fetch else ()),
+            InstanceKey("open_websearch", "fetch_web"),
+        )
         assert len(client_factory.clients) == 3 + 2 * (enable_search or enable_fetch)
         if enable_search or enable_fetch:
-            facade = searches[-1] if enable_search else fetches[0]
+            facade = (
+                searches[InstanceKey(name, find)].target
+                if enable_search
+                else fetches[InstanceKey(name, read)].target
+            )
             assert isinstance(facade, PooledWebProvider)
             first, second = facade._pool._members
             assert first.rate is not second.rate
             for member, limit in ((first, 1), (second, 2)):
                 assert member.capacity is not None and member.capacity.limit == limit
                 assert member.rate is not None
-                assert isinstance(member.adapter.web, ApifyAdapter)
-                assert isinstance(member.adapter.web._http, HttpExecutor)
-                assert member.adapter.web._http._rate_gate is member.rate
-                assert member.adapter.web._http._client in client_factory.clients
+                assert len(member.adapter.endpoints) == enable_search + enable_fetch
+                for adapter in member.adapter.endpoints.values():
+                    assert isinstance(adapter, (ApifyWebSearch, ApifyWebFetch))
+                    assert isinstance(adapter._http, HttpExecutor)
+                    assert adapter._http._rate_gate is member.rate
+                    assert adapter._http._client in client_factory.clients
         if enable_search and enable_fetch:
-            assert searches[-1] is cast(object, fetches[0])
+            _pair(runtime, name)
         actions = ["search", "fetch", "fetch", "search"]
         enabled = {"search": enable_search, "fetch": enable_fetch}
         expected = []
@@ -745,10 +804,14 @@ async def test_apify_members_share_search_and_fetch(
             search_url, fetch_url = endpoints[index]
             auth = ("Bearer one", "Bearer two")[index]
             if stage == "search":
-                assert await searches[-1].search("runtime query") == []
+                search = searches[InstanceKey(name, find)].target
+                assert isinstance(search, PooledWebProvider)
+                assert await search.search("runtime query") == []
                 expected.append((search_url, auth))
             else:
-                candidate = await fetches[0].fetch(_TARGET)
+                fetch = fetches[InstanceKey(name, read)].target
+                assert isinstance(fetch, PooledWebProvider)
+                candidate = await fetch.fetch(_TARGET)
                 assert candidate.content == _BODY
                 expected.append((fetch_url, auth))
         assert sends == expected
@@ -782,15 +845,14 @@ async def test_deepseek_members_share_search_and_fetch(
         def forbidden_adapter(*args: object, **kwargs: object) -> None:
             raise AssertionError("Disabled DeepSeek adapter must not be constructed")
 
-        monkeypatch.setattr(DeepSeekAdapter, "__init__", forbidden_adapter)
+        monkeypatch.setattr(DeepSeekClient, "__init__", forbidden_adapter)
 
     endpoints = ("https://first.example.test/gateway/", "https://second.example.test/prefix")
     values = ("one", "two")
     web: dict[str, object] = {
         "open_websearch": _provider_config("open_websearch"),
         "deepseek": {
-            "web": {"enabled": enable_search},
-            "fetch": {"enabled": enable_fetch},
+            **_instances("deepseek", enable_search, enable_fetch),
             "credential_strategy": "round_robin",
             "credentials": [
                 {
@@ -803,40 +865,51 @@ async def test_deepseek_members_share_search_and_fetch(
             ],
         },
     }
-    client_factory.transport = httpx.MockTransport(respond)
+    client_factory.handler = respond
     environment = {"FIRST": values[0], "SECOND": values[1]} if enable_search or enable_fetch else {}
     runtime = await _build_runtime(
         tmp_path, web, client_factory, order=("deepseek",), **environment
     )
     try:
-        searches, fetches = runtime.web_search_providers, runtime.web_fetch_providers
-        assert [provider.name for provider in searches] == (
-            ["open_websearch", "deepseek"] if enable_search else ["open_websearch"]
+        name = "deepseek"
+        find, read = _OPERATIONS[name]
+        searches, fetches = runtime.bindings.search_view, runtime.bindings.fetch_view
+        assert tuple(searches) == (
+            InstanceKey("open_websearch", "search"),
+            *((InstanceKey(name, find),) if enable_search else ()),
+            InstanceKey("secondary", "web"),
         )
-        assert [provider.name for provider in fetches] == (
-            ["deepseek", "open_websearch"] if enable_fetch else ["open_websearch"]
+        assert tuple(fetches) == (
+            *((InstanceKey(name, read),) if enable_fetch else ()),
+            InstanceKey("open_websearch", "fetch_web"),
         )
         assert len(client_factory.clients) == 3 + 2 * (enable_search or enable_fetch)
         assert not any(client.close_calls for client in client_factory.clients)
         if enable_search or enable_fetch:
-            facade = searches[-1] if enable_search else fetches[0]
+            facade = (
+                searches[InstanceKey(name, find)].target
+                if enable_search
+                else fetches[InstanceKey(name, read)].target
+            )
             assert isinstance(facade, PooledWebProvider)
             first, second = facade._pool._members
             assert first.capacity is not second.capacity
             assert first.rate is not second.rate
-            assert isinstance(first.adapter.web, DeepSeekAdapter)
-            assert isinstance(second.adapter.web, DeepSeekAdapter)
-            assert isinstance(first.adapter.web._http, HttpExecutor)
-            assert isinstance(second.adapter.web._http, HttpExecutor)
-            assert first.adapter.web._http is not second.adapter.web._http
-            assert first.adapter.web._http._client is not second.adapter.web._http._client
+            first_adapter = facade._adapter(first.adapter)
+            second_adapter = facade._adapter(second.adapter)
+            assert isinstance(first_adapter, DeepSeekClient)
+            assert isinstance(second_adapter, DeepSeekClient)
+            assert isinstance(first_adapter._http, HttpExecutor)
+            assert isinstance(second_adapter._http, HttpExecutor)
+            assert first_adapter._http is not second_adapter._http
+            assert first_adapter._http._client is not second_adapter._http._client
             for member, api_url, value, limit in zip(
                 (first, second), endpoints, values, (1, 2), strict=True
             ):
                 assert member.capacity is not None and member.capacity.limit == limit
                 assert member.rate is not None
-                adapter = member.adapter.web
-                assert isinstance(adapter, DeepSeekAdapter)
+                adapter = facade._adapter(member.adapter)
+                assert isinstance(adapter, DeepSeekClient)
                 assert adapter.name == "deepseek"
                 assert adapter._api_url == api_url
                 assert adapter._secret.reveal() == value
@@ -844,17 +917,21 @@ async def test_deepseek_members_share_search_and_fetch(
                 assert adapter._http._rate_gate is member.rate
                 assert adapter._http._client in client_factory.clients
         if enable_search and enable_fetch:
-            assert searches[-1] is cast(object, fetches[0])
+            _pair(runtime, name)
         actions = ["search", "fetch", "fetch", "search"]
         enabled = {"search": enable_search, "fetch": enable_fetch}
         expected = []
         for turn, stage in enumerate(stage for stage in actions if enabled[stage]):
             index = turn % 2
             if stage == "search":
-                assert await searches[-1].search("runtime query") == []
+                search = searches[InstanceKey(name, find)].target
+                assert isinstance(search, PooledWebProvider)
+                assert await search.search("runtime query") == []
                 payload = {"query": "runtime query"}
             else:
-                candidate = await fetches[0].fetch(_TARGET)
+                fetch = fetches[InstanceKey(name, read)].target
+                assert isinstance(fetch, PooledWebProvider)
+                candidate = await fetch.fetch(_TARGET)
                 assert candidate.raw_content == candidate.content == _BODY
                 payload = {"url": str(_TARGET)}
             expected.append(
@@ -880,15 +957,14 @@ async def test_deepseek_members_share_search_and_fetch(
     assert all(client.close_calls == 1 for client in client_factory.clients)
 
 
-async def test_rest_web_members_share_each_facade_and_respect_fetch_order(
+async def test_rest_web_members_share_each_pool_and_respect_fetch_order(
     tmp_path: Path, client_factory: _ClientFactory
 ) -> None:
     names = ("nimble", "context_dev", "valyu")
     web: dict[str, object] = {}
     for name in names:
         web[name] = {
-            "web": {"enabled": True},
-            "fetch": {"enabled": True},
+            **_instances(name),
             "use_proxy": False,
             "credential_strategy": "fill_first",
             "credentials": [
@@ -905,20 +981,25 @@ async def test_rest_web_members_share_each_facade_and_respect_fetch_order(
         tmp_path, web, client_factory, order=("valyu",), TEST_SECOND="other"
     )
     try:
-        assert [p.name for p in runtime.web_search_providers] == list(names)
-        assert [p.name for p in runtime.web_fetch_providers] == ["valyu", "nimble", "context_dev"]
-        fetch = {p.name: p for p in runtime.web_fetch_providers}
-        for provider in runtime.web_search_providers:
-            assert provider is cast(object, fetch[provider.name])
-            assert isinstance(provider, PooledWebProvider)
+        assert [key.provider for key in runtime.bindings.search_view] == [*names, "secondary"]
+        assert [key.provider for key in runtime.bindings.fetch_view] == [
+            "valyu",
+            "nimble",
+            "context_dev",
+        ]
+        for name in names:
+            provider, fetch = _pair(runtime, name)
             first, second = provider._pool._members
             assert first.capacity is None
             assert first.rate is not None and first.rate.next_available_in_seconds() == 0
             assert second.capacity is not None and second.capacity.limit == 2
             assert second.rate is not None
             for member, prefix in ((first, "first"), (second, "next")):
-                adapter = member.adapter.web
-                assert isinstance(adapter, (NimbleAdapter, ContextDevAdapter, ValyuAdapter))
+                adapter = provider._adapter(member.adapter)
+                assert isinstance(adapter, (NimbleClient, ContextDevClient, ValyuClient))
+                other = fetch._adapter(member.adapter)
+                assert isinstance(other, (NimbleClient, ContextDevClient, ValyuClient))
+                assert other._http is adapter._http
                 assert adapter._api_url == f"https://{prefix}-{provider.name}.test"
                 assert isinstance(adapter._http, HttpExecutor)
                 assert adapter._http._rate_gate is member.rate
@@ -944,11 +1025,12 @@ async def test_langsearch_runtime_injects_the_member_executor_and_rate_gate(
         client_factory,
     )
     try:
-        [search] = runtime.web_search_providers
+        search = runtime.bindings.search_view[InstanceKey("langsearch", "web_search")].target
+        assert isinstance(search, PooledWebProvider)
         assert search.name == "langsearch"
-        assert runtime.web_fetch_providers == ()
+        assert not runtime.bindings.fetch_view
         member = only_member(search)
-        adapter = member.adapter.web
+        adapter = member.adapter.require_web(("web_search", "web"))
         assert isinstance(adapter, LangSearchAdapter)
         assert adapter._api_url == endpoint
         assert adapter._secret.reveal() == "x"
@@ -971,20 +1053,19 @@ async def test_langsearch_runtime_rotates_unlimited_credentials_as_one_search_pr
         requests.append(request)
         return httpx.Response(200, json={"code": 200, "data": {"webPages": {"value": []}}})
 
-    client_factory.transport = httpx.MockTransport(respond)
+    client_factory.handler = respond
     web: dict[str, object] = {
         "langsearch": {
-            "web": {"enabled": True},
-            "fetch": {"enabled": False},
+            "web_search": [{"enabled": True}],
             "credentials": [
                 {"api_url": "https://first.test", "api_key_env": "FIRST"},
                 {"api_url": "https://second.test", "api_key_env": "SECOND"},
             ],
         }
     }
-    registry = build_default_registry()
+    registry = builtin_definitions()
     config = resolve_config(
-        _config(web), registry, {"FIRST": "one", "SECOND": "two", "TEST_LLM": "example"}
+        _config(web), registry, {**runtime_environment(), "FIRST": "one", "SECOND": "two"}
     )
     [resolved] = (p for p in config.providers if p.name == "langsearch")
     for credential in resolved.credentials:
@@ -995,14 +1076,13 @@ async def test_langsearch_runtime_rotates_unlimited_credentials_as_one_search_pr
     runtime = await Runtime.build(
         config,
         RuntimePaths.from_home(tmp_path),
-        registry=registry,
         http_client_factory=client_factory,
     )
     try:
-        [search] = runtime.web_search_providers
-        assert search.name == "langsearch"
-        assert runtime.web_fetch_providers == ()
+        search = runtime.bindings.search_view[InstanceKey("langsearch", "web_search")].target
         assert isinstance(search, PooledWebProvider)
+        assert search.name == "langsearch"
+        assert not runtime.bindings.fetch_view
         for member in search._pool._members:
             assert member.capacity is None
             assert member.rate is not None and member.rate.next_available_in_seconds() == 0
@@ -1039,13 +1119,13 @@ async def test_youcom_mcp_runtime_builds_without_secret(
         requests.append(request)
         return _youcom_mcp_response(request)
 
-    client_factory.transport = httpx.MockTransport(handler)
+    client_factory.handler = handler
     monkeypatch.setenv("YDC_API_KEY", "x")
-    registry = build_default_registry()
+    registry = builtin_definitions()
     resolved = resolve_config(
         _config({"youcom": _youcom_mcp_config()}),
         registry,
-        {"TEST_LLM": "x", "YDC_API_KEY": "x"},
+        {**runtime_environment(), "YDC_API_KEY": "x"},
     )
     [provider] = (p for p in resolved.providers if p.name == "youcom")
     assert provider.credentials[0].api_key is None
@@ -1056,11 +1136,13 @@ async def test_youcom_mcp_runtime_builds_without_secret(
         http_client_factory=client_factory,
     )
     try:
-        assert isinstance(only_member(runtime.web_search_providers[0]).adapter.web, YouComAdapter)
+        name = "youcom"
+        search, fetch = _pair(runtime, name)
+        assert isinstance(search._adapter(only_member(search).adapter), YouComSearch)
         assert len(client_factory.clients) == 3
         assert requests == []
-        assert await runtime.web_search_providers[0].search("runtime query") == []
-        candidate = await runtime.web_fetch_providers[0].fetch(_TARGET)
+        assert await search.search("runtime query") == []
+        candidate = await fetch.fetch(_TARGET)
         assert candidate.content == _BODY
         assert len(requests) == 2
         for request in requests:
@@ -1074,7 +1156,7 @@ async def test_youcom_mcp_runtime_builds_without_secret(
         await runtime.aclose()
 
 
-async def test_youcom_mcp_runtime_shares_adapter_executor_and_rate_gate(
+async def test_youcom_mcp_runtime_shares_executor_and_rate_gate(
     tmp_path: Path, client_factory: _ClientFactory
 ) -> None:
     runtime = await _build_runtime(
@@ -1083,15 +1165,17 @@ async def test_youcom_mcp_runtime_shares_adapter_executor_and_rate_gate(
         client_factory,
     )
     try:
-        [search] = runtime.web_search_providers
-        [fetch] = runtime.web_fetch_providers
-        assert search is cast(object, fetch)
-        assert isinstance(only_member(search).adapter.web, YouComAdapter)
-        assert only_member(search).adapter.web._secret is None
-        executor = only_member(search).adapter.web._http
-        assert only_member(search).adapter.web._http is executor
+        search, fetch = _pair(runtime, "youcom")
+        adapter = only_member(search).adapter.require_web(("search", "web"))
+        assert isinstance(adapter, YouComSearch)
+        assert adapter._secret is None
+        executor = adapter._http
+        contents = only_member(fetch).adapter.require_web(("contents", "fetch"))
+        assert isinstance(contents, YouComContents)
+        assert contents._http is executor
+        assert isinstance(executor, HttpExecutor)
         assert len(client_factory.clients) == 3
-        assert configured_capacity(runtime.web_search_providers[0]).limit == 7
+        assert configured_capacity(search).limit == 7
         gate = only_member(search).rate
         assert gate is not None
         assert executor._rate_gate is gate
@@ -1157,21 +1241,20 @@ async def test_youcom_runtime_rejects_invalid_protocol_credentials_before_http(
         requests.append(request)
         raise AssertionError("Invalid configuration must not issue HTTP requests")
 
-    client_factory.transport = httpx.MockTransport(handler)
+    client_factory.handler = handler
     try:
         with pytest.raises(ConfigFailure, match=message) as caught:
             resolved = resolve_config(
                 _config(
                     {
                         "youcom": {
-                            "web": {"enabled": True},
-                            "fetch": {"enabled": True},
+                            **_instances("youcom"),
                             "credentials": [options],
                         }
                     }
                 ),
-                build_default_registry(),
-                {"TEST_LLM": "x", **environment},
+                builtin_definitions(),
+                {**runtime_environment(), **environment},
             )
             await Runtime.build(
                 resolved,
@@ -1197,24 +1280,41 @@ async def test_youcom_mcp_runtime_obeys_capability_switches(
     search_enabled: bool,
     fetch_enabled: bool,
 ) -> None:
+    name = "youcom"
     options: dict[str, object] = {}
     if not search_enabled and not fetch_enabled:
-        options = {"api_key_env": "MISSING", "api_url": "https://api.you.com/mcp/unsupported"}
+        invalid = {"api_key_env": "MISSING", "api_url": "https://api.you.com/mcp/unsupported"}
+        with pytest.raises(
+            ConfigFailure,
+            match=(
+                r"^providers\.youcom\.credentials\[0\]\.api_url: "
+                r"Unsupported You\.com MCP endpoint$"
+            ),
+        ):
+            await _build_runtime(
+                tmp_path,
+                {"youcom": _youcom_mcp_config(search=False, fetch=False, **invalid)},
+                client_factory,
+            )
+        assert not client_factory.clients
+        options = {"api_key_env": "MISSING", "api_url": "https://ydc-index.io"}
     runtime = await _build_runtime(
         tmp_path,
         {"youcom": _youcom_mcp_config(search=search_enabled, fetch=fetch_enabled, **options)},
         client_factory,
     )
     try:
-        assert [provider.name for provider in runtime.web_search_providers] == (
-            ["youcom"] if search_enabled else []
+        find, read = _OPERATIONS[name]
+        assert tuple(runtime.bindings.search_view) == (
+            *((InstanceKey(name, find),) if search_enabled else ()),
+            InstanceKey("secondary", "web"),
         )
-        assert [provider.name for provider in runtime.web_fetch_providers] == (
-            ["youcom"] if fetch_enabled else []
+        assert tuple(runtime.bindings.fetch_view) == (
+            (InstanceKey(name, read),) if fetch_enabled else ()
         )
         assert len(client_factory.clients) == 2 + int(search_enabled or fetch_enabled)
         if not search_enabled and not fetch_enabled:
-            assert runtime.web_fetch_providers == ()
+            assert not runtime.bindings.fetch_view
     finally:
         await runtime.aclose()
 
@@ -1253,13 +1353,14 @@ async def test_youcom_mcp_search_and_fetch_share_concurrency(
     client_factory: _ClientFactory,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    name = "youcom"
     search_entered = asyncio.Event()
     release_search = asyncio.Event()
     fetch_entered = asyncio.Event()
     scheduler_waiting = asyncio.Event()
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "primary.example.test":
+        if request.url.host == "llm-primary.example.test":
             return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
         body = json.loads(request.content)
         if body["params"]["name"] == "you-search":
@@ -1269,15 +1370,18 @@ async def test_youcom_mcp_search_and_fetch_share_concurrency(
             fetch_entered.set()
         return _youcom_mcp_response(request)
 
-    client_factory.transport = httpx.MockTransport(handler)
+    client_factory.handler = handler
     runtime = await _build_runtime(
         tmp_path, {"youcom": _youcom_mcp_config(max_concurrency=1)}, client_factory
     )
-    logger = logging.getLogger("agent_search_gateway.scheduler.fetch")
+    logger = logging.getLogger("agent_search_gateway.fetch.sources")
     caplog.set_level(logging.DEBUG, logger=logger.name)
     waiting_handler = _SchedulerWaitingHandler(scheduler_waiting)
     logger.addHandler(waiting_handler)
     try:
+        search_target, fetch_target = _pair(runtime, name)
+        gate = configured_capacity(search_target)
+        assert configured_capacity(fetch_target) is gate
         async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
             search = tasks.create_task(
                 runtime.search_orchestrator.search(
@@ -1286,17 +1390,17 @@ async def test_youcom_mcp_search_and_fetch_share_concurrency(
             )
             await search_entered.wait()
             fetch = tasks.create_task(
-                runtime.fetch_orchestrator._scheduler.fetch_until_accepted(_TARGET)
+                runtime.fetch_orchestrator._scheduler.fetch_until_accepted(_TARGET, prepared={})
             )
             await scheduler_waiting.wait()
             assert not fetch_entered.is_set()
-            assert configured_capacity(runtime.web_search_providers[0]).in_use == 1
+            assert gate.in_use == 1
             release_search.set()
             await fetch_entered.wait()
         assert Path(search.result()).is_file()
         assert fetch.result().kind == "accepted"
-        assert configured_capacity(runtime.web_search_providers[0]).in_use == 0
-        assert configured_capacity(runtime.web_search_providers[0]).max_observed_in_use == 1
+        assert gate.in_use == 0
+        assert gate.max_observed_in_use == 1
     finally:
         release_search.set()
         logger.removeHandler(waiting_handler)
@@ -1344,11 +1448,9 @@ async def test_provider_credential_endpoints_and_options(tmp_path: Path, name: s
         else:
             member = {"api_url": "https://api.you.com/mcp/free"}
         members.append(member)
-    web: dict[str, object] = {
-        name: {"web": {"enabled": True}, "fetch": {"enabled": True}, "credentials": members}
-    }
-    registry = build_default_registry()
-    env_values = {"FIRST": "one", "SECOND": "two", "TEST_LLM": "example"}
+    web: dict[str, object] = {name: {**_instances(name), "credentials": members}}
+    registry = builtin_definitions()
+    env_values = {**runtime_environment(), "FIRST": "one", "SECOND": "two"}
     config = resolve_config(_config(web), registry, env_values)
     runtime = await Runtime.build(
         config,
@@ -1356,8 +1458,7 @@ async def test_provider_credential_endpoints_and_options(tmp_path: Path, name: s
         http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     try:
-        (search,) = runtime.web_search_providers
-        (fetch,) = runtime.web_fetch_providers
+        search, fetch = _pair(runtime, name)
         for _ in members:
             assert await search.search("test query") == []
         for _ in members:
@@ -1395,5 +1496,5 @@ def test_disabled_youcom_validates_url_without_loading_environment() -> None:
     )
     with pytest.raises(ConfigFailure, match=r"providers\.youcom\.credentials\[0\]\.api_url"):
         resolve_config(
-            _config({"youcom": declaration}), build_default_registry(), {"TEST_LLM": "model"}
+            _config({"youcom": declaration}), builtin_definitions(), runtime_environment()
         )

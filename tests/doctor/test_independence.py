@@ -7,9 +7,10 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, run_doctor
-from agent_search_gateway.paths import RuntimePaths
-from tests.doctor._support import environment_name, write_valid_config
+from agent_search_gateway.doctor import DoctorCheck, DoctorStatus
+from agent_search_gateway.doctor.checks import run_doctor
+from agent_search_gateway.storage.paths import RuntimePaths
+from tests.doctor._support import environment_name, write_instance_config
 
 _GATEWAY_DIAGNOSTICS = (
     "daemon running",
@@ -45,7 +46,7 @@ async def test_doctor_is_independent_of_gateway_socket_state(
         socket_directory / "s.sock",
         socket_directory / "results",
     )
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
     config_bytes = paths.config_file.read_bytes()
     server: asyncio.AbstractServer | None = None
     writers: list[asyncio.StreamWriter] = []
@@ -79,7 +80,11 @@ async def test_doctor_is_independent_of_gateway_socket_state(
             DoctorCheck(DoctorStatus.OK, "configuration valid"),
             DoctorCheck(
                 DoctorStatus.INFO,
-                "providers.primary: interfaces=fetch_llm, credential_strategy=round_robin",
+                "providers.primary.instances[0]: interface=processing",
+            ),
+            DoctorCheck(
+                DoctorStatus.INFO,
+                "providers.primary: credential_strategy=round_robin",
             ),
             DoctorCheck(DoctorStatus.OK, "providers.primary.credentials[0]: configuration valid"),
             DoctorCheck(
@@ -123,7 +128,7 @@ async def test_doctor_invalid_socket_parent_still_fails(
     paths = RuntimePaths(
         socket_directory / "config.toml", occupied / "s.sock", socket_directory / "results"
     )
-    write_valid_config(paths.config_file)
+    write_instance_config(paths.config_file)
 
     with monkeypatch.context() as guard:
         guard.setattr(asyncio.get_running_loop(), "create_unix_connection", _forbidden_connection)

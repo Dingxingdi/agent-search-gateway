@@ -5,9 +5,10 @@ import logging
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.llm.prompts import focus_summary_messages, judge_messages
-from agent_search_gateway.models import LLMInvocation, RetryPolicy
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
@@ -135,7 +136,7 @@ async def test_small_llm_body_is_byte_identical_at_and_below_limit(slack: int) -
 async def test_llm_retry_reuses_prepared_body_with_selected_auth(mode: str) -> None:
     from contextlib import AsyncExitStack
 
-    from agent_search_gateway.credential_pool import CredentialMember, CredentialPool
+    from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 
     requests: list[httpx.Request] = []
     policy = RetryPolicy(2, 0, 0, 1)
@@ -246,8 +247,8 @@ async def test_http_and_protocol_retries_reuse_the_same_prepared_llm_body() -> N
 async def test_preview_uses_the_transport_logger_for_credentials_crossing_input_cuts(
     http_level: int, protocol_level: int, late_debug: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from agent_search_gateway.body_preview import BodyScrubber
     from agent_search_gateway.input_limits import TruncatableMessage
+    from agent_search_gateway.observability.body_preview import BodyScrubber
 
     secret = (
         "[REDACTED_SECRET]PRIVATE_START"
@@ -348,7 +349,7 @@ async def test_llm_preview_input_and_log_limits_follow_actual_sent_bytes(
 
 
 async def test_concurrent_protocol_attempts_are_local_to_each_completion() -> None:
-    from agent_search_gateway.request_ids import bind_request_id
+    from agent_search_gateway.observability.request_ids import bind_request_id
 
     first_arrived = asyncio.Event()
     second_protocol_round = asyncio.Event()

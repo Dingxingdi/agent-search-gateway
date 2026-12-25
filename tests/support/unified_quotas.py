@@ -14,13 +14,14 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import load_toml, resolve_config
-from agent_search_gateway.credential_pool import CredentialPool
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.providers.defaults import build_default_registry
+from agent_search_gateway.credentials.pool import CredentialPool
+from agent_search_gateway.credentials.rate_limit import make_rate_gate
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.rate_limit import make_rate_gate
-from agent_search_gateway.runtime import HttpClientFactory, Runtime
-from agent_search_gateway.scheduler.llm import FetchLLMScheduler
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.runtime.bindings import bind_processing
+from agent_search_gateway.runtime.resources import HttpClientFactory
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.controlled import ManualClock
 
 MIGRATION_ENV = {"KEY_A": "shared", "KEY_B": "shared", "KEY_C": "independent"}
@@ -51,7 +52,7 @@ _QUOTA_TOML = """
 max_attempts = 2
 
 [providers.deepseek]
-web.enabled = true
+search = [{ name = "web", enabled = true }]
 use_proxy = true
 [[providers.deepseek.credentials]]
 api_url = "https://a.test"
@@ -64,7 +65,10 @@ type = "llm"
 protocol = "openai"
 api_endpoint = "chat_completions"
 use_proxy = false
-web = { enabled = true, model = "model" }
+instances = [
+    { interface = "web", enabled = true, model = "model" },
+    { interface = "processing", enabled = true, model = "model" },
+]
 [[providers.deepseek_llm.credentials]]
 api_url = "https://b.test"
 api_key_env = "KEY_B"
@@ -72,13 +76,13 @@ max_concurrency = 1
 rate_limits = [{ requests = 2, period_seconds = 10 }]
 
 [providers.valyu]
-web.enabled = true
+search = [{ name = "web", interface = "web", enabled = true }]
 [[providers.valyu.credentials]]
 api_url = "https://c.test"
 api_key_env = "KEY_C"
 
 [fetch_llm]
-providers = [{ provider = "deepseek_llm", model = "model" }]
+providers = [{ provider = "deepseek_llm", instance = "processing" }]
 """
 
 
@@ -88,13 +92,13 @@ class QuotaClock(ManualClock):
         self._waiting: asyncio.Queue[float] = asyncio.Queue()
         for factory in (CredentialPool, HttpExecutor, make_rate_gate):
             monkeypatch.setattr(
-                f"agent_search_gateway.runtime.{factory.__name__}",
+                f"agent_search_gateway.runtime.resources.{factory.__name__}",
                 partial(factory, monotonic=self.monotonic, sleep=self.sleep),
             )
 
         monkeypatch.setattr(
-            "agent_search_gateway.runtime.FetchLLMScheduler",
-            partial(FetchLLMScheduler, monotonic=self.monotonic),
+            "agent_search_gateway.runtime.assembly.bind_processing",
+            partial(bind_processing, monotonic=self.monotonic),
         )
 
     async def sleep(self, seconds: float) -> None:
@@ -111,7 +115,7 @@ async def quota_runtime(
 ) -> AsyncIterator[Runtime]:
     paths = RuntimePaths(home / "config.toml", home / "daemon.sock", home / "results")
     paths.config_file.write_text(toml, encoding="utf-8")
-    config = resolve_config(load_toml(paths.config_file), build_default_registry(), env)
+    config = resolve_config(load_toml(paths.config_file), builtin_definitions(), env)
     runtime = await Runtime.build(config, paths, http_client_factory=factory)
     try:
         yield runtime

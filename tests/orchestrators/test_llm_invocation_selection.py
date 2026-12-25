@@ -1,25 +1,53 @@
+import tomllib
+from collections.abc import AsyncIterator, Mapping
+from contextlib import aclosing
+
+import httpx
 import pytest
 
+from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
-from agent_search_gateway.models import LLMInvocation, SearchEntry, SearchRequest
-from agent_search_gateway.orchestrators.search_plan import LLMCall, prepare_calls
-from agent_search_gateway.search_request import parse_search_request
+from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime.bindings import BoundInstance, build_bindings
+from agent_search_gateway.search.plan import LLMCall, prepare_plan
+from tests.support.http import recording_response_transport
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 
 
-def _invocations() -> tuple[LLMInvocation, ...]:
-    return (
-        LLMInvocation("openai_main", "gpt-5", {"temperature": 0.1}),
-        LLMInvocation("deepseek_main", "deepseek-v3"),
-        LLMInvocation("azure_main", "gpt-5"),
-    )
+@pytest.fixture
+async def view() -> AsyncIterator[Mapping[InstanceKey, BoundInstance]]:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    for name, model in (
+        ("openai_main", "gpt-5"),
+        ("deepseek_main", "deepseek-v3"),
+        ("azure_main", "gpt-5"),
+    ):
+        rows: list[dict[str, object]] = [{"enabled": True, "model": model}]
+        if name == "openai_main":
+            rows[0]["extra_body"] = {"temperature": 0.1}
+            rows.append({"enabled": True, "name": "small", "model": "gpt-5-mini"})
+        data["providers"][name] = {
+            "type": "llm",
+            "protocol": "openai",
+            "api_endpoint": "chat_completions",
+            "credentials": [{"api_url": "https://llm.test", "api_key_env": "POST_KEY"}],
+            "instances": rows,
+        }
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
+    transport, sent = recording_response_transport(500, b"")
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=transport)
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as bindings:
+        yield bindings.search_view
+    assert not sent
 
 
-def _plan(request: SearchRequest, invocations: tuple[LLMInvocation, ...]) -> list[LLMCall]:
-    calls = prepare_calls(
-        request,
-        llm_invocations=invocations,
-        llm_protocols={item.provider: ("openai", "chat_completions") for item in invocations},
-    )
+def _plan(request: SearchRequest, view: Mapping[InstanceKey, BoundInstance]) -> list[LLMCall]:
+    calls = prepare_plan(request, view).require_calls()
     selected = [call for call in calls if isinstance(call, LLMCall)]
     assert len(calls) == len(selected)
     return selected
@@ -32,6 +60,7 @@ def _plan(request: SearchRequest, invocations: tuple[LLMInvocation, ...]) -> lis
             None,
             [
                 ("openai_main", "gpt-5", 0),
+                ("openai_main", "gpt-5-mini", 0),
                 ("deepseek_main", "deepseek-v3", 0),
                 ("azure_main", "gpt-5", 0),
             ],
@@ -39,43 +68,53 @@ def _plan(request: SearchRequest, invocations: tuple[LLMInvocation, ...]) -> lis
         (
             {
                 "openai_main": (
-                    SearchEntry(interface="web"),
-                    SearchEntry(model="gpt-5-mini", interface="web"),
+                    SearchEntry("web"),
+                    SearchEntry("small"),
                 )
             },
             [("openai_main", "gpt-5", 0), ("openai_main", "gpt-5-mini", 1)],
         ),
         (
             {
-                "azure_main": (SearchEntry(model="gpt-5", interface="web"),),
-                "openai_main": (SearchEntry(model="gpt-5", interface="web"),),
+                "azure_main": (SearchEntry("web"),),
+                "openai_main": (SearchEntry("web"),),
             },
             [("openai_main", "gpt-5", 0), ("azure_main", "gpt-5", 0)],
         ),
         (
-            {"openai_main": (SearchEntry(model="gpt-5", interface="web"),)},
+            {"openai_main": (SearchEntry("web"),)},
             [("openai_main", "gpt-5", 0)],
         ),
     ],
 )
 def test_llm_selection_matrix_preserves_alias_and_entry_order(
-    providers: dict[str, tuple[SearchEntry, ...]] | None, expected: list[tuple[str, str, int]]
+    view: Mapping[InstanceKey, BoundInstance],
+    providers: dict[str, tuple[SearchEntry, ...]] | None,
+    expected: list[tuple[str, str, int]],
 ) -> None:
-    defaults = _invocations()
-    selected = _plan(SearchRequest(question="q", providers=providers), defaults)
+    defaults = [item.resolved.invocation for item in view.values()]
+    request = SearchRequest(question="q", providers=providers)
+    selected = _plan(request, view)
     assert [
         (call.key.provider, call.invocation.model, call.ordinal) for call in selected
     ] == expected
-    assert all(call.invocation is not default for call in selected for default in defaults)
-    assert defaults == _invocations()
+    repeated = _plan(request, view)
+    for first, second in zip(selected, repeated, strict=True):
+        assert first.client is second.client
+        assert first.invocation == second.invocation
+        assert first.invocation is not second.invocation
+        assert first.invocation.extra_body is not second.invocation.extra_body
+    assert defaults == [item.resolved.invocation for item in view.values()]
 
 
-def test_duplicate_pair_retains_distinct_extra_body_and_identity() -> None:
-    defaults = _invocations()
-    first = SearchEntry(interface="web")
-    second = SearchEntry(extra_body={"temperature": 0.9}, interface="web")
+def test_duplicate_pair_retains_distinct_extra_body_and_identity(
+    view: Mapping[InstanceKey, BoundInstance],
+) -> None:
+    defaults = [item.resolved.invocation for item in view.values()]
+    first = SearchEntry("web")
+    second = SearchEntry("web", {"temperature": 0.9})
     request = SearchRequest(question="q", providers={"openai_main": (first, second, first)})
-    calls = _plan(request, defaults)
+    calls = _plan(request, view)
     assert [call.ordinal for call in calls] == [0, 1, 2]
     assert [call.invocation.model for call in calls] == ["gpt-5"] * 3
     assert [call.invocation.extra_body for call in calls] == [
@@ -85,8 +124,14 @@ def test_duplicate_pair_retains_distinct_extra_body_and_identity() -> None:
     ]
     assert len({id(call.invocation) for call in calls}) == 3
     assert len({id(call.invocation.extra_body) for call in calls}) == 3
-    assert defaults == _invocations()
+    assert defaults == [item.resolved.invocation for item in view.values()]
     assert second.extra_body == {"temperature": 0.9}
+
+
+_INVALID = (
+    "Invalid search providers. Entries accept only instance and extra_body. "
+    "Use 'asg status' to choose an instance."
+)
 
 
 @pytest.mark.parametrize(
@@ -94,25 +139,25 @@ def test_duplicate_pair_retains_distinct_extra_body_and_identity() -> None:
     [
         ("OPENAI_MAIN", {}, "Search selector has no enabled match"),
         (" openai_main ", {}, "Search selector has no enabled match"),
-        ("", {}, "Invalid search providers"),
-        (" \t ", {"model": "gpt-5"}, "Invalid search providers"),
-        ("openai_main", {"model": ""}, "Invalid search providers"),
-        ("openai_main", {"model": " \t "}, "Invalid search providers"),
+        ("", {}, _INVALID),
+        (" \t ", {"model": "gpt-5"}, _INVALID),
+        ("openai_main", {"model": ""}, _INVALID),
+        ("openai_main", {"model": " \t "}, _INVALID),
     ],
 )
 def test_llm_selector_exactness_and_blank_values(
-    selector: str, entry: dict[str, str], message: str
+    view: Mapping[InstanceKey, BoundInstance], selector: str, entry: dict[str, str], message: str
 ) -> None:
     with pytest.raises(InputFailure) as error:
         request = parse_search_request({"question": "q", "providers": {selector: [entry]}})
-        _plan(request, _invocations())
+        _plan(request, view)
     assert error.value.code is ErrorCode.BAD_REQUEST
     assert error.value.message == message
 
 
 def test_llm_empty_runtime_distinguishes_invalid_and_unavailable_selection() -> None:
     with pytest.raises(ExecutionFailure) as error:
-        _plan(SearchRequest(question="q"), ())
+        _plan(SearchRequest(question="q"), {})
     assert error.value.code is ErrorCode.NO_SEARCH_PROVIDERS
     assert (
         error.value.message
@@ -122,9 +167,9 @@ def test_llm_empty_runtime_distinguishes_invalid_and_unavailable_selection() -> 
         _plan(
             SearchRequest(
                 question="q",
-                providers={"missing": (SearchEntry(model="missing-model", interface="web"),)},
+                providers={"missing": (SearchEntry("missing"),)},
             ),
-            (),
+            {},
         )
 
 
@@ -134,9 +179,9 @@ def test_llm_options_cannot_target_a_separate_alias(selector: str) -> None:
         parse_search_request(
             {
                 "question": "prompt",
-                "providers": {"deepseek_main": [{"interface": "web"}]},
+                "providers": {"deepseek_main": [{"instance": "web"}]},
                 "options": {selector: {}},
             }
         )
     assert error.value.code is ErrorCode.BAD_REQUEST
-    assert error.value.message == "Unknown search request field"
+    assert error.value.message == "Invalid search request. See 'asg status' for instances."

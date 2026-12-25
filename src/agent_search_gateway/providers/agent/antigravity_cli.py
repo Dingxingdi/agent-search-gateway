@@ -14,6 +14,8 @@ from decimal import Decimal
 from tempfile import TemporaryDirectory
 
 from ...concurrency import CapacityGate
+from ...contracts.execution import ChatMessage
+from ...credentials.rate_limit import RateLimitWaitTimeout
 from ...errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ...input_limits import InputBudgetUnfit, PreparedInput, fit_messages_to_budget
 from ...observability import (
@@ -22,9 +24,7 @@ from ...observability import (
     log_upstream_body_preview,
     make_input_preview_projector,
 )
-from ...rate_limit import RateLimitWaitTimeout
-from ..contracts import ChatMessage
-from ..diagnostics import best_effort_diagnostics, safe_diagnostic_fields
+from ...observability.diagnostics import best_effort_diagnostics, safe_diagnostic_fields
 from .options import is_safe_agent_model
 
 _BASE_ENVIRONMENT = (
@@ -72,6 +72,12 @@ def _reject_constant(value: str) -> None:
     raise ValueError("Nonstandard JSON constant")
 
 
+def _echoes_argv(output: bytes | bytearray) -> bool:
+    # Both switches are mandatory even for an unpinned launch. They survive quoting
+    # in JSON, shell commands and Python list representations of the argument list.
+    return b"--output-format" in output and b"--print-timeout" in output
+
+
 def _decode_terminal_response(
     stdout: bytes | bytearray, returncode: int, *, diagnostics: dict[str, object] | None = None
 ) -> str:
@@ -86,7 +92,9 @@ def _decode_terminal_response(
         raise ProtocolFailure(
             ErrorCode.PROTOCOL_ERROR, "Invalid Agent terminal envelope", reason="invalid_json"
         )
-    private = agent_model_is_private()
+    # A failed CLI can repeat the entire command in its error message, which is
+    # recorded separately from the optional stdout preview.
+    private = agent_model_is_private() or (envelope["status"] != "SUCCESS" and _echoes_argv(stdout))
     if diagnostics is not None:
         diagnostics.update(
             best_effort_diagnostics(
@@ -527,7 +535,9 @@ async def run_antigravity(
                                 attempt=1,
                                 transport="agent_cli",
                                 prepared_body=prepared,
-                                response_body=lambda: bytes(stdout_capture),
+                                response_body=lambda: (
+                                    None if _echoes_argv(stdout_capture) else bytes(stdout_capture)
+                                ),
                                 response_body_bytes=stdout_count.observed,
                                 response_incomplete=stdout_incomplete,
                             )

@@ -4,24 +4,8 @@ from typing import Literal
 import pytest
 
 from agent_search_gateway.errors import ParserFailure
-from agent_search_gateway.paper_search_parser import parse_paper_markdown
-
-VALID_BLOCK = """## Paper
-Title: Example Paper
-Authors: Alice Example; Bob Example
-Abstract: Example abstract.
-DOI: 10.1000/EXAMPLE
-arXiv: 2401.12345v2
-Published: 2024-01-02
-Updated: 2024-02-03
-URL: https://EXAMPLE.com/paper
-PDF: https://example.com/paper.pdf
-Venue: ExampleConf
-Topics: Machine Learning; AI
-Citations: 17
-Open Access: true
-OA Status: gold
-License: cc-by"""
+from agent_search_gateway.search.paper_parser import parse_paper_markdown
+from tests.support.agent_search import VALID_BLOCK
 
 
 @pytest.mark.parametrize(

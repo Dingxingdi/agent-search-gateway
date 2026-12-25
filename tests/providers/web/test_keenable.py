@@ -7,12 +7,13 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ExecutionFailure, ProtocolFailure
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import DiagnosticText, SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit
 from agent_search_gateway.providers.http import HttpExecutor, ProviderResponseFailure
-from agent_search_gateway.providers.web.keenable import KeenableAdapter
+from agent_search_gateway.providers.native.keenable.fetch import KeenableFetch
+from agent_search_gateway.providers.native.keenable.search import KeenableSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
@@ -26,7 +27,7 @@ def _fixture(name: str) -> object:
 
 async def test_search_maps_keyed_results() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     assert await adapter.search("合成查询") == [
@@ -37,7 +38,7 @@ async def test_search_maps_keyed_results() -> None:
 
 async def test_search_sends_only_query_by_default() -> None:
     http = RecordingJsonExecutor([_fixture("search_success.json")])
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     await adapter.search("合成查询")
@@ -58,7 +59,7 @@ async def test_search_accepts_optional_snippet(snippet: object) -> None:
     http = RecordingJsonExecutor(
         [{"results": [{"url": "https://example.com/a", "title": "A", "snippet": snippet}]}]
     )
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     assert await adapter.search("合成查询") == [KeywordSearchHit("https://example.com/a", "A")]
@@ -67,7 +68,7 @@ async def test_search_accepts_optional_snippet(snippet: object) -> None:
 async def test_search_preserves_valid_results(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     http = RecordingJsonExecutor([_fixture("search_partial.json")])
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     assert await adapter.search("合成查询") == [
@@ -103,7 +104,7 @@ async def test_search_rejects_embedded_keyed_error(caplog: pytest.LogCaptureFixt
         return httpx.Response(200, json=_fixture("search_error.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = KeenableAdapter(
+        adapter = KeenableSearch(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
@@ -126,7 +127,7 @@ async def test_search_parser_rejects_explicit_error_without_inspector() -> None:
     http = RecordingJsonExecutor(
         [{"error": "PRIVATE_ERROR", "code": "invalid_api_key", "results": []}]
     )
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     with pytest.raises(ExecutionFailure, match="provider reported failure"):
@@ -136,7 +137,7 @@ async def test_search_parser_rejects_explicit_error_without_inspector() -> None:
 @pytest.mark.parametrize("root", ["https://custom.example/api", "https://custom.example/api/"])
 async def test_search_uses_configured_root(root: str) -> None:
     http = RecordingJsonExecutor([{"results": []}])
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", api_url=root, secret=SecretValue("synthetic-key"), http_executor=http
     )
     assert await adapter.search("合成查询") == []
@@ -146,7 +147,7 @@ async def test_search_uses_configured_root(root: str) -> None:
 async def test_search_returns_valid_empty_results(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     http = RecordingJsonExecutor([_fixture("search_empty.json")])
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     assert await adapter.search("合成查询") == []
@@ -162,7 +163,7 @@ async def test_search_returns_valid_empty_results(caplog: pytest.LogCaptureFixtu
 async def test_search_all_invalid_results(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     http = RecordingJsonExecutor([{"results": [None, {"url": "bad", "title": "A"}]}])
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     assert await adapter.search("合成查询") == []
@@ -183,7 +184,7 @@ async def test_search_all_invalid_results(caplog: pytest.LogCaptureFixture) -> N
 )
 async def test_search_rejects_invalid_results_envelope(payload: object) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     with pytest.raises(ExecutionFailure) as caught:
@@ -195,7 +196,7 @@ async def test_search_ignores_description_without_snippet() -> None:
     http = RecordingJsonExecutor(
         [{"results": [{"url": "https://example.com/a", "title": "", "description": "deprecated"}]}]
     )
-    adapter = KeenableAdapter(
+    adapter = KeenableSearch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     assert await adapter.search("合成查询") == [KeywordSearchHit("https://example.com/a")]
@@ -234,7 +235,7 @@ async def test_search_business_errors_are_terminal_and_safe(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = KeenableAdapter(
+        adapter = KeenableSearch(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
@@ -262,7 +263,7 @@ async def test_search_never_falls_back_to_public_endpoint(status: int) -> None:
         return httpx.Response(status, json=_fixture("search_error.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = KeenableAdapter(
+        adapter = KeenableSearch(
             name="keenable",
             secret=SecretValue("synthetic-key"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
@@ -300,7 +301,7 @@ async def test_search_response_diagnostics(
         headers={"content-type": "application/json"},
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        adapter = KeenableAdapter(
+        adapter = KeenableSearch(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="keenable"),
@@ -320,7 +321,7 @@ async def test_search_response_diagnostics(
 async def test_fetch_encodes_target_url_once() -> None:
     target = normalize_url("https://example.com/中文?q=a+b&next=中文#fragment")
     http = RecordingJsonExecutor([{"url": str(target), "content": "Body"}])
-    adapter = KeenableAdapter(
+    adapter = KeenableFetch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     await adapter.fetch(target)
@@ -339,7 +340,7 @@ async def test_fetch_encodes_target_url_once() -> None:
 
 async def test_fetch_maps_markdown_content() -> None:
     http = RecordingJsonExecutor([_fixture("fetch_success.json")])
-    adapter = KeenableAdapter(
+    adapter = KeenableFetch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     result = await adapter.fetch(normalize_url("https://example.com/final"))
@@ -350,7 +351,7 @@ async def test_fetch_maps_markdown_content() -> None:
 async def test_fetch_rejects_empty_content(content: object) -> None:
     payload = {"url": "https://example.com/final", "content": content}
     http = RecordingJsonExecutor([payload])
-    adapter = KeenableAdapter(
+    adapter = KeenableFetch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     with pytest.raises(ExecutionFailure) as caught:
@@ -370,7 +371,7 @@ async def test_fetch_rejects_empty_content(content: object) -> None:
 )
 async def test_fetch_rejects_invalid_envelope(payload: object) -> None:
     http = RecordingJsonExecutor([payload])
-    adapter = KeenableAdapter(
+    adapter = KeenableFetch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     with pytest.raises(ExecutionFailure) as caught:
@@ -384,7 +385,7 @@ async def test_fetch_rejects_invalid_envelope(payload: object) -> None:
 )
 async def test_fetch_requires_valid_returned_url(returned_url: object) -> None:
     http = RecordingJsonExecutor([{"url": returned_url, "content": "PRIVATE_BODY"}])
-    adapter = KeenableAdapter(
+    adapter = KeenableFetch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     with pytest.raises(ExecutionFailure) as caught:
@@ -404,7 +405,7 @@ async def test_fetch_parser_prioritizes_flat_error_without_inspector() -> None:
             }
         ]
     )
-    adapter = KeenableAdapter(
+    adapter = KeenableFetch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     with pytest.raises(ExecutionFailure, match="provider reported failure") as caught:
@@ -436,7 +437,7 @@ async def test_fetch_business_errors_are_terminal_and_safe(
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = KeenableAdapter(
+        adapter = KeenableFetch(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
@@ -460,7 +461,7 @@ async def test_fetch_allows_documented_final_url() -> None:
     http = RecordingJsonExecutor(
         [{"url": "https://example.org/redirected", "content": "Plain text without a heading."}]
     )
-    adapter = KeenableAdapter(
+    adapter = KeenableFetch(
         name="keenable", secret=SecretValue("synthetic-key"), http_executor=http
     )
     result = await adapter.fetch(normalize_url("https://example.com/original"))
@@ -470,7 +471,7 @@ async def test_fetch_allows_documented_final_url() -> None:
 @pytest.mark.parametrize("root", ["https://custom.example/api", "https://custom.example/api/"])
 async def test_fetch_omits_live_and_uses_keyed_endpoint(root: str) -> None:
     http = RecordingJsonExecutor([_fixture("fetch_success.json")])
-    adapter = KeenableAdapter(
+    adapter = KeenableFetch(
         name="keenable", api_url=root, secret=SecretValue("synthetic-key"), http_executor=http
     )
     await adapter.fetch(normalize_url("https://example.com/a"))
@@ -498,7 +499,7 @@ async def test_fetch_fixture_failures_have_safe_diagnostics(
         return httpx.Response(200, json=payload)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = KeenableAdapter(
+        adapter = KeenableFetch(
             name="keenable",
             secret=SecretValue("PRIVATE_AUTH"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),
@@ -523,7 +524,7 @@ async def test_fetch_uses_shared_http_attempt_budget(status: int, attempts: int)
         return httpx.Response(status, json=_fixture("fetch_error.json"))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        adapter = KeenableAdapter(
+        adapter = KeenableFetch(
             name="keenable",
             secret=SecretValue("synthetic-key"),
             http_executor=HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="keenable"),

@@ -7,10 +7,16 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedRatePolicy, ResolvedRateWindow
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    ResolvedRateWindow,
+    SelectionBudget,
+    initial_rate_budget,
+)
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from agent_search_gateway.input_limits import PreparedInput
-from agent_search_gateway.models import RetryPolicy
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.providers.http import (
     HttpExecutor,
@@ -18,7 +24,6 @@ from agent_search_gateway.providers.http import (
     ProviderResponseFailure,
 )
 from agent_search_gateway.providers.response import ResponseContext
-from agent_search_gateway.rate_limit import RateGate, SelectionBudget, initial_rate_budget
 from tests.support.controlled import ManualClock
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.response_decoding import json_decode_calls, wire_decode_counts
@@ -49,6 +54,47 @@ class _BlockedBody(httpx.AsyncByteStream):
 
     async def aclose(self) -> None:
         self.closes += 1
+
+
+@pytest.mark.parametrize("during_read", [True, False])
+@pytest.mark.parametrize("close_fails", [True, False])
+async def test_repeated_cancellation_joins_stream_close(
+    during_read: bool, close_fails: bool
+) -> None:
+    closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class SlowClose(_BlockedBody):
+        async def aclose(self) -> None:
+            await super().aclose()
+            closing.set()
+            await release.wait()
+            closed.set()
+            if close_fails:
+                raise RuntimeError("close failed")
+
+    stream = SlowClose(fail=False)
+    if not during_read:
+        stream.resume.set()
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    async with httpx.AsyncClient(transport=transport) as client, asyncio.timeout(2):
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 1), provider_name="test")
+        task = asyncio.create_task(
+            executor.request_text("GET", "https://example.test", stage="search")
+        )
+        try:
+            await stream.started.wait()
+            if during_read:
+                task.cancel()
+            await closing.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert closed.is_set()
+        assert stream.reads == stream.closes == 1
 
 
 @pytest.mark.parametrize("outcome", ["last", "read_error", "cancel", "reject"])
@@ -402,7 +448,7 @@ async def test_preview_logging_time_is_excluded_from_http_attempt_elapsed(mode: 
 async def test_http_preview_pairs_each_retry_with_its_own_response() -> None:
     from logging.handlers import BufferingHandler
 
-    from agent_search_gateway.request_ids import bind_request_id
+    from agent_search_gateway.observability.request_ids import bind_request_id
 
     logger, stream = structured_test_logger("tests.http.preview.retry")
     records = BufferingHandler(30)
@@ -1623,10 +1669,10 @@ async def test_http_status_exhaustion_carries_last_response_diagnostics() -> Non
 async def test_http_status_overrides_successful_content_diagnostics(
     caplog: pytest.LogCaptureFixture, provider: str, recovers: bool
 ) -> None:
-    from agent_search_gateway.providers.academic.arxiv import (
+    from agent_search_gateway.providers.native.arxiv.query import (
         _response_diagnostics as arxiv_diagnostics,
     )
-    from agent_search_gateway.providers.academic.dblp import (
+    from agent_search_gateway.providers.native.dblp.search_publ import (
         _response_diagnostics as dblp_diagnostics,
     )
 

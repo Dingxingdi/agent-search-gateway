@@ -13,9 +13,11 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from agent_search_gateway.config.resolve import ResolvedConfig
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE
-from agent_search_gateway.providers import _alphaxiv_mcp as mcp
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.providers.native.alphaxiv import transport as mcp
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.integration import test_live_alphaxiv_epochal as live
 from tests.support.alphaxiv import AlphaXivRecorder, read_call, tool_response
 
@@ -143,6 +145,55 @@ async def test_positive_simulation_is_never_live(case: str, tmp_path: Path) -> N
         assert marker not in repr(report)
 
 
+async def test_discovery_must_validate_its_own_results_after_successful_lookup(
+    tmp_path: Path,
+) -> None:
+    original = live._search
+
+    async def broken_result(runtime: Runtime, paths: RuntimePaths, probe: live._Probe) -> int:
+        count = await original(runtime, paths, probe)
+        if "discover_papers" in probe.report.attempts:
+            raise ValueError("private result failure")
+        return count
+
+    with patch.object(live, "_search", broken_result):
+        report = await live._run("alphaxiv_search", _ENV, tmp_path, httpx.MockTransport(_positive))
+    assert report.cleanup and report.admitted == 1
+    assert report.attempts["discover_papers"].hits
+    assert report.category() == "discover_papers/not_admitted"
+    assert "private result failure" not in repr(report)
+
+
+async def test_wrong_alphaxiv_instance_is_blocked_before_the_first_send(tmp_path: Path) -> None:
+    recorder = AlphaXivRecorder()
+    original = live._resolved
+
+    def swapped(case: str, key: str, operation: str) -> ResolvedConfig:
+        other = "discover_papers" if operation == "lookup_paper" else "lookup_paper"
+        return original(case, key, other)
+
+    with patch.object(live, "_resolved", swapped):
+        report = await live._run("alphaxiv_search", _ENV, tmp_path, httpx.MockTransport(recorder))
+    assert report.category() == "request_contract"
+    assert not recorder.calls and not report.attempts and report.cleanup
+
+
+async def test_both_alphaxiv_instances_are_checked_before_paid_work(tmp_path: Path) -> None:
+    recorder = AlphaXivRecorder()
+    original = live._resolved
+
+    def missing(case: str, key: str, operation: str) -> ResolvedConfig:
+        if operation == "discover_papers":
+            raise ValueError("private invalid configuration")
+        return original(case, key, operation)
+
+    with patch.object(live, "_resolved", missing):
+        report = await live._run("alphaxiv_search", _ENV, tmp_path, httpx.MockTransport(recorder))
+    assert report.category() == "setup_failure"
+    assert not recorder.calls and not report.attempts
+    assert "private invalid configuration" not in repr(report)
+
+
 async def test_partial_search_does_not_mask_a_failed_tool(tmp_path: Path) -> None:
     async def partial(request: httpx.Request) -> httpx.Response:
         if read_call(request).name == "discover_papers":
@@ -230,19 +281,30 @@ async def test_cleanup_checks_the_actual_transport(tmp_path: Path) -> None:
     assert "private close failure" not in repr(report)
 
 
-@pytest.mark.parametrize("case", _CASES)
-def test_configuration_isolated_to_one_native_member(case: str) -> None:
-    resolved = live._resolved(case, _KEY)
+@pytest.mark.parametrize(
+    ("case", "operation"),
+    [
+        ("alphaxiv_search", "lookup_paper"),
+        ("alphaxiv_search", "discover_papers"),
+        ("alphaxiv_fetch", "get_paper_content"),
+        ("epochal_search", "search"),
+        ("epochal_fetch", "fetch"),
+    ],
+)
+def test_configuration_isolated_to_one_native_member(case: str, operation: str) -> None:
+    resolved = live._resolved(case, _KEY, operation)
     assert resolved.retry.max_attempts == 1
     assert 0 < resolved.retry.request_timeout_seconds < 110
     provider, postprocessor = resolved.providers
     assert provider.kind == "native" and postprocessor.kind == "llm"
-    assert not postprocessor.interfaces
+    assert [row.interface for row in postprocessor.instances] == ["processing"]
     assert len(provider.credentials) == 1 and provider.name == case.split("_")[0]
     interface = (
         "academic" if case == "alphaxiv_search" else ("web" if case.endswith("search") else "fetch")
     )
-    assert set(provider.interfaces) == {interface}
+    (instance,) = provider.instances
+    assert instance.enabled and instance.interface == interface
+    assert instance.key.instance == operation == instance.endpoint
 
 
 @pytest.mark.parametrize("status", [401, 402, 403, 429, 503])

@@ -10,7 +10,6 @@ import re
 import time
 from collections.abc import Mapping
 from contextlib import ExitStack, suppress
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -21,20 +20,22 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from agent_search_gateway.config import ResolvedConfig
+from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.options import NativeOptions
+from agent_search_gateway.contracts.requests import SearchRequest, URLFetchRequest
+from agent_search_gateway.contracts.results import PaperSearchHit, StageDecision
 from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, InputFailure
-from agent_search_gateway.models import SearchRequest, StageDecision, URLStatus
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.provider_options import NativeOptions
-from agent_search_gateway.providers import _alphaxiv_mcp as mcp
-from agent_search_gateway.providers.academic.alphaxiv import AlphaXivProvider
-from agent_search_gateway.providers.contracts import PaperSearchHit
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.runtime import Runtime
-from agent_search_gateway.search_result_urls import (
+from agent_search_gateway.providers.native.alphaxiv import transport as mcp
+from agent_search_gateway.providers.native.alphaxiv.common import AlphaXivSearchClient
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.search.urls import (
     InvalidSearchResultRedirect,
     unwrap_search_result_url,
 )
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.live_config import build_live_config, key_env
 
@@ -144,15 +145,14 @@ def _inspect_layout(attempt: _Attempt, text: str) -> None:
 class _Probe:
     def __init__(self, case: str, *, simulated: bool) -> None:
         self.report = _Report(case, simulated)
-        names = _OPERATIONS[case]
-        self.operation = ContextVar("operation", default=names[0] if len(names) == 1 else "")
+        self.operation = _OPERATIONS[case][0]
         self.ids: set[bytes] = set()
         self.metadata: set[bytes] = set()
         self.body: bytes | None = None
 
     def guard(self, request: httpx.Request, key: str) -> _Attempt:
         """Fail closed before any unrelated, malformed or repeated send."""
-        name = self.operation.get()
+        name = self.operation
         if name in self.report.attempts:
             self.report.failure = "duplicate_send"
             raise ValueError("duplicate_send")
@@ -205,7 +205,7 @@ class _Probe:
         return json.dumps(body, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
     def decoded(self, value: object) -> None:
-        name = self.operation.get()
+        name = self.operation
         attempt = self.report.attempts[name]
         if name in ("lookup_paper", "discover_papers") and isinstance(value, str):
             _inspect_layout(attempt, value)
@@ -319,10 +319,10 @@ def _observe(stack: ExitStack, probe: _Probe) -> None:
     """Observe the original decoder and branch projection without reading the stream."""
     original_request = HttpExecutor.request_json
     original_text = mcp._tool_text
-    original_branch = AlphaXivProvider._search_branch
+    original_branch = AlphaXivSearchClient._search_branch
 
     def tool_text(reply: Mapping[str, object]) -> str | None:
-        attempt = probe.report.attempts[probe.operation.get()]
+        attempt = probe.report.attempts[probe.operation]
         result = reply.get("result")
         if isinstance(result, dict) and isinstance(result.get("content"), list):
             attempt.shape["blocks"] = len(result["content"])
@@ -338,49 +338,41 @@ def _observe(stack: ExitStack, probe: _Probe) -> None:
             probe.decoded(value)
             return value
         finally:
-            attempt = probe.report.attempts.get(probe.operation.get())
+            attempt = probe.report.attempts.get(probe.operation)
             if attempt is not None:
                 attempt.elapsed_ms = round((time.monotonic() - started) * 1000)
 
     async def branch(
-        provider: AlphaXivProvider,
+        provider: AlphaXivSearchClient,
         tool: Literal["lookup_paper", "discover_papers"],
         arguments: NativeOptions,
     ) -> list[PaperSearchHit]:
-        token = probe.operation.set(tool)
-        try:
-            hits = await original_branch(provider, tool, arguments)
-            attempt = probe.report.attempts[tool]
-            attempt.hits = sum(
-                bool(hit.source_id.strip() and hit.title.strip() and hit.url.strip())
-                for hit in hits
-            )
-            attempt.outcome = "success" if attempt.hits else "zero_hits"
-            return hits
-        finally:
-            probe.operation.reset(token)
+        # Validate the request against the selected operation, independent of the adapter.
+        hits = await original_branch(provider, tool, arguments)
+        attempt = probe.report.attempts[probe.operation]
+        attempt.hits = sum(
+            bool(hit.source_id.strip() and hit.title.strip() and hit.url.strip()) for hit in hits
+        )
+        attempt.outcome = "success" if attempt.hits else "zero_hits"
+        return hits
 
     stack.enter_context(patch.object(HttpExecutor, "request_json", request))
     if probe.report.case.startswith("alphaxiv"):
         stack.enter_context(patch.object(mcp, "_tool_text", tool_text))
     if probe.report.case == "alphaxiv_search":
-        stack.enter_context(patch.object(AlphaXivProvider, "_search_branch", branch))
+        stack.enter_context(patch.object(AlphaXivSearchClient, "_search_branch", branch))
 
 
-def _resolved(case: str, key: str) -> ResolvedConfig:
-    provider, stage = case.split("_")
-    interface = (
-        "academic" if case == "alphaxiv_search" else ("web" if stage == "search" else "fetch")
-    )
-    # Keep the two small, bounded search requests checked by the wire observer.
-    options = {"difficulty": 3} if interface == "academic" else {"num_results": 3}
+def _resolved(case: str, key: str, operation: str) -> ResolvedConfig:
+    provider = case.split("_")[0]
+    assert operation in _OPERATIONS[case]
+    options = {"difficulty": 3} if operation == "discover_papers" else {"num_results": 3}
     return build_live_config(
-        provider,
-        interface,
+        InstanceKey(provider, operation),
         {key_env(provider): key},
         attempts=1,
         timeout=90,
-        extra_body=options if stage == "search" else None,
+        extra_body=options if operation in ("discover_papers", "search") else None,
     )
 
 
@@ -434,7 +426,7 @@ async def _fetch(runtime: Runtime, probe: _Probe) -> int:
         patch.object(stages, "judge", AsyncMock(return_value=StageDecision(ok=True))) as judge,
         patch.object(stages, "safety", AsyncMock(return_value=StageDecision(ok=True))) as safety,
     ):
-        text = await runtime.fetch_orchestrator.url_fetch(url)
+        text = await runtime.fetch_orchestrator.url_fetch(URLFetchRequest(url))
     record = runtime.store.get(url)
     return int(
         record is not None
@@ -468,24 +460,34 @@ async def _run(
 
     # Exercise production orchestration and URL state, without binding any daemon socket.
     with TemporaryDirectory(dir=tmp_path) as home, ExitStack() as stack:
-        paths = RuntimePaths.from_home(Path(home))
         phase = "setup"
         runtime_closed = False
         try:
             async with asyncio.timeout(105):
                 _observe(stack, probe)
-                runtime = await Runtime.build(
-                    _resolved(case, key), paths, http_client_factory=factory
-                )
-                try:
-                    phase = "operation"
-                    if case.endswith("search"):
-                        report.admitted = await _search(runtime, paths, probe)
-                    else:
-                        report.admitted = await _fetch(runtime, probe)
-                finally:
-                    await runtime.aclose()
-                    runtime_closed = True
+                # A missing or invalid second endpoint must not spend the first call.
+                configs = {name: _resolved(case, key, name) for name in _OPERATIONS[case]}
+                for operation, config in configs.items():
+                    probe.operation = operation
+                    paths = RuntimePaths.from_home(Path(home) / operation)
+                    phase = "setup"
+                    runtime_closed = False
+                    runtime = await Runtime.build(config, paths, http_client_factory=factory)
+                    admitted = 0
+                    try:
+                        phase = "operation"
+                        if case.endswith("search"):
+                            admitted = await _search(runtime, paths, probe)
+                        else:
+                            admitted = await _fetch(runtime, probe)
+                        report.admitted += admitted
+                    finally:
+                        # Decoding can succeed even if result publication or validation fails.
+                        attempt = report.attempts.get(operation)
+                        if not admitted and attempt is not None and attempt.outcome == "success":
+                            attempt.outcome = "not_admitted"
+                        await runtime.aclose()
+                        runtime_closed = True
         except TimeoutError:
             report.failure = "timeout"
         except Exception:
@@ -495,7 +497,7 @@ async def _run(
             runtime_closed
             and bool(clients)
             and all(client.closed_ok and client.is_closed for client in clients)
-            and not paths.socket_file.exists()
+            and not any(Path(home).rglob("*.sock"))
             and not asyncio.all_tasks().difference(previous)
         )
     return report

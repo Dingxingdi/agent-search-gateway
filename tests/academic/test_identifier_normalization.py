@@ -14,10 +14,11 @@ from agent_search_gateway.academic.normalization import (
     normalize_semantic_scholar_id,
     source_identity_key,
 )
-from agent_search_gateway.models import OAResolution, PaperIdentifiers, PaperRecord
-from agent_search_gateway.providers.contracts import (
-    AcademicSearchProvider,
-    OAResolver,
+from agent_search_gateway.contracts.execution import AcademicSearchProvider, OAResolver
+from agent_search_gateway.contracts.results import (
+    OAResolution,
+    PaperIdentifiers,
+    PaperRecord,
     PaperSearchHit,
 )
 

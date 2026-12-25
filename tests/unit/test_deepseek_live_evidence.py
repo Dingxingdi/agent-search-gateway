@@ -15,13 +15,13 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from agent_search_gateway import cli
-from agent_search_gateway.models import SearchRecord, URLStatus
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.result_writer import ResultWriter
-from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.contracts.results import SearchRecord
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.storage.paths import RuntimePaths
+from agent_search_gateway.storage.result_writer import ResultWriter
+from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
-from agent_search_gateway.url_store import URLStore
 from tests.integration import test_live_deepseek as live
 from tests.integration.test_live_deepseek import (
     _ENDPOINTS,
@@ -655,9 +655,10 @@ def test_isolated_config_has_one_member_and_single_attempt(stage: str) -> None:
     resolved = _resolved(stage, _SECRET)
     provider, postprocessor = resolved.providers
     assert provider.kind == "native" and postprocessor.kind == "llm"
-    assert not postprocessor.interfaces
+    assert [row.interface for row in postprocessor.instances] == ["processing"]
     assert provider.name == "deepseek" and len(provider.credentials) == 1
-    assert set(provider.interfaces) == ({"web"} if stage == "search" else {"fetch"})
+    assert [row.key.instance for row in provider.instances] == [stage]
+    assert provider.instances[0].interface == ("web" if stage == "search" else "fetch")
     assert resolved.retry.max_attempts == 1
     assert resolved.retry.request_timeout_seconds == 30.0
 
@@ -687,7 +688,7 @@ async def test_real_pipeline_with_simulated_transport_is_disclosed(
     args = command.await_args.args[0]
     assert args.command == stage
     if stage == "search":
-        assert json.loads(args.providers) == {"deepseek": [{"interface": "web"}]}
+        assert json.loads(args.providers) == {"deepseek": [{"instance": "search"}]}
         assert args.keywords == [_QUERY] and args.question is args.include_others is None
     assert report["category"] == "verified" and report["accepted"] == calls == 1
     assert report["simulated"] is True and report["cleanup"] is True

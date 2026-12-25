@@ -3,23 +3,31 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 from datetime import date, datetime, time
+from unittest.mock import Mock
 
 import pytest
 
-from agent_search_gateway.provider_options import (
+from agent_search_gateway.contracts.options import (
     OperationPolicy,
     OptionError,
     PreparedOptions,
     compose_parameters,
-    normalize_options,
     prepare_options,
     resolve_options,
     strict_json_loads,
     validate_native,
-    validate_options_map,
     validate_query_scalars,
-    validate_targets,
 )
+from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
+    URLFetchRequest,
+    parse_fetch_request,
+)
+from agent_search_gateway.errors import InputFailure
+from agent_search_gateway.fetch.options import FetchPreflight
+from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.url_normalization import normalize_url
+from tests.support.instance_config import declare
 
 
 def test_operation_policy_has_constraints_without_a_value_layer() -> None:
@@ -55,90 +63,139 @@ def test_query_scalars_must_fit_the_encoded_httpx_query_limit() -> None:
     assert resolve_options(OperationPolicy(), {}, value) == value
 
 
-def test_explicit_alias_wrapper_is_consumed_once() -> None:
-    fields = {"max_results": 5}
-    expected = {"tavily": {"max_results": 5}}
-    assert normalize_options("tavily", fields) == expected
-    assert normalize_options("tavily", expected) == expected
-    nested = {"tavily": {"tavily": {"max_results": 5}}}
-    assert normalize_options("tavily", nested) == nested
-    assert normalize_options("tavily", {"exa": fields}) == {"tavily": {"exa": fields}}
+def _fetch(options: object) -> URLFetchRequest:
+    return parse_fetch_request({"url": "https://example.test", "focus": None, "options": options})
+
+
+def test_explicit_provider_wrapper_is_consumed_once() -> None:
+    fields: dict[str, object] = {"max_results": 5}
+    bodies: tuple[dict[str, object], ...] = (
+        fields,
+        {"tavily": fields},
+        {"tavily": {"tavily": fields}},
+        {"exa": fields},
+    )
+    for body in bodies:
+        assert _fetch({"tavily": {"extra_body": body}}).options == {"tavily": FetchOverrides(body)}
+    with pytest.raises(InputFailure):
+        _fetch({"tavily": fields})
 
 
 @pytest.mark.parametrize("value", [None, [], 5, False, "private-value"])
-def test_options_and_each_alias_value_must_be_objects(value: object) -> None:
-    with pytest.raises(OptionError):
-        validate_options_map(value)
-    with pytest.raises(OptionError):
-        validate_options_map({"tavily": value})
-    with pytest.raises(OptionError):
-        normalize_options("tavily", value)
-    with pytest.raises(OptionError):
-        normalize_options("tavily", {"tavily": value})
+def test_options_and_each_provider_value_must_be_objects(value: object) -> None:
+    for invalid in (
+        value,
+        {"tavily": value},
+        {"tavily": {"extra_body": value}},
+        {"tavily": {"instances": {"first": value}}},
+    ):
+        with pytest.raises(InputFailure) as error:
+            _fetch(invalid)
+        assert "private" not in str(error.value)
 
 
-def test_matching_wrapper_cannot_have_siblings() -> None:
-    with pytest.raises(OptionError) as error:
-        normalize_options("tavily", {"tavily": {}, "private-name": "private-value"})
+def test_matching_wrapper_cannot_have_unknown_siblings() -> None:
+    with pytest.raises(InputFailure) as error:
+        _fetch({"tavily": {"extra_body": {}, "private-name": "private-value"}})
     assert "private" not in str(error.value)
 
 
 @pytest.mark.parametrize("alias", [None, 2, "", " \t", "private-name\ud800"])
 def test_alias_is_a_nonblank_utf8_string(alias: object) -> None:
-    with pytest.raises(OptionError) as error:
-        validate_options_map({alias: {}})
+    with pytest.raises(InputFailure) as error:
+        _fetch({alias: {}})
     assert "private" not in str(error.value)
 
 
-def test_normalization_excludes_the_alias_map_from_native_depth() -> None:
+def test_normalization_excludes_the_provider_map_from_native_depth() -> None:
     fields: dict[str, object] = {"limit": 5}
     for _ in range(31):
         fields = {"nested": fields}
-    wrapped = {"tavily": fields}
-    assert normalize_options("tavily", fields) == wrapped
-    assert normalize_options("tavily", wrapped) == wrapped
-    assert validate_options_map({"exa": {}, **wrapped}) == {"exa": {}, **wrapped}
-    too_deep = {"nested": fields}
-    with pytest.raises(OptionError):
-        normalize_options("tavily", too_deep)
-    with pytest.raises(OptionError):
-        normalize_options("tavily", {"tavily": too_deep})
-    with pytest.raises(OptionError):
-        validate_options_map({"exa": {}, "tavily": too_deep})
+    extras: tuple[dict[str, object], ...] = ({}, {"exa": {}})
+    for other in extras:
+        expected = {name: FetchOverrides() for name in other}
+        assert _fetch({**other, "tavily": {"extra_body": fields}}).options == {
+            **expected,
+            "tavily": FetchOverrides(fields),
+        }
+        with pytest.raises(InputFailure):
+            _fetch({**other, "tavily": {"extra_body": {"nested": fields}}})
 
 
-def test_without_selector_only_a_canonical_alias_map_is_valid() -> None:
+def test_only_a_canonical_provider_map_is_valid() -> None:
     labels = ["original"]
-    shared = {"labels": labels}
-    supplied = {"tavily": shared, "exa": shared, "foreign": {}}
-    options = normalize_options(None, supplied)
-    assert options == supplied
-    assert normalize_options(None, {}) == {}
+    shared: dict[str, object] = {"labels": labels}
+    supplied = {"tavily": {"extra_body": shared}, "exa": {"extra_body": shared}, "foreign": {}}
+    options = _fetch(supplied).options
+    assert options == {
+        "tavily": FetchOverrides(shared),
+        "exa": FetchOverrides(shared),
+        "foreign": FetchOverrides(),
+    }
+    assert _fetch({}).options == {}
     labels.clear()
-    assert options["tavily"]["labels"] == ["original"]
-    options["tavily"].clear()
-    assert options["exa"] == {"labels": ["original"]}
-    with pytest.raises(OptionError):
-        normalize_options(None, {"temperature": 0.2})
+    body = options["tavily"].extra_body
+    assert body == {"labels": ["original"]}
+    body.clear()
+    assert options["exa"].extra_body == {"labels": ["original"]}
+    with pytest.raises(InputFailure):
+        _fetch({"temperature": 0.2})
 
 
 @pytest.mark.parametrize("alias", ["private-name", "Tavily", " tavily "])
 def test_target_check_rejects_unselected_alias_even_when_empty(alias: str) -> None:
-    options = validate_options_map({"tavily": {"limit": 5}, alias: {}})
-    with pytest.raises(OptionError, match="^Options target an unselected provider$"):
-        validate_targets(options, ["tavily", "exa"])
-    assert options == {"tavily": {"limit": 5}, alias: {}}
+    options = _fetch({"tavily": {"extra_body": {"limit": 5}}, alias: {}}).options
+    providers = declare(
+        {
+            "providers": {
+                "tavily": {"extract": [{"enabled": True}]},
+                "exa": {"contents": [{"enabled": True}]},
+            }
+        }
+    )
+    view = {
+        item.key: BoundInstance(item, Mock())
+        for provider in providers
+        for item in provider.instances
+    }
+    with pytest.raises(InputFailure, match="^Invalid provider options$"):
+        FetchPreflight(view).prepare_fetch_options(
+            options, url=normalize_url("https://example.test")
+        )
+    assert options == {"tavily": FetchOverrides({"limit": 5}), alias: FetchOverrides()}
 
 
 def test_target_check_allows_partial_overrides_without_changing_selection() -> None:
-    selected = ["first", "second", "first"]
-    options = normalize_options(None, {"second": {"limit": 5}})
-    validate_targets(options, selected)
-    assert selected == ["first", "second", "first"]
-    assert options == {"second": {"limit": 5}}
-    validate_targets({}, [])
-    with pytest.raises(OptionError):
-        validate_targets(options, [])
+    first, second = declare(
+        {
+            "providers": {
+                name: {
+                    "type": "llm",
+                    "protocol": "openai",
+                    "api_endpoint": "responses",
+                    "instances": [
+                        {"interface": "fetch", "name": instance, "enabled": True, "model": "reader"}
+                        for instance in instances
+                    ],
+                }
+                for name, instances in (("first", ["a", "b"]), ("second", ["a"]))
+            }
+        }
+    )
+    view = {
+        item.key: BoundInstance(item, Mock(), "openai", "responses")
+        for item in (first.instances[0], second.instances[0], first.instances[1])
+    }
+    url = normalize_url("https://example.test")
+    options = _fetch({"second": {"extra_body": {"limit": 5}}}).options
+    prepared = FetchPreflight(view).prepare_fetch_options(options, url=url)
+    assert list(prepared) == list(view)
+    assert [key.provider for key in view] == ["first", "second", "first"]
+    assert [item.values for item in prepared.values()] == [{}, {"limit": 5}, {}]
+    assert options == {"second": FetchOverrides({"limit": 5})}
+    assert FetchPreflight({}).prepare_fetch_options({}, url=url) == {}
+    with pytest.raises(InputFailure):
+        FetchPreflight({}).prepare_fetch_options(options, url=url)
 
 
 def test_nested_override_retains_sibling_and_replaces_array() -> None:
@@ -560,9 +617,9 @@ def test_native_depth_counts_mixed_containers_without_transport_wrappers(levels:
     native: object = 0
     for level in range(levels, 0, -1):
         native = {"child": native} if level % 2 else [native]
-    frame = strict_json_loads(json.dumps({"options": {"alias": native}}))
+    frame = strict_json_loads(json.dumps({"options": {"alias": {"extra_body": native}}}))
     assert isinstance(frame, dict)
-    received = frame["options"]["alias"]
+    received = frame["options"]["alias"]["extra_body"]
     if levels == 33:
         with pytest.raises(OptionError):
             validate_native(received)

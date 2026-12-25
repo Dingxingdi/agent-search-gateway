@@ -6,8 +6,8 @@ from collections.abc import AsyncIterator, Mapping
 import httpx
 import pytest
 
-from agent_search_gateway.providers.web import youcom
-from agent_search_gateway.providers.web._youcom_mcp import tool_request
+from agent_search_gateway.providers.native.youcom import common as youcom
+from agent_search_gateway.providers.native.youcom.mcp import tool_request
 from tests.integration import test_live_new_web_providers as web_smoke
 from tests.integration.test_live_rate_limits_and_inputs import (
     _agent_reply_error,

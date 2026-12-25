@@ -4,7 +4,7 @@ The project uses Semantic Versioning. The release workflow targets GitHub Releas
 
 ## Prepare a release
 
-1. Choose the version and update it in both `pyproject.toml` and `src/agent_search_gateway/__init__.py`. Set `providers.dblp.academic.extra_body.app` in `config.example.toml` to `agent-search-gateway_` followed by that exact Python version, including any `rcN` or `aN` suffix. Copy the same identifier into the [academic example in README.md](README.md#academic-configuration).
+1. Choose the version and update it in both `pyproject.toml` and `src/agent_search_gateway/__init__.py`. Set `providers.dblp.search_publ[0].extra_body.app` in `config.example.toml` to `agent-search-gateway_` followed by that exact Python version, including any `rcN` or `aN` suffix. Copy the same identifier into the [academic example in README.md](README.md#academic-configuration).
 2. Move the relevant `CHANGELOG.md` entries from `Unreleased` into a dated release section.
 3. Refresh the lockfile if dependencies or dependency metadata changed:
 
@@ -24,6 +24,8 @@ The project uses Semantic Versioning. The release workflow targets GitHub Releas
    uv run --group docs --extra mcp python scripts/build_docs.py
    uv build
    ```
+
+   For the first release with named provider instances, use a major version. Verify the [manual migration](README.md#provider-configuration-migration) against a private copy, including both processing pool examples. Confirm the release template, CLI, daemon and optional MCP server agree on the instances shown by `asg status`. Keep the previous package and its matching configuration together for rollback.
 
 5. Merge the release preparation pull request and verify that the required `verify` check passes on `main`.
 

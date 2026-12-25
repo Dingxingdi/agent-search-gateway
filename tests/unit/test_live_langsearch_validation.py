@@ -10,9 +10,9 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from agent_search_gateway import cli
-from agent_search_gateway.paths import RuntimePaths
-from agent_search_gateway.runtime import HttpClientFactory
+from agent_search_gateway.cli import commands as cli
+from agent_search_gateway.runtime.resources import HttpClientFactory
+from agent_search_gateway.storage.paths import RuntimePaths
 from tests.integration.test_live_langsearch import _run
 
 
@@ -73,7 +73,7 @@ async def test_proves_retrieval_through_cli(
     assert (args.command, cli_paths) == ("search", paths)
     assert args.keywords == ["Python documentation asyncio"]
     assert args.question is args.include_others is None
-    assert json.loads(args.providers) == {"langsearch": [{"interface": "web"}]}
+    assert json.loads(args.providers) == {"langsearch": [{"instance": "web_search"}]}
     assert [(r.method, str(r.url), json.loads(r.content)) for r in calls] == [
         (
             "POST",

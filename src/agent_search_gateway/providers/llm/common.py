@@ -10,14 +10,13 @@ from typing import TypeVar
 
 import httpx
 
-from ...config import ResolvedInputLimits
+from ...config.loader import ResolvedInputLimits
+from ...contracts.execution import ChatMessage, LLMInvocation
+from ...credentials.retry import RetryPolicy, retry_async
 from ...errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ...input_limits import InputBudgetUnfit, PreparedInput, fit_messages_to_budget
-from ...models import LLMInvocation, RetryPolicy
 from ...observability import SecretValue, log_event
-from ...retry import retry_async
-from ..contracts import ChatMessage
-from ..diagnostics import (
+from ...observability.diagnostics import (
     best_effort_diagnostics,
     diagnostic_fields_from_failure,
     safe_diagnostic_fields,

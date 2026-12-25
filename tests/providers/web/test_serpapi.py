@@ -2,9 +2,9 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from agent_search_gateway.contracts.results import KeywordSearchHit
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.contracts import KeywordSearchHit
-from agent_search_gateway.providers.web.serpapi import SerpApiAdapter
+from agent_search_gateway.providers.native.serpapi.search import SerpApiAdapter
 from tests.support.http import RecordingJsonExecutor
 
 
