@@ -543,11 +543,8 @@ def test_stage_rejects_changed_or_untrusted_inputs(
 def test_fetch_uses_only_the_fixed_version_endpoint() -> None:
     with patch("http.client.HTTPSConnection", autospec=True) as connect:
         conn = connect.return_value
-        reply = conn.getresponse.return_value.__enter__.return_value
-        reply.status = 404
-        reply.length = 0
-        reply.headers.get_all.return_value = [JSON]
-        reply.read.return_value = ABSENT
+        reply = json_reply({"message": "Not Found"}, 404)
+        conn.getresponse.return_value.__enter__.return_value = reply
         assert verifier.fetch_index(VERSION) is None
         connect.assert_called_once_with("pypi.org", timeout=10)
         conn.request.assert_called_once_with("GET", f"/pypi/{NAME}/{VERSION}/json")
@@ -581,7 +578,11 @@ def test_fetch_refuses_redirects_ambiguous_headers_and_oversize(
         reply = conn.getresponse.return_value.__enter__.return_value
         reply.status = status
         reply.length = 0
-        reply.headers.get_all.return_value = types
+        reply.chunked = False
+        reply.headers = Message()
+        reply.headers["Content-Length"] = str(len(body))
+        for mime in types:
+            reply.headers["Content-Type"] = mime
         reply.read.return_value = body
         with pytest.raises(ValueError):
             verifier.fetch_index(VERSION)
@@ -593,13 +594,14 @@ def command(source: Path, mode: str, *, build: bool = False, dest: str = "upload
     args += ["--repository", REPO]
     if not build:
         args += ["--expected-version", VERSION, "--manifest", json.dumps(hashes(source))]
-    if mode == "stage":
+    if mode in ("stage", "stage-github"):
         args += ["--destination", str(source.parent / dest)]
     return args
 
 
 REPO = f"Dingxingdi/{NAME}"
 PUBLIC = {"private": False, "full_name": REPO}
+WRITE_REPO = PUBLIC | {"permissions": {"push": True}}
 RELEASE = {"id": 17, "tag_name": f"v{VERSION}", "draft": False, "assets_url": "https://invalid"}
 
 
@@ -607,7 +609,7 @@ def asset(name: str, digest: str) -> dict[str, str]:
     return {"name": name, "state": "uploaded", "digest": f"sha256:{digest}"}
 
 
-def github_reply(data: object, status: int = 200) -> Mock:
+def json_reply(data: object, status: int = 200) -> Mock:
     body = json.dumps(data).encode()
     headers = Message()
     headers["Content-Type"] = "application/json; charset=utf-8"
@@ -615,6 +617,273 @@ def github_reply(data: object, status: int = 200) -> Mock:
     reply = Mock(status=status, length=0, headers=headers, chunked=False)
     reply.read.return_value = body
     return reply
+
+
+def test_github_stage_keeps_matching_wheel_and_only_returns_missing_sdist(
+    source: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    expected = hashes(source)
+    index = Mock(return_value={SDIST: expected[SDIST]})
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        assets = [asset(WHEEL, expected[WHEEL])]
+        connect.return_value.getresponse.return_value.__enter__.side_effect = [
+            json_reply(PUBLIC),
+            json_reply(RELEASE),
+            json_reply(assets),
+            json_reply(WRITE_REPO),
+            json_reply(RELEASE),
+            json_reply([RELEASE]),
+            json_reply(assets),
+        ]
+        for mode, missing in (("stage", WHEEL), ("stage-github", SDIST)):
+            assert verifier.main(command(source, mode, dest=mode), lookup=index) == 0
+            result = json.loads(capsys.readouterr().out)
+            assert result["missing_files"] == [missing] and result["has_missing"] is True
+            assert hashes(source.parent / mode) == {missing: expected[missing]}
+            if mode == "stage-github":
+                assert result["release_missing"] is False
+    assert index.call_count == 2
+
+
+@pytest.mark.parametrize("present", [(WHEEL, SDIST), (WHEEL,), (SDIST,), ()])
+def test_verify_github_requires_complete_release_without_waiting_for_pypi(
+    source: Path, present: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest = hashes(source)
+    index = Mock(side_effect=TimeoutError("index lag"))
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        connect.return_value.getresponse.return_value.__enter__.side_effect = [
+            json_reply(PUBLIC),
+            json_reply(RELEASE),
+            json_reply([asset(name, manifest[name]) for name in present]),
+        ]
+        result = verifier.main(command(source, "verify-github"), lookup=index)
+    index.assert_not_called()
+    out, err = capsys.readouterr()
+    if set(present) == set(manifest):
+        assert result == 0 and json.loads(out)["missing_files"] == [] and not err
+    else:
+        assert result != 0 and not out and err == "incomplete GitHub release\n"
+
+
+@pytest.mark.parametrize("mode", ["stage-github", "stage"])
+def test_unknown_draft_visibility_cannot_authorize_staging(
+    source: Path, monkeypatch: pytest.MonkeyPatch, mode: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        connect.return_value.getresponse.return_value.__enter__.side_effect = [
+            json_reply(PUBLIC),
+            json_reply({"message": "Not Found"}, 404),
+        ]
+        assert verifier.main(command(source, mode), lookup=Mock(return_value=None)) != 0
+    assert not (source.parent / "upload").exists()
+    assert capsys.readouterr().err == "GitHub release lookup failed\n"
+
+
+def test_github_creation_requires_authenticated_release_inventory(
+    source: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = [
+            json_reply(WRITE_REPO),
+            json_reply({"message": "Not Found"}, 404),
+            json_reply([]),
+        ]
+        assert verifier.main(command(source, "stage-github"), lookup=Mock(return_value=None)) == 0
+        assert [call.args for call in conn.request.call_args_list] == [
+            ("GET", f"/repos/{REPO}"),
+            ("GET", f"/repos/{REPO}/releases/tags/{TAG}"),
+            ("GET", f"/repos/{REPO}/releases?per_page=10&page=1"),
+        ]
+        for call in conn.request.call_args_list:
+            assert call.kwargs["headers"]["Authorization"] == "Bearer test-token"
+    assert hashes(source.parent / "upload") == hashes(source)
+    result = json.loads(capsys.readouterr().out)
+    assert result["release_missing"] is True and result["missing_files"] == sorted(hashes(source))
+
+
+def catalog_page(number: int, *, draft: bool = False) -> Mock:
+    records = [RELEASE | {"id": i, "tag_name": f"v1.2.{i}"} for i in range(1, 11)]
+    reply = json_reply(records if number == 1 else [RELEASE | {"draft": draft}])
+    links = {"next": 2, "last": 2} if number == 1 else {"prev": 1, "first": 1}
+    reply.headers["Link"] = ", ".join(
+        f'<https://api.github.com/repositories/101/releases?per_page=10&page={page}>; rel="{rel}"'
+        for rel, page in links.items()
+    )
+    return reply
+
+
+def test_github_inventory_follows_only_expected_pages(
+    source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = [
+            json_reply(WRITE_REPO | {"id": 101}),
+            json_reply(RELEASE),
+            catalog_page(1),
+            catalog_page(2),
+            json_reply([]),
+        ]
+        assert verifier.main(command(source, "stage-github"), lookup=Mock(return_value=None)) == 0
+        assert [call.args for call in conn.request.call_args_list][2:] == [
+            ("GET", f"/repos/{REPO}/releases?per_page=10&page=1"),
+            ("GET", f"/repos/{REPO}/releases?per_page=10&page=2"),
+            ("GET", f"/repos/{REPO}/releases/17/assets?per_page=100&page=1"),
+        ]
+    assert hashes(source.parent / "upload") == hashes(source)
+
+
+@pytest.mark.parametrize("github_full", [False, True])
+@pytest.mark.parametrize("pypi_full", [False, True])
+def test_stages_are_independent_for_empty_or_complete_services(
+    source: Path, monkeypatch: pytest.MonkeyPatch, github_full: bool, pypi_full: bool
+) -> None:
+    expected = hashes(source)
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    assets = [asset(n, d) for n, d in expected.items()] if github_full else []
+    index = Mock(return_value=expected if pypi_full else None)
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        connect.return_value.getresponse.return_value.__enter__.side_effect = [
+            json_reply(WRITE_REPO),
+            json_reply(RELEASE),
+            json_reply([RELEASE]),
+            json_reply(assets),
+            json_reply(PUBLIC),
+            json_reply(RELEASE),
+            json_reply(assets),
+        ]
+        for mode, full in (("stage-github", github_full), ("stage", pypi_full)):
+            assert verifier.main(command(source, mode, dest=mode), lookup=index) == 0
+            assert hashes(source.parent / mode) == ({} if full else expected)
+
+
+@pytest.mark.parametrize("mode", ["stage-github", "stage"])
+@pytest.mark.parametrize(
+    "failure", ["extra", "digest", "timeout", "index-extra", "index-digest", "index-timeout"]
+)
+def test_conflict_or_unknown_on_either_platform_never_stages(
+    source: Path, monkeypatch: pytest.MonkeyPatch, mode: str, failure: str
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    index = Mock(return_value={})
+    assets = json_reply([])
+    if failure == "extra":
+        assets = json_reply([asset("extra", "a" * 64)])
+    elif failure == "digest":
+        assets = json_reply([asset(WHEEL, "a" * 64)])
+    elif failure == "timeout":
+        assets.read.side_effect = TimeoutError()
+    elif failure == "index-extra":
+        index.return_value = {"extra": "a" * 64}
+    elif failure == "index-digest":
+        index.return_value = {WHEEL: "a" * 64}
+    else:
+        index.side_effect = TimeoutError()
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        replies = [json_reply(WRITE_REPO), json_reply(RELEASE)]
+        if mode == "stage-github":
+            replies.append(json_reply([RELEASE]))
+        connect.return_value.getresponse.return_value.__enter__.side_effect = [*replies, assets]
+        assert verifier.main(command(source, mode), lookup=index) != 0
+        assert all(call.args[0] == "GET" for call in connect.return_value.request.call_args_list)
+    assert not (source.parent / "upload").exists()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["push", "draft", "duplicate", "id", "redirect", "missing-link", "loop", "stale", "short"],
+)
+def test_bad_inventory_blocks_creation_and_update(
+    source: Path, failure: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    first, second = catalog_page(1), catalog_page(2, draft=failure == "draft")
+    repo = PUBLIC | {"permissions": {"push": failure != "push"}, "id": 101}
+    target = json_reply(RELEASE)
+    if failure == "duplicate":
+        second.read.return_value = json.dumps([RELEASE, RELEASE]).encode()
+        second.headers.replace_header("Content-Length", str(len(second.read.return_value)))
+    elif failure == "id":
+        target = json_reply(RELEASE | {"id": 1729})
+    elif failure == "redirect":
+        first.headers.replace_header(
+            "Link", first.headers["Link"].replace("api.github.com", "evil")
+        )
+    elif failure == "missing-link":
+        del first.headers["Link"]
+    elif failure == "loop":
+        first.headers.replace_header("Link", first.headers["Link"].replace("page=2", "page=1"))
+    elif failure == "stale":
+        target = json_reply({"message": "Not Found"}, 404)
+    elif failure == "short":
+        second.length = 7
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = [
+            json_reply(repo),
+            target,
+            first,
+            second,
+            json_reply([]),
+        ]
+        assert verifier.main(command(source, "stage-github"), lookup=Mock(return_value=None)) != 0
+        assert all(
+            call.args[1].startswith(f"/repos/{REPO}") for call in conn.request.call_args_list
+        )
+    assert not (source.parent / "upload").exists()
+    assert capsys.readouterr().err == "GitHub release lookup failed\n"
+
+
+@pytest.mark.parametrize(
+    "failure", ["unframed", "pagination", "duplicate-length", "unknown-length"]
+)
+def test_pypi_ambiguous_transport_cannot_confirm_404(failure: str) -> None:
+    reply = json_reply({"message": "Not Found"}, 404)
+    if failure == "unframed":
+        reply.length = None
+        del reply.headers["Content-Length"]
+    elif failure == "unknown-length":
+        reply.length = None
+    elif failure == "pagination":
+        reply.headers["Link"] = '<https://invalid/>; rel="next"'
+    else:
+        reply.headers["Content-Length"] = "0"
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        connect.return_value.getresponse.return_value.__enter__.return_value = reply
+        with pytest.raises(ValueError):
+            verifier.fetch_index(VERSION)
+
+
+def test_github_release_and_asset_listing_must_agree(source: Path) -> None:
+    release = RELEASE | {"assets": [asset(WHEEL, hashes(source)[WHEEL])]}
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        connect.return_value.getresponse.return_value.__enter__.side_effect = [
+            json_reply(PUBLIC),
+            json_reply(release),
+            json_reply([]),
+        ]
+        assert verifier.main(command(source, "stage"), lookup=Mock(return_value=None)) != 0
+    assert not (source.parent / "upload").exists()
+
+
+def test_unrelated_not_found_response_does_not_authorize_github_creation(
+    source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        connect.return_value.getresponse.return_value.__enter__.side_effect = [
+            json_reply(WRITE_REPO),
+            json_reply({"message": "Not Found", "documentation_url": "secret"}, 404),
+            json_reply([]),
+        ]
+        assert verifier.main(command(source, "stage-github"), lookup=Mock(return_value=None)) != 0
+    assert not (source.parent / "upload").exists()
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -630,9 +899,9 @@ def test_github_release_blocks_changed_rebuild_even_if_pypi_lacks_sdist(
     index = Mock(return_value={WHEEL: original[WHEEL]} if partial else None)
     with patch("http.client.HTTPSConnection", autospec=True) as connect:
         connect.return_value.getresponse.return_value.__enter__.side_effect = [
-            github_reply(PUBLIC),
-            github_reply(RELEASE),
-            github_reply([asset(name, digest) for name, digest in original.items()]),
+            json_reply(PUBLIC),
+            json_reply(RELEASE),
+            json_reply([asset(name, digest) for name, digest in original.items()]),
         ]
         assert verifier.main(command(source, mode, build=build), lookup=index) != 0
         assert capsys.readouterr().err == "incompatible GitHub distributions\n"
@@ -644,21 +913,26 @@ def test_compatible_github_assets_do_not_change_what_pypi_needs(
     source: Path, present: tuple[str, ...] | None
 ) -> None:
     expected = hashes(source)
-    replies = [github_reply(PUBLIC)]
+    replies = [json_reply(PUBLIC)]
     root = f"/repos/{REPO}"
     paths = [root, f"{root}/releases/tags/v{VERSION}"]
     if present is None:
-        replies.append(github_reply({"message": "Not Found", "status": "404"}, 404))
+        replies.append(json_reply({"message": "Not Found", "status": "404"}, 404))
     else:
-        replies.append(github_reply(RELEASE))
-        replies.append(github_reply([asset(name, expected[name]) for name in present]))
+        replies.append(json_reply(RELEASE))
+        replies.append(json_reply([asset(name, expected[name]) for name in present]))
         paths.append(f"{root}/releases/17/assets?per_page=100&page=1")
     with patch("http.client.HTTPSConnection", autospec=True) as connect:
         conn = connect.return_value
         conn.getresponse.return_value.__enter__.side_effect = replies
         index = Mock(return_value={WHEEL: expected[WHEEL]})
-        assert verifier.main(command(source, "stage"), lookup=index) == 0
-        assert hashes(source.parent / "upload") == {SDIST: expected[SDIST]}
+        if present is None:
+            # Public 404 permits a read-only conflict check, never a staging decision.
+            assert verifier.main(command(source, "preflight"), lookup=index) == 0
+            index.assert_called_once_with(VERSION)
+        else:
+            assert verifier.main(command(source, "stage"), lookup=index) == 0
+            assert hashes(source.parent / "upload") == {SDIST: expected[SDIST]}
         assert [call.args for call in conn.request.call_args_list] == [("GET", p) for p in paths]
         for call in conn.request.call_args_list:
             assert call.kwargs["headers"] == {
@@ -704,8 +978,8 @@ _VALID = asset(WHEEL, EXPECTED[WHEEL])
 )
 def test_github_refuses_unverified_release_or_asset(step: int, data: object, status: int) -> None:
     with patch("http.client.HTTPSConnection", autospec=True) as connect:
-        replies = [github_reply(PUBLIC), github_reply(RELEASE)][:step]
-        replies.append(github_reply(data, status))
+        replies = [json_reply(PUBLIC), json_reply(RELEASE)][:step]
+        replies.append(json_reply(data, status))
         connect.return_value.getresponse.return_value.__enter__.side_effect = replies
         with pytest.raises(ValueError):
             verifier.fetch_github(REPO, f"v{VERSION}")
@@ -718,7 +992,7 @@ def test_github_refuses_unverified_release_or_asset(step: int, data: object, sta
 def test_github_lookup_failures_never_stage_or_disclose_input(
     source: Path, failure: int | str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    reply = github_reply([], failure if isinstance(failure, int) else 200)
+    reply = json_reply([], failure if isinstance(failure, int) else 200)
     if failure == "link":
         reply.headers["Link"] = '<https://secret/>; rel="next"'
     elif failure == "timeout":
@@ -736,8 +1010,8 @@ def test_github_lookup_failures_never_stage_or_disclose_input(
     with patch("http.client.HTTPSConnection", autospec=True) as connect:
         conn = connect.return_value
         conn.getresponse.return_value.__enter__.side_effect = [
-            github_reply(PUBLIC),
-            github_reply(RELEASE),
+            json_reply(PUBLIC),
+            json_reply(RELEASE),
             reply,
         ]
         assert verifier.main(command(source, "stage"), lookup=Mock(return_value=None)) != 0
@@ -755,11 +1029,11 @@ def test_github_rejects_unsafe_repository_before_any_request(repository: str) ->
 
 
 @pytest.fixture
-def no_public_release(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(verifier, "fetch_github", lambda repo, tag: None)
+def empty_public_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(verifier, "fetch_github", lambda repo, tag, **kwargs: {})
 
 
-@pytest.mark.usefixtures("no_public_release")
+@pytest.mark.usefixtures("empty_public_release")
 def test_partial_publisher_failure_and_fresh_retry(
     source: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -793,9 +1067,9 @@ def test_partial_publisher_failure_and_fresh_retry(
     assert index.call_count == 8
 
 
-@pytest.mark.parametrize("mode", ["stage", "verify", "preflight"])
+@pytest.mark.parametrize("mode", ["stage", "verify", "preflight", "stage-github"])
 @pytest.mark.parametrize("failure", ["race", "index", "version", "changed", "manifest", "unsafe"])
-@pytest.mark.usefixtures("no_public_release")
+@pytest.mark.usefixtures("empty_public_release")
 def test_consumers_fail_closed_without_leaking_input(
     source: Path, mode: str, failure: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -823,10 +1097,12 @@ def test_consumers_fail_closed_without_leaking_input(
     assert not (source.parent / "upload").exists()
 
 
-@pytest.mark.parametrize("mode", ["stage", "verify", "upload"])
+@pytest.mark.parametrize("mode", ["stage", "verify", "stage-github", "verify-github", "upload"])
 def test_no_consumer_can_skip_build_identity(source: Path, mode: str) -> None:
     lookup = Mock(return_value=hashes(source))
-    assert verifier.main(command(source, mode, build=True), lookup=lookup) != 0
+    with patch.object(verifier, "fetch_github") as github:
+        assert verifier.main(command(source, mode, build=True), lookup=lookup) != 0
+    github.assert_not_called()
     lookup.assert_not_called()
 
 
@@ -857,11 +1133,9 @@ def test_unsafe_paths_are_rejected(source: Path, path_kind: str) -> None:
 
 def test_truncated_response_is_not_definitive_absence() -> None:
     with patch("http.client.HTTPSConnection", autospec=True) as connect:
-        reply = connect.return_value.getresponse.return_value.__enter__.return_value
-        reply.status = 404
+        reply = json_reply({"message": "Not Found"}, 404)
         reply.length = 5
-        reply.headers.get_all.return_value = [JSON]
-        reply.read.return_value = ABSENT
+        connect.return_value.getresponse.return_value.__enter__.return_value = reply
         with pytest.raises(ValueError):
             verifier.fetch_index(VERSION)
 

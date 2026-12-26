@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -269,6 +270,20 @@ def stage_missing(
         raise ValueError("could not stage distributions") from None
 
 
+def _response_body(reply: http.client.HTTPResponse) -> bytes:
+    lengths = reply.headers.get_all("Content-Length", [])
+    encodings = reply.headers.get_all("Transfer-Encoding", [])
+    body = reply.read(LIMIT + 1)
+    if (
+        len(body) > LIMIT
+        or (not reply.chunked and reply.length != 0)
+        or (reply.chunked and (lengths or [v.lower() for v in encodings] != ["chunked"]))
+        or (not reply.chunked and (encodings or lengths != [str(len(body))]))
+    ):
+        raise ValueError("incomplete or ambiguous response")
+    return body
+
+
 def fetch_index(version: str) -> dict[str, str] | None:
     # One HTTPS request with default certificate verification. No redirect handling.
     path = _index_path(version)
@@ -277,9 +292,9 @@ def fetch_index(version: str) -> dict[str, str] | None:
             conn.request("GET", path)
             with conn.getresponse() as reply:
                 (mime,) = reply.headers.get_all("Content-Type", [])
-                body = reply.read(LIMIT + 1)
-                if reply.length:
-                    raise ValueError("incomplete PyPI response")
+                if "Link" in reply.headers:
+                    raise ValueError("unexpected PyPI pagination")
+                body = _response_body(reply)
                 return parse_index_response(
                     reply.status, f"https://pypi.org{path}", mime, body, NAME, version
                 )
@@ -287,12 +302,18 @@ def fetch_index(version: str) -> dict[str, str] | None:
         raise ValueError("PyPI lookup failed") from None
 
 
-def _github_get(path: str) -> tuple[int, object]:
+def _github_get(
+    path: str, token: str | None, *, catalog: bool = False
+) -> tuple[int, object, str | None]:
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "agent-search-gateway-release",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+    if token is not None:
+        if not re.fullmatch(r"[!-~]+", token):
+            raise ValueError("missing GitHub credentials")
+        headers["Authorization"] = f"Bearer {token}"
     try:
         with closing(http.client.HTTPSConnection("api.github.com", timeout=10)) as conn:
             conn.request("GET", path, headers=headers)
@@ -301,25 +322,95 @@ def _github_get(path: str) -> tuple[int, object]:
                 if (
                     reply.status not in (200, 404)
                     or mime.partition(";")[0].strip().lower() != "application/json"
-                    or "Link" in reply.headers
+                    or (not catalog and "Link" in reply.headers)
+                    or len(reply.headers.get_all("Link", [])) > 1
                 ):
                     raise ValueError("unverified GitHub response")
-                body = reply.read(LIMIT + 1)
-                if reply.length or (reply.length is None and not reply.chunked):
-                    raise ValueError("incomplete GitHub response")
-                return reply.status, _parse_json(body)
+                return reply.status, _parse_json(_response_body(reply)), reply.headers.get("Link")
     except (http.client.HTTPException, OSError):
         raise ValueError("GitHub lookup failed") from None
 
 
-def fetch_github(repository: str, tag: str) -> dict[str, str] | None:
-    """Inspect public releases only. Never follow asset, pagination or download URLs."""
+def _catalog_links(header: str | None, root: str, repo_id: object) -> dict[str, int]:
+    # GitHub may spell the same repository with its numeric ID. Never request a returned URL.
+    links: dict[str, int] = {}
+    if header is None:
+        return links
+    roots = {root}
+    if type(repo_id) is int and repo_id > 0:
+        roots.add(f"/repositories/{repo_id}")
+    for part in header.split(","):
+        match = re.fullmatch(
+            r"<https://api\.github\.com(/[^?]+)/releases\?"
+            r"(?:per_page=10&page=([1-9][0-9]*)|page=([1-9][0-9]*)&per_page=10)>;"
+            r' *rel="(prev|first|next|last)"',
+            part.strip(),
+        )
+        if not match or match[1] not in roots or match[4] in links:
+            raise ValueError("invalid GitHub pagination")
+        links[match[4]] = int(match[2] or match[3])
+    return links
+
+
+def _check_catalog(
+    root: str, repo_id: object, token: str, tag: str, release_id: int | None
+) -> None:
+    # Each page must agree with the initial page count. A full first page with no
+    # pagination metadata cannot establish absence.
+    seen: set[int] = set()
+    matches: list[int] = []
+    last = 1
+    page = 1
+    while page <= last:
+        status, records, header = _github_get(
+            f"{root}/releases?per_page=10&page={page}", token, catalog=True
+        )
+        if status != 200 or not isinstance(records, list) or len(records) > 10:
+            raise ValueError("unverified release catalog")
+        links = _catalog_links(header, root, repo_id)
+        if page == 1:
+            last = links.get("last", 1)
+        if (
+            last > 100
+            or (page == 1 and ("prev" in links or "first" in links))
+            or (page > 1 and (links.get("prev") != page - 1 or not records))
+            or links.get("first", 1) != 1
+            or links.get("last", last) != last
+            or links.get("next") != (page + 1 if page < last else None)
+            or (page < last and len(records) != 10)
+            or (last == 1 and (header is not None or len(records) == 10))
+        ):
+            raise ValueError("inconsistent GitHub pagination")
+        for record in records:
+            if (
+                not isinstance(record, dict)
+                or not isinstance(record.get("tag_name"), str)
+                or type(record.get("id")) is not int
+                or record["id"] <= 0
+                or record["id"] in seen
+                or type(record.get("draft")) is not bool
+            ):
+                raise ValueError("invalid release record")
+            seen.add(record["id"])
+            if record["tag_name"] == tag:
+                if record["draft"]:
+                    raise ValueError("conflicting draft")
+                matches.append(record["id"])
+        page += 1
+    if matches != ([] if release_id is None else [release_id]):
+        raise ValueError("inconsistent release identity")
+
+
+def fetch_github(
+    repository: str, tag: str, *, preflight: bool = False, token: str | None = None
+) -> dict[str, str] | None:
+    """Check public assets. Writes also need an authenticated inventory including drafts."""
     allowed = _filenames(package_version(tag))
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repository):
         raise ValueError("invalid GitHub repository")
     root = f"/repos/{repository}"
     # GitHub may also return 404 for an inaccessible repository.
-    status, repo = _github_get(root)
+    status, repo, _ = _github_get(root, token)
     if (
         status != 200
         or not isinstance(repo, dict)
@@ -328,16 +419,32 @@ def fetch_github(repository: str, tag: str) -> dict[str, str] | None:
     ):
         raise ValueError("expected a public GitHub repository")
 
-    status, release = _github_get(f"{root}/releases/tags/{quote(tag, safe='')}")
+    if token is not None:
+        permissions = repo.get("permissions")
+        if not isinstance(permissions, dict) or permissions.get("push") is not True:
+            raise ValueError("cannot verify draft visibility")
+
+    status, release, _ = _github_get(f"{root}/releases/tags/{quote(tag, safe='')}", token)
     if not isinstance(release, dict):
         raise ValueError("invalid GitHub release")
     if status == 404:
         if (
             release.get("message") != "Not Found"
             or release.get("status", "404") != "404"
+            or (
+                "documentation_url" in release
+                and release["documentation_url"]
+                != "https://docs.github.com/rest/releases/releases#get-a-release-by-tag-name"
+            )
             or release.keys() - {"message", "status", "documentation_url"}
         ):
             raise ValueError("ambiguous release absence")
+        if preflight:
+            # No public conflicts. This says nothing about hidden drafts.
+            return {}
+        if token is None:
+            raise ValueError("unconfirmed GitHub absence")
+        _check_catalog(root, repo.get("id"), token, tag, None)
         return None
     release_id = release.get("id")
     if (
@@ -348,8 +455,21 @@ def fetch_github(repository: str, tag: str) -> dict[str, str] | None:
     ):
         raise ValueError("invalid GitHub release identity")
 
-    status, assets = _github_get(f"{root}/releases/{release_id}/assets?per_page=100&page=1")
-    if status != 200 or not isinstance(assets, list):
+    if token is not None:
+        _check_catalog(root, repo.get("id"), token, tag, release_id)
+    status, assets, _ = _github_get(
+        f"{root}/releases/{release_id}/assets?per_page=100&page=1", token
+    )
+    if status != 200:
+        raise ValueError("GitHub asset lookup failed")
+    result = _github_assets(assets, allowed)
+    if "assets" in release and _github_assets(release["assets"], allowed) != result:
+        raise ValueError("inconsistent GitHub assets")
+    return result
+
+
+def _github_assets(assets: object, allowed: tuple[str, str]) -> dict[str, str]:
+    if not isinstance(assets, list):
         raise ValueError("invalid GitHub assets")
     result: dict[str, str] = {}
     for asset in assets:
@@ -380,7 +500,9 @@ def main(
     lookup: Callable[[str], dict[str, str] | None] = fetch_index,
 ) -> int:
     parser = _Parser(allow_abbrev=False, add_help=False)
-    parser.add_argument("mode", choices=("preflight", "stage", "verify"))
+    parser.add_argument(
+        "mode", choices=("preflight", "stage", "verify", "stage-github", "verify-github")
+    )
     parser.add_argument("--tag", required=True)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--directory", type=Path, required=True)
@@ -392,7 +514,8 @@ def main(
     try:
         args = parser.parse_args(argv)
         version = package_version(args.tag)
-        if (args.mode == "stage") != (args.destination is not None):
+        staging = args.mode in ("stage", "stage-github")
+        if staging != (args.destination is not None):
             raise ValueError(failure)
 
         failure = "invalid local distributions"
@@ -413,19 +536,28 @@ def main(
 
         if args.mode != "verify":
             failure = "GitHub release lookup failed"
-            published = fetch_github(args.repository, args.tag)
+            published = fetch_github(
+                args.repository,
+                args.tag,
+                preflight=args.mode == "preflight",
+                token=os.getenv("GH_TOKEN", "") if args.mode == "stage-github" else None,
+            )
             failure = "incompatible GitHub distributions"
-            missing_distributions(expected, published)
+            github_missing = missing_distributions(expected, published)
 
-        failure = "PyPI lookup failed"
-        existing = lookup(version)
-        failure = "incompatible PyPI distributions"
-        missing = missing_distributions(expected, existing)
-        if args.mode == "stage":
+        if args.mode != "verify-github":
+            failure = "PyPI lookup failed"
+            existing = lookup(version)
+            failure = "incompatible PyPI distributions"
+            pypi_missing = missing_distributions(expected, existing)
+
+        github = args.mode in ("stage-github", "verify-github")
+        missing = github_missing if github else pypi_missing
+        if staging:
             failure = "could not stage verified distributions"
             stage_missing(args.directory, args.destination, expected=expected, missing=missing)
-        elif args.mode == "verify" and missing:
-            failure = "incomplete PyPI release"
+        elif args.mode in ("verify", "verify-github") and missing:
+            failure = "incomplete GitHub release" if github else "incomplete PyPI release"
             raise ValueError(failure)
     except (ValueError, OSError):
         print(failure, file=sys.stderr)
@@ -433,6 +565,8 @@ def main(
     result = dict(
         version=version, manifest=expected, missing_files=missing, has_missing=bool(missing)
     )
+    if args.mode == "stage-github":
+        result["release_missing"] = published is None
     print(json.dumps(result, separators=(",", ":")))
     return 0
 
