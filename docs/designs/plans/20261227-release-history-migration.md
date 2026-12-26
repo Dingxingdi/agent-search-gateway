@@ -258,7 +258,7 @@ uv run --locked --extra mcp pytest -q tests/scripts/test_migration_snapshot.py::
 uv run --locked --extra mcp pytest -q tests/scripts/test_migration_snapshot.py::test_restore_detects_recreated_annotated_tag_at_same_commit && uv run --locked --extra mcp pytest -q
 ```
 
-预期定向断言和离线全套通过。再测移动标签、备份缺件、同名分支、目标被占用、查询限流、只恢复 61 个附件，清理仍关闭。
+预期定向断言和离线全套通过。再测移动标签、按需取回对象的部分克隆断网、备份缺件、同名分支、目标被占用、查询限流、只恢复 61 个附件，清理仍关闭。
 
 - [ ] **Step 5: Refactor (keep tests green)**
 
@@ -945,6 +945,19 @@ uv run --locked --extra mcp pytest -q
 这些是未来执行迁移的操作检查点，不在 TDD 中对生产系统做故障注入。任务 1–14 先在临时仓库与模拟服务完成。任务 15–16 的主线差异在本地目标提交固定后完成，单独评审。下列 `python -m scripts.release_migration` 均为上述任务将建立的命令，从受审查的控制工作树根运行。每个迁移命令拒绝非白名单行，非零时先保留记录，按 E 恢复。`M`、`TAG`、`RUN_ID` 分别从任务 0 的持久目录、已复核的单行目标标签、对应的精确准备运行读取。下文不提供一键删除命令。
 
 ### 检查点 A · 完成原始取证与离线试恢复
+
+**本地预检提示（2026-12-27）。** 在计划提交 `2675850` 上，Git 配置含 `remote.upstream.promisor=true`。只读对象遍历在当前树和 25 个待重建的源标签快照中均未报缺。六个保留版本 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.3.0`、`v0.4.0` 的快照分别报告 36、21、19、40、39、34 个本地缺失对象，快照间可能重叠。沿提交历史遍历时共报告 243 个缺失对象。另有后台 repack 失败的警告。这里记录的是本地对象可用性，远端是否完整仍需独立验证。不要在共享仓库清理 reflog、运行修复或改动其他分支。
+
+- [ ] 迁移执行时先重新核对对象可用性。若有缺件，在 LocalHost 独立的迁移目录从已确认的官方来源完整取回指定引用及其可达对象，禁用浅克隆、对象过滤和本地对象借用。逐个核对冻结的标签对象和剥离提交。已清理的行只能使用此前验证的独立备份。禁止将按需下载或外部对象库当成离线恢复能力。
+- [ ] 对准备封存的仓库和从 bundle 恢复的新仓库各做一次独立检查。下例的 `SOURCE_TAG` 来自已核准的单行来源，按 31 行分别执行。在无远端、无共享对象库、无法联网的恢复副本中重复检查和试读。
+
+```bash
+git rev-parse --verify "refs/tags/$SOURCE_TAG^{commit}"
+git rev-list --objects --missing=print --no-object-names "refs/tags/$SOURCE_TAG"
+git fsck --full --no-reflogs "refs/tags/$SOURCE_TAG"
+```
+
+预期完整提交相符，遍历成功且没有以问号开头的缺失对象，完整性检查无缺件或损坏。仅看到旧标签名称或能在线检出不足以通过。失败时暂停相关写入和全部清理，保留已核实的原件。
 
 - [ ] 按任务 0 确认进度。先处理保护遗留，再对照工作树、远端身份、规则、并发运行、预期目录和先前意图。首次执行建立独立目录，续跑指向原目录。`resume` 只输出下一步，执行者负责落实必要恢复。
 - [ ] 核准 `targets.json` 来源列，核对两端已有记录。先下载并封存再编制清理清单。保留已有证据，不把发布后目标下载和源文件混放。
