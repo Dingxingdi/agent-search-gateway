@@ -1,6 +1,6 @@
 # 0.x Release History Migration Implementation Plan
 
-**Goal:** 保留 main 历史、PyPI 项目和六个原版，将 31 个历史发行逐一迁到 0.x，逐行验收后仅清理核准的旧对象，最终验证默认安装 0.28.0。
+**Goal:** 在合并前完成 31 行迁移工具、受控发布工作流及隔离演练，把冻结的历史对象和测试依据交给实例配置计划，由同一个 PR 交付两份计划的代码。
 
 **Architecture:** [docs/designs/architectures/20261227-release-history-migration.md](../architectures/20261227-release-history-migration.md)
 
@@ -10,70 +10,78 @@
 
 ---
 
-### Task 0: 先交接进度、权限和所有者到场时间
+## 两份计划中的第一份
+
+本计划执行到本地验收和交接为止。在 `design-release-migration-instances-20261227` 保留分步提交，接着执行[实例配置计划](20261227-unified-instance-config.md)，两份完成后再提交一个 PR。主线版本由第二份计划从 `12.0.0` 直接改到 `0.29.0`，`0.28.0` 仅出现在历史对象和相应说明中。
+
+**执行边界**为本地开发和演练。下表的线上事项只用于交接。真实迁移、两端验收、清理和正式发布统一见[合并后发布操作手册](../../maintainers/20261227-release-and-instance-rollout.md)。执行本计划时不推送引用、不发起发布、不修改线上变量、保护或发行记录。
+
+### Task 0: 核对本地基点并交接发布责任
 
 **Files:**
 
-- Read: `docs/designs/architectures/20261227-release-history-migration.md:5-32`
-- Read: `docs/designs/error-handlings/20261227-release-history-migration.md:5-18`
-- Read: `docs/designs/testings/20261227-release-history-migration.md:5-16`
+- Read: `docs/designs/architectures/20261227-release-history-migration.md` 的交接说明和 §1.1
+- Read: `docs/designs/error-handlings/20261227-release-history-migration.md` §1
+- Read: `docs/designs/testings/20261227-release-history-migration.md` §1
+- Read: `docs/maintainers/20261227-release-and-instance-rollout.md` A–G
 - Read: `RELEASING.md:1-77`、`docs/maintainers/repository-settings.md:65-103`、`.github/workflows/release.yml:1-18`
 
 | 时机 | 责任人 | 核对及留证 | 不满足时可以继续的工作 |
 |---|---|---|---|
-| 每次接手 | 执行者 | 读三份规格、本计划、发布指南与上次按对象记录。先查临时权限、独立恢复执行者和最近回读时间。记录当前阶段、最后成功项、未知项和下一步 | 计划阶段只编写计划。执行阶段若有例外遗留，先恢复、回读、告警，暂停其他写入 |
-| 首次预检 | 执行者 | 只读核对仓库全名、实际 GitHub 身份和管理员能力，保存 main 保护、标签有效规则、发布工作流、pypi 环境、并发运行、工作树、两端版本目录的时间戳与标识 | 身份、权限或目标不符，限本地核对与准备。与其他发布者冲突时先协调 |
-| 首次预检 | 执行者和 PyPI Owner | Owner 身份已由本人确认。记录本会话是否有本人可交互的浏览器，约定清理前再验身份。没有可交互浏览器时，约定由本人在自己的管理页逐项操作，执行者提供九项清单和复核结果 | 可以准备、发布及精确安装，当前不要求保持登录。不能把角色确认记成已登录 |
+| 本地接手 | 执行者 | 核对工作树、基点、锁文件、未提交改动和并发工作。保留本地引用及源快照，记录演练目录及最后成功项 | 缺远端权限可开发。若发现实际发布中断或遗留权限，通知维护者按手册先恢复，不在开发中接管线上写入 |
+| 合并后预检 | 发布执行者 | 查保护、身份、实际合并 SHA、`verify`、工作流、环境、两端目录和并发运行。先处理遗留临时权限 | 不符时只读核对与恢复，禁止发布 |
+| 合并后预检 | 执行者和 PyPI Owner | 本人已确认 Owner 角色。核对清理前可交互的操作途径，本会话无管理页时给本人 9 项清单并逐项回查 | 登录只在清理前要求，角色确认不能当成已登录 |
 | 构建与发布前 | 维护者和 GitHub Actions | 逐项确认 PyPI 现有项目、发布者绑定 Dingxingdi / agent-search-gateway / release.yml / pypi、环境保护与审批、OIDC、运行 ID。上传权和 GitHub 管理权均不能替代 PyPI 网页删除权 | 缺审批或授权时保全已验证字节，修复绑定后回查原运行。禁止换个人上传凭据 |
 | 31 行全部验收后、任何清理前 | 执行者和 Owner | 复读清单、验收凭据和恢复演练。此时通知本人在 [PyPI 发行管理页](https://pypi.org/manage/project/agent-search-gateway/releases/) 登录并完成网站要求的二次验证。只记验证时间、项目、角色和操作途径 | 登录失败或本人无法接手，保留全部旧对象。会话过期保留剩余项，在保护窗口外重新验证 |
 | 清理期间 | GitHub 管理员和 Owner | 旧 Release、旧标签、恢复回读、旧 PyPI 发行分段记录。临时例外只为管理员删除核准标签。保存前后有效规则与独立恢复记录 | 一旦异常或取消立即恢复并读回。无法确认时通知管理员、停止其他写入。窗口内不等待、不重试、不做 PyPI 操作 |
+| 历史验收后 | 维护者 | 核对历史入口关闭、保护恢复、默认安装 `0.28.0`、真实配置基线与合并 SHA，按手册 G 验证 `0.29.0` | 证据缺失则保留候选，禁止提前打正式标签 |
 
 - [ ] **交接时先告知所有者。** “上传由 GitHub Actions 完成。31 个目标版本逐项验收之后，我会通知你在 PyPI 完成身份验证。若本会话没有可用的管理页，我会给你 9 个旧版本的精确清单并逐项回查。现在不用登录或删除。”
-- [ ] **核实当前会话。** 在 LocalHost 指定工作树操作。使用已授权的单次命令身份，保留共享默认账号。不要索要、记录或传递密码、验证码、恢复码、Cookie、令牌、签名链接或整个环境。本人在其他浏览器登录也需确认实际操作途径。
-- [ ] **只读预检。** 以下命令仅供迁移执行者使用。复查规则详情和继承来源，记录当前发布者绑定的核验人及时间。不要将历史清单的勾选状态当作在线事实。
+- [ ] **记录本地状态。** 使用 LocalHost 变更检查核对当前工作树，确认两个计划对应同一分支。逐条运行以下只读命令，记录基点、31 个源标签及其完整对象。不要索取或记录凭据、验证码或会话内容。
 
 ```bash
 git branch --show-current
 git worktree list --porcelain
 git rev-parse HEAD
-git tag --list --sort=version:refname
-gh api user --jq .login
-gh repo view Dingxingdi/agent-search-gateway --json nameWithOwner,defaultBranchRef,viewerPermission
-gh workflow view release.yml --repo Dingxingdi/agent-search-gateway --ref main --yaml
-gh run list --repo Dingxingdi/agent-search-gateway --workflow release.yml --json databaseId,event,headSha,status,conclusion
+git for-each-ref --sort=version:refname --format='%(refname) %(objectname) %(*objectname)' refs/tags
+git rev-parse --is-shallow-repository
+git rev-list --objects --missing=print --no-object-names --tags
+git fsck --full --strict --no-dangling
 ```
 
-在管理页查有效规则、`main` 的保护、`pypi` 环境授权和审批，记录全量标签及公开或草稿发行的精确 ID。后续命令用 `repo=Dingxingdi/agent-search-gateway`。对照 [PyPI 公开发行目录](https://pypi.org/pypi/agent-search-gateway/json) 中的 `releases` 键及精确版本记录。预期能识别实际权限、运行中的任务、同名草稿和目录差异。另从仓库规则页面或按规则 ID 取详情，含分支和标签的创建、更新、删除限制与例外主体。用 LocalHost 的变更检查核对未提交内容。网络、分页、权限异常记未知。先查遗留例外，恢复流程见下文“旧标签窗口”。本计划不会发起上述远端操作。
+- [ ] 预期工作树正确、源标签与 A §1.1 对应、非浅克隆、遍历无 `?` 缺件、完整性检查通过。2026-12-27 的对象补全和 GC 已完成。仍按实际引用复核，禁止在共享仓库清理 reflog、重置或改写标签。发现缺件时先查独立副本并暂停依赖实物的演练。
 
 ## 执行顺序与文件分工
 
-以下路径相对工作树根，行号锚定 `301851fb711075135227ae8649a5afb38a743431`，后续按符号复核。A、E、T 分别指页首三份规格。所有复选框均为待执行事项。先设置 `export WEB_SEARCH_RUN_INTEGRATION=0 ASG_RUN_INSTALLATION_SMOKE=0` 并运行 `uv sync --locked --all-groups --extra mcp`、`uv run --locked --extra mcp pytest -q`，记录原有失败及跳过。后续命令沿用此环境，联网验收只对单次命令打开相应开关。
+路径相对工作树根。代码行号锚定 `301851fb711075135227ae8649a5afb38a743431`，规格按当前章节复核。A、E、T 分别指页首三份规格。先设置 `export WEB_SEARCH_RUN_INTEGRATION=0 ASG_RUN_INSTALLATION_SMOKE=0`，运行 `uv sync --locked --all-groups --extra mcp`、`uv run --locked --extra mcp pytest -q`，记录原有失败及跳过。默认关闭真实上游和联网安装。
 
 每个任务从一条命名测试开始。多行参数或附加故障按列出的顺序逐例重复五步，每次只让一个行为变红。先确认业务断言失败，导入、收集、拼写、缺环境都不算红灯。新增模块先用可观察的现有入口或明确的输出断言。已有行为直接保留为回归，若已通过就不修改生产代码来制造失败。只在绿灯后整理并按任务精确暂存，保留无关改动。
 
-先完成离线工具和演练，再按文末执行清单用于真实对象。受控发布入口选择受保护 `main` 的 `release.yml` 手动调度。准备与投递分两次调度，只有投递有发布权限，以便把同一批字节保全到 LocalHost 后再写入。一般版本的正常发布保留。`0.29.0` 留给[实例配置重构](20261227-unified-instance-config.md)，历史源码和迁移期间的主线均保留旧配置语义。
+任务 1–14 用临时仓库、合成发行包和模拟服务实现工具与工作流。任务 15 更新历史版本策略与文档，随后在独立本地仓库演练并封存目标，任务 16 固定安装测试，任务 17 验证发布阶段切换。所有写入类故障测试限定在模拟环境。发布时必须区分只读准备和实际投递，职责见手册 C。
 
 | 输入或路径 | 所有者与输出 |
 |---|---|
-| A §1.1 的 31 行 | 审查后冻结为 `scripts/release_migration/targets.json` 的来源列。附核准的标签对象、目标提交、来源模式和历史检查档案。控制清单通过正常 PR 审查，实际运行状态独立保存 |
+| A §1.1 的 31 行 | `scripts/release_migration/targets.json` 保存版本对照、原标签对象与提交、目标对象与提交、模式和清理标识。PR 审查完整值，发布时逐项复核。动态进度和原始实物独立保存 |
 | `scripts/release_migration/manifest.py`、`scripts/release_migration/ledger.py`、`scripts/release_migration/snapshot.py`（同一新包） | 校验精确映射，按行记账，导出固定引用、发行说明、来源证明和原附件。读服务与文件校验分开 |
 | `scripts/release_migration/history.py`、`scripts/verify_release_version.py` | 按源提交识别年代，检查唯一父提交与允许的改动，输出可复核差异和历史测试记录 |
 | `scripts/verify_pypi_distributions.py`、`.github/workflows/release.yml` | 沿用标准库校验器及其逐字内嵌副本。读端生成逐平台缺件，低权限任务保全字节，独立证明及发布任务只接受封存清单 |
 | `scripts/release_migration/acceptance.py`、`scripts/release_migration/cleanup.py`、`scripts/release_migration/protection.py`（同一新包） | 分别验证精确版本、判断旧对象是否可处理、验证保护范围与恢复。生产操作在受权管理员或 Owner 会话内执行，离线测试仅使用隔离仓库及模拟服务 |
 | `scripts/release_migration/__main__.py` | 只提供下文的核对、快照、验证、报告命令。无批量删除入口。历史工作树、测试环境和备份都不进入发行包 |
-| 主线元数据、安装测试和面向用户的文档 | 在新标签可读后，用独立发布准备 PR 同步到 `0.28.0`。与历史行的迁移提交分开，保留 main 全部原始父链 |
+| 历史文档与安装测试 | 维护历史对照、旧标签链接、版本策略和两个安装提交。保留原运行行为。第二份计划负责当前版本元数据、模板和公开安装入口 |
+| `.github/workflows/ci.yml`、`tests/docs/test_installation_contract.py`、`tests/docs/test_open_source_contract.py` | 保持 `verify` 的质量、测试、文档、wheel 和秘密扫描。检查默认关闭、发布阶段、候选安装和真实标签安装的边界 |
 
 ### 对象与证据约定
 
-执行者在 LocalHost 项目专属、仓库跟踪范围外的持久目录设置 `M` 为绝对路径。建议用同一项目下已排除跟踪的独立目录，先核实权限、可用空间、备份及会话结束后可访问性，禁用共享临时缓存。单一写入者，快照按运行 ID 新建，禁止覆盖。以下文件均相对 `$M`。
+在 LocalHost 为本项目选用 Git 跟踪范围外的持久目录，核对空间、权限和跨会话可用性。开发用 `D` 指向独立演练目录，真实执行用 `M` 指向另一空目录（续跑沿用原目录）。二者均为绝对路径。单一写入者，快照按运行 ID 新建。下表中 `drill/` 对象相对 `$D`，其余线上记录相对 `$M`。
 
 | 实体 | 必填字段和依据 |
 |---|---|
-| `Row` | `source_tag, source_oid, source_commit, target_tag, target_oid, target_commit, mode, old_pypi`。OID 为完整标签对象，commit 为剥离后完整提交。未生成目标时两个目标 ID 可空，此时不可发布。`mode` 为 `retain` 或 `rebuild` |
+| `Row` | `source_tag, source_oid, source_commit, target_tag, target_oid, target_commit, mode, old_pypi`。OID 为完整附注标签对象，commit 为剥离后完整提交。模式为 `retain` 或 `rebuild`。仅制作中允许目标 ID 为空，交付与投递须全部固定 |
+| `drill/targets.bundle`、`drill/targets.bundle.sha256`、`drill/review.json` | 31 个本地目标引用及可达对象。记录逐行差异、环境、命令、当版测试和恢复结果。保留源对象的独立备份。清单列出准确 ID，bundle 和执行记录不提交 |
 | `source/refs.bundle`、`source/<source_tag>/release.json`、`source/<source_tag>/dist/`、`source/<source_tag>/pypi/` | 源 Git 对象、Release ID、标题、说明、日期、可见性、附件 ID 和来源证明记录。每个 `File` 保存 `filename, size, sha256, name, version, kind` 与原始字节位置 |
 | `target/<target_tag>/manifest.json` 和同级 `dist/` | 已核准源/目标身份、目标两包、控制提交、构建和证明运行 ID、artifact ID 与内容摘要。原件记录旧证明，重建保留真实构建来源。GitHub 与 PyPI 下载分别存放，不能复用另一端下载作为证据 |
 | `events.jsonl`、`rules/<run>/`、`report.json` | 按 `phase + service + exact_id` 追加预写意图、时间、前置指纹、最后成功步骤、回读、脱敏原因、下一步。区分未开始、结果待回查、已验证完成。保存原规则、计划增量、独立恢复状态、实际回读及确认时间 |
-| `Evidence` | 按目标标签索引。记录剥离提交、Release ID、PyPI 精确版本、两端实测文件、运行与证明、历史测试、每种安装模式的环境和结果。`source`、`drill`、`target`、`final` 分域，缺失或未知不能升级为通过 |
+| `Evidence` | 按目标标签索引。记录剥离提交、Release ID、PyPI 精确版本、两端实测文件、运行与证明、历史测试、每种安装模式的环境和结果。`source`、`drill`、`target`、`final`、`release` 分别表示来源、演练、真实行、历史收尾和新版本。缺失或未知不能升级为通过 |
 
 ### 版本分组与本地对照
 
@@ -125,7 +133,7 @@ gh run list --repo Dingxingdi/agent-search-gateway --workflow release.yml --json
 - Read: `scripts/verify_release_version.py:22-57`
 - Read: `scripts/verify_pypi_distributions.py:29-38`
 - Test: `tests/scripts/test_verify_release_version.py`
-- Docs: `docs/designs/architectures/20261227-release-history-migration.md:30-68`
+- Docs: `docs/designs/architectures/20261227-release-history-migration.md` §1.1
 - Create: `tests/scripts/test_migration_manifest.py`
 - Test: `tests/scripts/test_migration_manifest.py`
 
@@ -148,6 +156,8 @@ uv run --locked --extra mcp pytest -q tests/scripts/test_migration_manifest.py::
 要求源与目标各 31 个唯一值，比较整数三元组严格递增，逐项调用 expected_package_version 与 package_version
 相同标签恰为前六行且保留同一对象；差集恰为 25 行；旧 PyPI 精确集合等于 E §4 九项
 拒绝重复、漏行、值漂移、前缀冒名、额外行、v0.29.0 及未核准版本
+声明阶段允许本地未完成行。冻结校验要求完整源和目标 ID，六行身份完全相同，另 25 行目标身份各自唯一
+常规 CI 只对 Git 跟踪的清单、映射表和测试仓库运行断言，不向远端索取目标标签
 ```
 
 - [ ] **Step 4: Run test to verify it passes (and full suite)**
@@ -175,7 +185,7 @@ uv run --locked --extra mcp pytest -q
 - Create: `scripts/release_migration/ledger.py`
 - Create: `scripts/release_migration/__main__.py`
 - Read: `scripts/release_migration/manifest.py`
-- Docs: `docs/designs/error-handlings/20261227-release-history-migration.md:20-35`
+- Docs: `docs/designs/error-handlings/20261227-release-history-migration.md` §2
 - Create: `tests/scripts/test_migration_ledger.py`
 - Test: `tests/scripts/test_migration_ledger.py`
 
@@ -246,7 +256,7 @@ uv run --locked --extra mcp pytest -q tests/scripts/test_migration_snapshot.py::
 
 ```text
 对每个完整 refs/tags/<source_tag> 取对象、^{commit}、远端直接与 peeled 值；比对 A、冻结清单及本地记录
-按精确引用封存 Git bundle，保存 Release ID、元数据、证明、下载字节；九个旧 PyPI 发行另取 18 文件
+演练在隔离仓库打包精确目标引用，不借用外部对象。真实 snapshot 另存源 bundle、Release ID、元数据、证明、下载字节和 18 个旧 PyPI 文件
 按版本隔离目录，逐个核对包内身份、文件名、长度与 SHA-256，既有目标另存，核对同名草稿和异常对象
 在空仓库验证 bundle 并恢复对象，逐个重读引用、原提交树、说明和文件；禁止推送
 已清理行必须能从旧快照、可信意图、回读和完整目标证据联结，不创建替代旧快照
@@ -327,6 +337,8 @@ uv run --locked --extra mcp pytest -q
 
 - Create: `scripts/release_migration/history.py`
 - Modify: `scripts/release_migration/__main__.py`
+- Modify: `scripts/release_migration/manifest.py`、`scripts/release_migration/snapshot.py`
+- Test: `tests/scripts/test_migration_snapshot.py`
 - Read: `scripts/verify_release_version.py:38-96`
 - Docs: `RELEASING.md:5-30`
 - Test: `tests/scripts/test_verify_release_version.py`
@@ -337,37 +349,48 @@ uv run --locked --extra mcp pytest -q
 
 在 `test_rebuild_rejects_dependency_edit_inside_allowed_lockfile` 中，用最小历史仓库创建单父迁移提交，在合法的本项目版本修改旁改变一个依赖约束。断言指出该差异并拒绝产出可发布记录。
 
+首例绿灯后，单独重复以下五步。在 `test_drill_restore_requires_every_frozen_tag_object` 中让一枚本地附注标签指向相同提交但拥有不同对象 ID，要求恢复时拒绝该行。
+
 - [ ] **Step 2: Run test to verify it fails**
 
 ```bash
 uv run --locked --extra mcp pytest -q tests/scripts/test_migration_history.py::test_rebuild_rejects_dependency_edit_inside_allowed_lockfile
 ```
 
-预期失败于按文件名放行会漏掉依赖变化。
+预期首例失败于按文件名放行会漏掉依赖变化。第二例另运行下面命令，预期失败于只检验剥离提交、未核对附注标签身份。
+
+```bash
+uv run --locked --extra mcp pytest -q tests/scripts/test_migration_snapshot.py::test_drill_restore_requires_every_frozen_tag_object
+```
 
 - [ ] **Step 3: Describe the minimal implementation**
 
 ```text
 history-check 按 Row 定位原树，枚举文件和历史 CI 命令，保留原有 Python、锁文件、配置和入口能力
-retain 要求目标对象和源对象相同；rebuild 要求独立新提交、唯一父为 source_commit、HEAD 与 target_commit 一致
+retain 要求目标对象和源对象相同；rebuild 要求独立新提交、唯一父为 source_commit、隔离的当行检出与 target_commit 一致
 逐片段核对两个静态版本、本项目锁条目、安装引用、当版标识、说明和必要的发布控制与断言
 对依赖、实现、新配置语义、整树复制与未说明差异拒绝；按同期可执行命令对照基线和迁移结果
 记录每条命令、环境、通过、失败、跳过、不适用及依据；待核实的必需项阻止该行
+第二例按 31 条显式目标引用执行 freeze --root DIR，仅在演练目录生成独立 bundle、SHA-256 及清单草案
+restore-check --root DIR --drill 在新空仓库离线恢复，逐行对照 targets.json 的标签 ID、剥离提交和唯一父
 ```
 
 - [ ] **Step 4: Run test to verify it passes (and full suite)**
 
 ```bash
-uv run --locked --extra mcp pytest -q tests/scripts/test_migration_history.py::test_rebuild_rejects_dependency_edit_inside_allowed_lockfile && uv run --locked --extra mcp pytest -q
+uv run --locked --extra mcp pytest -q tests/scripts/test_migration_history.py::test_rebuild_rejects_dependency_edit_inside_allowed_lockfile
+uv run --locked --extra mcp pytest -q tests/scripts/test_migration_snapshot.py::test_drill_restore_requires_every_frozen_tag_object
+uv run --locked --extra mcp pytest -q
 ```
 
 预期定向断言和离线全套通过。附测错误父提交、复用原提交、非预期功能、空测试、旧版本无 MCP、原始基线已有失败。
 
 - [ ] **Step 5: Refactor (keep tests green)**
 
-将年代差异写入每行的检查档案，避免靠版本号猜功能。将 `history-check --root DIR --tag TAG` 保持为只读核验。
+将年代差异写入每行检查档案。`history-check --root DIR --tag TAG` 读取在该目录登记的隔离仓库，只读核验当行。复用任务 3 的空仓库恢复和身份比较，区分演练与正式目录。再测漏掉一行、错误父链或重打同名标签均无法通过。
 
 ```bash
+uv run --locked --extra mcp pytest -q tests/scripts/test_migration_snapshot.py::test_drill_restore_requires_every_frozen_tag_object
 uv run --locked --extra mcp pytest -q
 ```
 
@@ -452,7 +475,7 @@ uv run --locked --extra mcp pytest -q tests/docs/test_open_source_contract.py::t
 保留 tag_name，增加 operation = normal | prepare-history | publish-history 和投递时的 prepare_run_id、manifest_sha256
 工作流入口先拒绝 github.event.deleted 和删除型 push，分支、标签及完整引用对应；保留普通版本的合法触发和 checkout 校验
 受保护 main 上读取经审查 targets，准确匹配来源/目标。核准历史行禁止 normal 和 push 发布，历史调度拒绝外部 ref 与未知号
-保留按目标 tag 的同一 concurrency group，cancel-in-progress=false；重复排队在执行前重读进度和远端
+保留按目标 tag 的同一 concurrency group，cancel-in-progress=false。每次执行前重读目标。历史与 v0.29.0 放行条件默认拒绝，任务 17 单独验证切换
 新建 25 个标签所指的历史树须各自禁用该树的 push 发布路径，只保留必需校验。既有 6 个标签不得改写或重推
 ```
 
@@ -636,7 +659,7 @@ uv run --locked --extra mcp pytest -q
 - Modify: `scripts/release_migration/acceptance.py`
 - Modify: `scripts/release_migration/__main__.py`
 - Read: `scripts/release_migration/ledger.py`
-- Docs: `docs/designs/testings/20261227-release-history-migration.md:40-67`
+- Docs: `docs/designs/testings/20261227-release-history-migration.md` §§3–4
 - Create: `tests/scripts/test_migration_cleanup.py`
 - Test: `tests/scripts/test_migration_cleanup.py`
 
@@ -656,7 +679,8 @@ uv run --locked --extra mcp pytest -q tests/scripts/test_migration_cleanup.py::t
 
 ```text
 gate 重新比对目标精确集合、冻结 ID、每端 62 个实际文件和 62 对摘要、证明及适用安装，不接受原始预检或演练代替
-联结源备份和试恢复、管理员与 Owner 途径、当前保护、并发和未知对象；输出按服务的精确剩余集合
+联结源备份、试恢复、真实固定标签安装、0.28.0 基线、已关闭的历史入口、管理员与 Owner 途径、当前保护、并发和未知对象
+仅接受与合并 SHA 和目标对象匹配的真实记录，缺项时按原因拒绝。输出按服务的精确剩余集合
 Release 只按旧 ID，保留 tag；每项预写后回读，同名不同 ID、超时或失败即阻止下一项和临时窗口
 只有先前意图及身份明确且回读确认缺失的对象才能记完成；断点恢复先查规则再查对象，绝不重建已清理来源
 ```
@@ -667,7 +691,7 @@ Release 只按旧 ID，保留 tag；每项预写后回读，同名不同 ID、�
 uv run --locked --extra mcp pytest -q tests/scripts/test_migration_cleanup.py::test_one_missing_install_blocks_every_cleanup_write && uv run --locked --extra mcp pytest -q
 ```
 
-预期定向断言和离线全套通过。逐例移除一行、复制另一行、换一个摘要、替换为预检、置最后一行失败、注入草稿和 Owner 失效。成功时仅给出 25/25/9 三个集合。
+预期定向断言和离线全套通过。逐例移除一行、复制另一行、换一个摘要、用演练替代、遗漏真实回归、保留在途调度、注入草稿及 Owner 失效。成功时仅给出 25/25/9 三个集合。
 
 - [ ] **Step 5: Refactor (keep tests green)**
 
@@ -736,7 +760,7 @@ uv run --locked --extra mcp pytest -q
 - Modify: `scripts/release_migration/protection.py`
 - Modify: `scripts/release_migration/ledger.py`
 - Modify: `scripts/release_migration/cleanup.py`
-- Docs: `docs/designs/error-handlings/20261227-release-history-migration.md:37-55`
+- Docs: `docs/designs/error-handlings/20261227-release-history-migration.md` §3
 - Test: `tests/scripts/test_migration_protection.py`
 
 - [ ] **Step 1: Write the failing test**
@@ -785,7 +809,7 @@ uv run --locked --extra mcp pytest -q
 - Modify: `scripts/release_migration/cleanup.py`
 - Modify: `scripts/release_migration/acceptance.py`
 - Modify: `scripts/release_migration/__main__.py`
-- Docs: `docs/designs/error-handlings/20261227-release-history-migration.md:56-70`
+- Docs: `docs/designs/error-handlings/20261227-release-history-migration.md` §4
 - Test: `tests/scripts/test_migration_cleanup.py`
 
 - [ ] **Step 1: Write the failing test**
@@ -806,7 +830,8 @@ uv run --locked --extra mcp pytest -q tests/scripts/test_migration_cleanup.py::t
 核对保护已回读、25 个旧 Release 及 25 个旧标签已完成、目标仍完整、Owner 会话可用
 从九项白名单交集取下一项，绑定项目、精确版本、原始两文件摘要和先前意图，只展示人工核对清单
 管理页与公开索引一致才确认；失效、撤回、延迟、未知均暂停。保留项目、所有权、发布绑定和所有目标
-final 重新检查 31 行、目录额外项、规则、意外任务、main 及无约束安装，输出按对象报告和剩余项
+final 复查 31 行、目录、规则、发布绑定和在途操作。分别确认 0.28.0 默认安装与 main 上的 0.29.0 候选
+把历史结果封存到 final，release 另存第 32 个版本结果。候选失败不修改历史结论、不触发清理
 ```
 
 - [ ] **Step 4: Run test to verify it passes (and full suite)**
@@ -815,7 +840,7 @@ final 重新检查 31 行、目录额外项、规则、意外任务、main 及�
 uv run --locked --extra mcp pytest -q tests/scripts/test_migration_cleanup.py::test_yanked_version_is_still_pending_and_stops_following_deletes && uv run --locked --extra mcp pytest -q
 ```
 
-预期定向断言和离线全套通过。再测清理中断、Owner 超时、模板覆盖、镜像安装旧版本、目标缺件及清单外版本。默认安装仍旧时不扩大删除。
+预期定向断言和离线全套通过。再测清理中断、Owner 超时、模板覆盖、镜像安装旧版本、目标缺件、清单外版本。用 `main=0.29.0` 与默认安装 `0.28.0` 的正例证明历史收尾可达。提前发布候选、默认仍旧、用主线模板验证历史安装均应失败。
 
 - [ ] **Step 5: Refactor (keep tests green)**
 
@@ -827,32 +852,21 @@ uv run --locked --extra mcp pytest -q
 
 预期无新增失败或跳过。
 
-### Task 15: 同步 0.x 版本策略、主线元数据和用户入口
+### Task 15: 统一历史对照和版本策略，保留主线版本到第二份计划
 
 **Files:**
 
-- Modify: `pyproject.toml:5-9`
-- Modify: `src/agent_search_gateway/__init__.py:3`
-- Modify: `uv.lock:12-13`
-- Modify: `config.example.toml:687`
-- Modify: `tests/unit/test_package_metadata.py:7-8`
-- Modify: `tests/docs/test_documented_config.py:180-206`
-- Modify: `tests/docs/test_documented_config.py:856-856`
-- Modify: `tests/docs/test_documented_config.py:1544-1544`
-- Modify: `tests/docs/test_documented_config.py:1743-1743`
-- Modify: `tests/docs/test_installation_template.py:44-158`
 - Modify: `tests/docs/test_open_source_contract.py:64-80`
-- Docs: `README.md:8-37`
-- Docs: `CHANGELOG.md:9-302`
-- Docs: `docs/site/index.html:156-173`
-- Docs: `docs/public-interface.md:5-7`
-- Docs: `docs/public-interface.md:743-753`
-- Docs: `RELEASING.md:3-30`
+- Modify: `tests/docs/test_installation_contract.py:76-95`、`tests/docs/test_installation_contract.py:491-502`
+- Modify: `tests/docs/test_documented_config.py` 的历史版本断言
+- Docs: `README.md:8-37` 的历史迁移提示及版本边界
+- Docs: `CHANGELOG.md:5-302`、`docs/public-interface.md:743-753`、`docs/site/index.html` 的历史内容
+- Docs: `RELEASING.md:3-30`、`docs/maintainers/20261227-release-and-instance-rollout.md`
 - Test: `tests/docs/test_installation_contract.py`
 
 - [ ] **Step 1: Write the failing test**
 
-在 `test_zero_series_release_surfaces_share_the_mapping` 中，从 A 表独立取 `12.0.0 → 0.28.0` 及旧链接目标。对照 Python 包、锁文件、README 下载、站点和变更记录，断言首个偏差。
+在 `test_zero_series_release_surfaces_share_the_mapping` 中，从 A §1.1 独立取历史版本和边界。验证 `12.0.0 → 0.28.0` 的历史说明、迁移链接和旧版本提示。当前源码版本只跟随项目声明，不断言主线必须是历史最高版本。
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -860,16 +874,16 @@ uv run --locked --extra mcp pytest -q
 uv run --locked --extra mcp pytest -q tests/docs/test_installation_contract.py::test_zero_series_release_surfaces_share_the_mapping
 ```
 
-预期失败于现在仍声明 12.0.0、旧标签链接和破坏性改动升主版本。
+预期失败于旧的历史标题、链接或破坏性改动升主版本的策略。
 
 - [ ] **Step 3: Describe the minimal implementation**
 
 ```text
-单独准备主线改动，暂不合并。两个版本声明和锁中本项目改 0.28.0，核实依赖无变化
-DBLP 标识及 README 学术样例改 agent-search-gateway_0.28.0，保留当前 search_publ 数组，模板语义不变
-按映射更新用户安装命令、版本边界、历史指南链接、发行说明标题、锚点和测试，保留原始日期、功能事实和另列的实际重发时间
-核对 7.0.0→0.18.0、9.0.0→0.22.0、10.0.0→0.23.0、10.1.0→0.24.0 对应的章节断言；保留 Unreleased
-说明 0.x 新功能及破坏性修改升次版本，修复升修订号，稳定后另定 1.0。补充显式切换、保留配置和原使用者回退步骤
+按映射更正历史安装门槛、旧指南入口、发行说明标题、锚点和测试。保留功能事实与原日期，线上另记重发时间
+核对 7.0.0→0.18.0、8.0.0→0.21.0、9.0.0→0.22.0、10.0.0→0.23.0、10.1.0→0.24.0、11.2.0→0.27.0、12.0.0→0.28.0
+保留 Unreleased。说明 0.x 功能与破坏性修改升次版本、修复升修订号。提示旧高版本用户显式切换并保留配置
+把历史编号与已上线状态分开。合并后查询已验证发行，避免指引用户请求尚不存在的标签
+不在本任务改主线包版本、锁中项目版本、DBLP 标识或实例语法。当前安装文件名和入口由实例任务 28 一次同步
 ```
 
 - [ ] **Step 4: Run test to verify it passes (and full suite)**
@@ -882,7 +896,7 @@ uv run --locked --extra mcp pytest -q tests/docs/test_installation_contract.py::
 
 - [ ] **Step 5: Refactor (keep tests green)**
 
-将指南的可用性声明与实际验证结果对应，保留普通发布禁止移动标签的规则。
+历史锚点沿用当版语义，避免与实例任务 24 的升级说明冲突。更新 `RELEASING.md`，指向手册并明确发布前提，保留普通发布禁止移动标签的规则。
 
 ```bash
 uv run --locked --extra mcp pytest -q
@@ -890,7 +904,43 @@ uv run --locked --extra mcp pytest -q
 
 预期无新增失败或跳过。
 
-### Task 16: 让维护中的安装测试固定在新提交
+## 本地演练 · 任务 15 之后，任务 16 之前
+
+**Files:**
+
+- Modify: `scripts/release_migration/targets.json`
+- Read: `scripts/release_migration/history.py`、`scripts/release_migration/snapshot.py`
+- Local only: `$D/drill/targets.bundle`、`$D/drill/targets.bundle.sha256`、`$D/drill/review.json`
+
+- [ ] 用任务 0 核实的源对象建立无共享对象库、无推送目标的隔离仓库。逐项核对 31 个源标签的完整对象 ID 和剥离提交。6 行保留原附注标签和原提交，不生成新包替代原件。
+- [ ] 其余 25 行按 A §1.1 顺序在隔离仓库演练。每行只以对应源提交为父，按该年代实际存在的文件执行。较晚版本若引用更早目标，只用已经固定的提交。不要把这 25 个提交合进工作分支。
+
+| 当版位置 | 变更限度与验证 |
+|---|---|
+| `pyproject.toml`、`src/agent_search_gateway/__init__.py`、`uv.lock` | 先让当版 `tests/unit/test_package_metadata.py` 的版本断言变红，只改本项目版本。比较依赖约束、锁内其他包和入口点 |
+| `README.md`、`CHANGELOG.md`、`docs/public-interface.md`、`docs/site/index.html`、`config.example.toml`、`RELEASING.md` | 逐条识别安装版本、指向已映射版本的链接、说明、DBLP 标识等。保留业务、原日期和发布事实，额外的实际重发日期由 Release 记录 |
+| `.github/workflows/release.yml`、`scripts/verify_release_version.py`、`scripts/verify_pypi_distributions.py` | 只做必要版本验证和发布控制，阻断该树自身自动投递。查看当版所有工作流的触发与权限，确认不会经旁路发布。缺失脚本由受审查的控制端检查 |
+| `tests/docs/test_documented_config.py`、`tests/docs/test_open_source_contract.py`、`tests/docs/test_installation_contract.py`、`tests/docs/test_installation_template.py`、`tests/support/installation_smoke.py`、`tests/integration/test_installation_smoke.py` | 仅在当版存在时修正对应版本、链接、已确定的更早迁移提交及自动发布保护断言。保留功能测试和负例，不套用当前测试集 |
+
+- [ ] 按当版 `pyproject.toml`、CI 与发布说明记录环境及可执行命令。在相同条件下对比源和目标。例如支持默认开发组的旧版执行 `uv sync --locked`、`uv run --locked pytest -q`，在空输出目录试构建 `uv build`。支持 MCP 的后期版本另跑当版锁定检查、文档与基础及 MCP 安装测试。历史代码无发布权限、真实凭据或用户配置。保留每条差异、跳过和原因。本地试包不上传。
+- [ ] 核实每行唯一父、允许的差异和当版测试。只在隔离历史仓库为尚未创建的目标执行一次 `git tag -a "$TAG" "$TARGET_COMMIT" -m "agent-search-gateway $TAG"`。`TAG` 与 `TARGET_COMMIT` 分别来自当前行和已审阅的迁移提交。已存在时仅核对。登记完整附注对象、剥离提交和隔离路径，逐行从控制工作树运行下列命令。
+
+```bash
+: "${D:?set private rehearsal directory}"
+: "${TAG:?select one target row}"
+python -m scripts.release_migration history-check --root "$D" --tag "$TAG"
+```
+
+- [ ] 31 行全部完成后运行 `python -m scripts.release_migration freeze --root "$D"`。把经核对的清单草案中固定字段写入 `scripts/release_migration/targets.json`。核对文件中没有私有路径、凭据、变化中的执行记录或线上成功标记。单独交接清单与 bundle 摘要，在新空目录试恢复。
+
+```bash
+python -m scripts.release_migration restore-check --root "$D" --drill
+uv run --locked --extra mcp pytest -q tests/scripts/test_migration_manifest.py tests/scripts/test_migration_history.py tests/scripts/test_migration_snapshot.py
+```
+
+预期 6 行原对象相同，25 个新提交各有正确的唯一父，全部对象可独立恢复。禁止通过重建同名标签修补身份冲突。常规 PR CI 只需清单及模拟仓库，实物试恢复由本地执行者留证。
+
+### Task 16: 固定历史安装提交并拆分候选测试和正式标签测试
 
 **Files:**
 
@@ -903,7 +953,7 @@ uv run --locked --extra mcp pytest -q
 
 - [ ] **Step 1: Write the failing test**
 
-在 `test_official_installation_pins_use_migrated_commits` 中，在 `0.18.0`、`0.19.0` 的本地目标提交已固定后检查两个安装版本、完整提交和旧模板检查流程。用错误源提交代替目标时要求明确拒绝。
+在 `test_official_installation_pins_use_migrated_commits` 中，对照已冻结清单检查 `0.18.0` 和 `0.19.0` 及对应完整提交。移除本地历史引用并禁止网络后，静态身份和模拟下载断言仍应可执行。另换成源提交或空值，要求准确指出不符的行。
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -916,10 +966,11 @@ uv run --locked --extra mcp pytest -q tests/docs/test_installation_contract.py::
 - [ ] **Step 3: Describe the minimal implementation**
 
 ```text
-分别从两行已审查迁移记录取得新提交，修改 _COMMITS、install_tag、check_tag、tag_template 及升级、卸载调用
-保留 ls-remote 的完整 peeled ref、direct_url.json 与本地 git archive 对照，确保检出环境拥有对应目标对象
-先证明目标标签、pyproject 与模板下载成功且内容对应；仅明确的 ValueError("Obsolete provider settings") 满足旧配置负例
-隔离测试网络故障、错误提交和错误模板均失败，已有配置和结果在升级、重跑及卸载后仍原样存在
+从两条冻结记录的 target_commit 更新 _COMMITS 和调用点，用独立的固定值对照清单。检查完整标签对象和剥离目标
+保留 install_tag、check_tag、tag_template 的 ls-remote、direct_url.json 与 git archive 真实断言
+test_candidate_ 只使用当前 dist、检出或合成的本地模板响应。test_official_ 单独负责在线标签、实际升级、卸载与真实旧模板
+离线覆盖假下载、错误提交与模板。真实安装先证实下载和身份，再要求准确 ValueError("Obsolete provider settings")
+缺少对象、网络异常、错包、意外配置变化均失败。收集时无网络操作，禁止抹掉或自动跳过正式用例
 ```
 
 - [ ] **Step 4: Run test to verify it passes (and full suite)**
@@ -932,7 +983,64 @@ uv run --locked --extra mcp pytest -q tests/docs/test_installation_contract.py::
 
 - [ ] **Step 5: Refactor (keep tests green)**
 
-维护测试用已确定的不可变提交作为独立期望，避免从被测远端自动接受任意提交。完成后再走联网安装。
+在 `tests/integration/README.md` 记录候选筛选和完整套件两条命令，和实例任务 25 共用名称。此处仅运行收集和离线验证。真实标签套件交给手册 D。
+
+```bash
+ASG_RUN_INSTALLATION_SMOKE=0 uv run --locked --extra mcp pytest --collect-only -q tests/integration/test_installation_smoke.py
+uv run --locked --extra mcp pytest -q
+```
+
+预期无新增失败或跳过。
+
+### Task 17: 验证历史投递关闭后才能发布实例候选
+
+**Files:**
+
+- Modify: `.github/workflows/release.yml` 的事件校验、准备与发布依赖
+- Modify: `scripts/release_migration/manifest.py`、`scripts/release_migration/cleanup.py`
+- Read: `.github/workflows/ci.yml:14-198`、`.github/workflows/pages.yml:3-8`
+- Test: `tests/docs/test_open_source_contract.py`、`tests/scripts/test_migration_cleanup.py`
+- Docs: `docs/maintainers/repository-settings.md:85-103`、`RELEASING.md:32-77`
+
+- [ ] **Step 1: Write the failing test**
+
+在 `test_release_transition_starts_closed_and_separates_history_from_candidate` 中调用实际事件校验脚本。先用空的 `ASG_RELEASE_TRANSITION` 和合法的 `v0.29.0` 推送，断言没有进入写作业。下一轮再逐个加入放行、错 SHA、事件重放、历史标签走普通发布等场景。
+
+- [ ] **Step 2: Run test to verify it fails**
+
+```bash
+uv run --locked --extra mcp pytest -q tests/docs/test_open_source_contract.py::test_release_transition_starts_closed_and_separates_history_from_candidate
+```
+
+预期失败于普通标签路径尚未绑定历史收尾后的放行状态，或无法区分同名历史调度与候选。
+
+- [ ] **Step 3: Describe the minimal implementation**
+
+```text
+使用仓库 Actions 变量 ASG_RELEASE_TRANSITION，独立于调用者输入，按完整字符串和 40 位控制 SHA 判断
+未设、错误或不匹配 → 拒绝历史 prepare/publish 和精确 v0.29.0 的 normal，删除事件始终拒绝
+history:<SHA> → 只允许保护 main 上同一控制 SHA 针对 31 行执行任务 7–9。禁止 v0.29.0
+关闭后 → 31 行仍不可通过普通路径发布或重放。确认无在途运行，gate 才允许评估清理
+release:<SHA> → 仅 v0.29.0 的 normal 检出与该 SHA 相符时可继续。历史入口关闭
+对限定路径校验受信任的调度 ref 和检查出的对象，写作业依赖已验证身份及所需的证明、审批与双端校验
+其他版本保留常规校验、预发行与恢复逻辑。发布作业无仓库变量管理权限
+```
+
+维护者在手册 B、D、G 核实证据后管理变量。关闭时先停止新调度并排除待审批、排队和运行中的投递。两类限定发布在入口和每个写作业分别要求 `github.run_attempt == 1`，防止重跑旧作业复用之前的放行结果。恢复时从受保护 `main` 重新调度并复核当前阶段。历史行复用核准的 `prepare_run_id` 和摘要。候选按常规路径复核已有原件与清单，仅允许字节相同的补发。其他版本沿用常规恢复策略。
+
+- [ ] **Step 4: Run test to verify it passes (and full suite)**
+
+```bash
+uv run --locked --extra mcp pytest -q tests/docs/test_open_source_contract.py::test_release_transition_starts_closed_and_separates_history_from_candidate
+uv run --locked --extra mcp pytest -q tests/docs/test_open_source_contract.py tests/scripts/test_migration_cleanup.py tests/docs/test_installation_contract.py
+uv run --locked --extra mcp pytest -q
+```
+
+预期完整状态矩阵通过。再测 `main` 推送零发布、PR 零写权限、旧工作流重试、关闭后旧目标重新调度、无效值、错误提交、部分成功、合法普通版本。断言权限和原有 `verify` 依赖未放宽。所有切换在测试中模拟。
+
+- [ ] **Step 5: Refactor (keep tests green)**
+
+复用现有精确匹配逻辑。删除为收尾再次编辑工作流的依赖。把版本号、运行结果与放行授权分别校验，检查说明与手册中的变量取值一致。
 
 ```bash
 uv run --locked --extra mcp pytest -q
@@ -940,183 +1048,29 @@ uv run --locked --extra mcp pytest -q
 
 预期无新增失败或跳过。
 
-## 真实执行清单
+## 本地验收与下一份计划
 
-这些是未来执行迁移的操作检查点，不在 TDD 中对生产系统做故障注入。任务 1–14 先在临时仓库与模拟服务完成。任务 15–16 的主线差异在本地目标提交固定后完成，单独评审。下列 `python -m scripts.release_migration` 均为上述任务将建立的命令，从受审查的控制工作树根运行。每个迁移命令拒绝非白名单行，非零时先保留记录，按 E 恢复。`M`、`TAG`、`RUN_ID` 分别从任务 0 的持久目录、已复核的单行目标标签、对应的精确准备运行读取。下文不提供一键删除命令。
-
-### 检查点 A · 完成原始取证与离线试恢复
-
-**本地预检提示（2026-12-27）。** 在计划提交 `2675850` 上，Git 配置含 `remote.upstream.promisor=true`。只读对象遍历在当前树和 25 个待重建的源标签快照中均未报缺。六个保留版本 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.3.0`、`v0.4.0` 的快照分别报告 36、21、19、40、39、34 个本地缺失对象，快照间可能重叠。沿提交历史遍历时共报告 243 个缺失对象。另有后台 repack 失败的警告。这里记录的是本地对象可用性，远端是否完整仍需独立验证。不要在共享仓库清理 reflog、运行修复或改动其他分支。
-
-- [ ] 迁移执行时先重新核对对象可用性。若有缺件，在 LocalHost 独立的迁移目录从已确认的官方来源完整取回指定引用及其可达对象，禁用浅克隆、对象过滤和本地对象借用。逐个核对冻结的标签对象和剥离提交。已清理的行只能使用此前验证的独立备份。禁止将按需下载或外部对象库当成离线恢复能力。
-- [ ] 对准备封存的仓库和从 bundle 恢复的新仓库各做一次独立检查。下例的 `SOURCE_TAG` 来自已核准的单行来源，按 31 行分别执行。在无远端、无共享对象库、无法联网的恢复副本中重复检查和试读。
+- [ ] 核实 `targets.json` 31 行完整，记录演练清单和 bundle 摘要、恢复路径、逐行测试和未验证项。检查 6 个原件、25 个单父对象、9 项旧 PyPI 白名单及两个安装固定项。
+- [ ] 运行下列本地检查。对比基线失败，未解释的回归先修复。普通 CI 和本地候选检查不得依赖 `$D`、`$M`、管理员凭据或新远端标签。
 
 ```bash
-git rev-parse --verify "refs/tags/$SOURCE_TAG^{commit}"
-git rev-list --objects --missing=print --no-object-names "refs/tags/$SOURCE_TAG"
-git fsck --full --no-reflogs "refs/tags/$SOURCE_TAG"
-```
-
-预期完整提交相符，遍历成功且没有以问号开头的缺失对象，完整性检查无缺件或损坏。仅看到旧标签名称或能在线检出不足以通过。失败时暂停相关写入和全部清理，保留已核实的原件。
-
-- [ ] 按任务 0 确认进度。先处理保护遗留，再对照工作树、远端身份、规则、并发运行、预期目录和先前意图。首次执行建立独立目录，续跑指向原目录。`resume` 只输出下一步，执行者负责落实必要恢复。
-- [ ] 核准 `targets.json` 来源列，核对两端已有记录。先下载并封存再编制清理清单。保留已有证据，不把发布后目标下载和源文件混放。
-
-```bash
-: "${M:?set private migration directory}"
-python -m scripts.release_migration resume --root "$M"
-python -m scripts.release_migration snapshot --root "$M"
-python -m scripts.release_migration restore-check --root "$M"
-```
-
-初次预期 31 个原标签和剥离提交、31 个 Release、62 份原附件、PyPI 9 个旧版本和 18 个同摘要文件，试恢复能读回源码及附注标签。续跑按可信旧记录解释已经清理的项。来源证据有缺口就暂停相应写入和全部清理。
-
-### 检查点 B · 按行准备历史源码
-
-- [ ] 保留六个 0.x 原标签、Release、日期、附件 ID 和原始字节。只检查实际存在的历史能力。不得重新构建覆盖。
-- [ ] 对另 25 行按表顺序逐个做以下循环。以备份中的对应完整源提交为唯一父，在 LocalHost 独立的临时仓库中准备，保留共享工作树、默认分支和已有标签。先记录实际存在的文件，再逐项调整。下表路径均相对当版根。
-
-| 当版位置 | 变更限度与验证 |
-|---|---|
-| `pyproject.toml`、`src/agent_search_gateway/__init__.py`、`uv.lock` | 先让当版 `tests/unit/test_package_metadata.py` 的版本断言变红，只改本项目版本。比较依赖约束、锁内其他包和入口点 |
-| `README.md`、`CHANGELOG.md`、`docs/public-interface.md`、`docs/site/index.html`、`config.example.toml`、`RELEASING.md` | 逐条识别安装版本、指向已映射版本的链接、说明、DBLP 标识等。保留业务、原日期和发布事实，额外的实际重发日期由 Release 记录 |
-| `.github/workflows/release.yml`、`scripts/verify_release_version.py`、`scripts/verify_pypi_distributions.py` | 只做必要版本验证和发布控制，阻断该树自身自动投递。查看当版所有工作流的触发与权限，确认不会经旁路发布。缺失脚本由受审查的控制端检查 |
-| `tests/docs/test_documented_config.py`、`tests/docs/test_open_source_contract.py`、`tests/docs/test_installation_contract.py`、`tests/docs/test_installation_template.py`、`tests/support/installation_smoke.py`、`tests/integration/test_installation_smoke.py` | 仅在当版存在时修正对应版本、链接、已确定的更早迁移提交及自动发布保护断言。保留功能测试和负例，不套用当前测试集 |
-
-- [ ] 每行先从 `pyproject.toml`、`.github/workflows/ci.yml` 和当版发布说明记录可运行命令及环境。在相同隔离条件对原提交和目标提交执行同一组。具有 dev、MCP 和当前发布门槛的版本用下文全套，早期按实际依赖分组执行，例如在支持默认开发组的版本执行 `uv sync --locked`、`uv run --locked pytest -q`，另在空目录试构建 `uv build`。本地试包不投递。历史脚本用无发布权限、无真实用户配置及凭据的隔离环境。
-- [ ] 做差异审阅，固定 `target_commit` 后按 `git tag -a "$TAG" "$TARGET_COMMIT" -m "agent-search-gateway $TAG"` 在隔离仓库为全新且未占用的目标生成一次附注标签，记录完整对象 ID。已有对象只核对。`TARGET_COMMIT` 来自该行已核准新提交。以临时仓库的只读路径登记供 `history-check` 使用。
-
-```bash
-: "${TAG:?select one target row}"
-python -m scripts.release_migration history-check --root "$M" --tag "$TAG"
-```
-
-预期每个重建目标唯一、源父匹配、无业务差异、当版测试通过。保留行无迁移提交。若非必需能力不适用，保存依据。累计 6 行保留 + 25 个独立迁移提交。先把任务 1–14 的控制端、冻结目标与工作流通过正常审查合入 main，核验 `verify`，再写新标签。任务 15–16 已准备的主线发布改动保持独立，避免过早改变公开安装指引。
-
-### 检查点 C · 单行准备、归档和受控投递
-
-- [ ] 核实发布环境绑定和控制提交，选择一个已核准目标。保留行绝不推标签。重建行先确认服务端无冲突、当前规则允许合法创建、历史树的发布触发已受控，再由维护者只推这一条精确新引用，回读 tag OID 和剥离提交，确认没有意外发布运行。禁止强推或推送全部标签。
-- [ ] 用受保护 main 的 `release.yml` 准备该行。对既有、部分成功或超时的行，先根据历史运行、精确两个端点、同名草稿及清单判定能否复用。两端均已匹配时直接进入验收。
-
-```bash
-gh workflow run release.yml --repo "$repo" --ref main -f operation=prepare-history -f tag_name="$TAG"
-```
-
-- [ ] 按目标、事件、工作流、控制 SHA 和发起时间核对本次运行，不能直接取最新一条。准备成功后执行以下命令，预期本地两份文件与运行 ID 绑定，摘要与原清单一致。六个保留行以原始 GitHub 字节为准。
-
-```bash
-: "${RUN_ID:?select the verified preparation run}"
-gh run view "$RUN_ID" --repo "$repo" --json databaseId,headSha,event,workflowName,status,conclusion
-python -m scripts.release_migration archive-run --root "$M" --tag "$TAG" --run "$RUN_ID"
-sha256sum "$M/target/$TAG/manifest.json"
-```
-
-- [ ] `MANIFEST_SHA256` 取上一步通过试读的清单文件原始字节摘要。复核当前无同目标运行，控制提交和来源仍一致，才允许单行投递。缺件为空时跳过。记录第二个运行 ID、环境审批结论和各端结果。
-
-```bash
-: "${MANIFEST_SHA256:?use archived manifest digest}"
-gh workflow run release.yml --repo "$repo" --ref main -f operation=publish-history -f tag_name="$TAG" -f prepare_run_id="$RUN_ID" -f manifest_sha256="$MANIFEST_SHA256"
-```
-
-- [ ] 若一个请求结果未知，记录“待回查”，先读两端、在途运行与附件摘要。部分成功只补缺件。优先在原运行重试失败作业。暂存过期时从已核验的一端恢复原字节，或在受控准备任务中按封存摘要逐件恢复。仅有本地备份时先试受控重建并逐字节比对，不能重现的行保留备份并阻断，待受审查的原件传递途径可用后再继续。不得把备份提交进仓库或用个人发布凭据绕行。
-
-### 检查点 D · 清理前的 31 行真实验收
-
-- [ ] 每行重新下载两端文件，使用维护中的控制工具检查实际字节与身份，并执行安装矩阵。
-
-```bash
-python -m scripts.release_migration accept --root "$M" --tag "$TAG"
-```
-
-| 模式 | 具体执行与预期 |
-|---|---|
-| 安装隔离 | 每种来源、每种 extra 使用新的临时 HOME、`UV_TOOL_DIR`、`UV_TOOL_BIN_DIR`、`UV_CACHE_DIR`、XDG 配置、缓存及运行目录，把新 bin 放在 PATH 最前，切到空目录。验证实际可执行路径与安装元数据，禁止误用全局 CLI |
-| 两份实物 | 各在独立环境执行 `uv tool install "$WHEEL"`、`uv tool install "$SDIST"`。变量均为该行已验收绝对文件名。若有 MCP，另用 `uv tool install "agent-search-gateway[mcp] @ $FILE_URI"` 分别装两件，URI 由已验证绝对路径产生 |
-| 精确版本 | 设 `VERSION=${TAG#v}`，使用官方索引、无镜像与隐含约束的干净环境。分别执行 `uv tool install "agent-search-gateway==$VERSION"` 和适用的 `uv tool install "agent-search-gateway[mcp]==$VERSION"` |
-| 行为 | 依当版声明验证 `agent-search-gateway --version`、`agent-search-gateway --help`、适用的 `asg --version` 和 `asg --help`。核对模板来自对应提交，修改测试文件后重跑保持不变。对 MCP 扩展启动受控服务，验证 initialize、initialized 和 tools/list 的实际工具集合。只用合成输入，不批量调用计费上游 |
-
-- [ ] 按目标行收集结果。任一安装失败、旧日期和重发时间混淆、证明缺失、附件错误或额外对象，保留旧记录并给出原因。没有 MCP 等能力时附当版依据。普通安装在旧高版本存在时尚无判定价值。
-- [ ] 两个固定目标标签已能下载后，完成任务 15–16 的主线改动，受审查 PR 运行下面门槛和联网安装。目标 `0.28.0` 的标签仍指向历史重建提交，main 单独前进，不挪标签。核对新主线保留原提交祖先、正常工作流、正确版本和兼容配置。不得夹带实例重构。
-
-```bash
-export WEB_SEARCH_RUN_INTEGRATION=0 ASG_RUN_INSTALLATION_SMOKE=0
 uv lock --check
-uv sync --locked --all-groups --extra mcp
-uv audit --locked --preview-features audit-command
 uv run --extra mcp ruff format --check src tests scripts
 uv run --extra mcp ruff check .
 uv run --extra mcp mypy src tests scripts
-uv run --extra mcp pytest -v
+uv run --locked --extra mcp pytest -q
 uv run --group docs --extra mcp python scripts/build_docs.py
-test -f site/index.html && test -f site/api/agent_search_gateway.html
-uv build
 ```
 
-逐条执行，任一非零就记录并停在该关。预期锁文件一致、审计通过、格式和类型无误、离线测试无失败，站点版本已替换，独立空输出目录得到一个 wheel 和一个 sdist。对照 `.github/workflows/ci.yml:14-198` 核对 Linux Python 3.11–3.14、macOS 3.12、文档、基础及 MCP wheel、敏感 URL 与 secret-scan，受保护 `main` 的 `verify` 以真实 CI 结果为准。
-
-```bash
-ASG_RUN_INSTALLATION_SMOKE=1 uv run --locked --extra mcp pytest -v -rs tests/integration/test_installation_smoke.py
-python -m scripts.release_migration gate --root "$M"
-```
-
-预期升级、卸载、模板保留与旧格式精确拒绝均通过。清理前复核每个平台的 31 个目标和 62 个目标文件，得出 62 对逐文件相等的证据，6 个保留对象不变。`gate` 在缺少 Owner 登录前只能报告目标齐全及待身份核实。此时通知 Owner，确认管理页面可用后再复核清理条件。任一项不明均不进入清理。
-
-### 检查点 E · 旧 GitHub Release 与旧标签窗口
-
-- [ ] **打开窗口之前。** 双方确认现场可操作，重新试读备份并验证独立恢复能力、保护范围可表达且无并发写入。再次运行 `python -m scripts.release_migration gate --root "$M"`，预期清理集合严格等于未完成白名单。先按 25 行旧 Release ID 和 tag 名逐一核实原提交、说明及附件，执行仅删除该 Release 的操作并逐次回读，保留原标签。任何失败或未知均停在此处。
-- [ ] **进入窗口。** 再次获取最新规则指纹和有效范围，核对此时所有旧 Release 已处理、目标完整。安排独立值守的管理员或已验证的独立恢复服务持有原快照和精确逆变更，能发现执行者中断或失联。确认其已就绪后写入待恢复标记。仅临时允许管理员删除这 25 个旧标签中未完成的精确子集。保留所有创建、更新、分支和其他标签限制。若平台无法表达该范围，保留标签并报告。禁止停用整个规则集或放宽主体。
-- [ ] **回读后再删除。** 比对实际生效规则，逐个复核原始 tag OID 和源提交，只删除本项。禁止批量匹配。第一处状态未知、并发变化、ID 不符、失败、超时或取消均停止。窗口里不做任何认证等待、构建、外部重试或 PyPI 操作。
-- [ ] **立即恢复。** 最后一项完成或中断后第一件事是恢复原保护。主执行者意外退出由独立恢复者接管。回读原范围、操作限制、例外主体和启用状态。恢复超时先查实际状态，若已恢复就不重复写。保留其他维护者独立变化，遇到不能安全合并的冲突或无法证实恢复时立刻向管理员报告规则、最后步骤及剩余风险，暂停其他写入。
-- [ ] **窗口结束后。** 记录恢复确认时间。核对 25 个旧标签消失、6 个原件及所有目标未变化，无意外重发、其他分支和标签未动。部分成功时按先前意图和回读核对剩余项，再从任务 0 续跑。禁止把本地清单、退出码或请求已发送当成远端完成。
-
-### 检查点 F · Owner 清理与最终验收
-
-- [ ] 仅在保护恢复已证实、GitHub 旧对象清理完整、目标再核通过后，由 Owner 在 [项目发行管理页](https://pypi.org/manage/project/agent-search-gateway/releases/) 逐项核对项目、旧版本及原两包摘要，再删除单个旧发行。保留项目、名称、所有权、发布者与全部目标。不可逆删除没有重新上传同名文件的保证。
-- [ ] 白名单逐项记录，绝不按版本范围或网页顺序扩展。
-
-  - [ ] `7.2.0` 删除后核实管理页和公开索引一致，`0.20.0` 两份目标文件仍可访问。
-  - [ ] `8.0.0` 删除后核实管理页和公开索引一致，`0.21.0` 两份目标文件仍可访问。
-  - [ ] `9.0.0` 删除后核实管理页和公开索引一致，`0.22.0` 两份目标文件仍可访问。
-  - [ ] `10.0.0` 删除后核实管理页和公开索引一致，`0.23.0` 两份目标文件仍可访问。
-  - [ ] `10.1.0` 删除后核实管理页和公开索引一致，`0.24.0` 两份目标文件仍可访问。
-  - [ ] `11.0.0` 删除后核实管理页和公开索引一致，`0.25.0` 两份目标文件仍可访问。
-  - [ ] `11.1.0` 删除后核实管理页和公开索引一致，`0.26.0` 两份目标文件仍可访问。
-  - [ ] `11.2.0` 删除后核实管理页和公开索引一致，`0.27.0` 两份目标文件仍可访问。
-  - [ ] `12.0.0` 删除后核实管理页和公开索引一致，`0.28.0` 两份目标文件仍可访问。
-
-- [ ] 认证失效、页面与索引不一致、仅撤回或结果未知时暂停，先回查再决定剩余操作，不重复点击。本人在独立浏览器操作时由执行者逐项复核公开结果。
-- [ ] 在每个全新隔离环境分别验证无版本约束的基础版和 MCP 版。再以原备份的 `12.0.0` 创建隔离旧安装，在配置和结果中写测试标记，验证显式切换后标记仍在。下列示例中 `OLD_WHEEL` 来自已核验的旧备份。
-
-```bash
-uv tool install agent-search-gateway
-agent-search-gateway --version
-asg --version
-asg --help
-```
-
-```bash
-uv tool install 'agent-search-gateway[mcp]'
-agent-search-gateway-mcp --help
-"$UV_TOOL_DIR/agent-search-gateway/bin/python" tests/mcp/wheel_smoke.py --mode mcp --bin-dir "$UV_TOOL_BIN_DIR"
-```
-
-```bash
-uv tool install "$OLD_WHEEL"
-uv tool install --force 'agent-search-gateway==0.28.0'
-asg --version
-python -m scripts.release_migration final --root "$M"
-```
-
-- [ ] 预期两个入口均为 `0.28.0`，MCP 能启动，README、模板、CHANGELOG 和 main 版本相符。另对保留 MCP 的旧用户验证 `uv tool install --force 'agent-search-gateway[mcp]==0.28.0'`。既有环境需主动切换。解析异常分别排查官方索引、镜像、缓存和约束，禁止继续删其他版本。
-- [ ] 验证两端目标版本集合、全部摘要、旧对象缺失、原保护回读、最高和默认版本、发布绑定及未影响对象。先在 `tests/docs/test_open_source_contract.py` 增加历史调度关闭断言并运行 `uv run --locked --extra mcp pytest -q tests/docs/test_open_source_contract.py` 确认失败。通过审查移除 `.github/workflows/release.yml` 的一次性历史投递入口，保留这批目标的防重发、删除事件防护和普通发布校验。重跑该命令和检查点 D 全套，预期通过，确认无意外工作流。仅回收本次创建的临时资源，保留长期备份与审计记录。
-- [ ] 提交验收报告给所有者。按源和目标列出完整提交、标签对象、两端记录、两包摘要、安装模式与测试结果，单列保护恢复时间、默认安装、已删除及未知项、临时资源、下一步。分清演练和真实结果，任何未核实的必需项均标未完成。实例重构另行交付。
+- [ ] 本地提交工具、测试、工作流、冻结清单和说明。确保本项目版本仍为 `12.0.0`，旧模板与运行行为完整。此时直接在原工作树执行[实例配置计划任务 0](20261227-unified-instance-config.md)。不提中间 PR，不停下来等发布或 Owner 登录。
+- [ ] 两份计划完成后，按第二份计划的联合验收结果提交一个 PR。真正的合并 SHA 在合并后取得，不能预填为工作分支 HEAD。历史标签推送、双端验证、清理以及 `0.29.0` 发布由[操作手册](../../maintainers/20261227-release-and-instance-rollout.md)统一安排。
 
 ## 覆盖复核
 
-| 规格 | 落点 |
-|---|---|
-| A 交接与 §1、E §1、T §§1–2.1 | 任务 0–5，检查点 A–B |
-| A §§2–4、§5.1、E §2、T §2.2 | 任务 3–10，检查点 B–D |
-| A §§5.2–6、E §§3–5、T §§3–5 | 任务 10–16，检查点 D–F |
+| 规格 | 合并前任务 | 真实证据 |
+|---|---|---|
+| A 交接、§1、E §1、T §§1–2.1 | 0–5、15 后的隔离演练 | 手册 A–B |
+| A §§2–4、§5.1、E §2、T §2.2 | 3–10、16–17 | 手册 B–D |
+| A §§5.2–6、E §§3–5、T §§3–5 | 10–17、实例任务 0、25、28 | 手册 D–G |
 
-`Row` 使用带 v 的标签，PyPI 和版本元数据使用不带 v 的精确版本。原件与目标清单不能互换。`gate` 依据实测目标，`final` 才要求无约束安装。当前检查仅覆盖计划、基线引用和接口衔接，所有真实发布与清理证据留待执行。
+`Row` 的标签带 v，包版本不带 v。`gate` 只判断历史清理，`final` 封存历史结果。后续正式发布独立记录。所有实施、真实发布和清理结果均待执行。

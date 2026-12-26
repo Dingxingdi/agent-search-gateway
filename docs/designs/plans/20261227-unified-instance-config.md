@@ -1,6 +1,6 @@
 # Unified Provider Instance Configuration Implementation Plan
 
-**Goal:** 在 0.28.0 行为基线上，为 0.29.0 统一三类实例的显式声明，让同一 LLM 凭据池按实例使用不同协议与端点，并在 CLI 与 MCP 的 Status 上精确展示可选实例。
+**Goal:** 接续本地历史迁移演练，统一三类实例声明、同池多协议和 CLI/MCP Status，与迁移工具一起在一个 PR 中准备 `0.29.0` 候选。
 
 **Architecture:** [docs/designs/architectures/20261227-unified-instance-config.md](../architectures/20261227-unified-instance-config.md)
 
@@ -10,9 +10,15 @@
 
 ---
 
-## 交接、发布基线与可观察结果
+## 两份计划中的第二份
 
-先读[历史迁移任务 0](20261227-release-history-migration.md)和实际交付记录。`301851f` 只有设计，父提交 `19d01878b82f01f9b7b0af30f4222c50a4719970` 仍为 `12.0.0`。开发时可用该源提交取得旧行为样本。正式回归对照完成迁移后的 `0.28.0` 及其独立验收记录，缺失时明确标记尚未核验。`0.29.0` 单独准备和评审。本计划只涉及实例功能及其测试和文档，不修改历史迁移提交、标签、仓库权限、PyPI 或发布绑定，无需 Owner 登录。
+在 `design-release-migration-instances-20261227` 直接接续[历史迁移计划](20261227-release-history-migration.md)的本地交接。复核 31 行冻结清单、6 个原件、25 个独立目标、两个安装固定项和试恢复记录。在同一分支继续开发，两份计划只提交一个 PR。不要合并历史提交，不推标签，不操作发布绑定、保护或 PyPI，无需 Owner 登录。
+
+| 阶段 | 固定依据 | 验收边界 |
+|---|---|---|
+| 开发与联合 PR | 原 `v12.0.0` 提交 `19d01878b82f01f9b7b0af30f4222c50a4719970`、隔离演练的 `0.28.0` 对象 | 保存独立旧行为期望，运行新配置回归，主线候选直接设为 `0.29.0` |
+| 合并后[手册 D](../../maintainers/20261227-release-and-instance-rollout.md) | 真实 `v0.18.0`、`v0.19.0` 和 `v0.28.0` | 在核准合并提交跑完整联网安装，另用真实历史版本复测旧行为。不得用演练替代 |
+| 手册 F–G | 历史清理结论和控制提交 | 先确认默认安装 `0.28.0` 与保护恢复，再正式发布 `0.29.0` 并核验新的默认安装 |
 
 以下路径相对工作树根，行号锚定 `301851fb711075135227ae8649a5afb38a743431`，后续按符号复核。A、E、T 分别指页首三份规格。所有复选框均为待执行事项。先设置 `export WEB_SEARCH_RUN_INTEGRATION=0 ASG_RUN_INSTALLATION_SMOKE=0` 并运行 `uv sync --locked --all-groups --extra mcp`、`uv run --locked --extra mcp pytest -q`，记录原有失败及跳过。后续命令沿用此环境，联网验收只对单次命令打开相应开关。
 
@@ -25,10 +31,11 @@
 - Read: `config.example.toml:1-886`、`config.youcom-free.fragment.toml:1-16`
 - Read: `tests/support/instance_config.py:29-114`、`tests/support/template_config.py:87-128`、`tests/support/endpoint_cases.py:18-90`
 - Read: `tests/acceptance/test_llm_provider_failover.py:172-645`、`tests/support/instance_gateway.py:36-51`
-- Read: `docs/designs/testings/20261227-unified-instance-config.md:5-35`
+- Read: `docs/designs/testings/20261227-unified-instance-config.md` §§1–2
+- Read: `scripts/release_migration/targets.json`、`tests/support/installation_smoke.py` 和历史计划的本地交接记录
 
-- [ ] 在指定工作树确认基点、实际迁移阶段、锁文件和已有修改。`0.28.0` 可用时核对该标签实际目标提交与迁移记录；原始行为用上述完整提交定位，避免依赖即将清理的旧标签名。保留各阶段可复核命令和结果。
-- [ ] 在尚未修改的基线上运行下面的只读观察。只用模板、合成环境与模拟传输。若尚无迁移基线，记录为源版观察，正式验收前按同一脚本补做。脚本只用于旧版，后续投影把 p.protocol 和 i.endpoint or p.api_endpoint 改为 i.protocol 和 i.endpoint。
+- [ ] 核对工作树和第一份计划交接的本地提交，检查未提交内容及清单摘要。确保项目仍为 `12.0.0`，本地演练的 `v0.28.0` 只以原 `v12.0.0` 提交为父。两个目标安装提交已写入测试，真实发布仍待执行。
+- [ ] 分别在原提交的隔离检出与演练恢复的 `0.28.0` 目录执行下列旧版观察，比较当前工作树未改动实例前的结果。每次使用对应版本的依赖、模板、合成环境和模拟传输。DBLP 等纯版本标识单列差异，实例键、启用集合、引用与调度不得漂移。后续只在旧版重用此脚本，新版投影改用 `i.protocol`、`i.endpoint`。
 
 ```bash
 uv run --locked --extra mcp python - <<'PY'
@@ -53,7 +60,7 @@ PY
 uv run --locked --extra mcp pytest -q tests/unit/test_instance_order.py tests/acceptance/test_unified_search.py tests/acceptance/test_instance_fetch.py tests/acceptance/test_llm_provider_failover.py tests/status
 ```
 
-- [ ] 记录独立期望。把任务 9 用到的原始小样例和合成请求调用序列留在本地，后续引用冻结记录。只比较模板白名单字段，真实部署不打印默认参数。用已记录请求的传输在小样例中核对 Search 选择序列、Fetch 候选与 processing 消耗。不得在新解析器运行后重生成期望来消除差异。
+- [ ] 记录任务 9 的合成样例、独立期望、调用序列及原提交 ID。按相同输入比较 Search 展开、Fetch 候选和 processing 消耗。只保存模板白名单字段。保留可重放的旧版观察和环境记录供手册 D 使用，禁止在新解析器运行后重生成期望。
 
 | 当前模板用途 | 启用 | 停用 | Status 项数 |
 |---|---:|---:|---:|
@@ -79,6 +86,8 @@ uv run --locked --extra mcp pytest -q tests/unit/test_instance_order.py tests/ac
 | `src/agent_search_gateway/search/plan.py`、`src/agent_search_gateway/fetch/options.py`、`src/agent_search_gateway/fetch/generated.py`、`src/agent_search_gateway/fetch/processing.py`、`src/agent_search_gateway/llm/stages.py` | 复用现有 `LLMInvocation`、`PreparedInput`、请求选项与候选调度。实例绑定决定适配器，模型和覆盖仅属于本次调用 |
 | `src/agent_search_gateway/contracts/inventory.py`、`src/agent_search_gateway/runtime/inventory.py`、`src/agent_search_gateway/cli/output.py`、`src/agent_search_gateway/mcp/adapter.py` | 只导出已绑定的公开行，严格解码完整清单。结果为空、不可用与离线各自保留原有表示 |
 | `tests/support/instance_config.py`、`tests/support/template_config.py`、`tests/support/live_config.py`、`tests/support/endpoint_cases.py` | 分开小型新旧样例、独立模板预期、实测模板选取和注册表能力预期。避免从被测实现生成预期 |
+| `tests/integration/test_installation_smoke.py`、`tests/support/installation_smoke.py`、`tests/docs/test_installation_contract.py` | 继承历史任务 16 的标签固定项。候选安装按 `test_candidate_` 独立运行，正式标签套件在手册 D 完整执行 |
+| `pyproject.toml`、`src/agent_search_gateway/__init__.py`、`uv.lock`、`config.example.toml`、`README.md` | 任务 28 一次同步主线候选版本，保持历史对象与发布控制不变 |
 
 ### 实例字段和不变量
 
@@ -99,7 +108,7 @@ uv run --locked --extra mcp pytest -q tests/unit/test_instance_order.py tests/ac
 - Modify: `src/agent_search_gateway/config/declarations.py:169-205`
 - Modify: `src/agent_search_gateway/config/validation.py:13-46`
 - Read: `src/agent_search_gateway/contracts/instances.py:19-31`
-- Docs: `docs/designs/architectures/20261227-unified-instance-config.md:21-36`
+- Docs: `docs/designs/architectures/20261227-unified-instance-config.md` §3.1
 - Test: `tests/unit/test_unified_provider_config.py`
 
 - [ ] **Step 1: Write the failing test**
@@ -529,7 +538,7 @@ uv run --locked --extra mcp pytest -q
 - Read: `tests/support/instance_config.py:29-114`
 - Read: `tests/support/instance_gateway.py:36-51`
 - Read: `tests/support/template_config.py:87-128`
-- Docs: `docs/designs/testings/20261227-unified-instance-config.md:5-17`
+- Docs: `docs/designs/testings/20261227-unified-instance-config.md` §1
 - Test: `tests/unit/test_instance_order.py`
 
 - [ ] **Step 1: Write the failing test**
@@ -1418,7 +1427,7 @@ uv run --locked --extra mcp pytest -q
 
 - [ ] **Step 1: Write the failing test**
 
-在 `test_migration_warns_before_restart_and_preserves_processing_keys` 中，以 `0.28.0` 典型配置和新例子对照。抽取两种处理池方案、混合协议和 You.com 片段，解析并运行 doctor。断言在重启建议前明确提醒遗漏开关的旧 Agent 行。
+在 `test_migration_warns_before_restart_and_preserves_processing_keys` 中，以任务 0 冻结的旧样例和新例子对照。抽取两种处理池方案、混合协议和 You.com 片段，解析并运行 doctor。断言在重启建议前明确提醒遗漏开关的旧 Agent 行。
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -1485,8 +1494,9 @@ uv run --locked --extra mcp pytest -q tests/docs/test_installation_contract.py::
 ```text
 按 wheel 的 base/mcp 参数化 test_candidate_sdist；在新临时目录验证安装记录、脚本身份和扩展有无。checkout 也验证两模式
 wheel_smoke 的本地配置改用显式行，保留基础入口和 MCP 握手、工具发现
-继承已验收的 0.18.0、0.19.0 与新提交固定项，先验证下载及提交身份再核对预期格式错误
-补测 0.28.0 旧端点数组与提供商级协议。保留升级、卸载、手动配置和结果文件。未完成历史迁移时记录联网固定项待验
+继承历史任务 16 冻结的 0.18.0、0.19.0 目标提交。模拟下载须校验精确 URL、项目、版本及模板字节，只有指定格式异常才算旧格式负例
+用任务 0 固定的 0.28.0 旧端点数组与提供商级协议测试迁移诊断。禁止在导入、收集和 test_candidate_ 用例中获取尚未公开的标签
+保留 test_official_ 对真实标签、升级卸载、手动配置和结果文件的验证。手册 D 无筛选运行全部用例，不为缺少线上对象添加自动跳过
 ```
 
 - [ ] **Step 4: Run test to verify it passes (and full suite)**
@@ -1495,7 +1505,7 @@ wheel_smoke 的本地配置改用显式行，保留基础入口和 MCP 握手、
 uv run --locked --extra mcp pytest -q tests/docs/test_installation_contract.py::test_sdist_matrix_covers_base_and_mcp_with_migrated_tags && uv run --locked --extra mcp pytest -q tests/docs/test_installation_template.py tests/integration/test_installation_smoke.py && uv run --locked --extra mcp pytest -q
 ```
 
-预期定向断言和离线全套通过。收集不联网。真实安装只在末尾开启安装开关，两个历史固定项不能改回原标签。
+预期定向断言和离线全套通过。收集不联网。验证候选与正式标签用例分组无遗漏。两个历史固定项保持不变。
 
 - [ ] **Step 5: Refactor (keep tests green)**
 
@@ -1609,7 +1619,7 @@ uv run --locked --extra mcp pytest -q
 
 预期无新增失败或跳过。
 
-### Task 28: 准备独立的 0.29.0 发布变更
+### Task 28: 在联合 PR 中直接准备 0.29.0 候选
 
 **Files:**
 
@@ -1618,8 +1628,9 @@ uv run --locked --extra mcp pytest -q
 - Modify: `uv.lock:12-13`
 - Modify: `config.example.toml:685-690`
 - Modify: `tests/unit/test_package_metadata.py:7-8`
-- Modify: `tests/docs/test_installation_contract.py:16-35`
-- Modify: `tests/docs/test_installation_template.py:68-86`
+- Modify: `tests/docs/test_installation_contract.py:16-75`、`tests/docs/test_installation_template.py:68-86`
+- Read: `scripts/build_docs.py:15-54`、`.github/workflows/pages.yml:3-8`、`scripts/release_migration/targets.json`
+- Read: `docs/maintainers/20261227-release-and-instance-rollout.md` D–G
 - Docs: `README.md:8-37`
 - Docs: `README.md:1595-1635`
 - Docs: `CHANGELOG.md:9-18`
@@ -1630,7 +1641,7 @@ uv run --locked --extra mcp pytest -q
 
 - [ ] **Step 1: Write the failing test**
 
-在 `test_unified_release_matches_dblp_and_migration_notice` 中，在完成 `0.28.0` 基线验收后，对即将提交的独立版本改动断言项目、模块、锁中本项目、模板、公开示例和破坏性迁移说明一致。
+在 `test_unified_release_matches_dblp_and_migration_notice` 中，基于冻结清单和独立目标值 `0.29.0`，先断言主线项目与模块版本，随后逐项验证锁文件、DBLP、安装示例、模板和站点。另断言历史 `v0.28.0` 仍指向旧语义对象，合并前检查不查询尚未公开的标签。
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -1638,16 +1649,17 @@ uv run --locked --extra mcp pytest -q
 uv run --locked --extra mcp pytest -q tests/docs/test_documented_config.py::test_unified_release_matches_dblp_and_migration_notice
 ```
 
-预期失败于旧基线的版本或 DBLP 标识仍为 0.28.0。
+预期失败于仍为 `12.0.0` 的主线项目版本。后续逐例对应锁条目、DBLP 标识或文档未同步。
 
 - [ ] **Step 3: Describe the minimal implementation**
 
 ```text
-功能开发期间记录 Unreleased，版本准备单列提交。按新 0.x 策略把两处声明与本项目锁条目同步为 0.29.0
+同一工作分支将项目、模块与锁中本项目版本从 12.0.0 直接同步为 0.29.0，不创建 0.28.0 主线变更
 显式查找 dblp 下 endpoint=search_publ、interface=academic 的目标行，extra_body.app 与 README 都写 agent-search-gateway_0.29.0
-更新包版本测试、当前安装源码链接、候选文件名、站点、示例和发布检查路径。旧指南指回匹配 0.28.0
-记录字段迁移、默认启用风险、Status 严格升级和回滚方法。发布日期依据真实准备进度，未上线不宣称已可安装
-保留既有历史版本、迁移工具和上传工作流，禁止在本任务移动标签或执行发布
+更新包版本、安装来源、候选文件名、模板脚本、站点和断言。历史迁移表、两个安装提交、发布工作流和旧配置保持冻结
+README 与 Pages 区分当前源码和已验证发行。根据实际安装版本选择模板，标签示例注明发布条件，保留 0.28.0 的旧指南指引
+变更记录保留 Unreleased，单列 0.29.0 的变更说明、默认启用风险、Status 升级和回滚方法。线上日期以 Release 为准
+核对 RELEASING.md 的 DBLP 路径和破坏性改动策略，注明合并不会发版。无提前打标签、推送或发布动作
 ```
 
 - [ ] **Step 4: Run test to verify it passes (and full suite)**
@@ -1656,7 +1668,7 @@ uv run --locked --extra mcp pytest -q tests/docs/test_documented_config.py::test
 uv run --locked --extra mcp pytest -q tests/docs/test_documented_config.py::test_unified_release_matches_dblp_and_migration_notice && uv run --locked --extra mcp pytest -q tests/unit/test_package_metadata.py tests/docs && uv run --locked --extra mcp pytest -q
 ```
 
-预期定向断言和离线全套通过。核对依赖和旧模板身份没有意外变化。仅在 `0.28.0` 已验收后把本项计为完成。
+预期定向断言和离线全套通过。版本文件、构建产物和所有面向用户的示例一致，依赖、历史身份、演练记录未被意外修改。该任务可在 `0.28.0` 尚未上线时完成。
 
 - [ ] **Step 5: Refactor (keep tests green)**
 
@@ -1668,7 +1680,7 @@ uv run --locked --extra mcp pytest -q
 
 预期无新增失败或跳过。
 
-## 实施后的验收顺序
+## 一个 PR 的联合验收与交接
 
 ### 1. 代码、类型、安装包及文档
 
@@ -1691,15 +1703,18 @@ uv build
 逐条执行，任一非零就记录并停在该关。预期锁文件一致、审计通过、格式和类型无误、离线测试无失败，站点版本已替换，独立空输出目录得到一个 wheel 和一个 sdist。对照 `.github/workflows/ci.yml:14-198` 核对 Linux Python 3.11–3.14、macOS 3.12、文档、基础及 MCP wheel、敏感 URL 与 secret-scan，受保护 `main` 的 `verify` 以真实 CI 结果为准。
 
 - [ ] 在隔离 HOME 使用一份已迁移的部署副本，指向实际的配置路径。先检查原配置和副本的摘要，再运行 `uv run --locked --extra mcp asg doctor`。仅在测试目录以 `uv run --locked --extra mcp asg start` 启动单独守护进程，从另一终端同一隔离 HOME 执行 `uv run --locked --extra mcp asg status`，对照启用清单、两个 MCP 入口、使用实例的业务请求和内部引用。只停止该测试进程。前后实测原件和副本字节不变。
-- [ ] 使用正式 `0.28.0` 记录复查任务 0 的预期。明确记录差异来自新字段、默认开关抑或意外行为。发布前不能用 `12.0.0` 的原始样本替代迁移验收。
+- [ ] 对照任务 0 的独立期望和本地演练对象，单列字段、默认开关与版本标识差异。确认历史 31 行仍保持旧配置。常规 CI 沿用 `verify`，包括 `quality`、`tests`、`docs`、`package`、`secret-scan`。不访问私有演练目录、待建标签或发布凭据。合并后再核验真实版本。
 
-### 2. 联网安装
+### 2. 合并前的候选包安装
+
+- [ ] 在本次干净检出的 `dist/` 只保留刚构建的 wheel 和 sdist。先核对收集结果，再运行候选安装。安装依赖可以联网，验证不依赖官方历史标签。
 
 ```bash
-ASG_RUN_INSTALLATION_SMOKE=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest -v -rs tests/integration/test_installation_smoke.py
+ASG_RUN_INSTALLATION_SMOKE=0 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest --collect-only -q tests/integration/test_installation_smoke.py
+ASG_RUN_INSTALLATION_SMOKE=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest -v -rs tests/integration/test_installation_smoke.py -k test_candidate_
 ```
 
-- [ ] 预期 wheel、sdist、checkout 的 base 与 MCP 两种模式、入口与工具发现、候选模板、升级和卸载都通过。确认历史 `0.18.0`、`0.19.0` 使用迁移后的真实提交。旧模板检查保留明确的错误消息及下载证据。网络失败、缺少 Git 对象、提交不符与格式错误分开报告。
+- [ ] 确认候选 wheel、sdist、checkout 的 base 与 MCP 模式、命令、工具发现、模板创建和卸载保留通过。逐项列出未选的 `test_official_` 用例，不能记为通过。对应真实标签安装、升级、卸载及旧模板下载由手册 D 全量补验。
 
 ### 3. 真实上游
 
@@ -1722,7 +1737,13 @@ WEB_SEARCH_RUN_INTEGRATION=1 ASG_RUN_INSTALLATION_SMOKE=0 uv run --locked --extr
 | 运行时 | Native 三元组覆盖差集、四组合的路径与解析、凭据顺序、并发与冷却、取消释放、预算边界和实际尝试数 |
 | 用户接口 | CLI 与 MCP 两传输的 Status 字段和顺序、错误分类、精确选择与调用数、无敏感内容、热缓存行为 |
 | 回归与安装 | 命令、环境、通过、失败、跳过、未执行、原因及影响。分离离线、联网安装、真实上游和仍缺能力的验证 |
-| 发行准备 | 0.28.0 验收依据、0.29.0 本地版本及回滚配对。不把构建通过写成已经发布 |
+| 发行准备 | 固定源提交和离线演练依据、`0.29.0` 候选、回滚配对、手册 D–G 的待验证清单。禁止以构建结果宣称已发布 |
+
+### 5. 提交唯一的 PR
+
+- [ ] 对照历史计划的交接清单和全部功能提交，核实工作树里只有审核所需的代码、文档、固定清单和测试。隔离历史分支、bundle、原始包、管理记录和凭据均不进入 PR。
+- [ ] 两份计划的开发和联合验收完成后，从同一分支向 `main` 提交一个 PR，分别说明迁移工具、历史对象验证和实例配置变更。附本地结果、真实上游缺口、变更范围和合并后待验清单。按正常审查处理评论与 `verify`，不跳过或降低受保护检查。
+- [ ] 代码交付到此为止。合并后由发布执行者按[操作手册 A–G](../../maintainers/20261227-release-and-instance-rollout.md)确认实际合并 SHA 与 `main` 上的 `verify`。先完成 31 个历史版本的线上验收、清理与 `0.28.0` 默认安装，再发布并独立核验 `0.29.0`。不需要另提发布准备 PR。
 
 ## 覆盖复核
 
@@ -1731,6 +1752,6 @@ WEB_SEARCH_RUN_INTEGRATION=1 ASG_RUN_INSTALLATION_SMOKE=0 uv run --locked --extr
 | A 交接与 §§1–3.1、E §2、T §§1–2 | 0–6、9–11、24、28 |
 | A §§3.2、4–5、E §4、T §§3–4 | 7–8、12–16、19–20 |
 | A §3.3、E §§1、3、5、T §§4–5 | 17–22 |
-| A §6、T §§6–7 | 9–11、23–28、末尾四组验收 |
+| A §§3.3、6–7、E §§5–6、T §§4–7 | 9–11、23–28、联合验收及手册 D–G |
 
 最终只存在一份 `InstanceKey.provider / .instance` 身份和行上的 `protocol / endpoint`。只有 LLM 使用 `LLMPair`，预约沿 `CredentialReservation[LLMAdapters]` 传递。`PreparedLLMClient` 仍负责单个协议。`api_endpoint` 仅可出现在旧输入、迁移诊断、历史说明和现有适配器私有实现中。所有运行时验收均留待实施。
