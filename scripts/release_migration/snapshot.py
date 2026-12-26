@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tempfile
+import tomllib
 import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from scripts import verify_release_version as versions
 from scripts.verify_pypi_distributions import NAME, _filenames, inspect_distributions
 
 from .ledger import REPOSITORY, Intent, Ledger, fingerprint, github, project
@@ -186,11 +188,25 @@ class Remote:
 
 
 def _files(directory: Path, version: str) -> list[Record]:
-    hashes = inspect_distributions(directory, expected_version=version)
+    # Reject a path swap between reading archive contents and recording their sizes.
+    def identity() -> dict[str, tuple[int, int, int, int]]:
+        result = {}
+        for path in directory.iterdir():
+            info = path.lstat()
+            result[path.name] = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns)
+        return result
+
+    try:
+        before = identity()
+        hashes = inspect_distributions(directory, expected_version=version)
+        if before != identity():
+            raise ValueError("changed distributions")
+    except OSError:
+        raise ValueError("missing distribution") from None
     return [
         {
             "filename": name,
-            "size": (directory / name).stat().st_size,
+            "size": before[name][2],
             "sha256": digest,
             "name": NAME,
             "version": version,
@@ -200,9 +216,54 @@ def _files(directory: Path, version: str) -> list[Record]:
     ]
 
 
+def retained_pair(
+    directory: Path, row: Row, *, original: Record, release: Record, provenance: Record
+) -> list[Record]:
+    """Compare candidates with a sealed source record from restore_check."""
+    files = _files(directory, row.target_tag[1:])
+    if (
+        row.mode != "retain"
+        or (row.target_tag, row.target_oid, row.target_commit)
+        != (row.source_tag, row.source_oid, row.source_commit)
+        or original["row"] != asdict(row)
+        or files != original["dist"]
+        or release["tag_name"] != row.source_tag
+        or type(release["id"]) is not int
+        or release["id"] <= 0
+        or release != original["release"]
+        or provenance.keys() != {file["sha256"] for file in files}
+        or provenance != original["provenance"]
+    ):
+        raise ValueError(f"{row.target_tag}: changed retained distributions")
+    return files
+
+
+def rebuilt_pair(directory: Path, row: Row, *, repo: Path) -> list[Record]:
+    """Bind a new pair to the independently verified target checkout."""
+    if (
+        row.mode != "rebuild"
+        or row.target_tag == row.source_tag
+        or row.target_commit == row.source_commit
+        or _git(repo, "rev-parse", "--verify", "HEAD") != row.target_commit
+    ):
+        raise ValueError(f"{row.target_tag}: unexpected rebuild HEAD")
+    _inspect_refs(repo, {row.target_tag: (row.target_oid, row.target_commit)})
+    with (repo / "pyproject.toml").open("rb") as handle:
+        project_data = tomllib.load(handle)["project"]
+    if project_data.get("name") != NAME:
+        raise ValueError(f"{row.target_tag}: unexpected rebuild project")
+    versions.verify(
+        row.target_tag,
+        declared_project=project_data["version"],
+        declared_package=versions.package_version(repo / "src/agent_search_gateway/__init__.py"),
+    )
+    return _files(directory, row.target_tag[1:])
+
+
 def _download(remote: Remote, directory: Path, version: str, entries: list[Record]) -> list[Record]:
     directory.mkdir(mode=0o700, parents=True)
     pypi = directory.name == "pypi"
+    expected = {}
     for entry in entries:
         name = entry["filename" if pypi else "name"]
         size = entry["size"]
@@ -222,9 +283,13 @@ def _download(remote: Remote, directory: Path, version: str, entries: list[Recor
             digest = entry["digest"].removeprefix("sha256:")
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("changed distribution bytes")
+        expected[name] = (size, digest)
         with (directory / name).open("xb") as handle:
             handle.write(data)
-    return _files(directory, version)
+    files = _files(directory, version)
+    if {f["filename"]: (f["size"], f["sha256"]) for f in files} != expected:
+        raise ValueError("changed distributions after download")
+    return files
 
 
 def _release(data: Record) -> Record:

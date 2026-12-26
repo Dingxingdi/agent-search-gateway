@@ -6,6 +6,8 @@ import stat
 import tarfile
 import textwrap
 import zipfile
+from copy import deepcopy
+from dataclasses import asdict, replace
 from email.message import Message
 from email.parser import BytesHeaderParser
 from pathlib import Path
@@ -14,6 +16,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from scripts import verify_pypi_distributions as verifier
+from scripts.release_migration import snapshot
+from scripts.release_migration.manifest import Row
 from scripts.verify_release_version import expected_package_version
 
 
@@ -53,19 +57,24 @@ SDIST = f"{STEM}.tar.gz"
 META = f"Name: {NAME}\nVersion: {VERSION}\n".encode()
 
 
-def wheel(path: Path, data: bytes = META, *, link: bool = False) -> None:
+def wheel(
+    path: Path, data: bytes = META, *, link: bool = False, payload: str = "raise AssertionError"
+) -> None:
     with zipfile.ZipFile(path, "w") as archive:
         info = zipfile.ZipInfo(f"{STEM}.dist-info/METADATA")
         if link:
             info.external_attr = stat.S_IFLNK << 16
         archive.writestr(info, data)
-        archive.writestr("setup.py", "raise AssertionError")
+        archive.writestr("setup.py", payload)
 
 
-def sdist(path: Path, data: bytes = META, *, link: bool = False, copies: int = 1) -> None:
+def sdist(
+    path: Path, data: bytes = META, *, link: bool = False, copies: int = 1, nested_data: bytes = b""
+) -> None:
     with tarfile.open(path, "w:gz") as archive:
         nested = tarfile.TarInfo(f"{STEM}/src/package.egg-info/PKG-INFO")
-        archive.addfile(nested)
+        nested.size = len(nested_data)
+        archive.addfile(nested, io.BytesIO(nested_data))
         for _ in range(copies):
             info = tarfile.TarInfo(f"{STEM}/PKG-INFO")
             if link:
@@ -87,6 +96,206 @@ def source(tmp_path: Path) -> Path:
 
 def hashes(source: Path) -> dict[str, str]:
     return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in source.iterdir()}
+
+
+TAG = f"v{VERSION}"
+RETAIN = Row(TAG, "a" * 40, "b" * 40, TAG, "a" * 40, "b" * 40, "retain", False)
+
+
+def original_record(source: Path) -> snapshot.Record:
+    files = snapshot._files(source, VERSION)
+    return {
+        "row": asdict(RETAIN),
+        "dist": files,
+        "release": {"id": 17, "tag_name": TAG},
+        "provenance": {file["sha256"]: [] for file in files},
+    }
+
+
+@pytest.mark.parametrize("changed", ["id", "tag", "size", "source", "proof"])
+def test_retained_pair_requires_original_release(source: Path, changed: str) -> None:
+    original = original_record(source)
+    observed = deepcopy(original)
+    if changed == "id":
+        observed["release"]["id"] += 1
+    elif changed == "tag":
+        observed["release"]["tag_name"] = "v1.2.3"
+    elif changed == "size":
+        original["dist"][0]["size"] += 1
+    elif changed == "source":
+        original["row"]["source_commit"] = "f" * 40
+    else:
+        observed["provenance"].clear()
+    with pytest.raises(ValueError, match="retained"):
+        snapshot.retained_pair(
+            source,
+            RETAIN,
+            original=original,
+            release=observed["release"],
+            provenance=observed["provenance"],
+        )
+
+
+@pytest.mark.parametrize("filename", [WHEEL, SDIST])
+def test_retained_pair_rejects_repacked_archive_with_same_metadata(
+    source: Path, filename: str
+) -> None:
+    original = original_record(source)
+
+    def check() -> list[snapshot.Record]:
+        return snapshot.retained_pair(
+            source,
+            RETAIN,
+            original=original,
+            release=original["release"],
+            provenance=original["provenance"],
+        )
+
+    assert check() == original["dist"]
+    if filename == WHEEL:
+        # Keep the same length and METADATA, but change another member.
+        wheel(source / WHEEL, payload="raise Exception(123)")
+        assert (source / WHEEL).stat().st_size == original["dist"][0]["size"]
+    else:
+        sdist(source / SDIST, nested_data=b"changed")
+    assert verifier.inspect_distributions(source, expected_version=VERSION) == hashes(source)
+    assert hashes(source) != {f["filename"]: f["sha256"] for f in original["dist"]}
+    with pytest.raises(ValueError, match="retained"):
+        check()
+
+
+def test_inspection_rejects_second_wheel_metadata_root(source: Path) -> None:
+    with zipfile.ZipFile(source / WHEEL, "a") as archive:
+        archive.writestr("different-1.dist-info/METADATA", META)
+    with pytest.raises(ValueError, match="invalid local"):
+        verifier.inspect_distributions(source, expected_version=VERSION)
+
+
+@pytest.mark.parametrize("filename", [WHEEL, SDIST])
+def test_inspection_rejects_unsafe_non_metadata_members(source: Path, filename: str) -> None:
+    if filename == WHEEL:
+        with zipfile.ZipFile(source / WHEEL, "a") as wheel_file:
+            member = zipfile.ZipInfo("package/link")
+            member.external_attr = stat.S_IFLNK << 16
+            wheel_file.writestr(member, b"setup.py")
+    else:
+        with tarfile.open(source / SDIST, "w:gz") as tar:
+            metadata = tarfile.TarInfo(f"{STEM}/PKG-INFO")
+            metadata.size = len(META)
+            tar.addfile(metadata, io.BytesIO(META))
+            other = tarfile.TarInfo(f"{STEM}/link")
+            other.type = tarfile.LNKTYPE
+            other.linkname = metadata.name
+            tar.addfile(other)
+    with pytest.raises(ValueError, match="invalid local"):
+        verifier.inspect_distributions(source, expected_version=VERSION)
+
+
+@pytest.mark.parametrize("filename", [WHEEL, SDIST])
+def test_inspection_rejects_damage_outside_package_metadata(source: Path, filename: str) -> None:
+    path = source / filename
+    data = path.read_bytes()
+    if filename == WHEEL:
+        data = data.replace(b"raise AssertionError", b"raise AssertionErroR")
+    else:
+        data = data[:-8]  # Remove gzip checksum and length.
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match="invalid local"):
+        verifier.inspect_distributions(source, expected_version=VERSION)
+
+
+def test_migration_rejects_path_replacement_between_inspection_and_size_check(source: Path) -> None:
+    replacement = source.parent / WHEEL
+    wheel(replacement, payload="raise Exception(123)")
+    original = original_record(source)
+    assert replacement.stat().st_size == (source / WHEEL).stat().st_size
+
+    def swap_after_read(data: bytes) -> Message:
+        if replacement.exists():
+            replacement.replace(source / WHEEL)
+        return BytesHeaderParser().parsebytes(data)
+
+    with patch.object(verifier, "BytesHeaderParser") as parser_factory:
+        parser_factory.return_value.parsebytes.side_effect = swap_after_read
+        with pytest.raises(ValueError, match="changed"):
+            snapshot.retained_pair(
+                source,
+                RETAIN,
+                original=original,
+                release=original["release"],
+                provenance=original["provenance"],
+            )
+
+
+@pytest.fixture
+def target_checkout(tmp_path: Path) -> tuple[Path, Row]:
+    repo = tmp_path / "checkout"
+    module = repo / "src/agent_search_gateway/__init__.py"
+    module.parent.mkdir(parents=True)
+    module.write_text(f'__version__ = "{VERSION}"\n')
+    (repo / "pyproject.toml").write_text(f'[project]\nname = "{NAME}"\nversion = "{VERSION}"\n')
+    snapshot._git(repo, "init", "--template=")
+    snapshot._git(repo, "config", "user.name", "test")
+    snapshot._git(repo, "config", "user.email", "test@example.invalid")
+    snapshot._git(repo, "add", "pyproject.toml", "src")
+    snapshot._git(repo, "commit", "-m", "target")
+    snapshot._git(repo, "tag", "-a", TAG, "-m", "target")
+    oid = snapshot._git(repo, "rev-parse", f"refs/tags/{TAG}")
+    head = snapshot._git(repo, "rev-parse", "HEAD")
+    return repo, Row("v8.0.0", "c" * 40, "d" * 40, TAG, oid, head, "rebuild", True)
+
+
+def test_rebuilt_pair_requires_the_tagged_head(
+    source: Path, target_checkout: tuple[Path, Row]
+) -> None:
+    repo, row = target_checkout
+    assert snapshot.rebuilt_pair(source, row, repo=repo) == snapshot._files(source, VERSION)
+    snapshot._git(repo, "commit", "--allow-empty", "-m", "unrelated")
+    assert snapshot._git(repo, "rev-parse", "HEAD") != row.target_commit
+    with pytest.raises(ValueError, match="HEAD"):
+        snapshot.rebuilt_pair(source, row, repo=repo)
+
+
+@pytest.mark.parametrize("change", ["module", "project", "name", "renamed", "tag", "retain"])
+def test_rebuilt_pair_rejects_mismatched_declarations(
+    source: Path, target_checkout: tuple[Path, Row], change: str
+) -> None:
+    repo, row = target_checkout
+    if change == "module":
+        (repo / "src/agent_search_gateway/__init__.py").write_text('__version__ = "8.0.0"')
+    elif change in ("project", "name"):
+        project = repo / "pyproject.toml"
+        old = VERSION if change == "project" else NAME
+        project.write_text(project.read_text().replace(old, "8.0.0"))
+    elif change == "renamed":
+        # Both filenames claim the new version, but the enclosed metadata still says 8.0.0.
+        bad = META.replace(VERSION.encode(), b"8.0.0")
+        wheel(source / WHEEL, bad)
+        sdist(source / SDIST, bad)
+    elif change == "tag":
+        row = replace(row, target_oid="1" * 40)
+    else:
+        row = replace(row, mode="retain")
+    with pytest.raises(ValueError):
+        snapshot.rebuilt_pair(source, row, repo=repo)
+
+
+def test_second_download_cannot_replace_the_verified_first_asset(source: Path) -> None:
+    received = source.parent / "originals"
+    entries = [
+        {"id": i, "name": name, "size": (source / name).stat().st_size, "digest": f"sha256:{sha}"}
+        for i, (name, sha) in enumerate(sorted(hashes(source).items()), 1)
+    ]
+
+    def fetch(asset_id: int) -> bytes:
+        if asset_id == 2:
+            wheel(received / WHEEL, payload="raise Exception(123)")
+        return (source / (WHEEL if asset_id == 1 else SDIST)).read_bytes()
+
+    remote = Mock(spec=snapshot.Remote)
+    remote.asset.side_effect = fetch
+    with pytest.raises(ValueError, match="changed"):
+        snapshot._download(remote, received, VERSION, entries)
 
 
 def test_inspect_reads_exact_members_and_hashes_original_archives(source: Path) -> None:

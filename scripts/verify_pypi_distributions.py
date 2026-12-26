@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import http.client
 import io
@@ -48,22 +49,49 @@ def _filenames(version: str) -> tuple[str, str]:
     return f"{stem}-py3-none-any.whl", f"{stem}.tar.gz"
 
 
+def _check_member(name: str, seen: set[str]) -> None:
+    path = name.removesuffix("/")
+    if "\\" in path or path in seen or any(part in ("", ".", "..") for part in path.split("/")):
+        raise ValueError("unsafe archive member")
+    seen.add(path)
+
+
 def _wheel_metadata(snapshot: bytes, target: str) -> bytes:
     with zipfile.ZipFile(io.BytesIO(snapshot)) as wheel:
-        (member,) = [item for item in wheel.infolist() if item.filename == target]
-        if (
-            member.orig_filename != target
-            or stat.S_IFMT(member.external_attr >> 16) not in (0, stat.S_IFREG)
-            or member.file_size > LIMIT
-        ):
+        seen: set[str] = set()
+        for item in wheel.infolist():
+            _check_member(item.filename, seen)
+            mode = stat.S_IFMT(item.external_attr >> 16)
+            if item.orig_filename != item.filename or mode not in (
+                0,
+                stat.S_IFDIR if item.is_dir() else stat.S_IFREG,
+            ):
+                raise ValueError("invalid wheel member")
+        (member,) = [
+            item for item in wheel.infolist() if item.filename.endswith(".dist-info/METADATA")
+        ]
+        if member.filename != target or member.file_size > LIMIT or wheel.testzip() is not None:
             raise ValueError("invalid wheel metadata")
         return wheel.read(member)
 
 
 def _sdist_metadata(snapshot: bytes, target: str) -> bytes:
     # A nested egg-info/PKG-INFO is not the package's top-level metadata.
-    with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:gz") as sdist:
-        (member,) = [item for item in sdist if item.name == target]
+    with (
+        gzip.GzipFile(fileobj=io.BytesIO(snapshot), mode="rb") as compressed,
+        tarfile.open(fileobj=compressed, mode="r:") as sdist,
+    ):
+        root = target.partition("/")[0]
+        seen: set[str] = set()
+        for item in sdist:
+            _check_member(item.name, seen)
+            if item.name.partition("/")[0] != root or not (item.isfile() or item.isdir()):
+                raise ValueError("invalid sdist member")
+        # Tar readers can stop at a zero block without verifying the gzip footer.
+        while padding := compressed.read(LIMIT):
+            if padding.strip(b"\0"):
+                raise ValueError("unexpected trailing sdist data")
+        member = sdist.getmember(target)
         if not member.isfile() or not 0 <= member.size <= LIMIT:
             raise ValueError("invalid sdist metadata")
         stream = sdist.extractfile(member)
