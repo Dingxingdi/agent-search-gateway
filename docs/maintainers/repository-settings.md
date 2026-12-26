@@ -82,6 +82,12 @@ For a single-maintainer repository, the ruleset requires zero mandatory approvin
 - [x] Review `CHANGELOG.md` and create the first annotated `v0.1.0` tag.
 - [x] Confirm that the release workflow attaches the wheel, source distribution, and build-provenance attestations.
 
+### Historical release controls
+
+Before authorizing the [migration](20261227-release-and-instance-rollout.md), verify protection of `main`, release tags and the `pypi` environment. Inspect the workflow on every new historical tag before pushing it. Keep automatic publication disabled in each rebuilt tree. Leave the six existing tags untouched. Check that tag deletion cannot launch a build.
+
+Only dispatch `prepare-history` and `publish-history` from protected `main`. Restrict management of the repository Actions variable `ASG_RELEASE_TRANSITION` to authorized maintainers. Leave it unset outside the approved windows. Use `history:<CONTROL_SHA>` for migration with the full reviewed merge SHA. Confirm the setting and current workflow commit before each dispatch. Clear the setting, read it back and check for queued, running and pending approval jobs before cleanup. This variable grants no permissions and replaces no deployment approvals.
+
 ### Activate PyPI Trusted Publishing
 
 Complete these steps **before the first release tag push or manual publishing run** with this workflow. The repository changes alone do not configure the accounts.

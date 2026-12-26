@@ -6,9 +6,24 @@ on:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
+      operation:
+        description: Release operation
+        required: true
+        type: choice
+        default: normal
+        options:
+          - normal
+          - prepare-history
+          - publish-history
       tag_name:
         description: Existing release tag to publish or retry
         required: true
+        type: string
+      prepare_run_id:
+        description: Archived preparation run ID (publish-history only)
+        type: string
+      manifest_sha256:
+        description: Archived manifest SHA-256 (publish-history only)
         type: string
 
 permissions: {}
@@ -598,7 +613,47 @@ env:
         raise SystemExit(main())
 
 jobs:
+  route:
+    name: Validate release request on main
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.deleted != true && github.event.after != '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      operation: ${{ steps.release_tag.outputs.operation }}
+      tag_ref: ${{ steps.release_tag.outputs.tag_ref }}
+      target_oid: ${{ steps.release_tag.outputs.target_oid }}
+      target_commit: ${{ steps.release_tag.outputs.target_commit }}
+      control_sha: ${{ steps.release_tag.outputs.control_sha }}
+      mode: ${{ steps.release_tag.outputs.mode }}
+    steps:
+      - name: Check out reviewed release controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release event and tag
+        id: release_tag
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
+          OPERATION: ${{ github.event_name == 'push' && 'normal' || inputs.operation }}
+          PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          ASG_RELEASE_TRANSITION: ${{ vars.ASG_RELEASE_TRANSITION }}
+          PUSH_DELETED: ${{ github.event.deleted }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -eu
+          python3 -m scripts.release_migration.manifest >> "$GITHUB_OUTPUT"
+
   build:
+    needs: route
+    if: needs.route.outputs.operation == 'normal'
     name: Verify and build distributions
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -612,43 +667,25 @@ jobs:
       TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
       WEB_SEARCH_RUN_INTEGRATION: "0"
     steps:
-      - name: Validate release event and tag
-        id: release_tag
-        shell: bash
-        run: |
-          set -eu
-          export LC_ALL=C
-          number='(0|[1-9][0-9]*)'
-          pattern="^v$number\.$number\.$number(-(rc|pre)\.$number)?$"
-          if [[ ! "$TAG_NAME" =~ $pattern ]]; then
-            echo "Unsupported release tag" >&2
-            exit 1
-          fi
-
-          tag_ref="refs/tags/$TAG_NAME"
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "$tag_ref" ]] ||
-             [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]; then
-            printf 'tag_ref=%s\n' "$tag_ref" >> "$GITHUB_OUTPUT"
-          else
-            echo "Expected a release tag push or manual dispatch from main" >&2
-            exit 1
-          fi
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ steps.release_tag.outputs.tag_ref }}
+          ref: ${{ needs.route.outputs.tag_ref }}
       - name: Verify checked out release commit
         id: checkout_commit
+        env:
+          EXPECTED_OID: ${{ needs.route.outputs.target_oid }}
+          EXPECTED_COMMIT: ${{ needs.route.outputs.target_commit }}
         shell: bash
         run: |
           set -eu
-          # A historical tag may predate the project script's commit check.
-          tagged=$(git rev-parse --verify --end-of-options "refs/tags/$TAG_NAME^{commit}")
+          oid=$(git show-ref --verify --hash "refs/tags/$TAG_NAME")
+          tagged=$(git rev-parse --verify --end-of-options "$oid^{commit}")
           head=$(git rev-parse --verify 'HEAD^{commit}')
-          if [[ "$tagged" != "$head" ]]; then
-            echo "Release tag does not match HEAD" >&2
+          if [[ "$oid" != "$EXPECTED_OID" || "$tagged" != "$EXPECTED_COMMIT" || "$tagged" != "$head" ]]; then
+            echo "Release tag or HEAD changed after validation" >&2
             exit 1
           fi
           printf 'tag_commit=%s\n' "$head" >> "$GITHUB_OUTPUT"

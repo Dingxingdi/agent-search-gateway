@@ -1,9 +1,12 @@
-"""Validate the reviewed 0.x migration rows without consulting Git or the network."""
+"""Validate the reviewed 0.x migration rows and route release events against local Git refs."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -131,3 +134,99 @@ def bind_targets(rows: tuple[Row, ...], identities: dict[str, tuple[str, str]]) 
     result = tuple(bound)
     _check_objects(result, frozen=True)
     return result
+
+
+def _git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True, stderr=subprocess.PIPE).strip()
+
+
+def _identity(tag: str) -> tuple[str, str]:
+    oid = _git("show-ref", "--verify", "--hash", f"refs/tags/{tag}")
+    return oid, _git("rev-parse", "--verify", "--end-of-options", f"{oid}^{{commit}}")
+
+
+def _release_operation(env: Mapping[str, str]) -> str:
+    operation = env["OPERATION"]
+    run_id, digest = env["PREPARE_RUN_ID"], env["MANIFEST_SHA256"]
+    if operation == "publish-history":
+        if not re.fullmatch("[1-9][0-9]*", run_id) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("expected preparation run ID and manifest digest")
+    elif run_id or digest:
+        raise ValueError("unexpected preparation inputs")
+    return operation
+
+
+def _check_history_dispatch(
+    env: Mapping[str, str], control: str, row: Row, identity: tuple[str, str]
+) -> None:
+    repository = "Dingxingdi/agent-search-gateway"
+    workflow = f"{repository}/.github/workflows/release.yml@refs/heads/main"
+    if (
+        env["GITHUB_REPOSITORY"] != repository
+        or env["GITHUB_WORKFLOW_REF"] != workflow
+        or env["GITHUB_RUN_ATTEMPT"] != "1"
+        or env["ASG_RELEASE_TRANSITION"] != f"history:{control}"
+    ):
+        raise ValueError("history dispatch is closed")
+    if identity != (row.target_oid, row.target_commit):
+        raise ValueError("changed migration target")
+    if _identity(row.source_tag) != (row.source_oid, row.source_commit):
+        raise ValueError("changed migration source")
+
+
+def release_event(env: Mapping[str, str]) -> dict[str, str]:
+    """Run on a fresh main checkout. Return only validated Actions output values."""
+    event = env["GITHUB_EVENT_NAME"]
+    if env["PUSH_DELETED"] == "true" or (event == "push" and env["PUSH_DELETED"] != "false"):
+        raise ValueError("deleted or unknown release reference")
+    tag = env["TAG_NAME"]
+    expected_package_version(tag)
+    ref = f"refs/tags/{tag}"
+    operation = _release_operation(env)
+    rows = load_manifest()
+    target = next((row for row in rows if tag == row.target_tag), None)
+    oid, commit = _identity(tag)
+    control = _git("rev-parse", "--verify", "HEAD^{commit}")
+    if event == "push":
+        if (
+            env["GITHUB_REF"] != ref
+            or env["GITHUB_SHA"] not in (oid, commit)
+            or env["PUSH_AFTER"] not in (oid, commit)
+        ):
+            raise ValueError("invalid release push")
+    elif (
+        event != "workflow_dispatch"
+        or env["GITHUB_REF"] != "refs/heads/main"
+        or env["GITHUB_REF_PROTECTED"] != "true"
+        or env["GITHUB_SHA"] != control
+        or env["GITHUB_WORKFLOW_SHA"] != control
+    ):
+        raise ValueError("expected dispatch from protected main")
+    if operation == "normal":
+        if tag == "v0.29.0" or target or any(row.source_tag == tag for row in rows):
+            raise ValueError("reserved migration tag")
+    elif (
+        operation in ("prepare-history", "publish-history")
+        and event == "workflow_dispatch"
+        and target
+    ):
+        _check_history_dispatch(env, control, target, (oid, commit))
+    else:
+        raise ValueError("unknown operation or target")
+    return {
+        "operation": operation,
+        "mode": target.mode if target else "",
+        "tag_ref": ref,
+        "target_oid": oid,
+        "target_commit": commit,
+        "control_sha": control,
+    }
+
+
+if __name__ == "__main__":
+    try:
+        outputs = release_event(os.environ)
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError):
+        raise SystemExit("Invalid release request or unverified reference") from None
+    for key, value in outputs.items():
+        print(f"{key}={value}")

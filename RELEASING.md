@@ -31,16 +31,20 @@ The project uses Semantic Versioning. The release workflow targets GitHub Releas
 
 ## Publish
 
-Create and push an annotated tag whose value exactly matches the package version:
+For the 31 historical targets, follow the [migration runbook](docs/maintainers/20261227-release-and-instance-rollout.md) before any push or dispatch. The six retained tags must never be pushed again. Only the 25 reviewed migration trees may supply new historical tags, with automatic publication disabled in each tree. Neither a tag push nor a normal retry may publish a migration source or target.
+
+Use `release.yml` on protected `main` with the exact target `tag_name`. First select `operation=prepare-history`. After verifying and archiving that run, select `operation=publish-history` with its `prepare_run_id` and `manifest_sha256`. Each request checks both tag objects and peeled commits against the [reviewed mapping](scripts/release_migration/targets.json). A missing or mismatched reference blocks the run. Historical requests and `v0.29.0` are closed by default. Follow the runbook for separate authorization and recovery.
+
+For a regular release, set `TAG` to the approved version tag, then create and push only that annotated tag.
 
 ```bash
 git switch main
 git pull --ff-only
-git tag -a v0.1.0 -m "agent-search-gateway v0.1.0"
-git push upstream v0.1.0
+git tag -a "$TAG" -m "agent-search-gateway $TAG"
+git push upstream "refs/tags/$TAG"
 ```
 
-Replace `0.1.0` with the prepared version. Release candidates may use `vX.Y.Z-rc.N` with a Python version of `X.Y.ZrcN`; early prereleases may use `vX.Y.Z-pre.N` with a Python version of `X.Y.ZaN`. The release workflow rejects unsupported tags and tags that do not match both version declarations.
+Use `vX.Y.Z` for a stable release. Release candidates may use `vX.Y.Z-rc.N` with a Python version of `X.Y.ZrcN`. Early prereleases may use `vX.Y.Z-pre.N` with a Python version of `X.Y.ZaN`. The release workflow rejects unsupported tags and tags that do not match both version declarations.
 
 The read-only build checks out the exact tag, verifies its commit, runs the locked checks above and builds one wheel and one sdist. It validates their metadata, records the version, tag commit and filename-to-SHA-256 manifest, and compares the files with PyPI's version-specific JSON and the public GitHub release for the exact tag before uploading the `distributions` artifact. A conflicting hash, unexpected file, malformed response or failed lookup blocks both destinations.
 
@@ -63,7 +67,7 @@ Publication is not atomic. A failure at either destination fails the run. Check 
 
 For environment approval, OIDC or action policy failures, resolve the [configuration issue](docs/maintainers/repository-settings.md#releases) with an authorized maintainer. Never bypass protection, supply a password or enable `skip-existing`.
 
-Prefer **Re-run failed jobs** on the original Actions run while its verified artifact is retained for **one day**. A manual `workflow_dispatch` from protected `main` with the exact existing `tag_name` rebuilds the distributions. The same version can produce different bytes. Compare against the original manifest and published assets before authorizing a rebuild. A mismatch with either public destination blocks publication, including GitHub asset replacement. If the original compatible bytes cannot be recovered or reproduced, prepare a new version. Never delete remote files, move a release tag or reuse it for another commit.
+For ordinary versions outside the transition, prefer **Re-run failed jobs** on the original Actions run while its verified artifact is retained for **one day**. A manual `workflow_dispatch` from protected `main` with the exact existing `tag_name` rebuilds the distributions. The same version can produce different bytes. Compare against the original manifest and published assets before authorizing a rebuild. A mismatch with either public destination blocks publication, including GitHub asset replacement. If the original compatible bytes cannot be recovered or reproduced, prepare a new version. Never delete remote files, move a release tag or reuse it for another commit.
 
 ## After publishing
 

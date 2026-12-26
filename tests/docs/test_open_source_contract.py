@@ -1,5 +1,7 @@
+import json
 import os
 import re
+import shutil
 import subprocess
 import textwrap
 import tomllib
@@ -136,7 +138,7 @@ def test_release_and_pages_workflows_preserve_privilege_separation() -> None:
     assert "workflow_dispatch:" in release
     assert "tag_name:" in release
     assert "GH_REPO: ${{ github.repository }}" in release
-    assert "ref: ${{ steps.release_tag.outputs.tag_ref }}" in release
+    assert "ref: ${{ needs.route.outputs.tag_ref }}" in release
     assert "Check whether Pages is enabled" in pages
     assert "GitHub Pages is not enabled; documentation deployment is skipped." in pages
 
@@ -152,6 +154,7 @@ def release_jobs() -> dict[str, str]:
 def test_release_job_privileges_and_success_dependencies() -> None:
     jobs = release_jobs()
     scopes = {
+        "route": {"contents: read"},
         "build": {"contents: read"},
         "provenance": {"attestations: write", "contents: read", "id-token: write"},
         "publish": {"contents: write"},
@@ -164,7 +167,7 @@ def test_release_job_privileges_and_success_dependencies() -> None:
         assert {line.partition("#")[0].strip() for line in permissions.splitlines()} == scopes[name]
         assert "continue-on-error" not in job and "always()" not in job
         assert ("environment:" in job) == (name == "pypi-publish")
-        if name != "build":
+        if name not in ("route", "build"):
             needs = "build" if name == "provenance" else "[build, provenance]"
             assert f"    needs: {needs}\n" in job
             assert ACTION_REFERENCE.findall(job)[0] == (
@@ -219,7 +222,9 @@ def test_release_build_gates_and_artifact_identity() -> None:
     assert build.count("actions/upload-artifact@") == 1
     assert "name: distributions\n          path: dist/" in build
     assert "if-no-files-found: error\n          retention-days: 1" in build
-    assert "if:" not in build
+    assert "needs: route" in build
+    assert "if: needs.route.outputs.operation == 'normal'" in build
+    assert build.count("if:") == 1
 
 
 def consumer_steps(name: str) -> list[str]:
@@ -291,7 +296,7 @@ def release_step(name: str) -> str:
     step = release.partition(f"      - name: {name}\n")[2].partition("\n      - name:")[0]
     script = step.partition("        run: |\n")[2]
     assert script, f"missing fixed release guard: {name}"
-    return textwrap.dedent(script)
+    return textwrap.dedent(re.split(r"^ {0,8}\S", script, maxsplit=1, flags=re.MULTILINE)[0])
 
 
 def test_release_workflow_binds_the_selected_tag_before_running_project_code() -> None:
@@ -299,16 +304,28 @@ def test_release_workflow_binds_the_selected_tag_before_running_project_code() -
     assert 'on:\n  push:\n    tags:\n      - "v*.*.*"\n  workflow_dispatch:' in release
     assert "pull_request" not in release
     assert "group: release-${{ inputs.tag_name || github.ref_name }}" in release
+    assert "cancel-in-progress: false" in release
+    assert (
+        "options:\n          - normal\n          - prepare-history\n          - publish-history"
+        in release
+    )
     build = release.split("  build:\n", 1)[1].split("\n  provenance:", 1)[0]
     assert "TAG_NAME: ${{ inputs.tag_name || github.ref_name }}" in build
     steps = build.split("      - name: ")[1:]
-    assert steps[0].startswith("Validate release event and tag\n")
-    assert "id: release_tag" in steps[0]
-    assert "uses: actions/checkout@" in steps[1]
-    assert "ref: ${{ steps.release_tag.outputs.tag_ref }}" in steps[1]
-    assert "fetch-depth: 0" in steps[1]
-    assert "persist-credentials: false" in steps[1]
-    assert steps[2].startswith("Verify checked out release commit\n")
+    route = release_jobs()["route"]
+    assert "ref: refs/heads/main" in route and "fetch-depth: 0" in route
+    assert route.index("actions/checkout@") < route.index("Validate release event and tag")
+    assert "github.event.deleted != true && github.event.after != '" + "0" * 40 + "'" in route
+    assert "ASG_RELEASE_TRANSITION: ${{ vars.ASG_RELEASE_TRANSITION }}" in route
+    assert "PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}" in route
+    assert "MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}" in route
+    assert "EXPECTED_OID: ${{ needs.route.outputs.target_oid }}" in steps[1]
+    assert "EXPECTED_COMMIT: ${{ needs.route.outputs.target_commit }}" in steps[1]
+    assert "uses: actions/checkout@" in steps[0]
+    assert "ref: ${{ needs.route.outputs.tag_ref }}" in steps[0]
+    assert "fetch-depth: 0" in steps[0]
+    assert "persist-credentials: false" in steps[0]
+    assert steps[1].startswith("Verify checked out release commit\n")
     assert 'python scripts/verify_release_version.py "$TAG_NAME"' in build
     assert "release_args+=(--prerelease)" in release
     for command in re.findall(r"^        run: (.*(?:\n(?:          .*)?)*)", release, re.MULTILINE):
@@ -335,24 +352,16 @@ def test_release_workflow_binds_the_selected_tag_before_running_project_code() -
         ("push", "refs/tags/v1.2.3$(false)", "v1.2.3$(false)", False),
     ],
 )
-def test_release_event_gate(tmp_path: Path, event: str, ref: str, tag: str, allowed: bool) -> None:
-    output = tmp_path / "output"
-    output.touch()
-    result = subprocess.run(
-        ["bash", "-e", "-c", release_step("Validate release event and tag")],
-        cwd=tmp_path,
-        env={
-            "PATH": os.environ["PATH"],
-            "GITHUB_EVENT_NAME": event,
-            "GITHUB_REF": ref,
-            "TAG_NAME": tag,
-            "GITHUB_OUTPUT": str(output),
-        },
-        capture_output=True,
-        text=True,
+def test_release_event_gate(
+    tmp_path: Path, release_repo: Path, event: str, ref: str, tag: str, allowed: bool
+) -> None:
+    result = run_release_event(
+        release_repo, tmp_path / "output", tag, GITHUB_EVENT_NAME=event, GITHUB_REF=ref
     )
-    assert (result.returncode == 0) == allowed, result.stderr
-    assert output.read_text(encoding="utf-8") == (f"tag_ref=refs/tags/{tag}\n" if allowed else "")
+    assert (result is not None) == allowed
+    if result is not None:
+        assert result["tag_ref"] == f"refs/tags/{tag}"
+        assert result["operation"] == "normal"
 
 
 @pytest.mark.parametrize(
@@ -385,18 +394,192 @@ def test_release_checkout_guard(tmp_path: Path, tag: str, allowed: bool) -> None
     git("branch", "v1.2.2")
     git("branch", "v1.2.4")
 
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    oid = _git(tmp_path, "rev-parse", f"refs/tags/{tag}") if allowed else head
+
+    def checkout(expected_oid: str, expected_commit: str) -> bool:
+        result = subprocess.run(
+            ["bash", "-e", "-c", script],
+            cwd=tmp_path,
+            env={
+                "PATH": os.environ["PATH"],
+                "TAG_NAME": tag,
+                "EXPECTED_OID": expected_oid,
+                "EXPECTED_COMMIT": expected_commit,
+                "GITHUB_OUTPUT": str(tmp_path / "output"),
+            },
+            capture_output=True,
+            text=True,
+        )
+        return result.returncode == 0
+
+    assert checkout(oid, head) == allowed
+    if allowed:
+        assert not checkout("a" * 40, head)
+        assert not checkout(oid, "a" * 40)
+        assert (tmp_path / "output").read_text(encoding="utf-8") == f"tag_commit={head}\n"
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+
+@pytest.fixture(scope="module")
+def release_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Exercise the actual workflow script against a synthetic main and tag namespace."""
+    repo = tmp_path_factory.mktemp("release")
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Release Test")
+    _git(repo, "config", "user.email", "release@example.invalid")
+    _git(repo, "config", "commit.gpgsign", "false")
+    _git(repo, "config", "tag.gpgsign", "false")
+    mapping = "docs/designs/architectures/20261227-release-history-migration.md"
+    for path in (
+        mapping,
+        "scripts/release_migration/manifest.py",
+        "scripts/release_migration/__init__.py",
+        "scripts/verify_pypi_distributions.py",
+        "scripts/verify_release_version.py",
+    ):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, repo / path)
+    targets = "scripts/release_migration/targets.json"
+    rows = json.loads((ROOT / targets).read_text())
+    table = (repo / mapping).read_text()
+    for index, row in enumerate(rows):
+        if row["mode"] == "rebuild":
+            row["target_oid"] = f"{100 + index:040x}"
+            row["target_commit"] = f"{200 + index:040x}"
+        if row["target_tag"] not in ("v0.1.0", "v0.5.0"):
+            continue
+        for side in ("source", "target"):
+            tag = row[f"{side}_tag"]
+            if side == "source" or row["mode"] == "rebuild":
+                _git(repo, "commit", "--allow-empty", "-m", tag)
+                _git(repo, "tag", "-a", tag, "-m", tag)
+            commit = _git(repo, "rev-parse", "HEAD")
+            if side == "source":
+                table = table.replace(row["source_commit"], commit)
+            row[f"{side}_oid"] = _git(repo, "rev-parse", f"refs/tags/{tag}")
+            row[f"{side}_commit"] = commit
+    (repo / mapping).write_text(table)
+    (repo / targets).write_text(json.dumps(rows))
+    _git(repo, "add", "scripts", "docs")
+    _git(repo, "commit", "-m", "reviewed main")
+    for tag in ("v1.2.3", "v1.2.3-rc.0", "v0.1.0-pre.2", "v0.29.0"):
+        _git(repo, "tag", "-a", tag, "-m", tag)
+    _git(repo, "branch", "v0.5.0")
+    _git(repo, "branch", "v0.6.0")
+    return repo
+
+
+def run_release_event(
+    repo: Path, output: Path, tag: str, **overrides: str
+) -> dict[str, str] | None:
+    head = _git(repo, "rev-parse", "HEAD")
+    output.write_text("")
     result = subprocess.run(
-        ["bash", "-e", "-c", script],
-        cwd=tmp_path,
+        ["bash", "-e", "-c", release_step("Validate release event and tag")],
+        cwd=repo,
         env={
             "PATH": os.environ["PATH"],
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_SHA": head,
+            "GITHUB_WORKFLOW_SHA": head,
+            "GITHUB_REPOSITORY": "Dingxingdi/agent-search-gateway",
+            "GITHUB_WORKFLOW_REF": (
+                "Dingxingdi/agent-search-gateway/.github/workflows/release.yml@refs/heads/main"
+            ),
+            "GITHUB_RUN_ATTEMPT": "1",
             "TAG_NAME": tag,
-            "GITHUB_OUTPUT": str(tmp_path / "output"),
+            "OPERATION": "normal",
+            "PREPARE_RUN_ID": "",
+            "MANIFEST_SHA256": "",
+            "ASG_RELEASE_TRANSITION": f"history:{head}",
+            "PUSH_DELETED": "false",
+            "PUSH_AFTER": head,
+            "GITHUB_OUTPUT": str(output),
+            **overrides,
         },
         capture_output=True,
         text=True,
     )
-    assert (result.returncode == 0) == allowed, result.stderr
-    if allowed:
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True)
-        assert (tmp_path / "output").read_text(encoding="utf-8") == f"tag_commit={head}"
+    lines = output.read_text().splitlines()
+    if result.returncode:
+        assert not lines
+        return None
+    return dict(line.split("=", 1) for line in lines)
+
+
+def test_migration_tags_publish_only_from_controlled_main_dispatch(
+    tmp_path: Path, release_repo: Path
+) -> None:
+    tag = "v0.5.0"
+    output = tmp_path / "output"
+    push = {
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/tags/{tag}",
+        "GITHUB_SHA": _git(release_repo, "rev-parse", f"refs/tags/{tag}^{{commit}}"),
+        "PUSH_AFTER": _git(release_repo, "rev-parse", f"refs/tags/{tag}"),
+    }
+    assert run_release_event(release_repo, output, tag, **push) is None
+    assert run_release_event(release_repo, output, tag) is None
+    assert run_release_event(release_repo, output, "v1.0.0") is None
+    prepared = run_release_event(release_repo, output, tag, OPERATION="prepare-history")
+    assert prepared is not None and prepared["operation"] == "prepare-history"
+    assert prepared["target_oid"] == push["PUSH_AFTER"]
+    assert prepared["target_commit"] == push["GITHUB_SHA"]
+    assert prepared["mode"] == "rebuild"
+    assert prepared["control_sha"] == _git(release_repo, "rev-parse", "HEAD")
+    retained = run_release_event(release_repo, output, "v0.1.0", OPERATION="prepare-history")
+    assert retained is not None and retained["mode"] == "retain"
+    publish = {"OPERATION": "publish-history", "PREPARE_RUN_ID": "43", "MANIFEST_SHA256": "a" * 64}
+    delivered = run_release_event(release_repo, output, tag, **publish)
+    assert delivered == {**prepared, "operation": "publish-history"}
+    for change in (
+        {"GITHUB_REF": "refs/heads/v0.5.0"},
+        {"GITHUB_REF": "refs/tags/v0.5.0"},
+        {"GITHUB_REF_PROTECTED": "false"},
+        {"GITHUB_SHA": "0" * 40},
+        {"GITHUB_WORKFLOW_SHA": "0" * 40},
+        {"ASG_RELEASE_TRANSITION": ""},
+        {"GITHUB_REPOSITORY": "fork/agent-search-gateway"},
+        {"GITHUB_RUN_ATTEMPT": "2"},
+        {"GITHUB_WORKFLOW_REF": "other.yml@refs/heads/main"},
+        {"PUSH_DELETED": "true"},
+    ):
+        assert run_release_event(release_repo, output, tag, **publish, **change) is None
+
+    for invalid in (
+        {"OPERATION": "normal"},
+        {"OPERATION": "prepare-history"},
+        {"OPERATION": "publish-HISTORY"},
+        {"PREPARE_RUN_ID": "042"},
+        {"PREPARE_RUN_ID": ""},
+        {"MANIFEST_SHA256": ""},
+        {"MANIFEST_SHA256": "a" * 63 + "\n"},
+    ):
+        assert run_release_event(release_repo, output, tag, **(publish | invalid)) is None
+    for unknown in ("v0.6.0", "v0.29.0", "v1.2.3", "v1.0.0", "refs/tags/v0.5.0"):
+        assert run_release_event(release_repo, output, unknown, **publish) is None
+    assert run_release_event(release_repo, output, "v0.1.0") is None
+    assert run_release_event(release_repo, output, tag, **push, **publish) is None
+
+    ordinary_push = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/tags/v1.2.3"}
+    for deletion in ({"PUSH_DELETED": "true"}, {"PUSH_AFTER": "0" * 40}):
+        assert (
+            run_release_event(release_repo, output, "v1.2.3", **ordinary_push, **deletion) is None
+        )
+
+
+@pytest.mark.parametrize("moved", ["v0.5.0", "v1.0.0", "v0.1.0"])
+def test_history_rejects_replaced_tag_even_at_same_commit(
+    tmp_path: Path, release_repo: Path, moved: str
+) -> None:
+    repo = shutil.copytree(release_repo, tmp_path / "repo")
+    commit = _git(repo, "rev-parse", f"refs/tags/{moved}^{{commit}}")
+    _git(repo, "tag", "-f", "-a", moved, "-m", "replacement", commit)
+    target = "v0.1.0" if moved == "v0.1.0" else "v0.5.0"
+    assert run_release_event(repo, tmp_path / "output", target, OPERATION="prepare-history") is None
