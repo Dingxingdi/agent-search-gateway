@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -116,3 +116,18 @@ def load_manifest(path: Path = TARGETS, *, frozen: bool = True) -> tuple[Row, ..
         raise ValueError("unapproved PyPI cleanup list")
     _check_objects(rows, frozen=frozen)
     return rows
+
+
+def bind_targets(rows: tuple[Row, ...], identities: dict[str, tuple[str, str]]) -> tuple[Row, ...]:
+    """Fill only empty draft pairs. A previously recorded object is immutable."""
+    if identities.keys() != {row.target_tag for row in rows}:
+        raise ValueError("incomplete target registration")
+    bound = []
+    for row in rows:
+        oid, commit = identities[row.target_tag]
+        if row.target_oid and (oid, commit) != (row.target_oid, row.target_commit):
+            raise ValueError(f"{row.target_tag}: changed target identity")
+        bound.append(replace(row, target_oid=oid, target_commit=commit))
+    result = tuple(bound)
+    _check_objects(result, frozen=True)
+    return result

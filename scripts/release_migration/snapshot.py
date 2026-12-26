@@ -27,7 +27,8 @@ Refs = dict[str, tuple[str, str]]
 Record = dict[str, Any]
 
 
-def _git(repo: Path, *args: str, online: bool = False) -> str:
+def git_bytes(repo: Path, *args: str, online: bool = False) -> bytes:
+    """Read Git objects verbatim without filters, replacements or a borrowed object store."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_CONFIG_NOSYSTEM="1",
@@ -36,15 +37,19 @@ def _git(repo: Path, *args: str, online: bool = False) -> str:
         GIT_ALLOW_PROTOCOL="https" if online else "file",
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_NO_LAZY_FETCH="1",
+        GIT_OPTIONAL_LOCKS="0",
     )
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         env=env,
         capture_output=True,
-        text=True,
         check=True,
         timeout=120,
-    ).stdout.strip()
+    ).stdout
+
+
+def _git(repo: Path, *args: str, online: bool = False) -> str:
+    return git_bytes(repo, *args, online=online).decode().strip()
 
 
 def _inspect_refs(repo: Path, refs: Refs) -> dict[str, str]:
@@ -77,6 +82,31 @@ def _independent(repo: Path) -> None:
         raise ValueError("incomplete repository")
 
 
+def isolated_refs(repo: Path, refs: Refs) -> None:
+    """Require a complete local repository, not a remote or the caller's enclosing repo."""
+    _independent(repo)
+    common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if (
+        repo.resolve() != repo
+        or common not in (repo, repo / ".git")
+        or common.is_symlink()
+        or _git(repo, "remote")
+    ):
+        raise ValueError("expected isolated historical repository")
+    _inspect_refs(repo, refs)
+
+
+def check_checkout(checkout: Path, row: Row) -> None:
+    if (
+        checkout.resolve() != checkout
+        or _git(checkout, "rev-parse", "--show-toplevel") != str(checkout)
+        or _git(checkout, "rev-parse", "--verify", "HEAD") != row.target_commit
+        or _git(checkout, "-c", "core.fsmonitor=false", "status", "--porcelain")
+    ):
+        raise ValueError(f"{row.target_tag}: unexpected historical checkout")
+    _inspect_refs(checkout, target_refs((row,)))
+
+
 def create_bundle(repo: Path, bundle: Path, refs: Refs) -> dict[str, str]:
     """Export only explicit annotated refs and their full ancestry."""
     if bundle.exists() or bundle.is_symlink():
@@ -100,6 +130,36 @@ def restore_bundle(repo: Path, bundle: Path, refs: Refs) -> dict[str, str]:
     _git(repo, "fsck", "--full", "--strict", "--no-reflogs", "--no-dangling")
     _independent(repo)
     return _inspect_refs(repo, refs)
+
+
+def target_refs(rows: tuple[Row, ...]) -> Refs:
+    refs = {row.target_tag: (row.target_oid, row.target_commit) for row in rows}
+    if len(refs) != len(rows):
+        raise ValueError("duplicate target")
+    return refs
+
+
+def check_parent(repo: Path, row: Row) -> None:
+    if row.mode == "retain":
+        if (row.source_tag, row.source_oid, row.source_commit) != (
+            row.target_tag,
+            row.target_oid,
+            row.target_commit,
+        ):
+            raise ValueError(f"{row.target_tag}: changed retained tag")
+        return
+    # Read real headers. A shallow boundary or local graft can hide an extra parent in rev-list.
+    headers = git_bytes(repo, "cat-file", "commit", row.target_commit).partition(b"\n\n")[0]
+    parents = [line[7:] for line in headers.splitlines() if line.startswith(b"parent ")]
+    if row.source_commit == row.target_commit or parents != [row.source_commit.encode()]:
+        raise ValueError(f"{row.target_tag}: expected source as sole parent")
+
+
+def restore_targets(repo: Path, bundle: Path, rows: tuple[Row, ...]) -> None:
+    """Use the reviewed targets as expectations, never infer them from the archive."""
+    restore_bundle(repo, bundle, target_refs(rows))
+    for row in rows:
+        check_parent(repo, row)
 
 
 def remote_refs(url: str) -> Refs:
@@ -328,6 +388,20 @@ def _sources(rows: tuple[Row, ...]) -> Refs:
 def _hash(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def check_source_registration(root: Path, row: Row) -> None:
+    """Bind a formal historical check to its own snapshot, never to rehearsal evidence alone."""
+    source = root / "source"
+    receipt = _read(root / "source-receipt.json")
+    index = _read(source / "index.json")
+    record = _read(source / row.source_tag / "release.json")
+    if (
+        receipt["index"] != fingerprint(index)
+        or index["records"][row.source_tag] != fingerprint(record)
+        or record["row"] != asdict(row)
+    ):
+        raise ValueError("changed historical source registration")
 
 
 def restore_check(root: Path, rows: tuple[Row, ...]) -> dict[str, Record]:

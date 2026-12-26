@@ -1,4 +1,4 @@
-"""Read-only entry points for release migration checks."""
+"""Local evidence capture and read-only release migration checks."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import history
 from .ledger import Ledger, read_live
 from .manifest import load_manifest
 from .snapshot import Remote, restore_check, snapshot
@@ -54,19 +55,47 @@ def main(argv: list[str] | None = None) -> int:
     resume.add_argument("--root", required=True, type=Path)
     for name, help_text in (
         ("snapshot", "read and seal the original releases"),
-        ("restore-check", "verify an existing source archive offline"),
+        ("restore-check", "verify a source archive or frozen drill offline"),
+        ("history-check", "review one registered historical checkout"),
+        ("freeze", "seal the complete local rehearsal"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--root", required=True, type=Path)
+        if name == "restore-check":
+            command.add_argument("--drill", action="store_true")
+        if name == "history-check":
+            command.add_argument("--tag", required=True)
     args = parser.parse_args(argv)
     if args.command == "resume":
         return _resume(args.root)
     try:
+        if args.command in {"history-check", "freeze"}:
+            drill = history.is_drill(args.root)
+            rows = load_manifest(frozen=not drill)
+            result: dict[str, object] = {
+                "phase": "drill" if drill else "history",
+                "check": args.command,
+            }
+            if args.command == "freeze":
+                history.freeze(args.root, rows)
+                result["rows"] = len(rows)
+            else:
+                history.history_check(args.root, rows, args.tag)
+                result["tag"] = args.tag
+            print(json.dumps(result))
+            return 0
         rows = load_manifest()
+        if args.command == "restore-check" and args.drill:
+            repo = history.restore_drill(args.root, rows)
+            print(json.dumps({"phase": "drill", "repository": str(repo), "rows": len(rows)}))
+            return 0
         if args.command == "snapshot":
             snapshot(args.root, rows, remote=Remote())
         else:
             restore_check(args.root, rows)
+    except history.HistoryError as exc:
+        print(f"{args.command} incomplete. {exc}", file=sys.stderr)
+        return 1
     except (
         http.client.HTTPException,
         KeyError,

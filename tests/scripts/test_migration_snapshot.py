@@ -7,13 +7,21 @@ import io
 import subprocess
 import tarfile
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from scripts.release_migration.manifest import Row
-from scripts.release_migration.snapshot import Remote, remote_refs, restore_check, snapshot
+from scripts.release_migration.snapshot import (
+    Remote,
+    create_bundle,
+    remote_refs,
+    restore_check,
+    restore_targets,
+    snapshot,
+)
 from scripts.verify_release_version import verify_tag_commit
 
 
@@ -373,3 +381,44 @@ def test_corrupt_asset_is_never_sealed(tmp_path: Path, field: str) -> None:
     with pytest.raises(ValueError, match="distribution"):
         snapshot(tmp_path, (row,), repo=repo, remote=service)
     assert not (tmp_path / "source").exists()
+
+
+def test_drill_restore_requires_every_frozen_tag_object(tmp_path: Path) -> None:
+    repo, _, row = setup_source(tmp_path)
+    git(repo, "commit", "--allow-empty", "-m", "target")
+    git(repo, "tag", "-a", row.target_tag, "-m", "target")
+    frozen = replace(
+        row,
+        target_commit=git(repo, "rev-parse", "HEAD"),
+        target_oid=git(repo, "rev-parse", row.target_tag),
+    )
+    git(repo, "tag", "-a", "-f", row.target_tag, "-m", "retagged")
+    assert verify_tag_commit(row.target_tag, root=repo) == frozen.target_commit
+    drift = git(repo, "rev-parse", row.target_tag)
+    assert drift != frozen.target_oid
+    bundle = tmp_path / "targets.bundle"
+    refs = {row.target_tag: (drift, frozen.target_commit)}
+    create_bundle(repo, bundle, refs)
+    with pytest.raises(ValueError, match="unexpected bundle refs"):
+        restore_targets(tmp_path / "empty", bundle, (frozen,))
+
+
+@pytest.mark.parametrize("fault", ["wrong-parent", "reused", "missing"])
+def test_drill_restore_checks_frozen_ancestry(tmp_path: Path, fault: str) -> None:
+    repo, _, row = setup_source(tmp_path)
+    if fault == "wrong-parent":
+        git(repo, "commit", "--allow-empty", "-m", "wrong parent")
+    if fault != "reused":
+        git(repo, "commit", "--allow-empty", "-m", "target")
+    git(repo, "tag", "-a", row.target_tag, "-m", "target")
+    frozen = replace(
+        row,
+        target_commit=git(repo, "rev-parse", "HEAD"),
+        target_oid=git(repo, "rev-parse", row.target_tag),
+    )
+    bundle = tmp_path / "targets.bundle"
+    create_bundle(repo, bundle, {row.target_tag: (frozen.target_oid, frozen.target_commit)})
+    rows = (frozen, replace(row, target_tag="v0.10.0")) if fault == "missing" else (frozen,)
+    error = "unexpected bundle refs" if fault == "missing" else "parent"
+    with pytest.raises(ValueError, match=error):
+        restore_targets(tmp_path / "empty", bundle, rows)
