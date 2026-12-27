@@ -221,3 +221,35 @@ async def test_native_paper_timeout_is_one_failed_call(name: str) -> None:
                 await provider.search("AI")
     [request] = requests
     assert request.url.scheme == "https"
+
+
+async def test_explicit_alphaxiv_fetch_skips_inapplicable_urls_before_sending(
+    tmp_path: Path,
+) -> None:
+    from contextlib import aclosing
+
+    from agent_search_gateway.contracts.requests import URLFetchRequest
+    from agent_search_gateway.errors import ErrorCode
+    from agent_search_gateway.runtime.assembly import Runtime
+    from agent_search_gateway.storage.paths import RuntimePaths
+    from tests.support.http import recording_response_transport
+    from tests.support.native_config import resolve_with_postprocessor
+
+    provider = {
+        "credentials": [{"api_url": "https://example.test/mcp/v1", "api_key_env": "KEY"}],
+        "instances": [{"name": "paper", "endpoint": "get_paper_content", "interface": "fetch"}],
+    }
+    config = resolve_with_postprocessor({"providers": {"alphaxiv": provider}}, {"KEY": "synthetic"})
+    transport, requests = recording_response_transport(500, b"unexpected request")
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=transport),
+    )
+    async with aclosing(runtime):
+        [key] = runtime.bindings.fetch_view
+        assert (key.provider, key.instance) == ("alphaxiv", "paper")
+        with pytest.raises(ExecutionFailure) as failure:
+            await runtime.fetch_orchestrator.url_fetch(URLFetchRequest("https://example.test/page"))
+        assert failure.value.code is ErrorCode.NO_URL_FETCH_PROVIDERS
+        assert not requests

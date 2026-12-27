@@ -181,6 +181,70 @@ async def test_documented_search_expansion_across_shared_clients(
                 assert outputs[0] == outputs[1] == outputs[2]
 
 
+async def test_linkup_fetch_uses_configured_instance_order_after_search() -> None:
+    from agent_search_gateway.config.loader import load_toml
+    from agent_search_gateway.daemon.server import ForegroundDaemon
+    from agent_search_gateway.observability.context import current_invocation
+    from agent_search_gateway.runtime.assembly import Runtime
+    from tests.acceptance.test_gateway_workflows import _running_daemon
+    from tests.support.http import llm_text_response
+    from tests.support.native_config import resolve_with_postprocessor
+
+    source = """
+    [providers.linkup]
+    credentials = [{api_url = "https://linkup.test", api_key_env = "KEY"}]
+    instances = [
+        {name = "standard", interface = "web", endpoint = "search", extra_body.depth = "standard"},
+        {name = "render", interface = "fetch", endpoint = "fetch", extra_body.renderJs = true},
+        {name = "deep", interface = "web", endpoint = "search", extra_body.depth = "deep"},
+        {name = "plain", interface = "fetch", endpoint = "fetch", extra_body.renderJs = false},
+    ]
+    [fetch]
+    order = [{provider = "linkup", instance = "plain"}, {provider = "linkup", instance = "render"}]
+    """
+    url = "https://example.test/article"
+    sends: list[tuple[str, str, dict[str, object]]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "post.test":
+            return llm_text_response(request, '{"ok":true}')
+        call = current_invocation()
+        assert call and call.instance
+        sends.append((call.instance, request.url.path, json.loads(request.content)))
+        if request.url.path == "/v1/search":
+            hit = {"url": url, "name": "Article", "content": "Snippet"}
+            return httpx.Response(200, json={"results": [hit]})
+        if call.instance == "plain":
+            return httpx.Response(200, json={"markdown": ""})
+        return httpx.Response(200, json={"markdown": "Rendered article"})
+
+    with TemporaryDirectory(dir="/tmp") as directory:
+        paths = RuntimePaths.from_home(Path(directory))
+        paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+        paths.config_file.write_text(source, encoding="utf-8")
+        config = resolve_with_postprocessor(load_toml(paths.config_file), {"KEY": "synthetic"})
+        runtime = await Runtime.build(
+            config,
+            paths,
+            http_client_factory=lambda **_: httpx.AsyncClient(
+                transport=httpx.MockTransport(respond)
+            ),
+        )
+        async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
+            fields: dict[str, object] = {
+                "question": "What?",
+                "providers": {"linkup": [{"instance": "deep"}]},
+            }
+            path = await frame(paths, "search", fields)
+            assert json.loads(Path(path).read_text(encoding="utf-8"))["url"] == url
+            assert await frame(paths, "fetch", {"url": url, "focus": None}) == "Rendered article"
+    assert sends == [
+        ("deep", "/v1/search", {"q": "What?", "depth": "deep", "outputType": "searchResults"}),
+        ("plain", "/v1/fetch", {"url": url, "includeRawContent": True, "renderJs": False}),
+        ("render", "/v1/fetch", {"url": url, "includeRawContent": True, "renderJs": True}),
+    ]
+
+
 async def test_parallel_deep_overrides_do_not_leak_across_requests() -> None:
     from agent_search_gateway.daemon.server import ForegroundDaemon
     from tests.acceptance.test_gateway_workflows import _running_daemon

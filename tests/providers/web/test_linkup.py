@@ -186,3 +186,87 @@ def test_endpoint_binds_question_after_depth_override() -> None:
     assert defaults == fast.values == {"depth": "fast"}
     assert override == deep.values == {"depth": "deep"}
     assert inputs == SearchInputs(None, "Why?")
+
+
+@pytest.mark.parametrize(
+    ("deep_enabled", "entries", "expected"),
+    [
+        (True, [{"instance": "deep"}], ["deep"]),
+        (True, [{"instance": "standard"}], ["standard"]),
+        (True, [{"instance": "deep"}, {"instance": "standard"}], ["deep", "standard"]),
+        (True, [{}], ["standard", "deep"]),
+        (True, None, ["standard", "deep"]),
+        (False, None, ["standard"]),
+        (False, [{"instance": "deep"}], []),
+    ],
+)
+async def test_linkup_instances_send_only_selected_depths(
+    tmp_path: Path, deep_enabled: bool, entries: list[dict[str, str]] | None, expected: list[str]
+) -> None:
+    from contextlib import aclosing
+
+    from agent_search_gateway.contracts.requests import parse_search_request
+    from agent_search_gateway.errors import ErrorCode, InputFailure
+    from agent_search_gateway.observability.context import current_invocation
+    from agent_search_gateway.runtime.assembly import Runtime
+    from agent_search_gateway.storage.paths import RuntimePaths
+    from tests.support.native_config import resolve_with_postprocessor
+
+    linkup = {
+        "credentials": [{"api_url": "https://linkup.test", "api_key_env": "KEY"}],
+        "instances": [
+            {
+                "name": "standard",
+                "interface": "web",
+                "endpoint": "search",
+                "extra_body": {"depth": "standard"},
+            },
+            {"name": "reader", "interface": "fetch", "endpoint": "fetch"},
+            {
+                "name": "deep",
+                "interface": "web",
+                "endpoint": "search",
+                "enabled": deep_enabled,
+                "extra_body": {"depth": "deep"},
+            },
+        ],
+    }
+    config = resolve_with_postprocessor({"providers": {"linkup": linkup}}, {"KEY": "synthetic"})
+    sends: list[tuple[int, str, dict[str, object]]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        call = current_invocation()
+        assert call and call.instance and call.position is not None
+        assert request.method == "POST" and str(request.url) == "https://linkup.test/v1/search"
+        sends.append((call.position, call.instance, json.loads(request.content)))
+        hit = {
+            "url": f"https://example.test/{call.instance}",
+            "name": "Linkup",
+            "content": call.instance,
+        }
+        return httpx.Response(200, json={"results": [hit]})
+
+    fields: dict[str, object] = {"question": "Why?"}
+    if entries is not None:
+        fields["providers"] = {"linkup": entries}
+    request = parse_search_request(fields)
+    runtime = await Runtime.build(
+        config,
+        RuntimePaths.from_home(tmp_path),
+        http_client_factory=lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    async with aclosing(runtime):
+        if expected:
+            path = await runtime.search_orchestrator.search(request, request_id="aaaa0001")
+            rows = Path(path).read_text(encoding="utf-8").splitlines()
+            assert [json.loads(row)["url"] for row in rows] == [
+                f"https://example.test/{name}" for name in expected
+            ]
+        else:
+            with pytest.raises(InputFailure) as caught:
+                await runtime.search_orchestrator.search(request, request_id="aaaa0001")
+            assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert sorted(sends) == [
+        (i, name, {"q": "Why?", "depth": name, "outputType": "searchResults"})
+        for i, name in enumerate(expected)
+    ]
