@@ -403,6 +403,32 @@ def test_installation_and_replay_are_bound_to_real_tags(service: Services, fault
         cleanup.gate(root, remote=service)
 
 
+@pytest.mark.parametrize("phase", ["history", "release", "", "invalid"])
+def test_any_remaining_transition_blocks_cleanup(service: Services, phase: str) -> None:
+    service.variables = [dict(name="asg_release_transition", value=f"{phase}:{CONTROL}")]
+    with pytest.raises(cleanup.Blocked, match="close-history-dispatch"):
+        cleanup.gate(service.repo, remote=service)
+    assert not service.writes
+
+
+@pytest.mark.parametrize("endpoint", ["variables", "runs"])
+def test_unknown_transition_inventory_never_counts_as_closed(
+    service: Services, monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    def ambiguous(path: str, *, paginated: bool = False) -> object:
+        result = service.api(path, paginated=paginated)
+        if path.startswith(
+            "actions/variables" if endpoint == "variables" else "actions/workflows/"
+        ):
+            result["total_count"] = False
+        return result
+
+    monkeypatch.setattr(ledger, "github", ambiguous)
+    with pytest.raises(cleanup.Blocked, match="close-history-dispatch"):
+        cleanup.gate(service.repo, remote=service)
+    assert not service.writes
+
+
 @pytest.mark.parametrize("status", ["queued", "waiting", "in_progress", "pending", "requested"])
 def test_in_flight_blocks_cleanup(service: Services, status: str) -> None:
     service.active = status

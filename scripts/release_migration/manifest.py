@@ -205,18 +205,25 @@ def _release_operation(env: Mapping[str, str]) -> str:
     return operation
 
 
+def _check_transition(env: Mapping[str, str], control: str, phase: str) -> None:
+    _check_id({}, "release control", control)
+    repository = "Dingxingdi/agent-search-gateway"
+    workflow = f"{repository}/.github/workflows/release.yml@{env['GITHUB_REF']}"
+    if (
+        env["GITHUB_REPOSITORY"] != repository
+        or env["GITHUB_REF_PROTECTED"] != "true"
+        or env["GITHUB_WORKFLOW_REF"] != workflow
+        or env["GITHUB_WORKFLOW_SHA"] != control
+        or env["GITHUB_RUN_ATTEMPT"] != "1"
+        or env["ASG_RELEASE_TRANSITION"] != f"{phase}:{control}"
+    ):
+        raise ValueError("release transition is closed")
+
+
 def _check_history_dispatch(
     env: Mapping[str, str], control: str, row: Row, identity: tuple[str, str]
 ) -> None:
-    repository = "Dingxingdi/agent-search-gateway"
-    workflow = f"{repository}/.github/workflows/release.yml@refs/heads/main"
-    if (
-        env["GITHUB_REPOSITORY"] != repository
-        or env["GITHUB_WORKFLOW_REF"] != workflow
-        or env["GITHUB_RUN_ATTEMPT"] != "1"
-        or env["ASG_RELEASE_TRANSITION"] != f"history:{control}"
-    ):
-        raise ValueError("history dispatch is closed")
+    _check_transition(env, control, "history")
     if identity != (row.target_oid, row.target_commit):
         raise ValueError("changed migration target")
     if _identity(row.source_tag) != (row.source_oid, row.source_commit):
@@ -257,8 +264,12 @@ def release_event(env: Mapping[str, str]) -> dict[str, str]:
     ):
         raise ValueError("expected dispatch from protected main")
     if operation == "normal":
-        if tag == "v0.29.0" or target or any(row.source_tag == tag for row in rows):
+        if target or any(row.source_tag == tag for row in rows):
             raise ValueError("reserved migration tag")
+        if tag == "v0.29.0":
+            _check_transition(env, control, "release")
+            if commit != control or oid == commit:
+                raise ValueError("expected an annotated candidate at the approved commit")
     elif (
         operation in ("prepare-history", "publish-history")
         and event == "workflow_dispatch"
@@ -275,6 +286,105 @@ def release_event(env: Mapping[str, str]) -> dict[str, str]:
         "target_commit": commit,
         "control_sha": control,
     }
+
+
+def _candidate_runs(control: str) -> dict[int, dict[str, Any]]:
+    """Read the complete control-SHA inventory, including failed or cancelled attempts."""
+    from .ledger import github
+
+    runs: dict[int, dict[str, Any]] = {}
+    page = 1
+    total = None
+    while True:
+        data = github(
+            f"actions/workflows/release.yml/runs?head_sha={control}&per_page=100&page={page}"
+        )
+        if (
+            not isinstance(data, dict)
+            or type(data["total_count"]) is not int
+            or not isinstance(data["workflow_runs"], list)
+            or not data["workflow_runs"]
+            or (total is not None and data["total_count"] != total)
+        ):
+            raise ValueError("incomplete release run inventory")
+        total = data["total_count"]
+        for run in data["workflow_runs"]:
+            number = positive_id(str(run["id"]))
+            if number in runs or run["head_sha"] != control:
+                raise ValueError("inconsistent release run inventory")
+            runs[number] = run
+        if len(runs) == total:
+            return runs
+        if len(runs) > total or len(data["workflow_runs"]) != 100:
+            raise ValueError("truncated release run inventory")
+        page += 1
+
+
+def _first_candidate_pair(number: int, oid: str) -> str | None:
+    from .ledger import github
+
+    # A rerun must neither replace nor hide an earlier successful build.
+    data = github(f"actions/runs/{number}/attempts/1/jobs?per_page=100")
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data["jobs"], list)
+        or type(data["total_count"]) is not int
+        or len(data["jobs"]) != data["total_count"]
+    ):
+        raise ValueError("incomplete candidate job inventory")
+    jobs = data["jobs"]
+    if any((j["run_id"], j["run_attempt"], j["status"]) != (number, 1, "completed") for j in jobs):
+        raise ValueError("unexpected candidate job identity")
+    (build,) = [j for j in jobs if j["name"] == "Verify and build distributions"]
+    (proof,) = [j for j in jobs if j["name"] == "Attest build provenance"]
+    if build["conclusion"] in ("cancelled", "skipped", "failure", "timed_out"):
+        if proof["conclusion"] != "skipped":
+            raise ValueError("unexpected attestation without a candidate")
+        return None
+    if build["conclusion"] != "success":
+        raise ValueError("unknown candidate build result")
+    prefix = f"Attest build provenance {oid} "
+    (digest,) = [s["name"][len(prefix) :] for s in proof["steps"] if s["name"].startswith(prefix)]
+    return _digest(digest)
+
+
+def candidate_digest(run_id: str, control: str, oid: str) -> str:
+    """Bind repair builds to the original pair even if only one asset made it online."""
+    from scripts import verify_pypi_distributions as verifier
+
+    from .ledger import REPOSITORY
+
+    current = positive_id(run_id)
+    runs = _candidate_runs(control)
+    title = "Release v0.29.0"
+    if current not in runs or runs[current]["display_title"] != title:
+        raise ValueError("missing current candidate run")
+    receipts = set()
+    for number, run in runs.items():
+        if run["display_title"] != title:
+            continue
+        if (
+            run["path"] != ".github/workflows/release.yml"
+            or run["repository"]["full_name"] != REPOSITORY
+            or run["head_repository"]["full_name"] != REPOSITORY
+            or (run["event"], run["head_branch"])
+            not in (("push", "v0.29.0"), ("workflow_dispatch", "main"))
+            or run["status"] != ("in_progress" if number == current else "completed")
+        ):
+            raise ValueError("untrusted or concurrent candidate run")
+        if number != current and (digest := _first_candidate_pair(number, oid)):
+            receipts.add(digest)
+    if receipts:
+        if runs[current]["event"] != "workflow_dispatch":
+            raise ValueError("recover the existing candidate from protected main")
+        (approved,) = receipts
+        return approved
+    if (
+        verifier.fetch_github(REPOSITORY, "v0.29.0", preflight=True)
+        or verifier.fetch_index("0.29.0") is not None
+    ):
+        raise ValueError("existing candidate lacks its original build receipt")
+    return "initial"
 
 
 if __name__ == "__main__":

@@ -88,6 +88,10 @@ Before authorizing the [migration](20261227-release-and-instance-rollout.md), ve
 
 Only dispatch `prepare-history` and `publish-history` from protected `main`. Restrict management of the repository Actions variable `ASG_RELEASE_TRANSITION` to authorized maintainers. Leave it unset outside the approved windows. Use `history:<CONTROL_SHA>` for migration with the full reviewed merge SHA. Confirm the setting and current workflow commit before each dispatch. Clear the setting, read it back and check for queued, running and pending approval jobs before cleanup. This variable grants no permissions and replaces no deployment approvals.
 
+After step F has sealed the historical results, follow step G to authorize only the protected annotated tag `v0.29.0` with `release:<CONTROL_SHA>`. Use the same full 40-character merge SHA as in step B. Never use an organization or environment override for this repository variable. Delete the variable after delivery, confirm its absence and rule out queued runs, pending approvals and active jobs. Keep the historical window closed.
+
+Both stages permit only the first attempt of each run, including attestation and publication after approval. The read-only route needs `actions: read` to verify original candidate build records. Preserve the first attempt's job and step records during recovery. Confirm that the `pypi` reviewers check the stage and commit again before approval. Reject stale approvals and recover by fresh dispatch from protected `main` as described in [RELEASING.md](../../RELEASING.md#recover-a-partial-release).
+
 For retained historical releases, confirm the fixed `Inspect retained release catalog` job can see drafts. This job uses `contents: write` only for draft visibility. It must perform only authenticated GET requests with the embedded verifier, without checkout or other actions. Confirm no new same-tag draft exists at approval time. The separate `pypi` job still has only `id-token: write` and rechecks the public tag and asset identities after approval.
 
 ### Temporary tag deletion during historical cleanup

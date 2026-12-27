@@ -154,10 +154,37 @@ def release_jobs() -> dict[str, str]:
     return dict(zip(parts[1::2], parts[2::2], strict=True))
 
 
+CANDIDATE_ATTEMPT = (
+    "(needs.route.outputs.tag_ref != 'refs/tags/v0.29.0' || github.run_attempt == 1)"
+)
+
+
+def test_restricted_writers_cannot_replay_a_previous_route_or_approval() -> None:
+    jobs = release_jobs()
+    for name in (
+        "history-build",
+        "history-prepare",
+        "history-verify",
+        "history-provenance",
+        "history-catalog",
+    ):
+        condition = jobs[name].partition("    if:")[2].partition("    runs-on:")[0]
+        assert "github.run_attempt == 1" in condition, name
+    for name in ("build", "provenance", "publish", "pypi-publish"):
+        condition = jobs[name].partition("    if:")[2].partition("    runs-on:")[0]
+        assert CANDIDATE_ATTEMPT in condition, name
+    publish = jobs["pypi-publish"].partition("Upload missing distributions")[2]
+    assert "github.run_attempt == 1" in publish.partition("uses:")[0]
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    assert "pull_request:" in ci and ": write" not in ci
+    pages = (ROOT / ".github/workflows/pages.yml").read_text()
+    assert "pull_request" not in pages
+
+
 def test_release_job_privileges_and_success_dependencies() -> None:
     jobs = release_jobs()
     scopes = {
-        "route": {"contents: read"},
+        "route": {"contents: read", "actions: read"},
         "history-build": {"contents: read"},
         "history-prepare": {"contents: read", "attestations: read", "actions: read"},
         "history-provenance": {"attestations: write", "contents: read", "id-token: write"},
@@ -183,7 +210,7 @@ def test_release_job_privileges_and_success_dependencies() -> None:
         assert ("environment:" in job) == (name == "pypi-publish")
         if name in ("publish", "pypi-publish", "provenance"):
             needs = {
-                "provenance": "build",
+                "provenance": "[route, build]",
                 "publish": "[route, build, provenance, history-verify]",
                 "pypi-publish": (
                     "[route, build, provenance, history-verify, publish, history-catalog]"
@@ -208,7 +235,9 @@ def test_release_job_privileges_and_success_dependencies() -> None:
     assert jobs["provenance"].index(f"{VERIFIER} preflight") < jobs["provenance"].index(
         "actions/attest-build-provenance@"
     )
-    assert "    if:" not in jobs["provenance"]
+    assert f"needs.route.outputs.operation == 'normal' && {CANDIDATE_ATTEMPT}" in " ".join(
+        jobs["provenance"].split()
+    )
     assert (
         release_step("Verify the exact pair before attestation").replace("\\\n", "").strip().split()
         == f"{VERIFIER} preflight {IDENTITY}".split()
@@ -264,8 +293,11 @@ def test_release_build_gates_and_artifact_identity() -> None:
     assert "name: distributions\n          path: dist/" in build
     assert "if-no-files-found: error\n          retention-days: 1" in build
     assert "needs: route" in build
-    assert "if: needs.route.outputs.operation == 'normal'" in build
-    assert build.count("if:") == 1
+    assert f"needs.route.outputs.operation == 'normal' && {CANDIDATE_ATTEMPT}" in " ".join(
+        build.split()
+    )
+    assert build.count("if:") == 2
+    assert "if: needs.route.outputs.tag_ref == 'refs/tags/v0.29.0'" in build
 
 
 def consumer_steps(name: str) -> list[str]:
@@ -324,7 +356,9 @@ def test_pypi_uses_only_fixed_verification_and_missing_file_publishing() -> None
         'printf \'has_missing=%s\\n\' "$has_missing" >> "$GITHUB_OUTPUT"'
     )
     assert upload.endswith(
-        "if: steps.stage.outputs.has_missing == 'true' "
+        "if: >- steps.stage.outputs.has_missing == 'true' && "
+        "(github.run_attempt == 1 || (needs.route.outputs.operation == 'normal' && "
+        "needs.route.outputs.tag_ref != 'refs/tags/v0.29.0')) "
         "uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3 "
         "with: packages-dir: pypi-upload/ skip-existing: false "
         "verify-metadata: true verbose: false print-hash: true"
@@ -353,6 +387,11 @@ def test_release_prerequisites_and_partial_recovery_are_documented() -> None:
     assert "new version" in guide and "SHA-256" in guide
     assert "--clobber" not in guide and "in-flight" in guide
     assert "stage-github" in guide and "verify-github" in guide
+    for document in (guide, settings):
+        for value in ("ASG_RELEASE_TRANSITION", "history:<CONTROL_SHA>", "release:<CONTROL_SHA>"):
+            assert value in document
+        assert "first attempt" in document
+    assert "operation=normal" in guide and "candidate receipt" in guide
 
 
 def release_step(name: str) -> str:
@@ -578,6 +617,225 @@ def run_release_event(
     return dict(line.split("=", 1) for line in lines)
 
 
+def test_release_transition_starts_closed_and_separates_history_from_candidate(
+    release_repo: Path, tmp_path: Path
+) -> None:
+    head = _git(release_repo, "rev-parse", "HEAD")
+    output = tmp_path / "output"
+    tag = "v0.29.0"
+    ref = f"refs/tags/{tag}"
+    push = {
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": ref,
+        "GITHUB_WORKFLOW_REF": (
+            f"Dingxingdi/agent-search-gateway/.github/workflows/release.yml@{ref}"
+        ),
+        "PUSH_AFTER": _git(release_repo, "rev-parse", ref),
+        "GITHUB_SHA": head,
+        "ASG_RELEASE_TRANSITION": "",
+    }
+    assert run_release_event(release_repo, output, tag, **push) is None
+    authorized = {**push, "ASG_RELEASE_TRANSITION": f"release:{head}"}
+    result = run_release_event(release_repo, output, tag, **authorized)
+    assert result is not None and result["operation"] == "normal"
+    assert result["target_commit"] == result["control_sha"] == head
+    assert result["target_oid"] == push["PUSH_AFTER"]
+    release = {"ASG_RELEASE_TRANSITION": f"release:{head}"}
+    assert run_release_event(release_repo, output, tag, **release) == result
+    for value in ("", f"history:{head}", "release:" + "0" * 40, f"release:{head}\n", head):
+        invalid = {**authorized, "ASG_RELEASE_TRANSITION": value}
+        assert run_release_event(release_repo, output, tag, **invalid) is None
+    for change in (
+        {"GITHUB_RUN_ATTEMPT": "2"},
+        {"GITHUB_REF_PROTECTED": "false"},
+        {"GITHUB_WORKFLOW_SHA": "f" * 40},
+        {"GITHUB_WORKFLOW_REF": "other.yml@refs/heads/main"},
+        {"GITHUB_REPOSITORY": "fork/agent-search-gateway"},
+        {"PUSH_DELETED": "true"},
+    ):
+        assert run_release_event(release_repo, output, tag, **(authorized | change)) is None
+        assert run_release_event(release_repo, output, tag, **(release | change)) is None
+    for value in ("", f"release:{head}", f"history:{head[:-1]}", f"history:{head}\n"):
+        for history in ("v0.1.0", "v0.5.0"):
+            for operation in (
+                {},
+                {"OPERATION": "prepare-history"},
+                {
+                    "OPERATION": "publish-history",
+                    "PREPARE_RUN_ID": "3",
+                    "MANIFEST_SHA256": "a" * 64,
+                },
+            ):
+                assert (
+                    run_release_event(
+                        release_repo, output, history, ASG_RELEASE_TRANSITION=value, **operation
+                    )
+                    is None
+                )
+    for ordinary in ("v1.2.3", "v1.2.3-rc.0"):
+        assert run_release_event(
+            release_repo, output, ordinary, ASG_RELEASE_TRANSITION="", GITHUB_RUN_ATTEMPT="2"
+        )
+
+
+def test_transition_rejects_nonstandard_control_id_even_if_every_value_matches() -> None:
+    from scripts.release_migration import manifest
+
+    repository = "Dingxingdi/agent-search-gateway"
+    control = "f" * 64
+    ref = "refs/heads/main"
+    env = {
+        "GITHUB_REF": ref,
+        "GITHUB_REF_PROTECTED": "true",
+        "GITHUB_REPOSITORY": repository,
+        "GITHUB_WORKFLOW_REF": f"{repository}/.github/workflows/release.yml@{ref}",
+        "GITHUB_WORKFLOW_SHA": control,
+        "GITHUB_RUN_ATTEMPT": "1",
+        "ASG_RELEASE_TRANSITION": f"history:{control}",
+    }
+    with pytest.raises(ValueError):
+        manifest._check_transition(env, control, "history")
+
+
+@pytest.mark.parametrize("target", ["HEAD~", "HEAD"])
+def test_candidate_requires_annotated_tag_at_the_approved_commit(
+    release_repo: Path, tmp_path: Path, target: str
+) -> None:
+    repo = shutil.copytree(release_repo, tmp_path / "repo")
+    tag = "v0.29.0"
+    _git(repo, "tag", "-f", *(["-a", "-m", tag] if target != "HEAD" else []), tag, target)
+    head = _git(repo, "rev-parse", "HEAD")
+    assert (
+        run_release_event(repo, tmp_path / "out", tag, ASG_RELEASE_TRANSITION=f"release:{head}")
+        is None
+    )
+
+
+def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import verify_pypi_distributions as verifier
+    from scripts.release_migration import ledger, manifest
+
+    route = release_jobs()["route"]
+    assert "candidate_digest: ${{ steps.previous.outputs.digest }}" in route
+    assert "if: steps.release_tag.outputs.tag_ref == 'refs/tags/v0.29.0'" in route
+    assert "TARGET_OID: ${{ steps.release_tag.outputs.target_oid }}" in route
+    assert "CONTROL_SHA: ${{ steps.release_tag.outputs.control_sha }}" in route
+    assert "GH_TOKEN: ${{ github.token }}" in route
+    assert "candidate_digest" in release_step("Recover the original candidate manifest digest")
+
+    control, oid, digest = "1" * 40, "2" * 40, "a" * 64
+    repository = {"full_name": ledger.REPOSITORY}
+    current = dict(
+        id=2,
+        head_sha=control,
+        head_branch="main",
+        path=".github/workflows/release.yml",
+        event="workflow_dispatch",
+        status="in_progress",
+        display_title="Release v0.29.0",
+        repository=repository,
+        head_repository=repository,
+    )
+    prior = dict(current, id=1, event="push", head_branch="v0.29.0", status="completed")
+    runs = [current]
+    build = dict(
+        name="Verify and build distributions",
+        status="completed",
+        run_id=1,
+        run_attempt=1,
+        conclusion="failure",
+    )
+    step = dict(name=f"Attest build provenance {oid} {digest}")
+    proof = dict(build, name="Attest build provenance", steps=[step], conclusion="skipped")
+
+    def api(path: str) -> object:
+        if path == f"actions/workflows/release.yml/runs?head_sha={control}&per_page=100&page=1":
+            return dict(workflow_runs=runs, total_count=len(runs))
+        assert path == "actions/runs/1/attempts/1/jobs?per_page=100"
+        return dict(jobs=[build, proof], total_count=2)
+
+    public: dict[str, str] = {}
+    monkeypatch.setattr(ledger, "github", api)
+    monkeypatch.setattr(verifier, "fetch_github", lambda *args, **kwargs: public)
+    monkeypatch.setattr(verifier, "fetch_index", lambda version: None)
+
+    def recover() -> str:
+        return manifest.candidate_digest("2", control, oid)
+
+    assert recover() == "initial"
+    runs.append(prior)
+    assert recover() == "initial"
+    public["wheel"] = "a" * 64
+    with pytest.raises(ValueError):
+        recover()
+    build["conclusion"] = proof["conclusion"] = "success"
+    assert recover() == digest
+    with monkeypatch.context() as patch:
+        patch.setitem(current, "event", "push")
+        patch.setitem(current, "head_branch", "v0.29.0")
+        with pytest.raises(ValueError):
+            recover()
+    for record, key, value in (
+        (prior, "head_sha", "f" * 40),
+        (prior, "status", "waiting"),
+        (prior, "head_branch", "other"),
+        (proof, "run_attempt", 2),
+        (step, "name", "Attest build provenance"),
+        (step, "name", f"Attest build provenance {'b' * 40} {digest}"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(record, key, value)
+            with pytest.raises(ValueError):
+                recover()
+
+
+def test_candidate_recovery_requires_the_original_pair_before_attestation(tmp_path: Path) -> None:
+    build = release_jobs()["build"]
+    assert "CANDIDATE_DIGEST: ${{ needs.route.outputs.candidate_digest }}" in build
+    assert "TARGET_OID: ${{ needs.route.outputs.target_oid }}" in build
+    assert "candidate_receipt: ${{ steps.receipt.outputs.candidate_receipt }}" in build
+    assert (
+        "Attest build provenance ${{ needs.build.outputs.candidate_receipt }}"
+        in release_jobs()["provenance"]
+    )
+    assert "MANIFEST: ${{ steps.identity.outputs.manifest }}" in build
+    assert build.index("Bind the candidate distribution pair") < build.index(
+        "actions/upload-artifact@"
+    )
+    script = release_step("Bind the candidate distribution pair")
+    pair = {"wheel": "a" * 64, "sdist": "b" * 64}
+    digest = hashlib.sha256(
+        json.dumps(pair, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    output = tmp_path / "output"
+
+    def build_pair(expected: str, files: dict[str, str]) -> bool:
+        output.write_text("")
+        result = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", script],
+            cwd=tmp_path,
+            env={
+                "PATH": os.environ["PATH"],
+                "GITHUB_OUTPUT": str(output),
+                "MANIFEST": json.dumps(files),
+                "CANDIDATE_DIGEST": expected,
+                "TARGET_OID": "f" * 40,
+            },
+            capture_output=True,
+        )
+        return result.returncode == 0
+
+    for expected in ("initial", digest):
+        assert build_pair(expected, pair)
+        assert f"candidate_receipt={'f' * 40} {digest}" in output.read_text().splitlines()
+    assert not build_pair("", pair)
+    # GitHub may already have the exact wheel but no sdist yet.
+    assert not build_pair(digest, dict(pair, sdist="c" * 64))
+    assert not output.read_text()
+
+
 def test_migration_tags_publish_only_from_controlled_main_dispatch(
     tmp_path: Path, release_repo: Path
 ) -> None:
@@ -665,14 +923,14 @@ def test_history_prepare_cannot_publish_or_rebuild_retained_files(
     build, prepare = jobs["history-build"], jobs["history-prepare"]
     assert "    needs: route\n" in build
     assert (
-        "    if: needs.route.outputs.operation == 'prepare-history' && "
-        "needs.route.outputs.mode == 'rebuild'\n" in build
+        "github.run_attempt == 1 && needs.route.outputs.operation == 'prepare-history' && "
+        "needs.route.outputs.mode == 'rebuild'" in " ".join(build.split())
     )
     assert "    needs: [route, history-build]\n" in prepare
     condition = " ".join(prepare.partition("    if: >-")[2].partition("    runs-on:")[0].split())
     assert condition == (
         "!cancelled() && needs.route.result == 'success' && "
-        "needs.route.outputs.operation == 'prepare-history' && "
+        "github.run_attempt == 1 && needs.route.outputs.operation == 'prepare-history' && "
         "((needs.route.outputs.mode == 'retain' && needs.history-build.result == 'skipped') || "
         "(needs.route.outputs.mode == 'rebuild' && needs.history-build.result == 'success'))"
     )
@@ -696,11 +954,16 @@ def test_history_prepare_cannot_publish_or_rebuild_retained_files(
         rebuild
     )
     assert sum(j.count("actions/attest-build-provenance@") for j in running) == int(rebuild)
-    assert "    if: needs.route.outputs.operation == 'normal'\n" in jobs["build"]
-    assert "    if: needs.route.outputs.operation == 'publish-history'\n" in jobs["history-verify"]
+    assert f"needs.route.outputs.operation == 'normal' && {CANDIDATE_ATTEMPT}" in " ".join(
+        jobs["build"].split()
+    )
+    assert (
+        "    if: github.run_attempt == 1 && needs.route.outputs.operation == 'publish-history'\n"
+        in jobs["history-verify"]
+    )
     proof = jobs["history-provenance"]
     assert "needs: [route, history-prepare]" in proof
-    assert "if: needs.route.outputs.mode == 'rebuild'" in proof
+    assert "if: github.run_attempt == 1 && needs.route.outputs.mode == 'rebuild'" in proof
     assert "artifact-ids: ${{ needs.history-prepare.outputs.artifact_id }}" in proof
     assert "actions/checkout@" not in proof and "scripts/" not in proof
     assert proof.index(f"{VERIFIER} preflight") < proof.index("actions/attest-build-provenance@")
@@ -797,7 +1060,10 @@ def test_publish_history_uses_a_fresh_read_only_verification_job() -> None:
     assert "history-verify" in jobs, "publication requires an independent receipt check"
     job = jobs["history-verify"]
     assert "    needs: route\n" in job
-    assert "    if: needs.route.outputs.operation == 'publish-history'\n" in job
+    assert (
+        "    if: github.run_attempt == 1 && needs.route.outputs.operation == 'publish-history'\n"
+        in job
+    )
     assert job.count("actions/checkout@") == 1
     assert (
         "ref: refs/heads/main\n          fetch-depth: 0\n          persist-credentials: false"
@@ -827,7 +1093,8 @@ def test_publishers_require_one_verified_path_and_skip_retained_github_writes() 
     jobs = release_jobs()
     common = "!cancelled() && needs.route.result == 'success' && "
     normal = (
-        "needs.route.outputs.operation == 'normal' && needs.build.result == 'success' && "
+        f"needs.route.outputs.operation == 'normal' && {CANDIDATE_ATTEMPT} && "
+        "needs.build.result == 'success' && "
         "needs.provenance.result == 'success' && needs.history-verify.result == 'skipped'"
     )
     history = (

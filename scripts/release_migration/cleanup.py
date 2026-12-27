@@ -170,6 +170,7 @@ def _control(control: str, run: str) -> None:
         if (
             not isinstance(settings, dict)
             or not isinstance(settings["variables"], list)
+            or type(settings["total_count"]) is not int
             or settings["total_count"] != len(settings["variables"])
             or any(x["name"].upper() == "ASG_RELEASE_TRANSITION" for x in settings["variables"])
         ):
@@ -178,6 +179,7 @@ def _control(control: str, run: str) -> None:
             page = ledger.github(f"actions/workflows/release.yml/runs?status={status}&per_page=100")
             if (
                 not isinstance(page, dict)
+                or type(page["total_count"]) is not int
                 or page["total_count"] != 0
                 or page["workflow_runs"] != []
             ):

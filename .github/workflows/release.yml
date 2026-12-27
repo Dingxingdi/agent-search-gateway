@@ -731,7 +731,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
     outputs:
+      candidate_digest: ${{ steps.previous.outputs.digest }}
       operation: ${{ steps.release_tag.outputs.operation }}
       tag_ref: ${{ steps.release_tag.outputs.tag_ref }}
       target_oid: ${{ steps.release_tag.outputs.target_oid }}
@@ -761,10 +763,27 @@ jobs:
           set -eu
           python3 -m scripts.release_migration.manifest >> "$GITHUB_OUTPUT"
 
+      - name: Recover the original candidate manifest digest
+        if: steps.release_tag.outputs.tag_ref == 'refs/tags/v0.29.0'
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_SHA: ${{ steps.release_tag.outputs.control_sha }}
+          TARGET_OID: ${{ steps.release_tag.outputs.target_oid }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from scripts.release_migration.manifest import candidate_digest
+          digest = candidate_digest(os.environ["GITHUB_RUN_ID"], os.environ["CONTROL_SHA"], os.environ["TARGET_OID"])
+          print(f"digest={digest}")
+          PY
+
   history-build:
     name: Test and build the historical target
     needs: route
-    if: needs.route.outputs.operation == 'prepare-history' && needs.route.outputs.mode == 'rebuild'
+    if: >-
+      github.run_attempt == 1 && needs.route.outputs.operation == 'prepare-history' &&
+      needs.route.outputs.mode == 'rebuild'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -811,7 +830,7 @@ jobs:
     needs: [route, history-build]
     if: >-
       !cancelled() && needs.route.result == 'success' &&
-      needs.route.outputs.operation == 'prepare-history' &&
+      github.run_attempt == 1 && needs.route.outputs.operation == 'prepare-history' &&
       ((needs.route.outputs.mode == 'retain' && needs.history-build.result == 'skipped') ||
       (needs.route.outputs.mode == 'rebuild' && needs.history-build.result == 'success'))
     runs-on: ubuntu-latest
@@ -878,7 +897,7 @@ jobs:
   history-receipt:
     name: History receipt ${{ inputs.tag_name }} ${{ needs.history-prepare.outputs.manifest_id }} ${{ needs.history-prepare.outputs.manifest_sha256 }}
     needs: history-prepare
-    if: ${{ !cancelled() && needs.history-prepare.result == 'success' }}
+    if: ${{ !cancelled() && github.run_attempt == 1 && needs.history-prepare.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -892,7 +911,7 @@ jobs:
   history-provenance:
     name: Attest the verified historical build
     needs: [route, history-prepare]
-    if: needs.route.outputs.mode == 'rebuild'
+    if: github.run_attempt == 1 && needs.route.outputs.mode == 'rebuild'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -921,7 +940,7 @@ jobs:
   history-verify:
     name: Verify archived historical publication
     needs: route
-    if: needs.route.outputs.operation == 'publish-history'
+    if: github.run_attempt == 1 && needs.route.outputs.operation == 'publish-history'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -964,7 +983,9 @@ jobs:
 
   build:
     needs: route
-    if: needs.route.outputs.operation == 'normal'
+    if: >-
+      needs.route.outputs.operation == 'normal' &&
+      (needs.route.outputs.tag_ref != 'refs/tags/v0.29.0' || github.run_attempt == 1)
     name: Verify and build distributions
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -975,6 +996,7 @@ jobs:
       tag_commit: ${{ steps.checkout_commit.outputs.tag_commit }}
       artifact_id: ${{ steps.distributions.outputs.artifact-id }}
       manifest: ${{ steps.identity.outputs.manifest }}
+      candidate_receipt: ${{ steps.receipt.outputs.candidate_receipt }}
     env:
       TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
       WEB_SEARCH_RUN_INTEGRATION: "0"
@@ -1040,6 +1062,23 @@ jobs:
           version=$(jq -r .version <<< "$result")
           manifest=$(jq -c .manifest <<< "$result")
           printf 'version=%s\nmanifest=%s\n' "$version" "$manifest" >> "$GITHUB_OUTPUT"
+      - name: Bind the candidate distribution pair
+        if: needs.route.outputs.tag_ref == 'refs/tags/v0.29.0'
+        id: receipt
+        shell: bash
+        env:
+          CANDIDATE_DIGEST: ${{ needs.route.outputs.candidate_digest }}
+          TARGET_OID: ${{ needs.route.outputs.target_oid }}
+          MANIFEST: ${{ steps.identity.outputs.manifest }}
+        run: |
+          python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, json, os
+          pair = json.loads(os.environ["MANIFEST"])
+          digest = hashlib.sha256(json.dumps(pair, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+          if os.environ["CANDIDATE_DIGEST"] not in ("initial", digest):
+              raise SystemExit("Candidate distributions differ from the original build")
+          print(f"candidate_receipt={os.environ['TARGET_OID']} {digest}")
+          PY
       - name: Upload verified distributions
         id: distributions
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1051,7 +1090,10 @@ jobs:
 
   provenance:
     name: Attest build provenance
-    needs: build
+    needs: [route, build]
+    if: >-
+      needs.route.outputs.operation == 'normal' &&
+      (needs.route.outputs.tag_ref != 'refs/tags/v0.29.0' || github.run_attempt == 1)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1073,7 +1115,7 @@ jobs:
         run: |
           python3 -I -c "$PYPI_VERIFIER_SOURCE" preflight --tag "$TAG_NAME" --directory dist \
             --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST"
-      - name: Attest build provenance
+      - name: Attest build provenance ${{ needs.build.outputs.candidate_receipt }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/*"
@@ -1083,7 +1125,9 @@ jobs:
     needs: [route, build, provenance, history-verify]
     if: >-
       !cancelled() && needs.route.result == 'success' &&
-      ((needs.route.outputs.operation == 'normal' && needs.build.result == 'success' &&
+      ((needs.route.outputs.operation == 'normal' &&
+      (needs.route.outputs.tag_ref != 'refs/tags/v0.29.0' || github.run_attempt == 1) &&
+      needs.build.result == 'success' &&
       needs.provenance.result == 'success' && needs.history-verify.result == 'skipped') ||
       (needs.route.outputs.operation == 'publish-history' && github.run_attempt == 1 &&
       needs.build.result == 'skipped' && needs.provenance.result == 'skipped' &&
@@ -1166,7 +1210,9 @@ jobs:
     needs: [route, build, provenance, history-verify, publish, history-catalog]
     if: >-
       !cancelled() && needs.route.result == 'success' &&
-      ((needs.route.outputs.operation == 'normal' && needs.build.result == 'success' &&
+      ((needs.route.outputs.operation == 'normal' &&
+      (needs.route.outputs.tag_ref != 'refs/tags/v0.29.0' || github.run_attempt == 1) &&
+      needs.build.result == 'success' &&
       needs.provenance.result == 'success' && needs.history-verify.result == 'skipped' &&
       needs.publish.result == 'success' && needs.history-catalog.result == 'skipped') ||
       (needs.route.outputs.operation == 'publish-history' && github.run_attempt == 1 &&
@@ -1207,7 +1253,10 @@ jobs:
           has_missing=$(jq -r .has_missing <<< "$result")
           printf 'has_missing=%s\n' "$has_missing" >> "$GITHUB_OUTPUT"
       - name: Upload missing distributions through Trusted Publishing
-        if: steps.stage.outputs.has_missing == 'true'
+        if: >-
+          steps.stage.outputs.has_missing == 'true' &&
+          (github.run_attempt == 1 || (needs.route.outputs.operation == 'normal' &&
+          needs.route.outputs.tag_ref != 'refs/tags/v0.29.0'))
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: pypi-upload/
