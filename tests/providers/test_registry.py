@@ -213,6 +213,24 @@ def test_catalog_keeps_both_valyu_search_registrations() -> None:
     assert web.policy is not academic.policy
 
 
+def test_explicit_valyu_rows_select_both_search_bindings() -> None:
+    from agent_search_gateway.config.declarations import ProviderDeclaration, parse_instance_tables
+
+    catalog = builtin_definitions()
+    rows = [
+        {"name": "papers", "interface": "academic", "endpoint": "search"},
+        {"name": "links", "interface": "web", "endpoint": "search"},
+    ]
+    (provider,) = parse_instance_tables({"providers": {"valyu": {"instances": rows}}}, catalog)
+    assert isinstance(provider, ProviderDeclaration)
+    papers, links = provider.instances
+    bindings = catalog["valyu"].endpoints["search"].bindings
+    assert papers.binding is bindings["academic"]
+    assert papers.policy is bindings["academic"].policy
+    assert links.binding is bindings["web"]
+    assert links.policy is bindings["web"].policy
+
+
 def test_builtin_agent_exposes_all_public_interfaces_only() -> None:
     entries = [{"interface": interface} for interface in ("web", "academic", "fetch")]
     [agent] = parse_declarations(

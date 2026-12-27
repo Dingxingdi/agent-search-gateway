@@ -121,17 +121,24 @@ def check_native_table(
 
 
 def check_native_row(
-    row: Mapping[str, object], path: str, label: str, definition: ProviderDefinition
+    row: Mapping[str, object],
+    path: str,
+    label: str,
+    definition: ProviderDefinition,
+    *,
+    explicit_endpoint: bool = False,
 ) -> None:
     for key in row:
-        if key in _ROW_FIELDS:
+        if key in _ROW_FIELDS or (explicit_endpoint and key == "endpoint"):
             continue
         _check_credential_field(key, path, label)
         if key in _CONNECTION_FIELDS or key in definition.allowed_config_keys:
             raise _config_error(f"{path}.{key} belongs in {label}.")
-        if key == "model":
-            raise _config_error(f"{path}.model is not supported for Native instances")
+        if key == "model" or (explicit_endpoint and key == "protocol"):
+            raise _config_error(f"{path}.{key} is not supported for Native instances")
         field_path = f"{path}.{key}" if key in _NATIVE_DIAGNOSTIC_FIELDS else path
+        if explicit_endpoint:
+            raise _config_error(f"{field_path} contains an unsupported Native instance field")
         raise _config_error(f"{field_path} only accepts name, interface, enabled and extra_body")
 
     body = row.get("extra_body")
@@ -142,6 +149,11 @@ def check_native_row(
     if definition.name in {"zhihu", "baiduqianfan", "alphaxiv"}:
         for branch in definition.endpoints:
             if branch in body:
+                if explicit_endpoint:
+                    raise _config_error(
+                        f"{path}.extra_body.{branch} was removed. "
+                        f'Use [[{label}.instances]] with endpoint = "{branch}" instead.'
+                    )
                 raise _config_error(
                     f"{path}.extra_body.{branch} was removed. Use [[{label}.{branch}]] instead."
                 )

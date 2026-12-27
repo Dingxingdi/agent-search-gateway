@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from agent_search_gateway.config.declarations import parse_instance_tables
+from agent_search_gateway.config.declarations import ProviderDeclaration, parse_instance_tables
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
@@ -176,6 +176,107 @@ def test_misplaced_instance_fields_report_known_paths_without_values(field: str)
     assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert f"providers.antigravity.{field}" in caught.value.message
     assert "PRIVATE" not in caught.value.message
+
+
+def test_linkup_instances_keep_interleaved_declaration_order() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.instances]]
+        name = "standard"
+        interface = "web"
+        endpoint = "search"
+        extra_body = { depth = "standard", includeDomains = ["example.org"] }
+
+        [[providers.linkup.instances]]
+        name = "page"
+        interface = "fetch"
+        endpoint = "fetch"
+
+        [[providers.linkup.instances]]
+        name = "deep"
+        interface = "web"
+        endpoint = "search"
+        extra_body = { depth = "deep" }
+    """)
+    catalog = builtin_definitions()
+    (provider,) = parse_instance_tables(data, catalog)
+    assert isinstance(provider, ProviderDeclaration)
+    assert [(i.key.instance, i.endpoint, i.interface, i.order) for i in provider.instances] == [
+        ("standard", "search", "web", 0),
+        ("page", "fetch", "fetch", 1),
+        ("deep", "search", "web", 2),
+    ]
+    standard, page, deep = provider.instances
+    endpoints = catalog["linkup"].endpoints
+    assert standard.binding is deep.binding is endpoints["search"].bindings["web"]
+    assert page.binding is endpoints["fetch"].bindings["fetch"]
+    assert standard.policy is deep.policy is endpoints["search"].bindings["web"].policy
+    assert page.policy is endpoints["fetch"].bindings["fetch"].policy
+    data["providers"]["linkup"]["instances"][0]["extra_body"]["includeDomains"].clear()
+    deep.defaults.clear()
+    assert standard.defaults == {"depth": "standard", "includeDomains": ["example.org"]}
+    assert page.defaults == {}
+    assert deep.defaults == {"depth": "deep"}
+
+
+@pytest.mark.parametrize(
+    ("fields", "field"),
+    [
+        pytest.param({}, "endpoint", id="missing"),
+        pytest.param({"endpoint": " "}, "endpoint", id="blank"),
+        pytest.param({"endpoint": 1}, "endpoint", id="number"),
+        pytest.param({"endpoint": "PRIVATE"}, "endpoint", id="unknown"),
+        pytest.param({"endpoint": "fetch"}, "interface", id="wrong-interface"),
+        pytest.param({"endpoint": "search", "model": "PRIVATE"}, "model", id="model"),
+        pytest.param({"endpoint": "search", "protocol": "PRIVATE"}, "protocol", id="protocol"),
+        pytest.param(
+            {"endpoint": "search", "extra_body": {"q": "PRIVATE"}},
+            "extra_body",
+            id="protected",
+        ),
+        pytest.param(
+            {"endpoint": "search", "extra_body": {"depth": "PRIVATE"}},
+            "extra_body",
+            id="invalid-depth",
+        ),
+    ],
+)
+def test_disabled_native_row_validates_explicit_fields(
+    fields: dict[str, object], field: str
+) -> None:
+    row = {"name": "test", "interface": "web", "enabled": False, **fields}
+    data = {"providers": {"linkup": {"instances": [row]}}}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.linkup.instances[0].{field}" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_linkup_fetch_does_not_require_search_depth() -> None:
+    row = {"name": "page", "interface": "fetch", "endpoint": "fetch"}
+    data = {"providers": {"linkup": {"instances": [row]}}}
+    (provider,) = parse_instance_tables(data, builtin_definitions())
+    assert isinstance(provider, ProviderDeclaration)
+    (page,) = provider.instances
+    assert page.enabled and page.defaults == {}
+    assert page.policy is not None and page.policy.missing_default({}) is None
+
+
+def test_explicit_native_row_respects_injected_binding_without_policy() -> None:
+    tavily = builtin_definitions()["tavily"]
+    search = tavily.endpoints["search"]
+    binding = replace(search.bindings["web"], policy=None)
+    endpoint = replace(search, bindings={"web": binding})
+    catalog = {"tavily": replace(tavily, endpoints={"search": endpoint})}
+    row: dict[str, object] = {"name": "links", "interface": "web", "endpoint": "search"}
+    data = {"providers": {"tavily": {"instances": [row]}}}
+    (provider,) = parse_instance_tables(data, catalog)
+    assert isinstance(provider, ProviderDeclaration)
+    assert provider.instances[0].binding is binding
+    row["extra_body"] = {}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, catalog)
+    assert "providers.tavily.instances[0].extra_body" in caught.value.message
 
 
 @pytest.mark.parametrize("second", [{}, {"interface": "academic"}, {"name": "search"}])

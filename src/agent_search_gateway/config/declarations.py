@@ -10,6 +10,7 @@ from ..contracts.execution import AgentInvocation, LLMInvocation
 from ..contracts.instances import (
     PUBLIC_INTERFACES,
     EndpointBinding,
+    EndpointDefinition,
     InstanceKey,
     NativeInterface,
     ProviderDefinition,
@@ -250,9 +251,9 @@ class _ProviderTable:
 
 def parse_instance_tables(
     data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
-) -> tuple[_ProviderTable, ...]:
+) -> tuple[ProviderDeclaration | _ProviderTable, ...]:
     """Index explicit instance names before binding provider-specific fields."""
-    providers = []
+    providers: list[ProviderDeclaration | _ProviderTable] = []
     for name, table, kind in _provider_tables(data, catalog):
         sources: dict[InstanceKey, str] = {}
         rows = []
@@ -261,8 +262,51 @@ def parse_instance_tables(
             interface = _required_string(row, "interface", path)
             enabled = _enabled(row, path, default=True)
             rows.append(_InstanceRow(key, interface, index, path, enabled, row))
-        providers.append(_ProviderTable(name, kind, tuple(rows)))
+        if kind == "native":
+            instances = tuple(_native_instance(entry, catalog[name]) for entry in rows)
+            providers.append(ProviderDeclaration(name, instances))
+        else:
+            providers.append(_ProviderTable(name, kind, tuple(rows)))
     return tuple(providers)
+
+
+def _native_instance(row: _InstanceRow, definition: ProviderDefinition) -> ResolvedInstance:
+    path = row.path
+    check_native_row(
+        row.fields, path, f"providers.{row.key.provider}", definition, explicit_endpoint=True
+    )
+    endpoint = _required_string(row.fields, "endpoint", path)
+    operation = definition.endpoints.get(endpoint)
+    if operation is None:
+        raise _config_error(f"{path}.endpoint must be one of {', '.join(definition.endpoints)}")
+    return _bind_native(row, endpoint, operation)
+
+
+def _bind_native(
+    row: _InstanceRow, endpoint: str, operation: EndpointDefinition
+) -> ResolvedInstance:
+    path = row.path
+    if row.interface not in operation.bindings:
+        raise _config_error(f"{path}.interface must be one of {', '.join(operation.bindings)}")
+    interface = cast(NativeInterface, row.interface)
+    binding = operation.bindings[interface]
+    policy = binding.policy
+    defaults: NativeOptions = {}
+    if "extra_body" in row.fields:
+        if policy is None:
+            raise _config_error(f"{path}.extra_body is not supported")
+        defaults = _native_defaults(row.fields["extra_body"], policy, f"{path}.extra_body")
+    return ResolvedInstance(
+        key=row.key,
+        endpoint=endpoint,
+        interface=interface,
+        order=row.order,
+        enabled=row.enabled,
+        path=path,
+        binding=binding,
+        policy=policy,
+        _defaults=defaults,
+    )
 
 
 def _native_declaration(
@@ -285,31 +329,12 @@ def _native_declaration(
             key = _instance_key(provider, row.get("name", endpoint), path, sources)
             enabled = _enabled(row, path)
             requested = row.get("interface", operation.default_interface)
-            if not isinstance(requested, str) or requested not in operation.bindings:
+            if not isinstance(requested, str):
                 raise _config_error(
                     f"{path}.interface must be one of {', '.join(operation.bindings)}"
                 )
-            interface = cast(NativeInterface, requested)
-            binding = operation.bindings[interface]
-            policy = binding.policy
-            defaults: NativeOptions = {}
-            if "extra_body" in row:
-                if policy is None:
-                    raise _config_error(f"{path}.extra_body is not supported")
-                defaults = _native_defaults(row["extra_body"], policy, f"{path}.extra_body")
-            instances.append(
-                ResolvedInstance(
-                    key=key,
-                    endpoint=endpoint,
-                    interface=interface,
-                    order=len(instances),
-                    enabled=enabled,
-                    path=path,
-                    binding=binding,
-                    policy=policy,
-                    _defaults=defaults,
-                )
-            )
+            entry = _InstanceRow(key, requested, len(instances), path, enabled, row)
+            instances.append(_bind_native(entry, endpoint, operation))
     return ProviderDeclaration(provider, tuple(instances))
 
 
