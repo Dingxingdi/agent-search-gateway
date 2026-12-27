@@ -80,11 +80,16 @@ async def test_two_extract_instances_keep_separate_options_and_wait_budgets(
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["tavily"] = {
         "credentials": [{"api_url": "https://extract.test", "api_key_env": "KEY"}],
-        "extract": [{"name": name, "enabled": True} for name in ("basic", "advanced")],
+        "instances": [
+            {"endpoint": "extract", "interface": "fetch", "name": name, "enabled": True}
+            for name in ("basic", "advanced")
+        ],
     }
     data["providers"]["jina"] = {
         "credentials": [{"api_url": "https://reader.test"}],
-        "reader": [{"name": "reader", "enabled": True}],
+        "instances": [
+            {"interface": "fetch", "endpoint": "reader", "name": "reader", "enabled": True}
+        ],
     }
     data["fetch"] = {"order": [{"provider": "tavily", "instance": "basic"}, {"provider": "jina"}]}
     url = normalize_url("https://example.org/article")
@@ -155,11 +160,16 @@ async def test_cooling_first_instance_does_not_delay_a_ready_reader() -> None:
         "credentials": [
             {"api_url": "https://extract.test", "api_key_env": "KEY", "min_interval_seconds": 60}
         ],
-        "extract": [{"name": "basic", "enabled": True}, {"name": "advanced", "enabled": True}],
+        "instances": [
+            {"interface": "fetch", "endpoint": "extract", "name": "basic", "enabled": True},
+            {"interface": "fetch", "endpoint": "extract", "name": "advanced", "enabled": True},
+        ],
     }
     data["providers"]["jina"] = {
         "credentials": [{"api_url": "https://reader.test"}],
-        "reader": [{"enabled": True}],
+        "instances": [
+            {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+        ],
     }
     url = normalize_url("https://example.org/article")
     sent: list[str] = []
@@ -186,7 +196,14 @@ async def test_paper_only_fetch_filters_before_reservation_and_requests_full_tex
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["alphaxiv"] = {
         "credentials": [{"api_url": "https://paper.test", "api_key_env": "KEY"}],
-        "get_paper_content": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "get_paper_content",
+                "interface": "fetch",
+                "endpoint": "get_paper_content",
+                "enabled": True,
+            }
+        ],
     }
     recorder = AlphaXivRecorder()
 
@@ -215,7 +232,14 @@ async def test_llm_fetch_and_judge_share_a_single_slot() -> None:
     local = data["providers"]["local"]
     local["credentials"][0]["max_concurrency"] = 1
     local["instances"].append(
-        {"name": "read", "interface": "fetch", "model": "reader", "enabled": True}
+        {
+            "protocol": "openai",
+            "endpoint": "responses",
+            "name": "read",
+            "interface": "fetch",
+            "model": "reader",
+            "enabled": True,
+        }
     )
     url = normalize_url("https://example.org/article")
     sent: list[str] = []

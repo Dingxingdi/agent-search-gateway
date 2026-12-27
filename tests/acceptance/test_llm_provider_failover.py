@@ -99,13 +99,15 @@ def _alias(
     search: tuple[dict[str, object], ...] = (),
     **limits: int,
 ) -> dict[str, object]:
-    instances = list(search)
+    pair = {"protocol": _ENDPOINTS[endpoint][0], "endpoint": endpoint}
+    instances = [{**pair, **item} for item in search]
     for model in processing:
         body = dict((defaults or {}).get(model, {}))
         if endpoint == "messages":
             body.setdefault("max_tokens", 64)
         instances.append(
             {
+                **pair,
                 "name": f"process-{model}",
                 "model": model,
                 "enabled": True,
@@ -116,8 +118,6 @@ def _alias(
     return {
         "instances": instances,
         "type": "llm",
-        "protocol": _ENDPOINTS[endpoint][0],
-        "api_endpoint": endpoint,
         "credentials": [
             {
                 "api_url": f"https://{name}.test",
@@ -422,13 +422,24 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
                 processing=_STAGES,
                 defaults={"judge": {"tools": tools}},
                 search=tuple(
-                    {"name": name, "enabled": True, "model": name, "extra_body": default_options}
+                    {
+                        "interface": "web",
+                        "name": name,
+                        "enabled": True,
+                        "model": name,
+                        "extra_body": default_options,
+                    }
                     for name in ("plain", "lookup")
                 ),
             ),
-            "chat": _alias("chat", search=({"enabled": True, "model": "lookup"},)),
+            "chat": _alias(
+                "chat",
+                search=({"name": "web", "interface": "web", "enabled": True, "model": "lookup"},),
+            ),
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": [{"api_url": "https://oa.test", "contact_email_env": "OA_EMAIL"}],
             },
         },
@@ -487,7 +498,14 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
         httpx.MockTransport(respond),
         academic={
             "crossref": {
-                "works": [{"name": "academic", "enabled": True}],
+                "instances": [
+                    {
+                        "interface": "academic",
+                        "endpoint": "works",
+                        "name": "academic",
+                        "enabled": True,
+                    }
+                ],
                 "credentials": [{"api_url": "https://crossref.test"}],
             }
         },
@@ -554,7 +572,12 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
 ) -> None:
     # A fixed native option cannot fit even after truncating the user prompt.
     oversized = "private-preflight-value" * 400
-    search_default: dict[str, object] = {"enabled": True, "model": native_model}
+    search_default: dict[str, object] = {
+        "name": "web",
+        "interface": "web",
+        "enabled": True,
+        "model": native_model,
+    }
     if native_model == "oversized":
         search_default["extra_body"] = {"generation_config": {"padding": oversized}}
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
@@ -563,7 +586,10 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
             "primary": _alias(
                 "primary", endpoint="interactions", processing=_STAGES, search=(search_default,)
             ),
-            "chat": _alias("chat", search=({"enabled": True, "model": "valid"},)),
+            "chat": _alias(
+                "chat",
+                search=({"name": "web", "interface": "web", "enabled": True, "model": "valid"},),
+            ),
         },
         "fetch_llm": _stage_pools(),
         "retry": _RETRY,
@@ -677,7 +703,7 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
                 endpoint=endpoint,
                 max_concurrency=1,
                 processing=("strict",),
-                search=({"enabled": True, "model": "lookup"},),
+                search=({"name": "web", "interface": "web", "enabled": True, "model": "lookup"},),
             ),
             "backup": _alias("backup", processing=("safety", "general")),
         },
@@ -792,9 +818,7 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         paths,
         httpx.MockTransport(respond),
         web=("firecrawl", "jina"),
-        web_options={
-            "jina": {"web": {"enabled": False}, "credentials": [{"api_url": "https://jina.test"}]}
-        },
+        web_options={"jina": {"credentials": [{"api_url": "https://jina.test"}]}},
         fetch_order=["firecrawl", "jina"],
         overrides=overrides,
         environ=_ENV,
@@ -1095,18 +1119,21 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
                 processing=("lookup",),
                 search=(
                     {
+                        "interface": "web",
                         "name": "lookup",
                         "enabled": True,
                         "model": "lookup",
                         "extra_body": {"metadata": {"variant": "one"}},
                     },
-                    {"name": "other", "enabled": True, "model": "other"},
+                    {"interface": "web", "name": "other", "enabled": True, "model": "other"},
                 ),
             ),
             "backup": _alias(
                 "backup",
                 processing=("lookup",),
-                search=({"name": "lookup", "enabled": True, "model": "lookup"},),
+                search=(
+                    {"interface": "web", "name": "lookup", "enabled": True, "model": "lookup"},
+                ),
             ),
             "fetchonly": _alias("fetchonly", processing=("third", "safety")),
         },
@@ -1480,7 +1507,10 @@ async def test_legacy_disk_config_is_rejected_by_doctor_and_daemon_before_bindin
     for diagnostic in (stdout, failure.value.message):
         assert removed + " was removed" in diagnostic
         if table == "global_default_llm":
-            assert "explicit LLM instances and fetch_llm pools" in diagnostic
+            assert (
+                '[[providers.<name>.instances]] with interface = "processing" and fetch_llm pools'
+                in diagnostic
+            )
         else:
             assert "processing instance" in diagnostic and "provider and instance" in diagnostic
         assert (
@@ -1501,6 +1531,7 @@ async def test_migrated_disk_config_runs_every_fetch_stage(
         assert marker
         document = aliases + "\n".join(
             f'[[providers.primary.instances]]\nname = "{stage}"\ninterface = "processing"\n'
+            'protocol = "openai"\nendpoint = "chat_completions"\n'
             f'enabled = true\nmodel = "{stage}"\n'
             f'[[fetch_llm.{stage}.providers]]\nprovider = "primary"\ninstance = "{stage}"\n'
             for stage in _STAGES
@@ -1512,19 +1543,29 @@ api_key_env = "MEMBER_2"
 
 [providers.searchonly]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.searchonly.credentials]]
 api_url = "https://searchonly.test"
 api_key_env = "MEMBER_1"
 
 [[providers.searchonly.instances]]
+name = "web"
+interface = "web"
+protocol = "openai"
+endpoint = "chat_completions"
 enabled = true
 model = "lookup"
 
 [providers.firecrawl]
-search = [{name = "web", enabled = true}]
-scrape = [{name = "fetch", enabled = true}]
+[[providers.firecrawl.instances]]
+name = "web"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.firecrawl.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "scrape"
+enabled = true
 [[providers.firecrawl.credentials]]
 api_url = "https://firecrawl.test"
 api_key_env = "MEMBER_1"
@@ -1632,8 +1673,6 @@ max_attempts = 1
 
 [providers.primary]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.primary.credentials]]
 api_url = "https://primary.test"
 api_key_env = "MEMBER_1"
@@ -1641,6 +1680,7 @@ max_concurrency = 1
 """
 _STAGE_MODELS = "".join(
     f'\n[[providers.primary.instances]]\nname = "{stage}"\ninterface = "processing"\n'
+    'protocol = "openai"\nendpoint = "chat_completions"\n'
     f'enabled = true\nmodel = "{stage}"\n'
     + ('extra_body = { tag = "judge" }\n' if stage == "judge" else "")
     + f'[[fetch_llm.{stage}.providers]]\nprovider = "primary"\ninstance = "{stage}"\n'
@@ -1648,6 +1688,9 @@ _STAGE_MODELS = "".join(
 )
 _BODY_MODEL = """
 [[providers.primary.instances]]
+name = "fetch"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "fetch"
 enabled = true
 model = "fetch"
@@ -1729,6 +1772,8 @@ async def test_generated_body_stage_failover_keeps_body_and_respects_refusal(
         + _STAGE_MODELS
         + f"""
 [[providers.primary.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 enabled = true
 interface = "processing"
 name = "alternate"
@@ -1804,7 +1849,7 @@ async def test_agent_generated_body_runs_one_process_then_three_http_stages(tmp_
 [providers.antigravity]
 command = {json.dumps(str(command))}
 max_concurrency = 1
-instances = [{{ interface = "fetch", enabled = true }}]
+instances = [{{ name = "fetch", interface = "fetch", enabled = true }}]
 """
         )
         async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(5):

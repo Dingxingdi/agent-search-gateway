@@ -214,14 +214,14 @@ def test_catalog_keeps_both_valyu_search_registrations() -> None:
 
 
 def test_explicit_valyu_rows_select_both_search_bindings() -> None:
-    from agent_search_gateway.config.declarations import ProviderDeclaration, parse_instance_tables
+    from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
 
     catalog = builtin_definitions()
     rows = [
         {"name": "papers", "interface": "academic", "endpoint": "search"},
         {"name": "links", "interface": "web", "endpoint": "search"},
     ]
-    (provider,) = parse_instance_tables({"providers": {"valyu": {"instances": rows}}}, catalog)
+    (provider,) = parse_declarations({"providers": {"valyu": {"instances": rows}}}, catalog)
     assert isinstance(provider, ProviderDeclaration)
     papers, links = provider.instances
     bindings = catalog["valyu"].endpoints["search"].bindings
@@ -232,7 +232,9 @@ def test_explicit_valyu_rows_select_both_search_bindings() -> None:
 
 
 def test_builtin_agent_exposes_all_public_interfaces_only() -> None:
-    entries = [{"interface": interface} for interface in ("web", "academic", "fetch")]
+    entries = [
+        {"name": interface, "interface": interface} for interface in ("web", "academic", "fetch")
+    ]
     [agent] = parse_declarations(
         {"providers": {"antigravity": {"instances": entries}}}, builtin_definitions()
     )
@@ -243,7 +245,11 @@ def test_builtin_agent_exposes_all_public_interfaces_only() -> None:
     ]
     with pytest.raises(ConfigFailure, match="interface"):
         parse_declarations(
-            {"providers": {"antigravity": {"instances": [{"interface": "processing"}]}}},
+            {
+                "providers": {
+                    "antigravity": {"instances": [{"name": "test", "interface": "processing"}]}
+                }
+            },
             builtin_definitions(),
         )
 
@@ -270,9 +276,15 @@ def test_catalog_validates_custom_llm_declarations(
 ) -> None:
     table = {
         "type": provider_type,
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
-        "instances": [{"interface": "web"}],
+        "instances": [
+            {
+                "name": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": False,
+                "interface": "web",
+            }
+        ],
     }
     raw = {"providers": {name: table}}
     if error is None:

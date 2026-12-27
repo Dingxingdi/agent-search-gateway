@@ -27,39 +27,74 @@ def _instance_providers() -> dict[str, dict[str, object]]:
     return {
         "tavily": {
             "credentials": credentials,
-            "search": [
-                {"name": "fast", "enabled": True, "extra_body": {"search_depth": "basic"}},
-                {"name": "deep", "enabled": True, "extra_body": {"search_depth": "advanced"}},
-                {"name": "disabled", "enabled": False},
-            ],
-            "extract": [
-                {"name": "basic", "enabled": True},
-                {"name": "advanced", "enabled": True},
+            "instances": [
+                {
+                    "interface": "web",
+                    "endpoint": "search",
+                    "name": "fast",
+                    "enabled": True,
+                    "extra_body": {"search_depth": "basic"},
+                },
+                {
+                    "interface": "web",
+                    "endpoint": "search",
+                    "name": "deep",
+                    "enabled": True,
+                    "extra_body": {"search_depth": "advanced"},
+                },
+                {"interface": "web", "endpoint": "search", "name": "disabled", "enabled": False},
+                {"interface": "fetch", "endpoint": "extract", "name": "basic", "enabled": True},
+                {"interface": "fetch", "endpoint": "extract", "name": "advanced", "enabled": True},
             ],
         },
-        "brave": {"web_search": [{"enabled": False}]},
+        "brave": {
+            "instances": [
+                {
+                    "name": "web_search",
+                    "interface": "web",
+                    "endpoint": "web_search",
+                    "enabled": False,
+                }
+            ]
+        },
         "valyu": {
             "credentials": credentials,
-            "search": [
-                {"name": "papers", "interface": "academic", "enabled": True},
-                {"name": "general", "enabled": True},
+            "instances": [
+                {"endpoint": "search", "name": "papers", "interface": "academic", "enabled": True},
+                {"interface": "web", "endpoint": "search", "name": "general", "enabled": True},
             ],
         },
         "jina": {
             "credentials": [{"api_url": "https://reader.test"}],
-            "reader": [{"enabled": True}],
+            "instances": [
+                {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+            ],
         },
         "openai_main": {
             "type": "llm",
-            "protocol": "openai",
-            "api_endpoint": "chat_completions",
             "credentials": credentials,
             "instances": [
-                {"name": "papers", "interface": "academic", "model": "same", "enabled": True},
-                {"name": "processor", "interface": "processing", "model": "same", "enabled": True},
+                {
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "name": "papers",
+                    "interface": "academic",
+                    "model": "same",
+                    "enabled": True,
+                },
+                {
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "name": "processor",
+                    "interface": "processing",
+                    "model": "same",
+                    "enabled": True,
+                },
             ],
         },
-        "antigravity": {"instances": [{"name": "general", "model": "same", "enabled": True}]},
+        "antigravity": {
+            "instances": [{"interface": "web", "name": "general", "model": "same", "enabled": True}]
+        },
     }
 
 
@@ -142,18 +177,28 @@ async def test_instance_selection_expands_each_entry_without_deduplication() -> 
 async def test_instance_selection_preserves_endpoint_row_and_same_model_order() -> None:
     providers = _instance_providers()
     same_model = [
-        {"name": "z", "model": "same", "enabled": True},
-        {"name": "a", "model": "same", "enabled": True},
+        {"interface": "web", "name": "z", "model": "same", "enabled": True},
+        {"interface": "web", "name": "a", "model": "same", "enabled": True},
     ]
     providers["antigravity"]["instances"] = same_model
     providers["openai_main"]["instances"] = [
-        *same_model,
-        {"name": "processor", "interface": "processing", "model": "same", "enabled": True},
+        *({"protocol": "openai", "endpoint": "chat_completions", **row} for row in same_model),
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": "processor",
+            "interface": "processing",
+            "model": "same",
+            "enabled": True,
+        },
     ]
     providers["zhihu"] = {
         "credentials": providers["tavily"]["credentials"],
-        "global_search": [{"name": "z", "enabled": True}, {"name": "a", "enabled": True}],
-        "zhihu_search": [{"name": "first", "enabled": True}],
+        "instances": [
+            {"interface": "web", "endpoint": "global_search", "name": "z", "enabled": True},
+            {"interface": "web", "endpoint": "global_search", "name": "a", "enabled": True},
+            {"interface": "web", "endpoint": "zhihu_search", "name": "first", "enabled": True},
+        ],
     }
     request = parse_search_request(
         {
@@ -340,7 +385,16 @@ async def test_selected_runtime_invocation_keeps_payload_quota_and_assembly(tmp_
     aliases = raw["providers"]
     assert isinstance(aliases, dict)
     aliases["secondary"]["instances"][0]["extra_body"] = {"temperature": 0.3}
-    aliases["secondary"]["instances"].append({"name": "alternate", "enabled": True, "model": "new"})
+    aliases["secondary"]["instances"].append(
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "interface": "web",
+            "name": "alternate",
+            "enabled": True,
+            "model": "new",
+        }
+    )
     resolved = resolve_config(raw, registry, runtime_environment())
     runtime = await Runtime.build(
         resolved,

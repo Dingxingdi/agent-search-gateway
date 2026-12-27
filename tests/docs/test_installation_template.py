@@ -203,12 +203,21 @@ def test_rejects_wrong_package_before_template_download(
 @pytest.mark.parametrize(
     ("source", "replacement"),
     [
-        (b"[[providers.tavily.search]]", b"[[other.search]]"),
-        (
-            b"[[providers.tavily.search]]\nenabled = true",
-            b"[[providers.tavily.search]]\nenabled = false",
-        ),
-        (b"[[providers.tavily.search]]", b'[[providers.tavily.search]]\ninterface = "fetch"'),
+        (b"[[providers.tavily.instances]]", b"[[other.instances]]"),
+        (b"[[providers.tavily.instances]]", b"[[providers.tavily.search]]"),
+        (b'name = "search"', b'name = "different"'),
+        (b'endpoint = "search"\nenabled = true', b'endpoint = "search"\nenabled = false'),
+        (b'interface = "web"\nendpoint = "search"', b'interface = "fetch"\nendpoint = "search"'),
+        (b'endpoint = "search"', b'endpoint = "extract"'),
+        (b'endpoint = "search"', b'api_endpoint = "search"'),
+        (b'name = "search"', b""),
+        (b'interface = "web"', b""),
+        (b"enabled = true", b"enabled = 1"),
+        (b"[providers.openai_main]", b'[providers.openai_main]\nprotocol = "openai"'),
+        (b"[providers.openai_main]", b'[providers.openai_main]\napi_endpoint = "chat_completions"'),
+        (b'protocol = "openai"', b""),
+        (b'endpoint = "chat_completions"', b'endpoint = "messages"'),
+        (b'endpoint = "chat_completions"', b'api_endpoint = "chat_completions"'),
         (b"[[providers.tavily.credentials]]", b"[[other.credentials]]"),
         (b"[[providers.openai_main.credentials]]", b"[[other.credentials]]"),
         (b'interface = "web"\nenabled = true\nmodel', b'interface = "web"\nenabled = false\nmodel'),
@@ -217,8 +226,9 @@ def test_rejects_wrong_package_before_template_download(
             b'interface = "processing"\nenabled = true\nmodel = "gpt-4o-mini"',
             b'interface = "processing"\nenabled = true',
         ),
-        (b'interface = "processing"', b'interface = "processing"\nname = "different"'),
-        (b'interface = "processing"', b'interface = "processing"\nname = "web"'),
+        (b'name = "processing"', b'name = "different"'),
+        (b'name = "processing"', b'name = "web"'),
+        (b'name = "processing"', b""),
         (b'instance = "processing"', b'instance = "web"'),
         (b'instance = "processing"', b'instance = "missing"'),
         (b'instance = "processing"', b'model = "gpt-4o-mini"'),
@@ -250,9 +260,9 @@ def test_installer_validates_instance_template(
 
 
 def test_installer_resolves_explicit_processing_name(destination: Path, download: Mock) -> None:
-    candidate = _TEMPLATE.replace(
-        b'interface = "processing"', b'interface = "processing"\nname = "clean"', 1
-    ).replace(b'instance = "processing"', b'instance = "clean"', 1)
+    candidate = _TEMPLATE.replace(b'name = "processing"', b'name = "clean"', 1).replace(
+        b'instance = "processing"', b'instance = "clean"', 1
+    )
     assert b'name = "clean"' in candidate and b'instance = "clean"' in candidate
     download.side_effect = [_project(), _Response(candidate)]
     _run()

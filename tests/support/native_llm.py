@@ -55,10 +55,16 @@ async def native_web_call(
     """Resolve and plan one named web instance with a recording transport."""
     provider = {
         "type": "llm",
-        "protocol": protocol,
-        "api_endpoint": endpoint,
         "instances": [
-            {"name": "lookup", "enabled": True, "model": "m", "extra_body": dict(options)}
+            {
+                "interface": "web",
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "name": "lookup",
+                "enabled": True,
+                "model": "m",
+                "extra_body": dict(options),
+            }
         ],
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
     }

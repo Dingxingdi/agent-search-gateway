@@ -306,7 +306,8 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[[providers.open_websearch.search]]\nenabled = true\n"
+            "[[providers.open_websearch.instances]]\nname = 'search'\n"
+            "interface = 'web'\nendpoint = 'search'\nenabled = true\n"
             "[[providers.open_websearch.credentials]]\n"
         )
 
@@ -771,7 +772,8 @@ async def test_status_is_independent_of_open_websearch_health_failure(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a", encoding="utf-8") as target:
         target.write(
-            "[[providers.open_websearch.search]]\nenabled = true\n"
+            "[[providers.open_websearch.instances]]\nname = 'search'\n"
+            "interface = 'web'\nendpoint = 'search'\nenabled = true\n"
             "[[providers.open_websearch.credentials]]\n"
             'api_url = "http://127.0.0.1:3210?query=HEALTH_URL_SENTINEL#fragment"\n'
         )

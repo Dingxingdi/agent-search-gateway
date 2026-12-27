@@ -294,8 +294,15 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
     config = {
         "providers": {
             "tavily": {
-                "search": [{"enabled": True}],
-                "extract": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                    {
+                        "name": "extract",
+                        "interface": "fetch",
+                        "endpoint": "extract",
+                        "enabled": True,
+                    },
+                ],
                 "credentials": [
                     {
                         "api_key_env": "TAVILY_KEY",
@@ -305,17 +312,24 @@ async def test_debug_gateway_rate_fallback_preserves_admitted_fetch_result(
                 ],
             },
             "firecrawl": {
-                "scrape": [{"enabled": True}],
+                "instances": [
+                    {"name": "scrape", "interface": "fetch", "endpoint": "scrape", "enabled": True}
+                ],
                 "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://firecrawl.test"}],
             },
             "chat": {
                 "type": "llm",
                 "instances": [
-                    {"interface": "processing", "name": stage, "enabled": True, "model": stage}
+                    {
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
+                        "interface": "processing",
+                        "name": stage,
+                        "enabled": True,
+                        "model": stage,
+                    }
                     for stage in ("judge", "safety", "content_clean", "focus_summary")
                 ],
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "POSTPROCESSOR"}],
             },
         },

@@ -34,7 +34,8 @@ class MigrationCase:
         endpoint, field = self.replacement.split(".", 1)
         return (
             f"{self.provider}.{self.legacy} was removed. "
-            f"Move it to {self.provider}.{endpoint}[].{field}."
+            f"Move it to {self.provider}.instances[].{field} in "
+            f'[[{self.provider}.instances]] with endpoint = "{endpoint}".'
         )
 
     def toml(self, variant: str) -> bytes:
@@ -44,7 +45,21 @@ class MigrationCase:
             lines.append(f'{self.legacy} = "private-marker"')
         else:
             lines.append(f"{self.legacy} = {self.original}")
-            lines.extend([f"[[{self.provider}.{endpoint}]]", "enabled = true"])
+            interface = {
+                "query": "academic",
+                "search": "web",
+                "scrape": "fetch",
+                "extract": "fetch",
+            }[endpoint]
+            lines.extend(
+                [
+                    f"[[{self.provider}.instances]]",
+                    f'name = "{endpoint}"',
+                    f'interface = "{interface}"',
+                    f'endpoint = "{endpoint}"',
+                    "enabled = true",
+                ]
+            )
             if variant in ("equal", "conflict"):
                 new = self.original if variant == "equal" else self.conflict
                 lines.append(f"{field} = {new}")

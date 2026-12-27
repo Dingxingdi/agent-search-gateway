@@ -44,18 +44,15 @@ def provider_template(name: str) -> dict[str, Any]:
 
 
 def selected_template(key: InstanceKey) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Keep only the exact named row, with the same implicit names as the resolver."""
+    """Validate names and select the exact row from a fresh copy of the provider."""
     provider = provider_template(key.provider)
     catalog = builtin_definitions()
     (declaration,) = parse_declarations({"providers": {key.provider: provider}}, catalog)
-    groups = catalog[key.provider].endpoints if declaration.kind == "native" else ("instances",)
-    rows = [(group, row) for group in provider if group in groups for row in provider[group]]
-    for instance, (group, row) in zip(declaration.instances, rows, strict=True):
+    for instance in declaration.instances:
         if instance.key == key:
-            for field in groups:
-                provider.pop(field, None)
+            row = provider["instances"][instance.order]
             row["enabled"] = True
-            provider[group] = [row]
+            provider["instances"] = [row]
             return provider, row
     raise ConfigFailure(
         ErrorCode.CONFIG_ERROR, f"Missing {key.provider}/{key.instance} in template"

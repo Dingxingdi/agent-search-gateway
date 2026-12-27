@@ -92,21 +92,35 @@ async def test_selection_privacy_distinguishes_public_and_private_siblings() -> 
     data["providers"].update(
         tavily={
             "credentials": credentials,
-            "search": [
-                {"name": "fast", "enabled": True},
-                {"name": "deep", "enabled": True, "extra_body": {"x": "private-default"}},
+            "instances": [
+                {"interface": "web", "endpoint": "search", "name": "fast", "enabled": True},
+                {
+                    "interface": "web",
+                    "endpoint": "search",
+                    "name": "deep",
+                    "enabled": True,
+                    "extra_body": {"x": "private-default"},
+                },
             ],
         },
         valyu={
             "credentials": credentials,
-            "search": [
-                {"name": "web", "enabled": True},
-                {"name": "papers", "interface": "academic", "enabled": True},
+            "instances": [
+                {"interface": "web", "endpoint": "search", "name": "web", "enabled": True},
+                {"endpoint": "search", "name": "papers", "interface": "academic", "enabled": True},
             ],
         },
         unpaywall={
             "credentials": [{"contact_email_env": "CONTACT"}],
-            "doi": [{"enabled": True, "extra_body": {"x": "private-oa"}}],
+            "instances": [
+                {
+                    "name": "doi",
+                    "interface": "resolve",
+                    "endpoint": "doi",
+                    "enabled": True,
+                    "extra_body": {"x": "private-oa"},
+                }
+            ],
         },
     )
     data["providers"]["local"]["instances"][0]["extra_body"] = {"x": "private-processing"}
@@ -207,7 +221,15 @@ async def test_bound_search_repeated_calls_keep_identity_and_request_id(tmp_path
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["tavily"] = {
         "credentials": [{"api_key_env": "KEY", "api_url": "https://source.test"}],
-        "search": [{"name": "deep", "enabled": True, "extra_body": {"x": "private-default"}}],
+        "instances": [
+            {
+                "interface": "web",
+                "endpoint": "search",
+                "name": "deep",
+                "enabled": True,
+                "extra_body": {"x": "private-default"},
+            }
+        ],
     }
     data["retry"] = {"max_attempts": 1}
     config = resolve_config(
@@ -317,7 +339,15 @@ async def test_oa_private_default_follows_resolver_into_shared_lookup(
     data["retry"] = {"max_attempts": 1}
     data["providers"]["unpaywall"] = {
         "credentials": [{"contact_email_env": "CONTACT"}],
-        "doi": [{"enabled": True, "name": "lookup", "extra_body": {"x": "private-oa"}}],
+        "instances": [
+            {
+                "interface": "resolve",
+                "endpoint": "doi",
+                "enabled": True,
+                "name": "lookup",
+                "extra_body": {"x": "private-oa"},
+            }
+        ],
     }
     config = resolve_config(
         data,
@@ -367,9 +397,13 @@ max_attempts = 1
 
 [providers.first]
 type = "llm"
+[[providers.first.instances]]
+name = "web"
+interface = "web"
 protocol = "openai"
-api_endpoint = "chat_completions"
-instances = [{ enabled = true, model = "initial" }]
+endpoint = "chat_completions"
+enabled = true
+model = "initial"
 [[providers.first.credentials]]
 api_url = "https://first.test"
 api_key_env = "KEY_A"
@@ -377,18 +411,25 @@ rate_limits = [{ requests = 1, period_seconds = 10 }]
 
 [providers.second]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.second.instances]]
+name = "academic"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "academic"
 enabled = true
 model = "paper"
 extra_body = { tag = "private-default" }
 [[providers.second.instances]]
+name = "fetch"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "fetch"
 enabled = true
 model = "page"
 [[providers.second.instances]]
+name = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "processing"
 enabled = true
 model = "review"
@@ -545,18 +586,20 @@ async def test_private_stage_only_fault_is_safe_over_socket_without_fallback(
     config = """
     [providers.review]
     type = "llm"
-    protocol = "openai"
-    api_endpoint = "chat_completions"
     credentials = [
         { api_url = "https://a.test", api_key_env = "KEY_A" },
         { api_url = "https://b.test", api_key_env = "KEY_B" },
     ]
     [[providers.review.instances]]
+    protocol = "openai"
+    endpoint = "chat_completions"
     name = "backup"
     interface = "processing"
     enabled = true
     model = "backup"
     [[providers.review.instances]]
+    protocol = "openai"
+    endpoint = "chat_completions"
     name = "primary"
     interface = "processing"
     enabled = true
@@ -794,8 +837,15 @@ async def test_alphaxiv_partial_failure_preserves_only_safe_branch_diagnostics(
         + """
     [providers.alphaxiv]
     credentials = [{ api_url = "https://service.test", api_key_env = "KEY" }]
-    lookup_paper = [{ enabled = true }]
-    [[providers.alphaxiv.discover_papers]]
+[[providers.alphaxiv.instances]]
+name = "lookup_paper"
+interface = "academic"
+endpoint = "lookup_paper"
+enabled = true
+    [[providers.alphaxiv.instances]]
+    name = "discover_papers"
+    interface = "academic"
+    endpoint = "discover_papers"
     enabled = true
     extra_body = { difficulty = 5, filter = "private-option" }
     """

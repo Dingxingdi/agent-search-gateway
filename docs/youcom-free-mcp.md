@@ -7,16 +7,22 @@ Search and Fetch remain independent capabilities of the same provider.
 
 The [main example configuration](../config.example.toml) retains its original
 disabled REST configuration. To use only free MCP, replace the entire
-`[providers.youcom]` table, including any endpoint arrays and every
+`[providers.youcom]` table, including all instances and every
 `[[providers.youcom.credentials]]` entry, with the following configuration.
 
 ```toml
 [providers.youcom]
 
-[[providers.youcom.search]]
+[[providers.youcom.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 
-[[providers.youcom.contents]]
+[[providers.youcom.instances]]
+name = "contents"
+interface = "fetch"
+endpoint = "contents"
 enabled = true
 
 [[providers.youcom.credentials]]

@@ -146,7 +146,15 @@ async def test_parallel_search_includes_configured_mode(mode: str) -> None:
     )
     fields = {"mode": mode}
     table = {
-        "search": [{"enabled": True, "extra_body": fields}],
+        "instances": [
+            {
+                "name": "search",
+                "interface": "web",
+                "endpoint": "search",
+                "enabled": True,
+                "extra_body": fields,
+            }
+        ],
         "credentials": [{"api_key_env": "KEY", "api_url": "https://parallel.test"}],
     }
     resolved = resolve_with_postprocessor({"providers": {"parallel": table}}, {"KEY": "fixture"})
@@ -609,8 +617,18 @@ def _assert_invalid_options(operation: str, native: dict[str, object]) -> None:
     entry = builtin_definitions()["parallel"].endpoints[endpoint]
     policy = entry.bindings[entry.default_interface].policy
     assert policy is not None
-    table = {endpoint: [{"extra_body": native}]}
-    with pytest.raises(ConfigFailure, match=rf"providers\.parallel\.{endpoint}\[0\]\.extra_body"):
+    table = {
+        "instances": [
+            {
+                "name": endpoint,
+                "endpoint": endpoint,
+                "interface": "web" if operation == "search" else "fetch",
+                "enabled": False,
+                "extra_body": native,
+            }
+        ]
+    }
+    with pytest.raises(ConfigFailure, match=r"providers\.parallel\.instances\[0\]\.extra_body"):
         resolve_with_postprocessor({"providers": {"parallel": table}}, {})
     with pytest.raises(OptionError) as caught:
         prepare_options(policy, {}, native)
@@ -638,7 +656,15 @@ def test_parallel_policy_validation_accepts_valid_fields(
     fields = {"advanced_settings": {"fetch_policy": policy}}
     endpoint = "search" if operation == "search" else "extract"
     table = {
-        endpoint: [{"enabled": True, "extra_body": fields}],
+        "instances": [
+            {
+                "name": endpoint,
+                "endpoint": endpoint,
+                "interface": "web" if operation == "search" else "fetch",
+                "enabled": True,
+                "extra_body": fields,
+            }
+        ],
         "credentials": [{"api_key_env": "KEY", "api_url": "https://parallel.test"}],
     }
     resolved = resolve_with_postprocessor({"providers": {"parallel": table}}, {"KEY": "fixture"})

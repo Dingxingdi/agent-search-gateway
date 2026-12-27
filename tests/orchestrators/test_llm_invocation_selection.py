@@ -24,14 +24,30 @@ async def view() -> AsyncIterator[Mapping[InstanceKey, BoundInstance]]:
         ("deepseek_main", "deepseek-v3"),
         ("azure_main", "gpt-5"),
     ):
-        rows: list[dict[str, object]] = [{"enabled": True, "model": model}]
+        rows: list[dict[str, object]] = [
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": True,
+                "model": model,
+            }
+        ]
         if name == "openai_main":
             rows[0]["extra_body"] = {"temperature": 0.1}
-            rows.append({"enabled": True, "name": "small", "model": "gpt-5-mini"})
+            rows.append(
+                {
+                    "interface": "web",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "enabled": True,
+                    "name": "small",
+                    "model": "gpt-5-mini",
+                }
+            )
         data["providers"][name] = {
             "type": "llm",
-            "protocol": "openai",
-            "api_endpoint": "chat_completions",
             "credentials": [{"api_url": "https://llm.test", "api_key_env": "POST_KEY"}],
             "instances": rows,
         }

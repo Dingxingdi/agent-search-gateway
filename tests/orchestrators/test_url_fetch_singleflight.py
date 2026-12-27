@@ -167,7 +167,10 @@ async def test_different_valid_instance_options_share_the_first_fetch() -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["tavily"] = {
         "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
-        "extract": [{"name": "basic", "enabled": True}, {"name": "tail", "enabled": True}],
+        "instances": [
+            {"interface": "fetch", "endpoint": "extract", "name": "basic", "enabled": True},
+            {"interface": "fetch", "endpoint": "extract", "name": "tail", "enabled": True},
+        ],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})
     logger, _ = structured_test_logger("tests.fetch.instance-options")

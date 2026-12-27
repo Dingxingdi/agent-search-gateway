@@ -522,9 +522,9 @@ async def test_mcp_discovery_examples_reach_eligible_interfaces(
 
     caplog.set_level("DEBUG", logger="agent_search_gateway.search.execution")
     settings, _ = migration_example()
-    for name in ("arxiv", "dblp"):
+    for name, endpoint in (("arxiv", "query"), ("dblp", "search_publ")):
         settings["providers"][name] = {
-            ("query" if name == "arxiv" else "search_publ"): [{"enabled": True}],
+            "instances": [{"name": endpoint, "interface": "academic", "endpoint": endpoint}],
             "credentials": [{"api_url": f"https://{name}.test/query"}],
         }
     clock = QuotaClock(monkeypatch)

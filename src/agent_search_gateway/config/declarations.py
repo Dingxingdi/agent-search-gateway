@@ -27,18 +27,16 @@ from ..credentials.rate_limit import ResolvedRatePolicy
 from ..providers.agent.options import is_safe_agent_command, is_safe_agent_model
 from ..providers.llm.options import LLM_PROTOCOL_PAIRS, llm_policy, search_llm_option_error
 from .migration import (
-    _check_credential_field,
     check_generated_table,
     check_llm_migration,
     check_native_migration,
-    check_native_row,
-    check_native_table,
     check_roots,
     check_setting_locations,
 )
 from .validation import (
     _CONNECTION_FIELDS,
     _LIMIT_FIELDS,
+    _NATIVE_INSTANCE_FIELDS,
     _check_keys,
     _config_error,
     _positive_float,
@@ -106,8 +104,8 @@ class ProviderDeclaration:
         return any(instance.enabled for instance in self.instances)
 
 
-def _enabled(table: Mapping[str, object], label: str, *, default: bool = False) -> bool:
-    value = table.get("enabled", default)
+def _enabled(table: Mapping[str, object], label: str) -> bool:
+    value = table.get("enabled", True)
     if not isinstance(value, bool):
         raise _config_error(f"{label}.enabled must be a boolean")
     return value
@@ -166,14 +164,12 @@ def _agent_provider(name: str, table: Mapping[str, object], label: str) -> Agent
     )
 
 
-def _llm_protocol_pair(
-    table: Mapping[str, object], label: str, *, endpoint_key: str = "endpoint"
-) -> tuple[str, str]:
+def _llm_protocol_pair(table: Mapping[str, object], label: str) -> tuple[str, str]:
     protocol = _required_string(table, "protocol", label)
-    endpoint = _required_string(table, endpoint_key, label)
+    endpoint = _required_string(table, "endpoint", label)
     if (protocol, endpoint) not in LLM_PROTOCOL_PAIRS:
         raise _config_error(
-            f"{label}.protocol / {label}.{endpoint_key}: unsupported LLM provider protocol/endpoint"
+            f"{label}.protocol / {label}.endpoint: unsupported LLM provider protocol/endpoint"
         )
     return protocol, endpoint
 
@@ -218,10 +214,8 @@ def _instance_key(
 def _provider_tables(
     data: Mapping[str, object],
     catalog: Mapping[str, ProviderDefinition],
-    *,
-    explicit_instances: bool = False,
 ) -> Iterator[tuple[str, Mapping[str, object], ProviderKind]]:
-    check_roots(data, explicit_instances=explicit_instances)
+    check_roots(data)
     providers = _require_mapping(data.get("providers", {}), "providers")
     for index, (name, raw) in enumerate(providers.items()):
         if (
@@ -256,12 +250,12 @@ class _InstanceRow:
     fields: Mapping[str, object] = field(repr=False)
 
 
-def parse_instance_tables(
+def parse_declarations(
     data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
 ) -> tuple[ProviderDeclaration, ...]:
     """Validate every explicit declaration before checking activation requirements."""
     providers: list[ProviderDeclaration] = []
-    tables = tuple(_provider_tables(data, catalog, explicit_instances=True))
+    tables = tuple(_provider_tables(data, catalog))
     for name, table, kind in tables:
         label = f"providers.{name}"
         if kind == "native":
@@ -284,7 +278,7 @@ def parse_instance_tables(
         for index, path, row in _instance_entries(table, label):
             key = _instance_key(name, row.get("name"), path, sources)
             interface = _required_string(row, "interface", path)
-            enabled = _enabled(row, path, default=True)
+            enabled = _enabled(row, path)
             rows.append(_InstanceRow(key, interface, index, path, enabled, row))
         agent = None
         if kind == "native":
@@ -334,7 +328,7 @@ def _agent_instance(row: _InstanceRow) -> ResolvedInstance:
 
 def _native_instance(row: _InstanceRow, definition: ProviderDefinition) -> ResolvedInstance:
     path = row.path
-    _check_keys(row.fields, {"name", "interface", "enabled", "endpoint", "extra_body"}, path)
+    _check_keys(row.fields, _NATIVE_INSTANCE_FIELDS, path)
     endpoint = _required_string(row.fields, "endpoint", path)
     operation = definition.endpoints.get(endpoint)
     if operation is None:
@@ -367,35 +361,6 @@ def _bind_native(
         policy=policy,
         _defaults=defaults,
     )
-
-
-def _native_declaration(
-    provider: str, table: Mapping[str, object], definition: ProviderDefinition
-) -> ProviderDeclaration:
-    label = f"providers.{provider}"
-    check_native_table(table, label, definition)
-    instances: list[ResolvedInstance] = []
-    sources: dict[InstanceKey, str] = {}
-    for endpoint, rows in table.items():
-        operation = definition.endpoints.get(endpoint)
-        if operation is None:
-            continue  # Connection settings are resolved once per provider.
-        if not isinstance(rows, list):
-            raise _config_error(f"{label}.{endpoint} must be an array. Use [[{label}.{endpoint}]].")
-        for index, raw in enumerate(rows):
-            path = f"{label}.{endpoint}[{index}]"
-            row = _require_mapping(raw, path)
-            check_native_row(row, path, label, definition)
-            key = _instance_key(provider, row.get("name", endpoint), path, sources)
-            enabled = _enabled(row, path)
-            requested = row.get("interface", operation.default_interface)
-            if not isinstance(requested, str):
-                raise _config_error(
-                    f"{path}.interface must be one of {', '.join(operation.bindings)}"
-                )
-            entry = _InstanceRow(key, requested, len(instances), path, enabled, row)
-            instances.append(_bind_native(entry, endpoint, operation))
-    return ProviderDeclaration(provider, tuple(instances))
 
 
 def _llm_defaults(row: Mapping[str, object], path: str, pair: tuple[str, str]) -> NativeOptions:
@@ -434,80 +399,6 @@ def _llm_instance(row: _InstanceRow) -> ResolvedInstance:
         model=model,
         _defaults=_llm_defaults(fields, path, pair),
     )
-
-
-def _generated_declaration(
-    name: str, table: Mapping[str, object], kind: Literal["llm", "agent"]
-) -> ProviderDeclaration:
-    label = f"providers.{name}"
-    check_generated_table(table, label)
-    if kind == "llm":
-        for field_name in table:
-            _check_credential_field(field_name, label, label)
-    settings = _provider_settings(kind)
-    if kind == "llm":
-        settings.update({"protocol", "api_endpoint"})
-    _check_keys(table, settings | {"instances"}, label)
-    pair = _llm_protocol_pair(table, label, endpoint_key="api_endpoint") if kind == "llm" else None
-    agent = _agent_provider(name, table, label) if kind == "agent" else None
-    policy = llm_policy(*pair) if pair else None
-    allowed = {"name", "interface", "enabled", "model"}
-    interfaces: tuple[str, ...] = PUBLIC_INTERFACES
-    if pair:
-        allowed.add("extra_body")
-        interfaces = (*PUBLIC_INTERFACES, "processing")
-
-    sources: dict[InstanceKey, str] = {}
-    instances: list[ResolvedInstance] = []
-    for index, path, row in _instance_entries(table, label):
-        for field_name in row:
-            if field_name in settings:
-                raise _config_error(f"{path}.{field_name} belongs in {label}.")
-            if pair:
-                _check_credential_field(field_name, path, label)
-        _check_keys(row, allowed, path)
-        interface = row.get("interface", "web")
-        if not isinstance(interface, str) or interface not in interfaces:
-            raise _config_error(f"{path}.interface must be one of {', '.join(interfaces)}")
-        key = _instance_key(name, row.get("name", interface), path, sources)
-        enabled = _enabled(row, path)
-        if pair:
-            model = _required_string(row, "model", path) if "model" in row else None
-            defaults = _llm_defaults(row, path, pair)
-        else:
-            model = _agent_model(row, path)
-            defaults = {}
-        instances.append(
-            ResolvedInstance(
-                key=key,
-                kind=kind,
-                protocol=pair[0] if pair else None,
-                endpoint=pair[1] if pair else None,
-                interface=cast(NativeInterface | Literal["processing"], interface),
-                order=index,
-                enabled=enabled,
-                path=path,
-                binding=LLMInvocation if pair else AgentInvocation,
-                policy=policy,
-                model=model,
-                _defaults=defaults,
-            )
-        )
-    return ProviderDeclaration(name, tuple(instances), kind, agent=agent)
-
-
-def parse_declarations(
-    data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
-) -> tuple[ProviderDeclaration, ...]:
-    declarations = []
-    for name, table, kind in _provider_tables(data, catalog):
-        if kind == "native":
-            declarations.append(_native_declaration(name, table, catalog[name]))
-        else:
-            declarations.append(_generated_declaration(name, table, kind))
-
-    _validate_activation(declarations)
-    return tuple(declarations)
 
 
 def _validate_activation(declarations: Iterable[ProviderDeclaration]) -> None:

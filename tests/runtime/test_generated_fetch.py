@@ -92,6 +92,8 @@ def _fetch_binding(
     defaults: dict[str, object] | None = None,
 ) -> BoundInstance:
     row = {
+        "protocol": protocol,
+        "endpoint": endpoint,
         "name": "reader",
         "enabled": True,
         "interface": "fetch",
@@ -100,8 +102,6 @@ def _fetch_binding(
     }
     settings = {
         "type": "llm",
-        "protocol": protocol,
-        "api_endpoint": endpoint,
         "instances": [row],
     }
     [provider] = declare({"providers": {"main": settings}})
@@ -146,7 +146,9 @@ async def test_llm_fetch_does_not_reacquire_the_reserved_slot(
         main = _fetch_binding(client)
         stages = _stages(client)
         fallback = FakeURLFetchProvider("jina")
-        [reader] = native("jina", "reader", enabled=True).instances
+        [reader] = native(
+            "jina", "reader", name="reader", interface="fetch", enabled=True
+        ).instances
         view = {
             main.resolved.key: main,
             reader.key: BoundInstance(

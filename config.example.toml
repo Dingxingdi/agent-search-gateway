@@ -14,7 +14,10 @@
 # See README.md#provider-configuration-migration and README.md#provider-options-migration.
 # Omitting instance can trigger several paid calls for the same provider.
 # Use --providers '{"parallel":[{"instance":"search"}]}' for a single Search target.
-# Each Native endpoint array contains named instances. The endpoint name is the default.
+# Each [[providers.<provider>.instances]] row needs a unique name and an interface.
+# Specify endpoint on Native and LLM rows, and protocol on each LLM row.
+# Omitted enabled now means true. Set enabled = false on every intended standby,
+# including old Agent rows with a name and interface. Check all switches before restart.
 # Put defaults in the instance's extra_body. LLM instances also require a model when enabled.
 # fetch.order ranks enabled Fetch instances. Generated Fetch adds a model call or process.
 # fetch_llm references processing instances separately.
@@ -30,7 +33,10 @@
 
 [providers.tavily]
 
-[[providers.tavily.search]]
+[[providers.tavily.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 # Search defaults to basic. fast and ultra-fast reduce latency. advanced retrieves more.
 # Each uses 1 plan credit per search except advanced (2). Automatic tuning can raise depth.
@@ -38,7 +44,10 @@ enabled = true
 # Request 0–20 hits (default 10). Zero requests no hits.
 # extra_body.max_results = 5
 
-[[providers.tavily.extract]]
+[[providers.tavily.instances]]
+name = "extract"
+interface = "fetch"
+endpoint = "extract"
 enabled = true
 # Extract defaults to basic, 1 credit per five successful URLs. advanced handles
 # tables and embedded content for 2 credits per five. Fetch submits one URL at a time.
@@ -53,13 +62,19 @@ api_key_env = "TAVILY_API_KEY"
 [providers.firecrawl]
 use_proxy = true
 
-[[providers.firecrawl.search]]
+[[providers.firecrawl.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 # Search returns up to 1–100 hits (default 10). Instant uses 2 credits per 10 results.
 # Ultra can add paid-source charges.
 # extra_body.limit = 10
 
-[[providers.firecrawl.scrape]]
+[[providers.firecrawl.instances]]
+name = "scrape"
+interface = "fetch"
+endpoint = "scrape"
 enabled = true
 # Fetch enables both parsers by default. Use ["pdf"] for text, ["image"] for OCR
 # or ["pdf", "image"] for both. [] disables both and can break image extraction.
@@ -75,7 +90,10 @@ api_key_env = "FIRECRAWL_API_KEY"
 
 [providers.exa]
 
-[[providers.exa.search]]
+[[providers.exa.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 # Search defaults to auto (balanced). lite uses the index only. deep-lite adds
 # light synthesis and deep runs multiple steps. Gateway uses the results.
@@ -84,7 +102,10 @@ enabled = true
 # Request 1–100 hits (default 10). Add USD 1 per 1,000 results beyond ten per call.
 # extra_body.numResults = 5
 
-[[providers.exa.contents]]
+[[providers.exa.instances]]
+name = "contents"
+interface = "fetch"
+endpoint = "contents"
 enabled = true
 
 [[providers.exa.credentials]]
@@ -95,7 +116,10 @@ api_key_env = "EXA_API_KEY"
 
 [providers.linkup]
 
-[[providers.linkup.search]]
+[[providers.linkup.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 # Configured depth is required for enabled Search even with a per-call override.
 # flash (quickest) and fast (one pass) require keywords. standard (broader) and
@@ -105,7 +129,10 @@ extra_body.depth = "standard"
 # Request 1–20 hits (default 10).
 # extra_body.maxResults = 10
 
-[[providers.linkup.fetch]]
+[[providers.linkup.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
 enabled = true
 # Fetch alone needs no depth. standard (default) costs USD 0.001–0.006 per request.
 # pro handles difficult sites for USD 0.005–0.011 per request.
@@ -122,7 +149,10 @@ api_key_env = "LINKUP_API_KEY"
 
 [providers.brave]
 
-[[providers.brave.web_search]]
+[[providers.brave.instances]]
+name = "web_search"
+interface = "web"
+endpoint = "web_search"
 enabled = true
 # Search requests 1–20 hits (default 20). Prepaid costs USD 5 per 1,000 requests
 # before free credits. Fewer results may match.
@@ -136,7 +166,10 @@ api_key_env = "BRAVE_API_KEY"
 
 [providers.anysearch]
 
-[[providers.anysearch.search]]
+[[providers.anysearch.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 # Search requests 1–10 hits (default 10). Registered Free includes 1,000 calls/day.
 # Pro costs USD 5 per 1,000 calls or USD 3 at the promotional rate.
@@ -150,10 +183,16 @@ api_key_env = "ANYSEARCH_API_KEY"
 
 [providers.tinyfish]
 
-[[providers.tinyfish.search]]
+[[providers.tinyfish.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 
-[[providers.tinyfish.fetch]]
+[[providers.tinyfish.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
 enabled = true
 
 [[providers.tinyfish.credentials]]
@@ -169,7 +208,10 @@ api_key_env = "TINYFISH_API_KEY"
 
 [providers.parallel]
 
-[[providers.parallel.search]]
+[[providers.parallel.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 # Search defaults to advanced (deeper retrieval and compression). Omission costs more
 # than v9's turbo (quickest). Build API per 1,000 requests costs USD 1 for turbo
@@ -179,7 +221,10 @@ enabled = true
 # results beyond ten per request.
 # extra_body.advanced_settings.max_results = 10
 
-[[providers.parallel.extract]]
+[[providers.parallel.instances]]
+name = "extract"
+interface = "fetch"
+endpoint = "extract"
 enabled = true
 
 [[providers.parallel.credentials]]
@@ -190,12 +235,14 @@ api_key_env = "PARALLEL_API_KEY"
 
 [providers.brightdata]
 
-[[providers.brightdata.request]]
+[[providers.brightdata.instances]]
+endpoint = "request"
 name = "web"
 interface = "web"
 enabled = true
 
-[[providers.brightdata.request]]
+[[providers.brightdata.instances]]
+endpoint = "request"
 name = "fetch"
 interface = "fetch"
 enabled = true
@@ -212,10 +259,16 @@ fetch_zone = "example_unlocker_zone"
 # Search may return google.com/goto wrappers instead of destination URLs (issue #74).
 # See README.md#known-provider-limitations; search can be disabled independently of fetch.
 
-[[providers.scrape_do.google_search]]
+[[providers.scrape_do.instances]]
+name = "google_search"
+interface = "web"
+endpoint = "google_search"
 enabled = true
 
-[[providers.scrape_do.scrape]]
+[[providers.scrape_do.instances]]
+name = "scrape"
+interface = "fetch"
+endpoint = "scrape"
 enabled = true
 # Fetch defaults to static HTML (false). true runs JavaScript. Plan credits per
 # 2xx, 400, 404 or 410 response rise from 1 to 5, or 10 to 25 with super proxies.
@@ -230,7 +283,8 @@ api_key_env = "SCRAPE_DO_API_KEY"
 
 [providers.zenrows]
 
-[[providers.zenrows.scrape]]
+[[providers.zenrows.instances]]
+endpoint = "scrape"
 name = "web"
 interface = "web"
 enabled = false
@@ -241,7 +295,8 @@ enabled = false
 # Basic, JS, premium proxy or both use 1, 5, 10 or 25 credits respectively.
 # extra_body.mode = "auto"
 
-[[providers.zenrows.scrape]]
+[[providers.zenrows.instances]]
+endpoint = "scrape"
 name = "fetch"
 interface = "fetch"
 enabled = false
@@ -255,12 +310,18 @@ max_concurrency = 5
 
 [providers.decodo]
 
-[[providers.decodo.search]]
+[[providers.decodo.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = false
 # Updated Search accepts 1–20 results, with an upstream default of 10.
 # extra_body.limit = 20
 
-[[providers.decodo.scrape]]
+[[providers.decodo.instances]]
+name = "scrape"
+interface = "fetch"
+endpoint = "scrape"
 enabled = false
 # Fetch uses premium against blocking by default. standard suits simple sites.
 # Free and USD 19 plans per 1,000 successful requests cost USD 0.50 standard or
@@ -282,10 +343,16 @@ rate_limits = [{ requests = 10, period_seconds = 1 }]
 # Search may return google.com/goto wrappers instead of destination URLs (issue #74).
 # See README.md#known-provider-limitations; search can be disabled independently of fetch.
 
-[[providers.scraperapi.google_search]]
+[[providers.scraperapi.instances]]
+name = "google_search"
+interface = "web"
+endpoint = "google_search"
 enabled = true
 
-[[providers.scraperapi.scrape]]
+[[providers.scraperapi.instances]]
+name = "scrape"
+interface = "fetch"
+endpoint = "scrape"
 enabled = true
 # Fetch defaults to static HTML (false). true runs JS. Plan credits rise from
 # 1 to 10 per billed request, or 10 to 25 with premium routing. Domain rates vary.
@@ -300,7 +367,10 @@ api_key_env = "SCRAPER_API_KEY"
 
 [providers.scrapingant]
 
-[[providers.scrapingant.markdown]]
+[[providers.scrapingant.instances]]
+name = "markdown"
+interface = "fetch"
+endpoint = "markdown"
 enabled = true
 # Fetch defaults to true (JS). Use false for static pages. Credits per successful
 # response drop from 10 to 1 on datacenter proxies or 125 to 25 on residential.
@@ -315,7 +385,10 @@ api_key_env = "SCRAPINGANT_API_KEY"
 
 [providers.serpapi]
 
-[[providers.serpapi.search]]
+[[providers.serpapi.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 
 [[providers.serpapi.credentials]]
@@ -326,7 +399,10 @@ api_key_env = "SERP_API_KEY"
 
 [providers.jina]
 
-[[providers.jina.reader]]
+[[providers.jina.instances]]
+name = "reader"
+interface = "fetch"
+endpoint = "reader"
 enabled = true
 
 [[providers.jina.credentials]]
@@ -337,10 +413,16 @@ api_url = "https://r.jina.ai"
 # New providers are opt-in; enable Search and Fetch independently.
 [providers.doubao]
 
-[[providers.doubao.web_search]]
+[[providers.doubao.instances]]
+name = "web_search"
+interface = "web"
+endpoint = "web_search"
 enabled = false
 
-[[providers.doubao.fetch]]
+[[providers.doubao.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
 enabled = false
 
 [[providers.doubao.credentials]]
@@ -352,14 +434,20 @@ api_key_env = "DOUBAO_API_KEY"
 
 [providers.youcom]
 
-[[providers.youcom.search]]
+[[providers.youcom.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = false
 # REST Search requests 1–100 hits (default 10) at USD 5 per 1,000 self-serve calls.
 # Live extraction adds USD 1 per 1,000 pages. Free MCP has its own schema and
 # 100 shared queries/day. Check tool support before mixing transports. REST can bill.
 # extra_body.count = 10
 
-[[providers.youcom.contents]]
+[[providers.youcom.instances]]
+name = "contents"
+interface = "fetch"
+endpoint = "contents"
 enabled = false
 
 [[providers.youcom.credentials]]
@@ -369,9 +457,15 @@ enabled = false
 # Do not append a second [providers.youcom] table. Mixed REST/MCP entries are selected by the pool strategy.
 # BEGIN You.com free MCP replacement
 # [providers.youcom]
-# [[providers.youcom.search]]
+# [[providers.youcom.instances]]
+# name = "search"
+# interface = "web"
+# endpoint = "search"
 # enabled = true
-# [[providers.youcom.contents]]
+# [[providers.youcom.instances]]
+# name = "contents"
+# interface = "fetch"
+# endpoint = "contents"
 # enabled = true
 # [[providers.youcom.credentials]]
 # api_url = "https://api.you.com/mcp/free"
@@ -386,7 +480,10 @@ api_key_env = "YDC_API_KEY"
 
 [providers.keenable]
 
-[[providers.keenable.search]]
+[[providers.keenable.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = false
 # Search requests 1–50 hits (default 10). Organizations share 100,000 free
 # requests/month. Prepaid costs USD 4 per 1,000 successful searches in either mode.
@@ -394,7 +491,10 @@ enabled = false
 # pro retrieves in depth (default unless the organization changes it). realtime favors speed.
 # extra_body.mode = "realtime"
 
-[[providers.keenable.fetch]]
+[[providers.keenable.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
 enabled = false
 
 [[providers.keenable.credentials]]
@@ -405,7 +505,10 @@ api_key_env = "KEENABLE_API_KEY"
 
 [providers.open_websearch]
 
-[[providers.open_websearch.search]]
+[[providers.open_websearch.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = false
 # Search defaults to the daemon's engine. Select installed names for broader coverage.
 # One daemon call can reach several engines. Hosting and access costs vary by deployment.
@@ -414,7 +517,10 @@ enabled = false
 # A larger budget can help with many engines. Check your daemon version.
 # extra_body.limit = 50
 
-[[providers.open_websearch.fetch_web]]
+[[providers.open_websearch.instances]]
+name = "fetch_web"
+interface = "fetch"
+endpoint = "fetch_web"
 enabled = false
 
 [[providers.open_websearch.credentials]]
@@ -422,7 +528,10 @@ api_url = "http://127.0.0.1:3210"
 
 [providers.baiduqianfan]
 
-[[providers.baiduqianfan.web_search]]
+[[providers.baiduqianfan.instances]]
+name = "web_search"
+interface = "web"
+endpoint = "web_search"
 enabled = false
 # Enable each search independently. Domestic Web beyond 1,500/month allocated daily
 # costs CNY 0.036 standard (default), 0.040 turbo or 0.072 pro per call. Overseas rates vary.
@@ -431,7 +540,10 @@ enabled = false
 # All editions allow images. Only standard supports video in the following mix.
 # extra_body.resource_type_filter = [{ type = "web", top_k = 20 }, { type = "image", top_k = 10 }, { type = "video", top_k = 10 }]
 
-[[providers.baiduqianfan.agentic_search]]
+[[providers.baiduqianfan.instances]]
+name = "agentic_search"
+interface = "web"
+endpoint = "agentic_search"
 enabled = false
 # Agentic requests up to 50 hits (default 10). After 50 free/day pay CNY 0.040 per call.
 # extra_body.count = 10
@@ -445,7 +557,10 @@ api_key_env = "BAIDUQIANFAN_API_KEY"
 
 [providers.langsearch]
 
-[[providers.langsearch.web_search]]
+[[providers.langsearch.instances]]
+name = "web_search"
+interface = "web"
+endpoint = "web_search"
 enabled = false
 # Search requests 1–50 hits (default 10). Successful calls consume query and returned
 # content tokens, so larger pages can cost more. Free quotas vary by account.
@@ -458,7 +573,10 @@ rate_limits = [{ requests = 5, period_seconds = 1 }]
 
 [providers.nimble]
 
-[[providers.nimble.search]]
+[[providers.nimble.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = false
 # Search defaults to standard (richer content, general queries up to 1,500 characters).
 # Omission costs more than lite (snippets, 500 characters). Gateway returns metadata.
@@ -468,7 +586,10 @@ enabled = false
 # Request 1–100 hits (default 10).
 # extra_body.max_results = 10
 
-[[providers.nimble.extract]]
+[[providers.nimble.instances]]
+name = "extract"
+interface = "fetch"
+endpoint = "extract"
 enabled = false
 # Fetch defaults to vx6 (HTTP). auto escalates and max races drivers on blocked sites.
 # Pay-as-you-go per 1,000 successful URLs costs USD 1 or USD 2.50 with max.
@@ -481,14 +602,20 @@ api_key_env = "NIMBLE_API_KEY"
 
 [providers.context_dev]
 
-[[providers.context_dev.web_search]]
+[[providers.context_dev.instances]]
+name = "web_search"
+interface = "web"
+endpoint = "web_search"
 enabled = false
 # Legacy /v1/web/search requests 1–100 hits (default 10). Keep numResults here.
 # Free includes 1,000 credits/month, then pay-as-you-go costs USD 2 per 1,000 credits.
 # Confirm legacy access and credits per call with your organization.
 # extra_body.numResults = 10
 
-[[providers.context_dev.web_scrape]]
+[[providers.context_dev.instances]]
+name = "web_scrape"
+interface = "fetch"
+endpoint = "web_scrape"
 enabled = false
 
 [[providers.context_dev.credentials]]
@@ -498,14 +625,16 @@ api_key_env = "CONTEXT_DEV_API_KEY"
 [providers.valyu]
 # Web Search, Academic Search and Fetch use the same ordered credentials below.
 
-[[providers.valyu.search]]
+[[providers.valyu.instances]]
+endpoint = "search"
 name = "web"
 interface = "web"
 enabled = false
 # Web Search requests 1–20 results (default 5). Pay 0.1 credit per returned result.
 # extra_body.max_num_results = 10
 
-[[providers.valyu.search]]
+[[providers.valyu.instances]]
+endpoint = "search"
 name = "academic"
 interface = "academic"
 enabled = false
@@ -513,7 +642,10 @@ enabled = false
 # arXiv, PubMed, bioRxiv and medRxiv cost 0.05 credits each. Check other source rates.
 # extra_body.max_num_results = 10
 
-[[providers.valyu.contents]]
+[[providers.valyu.instances]]
+name = "contents"
+interface = "fetch"
+endpoint = "contents"
 enabled = false
 # Contents defaults to auto (per page). normal uses HTTP only and high runs JS.
 # Pay 0.2 credits per successfully extracted URL. No published effort premium confirmed.
@@ -525,10 +657,16 @@ api_key_env = "VALYU_API_KEY"
 
 [providers.apify]
 
-[[providers.apify.web_search]]
+[[providers.apify.instances]]
+name = "web_search"
+interface = "web"
+endpoint = "web_search"
 enabled = false
 
-[[providers.apify.web_fetch]]
+[[providers.apify.instances]]
+name = "web_fetch"
+interface = "fetch"
+endpoint = "web_fetch"
 enabled = false
 
 [[providers.apify.credentials]]
@@ -539,7 +677,10 @@ api_key_env = "APIFY_API_TOKEN"
 
 [providers.yuanbao]
 
-[[providers.yuanbao.search_pro]]
+[[providers.yuanbao.instances]]
+name = "search_pro"
+interface = "web"
+endpoint = "search_pro"
 enabled = true
 
 [[providers.yuanbao.credentials]]
@@ -554,10 +695,16 @@ use_proxy = false
 # No fixed local cap or rate is implied; configure a member limit if needed. HTTP 429 retries still apply.
 
 # Selecting both instances sends two requests. Name one to run only that search.
-[[providers.zhihu.zhihu_search]]
+[[providers.zhihu.instances]]
+name = "zhihu_search"
+interface = "web"
+endpoint = "zhihu_search"
 enabled = true
 
-[[providers.zhihu.global_search]]
+[[providers.zhihu.instances]]
+name = "global_search"
+interface = "web"
+endpoint = "global_search"
 enabled = true
 
 [[providers.zhihu.credentials]]
@@ -566,13 +713,19 @@ api_key_env = "ZHIHU_ACCESS_SECRET"
 
 [providers.deepseek]
 
-[[providers.deepseek.search]]
+[[providers.deepseek.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = false
 # Search requests 1–50 hits (default 10). Direct API costs CNY 5 per 1,000 HTTP 200
 # calls with nonempty results regardless of count.
 # extra_body.count = 5
 
-[[providers.deepseek.fetch]]
+[[providers.deepseek.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
 enabled = false
 
 [[providers.deepseek.credentials]]
@@ -593,7 +746,10 @@ api_key_env = "DEEPSEEK_API_KEY"
 [providers.alphaxiv]
 # Academic Search and Fetch use the same ordered credentials below.
 
-[[providers.alphaxiv.discover_papers]]
+[[providers.alphaxiv.instances]]
+name = "discover_papers"
+interface = "academic"
+endpoint = "discover_papers"
 enabled = false
 # Difficulty is required only for discover_papers. Discovery uses assistant quota.
 # Try 3 for a focused question, 5 for general discovery or 8 for broader work.
@@ -601,10 +757,16 @@ extra_body.difficulty = 5
 # Favor recent papers without excluding older ones. Omit for upstream balance.
 # extra_body.prioritize = "recency"
 
-[[providers.alphaxiv.lookup_paper]]
+[[providers.alphaxiv.instances]]
+name = "lookup_paper"
+interface = "academic"
+endpoint = "lookup_paper"
 enabled = false
 
-[[providers.alphaxiv.get_paper_content]]
+[[providers.alphaxiv.instances]]
+name = "get_paper_content"
+interface = "fetch"
+endpoint = "get_paper_content"
 enabled = false
 # Fetch reads full text from eligible arXiv and alphaXiv links.
 
@@ -614,14 +776,20 @@ api_key_env = "ALPHAXIV_API_KEY"
 
 [providers.epochal]
 
-[[providers.epochal.search]]
+[[providers.epochal.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = false
 # Live Search defaults to 10 results. More than 10 can cost more (range 1–20).
 # extra_body.num_results = 10
 # Shorten service-sized snippets to save context (1–10,000 characters).
 # extra_body.max_snippet_characters = 1000
 
-[[providers.epochal.fetch]]
+[[providers.epochal.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
 enabled = false
 # Live Fetch defaults to 100,000 characters (1–1,000,000). Longer pages may be
 # truncated. Epochal can store and reuse page copies. Avoid sensitive URLs.
@@ -636,7 +804,10 @@ api_key_env = "EPOCHAL_API_KEY"
 use_proxy = true
 query_fields = ["ti", "abs"]
 
-[[providers.arxiv.query]]
+[[providers.arxiv.instances]]
+name = "query"
+interface = "academic"
+endpoint = "query"
 enabled = true
 # Search requests 1–100 papers (gateway cap, default 10). Public API has no listed
 # per-page price. Use one connection and wait at least three seconds between calls.
@@ -650,7 +821,10 @@ api_url = "https://export.arxiv.org/api/query"
 
 [providers.semantic_scholar]
 
-[[providers.semantic_scholar.paper_search]]
+[[providers.semantic_scholar.instances]]
+name = "paper_search"
+interface = "academic"
+endpoint = "paper_search"
 enabled = true
 # Relevance Search requests 1–100 papers (default 100). No published per-page
 # tariff for this shared or keyed route.
@@ -665,7 +839,10 @@ api_url = "https://api.semanticscholar.org/graph/v1"
 
 [providers.openalex]
 
-[[providers.openalex.works]]
+[[providers.openalex.instances]]
+name = "works"
+interface = "academic"
+endpoint = "works"
 enabled = true
 # Search requests 1–100 works (default 25). Keyed access includes USD 1/day.
 # Search costs USD 1 per 1,000 calls. Reranking adds USD 1 per 1,000 reranked pages.
@@ -682,7 +859,10 @@ api_url = "https://api.openalex.org"
 
 [providers.dblp]
 
-[[providers.dblp.search_publ]]
+[[providers.dblp.instances]]
+name = "search_publ"
+interface = "academic"
+endpoint = "search_publ"
 enabled = true
 extra_body.app = "agent-search-gateway_12.0.0"
 # extra_body.h = 10
@@ -705,7 +885,10 @@ rate_limits = [
 
 [providers.crossref]
 
-[[providers.crossref.works]]
+[[providers.crossref.instances]]
+name = "works"
+interface = "academic"
+endpoint = "works"
 enabled = true
 # Search requests 1–1,000 works (default 20). Zero returns only a summary.
 # No published per-page charge for public or polite pools.
@@ -721,7 +904,10 @@ api_url = "https://api.crossref.org"
 
 [providers.core]
 
-[[providers.core.search_works]]
+[[providers.core.instances]]
+name = "search_works"
+interface = "academic"
+endpoint = "search_works"
 enabled = true
 
 [[providers.core.credentials]]
@@ -733,7 +919,10 @@ api_key_env = "CORE_API_KEY"
 [providers.unpaywall]
 use_proxy = true
 
-[[providers.unpaywall.doi]]
+[[providers.unpaywall.instances]]
+name = "doi"
+interface = "resolve"
+endpoint = "doi"
 enabled = false
 
 [[providers.unpaywall.credentials]]
@@ -751,8 +940,6 @@ agent_prompt_bytes = 98304
 [providers.openai_main]
 type = "llm"
 use_proxy = true
-protocol = "openai"
-api_endpoint = "chat_completions"
 
 [[providers.openai_main.credentials]]
 api_url = "https://api.openai.com"
@@ -761,12 +948,18 @@ max_concurrency = 2
 
 # Set enabled = false on web to keep only post-processing.
 [[providers.openai_main.instances]]
+name = "web"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "web"
 enabled = true
 model = "gpt-4o-mini"
 extra_body = {}
 
 [[providers.openai_main.instances]]
+name = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "processing"
 enabled = true
 model = "gpt-4o-mini"
@@ -785,6 +978,8 @@ instance = "processing"
 # [[providers.openai_main.instances]]
 # name = "judge"
 # interface = "processing"
+# protocol = "openai"
+# endpoint = "chat_completions"
 # enabled = true
 # model = "gpt-4o"
 # extra_body = { temperature = 0 }
@@ -808,15 +1003,16 @@ instance = "processing"
 # BEGIN openai_responses
 # [providers.openai_responses]
 # type = "llm"
-# protocol = "openai"
-# api_endpoint = "responses"
 # [[providers.openai_responses.credentials]]
 # api_url = "https://api.openai.com"
 # api_key_env = "OPENAI_API_KEY"
 # max_concurrency = 2
 #
 # [[providers.openai_responses.instances]]
+# name = "web"
 # interface = "web"
+# protocol = "openai"
+# endpoint = "responses"
 # enabled = true
 # model = "gpt-4.1"
 # extra_body = { tools = [{ type = "web_search" }] }
@@ -825,14 +1021,15 @@ instance = "processing"
 # BEGIN anthropic_messages
 # [providers.anthropic_messages]
 # type = "llm"
-# protocol = "anthropic"
-# api_endpoint = "messages"
 # [[providers.anthropic_messages.credentials]]
 # api_url = "https://api.anthropic.com"
 # api_key_env = "ANTHROPIC_API_KEY"
 #
 # [[providers.anthropic_messages.instances]]
+# name = "web"
 # interface = "web"
+# protocol = "anthropic"
+# endpoint = "messages"
 # enabled = true
 # model = "claude-sonnet-4-6"
 # extra_body = { max_tokens = 8192, tools = [{ type = "web_search_20250305", name = "web_search" }] }
@@ -841,14 +1038,15 @@ instance = "processing"
 # BEGIN gemini_interactions
 # [providers.gemini_interactions]
 # type = "llm"
-# protocol = "gemini"
-# api_endpoint = "interactions"
 # [[providers.gemini_interactions.credentials]]
 # api_url = "https://generativelanguage.googleapis.com"
 # api_key_env = "GEMINI_API_KEY"
 #
 # [[providers.gemini_interactions.instances]]
+# name = "web"
 # interface = "web"
+# protocol = "gemini"
+# endpoint = "interactions"
 # enabled = true
 # model = "gemini-3.5-flash"
 # extra_body = { tools = [{ type = "google_search" }] }
@@ -871,6 +1069,7 @@ pass_env = []             # Additional environment-variable names only.
 
 # Omit this table to disable Web search. Academic and Fetch are independently opt-in.
 [[providers.antigravity.instances]]
+name = "web"
 interface = "web"
 enabled = true
 # Omit model to use the Harness default.

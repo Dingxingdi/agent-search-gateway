@@ -32,11 +32,14 @@ _LOGGER = logging.getLogger("agent_search_gateway.search.execution")
 def native_view(
     pool: CredentialPool[NativeAdapters],
     defaults: Mapping[str, dict[str, object]],
+    *,
+    interface: str,
 ) -> dict[InstanceKey, BoundInstance]:
-    rows = {
-        endpoint: [{"enabled": True, "extra_body": values}] for endpoint, values in defaults.items()
-    }
-    [provider] = declare({"providers": {pool.name: rows}})
+    rows = [
+        {"name": endpoint, "endpoint": endpoint, "interface": interface, "extra_body": values}
+        for endpoint, values in defaults.items()
+    ]
+    [provider] = declare({"providers": {pool.name: {"instances": rows}}})
     view = {}
     for item in provider.instances:
         assert isinstance(item.binding, EndpointBinding) and item.policy
@@ -64,7 +67,7 @@ def web_view(
         assert not hasattr(adapter, "fetch")
         members[endpoint, "web"] = adapter
     pool = CredentialPool("native", name, [CredentialMember(NativeAdapters(members))])
-    return native_view(pool, {endpoint: {} for endpoint in endpoints})
+    return native_view(pool, {endpoint: {} for endpoint in endpoints}, interface="web")
 
 
 class _WebProbe(SearchExecutor):

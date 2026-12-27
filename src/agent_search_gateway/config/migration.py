@@ -6,24 +6,25 @@ from ..contracts.instances import ProviderDefinition
 from .validation import (
     _CONNECTION_FIELDS,
     _CREDENTIAL_FIELDS,
-    _DIAGNOSTIC_FIELDS,
+    _NATIVE_INSTANCE_FIELDS,
     _check_keys,
     _config_error,
     _reject_removed_default_limit,
 )
 
 _ROOTS = {
-    "web_providers": "Native endpoint arrays and fetch.order",
-    "academic_providers": "Native endpoint arrays",
-    "oa_resolvers": "[[providers.unpaywall.doi]]",
+    "web_providers": '[[providers.<name>.instances]], interface = "web" plus fetch.order',
+    "academic_providers": '[[providers.<name>.instances]] with interface = "academic"',
+    "oa_resolvers": '[[providers.unpaywall.instances]] with endpoint = "doi"',
     "llm_providers": "[[providers.<name>.instances]]",
     "agent_providers": "[[providers.antigravity.instances]]",
-    "global_default_llm": "explicit LLM instances and fetch_llm pools",
+    "global_default_llm": (
+        '[[providers.<name>.instances]] with interface = "processing" and fetch_llm pools'
+    ),
     "search_llm": "[[providers.<name>.instances]]",
     "search_agent": "[[providers.antigravity.instances]]",
 }
 _INTERFACES = ("web", "academic", "fetch", "resolve")
-_ROW_FIELDS = {"name", "interface", "enabled", "extra_body"}
 
 
 def check_fetch_reference(value: object, path: str) -> None:
@@ -45,20 +46,9 @@ def check_processing_fields(value: object, path: str, *, entry: bool = False) ->
                 )
 
 
-def check_roots(data: Mapping[str, object], *, explicit_instances: bool = False) -> None:
-    targets = _ROOTS
-    if explicit_instances:
-        targets = {
-            **targets,
-            "web_providers": '[[providers.<name>.instances]], interface = "web" plus fetch.order',
-            "academic_providers": '[[providers.<name>.instances]] with interface = "academic"',
-            "oa_resolvers": '[[providers.unpaywall.instances]] with endpoint = "doi"',
-            "global_default_llm": (
-                '[[providers.<name>.instances]] with interface = "processing" and fetch_llm pools'
-            ),
-        }
+def check_roots(data: Mapping[str, object]) -> None:
     errors = [
-        f"{key} was removed. Migrate to {target}." for key, target in targets.items() if key in data
+        f"{key} was removed. Migrate to {target}." for key, target in _ROOTS.items() if key in data
     ]
     if errors:
         raise _config_error(" ".join(errors))
@@ -110,7 +100,8 @@ def check_setting_locations(
         for key in row:
             if not agent:
                 _check_credential_field(key, path, label)
-            if key in settings:
+            # Injected providers may also register a connection option named "name".
+            if key in settings and key not in _NATIVE_INSTANCE_FIELDS:
                 raise _config_error(f"{path}.{key} belongs in {label}.")
     _check_keys(table, settings | {"instances"}, label)
 
@@ -160,17 +151,15 @@ def check_native_migration(
                 f"{label}.{endpoint} is not supported. "
                 f"Use the [[{label}.instances]] array with name, interface and endpoint."
             )
-    _check_removed_native_options(table, label, definition, explicit_endpoint=True)
+    _check_removed_native_options(table, label, definition)
     for path, row in _table_rows(table, label, "instances"):
-        _check_removed_native_body(row, path, label, definition, explicit_endpoint=True)
+        _check_removed_native_body(row, path, label, definition)
 
 
 def _check_removed_native_options(
     table: Mapping[str, object],
     label: str,
     definition: ProviderDefinition,
-    *,
-    explicit_endpoint: bool,
 ) -> None:
     for endpoint, operation in definition.endpoints.items():
         for binding in operation.bindings.values():
@@ -179,62 +168,11 @@ def _check_removed_native_options(
             for old, target in binding.policy.removed_config_keys.items():
                 if old not in table:
                     continue
-                location = f"{label}.{endpoint}[].extra_body.{target}"
-                if explicit_endpoint:
-                    location = (
-                        f"{label}.instances[].extra_body.{target} in "
-                        f'[[{label}.instances]] with endpoint = "{endpoint}"'
-                    )
+                location = (
+                    f"{label}.instances[].extra_body.{target} in "
+                    f'[[{label}.instances]] with endpoint = "{endpoint}"'
+                )
                 raise _config_error(f"{label}.{old} was removed. Move it to {location}.")
-
-
-def check_native_table(
-    table: Mapping[str, object], label: str, definition: ProviderDefinition
-) -> None:
-    for interface in _INTERFACES:
-        if not isinstance(table.get(interface), dict):
-            continue
-        targets = [
-            f"[[{label}.{name}]]"
-            for name, endpoint in definition.endpoints.items()
-            if interface in endpoint.bindings
-        ]
-        hint = "Use " + " or ".join(targets) if targets else "Remove this unsupported table"
-        raise _config_error(f"{label}.{interface} was removed. {hint}.")
-    _check_removed_native_options(table, label, definition, explicit_endpoint=False)
-    for key in table:
-        _check_credential_field(key, label, label)
-        if (
-            key in _CONNECTION_FIELDS
-            or key in definition.allowed_config_keys
-            or key in definition.endpoints
-        ):
-            continue
-        path = f"{label}.{key}" if key in _DIAGNOSTIC_FIELDS else label
-        raise _config_error(
-            f"{path} has an unsupported field. Use endpoint arrays for "
-            f"{', '.join(definition.endpoints)}."
-        )
-
-
-def check_native_row(
-    row: Mapping[str, object],
-    path: str,
-    label: str,
-    definition: ProviderDefinition,
-) -> None:
-    for key in row:
-        if key in _ROW_FIELDS:
-            continue
-        _check_credential_field(key, path, label)
-        if key in _CONNECTION_FIELDS or key in definition.allowed_config_keys:
-            raise _config_error(f"{path}.{key} belongs in {label}.")
-        if key == "model":
-            raise _config_error(f"{path}.{key} is not supported for Native instances")
-        field_path = f"{path}.{key}" if key in _DIAGNOSTIC_FIELDS else path
-        raise _config_error(f"{field_path} only accepts name, interface, enabled and extra_body")
-
-    _check_removed_native_body(row, path, label, definition, explicit_endpoint=False)
 
 
 def _check_removed_native_body(
@@ -242,8 +180,6 @@ def _check_removed_native_body(
     path: str,
     label: str,
     definition: ProviderDefinition,
-    *,
-    explicit_endpoint: bool,
 ) -> None:
     body = row.get("extra_body")
     if not isinstance(body, dict):
@@ -253,11 +189,7 @@ def _check_removed_native_body(
     if definition.name in {"zhihu", "baiduqianfan", "alphaxiv"}:
         for branch in definition.endpoints:
             if branch in body:
-                if explicit_endpoint:
-                    raise _config_error(
-                        f"{path}.extra_body.{branch} was removed. "
-                        f'Use [[{label}.instances]] with endpoint = "{branch}" instead.'
-                    )
                 raise _config_error(
-                    f"{path}.extra_body.{branch} was removed. Use [[{label}.{branch}]] instead."
+                    f"{path}.extra_body.{branch} was removed. "
+                    f'Use [[{label}.instances]] with endpoint = "{branch}" instead.'
                 )

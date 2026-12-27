@@ -30,6 +30,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _chat_models,
     _completion,
     _gateway,
+    web_fetch_instances,
 )
 from tests.doctor._support import environment_name, write_instance_config
 from tests.support.live_config import TEMPLATE, provider_template
@@ -63,7 +64,7 @@ def test_template_offers_one_reversible_gateway_member() -> None:
         "api_key_env": _GATEWAY_KEY_ENV,
     }
     table = provider_template("deepseek")
-    assert table["search"][0]["enabled"] is table["fetch"][0]["enabled"] is False
+    assert table["instances"][0]["enabled"] is table["instances"][1]["enabled"] is False
     [member] = table["credentials"]
     assert member == {
         "api_url": "https://api.deepseek.com",
@@ -91,8 +92,7 @@ def _options(
 ) -> dict[str, dict[str, object]]:
     return {
         "deepseek": {
-            "web": {"enabled": web},
-            "fetch": {"enabled": fetch},
+            "instances": web_fetch_instances("search", "fetch", web=web, fetch=fetch),
             "credentials": credentials,
         }
     }
@@ -141,8 +141,10 @@ async def test_doctor_checks_each_active_deepseek_origin(
     member = {**_CREDENTIAL, "api_url": f"{_ORIGIN}{suffix}"}
     members = [_NATIVE_CREDENTIAL, member]
     data["providers"]["deepseek"] = {
-        "search": [{"enabled": web}],
-        "fetch": [{"enabled": fetch}],
+        "instances": [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": web},
+            {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": fetch},
+        ],
         "credentials": members,
     }
     monkeypatch.setattr("agent_search_gateway.doctor.checks.load_toml", lambda path: data)
@@ -302,8 +304,10 @@ async def test_selected_gateway_search_only_sends_one_web_request(
 
     options = _options(web=True, fetch=False, credentials=[_CREDENTIAL])
     if defaults:
-        options["deepseek"]["web"] = {"enabled": True, "extra_body": defaults}
-    options["firecrawl"] = {"web": {"enabled": True}, "fetch": {"enabled": False}}
+        rows = options["deepseek"]["instances"]
+        assert isinstance(rows, list)
+        rows[0]["extra_body"] = defaults
+    options["firecrawl"] = {"instances": web_fetch_instances("search", "scrape", fetch=False)}
     async with _gateway(
         paths,
         httpx.MockTransport(respond),
@@ -530,7 +534,7 @@ async def _fetch_gateway(
     options = _options(web=web, fetch=True, credentials=[_CREDENTIAL])
     if fallbacks:
         options = _pool_options(web=False)
-        options["firecrawl"] = {"web": {"enabled": False}, "fetch": {"enabled": True}}
+        options["firecrawl"] = {"instances": web_fetch_instances("search", "scrape", web=False)}
     async with _gateway(
         paths,
         httpx.MockTransport(respond),
@@ -729,7 +733,7 @@ async def test_template_requires_only_the_enabled_member_key(
         assert not runtime.bindings.fetch_view
     assert not calls
 
-    table["search"][0]["enabled"] = table["fetch"][0]["enabled"] = True
+    table["instances"][0]["enabled"] = table["instances"][1]["enabled"] = True
     failure = await _startup_error(paths, options)
     assert failure.message.endswith(f"api_key_env: environment variable {key_env} is required")
 
@@ -789,7 +793,7 @@ async def _exercise_template(
 
 async def test_template_enablement_alone_keeps_native_requests(paths: RuntimePaths) -> None:
     table = provider_template("deepseek")
-    table["search"][0]["enabled"] = table["fetch"][0]["enabled"] = True
+    table["instances"][0]["enabled"] = table["instances"][1]["enabled"] = True
     await _exercise_template(
         paths, table, {_DEEPSEEK_KEY_ENV: _NATIVE_KEY}, native_base="https://api.deepseek.com"
     )
@@ -801,14 +805,14 @@ async def test_template_gateway_needs_no_native_key(
 ) -> None:
     table = provider_template("deepseek")
     table["credentials"][0].update(_gateway_replacement())
-    table["search"][0]["enabled"] = web
-    table["fetch"][0]["enabled"] = fetch
+    table["instances"][0]["enabled"] = web
+    table["instances"][1]["enabled"] = fetch
     await _exercise_template(paths, table, {_GATEWAY_KEY_ENV: _KEY}, web=web, fetch=fetch)
 
 
 async def test_template_restores_native_after_custom_gateway_key(paths: RuntimePaths) -> None:
     table = provider_template("deepseek")
-    table["search"][0]["enabled"] = table["fetch"][0]["enabled"] = True
+    table["instances"][0]["enabled"] = table["instances"][1]["enabled"] = True
     [member] = table["credentials"]
     member.update(_gateway_replacement())
     member["api_key_env"] = _ENV_NAME
@@ -949,7 +953,7 @@ async def test_search_reduces_successful_batches_in_plan_order(
         return response
 
     options = _pool_options(web=True)
-    options["firecrawl"] = {"web": {"enabled": True}, "fetch": {"enabled": False}}
+    options["firecrawl"] = {"instances": web_fetch_instances("search", "scrape", fetch=False)}
     async with _gateway(
         paths,
         httpx.MockTransport(respond),

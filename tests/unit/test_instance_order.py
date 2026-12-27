@@ -5,11 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.config.connections import bind_connections
-from agent_search_gateway.config.declarations import parse_instance_tables
-from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
-from agent_search_gateway.config.references import resolve_fetch_order, resolve_processing_pools
-from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.config.declarations import parse_declarations
+from agent_search_gateway.config.loader import load_toml
+from agent_search_gateway.config.references import resolve_fetch_order
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.requests import parse_search_request
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
@@ -28,14 +27,7 @@ READER = InstanceKey("jina", "reader")
 
 def _unified_config() -> ResolvedConfig:
     data = load_toml(FIXTURES / "unified.toml")
-    catalog = builtin_definitions()
-    declarations = parse_instance_tables(data, catalog)
-    return ResolvedConfig(
-        providers=bind_connections(data, declarations, catalog, EXAMPLE_ENV),
-        fetch_order=resolve_fetch_order(data, declarations, catalog),
-        fetch_llm=resolve_processing_pools(data, declarations),
-        retry=resolve_retry_policy(data),
-    )
+    return resolve_config(data, builtin_definitions(), EXAMPLE_ENV)
 
 
 def _planned_search(call: SearchCall) -> list[object]:
@@ -54,7 +46,7 @@ def test_legacy_agent_without_a_switch_would_now_be_enabled() -> None:
     standby = legacy["providers"]["antigravity"]["instances"][-1]
     assert standby == {"name": "standby", "interface": "web"}
     data = {"providers": {"antigravity": {"instances": [standby]}}}
-    (provider,) = parse_instance_tables(data, builtin_definitions())
+    (provider,) = parse_declarations(data, builtin_definitions())
     assert provider.instances[0].enabled is True
 
 
@@ -143,7 +135,7 @@ def test_explicit_fetch_rows_only_expand_enabled_fetch_instances() -> None:
     order = [{"provider": "empty"}, {"provider": "antigravity", "instance": "page"}]
     data = {"providers": providers, "fetch": {"order": order}}
     catalog = builtin_definitions()
-    declarations = parse_instance_tables(data, catalog)
+    declarations = parse_declarations(data, catalog)
     assert resolve_fetch_order(data, declarations, catalog) == (
         InstanceKey("antigravity", "page"),
         InstanceKey("local", "page"),
@@ -276,11 +268,21 @@ def test_generated_fetch_preserves_exact_names_and_filters_other_interfaces() ->
         "providers": {
             "local": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "responses",
                 "instances": [
-                    {**row, "model": "m"},
-                    {"interface": "processing", "enabled": True, "model": "m"},
+                    {
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        **row,
+                        "model": "m",
+                    },
+                    {
+                        "name": "processing",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "interface": "processing",
+                        "enabled": True,
+                        "model": "m",
+                    },
                 ],
             },
             "antigravity": {"command": "agy", "instances": [row]},

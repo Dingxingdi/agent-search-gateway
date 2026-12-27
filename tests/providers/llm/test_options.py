@@ -5,7 +5,7 @@ from functools import partial
 import httpx
 import pytest
 
-from agent_search_gateway.config.declarations import parse_instance_tables
+from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.options import OptionError
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
@@ -63,7 +63,7 @@ def test_disabled_llm_checks_supplied_options_with_its_own_pair(
         },
     ]
     with pytest.raises(ConfigFailure) as caught:
-        parse_instance_tables({"providers": {"mixed": {"type": "llm", "instances": rows}}}, {})
+        parse_declarations({"providers": {"mixed": {"type": "llm", "instances": rows}}}, {})
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert f"providers.mixed.instances[1].extra_body.{field}" in caught.value.message
     assert "private" not in caught.value.message
@@ -100,10 +100,18 @@ def test_search_defaults_fail_before_request_options_can_repair_them(
 ) -> None:
     alias = {
         "type": "llm",
-        "protocol": protocol,
-        "api_endpoint": endpoint,
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM_KEY"}],
-        "instances": [{"enabled": True, "model": "configured", "extra_body": body}],
+        "instances": [
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "enabled": True,
+                "model": "configured",
+                "extra_body": body,
+            }
+        ],
     }
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor({"providers": {"main": alias}}, {"LLM_KEY": "fixture"})
@@ -117,10 +125,12 @@ def test_anthropic_partial_override_inherits_required_max_tokens(budget: int) ->
         "providers": {
             "primary": {
                 "type": "llm",
-                "protocol": "anthropic",
-                "api_endpoint": "messages",
                 "instances": [
                     {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "anthropic",
+                        "endpoint": "messages",
                         "enabled": True,
                         "model": "same",
                         "extra_body": {
@@ -202,8 +212,16 @@ def test_protected_fields_rejected_even_when_equal(
     protocol: str, endpoint: str, fields: tuple[str, ...]
 ) -> None:
     item = LLMInvocation("primary", "same", {"max_tokens": 64})
-    row = {"name": "query", "enabled": True, "model": "same", "extra_body": {"max_tokens": 64}}
-    table = {"type": "llm", "protocol": protocol, "api_endpoint": endpoint, "instances": [row]}
+    row = {
+        "protocol": protocol,
+        "endpoint": endpoint,
+        "interface": "web",
+        "name": "query",
+        "enabled": True,
+        "model": "same",
+        "extra_body": {"max_tokens": 64},
+    }
+    table = {"type": "llm", "instances": [row]}
     (provider,) = declare({"providers": {"primary": table}})
     (instance,) = provider.instances
     fake = FakeLLMClient("primary")
@@ -310,8 +328,16 @@ def test_request_and_config_have_independent_validation_and_ownership(
 def test_processing_instance_and_request_enforce_same_protocol(
     protocol: str, endpoint: str, defaults: dict[str, object], invalid: dict[str, object]
 ) -> None:
-    row = {"interface": "processing", "enabled": True, "model": "fixed", "extra_body": defaults}
-    table = {"type": "llm", "protocol": protocol, "api_endpoint": endpoint, "instances": [row]}
+    row = {
+        "protocol": protocol,
+        "endpoint": endpoint,
+        "name": "processing",
+        "interface": "processing",
+        "enabled": True,
+        "model": "fixed",
+        "extra_body": defaults,
+    }
+    table = {"type": "llm", "instances": [row]}
     data = {"providers": {"primary": table}}
     (provider,) = declare(data)
     item = provider.instances[0].invocation
@@ -415,12 +441,26 @@ async def test_selected_instance_model_and_private_defaults_survive_protocol_ret
         extra["max_tokens"] = 64
     alias = {
         "type": "llm",
-        "protocol": protocol,
-        "api_endpoint": endpoint,
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM_KEY"}],
         "instances": [
-            {"name": "default", "enabled": True, "model": "configured", "extra_body": extra},
-            {"name": "lookup", "enabled": True, "model": model, "extra_body": extra},
+            {
+                "interface": "web",
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "name": "default",
+                "enabled": True,
+                "model": "configured",
+                "extra_body": extra,
+            },
+            {
+                "interface": "web",
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "name": "lookup",
+                "enabled": True,
+                "model": model,
+                "extra_body": extra,
+            },
         ],
     }
     resolved = resolve_with_postprocessor({"providers": {"main": alias}}, {"LLM_KEY": "fixture"})

@@ -1615,6 +1615,8 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
 
     def instance(model: str) -> dict[str, object]:
         return {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
             "name": model,
             "interface": "web" if model == "search" else "processing",
             "enabled": True,
@@ -1626,17 +1628,15 @@ async def test_runtime_llm_options_do_not_reach_shared_fetch_stages(
         "providers": {
             "main": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "instances": [instance(name) for name in ("search", *processing)],
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "FIXTURE"}],
             },
             "last": {
                 "type": "llm",
-                "protocol": "anthropic",
-                "api_endpoint": "messages",
                 "instances": [
                     {
+                        "protocol": "anthropic",
+                        "endpoint": "messages",
                         "enabled": True,
                         "name": "other",
                         "interface": "web",
@@ -1819,10 +1819,10 @@ def _search_view(
     providers = {
         name: {
             "type": "llm",
-            "protocol": "openai",
-            "api_endpoint": endpoint,
             "instances": [
                 {
+                    "protocol": "openai",
+                    "endpoint": endpoint,
                     "name": instance,
                     "interface": "web",
                     "model": model,

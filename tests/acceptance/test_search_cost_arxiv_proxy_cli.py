@@ -45,33 +45,38 @@ def paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
 
 
-_OPERATIONS: dict[str, dict[str, str]] = {
-    "parallel": {"web": "search", "fetch": "extract"},
-    "tavily": {"web": "search", "fetch": "extract"},
-    "firecrawl": {"web": "search", "fetch": "scrape"},
-    "exa": {"web": "search", "fetch": "contents"},
-    "linkup": {"web": "search", "fetch": "fetch"},
-    "brightdata": {"web": "request", "fetch": "request"},
-    "zenrows": {"web": "scrape", "fetch": "scrape"},
-    "decodo": {"web": "search", "fetch": "scrape"},
-    "apify": {"web": "web_search", "fetch": "web_fetch"},
-    "deepseek": {"web": "search", "fetch": "fetch"},
-    "jina": {"fetch": "reader"},
-    "brave": {"web": "web_search"},
-    "langsearch": {"web": "web_search"},
-    "nimble": {"web": "search", "fetch": "extract"},
-    "context_dev": {"web": "web_search", "fetch": "web_scrape"},
-    "valyu": {"web": "search", "academic": "search", "fetch": "contents"},
-    "core": {"academic": "search_works"},
-    "crossref": {"academic": "works"},
-    "arxiv": {"academic": "query"},
-    "openalex": {"academic": "works"},
-    "tinyfish": {"web": "search", "fetch": "fetch"},
-    "youcom": {"web": "search", "fetch": "contents"},
-    "scraperapi": {"web": "google_search", "fetch": "scrape"},
-    "scrape_do": {"web": "google_search", "fetch": "scrape"},
-    "scrapingant": {"fetch": "markdown"},
-    "baiduqianfan": {"web": "web_search"},
+def web_fetch_instances(
+    web_endpoint: str, fetch_endpoint: str, *, web: bool = True, fetch: bool = True
+) -> list[dict[str, object]]:
+    return [
+        {"name": "web", "interface": "web", "endpoint": web_endpoint, "enabled": web},
+        {"name": "fetch", "interface": "fetch", "endpoint": fetch_endpoint, "enabled": fetch},
+    ]
+
+
+_DEFAULT_INSTANCES: dict[str, list[dict[str, object]]] = {
+    "parallel": web_fetch_instances("search", "extract"),
+    "tavily": web_fetch_instances("search", "extract"),
+    "firecrawl": web_fetch_instances("search", "scrape"),
+    "exa": web_fetch_instances("search", "contents"),
+    "linkup": web_fetch_instances("search", "fetch"),
+    "brightdata": web_fetch_instances("request", "request"),
+    "zenrows": web_fetch_instances("scrape", "scrape"),
+    "decodo": web_fetch_instances("search", "scrape"),
+    "apify": web_fetch_instances("web_search", "web_fetch"),
+    "deepseek": web_fetch_instances("search", "fetch"),
+    "jina": [{"name": "fetch", "interface": "fetch", "endpoint": "reader"}],
+    "brave": [{"name": "web", "interface": "web", "endpoint": "web_search"}],
+    "langsearch": [{"name": "web", "interface": "web", "endpoint": "web_search"}],
+    "nimble": web_fetch_instances("search", "extract"),
+    "context_dev": web_fetch_instances("web_search", "web_scrape"),
+    "valyu": web_fetch_instances("search", "contents"),
+    "tinyfish": web_fetch_instances("search", "fetch"),
+    "youcom": web_fetch_instances("search", "contents"),
+    "scraperapi": web_fetch_instances("google_search", "scrape"),
+    "scrape_do": web_fetch_instances("google_search", "scrape"),
+    "scrapingant": [{"name": "fetch", "interface": "fetch", "endpoint": "markdown"}],
+    "baiduqianfan": [{"name": "web", "interface": "web", "endpoint": "web_search"}],
 }
 
 STAGES = ("judge", "content_clean", "safety", "focus_summary")
@@ -79,31 +84,16 @@ STAGES = ("judge", "content_clean", "safety", "focus_summary")
 
 def processing_instances() -> list[dict[str, object]]:
     return [
-        {"name": stage, "interface": "processing", "model": stage, "enabled": True}
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": stage,
+            "interface": "processing",
+            "model": stage,
+            "enabled": True,
+        }
         for stage in STAGES
     ]
-
-
-def native_case(
-    name: str, settings: Mapping[str, object], *, enable_pair: bool = False
-) -> dict[str, object]:
-    """Build explicit endpoint rows for the independent Search/Fetch fixture matrix."""
-    table = dict(settings)
-    endpoints: dict[str, list[dict[str, object]]] = {}
-    for interface, endpoint in _OPERATIONS[name].items():
-        if isinstance(table.get(endpoint), list):
-            continue
-        row = table.pop(interface, None)
-        if row is None and (not enable_pair or interface == "academic"):
-            continue
-        assert row is None or isinstance(row, dict)
-        endpoints.setdefault(endpoint, []).append(
-            {"name": interface, "interface": interface, "enabled": True, **(row or {})}
-        )
-    for unsupported in ("web", "fetch", "academic"):
-        if isinstance(table.get(unsupported), dict):
-            assert table.pop(unsupported) == {"enabled": False}
-    return {**table, **endpoints}
 
 
 @asynccontextmanager
@@ -123,8 +113,6 @@ async def _gateway(
         {
             "chat": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "POSTPROCESSOR"}],
             }
         },
@@ -137,23 +125,14 @@ async def _gateway(
     raw: dict[str, object] = {
         "providers": {
             **{
-                name: native_case(
-                    name,
-                    {
-                        "credentials": [
-                            {"api_url": f"https://{name}.test", "api_key_env": "TEST_KEY"}
-                        ],
-                        **(web_options or {}).get(name, {}),
-                    },
-                    enable_pair=True,
-                )
+                name: {
+                    "instances": _DEFAULT_INSTANCES[name],
+                    "credentials": [{"api_url": f"https://{name}.test", "api_key_env": "TEST_KEY"}],
+                    **(web_options or {}).get(name, {}),
+                }
                 for name in web
             },
-            **{
-                name: native_case(name, options)
-                for name, options in (academic or {}).items()
-                if isinstance(options, dict)
-            },
+            **(academic or {}),
             **additional,
         },
         "fetch_llm": {
@@ -279,23 +258,31 @@ async def test_parallel_cli_options_are_scoped_to_one_operation(paths: RuntimePa
         },
     )
     defaults = {
-        "web": {
-            "enabled": True,
-            "extra_body": {
-                "mode": "turbo",
-                "advanced_settings": {
-                    "fetch_policy": {
-                        "max_age_seconds": 3600,
-                        "timeout_seconds": 15,
-                        "disable_cache_fallback": True,
-                    }
+        "instances": [
+            {
+                "name": "web",
+                "interface": "web",
+                "endpoint": "search",
+                "enabled": True,
+                "extra_body": {
+                    "mode": "turbo",
+                    "advanced_settings": {
+                        "fetch_policy": {
+                            "max_age_seconds": 3600,
+                            "timeout_seconds": 15,
+                            "disable_cache_fallback": True,
+                        }
+                    },
                 },
             },
-        },
-        "fetch": {
-            "enabled": True,
-            "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
-        },
+            {
+                "name": "fetch",
+                "interface": "fetch",
+                "endpoint": "extract",
+                "enabled": True,
+                "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
+            },
+        ],
     }
     query = ["search", "--keywords", "retrieval"]
     async with _gateway(paths, upstream, web=("parallel",), web_options={"parallel": defaults}):
@@ -452,26 +439,27 @@ async def test_firecrawl_quoted_pdf_header_keeps_article_without_fallback(
     assert _chat_models(calls) == ["judge", "safety"]
 
 
+def _firecrawl_defaults(extra_body: dict[str, object]) -> dict[str, object]:
+    instances = web_fetch_instances("search", "scrape")
+    instances[1]["extra_body"] = extra_body
+    return {"instances": instances}
+
+
 @pytest.mark.parametrize(
     ("body_field", "firecrawl_options", "prefix"),
     [
         ("rawBase64", {}, ""),
         ("markdown", {}, ""),
         ("markdown", {}, " " * 128),
-        ("rawHtml", {"fetch": {"enabled": True, "extra_body": {"parsers": ["pdf"]}}}, ""),
+        ("rawHtml", _firecrawl_defaults({"parsers": ["pdf"]}), ""),
         (
             "rawHtml",
-            {"fetch": {"enabled": True, "extra_body": {"parsers": ["pdf"]}}},
+            _firecrawl_defaults({"parsers": ["pdf"]}),
             "data:application/pdf;base64,",
         ),
         (
             "rawHtml",
-            {
-                "fetch": {
-                    "enabled": True,
-                    "extra_body": {"formats": ["rawHtml"], "parsers": ["image"]},
-                }
-            },
+            _firecrawl_defaults({"formats": ["rawHtml"], "parsers": ["image"]}),
             "",
         ),
     ],
@@ -559,9 +547,13 @@ async def test_tavily_search_body_defers_cheap_check_and_judge_until_fetch(
 
 def _academic(options: dict[str, object]) -> dict[str, object]:
     return {
-        "arxiv": {"academic": {"enabled": True}, "credentials": [{"api_url": _ARXIV}], **options},
+        "arxiv": {
+            "instances": [{"name": "academic", "interface": "academic", "endpoint": "query"}],
+            "credentials": [{"api_url": _ARXIV}],
+            **options,
+        },
         "crossref": {
-            "academic": {"enabled": True},
+            "instances": [{"name": "academic", "interface": "academic", "endpoint": "works"}],
             "credentials": [{"api_url": "https://crossref.test"}],
         },
     }
@@ -595,14 +587,19 @@ async def test_arxiv_cli_uses_compiled_query_and_writes_paper_rows(
     options: dict[str, object] = (
         {
             "query_fields": ["abs"],
-            "academic": {
-                "enabled": True,
-                "extra_body": {
-                    "max_results": 25,
-                    "sortBy": "submittedDate",
-                    "sortOrder": "ascending",
-                },
-            },
+            "instances": [
+                {
+                    "name": "academic",
+                    "interface": "academic",
+                    "endpoint": "query",
+                    "enabled": True,
+                    "extra_body": {
+                        "max_results": 25,
+                        "sortBy": "submittedDate",
+                        "sortOrder": "ascending",
+                    },
+                }
+            ],
         }
         if custom
         else {}

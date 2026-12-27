@@ -13,7 +13,7 @@ import pytest
 
 from agent_search_gateway import runtime
 from agent_search_gateway.config.connections import ResolvedProvider, bind_connections
-from agent_search_gateway.config.declarations import parse_instance_tables
+from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.config.resolve import resolve_config
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.inputs import prefer_question
@@ -109,7 +109,7 @@ def _multi_protocol_provider(*, gemini: bool = True) -> ResolvedProvider:
         {"api_url": f"https://{name}.test", "api_key_env": name} for name in ("FIRST", "SECOND")
     ]
     data = {"providers": {"local": {"type": "llm", "instances": rows, "credentials": credentials}}}
-    declarations = parse_instance_tables(data, {})
+    declarations = parse_declarations(data, {})
     (provider,) = bind_connections(data, declarations, {}, {"FIRST": "one", "SECOND": "two"})
     return provider
 
@@ -346,13 +346,23 @@ async def test_partial_build_and_startup_error_resources(
     config = resolve_config(
         {
             "providers": {
-                "mock": {"find": [{"enabled": True}], "credentials": [{}, {}]},
+                "mock": {
+                    "instances": [
+                        {"name": "find", "interface": "web", "endpoint": "find", "enabled": True}
+                    ],
+                    "credentials": [{}, {}],
+                },
                 "local": {
                     "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
                     "instances": [
-                        {"interface": "processing", "enabled": True, "model": stage, "name": stage}
+                        {
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "interface": "processing",
+                            "enabled": True,
+                            "model": stage,
+                            "name": stage,
+                        }
                         for stage in stages
                     ],
                     "credentials": [{"api_url": "https://example.test", "api_key_env": "ENV_D"}],
@@ -424,16 +434,35 @@ async def test_fetch_only_pool_resources_close_once_at_every_runtime_boundary(
             "providers": {
                 alias: {
                     "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
                     "instances": (
                         [
-                            {"enabled": True, "model": "search"},
-                            {"interface": "processing", "enabled": True, "model": "public"},
+                            {
+                                "protocol": "openai",
+                                "endpoint": "chat_completions",
+                                "interface": "web",
+                                "name": "web",
+                                "enabled": True,
+                                "model": "search",
+                            },
+                            {
+                                "protocol": "openai",
+                                "endpoint": "chat_completions",
+                                "name": "processing",
+                                "interface": "processing",
+                                "enabled": True,
+                                "model": "public",
+                            },
                         ]
                         if alias == "public_only"
                         else [
-                            {"interface": "processing", "name": s, "model": s, "enabled": True}
+                            {
+                                "protocol": "openai",
+                                "endpoint": "chat_completions",
+                                "interface": "processing",
+                                "name": s,
+                                "model": s,
+                                "enabled": True,
+                            }
                             for s in stages
                         ]
                     ),
@@ -571,7 +600,27 @@ async def test_native_options_cannot_replace_runtime_arguments(
     if provider == "brave":
         credential["api_key_env"] = "BRAVE"
     config = resolve_config(
-        runtime_config({provider: {endpoint: [{"enabled": True}], "credentials": [credential]}}),
+        runtime_config(
+            {
+                provider: {
+                    "instances": [
+                        {
+                            "name": endpoint,
+                            "endpoint": endpoint,
+                            "interface": {
+                                "web_search": "web",
+                                "reader": "fetch",
+                                "paper_search": "academic",
+                                "works": "academic",
+                                "doi": "resolve",
+                            }[endpoint],
+                            "enabled": True,
+                        }
+                    ],
+                    "credentials": [credential],
+                }
+            }
+        ),
         builtin_definitions(),
         {**runtime_environment(), "CONTACT": "tester@example.test", "BRAVE": "fixture"},
     )

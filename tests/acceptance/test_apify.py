@@ -23,6 +23,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _completion,
     _gateway,
     _transport,
+    web_fetch_instances,
 )
 
 _SEARCH = "https://search.apify.test/v2/web-search"
@@ -333,7 +334,12 @@ async def test_only_selected_search_runs(paths: RuntimePaths, enabled: bool) -> 
     upstream = _transport(
         calls, {_FIRECRAWL: httpx.Response(200, json={"success": True, "data": {"web": [item]}})}
     )
-    options = {"apify": {**_OPTIONS["apify"], "web": {"enabled": enabled}}}
+    options = {
+        "apify": {
+            **_OPTIONS["apify"],
+            "instances": web_fetch_instances("web_search", "web_fetch", web=enabled),
+        }
+    }
     async with _gateway(
         paths, upstream, web=("apify", "firecrawl"), web_options=options
     ) as runtime:
@@ -347,7 +353,12 @@ async def test_only_selected_search_runs(paths: RuntimePaths, enabled: bool) -> 
 
 async def test_disabled_fetch_makes_no_requests(paths: RuntimePaths) -> None:
     calls: list[httpx.Request] = []
-    options = {"apify": {**_OPTIONS["apify"], "fetch": {"enabled": False}}}
+    options = {
+        "apify": {
+            **_OPTIONS["apify"],
+            "instances": web_fetch_instances("web_search", "web_fetch", fetch=False),
+        }
+    }
     async with _gateway(
         paths, _transport(calls, {}), web=("apify",), web_options=options
     ) as runtime:

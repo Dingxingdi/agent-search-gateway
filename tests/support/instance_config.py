@@ -11,11 +11,11 @@ from agent_search_gateway.providers.native.registry import builtin_definitions
 PROCESSOR_TOML = """
     [providers.local]
     type = "llm"
-    protocol = "openai"
-    api_endpoint = "responses"
     credentials = [{api_url = "https://post.test", api_key_env = "POST_KEY"}]
 
     [[providers.local.instances]]
+    protocol = "openai"
+    endpoint = "responses"
     name = "A"
     interface = "processing"
     model = "same"
@@ -36,22 +36,30 @@ EXAMPLE_TOML = """
 [providers.tavily]
 credentials = [{api_url = "https://tavily.test", api_key_env = "TAVILY_KEY"}]
 
-[[providers.tavily.search]]
+[[providers.tavily.instances]]
+interface = "web"
+endpoint = "search"
 name = "fast"
 enabled = true
 extra_body.search_depth = "basic"
 
-[[providers.tavily.search]]
+[[providers.tavily.instances]]
+interface = "web"
+endpoint = "search"
 name = "deep"
 enabled = true
 extra_body.search_depth = "advanced"
 
-[[providers.tavily.extract]]
+[[providers.tavily.instances]]
+interface = "fetch"
+endpoint = "extract"
 name = "basic"
 enabled = true
 extra_body.extract_depth = "basic"
 
-[[providers.tavily.extract]]
+[[providers.tavily.instances]]
+interface = "fetch"
+endpoint = "extract"
 name = "advanced"
 enabled = true
 extra_body.extract_depth = "advanced"
@@ -59,12 +67,14 @@ extra_body.extract_depth = "advanced"
 [providers.valyu]
 credentials = [{api_url = "https://valyu.test", api_key_env = "VALYU_KEY"}]
 
-[[providers.valyu.search]]
+[[providers.valyu.instances]]
+endpoint = "search"
 name = "general"
 interface = "web"
 enabled = true
 
-[[providers.valyu.search]]
+[[providers.valyu.instances]]
+endpoint = "search"
 name = "papers"
 interface = "academic"
 enabled = true
@@ -72,22 +82,27 @@ enabled = true
 [providers.jina]
 credentials = [{api_url = "https://jina.test"}]
 
-[[providers.jina.reader]]
+[[providers.jina.instances]]
+name = "reader"
+interface = "fetch"
+endpoint = "reader"
 enabled = true
 
 [providers.openai_main]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 credentials = [{api_url = "https://openai.test", api_key_env = "OPENAI_KEY"}]
 
 [[providers.openai_main.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 name = "papers"
 interface = "academic"
 model = "local_model"
 enabled = true
 
 [[providers.openai_main.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 name = "processor"
 interface = "processing"
 model = "local_model"
@@ -98,6 +113,7 @@ command = "agy"
 max_concurrency = 1
 
 [[providers.antigravity.instances]]
+interface = "web"
 name = "general"
 enabled = true
 
@@ -119,7 +135,7 @@ def declare(data: Mapping[str, object]) -> tuple[ProviderDeclaration, ...]:
 
 
 def native(provider: str, endpoint: str, **row: object) -> ProviderDeclaration:
-    return declare({"providers": {provider: {endpoint: [row]}}})[0]
+    return declare({"providers": {provider: {"instances": [{"endpoint": endpoint, **row}]}}})[0]
 
 
 def connect(data: Mapping[str, object], environ: Mapping[str, str]) -> tuple[ResolvedProvider, ...]:
@@ -131,15 +147,38 @@ def fetch_order(fetch: object) -> tuple[InstanceKey, ...]:
     data = {
         "providers": {
             "tavily": {
-                "search": [{"enabled": True}],
-                "extract": [
-                    {"name": "basic", "enabled": True},
-                    {"name": "advanced", "enabled": True},
-                    {"name": "disabled"},
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                    {"interface": "fetch", "endpoint": "extract", "name": "basic", "enabled": True},
+                    {
+                        "interface": "fetch",
+                        "endpoint": "extract",
+                        "name": "advanced",
+                        "enabled": True,
+                    },
+                    {
+                        "interface": "fetch",
+                        "endpoint": "extract",
+                        "enabled": False,
+                        "name": "disabled",
+                    },
                 ],
             },
-            "jina": {"reader": [{"enabled": True}]},
-            "exa": {"contents": [{}]},
+            "jina": {
+                "instances": [
+                    {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+                ]
+            },
+            "exa": {
+                "instances": [
+                    {
+                        "name": "contents",
+                        "interface": "fetch",
+                        "endpoint": "contents",
+                        "enabled": False,
+                    }
+                ]
+            },
         },
         "fetch": fetch,
     }
@@ -164,8 +203,15 @@ def runtime_config(native_providers: dict[str, object] | None = None) -> dict[st
     if native_providers is None:
         native_providers = {
             "tavily": {
-                "search": [{"enabled": True}],
-                "extract": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                    {
+                        "name": "extract",
+                        "interface": "fetch",
+                        "endpoint": "extract",
+                        "enabled": True,
+                    },
+                ],
                 "credentials": [
                     {
                         "api_key_env": "ENV_A",
@@ -175,7 +221,14 @@ def runtime_config(native_providers: dict[str, object] | None = None) -> dict[st
                 ],
             },
             "brave": {
-                "web_search": [{"enabled": True}],
+                "instances": [
+                    {
+                        "name": "web_search",
+                        "interface": "web",
+                        "endpoint": "web_search",
+                        "enabled": True,
+                    }
+                ],
                 "credentials": [
                     {
                         "api_key_env": "ENV_B",
@@ -185,8 +238,10 @@ def runtime_config(native_providers: dict[str, object] | None = None) -> dict[st
                 ],
             },
             "tinyfish": {
-                "search": [{"enabled": False}],
-                "fetch": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": False},
+                    {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": True},
+                ],
                 "credentials": [
                     {
                         "api_key_env": "ENV_C",
@@ -196,10 +251,23 @@ def runtime_config(native_providers: dict[str, object] | None = None) -> dict[st
                     }
                 ],
             },
-            "firecrawl": {"search": [{"enabled": False}], "scrape": [{"enabled": False}]},
-            "parallel": {
-                "search": [
+            "firecrawl": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": False},
                     {
+                        "name": "scrape",
+                        "interface": "fetch",
+                        "endpoint": "scrape",
+                        "enabled": False,
+                    },
+                ]
+            },
+            "parallel": {
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
                         "enabled": True,
                         "extra_body": {
                             "mode": "turbo",
@@ -211,10 +279,11 @@ def runtime_config(native_providers: dict[str, object] | None = None) -> dict[st
                                 }
                             },
                         },
-                    }
-                ],
-                "extract": [
+                    },
                     {
+                        "name": "extract",
+                        "interface": "fetch",
+                        "endpoint": "extract",
                         "enabled": True,
                         "extra_body": {
                             "advanced_settings": {
@@ -225,7 +294,7 @@ def runtime_config(native_providers: dict[str, object] | None = None) -> dict[st
                                 }
                             }
                         },
-                    }
+                    },
                 ],
                 "credentials": [
                     {
@@ -241,9 +310,16 @@ def runtime_config(native_providers: dict[str, object] | None = None) -> dict[st
             **native_providers,
             "primary": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
-                "instances": [{"interface": "processing", "enabled": True, "model": "global"}],
+                "instances": [
+                    {
+                        "name": "processing",
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
+                        "interface": "processing",
+                        "enabled": True,
+                        "model": "global",
+                    }
+                ],
                 "credentials": [
                     {
                         "api_url": "https://llm-primary.example.test",
@@ -254,9 +330,16 @@ def runtime_config(native_providers: dict[str, object] | None = None) -> dict[st
             },
             "secondary": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
-                "instances": [{"enabled": True, "model": "search"}],
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
+                        "enabled": True,
+                        "model": "search",
+                    }
+                ],
                 "credentials": [
                     {
                         "api_url": "https://llm-secondary.example.test",

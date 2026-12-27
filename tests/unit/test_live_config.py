@@ -31,7 +31,9 @@ async def test_probe_selects_only_one_named_endpoint_from_a_fresh_template(
     source = (
         live.TEMPLATE.read_text(encoding="utf-8")
         + """
-[[providers.tavily.search]]
+[[providers.tavily.instances]]
+interface = "web"
+endpoint = "search"
 name = "deep"
 enabled = false
 extra_body.search_depth = "advanced"
@@ -162,7 +164,7 @@ def test_one_probe_cannot_modify_the_next() -> None:
     assert basic.providers[0].instances[0].defaults == {}
     assert basic.retry == resolve_retry_policy(load_toml(live.TEMPLATE))
     assert live.provider_template("zenrows") == before
-    assert not before["scrape"][0]["enabled"]
+    assert not before["instances"][0]["enabled"]
 
 
 def test_enablement_respects_registered_capabilities() -> None:
@@ -180,7 +182,9 @@ def test_probe_rejects_missing_or_ambiguous_names_before_reading_credentials(
     source = (
         live.TEMPLATE.read_text(encoding="utf-8")
         + """
-[[providers.tavily.extract]]
+[[providers.tavily.instances]]
+interface = "fetch"
+endpoint = "extract"
 name = "search"
 enabled = false
 """

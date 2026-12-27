@@ -542,12 +542,31 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
             "providers": {
                 "main": {
                     "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
                     "instances": [
-                        {"name": "default", "enabled": True, "model": "m"},
-                        {"name": "exact", "enabled": True, "model": model},
-                        {"name": "oversized", "enabled": True, "model": model + "x"},
+                        {
+                            "interface": "web",
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "name": "default",
+                            "enabled": True,
+                            "model": "m",
+                        },
+                        {
+                            "interface": "web",
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "name": "exact",
+                            "enabled": True,
+                            "model": model,
+                        },
+                        {
+                            "interface": "web",
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "name": "oversized",
+                            "enabled": True,
+                            "model": model + "x",
+                        },
                     ],
                 }
             }

@@ -154,6 +154,8 @@ def same_model_scheduler(
         extra_body = {temperature = 0.1}
 
         [[providers.local.instances]]
+        protocol = "openai"
+        endpoint = "responses"
         name = "B"
         enabled = true
         interface = "processing"

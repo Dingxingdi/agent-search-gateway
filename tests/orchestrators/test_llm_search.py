@@ -54,7 +54,7 @@ async def test_same_model_instances_use_their_own_prompt_and_parser(
 ) -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     local = data["providers"]["local"]
-    local.update(protocol=protocol, api_endpoint=endpoint)
+    local["instances"][0].update(protocol=protocol, endpoint=endpoint)
     local["credentials"] = [
         {"api_url": f"https://member{i}.test", "api_key_env": f"KEY{i}"} for i in range(2)
     ]
@@ -64,6 +64,8 @@ async def test_same_model_instances_use_their_own_prompt_and_parser(
     for name, interface, temperature in rows:
         local["instances"].append(
             {
+                "protocol": protocol,
+                "endpoint": endpoint,
                 "name": name,
                 "interface": interface,
                 "enabled": True,

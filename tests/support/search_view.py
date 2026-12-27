@@ -78,7 +78,7 @@ def _native_binding(provider: PooledWebProvider | PooledAcademicProvider) -> Bou
         interface=interface,
         order=0,
         enabled=True,
-        path=f"providers.{provider.name}.{endpoint}[0]",
+        path=f"providers.{provider.name}.instances[0]",
         binding=binding,
         policy=policy,
         _defaults=provider._configured.get("search", {}),

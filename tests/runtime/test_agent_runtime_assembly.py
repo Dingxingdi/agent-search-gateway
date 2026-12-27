@@ -57,8 +57,8 @@ def _agent_instances(command: Path, **settings: object) -> ResolvedConfig:
         "command": str(command),
         "max_concurrency": 1,
         "instances": [
-            {"name": "default", "enabled": True},
-            {"name": "pinned", "enabled": True, "model": "pin"},
+            {"interface": "web", "name": "default", "enabled": True},
+            {"interface": "web", "name": "pinned", "enabled": True, "model": "pin"},
         ],
         **settings,
     }
@@ -192,7 +192,14 @@ def agent_config(command: str, *, model: str | None = None) -> dict[str, object]
             "antigravity": {
                 "command": command,
                 "max_concurrency": 1,
-                "instances": [{"enabled": True, **({} if model is None else {"model": model})}],
+                "instances": [
+                    {
+                        "interface": "web",
+                        "name": "web",
+                        "enabled": True,
+                        **({} if model is None else {"model": model}),
+                    }
+                ],
             }
         }
     )
@@ -350,14 +357,14 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
             selected = {
                 "command": str(command),
                 "timeout_seconds": timeout,
-                "instances": [{"enabled": True}],
+                "instances": [{"interface": "web", "name": "web", "enabled": True}],
                 "pass_env": ["AGENT_OPTION_A"],
             }
         else:
             unselected = {
                 "command": str(command),
                 "timeout_seconds": timeout,
-                "instances": [{"enabled": True, "model": "pin"}],
+                "instances": [{"interface": "web", "name": "web", "enabled": True, "model": "pin"}],
                 "pass_env": ["AGENT_OPTION_B"],
             }
     raw = agent_config("unused")
@@ -440,7 +447,7 @@ async def test_agent_rate_is_shared_by_models_with_configured_wait_budget(
         "min_interval_seconds": 60,
         "timeout_seconds": 120,
         "instances": [
-            {"name": name, "model": name, "enabled": True}
+            {"interface": "web", "name": name, "model": name, "enabled": True}
             for name in ("first-model", "second-model")
         ],
     }
@@ -498,8 +505,18 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
     assert isinstance(providers, dict)
     providers.update(
         {
-            "openalex": {"works": [{"enabled": True}], "credentials": [{"api_key_env": "ENV_A"}]},
-            "crossref": {"works": [{"enabled": True}], "credentials": [{}]},
+            "openalex": {
+                "instances": [
+                    {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+                ],
+                "credentials": [{"api_key_env": "ENV_A"}],
+            },
+            "crossref": {
+                "instances": [
+                    {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+                ],
+                "credentials": [{}],
+            },
         }
     )
     providers["secondary"]["instances"][0]["enabled"] = True
@@ -584,9 +601,9 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
         min_interval_seconds=3,
         timeout_seconds=7,
         instances=[
-            {"enabled": True},
-            {"enabled": True, "interface": "academic", "model": "papers"},
-            {"enabled": True, "interface": "fetch", "model": "body"},
+            {"interface": "web", "name": "web", "enabled": True},
+            {"name": "academic", "enabled": True, "interface": "academic", "model": "papers"},
+            {"name": "fetch", "enabled": True, "interface": "fetch", "model": "body"},
         ],
     ).providers[-1]
     config = declaration.agent
@@ -692,7 +709,7 @@ def _agent_fetch(
         max_concurrency=capacity.limit,
         min_interval_seconds=10,
         pass_env=["INCLUDED"],
-        instances=[{"interface": "fetch", "enabled": True}],
+        instances=[{"name": "fetch", "interface": "fetch", "enabled": True}],
     ).providers[-1]
     config = declaration.agent
     assert config is not None
@@ -714,7 +731,7 @@ async def test_agent_rejects_all_fetch_overrides_and_foreign_reservations(tmp_pa
     other = _agent_fetch(tmp_path / "missing", gate)
     url = normalize_url("https://example.test")
     config = _agent_instances(
-        tmp_path / "missing", instances=[{"interface": "fetch", "enabled": True}]
+        tmp_path / "missing", instances=[{"name": "fetch", "interface": "fetch", "enabled": True}]
     )
     async with aclosing(
         await build_bindings(config, http_client_factory=CountingAsyncClient)

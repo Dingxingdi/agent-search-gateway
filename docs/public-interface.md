@@ -33,7 +33,7 @@ Both executables provide `search [--keywords TERM ...] [--question TEXT] [--prov
 
 Run `asg status` to find the exact, case-sensitive provider and instance names. Provider names cannot contain a colon. Each entry accepts only optional `instance` and `extra_body` fields. Use an enabled `web` or `academic` instance. Unknown or disabled targets, Fetch-only instances, internal roles and invalid overrides fail the entire request before scheduling. Validation covers even calls that lack inputs.
 
-The gateway follows provider declaration order and then request array order. JSON key order has no effect. An entry without `instance` expands to all enabled search instances of its provider, Web before Academic and in endpoint and row order within each interface. Each gets an independent copy of its defaults. With both template Valyu searches enabled, `{"valyu":[{},{"instance":"web"}]}` requests Web, Academic and Web, with three potential charges. A single explicit `web` entry excludes Academic even with `include_others`. Incompatible inputs skip the affected calls. arXiv requires keywords, LLMs and Agents require the question, and Parallel can use a distinct question as its objective unless already supplied. There is no translation or rewriting.
+The gateway follows provider declaration order and then request array order. JSON key order has no effect. An entry without `instance` expands to all enabled search instances of its provider, Web before Academic and in instance array order within each interface. Each gets an independent copy of its defaults. With both template Valyu searches enabled, `{"valyu":[{},{"instance":"web"}]}` requests Web, Academic and Web, with three potential charges. A single explicit `web` entry excludes Academic even with `include_others`. Incompatible inputs skip the affected calls. arXiv requires keywords, LLMs and Agents require the question, and Parallel can use a distinct question as its objective unless already supplied. There is no translation or rewriting.
 
 Enabled Linkup `search` requires `extra_body.depth` (for example `"standard"`). Enabled alphaXiv `discover_papers` requires `extra_body.difficulty`. Each enabled LLM instance needs a nonblank `model` and accepts protocol-specific `extra_body`. Antigravity accepts an optional configured model and no native options. Request-level `interface` and `model` selectors are rejected. Add a separate instance and restart to offer another model.
 
@@ -50,11 +50,16 @@ Use this complete configuration with the [migration steps](../README.md#provider
 ```toml
 [providers.deepseek]
 credential_strategy = "round_robin"
-[[providers.deepseek.search]]
+[[providers.deepseek.instances]]
+interface = "web"
+endpoint = "search"
 name = "web"
 enabled = true
 
-[[providers.deepseek.fetch]]
+[[providers.deepseek.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
 enabled = true
 
 [[providers.deepseek.credentials]]
@@ -66,8 +71,6 @@ min_interval_seconds = 0.5
 
 [providers.deepseek_llm]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 
 [[providers.deepseek_llm.credentials]]
 api_url = "https://api.deepseek.com"
@@ -77,21 +80,33 @@ rate_limits = [{ requests = 10, period_seconds = 60 }]
 min_interval_seconds = 0.5
 
 [[providers.deepseek_llm.instances]]
+name = "web"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "web"
 enabled = true
 model = "example-model"
 
 [[providers.deepseek_llm.instances]]
+name = "academic"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "academic"
 enabled = true
 model = "example-model"
 
 [[providers.deepseek_llm.instances]]
+name = "fetch"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "fetch"
 enabled = true
 model = "example-model"
 
 [[providers.deepseek_llm.instances]]
+name = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "processing"
 enabled = true
 model = "example-model"
@@ -103,19 +118,24 @@ credential_strategy = "fill_first"
 api_url = "https://api.valyu.ai"
 api_key_env = "KEY_C"
 
-[[providers.valyu.search]]
+[[providers.valyu.instances]]
+endpoint = "search"
 name = "web"
 interface = "web"
 enabled = true
 extra_body.max_num_results = 5
 
-[[providers.valyu.search]]
+[[providers.valyu.instances]]
+endpoint = "search"
 name = "academic"
 interface = "academic"
 enabled = true
 extra_body.max_num_results = 10
 
-[[providers.valyu.contents]]
+[[providers.valyu.instances]]
+name = "contents"
+interface = "fetch"
+endpoint = "contents"
 enabled = true
 extra_body.extract_effort = "normal"
 
@@ -126,14 +146,17 @@ pass_env = []
 max_concurrency = 1
 
 [[providers.antigravity.instances]]
+name = "web"
 interface = "web"
 enabled = true
 
 [[providers.antigravity.instances]]
+name = "academic"
 interface = "academic"
 enabled = true
 
 [[providers.antigravity.instances]]
+name = "fetch"
 interface = "fetch"
 enabled = true
 
@@ -286,7 +309,7 @@ Use an entry’s `extra_body` for native Search fields. Fetch accepts a single C
 |---|---|---|
 | `search` | `extra_body` on a native endpoint row or LLM instance | One entry per selection, with optional expansion |
 | `fetch` | `extra_body` on a native endpoint row or LLM instance | `options.<provider>.extra_body` then `options.<provider>.instances.<name>.extra_body` |
-| OA lookup | `extra_body` on `[[providers.unpaywall.doi]]` | Configuration only, on an eligible normalized DOI cache miss |
+| OA lookup | `extra_body` on `[[providers.unpaywall.instances]]` (`endpoint = "doi"`) | Configuration only, on an eligible normalized DOI cache miss |
 | Fetch LLM stages | `extra_body` on the referenced `processing` instance | Configuration only |
 
 Provider-wide Fetch overrides apply to all enabled Fetch instances of that provider. Named overrides apply last. Every layer is validated before cache lookup. Neither changes selection or priority. An Agent entry accepts no `extra_body`. Requests cannot change a model, executable, flags, credentials, endpoints, proxy, transport or rate settings.
@@ -301,9 +324,11 @@ Keep secrets in the credential system. Option values reach the provider and can 
 
 ### HTTP provider configuration
 
-Declare each provider once. Give each operation its own `[[providers.<name>.<endpoint>]]` or `[[providers.<name>.instances]]` row. Each row defaults to disabled. Native names default to the endpoint. LLM and Agent names default to the interface, which defaults to `web`. Names must be unique within a provider, including disabled rows. See [provider configuration migration](../README.md#provider-configuration-migration).
+Declare each provider once. Use one `[[providers.<name>.instances]]` row per operation. Every row needs a nonblank `name` and `interface`, even when disabled. Names are case-sensitive and unique within a provider. Omitted `enabled` means `true`. Before restarting, set `enabled = false` on previously disabled instances, including old Agent rows already carrying a name and interface. See [provider configuration migration](../README.md#provider-configuration-migration).
 
-**Breaking configuration change:** every enabled or referenced HTTP Web, academic, OA and LLM provider requires a nonempty ordered `credentials` array, declared with `[[providers.<name>.credentials]]`. Put existing endpoint fields, environment-variable authentication references and optional limits in each member. Endpoint names remain `api_url` or the provider's existing dedicated fields; TinyFish retains both `search_api_url` and `fetch_api_url`. Provider tables retain `use_proxy`, shared options and LLM protocol settings. Endpoint and instance rows carry their own defaults. Configure Search defaults separately from Fetch invocations. Write provider fields before its first credentials table and use full paths for subsequent business subtables.
+Native rows require a registered `endpoint` and a supported interface. LLM rows require both `protocol` and `endpoint`. Agent rows accept an optional model and reject `protocol`, `endpoint` and `extra_body`. The array determines declaration order. Old endpoint arrays, provider-level `protocol` and `api_endpoint` are rejected.
+
+**Breaking configuration change:** every enabled or referenced HTTP Web, academic, OA and LLM provider requires a nonempty ordered `credentials` array, declared with `[[providers.<name>.credentials]]`. Put existing endpoint fields, environment-variable authentication references and optional limits in each member. Endpoint names remain `api_url` or the provider's existing dedicated fields; TinyFish retains both `search_api_url` and `fetch_api_url`. Provider tables retain `use_proxy` and shared options. Each instance carries its own defaults. Configure Search defaults separately from Fetch invocations. Write provider fields before its first credentials table and use full paths for subsequent business subtables.
 
 Old provider-level endpoint/authentication/limit fields and `default_max_concurrency`, including mixed old/new configurations, are rejected with migration errors. Move them manually into each member. To retain previous concurrency, explicitly set its former value on each applicable member; omission now means no capacity gate. Upgrades do not convert user configuration.
 
@@ -319,7 +344,10 @@ For example, two independently configured Jina endpoints can omit all limits:
 [providers.jina]
 credential_strategy = "round_robin"
 
-[[providers.jina.reader]]
+[[providers.jina.instances]]
+name = "reader"
+interface = "fetch"
+endpoint = "reader"
 enabled = true
 
 [[providers.jina.credentials]]
@@ -347,7 +375,7 @@ Nimble (`nimble`), Context.dev (`context_dev`) and Valyu (`valyu`) each support 
 
 Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"context_dev":[{"instance":"web_search"}]}'`, shorten an overlong query or select another enabled Search provider.
 
-Academic Valyu uses a `[[providers.valyu.search]]` row with `interface = "academic"`. Paper search records can have sparse metadata. The actual Valyu result ID is retained internally as `source_id`, without a new public identifier; `sources` lists provider names. Whole-paper ID granularity and cross-query stability are not required. Missing DOI/arXiv identifiers and insufficient bibliographic evidence may leave duplicate papers. Only an explicitly supplied abstract populates `abstract`. The gateway discards descriptions and content excerpts. Valyu shares one credential pool across Web, Academic and Fetch. Standard Valyu Search can retrieve and charge for upstream content discarded by the gateway. Optional settings `response_length` and `max_num_results` do not enforce a shared billing cap. [Background on Valyu billing](https://github.com/Dingxingdi/agent-search-gateway/issues/119) Larger academic pages can increase the number of uncached DOIs sent to an enabled OA resolver.
+Academic Valyu uses a `[[providers.valyu.instances]]` (`endpoint = "search"`) row with `interface = "academic"`. Paper search records can have sparse metadata. The actual Valyu result ID is retained internally as `source_id`, without a new public identifier; `sources` lists provider names. Whole-paper ID granularity and cross-query stability are not required. Missing DOI/arXiv identifiers and insufficient bibliographic evidence may leave duplicate papers. Only an explicitly supplied abstract populates `abstract`. The gateway discards descriptions and content excerpts. Valyu shares one credential pool across Web, Academic and Fetch. Standard Valyu Search can retrieve and charge for upstream content discarded by the gateway. Optional settings `response_length` and `max_num_results` do not enforce a shared billing cap. [Background on Valyu billing](https://github.com/Dingxingdi/agent-search-gateway/issues/119) Larger academic pages can increase the number of uncached DOIs sent to an enabled OA resolver.
 
 ### Migrating dblp to v1
 
@@ -355,14 +383,14 @@ When `api_url` is omitted, dblp sends publication searches to `https://api.dblp.
 
 Upgrading leaves installed TOML intact. Edit the existing `[[providers.dblp.credentials]]` URL and replace both `min_interval_seconds` and `rate_limits`. Check custom endpoints before copying either policy. The 2026-12-23 checks observed the following windows.
 
-- For identified access, set `extra_body.app` in `[[providers.dblp.search_publ]]` to the [template identifier](../config.example.toml) for your release. Use 0.5 s between starts and both 20/10 s and 120/60 s. No daily window was advertised.
+- For identified access, set `extra_body.app` in `[[providers.dblp.instances]]` (`endpoint = "search_publ"`) to the [template identifier](../config.example.toml) for your release. Use 0.5 s between starts and both 20/10 s and 120/60 s. No daily window was advertised.
 - For anonymous access, remove the identifier. Use 1 s between starts and all three windows of 10/10 s, 60/60 s and 600/86400 s.
 
 After editing, restart the daemon. To disable dblp, set `enabled = false` and restart. The adapter supplies no implicit `app`. Each HTTP attempt counts against the credential's rolling limits, even with an overridden `app`. A restart clears local history. Other clients can still consume the upstream quota. Valid empty XML hits succeed, HTML challenges fail protocol validation, and HTTP 429 follows shared retry and cooldown rules.
 
 ### ZenRows and Decodo
 
-Both providers start disabled. Enable each desired instance independently with `enabled = true`. ZenRows uses two `[[providers.zenrows.scrape]]` rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Supply the corresponding environment variables and restart the daemon.
+Both providers start disabled. Enable each desired instance independently with `enabled = true`. ZenRows uses two `[[providers.zenrows.instances]]` (`endpoint = "scrape"`) rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Supply the corresponding environment variables and restart the daemon.
 
 | Provider | Member `api_url` | Example `api_key_env` | Adapter paths |
 |---|---|---|---|
@@ -461,7 +489,7 @@ To roll back, restore the previous configuration and matching binaries together.
 
 [All three endpoints](../README.md#alphaxiv-paper-search-and-fetch) start disabled. All instances use one ordered credentials array with the full `api_url` of `https://api.alphaxiv.org/mcp/v1` and a Bearer key resolved through `api_key_env` (sample name `ALPHAXIV_API_KEY`). Supply the key to the daemon and restart after edits.
 
-**Search.** Enable `[[providers.alphaxiv.discover_papers]]` and `[[providers.alphaxiv.lookup_paper]]` independently. Select each by its endpoint name. If both are enabled and selected, each gets its own reservation.
+**Search.** Enable `[[providers.alphaxiv.instances]]` (`endpoint = "discover_papers"`) and `[[providers.alphaxiv.instances]]` (`endpoint = "lookup_paper"`) independently. Select each by its configured instance name. If both are enabled and selected, each gets its own reservation.
 
 | Search input per entry | First attempt |
 |---|---|
@@ -473,7 +501,7 @@ Configure `extra_body.difficulty` as a finite number from 1 through 10. Booleans
 
 Declare discovery before lookup to preserve that source order when expanding both, regardless of completion order. A successful branch, including an empty result, survives a sibling failure without replay. Paper aggregation handles duplicate identifiers. Preview text alone cannot supply a full abstract.
 
-**Fetch.** Set `enabled = true` under `[[providers.alphaxiv.get_paper_content]]`. On a cache miss, eligible normalized HTTP(S) links use `arxiv.org/abs/{id}`, `arxiv.org/pdf/{id}` or `alphaxiv.org/abs/{id}`. The corresponding `www` hosts, modern arXiv IDs with a version and the optional `.pdf` suffix on PDF paths are accepted. Userinfo, unexpected ports, extra query data and lookalike hosts disqualify the URL for alphaXiv. Other providers can still try it.
+**Fetch.** Set `enabled = true` under `[[providers.alphaxiv.instances]]` (`endpoint = "get_paper_content"`). On a cache miss, eligible normalized HTTP(S) links use `arxiv.org/abs/{id}`, `arxiv.org/pdf/{id}` or `alphaxiv.org/abs/{id}`. The corresponding `www` hosts, modern arXiv IDs with a version and the optional `.pdf` suffix on PDF paths are accepted. Userinfo, unexpected ports, extra query data and lookalike hosts disqualify the URL for alphaXiv. Other providers can still try it.
 
 A selected read sends the paper URL, preserving any version, and `fullText=true` to `get_paper_content`. Fetch accepts no tuning fields. It uses extracted text without downloading a PDF or requesting a generated report. A missing paper permits fallback. The landing page and PDF have distinct URL cache entries.
 
@@ -500,9 +528,9 @@ Under `[input_limits]`, the defaults are `llm_request_body_bytes = 131072` for t
 
 ### LLM endpoint configuration
 
-For each custom LLM, set `type = "llm"` under `[providers.<name>]`. Set both `protocol` and `api_endpoint` on each alias. Each credential's `api_key_env` names the daemon environment variable containing its key. The gateway appends the fixed path to the credential's `api_url`. Use a base URL without the endpoint suffix.
+For each custom LLM, set `type = "llm"` under `[providers.<name>]`. Set both `protocol` and `endpoint` on each instance. All credentials must support all enabled pairs and models in the pool. Each credential's `api_key_env` names the daemon environment variable containing its key. The gateway appends the fixed path to the credential's `api_url`. Use a base URL without the endpoint suffix.
 
-| `protocol` / `api_endpoint` | Example base URL | Fixed path | Request headers |
+| `protocol` / `endpoint` | Example base URL | Fixed path | Request headers |
 |---|---|---|---|
 | `openai` / `chat_completions` | `https://api.openai.com` | `/v1/chat/completions` | Bearer authorization |
 | `openai` / `responses` | `https://api.openai.com` | `/v1/responses` | Bearer authorization |

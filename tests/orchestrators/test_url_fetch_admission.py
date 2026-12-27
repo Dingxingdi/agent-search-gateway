@@ -103,7 +103,9 @@ async def test_encoded_fetch_target_is_checked_before_singleflight_without_optio
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["zenrows"] = {
         "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
-        "scrape": [{"name": "reader", "enabled": True}],
+        "instances": [
+            {"interface": "fetch", "endpoint": "scrape", "name": "reader", "enabled": True}
+        ],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})
     store = URLStore()
@@ -130,11 +132,11 @@ async def test_invalid_tail_override_cannot_join_an_existing_fetch(
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["tavily"] = {
         "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
-        "search": [{"name": "search", "enabled": True}],
-        "extract": [
-            {"name": "basic", "enabled": True},
-            {"name": "tail", "enabled": True},
-            {"name": "off"},
+        "instances": [
+            {"interface": "web", "endpoint": "search", "name": "search", "enabled": True},
+            {"interface": "fetch", "endpoint": "extract", "name": "basic", "enabled": True},
+            {"interface": "fetch", "endpoint": "extract", "name": "tail", "enabled": True},
+            {"interface": "fetch", "endpoint": "extract", "name": "off", "enabled": False},
         ],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})

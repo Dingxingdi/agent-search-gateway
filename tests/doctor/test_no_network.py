@@ -36,12 +36,16 @@ async def test_doctor_without_enabled_open_websearch_skips_runtime_and_http_clie
         with paths.config_file.open("a") as target:
             target.write(
                 "[providers.open_websearch]\n"
-                "search = [{enabled = false}]\nfetch_web = [{enabled = false}]\n"
+                '[[providers.open_websearch.instances]]\nname = "search"\n'
+                'interface = "web"\nendpoint = "search"\nenabled = false\n'
+                '[[providers.open_websearch.instances]]\nname = "fetch_web"\n'
+                'interface = "fetch"\nendpoint = "fetch_web"\nenabled = false\n'
             )
     elif web_provider == "langsearch":
         with paths.config_file.open("a") as target:
             target.write(
-                "[providers.langsearch]\nweb_search = [{enabled = true}]\n"
+                '[[providers.langsearch.instances]]\nname = "web_search"\n'
+                'interface = "web"\nendpoint = "web_search"\nenabled = true\n'
                 "[[providers.langsearch.credentials]]\n"
                 'api_url = "https://langsearch.example.test"\n'
                 'api_key_env = "TEST_LANGSEARCH"\n'
@@ -87,7 +91,8 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
         target.write(
             "[providers.antigravity]\n"
             'command = "/missing/agy"\n'
-            "[[providers.antigravity.instances]]\nenabled = true\n"
+            '[[providers.antigravity.instances]]\nname = "web"\n'
+            'interface = "web"\nenabled = true\n'
         )
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -112,7 +117,10 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
     field = "api_" + "key_env"
     with paths.config_file.open("a") as target:
         target.write(
-            '[[providers.primary.instances]]\nenabled = true\nmodel = "search"\n'
+            '[[providers.primary.instances]]\nname = "web"\n'
+            'interface = "web"\nprotocol = "openai"\n'
+            'endpoint = "chat_completions"\nenabled = true\n'
+            'model = "search"\n'
             '[[fetch_llm.providers]]\nprovider = "public_only"\ninstance = "processing"\n'
         )
         for stage in ("judge", "safety", "content_clean", "focus_summary"):
@@ -120,10 +128,7 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
                 f'[[fetch_llm.{stage}.providers]]\nprovider = "stage_only"\ninstance = "{stage}"\n'
             )
         for alias in ("public_only", "stage_only"):
-            target.write(
-                f'[providers.{alias}]\ntype = "llm"\nprotocol = "openai"\n'
-                'api_endpoint = "chat_completions"\n'
-            )
+            target.write(f'[providers.{alias}]\ntype = "llm"\n')
             names = (
                 ("processing",)
                 if alias == "public_only"
@@ -132,6 +137,7 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
             for name in names:
                 target.write(
                     f'[[providers.{alias}.instances]]\nname = "{name}"\n'
+                    'protocol = "openai"\nendpoint = "chat_completions"\n'
                     f'interface = "processing"\nenabled = true\nmodel = "unknown-{name}-model"\n'
                 )
             for index in range(2):
@@ -185,17 +191,38 @@ async def test_doctor_disabled_and_unreferenced_credentials_stay_local(
     llm.update(
         {
             "open_websearch": {
-                "search": [{"enabled": False}],
-                "fetch_web": [{"enabled": False}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": False},
+                    {
+                        "name": "fetch_web",
+                        "interface": "fetch",
+                        "endpoint": "fetch_web",
+                        "enabled": False,
+                    },
+                ],
                 "credentials": [{"api_url": "https://unused.example.test"}],
             },
             "tavily": {
-                "search": [{"enabled": False}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
+                ],
                 "credentials": [{"api_key_env": "MISSING_ENV"}],
             },
-            "openalex": {"works": [{"enabled": False}], "credentials": [dormant]},
+            "openalex": {
+                "instances": [
+                    {
+                        "name": "works",
+                        "interface": "academic",
+                        "endpoint": "works",
+                        "enabled": False,
+                    }
+                ],
+                "credentials": [dormant],
+            },
             "unpaywall": {
-                "doi": [{"enabled": False}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": False}
+                ],
                 "credentials": [
                     {
                         "contact_email_env": "MISSING_CONTACT",
@@ -207,8 +234,6 @@ async def test_doctor_disabled_and_unreferenced_credentials_stay_local(
     )
     llm["unused"] = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
         "credentials": [{"api_key_env": "MISSING_ENV"}],
     }
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)

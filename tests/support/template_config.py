@@ -162,7 +162,7 @@ def resolve_dblp_template(*, anonymous: bool) -> ResolvedConfig:
     raw = tomllib.loads(source)
     if anonymous:
         provider = raw["providers"]["dblp"]
-        body = provider["search_publ"][0].pop("extra_body")
+        body = provider["instances"][0].pop("extra_body")
         assert body.keys() == {"app"}
         provider["credentials"][0].update(anonymous_dblp_rates(source))
     return resolve_config(raw, builtin_definitions(), stub_environment(raw))
@@ -185,11 +185,14 @@ def assert_fresh_template(path: Path) -> None:
         if instance_key.provider in {"openai_main", "antigravity"}:
             continue
         assert endpoint is not None
-        rows = providers[instance_key.provider][endpoint]
-        [row] = [item for item in rows if item.get("name", endpoint) == instance_key.instance]
-        fields: dict[str, object] = {"enabled": enabled}
-        if instance_key.instance != endpoint:
-            fields.update(name=instance_key.instance, interface=interface)
+        rows = providers[instance_key.provider]["instances"]
+        [row] = [item for item in rows if item["name"] == instance_key.instance]
+        fields: dict[str, object] = {
+            "name": instance_key.instance,
+            "interface": interface,
+            "endpoint": endpoint,
+            "enabled": enabled,
+        }
         if defaults:
             fields["extra_body"] = defaults
         assert row == fields, instance_key
@@ -226,8 +229,6 @@ def assert_fresh_template(path: Path) -> None:
     assert providers["openai_main"] == {
         "type": "llm",
         "use_proxy": True,
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
         "credentials": [
             {
                 "api_url": "https://api.openai.com",
@@ -236,7 +237,15 @@ def assert_fresh_template(path: Path) -> None:
             }
         ],
         "instances": [
-            {"interface": role, "enabled": True, "model": "gpt-4o-mini", "extra_body": {}}
+            {
+                "name": role,
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": role,
+                "enabled": True,
+                "model": "gpt-4o-mini",
+                "extra_body": {},
+            }
             for role in ("web", "processing")
         ],
     }
@@ -249,12 +258,12 @@ def assert_fresh_template(path: Path) -> None:
         "max_concurrency": 1,
         "timeout_seconds": 300,
         "pass_env": [],
-        "instances": [{"interface": "web", "enabled": True}],
+        "instances": [{"name": "web", "interface": "web", "enabled": True}],
     }
 
     unpaywall = providers["unpaywall"]
     contact = "UNPAYWALL_CONTACT_EMAIL"
-    assert unpaywall["doi"][0]["enabled"] is False
+    assert unpaywall["instances"][0]["enabled"] is False
     [member] = unpaywall["credentials"]
     assert member["api_url"] == "https://api.unpaywall.org/v2"
     assert member["contact_email_env"] == contact
@@ -271,7 +280,7 @@ def assert_fresh_template(path: Path) -> None:
         key for key, _, _, role, enabled, _, _ in expected if role == "fetch" and enabled
     )
 
-    unpaywall["doi"][0]["enabled"] = True
+    unpaywall["instances"][0]["enabled"] = True
     with pytest.raises(ConfigFailure) as error:
         resolve_config(raw, registry, env)
     assert error.value.code == "config_error"

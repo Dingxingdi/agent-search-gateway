@@ -25,19 +25,33 @@ _WEB_PROVIDERS = sorted(_SEARCH.keys() | _FETCH.keys())
 
 
 def _unsupported_field(provider: str, field: str | None = None) -> str:
-    names = ", ".join(case.endpoint for case in ENDPOINT_CASES if case.provider == provider)
-    path = f"providers.{provider}" if field is None else f"providers.{provider}.{field}"
-    return f"{path} has an unsupported field. Use endpoint arrays for {names}."
+    if field is None:
+        return f"providers.{provider} contains an unknown config key"
+    return f"providers.{provider}.{field} is not supported"
 
 
 def test_native_declaration_linkup_only_requires_depth_for_enabled_search() -> None:
-    assert not native("linkup", "search").active
-    assert native("linkup", "fetch", enabled=True).active
-    with pytest.raises(ConfigFailure, match=r"search\[0\]\.extra_body\.depth"):
-        native("linkup", "search", enabled=True)
-    assert native("linkup", "search", enabled=True, extra_body={"depth": "deep"}).active
+    assert not native("linkup", "search", name="search", interface="web", enabled=False).active
+    assert native("linkup", "fetch", name="fetch", interface="fetch", enabled=True).active
+    with pytest.raises(ConfigFailure, match=r"instances\[0\]\.extra_body\.depth"):
+        native("linkup", "search", name="search", interface="web", enabled=True)
+    assert native(
+        "linkup",
+        "search",
+        name="search",
+        interface="web",
+        enabled=True,
+        extra_body={"depth": "deep"},
+    ).active
     with pytest.raises(ConfigFailure):
-        native("linkup", "search", extra_body={"depth": False})
+        native(
+            "linkup",
+            "search",
+            name="search",
+            interface="web",
+            enabled=False,
+            extra_body={"depth": False},
+        )
 
 
 @pytest.mark.parametrize(
@@ -56,25 +70,33 @@ def test_native_declaration_linkup_only_requires_depth_for_enabled_search() -> N
 )
 def test_native_declaration_rejects_invalid_disabled_fields(key: str, value: object) -> None:
     with pytest.raises(ConfigFailure) as caught:
-        native("tavily", "search", **{key: value})
-    assert "providers.tavily.search[0]" in str(caught.value)
+        native(
+            "tavily",
+            "search",
+            **{"name": "search", "interface": "web", "enabled": False, key: value},
+        )
+    assert "providers.tavily.instances[0]" in str(caught.value)
     assert "private" not in str(caught.value)
 
 
 def test_enabled_linkup_requires_explicit_search_depth() -> None:
     registry = builtin_definitions()
     table = {
-        "search": [{"enabled": True}],
-        "fetch": [{"enabled": True}],
+        "instances": [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+            {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": True},
+        ],
         "credentials": [{"api_key_env": "KEY", "api_url": "https://linkup.example/?id=1"}],
     }
     data = {"providers": {"linkup": table}}
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor(data, {"KEY": "fixture"}, catalog=registry)
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert "providers.linkup.search[0].extra_body.depth is required" in str(caught.value)
+    assert "providers.linkup.instances[0].extra_body.depth is required" in str(caught.value)
 
-    table["search"] = [{"enabled": False}]
+    rows = table["instances"]
+    assert isinstance(rows, list)
+    rows[0]["enabled"] = False
     [provider, _] = resolve_with_postprocessor(data, {"KEY": "fixture"}, catalog=registry).providers
     assert [(i.interface, i.defaults) for i in provider.instances if i.enabled] == [("fetch", {})]
 
@@ -82,7 +104,15 @@ def test_enabled_linkup_requires_explicit_search_depth() -> None:
 @pytest.mark.parametrize("enabled", [False, True])
 def test_linkup_rejects_invalid_configured_depth_without_exposing_it(enabled: bool) -> None:
     table = {
-        "search": [{"enabled": enabled, "extra_body": {"depth": "invalid-private-depth"}}],
+        "instances": [
+            {
+                "name": "search",
+                "interface": "web",
+                "endpoint": "search",
+                "enabled": enabled,
+                "extra_body": {"depth": "invalid-private-depth"},
+            }
+        ],
         "credentials": [{"api_key_env": "KEY", "api_url": "https://linkup.example/"}],
     }
     with pytest.raises(ConfigFailure) as caught:
@@ -91,7 +121,7 @@ def test_linkup_rejects_invalid_configured_depth_without_exposing_it(enabled: bo
             {"KEY": "fixture"},
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert "providers.linkup.search[0].extra_body" in str(caught.value)
+    assert "providers.linkup.instances[0].extra_body" in str(caught.value)
     assert "invalid-private-depth" not in str(caught.value)
 
 
@@ -107,16 +137,26 @@ def test_fetch_only_endpoint_query_check_does_not_require_search_default() -> No
         )
     }
     table = {
-        "fetch": [{"enabled": True}],
+        "instances": [
+            {"name": "fetch", "interface": "fetch", "endpoint": "fetch"},
+            {
+                "name": "search",
+                "endpoint": "search",
+                "interface": "web",
+                "enabled": False,
+                "extra_body": {},
+            },
+        ],
         "credentials": [{"api_key_env": "KEY", "api_url": "https://custom.example/?id=1"}],
-        "search": [{"enabled": False, "extra_body": {}}],
     }
     data = {"providers": {"custom": table}}
     [provider, _] = resolve_with_postprocessor(data, {"KEY": "fixture"}, catalog=registry).providers
     assert [(i.interface, i.defaults) for i in provider.instances if i.enabled] == [("fetch", {})]
 
-    table["search"] = [{"enabled": True, "extra_body": {}}]
-    with pytest.raises(ConfigFailure, match=r"providers.custom.search\[0\].extra_body.depth"):
+    rows = table["instances"]
+    assert isinstance(rows, list)
+    rows[1]["enabled"] = True
+    with pytest.raises(ConfigFailure, match=r"providers.custom.instances\[1\].extra_body.depth"):
         resolve_with_postprocessor(data, {"KEY": "fixture"}, catalog=registry)
 
 
@@ -257,7 +297,17 @@ def test_web_credentials_preserve_order_and_validate_every_member(name: str) -> 
     ]
     data = {
         "providers": {
-            name: {_SEARCH[name]: [{"enabled": True, "interface": "web"}], "credentials": members}
+            name: {
+                "instances": [
+                    {
+                        "endpoint": _SEARCH[name],
+                        "name": _SEARCH[name],
+                        "enabled": True,
+                        "interface": "web",
+                    }
+                ],
+                "credentials": members,
+            }
         }
     }
     registry = builtin_definitions()
@@ -289,12 +339,23 @@ def test_fetch_order_prioritizes_then_appends_enabled_providers(
 ) -> None:
     web: dict[str, object] = {
         "exa": {
-            "search": [{"enabled": True}],
-            "contents": [{"enabled": True}],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                {"name": "contents", "interface": "fetch", "endpoint": "contents", "enabled": True},
+            ],
             "credentials": [{"api_url": "https://exa.test", "api_key_env": "KEY"}],
         },
-        "jina": {"reader": [{"enabled": True}], "credentials": [{"api_url": "https://jina.test"}]},
-        "zenrows": {"scrape": [{"enabled": False}]},
+        "jina": {
+            "instances": [
+                {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+            ],
+            "credentials": [{"api_url": "https://jina.test"}],
+        },
+        "zenrows": {
+            "instances": [
+                {"name": "scrape", "interface": "fetch", "endpoint": "scrape", "enabled": False}
+            ]
+        },
     }
     fetch = {} if order is None else {"order": order}
     group = resolve_with_postprocessor(
@@ -358,7 +419,9 @@ def test_fetch_order_rejects_invalid_entries(order: object) -> None:
 def test_legacy_fields_require_migration(name: str, field: str, enabled: bool, mixed: bool) -> None:
     endpoint = "search" if name == "disabled_custom" else _SEARCH[name]
     provider: dict[str, object] = {
-        endpoint: [{"enabled": enabled}],
+        "instances": [
+            {"name": endpoint, "endpoint": endpoint, "interface": "web", "enabled": enabled}
+        ],
         field: "synthetic-private-value",
     }
     if mixed:
@@ -401,7 +464,20 @@ def test_web_credential_strategy(name: str, table: dict[str, object], expected: 
     if name != "jina":
         member["api_key_env"] = "KEY"
     config = {
-        "providers": {name: {_FETCH[name]: [{"enabled": True}], "credentials": [member], **table}}
+        "providers": {
+            name: {
+                "instances": [
+                    {
+                        "endpoint": _FETCH[name],
+                        "interface": "fetch",
+                        "name": _FETCH[name],
+                        "enabled": True,
+                    }
+                ],
+                "credentials": [member],
+                **table,
+            }
+        }
     }
     environment = {"KEY": "fixture"}
     if expected is None:
@@ -420,7 +496,9 @@ def test_web_credential_strategy(name: str, table: dict[str, object], expected: 
 
 def test_brightdata_credentials_override_only_their_own_zones() -> None:
     table = {
-        "request": [{"interface": "fetch", "enabled": True}],
+        "instances": [
+            {"name": "request", "endpoint": "request", "interface": "fetch", "enabled": True}
+        ],
         "search_zone": "shared-search",
         "fetch_zone": "shared-fetch",
         "credentials": [
@@ -455,7 +533,21 @@ def test_youcom_credentials_validate_each_endpoint_and_key_pair(
     rest = {"api_url": "https://ydc-index.io", "api_key_env": "KEY"}
     free = {"api_url": "https://api.you.com/mcp/free"}
     members = [rest, free]
-    config = {"providers": {"youcom": {"contents": [{"enabled": True}], "credentials": members}}}
+    config = {
+        "providers": {
+            "youcom": {
+                "instances": [
+                    {
+                        "name": "contents",
+                        "interface": "fetch",
+                        "endpoint": "contents",
+                        "enabled": True,
+                    }
+                ],
+                "credentials": members,
+            }
+        }
+    }
     registry = builtin_definitions()
     [provider, _] = resolve_with_postprocessor(config, {"KEY": "x"}, catalog=registry).providers
     assert [c.api_key is not None for c in provider.credentials] == [True, False]
@@ -495,7 +587,17 @@ def test_web_credentials_validate_explicit_endpoint_and_zone_types(
     members = [valid, {**valid, field: value}]
     data = {
         "providers": {
-            name: {_FETCH[name]: [{"interface": "fetch", "enabled": True}], "credentials": members}
+            name: {
+                "instances": [
+                    {
+                        "endpoint": _FETCH[name],
+                        "name": _FETCH[name],
+                        "interface": "fetch",
+                        "enabled": True,
+                    }
+                ],
+                "credentials": members,
+            }
         }
     }
     with pytest.raises(ConfigFailure) as error:
@@ -515,7 +617,21 @@ def test_web_credentials_validate_explicit_endpoint_and_zone_types(
 def test_web_credentials_must_be_a_nonempty_array_of_tables(
     name: str, fields: dict[str, object]
 ) -> None:
-    config = {"providers": {name: {_FETCH[name]: [{"enabled": True}], **fields}}}
+    config = {
+        "providers": {
+            name: {
+                "instances": [
+                    {
+                        "endpoint": _FETCH[name],
+                        "interface": "fetch",
+                        "name": _FETCH[name],
+                        "enabled": True,
+                    }
+                ],
+                **fields,
+            }
+        }
+    }
     with pytest.raises(ConfigFailure, match=rf"providers\.{name}\.credentials"):
         resolve_with_postprocessor(
             config,
@@ -556,7 +672,14 @@ def test_web_credentials_reject_unregistered_overrides(
     config = {
         "providers": {
             name: {
-                _FETCH[name]: [{"interface": "fetch", "enabled": enabled}],
+                "instances": [
+                    {
+                        "endpoint": _FETCH[name],
+                        "name": _FETCH[name],
+                        "interface": "fetch",
+                        "enabled": enabled,
+                    }
+                ],
                 "credentials": [member],
             }
         }
@@ -566,7 +689,12 @@ def test_web_credentials_reject_unregistered_overrides(
     resolve_with_postprocessor(config, environment, catalog=registry)
 
     member[field] = "private.invalid"
-    with pytest.raises(ConfigFailure, match="contains an unknown credential option") as error:
+    message = (
+        f"{field} belongs in providers.{name}"
+        if field in {"credentials", "use_proxy"}
+        else "contains an unknown credential option"
+    )
+    with pytest.raises(ConfigFailure, match=message) as error:
         resolve_with_postprocessor(config, environment, catalog=registry)
     assert f"providers.{name}.credentials[0]" in str(error.value)
     assert "private.invalid" not in str(error.value)
@@ -580,8 +708,20 @@ def test_dual_endpoint_credentials_keep_member_options(
     name: str, search: bool, fetch: bool
 ) -> None:
     table = {
-        _SEARCH[name]: [{"enabled": search}],
-        _FETCH[name]: [{"enabled": fetch}],
+        "instances": [
+            {
+                "name": _SEARCH[name],
+                "endpoint": _SEARCH[name],
+                "interface": "web",
+                "enabled": search,
+            },
+            {
+                "name": _FETCH[name],
+                "endpoint": _FETCH[name],
+                "interface": "fetch",
+                "enabled": fetch,
+            },
+        ],
         "use_proxy": False,
         "credential_strategy": "fill_first",
         "credentials": [
@@ -662,7 +802,17 @@ def test_apify_credential_endpoints(switch: str, field: str, value: object) -> N
         del invalid[field]
     else:
         invalid[field] = value
-    table = {switch: [{"enabled": True}], "credentials": [valid, invalid]}
+    table = {
+        "instances": [
+            {
+                "name": switch,
+                "endpoint": switch,
+                "interface": "web" if switch == "web_search" else "fetch",
+                "enabled": True,
+            }
+        ],
+        "credentials": [valid, invalid],
+    }
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor(
             {"providers": {"apify": table}},
@@ -681,7 +831,12 @@ def test_apify_requires_member_key(key_env: str | None) -> None:
     member = {"search_api_url": "https://s.example", "fetch_api_url": "https://f.example"}
     if key_env is not None:
         member["api_key_env"] = key_env
-    table = {"web_fetch": [{"enabled": True}], "credentials": [member]}
+    table = {
+        "instances": [
+            {"name": "web_fetch", "interface": "fetch", "endpoint": "web_fetch", "enabled": True}
+        ],
+        "credentials": [member],
+    }
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor(
             {"providers": {"apify": table}},
@@ -694,7 +849,7 @@ def test_apify_requires_member_key(key_env: str | None) -> None:
 @pytest.mark.parametrize(
     ("extra", "member", "reason"),
     [
-        ({"actor": "unknown"}, {}, "has an unsupported field"),
+        ({"actor": "unknown"}, {}, "contains an unknown config key"),
         ({}, {"actor": "unknown"}, "unknown credential option"),
         ({}, {"api_url": "invalid"}, "unknown credential option"),
         ({}, {"max_concurrency": 0}, "max_concurrency"),
@@ -705,7 +860,13 @@ def test_apify_requires_member_key(key_env: str | None) -> None:
 def test_apify_rejects_unknown_options_and_invalid_limits(
     enabled: bool, extra: dict[str, object], member: dict[str, object], reason: str
 ) -> None:
-    table = {"web_search": [{"enabled": enabled}], "credentials": [member], **extra}
+    table = {
+        "instances": [
+            {"name": "web_search", "interface": "web", "endpoint": "web_search", "enabled": enabled}
+        ],
+        "credentials": [member],
+        **extra,
+    }
     with pytest.raises(ConfigFailure, match=reason):
         resolve_with_postprocessor(
             {"providers": {"apify": table}},
@@ -759,7 +920,16 @@ def _optional_catalog(*, required: bool = False) -> dict[str, ProviderDefinition
 
 
 def test_optional_web_provider_resolves_without_key() -> None:
-    data = {"providers": {"optional": {"search": [{"enabled": True}], "credentials": [{}]}}}
+    data = {
+        "providers": {
+            "optional": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
+                "credentials": [{}],
+            }
+        }
+    }
     [provider, _] = resolve_with_postprocessor(data, {}, catalog=_optional_catalog()).providers
     assert provider.credentials[0].api_key_env is None
     assert provider.credentials[0].api_key is None
@@ -769,7 +939,12 @@ def test_optional_web_provider_resolves_explicit_key() -> None:
     env_name = "ENV_A"
     data = {
         "providers": {
-            "optional": {"search": [{"enabled": True}], "credentials": [{"api_key_env": env_name}]}
+            "optional": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
+                "credentials": [{"api_key_env": env_name}],
+            }
         }
     }
     [provider, _] = resolve_with_postprocessor(
@@ -790,7 +965,12 @@ def test_optional_web_provider_rejects_invalid_explicit_key(
 ) -> None:
     data = {
         "providers": {
-            "optional": {"search": [{"enabled": True}], "credentials": [{"api_key_env": env_name}]}
+            "optional": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
+                "credentials": [{"api_key_env": env_name}],
+            }
         }
     }
     with pytest.raises(ConfigFailure) as caught:
@@ -799,7 +979,16 @@ def test_optional_web_provider_rejects_invalid_explicit_key(
 
 
 def test_required_key_takes_precedence_over_optional() -> None:
-    data = {"providers": {"optional": {"search": [{"enabled": True}], "credentials": [{}]}}}
+    data = {
+        "providers": {
+            "optional": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
+                "credentials": [{}],
+            }
+        }
+    }
     with pytest.raises(ConfigFailure, match="requires api_key_env"):
         resolve_with_postprocessor(data, {}, catalog=_optional_catalog(required=True))
 
@@ -808,8 +997,10 @@ def test_resolve_native_web_or_fail_startup() -> None:
     data = {
         "providers": {
             "dual": {
-                "search": [{"enabled": True}],
-                "fetch": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                    {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": True},
+                ],
                 "credentials": [
                     {
                         "api_key_env": "DUAL_KEY",
@@ -825,7 +1016,9 @@ def test_resolve_native_web_or_fail_startup() -> None:
                 },
             },
             "search_only": {
-                "search": [{"enabled": False}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
+                ],
                 "credentials": [{"api_url": "https://disabled.example.test"}],
             },
         }
@@ -866,7 +1059,9 @@ def test_jina_resolves_without_key() -> None:
     data = {
         "providers": {
             "jina": {
-                "reader": [{"enabled": True}],
+                "instances": [
+                    {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+                ],
                 "credentials": [{"max_concurrency": 5, "api_url": "https://reader.example.test"}],
             },
         }
@@ -888,7 +1083,9 @@ def test_jina_rejects_api_key_env() -> None:
     data = {
         "providers": {
             "jina": {
-                "reader": [{"enabled": True}],
+                "instances": [
+                    {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+                ],
                 "credentials": [
                     {"api_key_env": "TEST_ENV", "api_url": "https://reader.example.test"}
                 ],
@@ -908,22 +1105,40 @@ def test_jina_rejects_api_key_env() -> None:
     [
         (
             "missing",
-            {"search": [{"enabled": True}], "credentials": [{"api_key_env": "KEY"}]},
+            {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
+                "credentials": [{"api_key_env": "KEY"}],
+            },
             {"KEY": "x"},
         ),
         (
             "search_only",
             {
-                "search": [{"interface": "fetch", "enabled": True}],
+                "instances": [
+                    {"name": "search", "endpoint": "search", "interface": "fetch", "enabled": True}
+                ],
                 "credentials": [{"api_key_env": "KEY", "api_url": "https://x"}],
             },
             {"KEY": "x"},
         ),
-        ("dual", {"search": [{"enabled": True}], "credentials": [{"api_key_env": "MISSING"}]}, {}),
         (
             "dual",
             {
-                "search": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
+                "credentials": [{"api_key_env": "MISSING"}],
+            },
+            {},
+        ),
+        (
+            "dual",
+            {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
                 "credentials": [{"api_key_env": "KEY", "max_concurrency": 0}],
             },
             {"KEY": "x"},
@@ -931,7 +1146,9 @@ def test_jina_rejects_api_key_env() -> None:
         (
             "dual",
             {
-                "search": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
                 "credentials": [{"api_key_env": "KEY"}],
                 "unknown": True,
             },
@@ -998,7 +1215,7 @@ def test_resolve_native_web_rejects_invalid_enabled_provider(
                 "unknown": True,
             },
             {"SERVICE_KEY": "synthetic-service-value"},
-            "has an unsupported field",
+            "contains an unknown config key",
         ),
         (
             {"enabled": True},
@@ -1025,7 +1242,7 @@ def test_resolve_native_web_rejects_invalid_enabled_provider(
             {"enabled": False},
             {"unknown": True},
             {},
-            "has an unsupported field",
+            "contains an unknown config key",
         ),
     ],
     ids=[
@@ -1048,7 +1265,10 @@ def test_service_key_search_config_rejects_invalid_provider(
     environment: dict[str, str],
     error_match: str,
 ) -> None:
-    provider_data = {endpoint: [row], **provider_data}
+    provider_data = {
+        "instances": [{"name": endpoint, "interface": "web", "endpoint": endpoint, **row}],
+        **provider_data,
+    }
     if provider_name == "langsearch":
         members = provider_data.get("credentials", [])
         assert isinstance(members, list)
@@ -1072,7 +1292,14 @@ def test_service_key_search_config_preserves_only_explicit_options(
     api_url: str | None,
 ) -> None:
     provider_data: dict[str, object] = {
-        _SEARCH[provider_name]: [{"enabled": True}],
+        "instances": [
+            {
+                "endpoint": _SEARCH[provider_name],
+                "interface": "web",
+                "name": _SEARCH[provider_name],
+                "enabled": True,
+            }
+        ],
     }
     if provider_name == "langsearch" and api_url is None:
         provider_data["credentials"] = [{"api_key_env": "SERVICE_KEY"}]
@@ -1110,7 +1337,14 @@ def test_disabled_service_key_search_provider_skips_credentials(
             raise AssertionError(f"Disabled provider read environment variable {key}")
 
     provider_data: dict[str, object] = {
-        _SEARCH[provider_name]: [{"enabled": False}],
+        "instances": [
+            {
+                "endpoint": _SEARCH[provider_name],
+                "interface": "web",
+                "name": _SEARCH[provider_name],
+                "enabled": False,
+            }
+        ],
     }
     credential = {"api_url": "https://disabled.example.test"}
     if api_key_env is not None:
@@ -1136,7 +1370,14 @@ def test_baiduqianfan_example_key_is_required_only_for_enabled_search(enabled: b
     config = {
         "providers": {
             "baiduqianfan": {
-                "web_search": [{"enabled": enabled}],
+                "instances": [
+                    {
+                        "name": "web_search",
+                        "interface": "web",
+                        "endpoint": "web_search",
+                        "enabled": enabled,
+                    }
+                ],
                 "credentials": [{"api_key_env": key_env}],
             }
         }
@@ -1160,17 +1401,25 @@ def test_baiduqianfan_example_key_is_required_only_for_enabled_search(enabled: b
 
 
 def test_disabled_parallel_requires_no_credential_and_preserves_allowed_options() -> None:
-    web: dict[str, object] = {"enabled": False, "extra_body": {"mode": "fast"}}
+    web: dict[str, object] = {
+        "name": "search",
+        "endpoint": "search",
+        "interface": "web",
+        "enabled": False,
+        "extra_body": {"mode": "fast"},
+    }
     member = {"api_url": "https://parallel.example.test"}
     fetch: dict[str, object] = {
+        "name": "extract",
+        "endpoint": "extract",
+        "interface": "fetch",
         "enabled": False,
         "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 600}}},
     }
     data = {
         "providers": {
             "parallel": {
-                "search": [web],
-                "extract": [fetch],
+                "instances": [web, fetch],
                 "credentials": [member],
             }
         }
@@ -1195,8 +1444,15 @@ def test_disabled_parallel_still_rejects_unknown_top_level_option() -> None:
     data = {
         "providers": {
             "parallel": {
-                "search": [{"enabled": False}],
-                "extract": [{"enabled": False}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": False},
+                    {
+                        "name": "extract",
+                        "interface": "fetch",
+                        "endpoint": "extract",
+                        "enabled": False,
+                    },
+                ],
                 "unknown": True,
             }
         }
@@ -1224,7 +1480,14 @@ def test_new_provider_capabilities_are_enforced_by_generic_config_resolution(
     data = {
         "providers": {
             provider_name: {
-                endpoint: [{"interface": unsupported_flag, "enabled": True}],
+                "instances": [
+                    {
+                        "name": endpoint,
+                        "endpoint": endpoint,
+                        "interface": unsupported_flag,
+                        "enabled": True,
+                    }
+                ],
                 "credentials": [{"api_key_env": "KEY", "api_url": "https://provider.example.test"}],
             }
         }
@@ -1240,7 +1503,7 @@ def test_new_provider_capabilities_are_enforced_by_generic_config_resolution(
     allowed = "web" if unsupported_flag == "fetch" else "fetch"
     assert (
         caught.value.message
-        == f"providers.{provider_name}.{endpoint}[0].interface must be one of {allowed}"
+        == f"providers.{provider_name}.instances[0].interface must be one of {allowed}"
     )
 
 
@@ -1248,9 +1511,9 @@ def test_new_provider_allowed_options_flow_through_generic_resolution() -> None:
     data = {
         "providers": {
             "brightdata": {
-                "request": [
-                    {"interface": "web", "name": "search", "enabled": True},
-                    {"interface": "fetch", "name": "fetch", "enabled": True},
+                "instances": [
+                    {"endpoint": "request", "interface": "web", "name": "search", "enabled": True},
+                    {"endpoint": "request", "interface": "fetch", "name": "fetch", "enabled": True},
                 ],
                 "credentials": [
                     {
@@ -1263,8 +1526,15 @@ def test_new_provider_allowed_options_flow_through_generic_resolution() -> None:
                 "fetch_zone": "fetch-zone",
             },
             "scrape_do": {
-                "google_search": [{"enabled": True}],
-                "scrape": [{"enabled": True}],
+                "instances": [
+                    {
+                        "name": "google_search",
+                        "interface": "web",
+                        "endpoint": "google_search",
+                        "enabled": True,
+                    },
+                    {"name": "scrape", "interface": "fetch", "endpoint": "scrape", "enabled": True},
+                ],
                 "credentials": [
                     {"api_key_env": "SCRAPE_KEY", "api_url": "https://scrape.example.test"}
                 ],
@@ -1299,7 +1569,14 @@ def test_new_provider_unknown_option_is_rejected_generically() -> None:
     data = {
         "providers": {
             "scraperapi": {
-                "google_search": [{"enabled": True}],
+                "instances": [
+                    {
+                        "name": "google_search",
+                        "interface": "web",
+                        "endpoint": "google_search",
+                        "enabled": True,
+                    }
+                ],
                 "credentials": [
                     {"api_key_env": "KEY", "api_url": "https://scraperapi.example.test"}
                 ],
@@ -1320,9 +1597,9 @@ def test_new_provider_unknown_option_is_rejected_generically() -> None:
 @pytest.mark.parametrize("field", ["api_url", "search_zone", "fetch_zone"])
 def test_disabled_new_provider_validates_explicit_options(field: str) -> None:
     table: dict[str, object] = {
-        "request": [
-            {"interface": "web", "name": "search", "enabled": False},
-            {"interface": "fetch", "name": "fetch", "enabled": False},
+        "instances": [
+            {"endpoint": "request", "interface": "web", "name": "search", "enabled": False},
+            {"endpoint": "request", "interface": "fetch", "name": "fetch", "enabled": False},
         ]
     }
     if field == "api_url":
@@ -1371,7 +1648,14 @@ def test_new_provider_has_no_default_concurrency(provider_name: str) -> None:
         {
             "providers": {
                 provider_name: {
-                    _SEARCH[provider_name]: [{"enabled": True, "interface": "web"}],
+                    "instances": [
+                        {
+                            "endpoint": _SEARCH[provider_name],
+                            "name": _SEARCH[provider_name],
+                            "enabled": True,
+                            "interface": "web",
+                        }
+                    ],
                     "credentials": [member],
                 }
             }
@@ -1390,10 +1674,22 @@ def test_new_provider_rejects_unknown_vendor_options_even_when_disabled(
     enabled: bool,
 ) -> None:
     rows: dict[str, list[dict[str, object]]] = {
-        _SEARCH[provider_name]: [{"name": "web", "enabled": enabled, "interface": "web"}],
+        "instances": [
+            {
+                "endpoint": _SEARCH[provider_name],
+                "name": "web",
+                "enabled": enabled,
+                "interface": "web",
+            }
+        ],
     }
-    rows.setdefault(_FETCH[provider_name], []).append(
-        {"name": "fetch", "enabled": enabled, "interface": "fetch"}
+    rows["instances"].append(
+        {
+            "endpoint": _FETCH[provider_name],
+            "name": "fetch",
+            "enabled": enabled,
+            "interface": "fetch",
+        }
     )
     table: dict[str, object] = {
         **rows,
@@ -1422,9 +1718,15 @@ def test_engines_are_not_a_shared_option(provider_name: str) -> None:
 
 def test_disabled_open_websearch_validates_engines_without_resolving_credentials() -> None:
     engines = ["bing", "duckduckgo"]
-    web: dict[str, object] = {"enabled": False, "extra_body": {"engines": engines}}
+    web: dict[str, object] = {
+        "name": "search",
+        "endpoint": "search",
+        "interface": "web",
+        "enabled": False,
+        "extra_body": {"engines": engines},
+    }
     table = {
-        "search": [web],
+        "instances": [web],
         "credentials": [{"api_url": "https://local.test"}],
     }
     data = {"providers": {"open_websearch": table}}
@@ -1442,10 +1744,12 @@ def test_disabled_open_websearch_validates_engines_without_resolving_credentials
 def test_new_provider_options_preserve_shared_fields(provider_name: str, use_proxy: bool) -> None:
     engines = ["google", "bing", "google"]
     rows: dict[str, list[dict[str, object]]] = {
-        _SEARCH[provider_name]: [{"name": "web", "enabled": True, "interface": "web"}],
+        "instances": [
+            {"endpoint": _SEARCH[provider_name], "name": "web", "enabled": True, "interface": "web"}
+        ],
     }
-    rows.setdefault(_FETCH[provider_name], []).append(
-        {"name": "fetch", "enabled": True, "interface": "fetch"}
+    rows["instances"].append(
+        {"endpoint": _FETCH[provider_name], "name": "fetch", "enabled": True, "interface": "fetch"}
     )
     member: dict[str, object] = {
         "api_url": "https://provider.example.test/",
@@ -1457,7 +1761,7 @@ def test_new_provider_options_preserve_shared_fields(provider_name: str, use_pro
     if provider_name in _NEW_KEYED_PROVIDERS:
         member["api_key_env"] = "KEY"
     else:
-        rows["search"][0]["extra_body"] = {"engines": engines}
+        rows["instances"][0]["extra_body"] = {"engines": engines}
     table: dict[str, object] = {
         **rows,
         "credentials": [member],
@@ -1493,10 +1797,17 @@ def test_new_provider_independent_capability_switches(
 ) -> None:
     member: dict[str, object] = {"api_url": "https://example.test"}
     rows: dict[str, list[dict[str, object]]] = {
-        _SEARCH[provider_name]: [{"name": "web", "enabled": search, "interface": "web"}],
+        "instances": [
+            {
+                "endpoint": _SEARCH[provider_name],
+                "name": "web",
+                "enabled": search,
+                "interface": "web",
+            }
+        ],
     }
-    rows.setdefault(_FETCH[provider_name], []).append(
-        {"name": "fetch", "enabled": fetch, "interface": "fetch"}
+    rows["instances"].append(
+        {"endpoint": _FETCH[provider_name], "name": "fetch", "enabled": fetch, "interface": "fetch"}
     )
     table: dict[str, object] = {
         **rows,
@@ -1529,8 +1840,10 @@ def test_new_provider_independent_capability_switches(
 def test_open_websearch_credential_policy(include_key: bool) -> None:
     member: dict[str, object] = {}
     table: dict[str, object] = {
-        "search": [{"enabled": True}],
-        "fetch_web": [{"enabled": True}],
+        "instances": [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+            {"name": "fetch_web", "interface": "fetch", "endpoint": "fetch_web", "enabled": True},
+        ],
         "credentials": [member],
     }
     if include_key:
@@ -1554,7 +1867,14 @@ def test_new_keyed_provider_resolves_only_explicit_secret(provider_name: str) ->
     data = {
         "providers": {
             provider_name: {
-                _SEARCH[provider_name]: [{"enabled": True, "interface": "web"}],
+                "instances": [
+                    {
+                        "endpoint": _SEARCH[provider_name],
+                        "name": _SEARCH[provider_name],
+                        "enabled": True,
+                        "interface": "web",
+                    }
+                ],
                 "credentials": [{"api_key_env": "KEY", "api_url": "https://example.test"}],
             }
         }
@@ -1580,7 +1900,17 @@ def test_new_keyed_provider_requires_named_environment_value(
     member = {"api_url": "https://example.test"}
     if credential is not None:
         member["api_key_env"] = credential
-    table: dict[str, object] = {_FETCH[provider_name]: [{"enabled": True}], "credentials": [member]}
+    table: dict[str, object] = {
+        "instances": [
+            {
+                "endpoint": _FETCH[provider_name],
+                "interface": "fetch",
+                "name": _FETCH[provider_name],
+                "enabled": True,
+            }
+        ],
+        "credentials": [member],
+    }
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor(
             {"providers": {provider_name: table}},
@@ -1608,7 +1938,9 @@ def test_rest_web_rejects_invalid_member_endpoint_or_interval(
     name: str, option: dict[str, object], field: str
 ) -> None:
     table = {
-        _SEARCH[name]: [{"enabled": True, "interface": "web"}],
+        "instances": [
+            {"endpoint": _SEARCH[name], "name": _SEARCH[name], "enabled": True, "interface": "web"}
+        ],
         "credentials": [{"api_key_env": "KEY", **option}],
     }
     with pytest.raises(ConfigFailure) as caught:
@@ -1627,7 +1959,14 @@ def test_web_provider_resolves_multiple_rate_windows_without_adapter_options() -
         {
             "providers": {
                 "dual": {
-                    "search": [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": "search",
+                            "interface": "web",
+                            "endpoint": "search",
+                            "enabled": True,
+                        }
+                    ],
                     "mode": "fast",
                     "credentials": [
                         {
@@ -1689,7 +2028,14 @@ def test_web_rate_policy_values(
         {
             "providers": {
                 "dual": {
-                    "search": [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": "search",
+                            "interface": "web",
+                            "endpoint": "search",
+                            "enabled": True,
+                        }
+                    ],
                     "credentials": [{"api_key_env": "TEST_RATE", **rate_fields}],
                 }
             }
@@ -1733,7 +2079,14 @@ def test_web_rate_policy_rejects_invalid_window_structure(
             {
                 "providers": {
                     "dual": {
-                        "search": [{"enabled": enabled}],
+                        "instances": [
+                            {
+                                "name": "search",
+                                "interface": "web",
+                                "endpoint": "search",
+                                "enabled": enabled,
+                            }
+                        ],
                         "credentials": [{"api_key_env": "TEST_RATE", "rate_limits": rate_limits}],
                     }
                 }
@@ -1769,7 +2122,14 @@ def test_web_rate_policy_rejects_invalid_requests(value: object, enabled: bool) 
             {
                 "providers": {
                     "dual": {
-                        "search": [{"enabled": enabled}],
+                        "instances": [
+                            {
+                                "name": "search",
+                                "interface": "web",
+                                "endpoint": "search",
+                                "enabled": enabled,
+                            }
+                        ],
                         "credentials": [
                             {
                                 "api_key_env": "TEST_RATE",
@@ -1836,7 +2196,14 @@ def test_web_rate_policy_rejects_invalid_seconds(
             {
                 "providers": {
                     "dual": {
-                        "search": [{"enabled": enabled}],
+                        "instances": [
+                            {
+                                "name": "search",
+                                "interface": "web",
+                                "endpoint": "search",
+                                "enabled": enabled,
+                            }
+                        ],
                         "credentials": [{"api_key_env": "TEST_RATE", **rate_fields}],
                     }
                 }
@@ -1892,7 +2259,17 @@ def test_web_rate_policy_preserves_enabled_provider_and_credential_checks() -> N
         resolve_with_postprocessor(
             {
                 "providers": {
-                    "unknown": {"search": [{"enabled": True}], "credentials": [{"rate_limits": []}]}
+                    "unknown": {
+                        "instances": [
+                            {
+                                "name": "search",
+                                "interface": "web",
+                                "endpoint": "search",
+                                "enabled": True,
+                            }
+                        ],
+                        "credentials": [{"rate_limits": []}],
+                    }
                 }
             },
             {},
@@ -1902,7 +2279,17 @@ def test_web_rate_policy_preserves_enabled_provider_and_credential_checks() -> N
         resolve_with_postprocessor(
             {
                 "providers": {
-                    "dual": {"search": [{"enabled": True}], "credentials": [{"rate_limits": []}]}
+                    "dual": {
+                        "instances": [
+                            {
+                                "name": "search",
+                                "interface": "web",
+                                "endpoint": "search",
+                                "enabled": True,
+                            }
+                        ],
+                        "credentials": [{"rate_limits": []}],
+                    }
                 }
             },
             {},
@@ -1917,7 +2304,14 @@ def test_web_provider_is_frozen_and_defaults_to_proxy() -> None:
         {
             "providers": {
                 "jina": {
-                    "reader": [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": "reader",
+                            "interface": "fetch",
+                            "endpoint": "reader",
+                            "enabled": True,
+                        }
+                    ],
                     "credentials": [{"api_url": "https://jina.test"}],
                 }
             }
@@ -1936,7 +2330,14 @@ def test_no_auth_web_provider_resolves_rate_policy() -> None:
         {
             "providers": {
                 "jina": {
-                    "reader": [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": "reader",
+                            "interface": "fetch",
+                            "endpoint": "reader",
+                            "enabled": True,
+                        }
+                    ],
                     "credentials": [
                         {
                             "api_url": "https://jina.test",
@@ -1968,9 +2369,13 @@ def test_web_provider_use_proxy_defaults_and_boolean_values(
     table: dict[str, object] = {"credentials": [member], **proxy_fields}
     environment = {}
     if branch == "no_key":
-        table["reader"] = [{"enabled": True}]
+        table["instances"] = [
+            {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+        ]
     elif branch == "with_key":
-        table["search"] = [{"enabled": True}]
+        table["instances"] = [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+        ]
         member["api_key_env"] = "TEST_KEY"
         environment["TEST_KEY"] = "fixture-value"
     [provider, _] = resolve_with_postprocessor(
@@ -1998,9 +2403,18 @@ def test_web_provider_use_proxy_defaults_and_boolean_values(
 def test_web_provider_use_proxy_is_strict_boolean(name: str, enabled: bool, value: object) -> None:
     table: dict[str, object] = {"use_proxy": value}
     if name == "jina":
-        table["reader"] = [{"enabled": enabled}]
+        table["instances"] = [
+            {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": enabled}
+        ]
     elif name != "disabled_custom":
-        table[_SEARCH[name]] = [{"enabled": enabled, "interface": "web"}]
+        table["instances"] = [
+            {
+                "name": _SEARCH[name],
+                "endpoint": _SEARCH[name],
+                "enabled": enabled,
+                "interface": "web",
+            }
+        ]
         table["credentials"] = [{"api_key_env": "TEST_KEY"}]
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor(
@@ -2043,8 +2457,22 @@ def test_firecrawl_options_are_validated_before_runtime(
         {
             "providers": {
                 "firecrawl": {
-                    "search": [{"enabled": enabled, "extra_body": options.get("search", {})}],
-                    "scrape": [{"enabled": enabled, "extra_body": options.get("fetch", {})}],
+                    "instances": [
+                        {
+                            "name": "search",
+                            "interface": "web",
+                            "endpoint": "search",
+                            "enabled": enabled,
+                            "extra_body": options.get("search", {}),
+                        },
+                        {
+                            "name": "scrape",
+                            "interface": "fetch",
+                            "endpoint": "scrape",
+                            "enabled": enabled,
+                            "extra_body": options.get("fetch", {}),
+                        },
+                    ],
                     "credentials": [{"api_url": "https://fire.test", "api_key_env": "TEST_KEY"}],
                     "use_proxy": False,
                 }
@@ -2113,12 +2541,22 @@ def test_firecrawl_explicit_options_reject_invalid_values(
     fields = {field: value}
     interface: Literal["web", "fetch"] = "web" if operation == "search" else "fetch"
     endpoint = "search" if operation == "search" else "scrape"
-    table = {endpoint: [{"enabled": enabled, "extra_body": fields}]}
+    table = {
+        "instances": [
+            {
+                "name": endpoint,
+                "endpoint": endpoint,
+                "interface": interface,
+                "enabled": enabled,
+                "extra_body": fields,
+            }
+        ]
+    }
     registry = builtin_definitions()
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor({"providers": {"firecrawl": table}}, {}, catalog=registry)
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert f"providers.firecrawl.{endpoint}[0].extra_body" in str(caught.value)
+    assert "providers.firecrawl.instances[0].extra_body" in str(caught.value)
     assert "do-not-echo" not in str(caught.value)
     policy = registry["firecrawl"].endpoints[endpoint].bindings[interface].policy
     assert policy is not None

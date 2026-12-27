@@ -839,7 +839,14 @@ class _InstanceFlow:
 
         provider = tomllib.loads(PROCESSOR_TOML)["providers"]["local"]
         provider["instances"] = [
-            {"name": name, "interface": "fetch", "model": name, "enabled": True}
+            {
+                "protocol": "openai",
+                "endpoint": "responses",
+                "name": name,
+                "interface": "fetch",
+                "model": name,
+                "enabled": True,
+            }
             for name in ("A", "B", "C")
         ]
         client = pooled_test_llm(reader)

@@ -41,7 +41,13 @@ def test_agent_search_cannot_inject_even_the_configured_model(model: str | None)
     ],
 )
 def test_agent_binding_rejects_unsafe_entries(entry: SearchEntry) -> None:
-    (provider,) = declare({"providers": {"antigravity": {"instances": [{"enabled": True}]}}})
+    (provider,) = declare(
+        {
+            "providers": {
+                "antigravity": {"instances": [{"interface": "web", "name": "web", "enabled": True}]}
+            }
+        }
+    )
     (instance,) = provider.instances
     runner = create_autospec(AntigravityRunner, instance=True)
     request = SearchRequest(question="q", providers={"antigravity": (entry,)})
@@ -65,7 +71,7 @@ def test_agent_binding_rejects_unsafe_entries(entry: SearchEntry) -> None:
     ],
 )
 def test_agent_instance_rejects_unsafe_models(model: str) -> None:
-    row = {"enabled": True, "model": model}
+    row = {"interface": "web", "name": "web", "enabled": True, "model": model}
     with pytest.raises(ConfigFailure) as caught:
         declare({"providers": {"antigravity": {"instances": [row]}}})
     assert "providers.antigravity.instances[0].model" in str(caught.value)

@@ -107,16 +107,33 @@ async def _web_daemon(paths: RuntimePaths) -> AsyncIterator[list[str]]:
         {
             "providers": {
                 "tavily": {
-                    "search": [{"enabled": True}],
-                    "extract": [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": "search",
+                            "interface": "web",
+                            "endpoint": "search",
+                            "enabled": True,
+                        },
+                        {
+                            "name": "extract",
+                            "interface": "fetch",
+                            "endpoint": "extract",
+                            "enabled": True,
+                        },
+                    ],
                     "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://tavily.test"}],
                 },
                 "chat": {
                     "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
                     "instances": [
-                        {"name": stage, "interface": "processing", "model": stage, "enabled": True}
+                        {
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "name": stage,
+                            "interface": "processing",
+                            "model": stage,
+                            "enabled": True,
+                        }
                         for stage in _STAGES
                     ],
                     "credentials": [{"api_key_env": "LLM_TEST", "api_url": "https://llm.test"}],
@@ -212,8 +229,10 @@ async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Reque
         return _completion(request)
 
     defaults = {
-        "search": [
+        "instances": [
             {
+                "interface": "web",
+                "endpoint": "search",
                 "name": "web",
                 "enabled": True,
                 "extra_body": {
@@ -226,27 +245,35 @@ async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Reque
                         }
                     },
                 },
-            }
-        ],
-        "extract": [
+            },
             {
+                "interface": "fetch",
+                "endpoint": "extract",
                 "name": "fetch",
                 "enabled": True,
                 "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
-            }
+            },
         ],
     }
     academic = {
-        "works": [{"name": "academic", "enabled": True}],
+        "instances": [
+            {"interface": "academic", "endpoint": "works", "name": "academic", "enabled": True}
+        ],
         "credentials": [{"api_url": "https://crossref.test"}],
     }
     chat = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
         "instances": [
-            {"enabled": True, "model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}}
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": True,
+                "model": "lookup",
+                "extra_body": {"temperature": 1, "top_p": 0.9},
+            }
         ],
     }
     async with _gateway(
@@ -726,7 +753,9 @@ async def test_fetch_reuses_suppressed_candidate_across_frontends(mcp_home: Path
         return httpx.Response(200, json={"message": {"items": [paper]}})
 
     crossref = {
-        "works": [{"name": "academic", "enabled": True}],
+        "instances": [
+            {"interface": "academic", "endpoint": "works", "name": "academic", "enabled": True}
+        ],
         "credentials": [{"api_url": "https://crossref.test"}],
     }
     async with (
@@ -1177,9 +1206,16 @@ async def _quota_gateway(paths: RuntimePaths, upstream: _QuotaBarrier) -> AsyncI
 
     chat = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
-        "instances": [{"interface": "academic", "enabled": True, "model": "papers"}],
+        "instances": [
+            {
+                "name": "academic",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": "academic",
+                "enabled": True,
+                "model": "papers",
+            }
+        ],
         "credential_strategy": "round_robin",
         "credentials": [member("papers"), member("alternate")],
     }
@@ -1323,8 +1359,16 @@ _STATUS_CONFIG = """
 max_attempts = 1
 
 [providers.tavily]
-search = [{ enabled = true }]
-extract = [{ enabled = true }]
+[[providers.tavily.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.tavily.instances]]
+name = "extract"
+interface = "fetch"
+endpoint = "extract"
+enabled = true
 [[providers.tavily.credentials]]
 api_key_env = "KEY_A"
 api_url = "https://endpoint-marker.test"
@@ -1333,9 +1377,9 @@ rate_limits = [{ requests = 10, period_seconds = 60 }]
 
 [providers.PaperAlias]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.PaperAlias.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 enabled = true
 interface = "academic"
 name = "papers"
@@ -1347,9 +1391,13 @@ api_url = "https://model.test"
 
 [providers.internal_stage]
 type = "llm"
+[[providers.internal_stage.instances]]
+name = "processing"
 protocol = "openai"
-api_endpoint = "chat_completions"
-instances = [{ enabled = true, interface = "processing", model = "stage-marker" }]
+endpoint = "chat_completions"
+interface = "processing"
+model = "stage-marker"
+enabled = true
 [[providers.internal_stage.credentials]]
 api_key_env = "KEY_B"
 api_url = "https://private.test"

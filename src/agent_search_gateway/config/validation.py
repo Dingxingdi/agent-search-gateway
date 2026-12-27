@@ -7,6 +7,7 @@ from ..credentials.rate_limit import ResolvedRatePolicy, ResolvedRateWindow
 from ..errors import ConfigFailure, ErrorCode
 
 WEB_ENDPOINT_KEYS = frozenset({"api_url", "search_api_url", "fetch_api_url"})
+_NATIVE_INSTANCE_FIELDS = {"name", "interface", "enabled", "endpoint", "extra_body"}
 _LIMIT_FIELDS = {"max_concurrency", "min_interval_seconds", "rate_limits"}
 _CONNECTION_FIELDS = {"credentials", "credential_strategy", "use_proxy"}
 _CREDENTIAL_FIELDS = (
@@ -19,17 +20,13 @@ _CREDENTIAL_FIELDS = (
 _DIAGNOSTIC_FIELDS = (
     _CREDENTIAL_FIELDS
     | _CONNECTION_FIELDS
+    | _NATIVE_INSTANCE_FIELDS
     | {"web", "academic", "fetch", "resolve", "processing"}
     | {
         "alias",
         "search",
         "instances",
-        "name",
-        "interface",
-        "endpoint",
-        "enabled",
         "model",
-        "extra_body",
         "type",
         "protocol",
         "api_endpoint",

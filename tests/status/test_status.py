@@ -270,14 +270,37 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
         "providers": {
             "tavily": {
                 "credentials": credentials,
-                "search": [
-                    {"name": "fast", "enabled": True, "extra_body": {"search_depth": "basic"}},
-                    {"name": "deep", "enabled": True, "extra_body": {"search_depth": "advanced"}},
-                    {"name": "disabled", "enabled": False},
-                ],
-                "extract": [
-                    {"name": "basic", "enabled": True, "extra_body": {"extract_depth": "basic"}},
+                "instances": [
                     {
+                        "interface": "web",
+                        "endpoint": "search",
+                        "name": "fast",
+                        "enabled": True,
+                        "extra_body": {"search_depth": "basic"},
+                    },
+                    {
+                        "interface": "web",
+                        "endpoint": "search",
+                        "name": "deep",
+                        "enabled": True,
+                        "extra_body": {"search_depth": "advanced"},
+                    },
+                    {
+                        "interface": "web",
+                        "endpoint": "search",
+                        "name": "disabled",
+                        "enabled": False,
+                    },
+                    {
+                        "interface": "fetch",
+                        "endpoint": "extract",
+                        "name": "basic",
+                        "enabled": True,
+                        "extra_body": {"extract_depth": "basic"},
+                    },
+                    {
+                        "interface": "fetch",
+                        "endpoint": "extract",
                         "name": "advanced",
                         "enabled": True,
                         "extra_body": {"extract_depth": "advanced"},
@@ -286,28 +309,37 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
             },
             "valyu": {
                 "credentials": credentials,
-                "search": [
-                    {"name": "papers", "enabled": True, "interface": "academic"},
-                    {"name": "general", "enabled": True, "interface": "web"},
+                "instances": [
+                    {
+                        "endpoint": "search",
+                        "name": "papers",
+                        "enabled": True,
+                        "interface": "academic",
+                    },
+                    {"endpoint": "search", "name": "general", "enabled": True, "interface": "web"},
                 ],
             },
             "jina": {
                 "credentials": [{"api_url": "https://reader.test"}],
-                "reader": [{"enabled": True}],
+                "instances": [
+                    {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+                ],
             },
             "openai_main": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "credentials": credentials,
                 "instances": [
                     {
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
                         "name": "papers",
                         "enabled": True,
                         "model": "local_model",
                         "interface": "academic",
                     },
                     {
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
                         "name": "processor",
                         "enabled": True,
                         "model": "local_model",
@@ -318,7 +350,7 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
             "antigravity": {
                 "command": "agy",
                 "max_concurrency": 1,
-                "instances": [{"name": "general", "enabled": True}],
+                "instances": [{"interface": "web", "name": "general", "enabled": True}],
             },
         },
         "fetch": {
@@ -383,7 +415,7 @@ async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
     providers = data["providers"]
     providers["unpaywall"] = {
         "credentials": [{"api_url": "https://oa.test", "contact_email_env": "CONTACT"}],
-        "doi": [{"enabled": True}],
+        "instances": [{"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}],
     }
     catalog = dict(builtin_definitions())
     expected = {}
@@ -391,9 +423,13 @@ async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
         catalog["other"] = replace(catalog["jina"], name="other")
         providers["other"] = {
             "credentials": [{"api_url": "https://reader.test"}],
-            "reader": [{"name": " x:y\n", "enabled": True}],
+            "instances": [
+                {"interface": "fetch", "endpoint": "reader", "name": " x:y\n", "enabled": True}
+            ],
         }
-        providers["antigravity"] = {"instances": [{"enabled": True, "model": "chosen"}]}
+        providers["antigravity"] = {
+            "instances": [{"interface": "web", "name": "web", "enabled": True, "model": "chosen"}]
+        }
         expected = {
             "other": {
                 "type": "native",

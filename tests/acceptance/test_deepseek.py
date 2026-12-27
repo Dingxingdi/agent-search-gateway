@@ -22,6 +22,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _chat_models,
     _completion,
     _gateway,
+    web_fetch_instances,
 )
 
 _SEARCH = "https://deepseek.test/v1/tools/search"
@@ -692,7 +693,9 @@ async def test_selection_search_only_does_not_enable_native_fetch(paths: Runtime
         paths,
         upstream,
         web=("deepseek",),
-        web_options={"deepseek": {"fetch": {"enabled": False}}},
+        web_options={
+            "deepseek": {"instances": web_fetch_instances("search", "fetch", fetch=False)}
+        },
     ) as runtime:
         assert await _search_rows(paths, "--providers", '{"deepseek":[{"instance":"web"}]}') == [
             {"type": "web", "url": _TARGET, "abstract": _ABSTRACT}
@@ -713,7 +716,7 @@ async def test_selection_fetch_only_does_not_enable_search(paths: RuntimePaths) 
         paths,
         upstream,
         web=("deepseek",),
-        web_options={"deepseek": {"web": {"enabled": False}}},
+        web_options={"deepseek": {"instances": web_fetch_instances("search", "fetch", web=False)}},
     ) as runtime:
         error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
         assert await _filtering_cli(
@@ -750,7 +753,11 @@ async def test_selection_both_disabled_dispatches_neither_stage(paths: RuntimePa
         paths,
         _transport(calls, {}),
         web=("deepseek",),
-        web_options={"deepseek": {"web": {"enabled": False}, "fetch": {"enabled": False}}},
+        web_options={
+            "deepseek": {
+                "instances": web_fetch_instances("search", "fetch", web=False, fetch=False)
+            }
+        },
     ) as runtime:
         assert await send_request(
             paths.socket_file, SearchRequest(keywords=(_QUERY,))
@@ -778,7 +785,7 @@ async def test_selection_explicit_disabled_deepseek_does_not_query_enabled_peer(
         paths,
         upstream,
         web=("deepseek", "firecrawl"),
-        web_options={"deepseek": {"web": {"enabled": False}}},
+        web_options={"deepseek": {"instances": web_fetch_instances("search", "fetch", web=False)}},
     ) as runtime:
         error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
         assert await _filtering_cli(

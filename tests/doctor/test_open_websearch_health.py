@@ -34,9 +34,23 @@ async def test_multiple_instances_probe_each_member_once(
         + PUBLIC_POOL_TOML
         + """
         [providers.open_websearch]
-        search = [{name = "quick", enabled = true}, {name = "deep", enabled = true}]
-        fetch_web = [{name = "reader", enabled = true}]
         credentials = [{}, {api_url = "https://second.test/base"}]
+[[providers.open_websearch.instances]]
+name = "quick"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.open_websearch.instances]]
+name = "deep"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.open_websearch.instances]]
+name = "reader"
+interface = "fetch"
+endpoint = "fetch_web"
+enabled = true
+
     """
     )
     paths.config_file.write_text(config)
@@ -58,7 +72,7 @@ async def test_multiple_instances_probe_each_member_once(
         ("GET", "https://second.test/base/health"),
     ]
     messages = [check.message for check in report.checks]
-    for row in ("search[0]", "search[1]", "fetch_web[0]"):
+    for row in ("instances[0]", "instances[1]", "instances[2]"):
         assert sum(msg.startswith(f"providers.open_websearch.{row}:") for msg in messages) == 1
     for index in range(2):
         assert (
@@ -74,7 +88,7 @@ async def test_multiple_instances_probe_each_member_once(
     report = await doctor.run_doctor(paths, environ=env)
     assert report.exit_code == 1
     assert report.checks[0].message == f"configuration invalid: {caught.value.message}"
-    assert "providers.open_websearch.fetch_web[0]" in report.checks[0].message
+    assert "providers.open_websearch.instances[2]" in report.checks[0].message
     assert report.checks[1:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
@@ -113,8 +127,15 @@ async def test_doctor_probes_enabled_open_websearch_once(
     providers.update(
         {
             "open_websearch": {
-                "search": [{"enabled": search}],
-                "fetch_web": [{"enabled": fetch}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": search},
+                    {
+                        "name": "fetch_web",
+                        "interface": "fetch",
+                        "endpoint": "fetch_web",
+                        "enabled": fetch,
+                    },
+                ],
                 "credentials": [options],
             }
         }
@@ -152,7 +173,8 @@ async def test_doctor_health_failure_determines_exit_code(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nsearch = [{enabled = true}]\n"
+            '[[providers.open_websearch.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
             "[[providers.open_websearch.credentials]]\n"
         )
     status = DoctorStatus.OK if healthy else DoctorStatus.FAIL
@@ -185,7 +207,8 @@ async def test_doctor_reports_malformed_health_response_and_finishes(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nsearch = [{enabled = true}]\n"
+            '[[providers.open_websearch.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
             "[[providers.open_websearch.credentials]]\n"
         )
 
@@ -380,7 +403,8 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nsearch = [{enabled = true}]\n"
+            '[[providers.open_websearch.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
             "[[providers.open_websearch.credentials]]\n"
         )
 
@@ -534,8 +558,10 @@ async def test_doctor_checks_each_open_websearch_endpoint(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nsearch = [{enabled = true}]\n"
-            "fetch_web = [{enabled = true}]\n"
+            '[[providers.open_websearch.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
+            '[[providers.open_websearch.instances]]\nname = "fetch_web"\n'
+            'interface = "fetch"\nendpoint = "fetch_web"\nenabled = true\n'
             '[[providers.open_websearch.credentials]]\napi_url = "https://healthy.example.test/base"\n'
             '[[providers.open_websearch.credentials]]\napi_url = "https://failed.example.test/base"\n'
         )

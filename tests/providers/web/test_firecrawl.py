@@ -187,11 +187,27 @@ async def test_concurrent_fetches_keep_independent_pdf_parser_decisions(
 @pytest.mark.parametrize(
     "options",
     [
-        {"search": [{"enabled": True}]},
         {
-            "search": [{"enabled": True, "extra_body": {"limit": 25, "highlights": False}}],
-            "scrape": [
-                {"extra_body": {"formats": ["rawHtml", "markdown"], "parsers": ["image", "pdf"]}}
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ]
+        },
+        {
+            "instances": [
+                {
+                    "name": "search",
+                    "interface": "web",
+                    "endpoint": "search",
+                    "enabled": True,
+                    "extra_body": {"limit": 25, "highlights": False},
+                },
+                {
+                    "name": "scrape",
+                    "interface": "fetch",
+                    "endpoint": "scrape",
+                    "enabled": False,
+                    "extra_body": {"formats": ["rawHtml", "markdown"], "parsers": ["image", "pdf"]},
+                },
             ],
         },
     ],
@@ -237,7 +253,15 @@ async def test_firecrawl_resolved_options_snapshot_lists_before_factory(
     original_parsers = tuple(parsers)
     table = {
         "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://fire.example.test"}],
-        "scrape": [{"enabled": True, "extra_body": {"formats": formats, "parsers": parsers}}],
+        "instances": [
+            {
+                "name": "scrape",
+                "interface": "fetch",
+                "endpoint": "scrape",
+                "enabled": True,
+                "extra_body": {"formats": formats, "parsers": parsers},
+            }
+        ],
     }
     registry = builtin_definitions()
     [config, _] = resolve_with_postprocessor(

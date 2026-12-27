@@ -17,13 +17,37 @@ from tests.support.native_config import resolve_with_postprocessor
 
 
 def test_native_declaration_alpha_requires_difficulty_only_for_active_discovery() -> None:
-    assert native("alphaxiv", "lookup_paper", enabled=True).active
-    assert not native("alphaxiv", "discover_papers").active
-    with pytest.raises(ConfigFailure, match=r"discover_papers\[0\]\.extra_body\.difficulty"):
-        native("alphaxiv", "discover_papers", enabled=True)
+    assert native(
+        "alphaxiv", "lookup_paper", name="lookup_paper", interface="academic", enabled=True
+    ).active
+    assert not native(
+        "alphaxiv", "discover_papers", name="discover_papers", interface="academic", enabled=False
+    ).active
+    with pytest.raises(ConfigFailure, match=r"instances\[0\]\.extra_body\.difficulty"):
+        native(
+            "alphaxiv",
+            "discover_papers",
+            name="discover_papers",
+            interface="academic",
+            enabled=True,
+        )
     with pytest.raises(ConfigFailure):
-        native("alphaxiv", "discover_papers", extra_body={"difficulty": 0})
-    assert native("alphaxiv", "discover_papers", enabled=True, extra_body={"difficulty": 3}).active
+        native(
+            "alphaxiv",
+            "discover_papers",
+            name="discover_papers",
+            interface="academic",
+            enabled=False,
+            extra_body={"difficulty": 0},
+        )
+    assert native(
+        "alphaxiv",
+        "discover_papers",
+        name="discover_papers",
+        interface="academic",
+        enabled=True,
+        extra_body={"difficulty": 3},
+    ).active
 
 
 def _factory(**_kwargs: object) -> Never:
@@ -78,7 +102,13 @@ def test_arxiv_oa_resolver_uses_its_own_registered_options() -> None:
     resolver, _ = resolve_with_postprocessor(
         {
             "providers": {
-                "arxiv": {"doi": [{"enabled": True}], "credentials": [{}], "max_results": 200}
+                "arxiv": {
+                    "instances": [
+                        {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                    ],
+                    "credentials": [{}],
+                    "max_results": 200,
+                }
             }
         },
         {},
@@ -102,7 +132,21 @@ def test_enabled_openalex_requires_api_key_environment_name(
     monkeypatch.setattr(httpx.AsyncClient, "send", reject_http)
     with pytest.raises(ConfigFailure, match="requires api_key_env") as caught:
         resolve_with_postprocessor(
-            {"providers": {"openalex": {"works": [{"enabled": True}], "credentials": [{}]}}},
+            {
+                "providers": {
+                    "openalex": {
+                        "instances": [
+                            {
+                                "name": "works",
+                                "interface": "academic",
+                                "endpoint": "works",
+                                "enabled": True,
+                            }
+                        ],
+                        "credentials": [{}],
+                    }
+                }
+            },
             {},
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
@@ -117,7 +161,14 @@ def test_enabled_openalex_rejects_missing_or_empty_api_key(value: str | None) ->
             {
                 "providers": {
                     "openalex": {
-                        "works": [{"enabled": True}],
+                        "instances": [
+                            {
+                                "name": "works",
+                                "interface": "academic",
+                                "endpoint": "works",
+                                "enabled": True,
+                            }
+                        ],
                         "credentials": [{"api_key_env": "AUTH_ENV"}],
                     }
                 }
@@ -129,7 +180,20 @@ def test_enabled_openalex_rejects_missing_or_empty_api_key(value: str | None) ->
 
 def test_disabled_openalex_does_not_require_api_key() -> None:
     [provider, _] = resolve_with_postprocessor(
-        {"providers": {"openalex": {"works": [{"enabled": False}]}}},
+        {
+            "providers": {
+                "openalex": {
+                    "instances": [
+                        {
+                            "name": "works",
+                            "interface": "academic",
+                            "endpoint": "works",
+                            "enabled": False,
+                        }
+                    ]
+                }
+            }
+        },
         {},
     ).providers
     assert [(i.interface, i.enabled) for i in provider.instances] == [("academic", False)]
@@ -139,7 +203,12 @@ def test_disabled_openalex_does_not_require_api_key() -> None:
 @pytest.mark.parametrize("with_contact", [False, True])
 def test_enabled_openalex_resolves_api_key_and_optional_contact(with_contact: bool) -> None:
     member = {"api_key_env": "AUTH_ENV"}
-    table: dict[str, object] = {"works": [{"enabled": True}], "credentials": [member]}
+    table: dict[str, object] = {
+        "instances": [
+            {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+        ],
+        "credentials": [member],
+    }
     environment = {"AUTH_ENV": "[REDACTED_SECRET]"}
     if with_contact:
         member["contact_email_env"] = "CONTACT_ENV"
@@ -166,7 +235,9 @@ def test_valyu_academic_credentials_are_resolved_per_member(enabled: bool) -> No
         {"api_key_env": name, "api_url": f"https://member-{i}.test"} for i, name in enumerate(names)
     ]
     table = {
-        "search": [{"interface": "academic", "enabled": enabled}],
+        "instances": [
+            {"name": "search", "endpoint": "search", "interface": "academic", "enabled": enabled}
+        ],
         "use_proxy": False,
         "credential_strategy": "fill_first",
         "credentials": [
@@ -215,7 +286,14 @@ def test_valyu_academic_rejects_invalid_enabled_member(member: dict[str, object]
             {
                 "providers": {
                     "valyu": {
-                        "search": [{"interface": "academic", "enabled": True}],
+                        "instances": [
+                            {
+                                "name": "search",
+                                "endpoint": "search",
+                                "interface": "academic",
+                                "enabled": True,
+                            }
+                        ],
                         "credentials": [member],
                     }
                 }
@@ -229,12 +307,21 @@ def test_academic_config_supports_none_optional_and_required_modes() -> None:
     data = {
         "providers": {
             "no_auth": {
-                "query": [{"enabled": True}],
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
                 "credentials": [{"api_url": "https://no-auth.example/v1", "max_concurrency": 4}],
             },
-            "optional": {"query": [{"enabled": True}], "credentials": [{}]},
+            "optional": {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{}],
+            },
             "required": {
-                "query": [{"enabled": True}],
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
                 "credentials": [{"api_key_env": "AUTH_ENV", "contact_email_env": "CONTACT_ENV"}],
             },
         }
@@ -260,32 +347,110 @@ def test_academic_config_supports_none_optional_and_required_modes() -> None:
 @pytest.mark.parametrize(
     ("provider", "table", "environment"),
     [
-        ("missing", {"query": [{"enabled": True}], "credentials": [{}]}, {}),
+        (
+            "missing",
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{}],
+            },
+            {},
+        ),
         (
             "no_auth",
-            {"query": [{"enabled": True}], "credentials": [{"api_key_env": "AUTH_ENV"}]},
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{"api_key_env": "AUTH_ENV"}],
+            },
             {},
         ),
         (
             "optional",
-            {"query": [{"enabled": True}], "credentials": [{"api_key_env": "MISSING_ENV"}]},
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{"api_key_env": "MISSING_ENV"}],
+            },
             {},
         ),
         (
             "optional",
-            {"query": [{"enabled": True}], "credentials": [{"contact_email_env": "MISSING_ENV"}]},
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{"contact_email_env": "MISSING_ENV"}],
+            },
             {},
         ),
-        ("required", {"query": [{"enabled": True}], "credentials": [{}]}, {}),
-        ("optional", {"query": [{"enabled": True}], "credentials": [{"max_concurrency": 0}]}, {}),
-        ("optional", {"query": [{"enabled": "yes"}]}, {}),
+        (
+            "required",
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{}],
+            },
+            {},
+        ),
         (
             "optional",
-            {"query": [{"enabled": True}], "credentials": [{"api_url": "ftp://invalid.example"}]},
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{"max_concurrency": 0}],
+            },
             {},
         ),
-        ("optional", {"query": [{"enabled": True}], "unknown": True}, {}),
-        ("optional", {"query": [{"enabled": True}], "executor": "reserved"}, {}),
+        (
+            "optional",
+            {
+                "instances": [
+                    {
+                        "name": "query",
+                        "interface": "academic",
+                        "endpoint": "query",
+                        "enabled": "yes",
+                    }
+                ]
+            },
+            {},
+        ),
+        (
+            "optional",
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{"api_url": "ftp://invalid.example"}],
+            },
+            {},
+        ),
+        (
+            "optional",
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "unknown": True,
+            },
+            {},
+        ),
+        (
+            "optional",
+            {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "executor": "reserved",
+            },
+            {},
+        ),
     ],
 )
 def test_academic_config_rejects_invalid_configuration(
@@ -302,7 +467,20 @@ def test_academic_config_rejects_invalid_configuration(
 
 def test_disabled_required_provider_does_not_require_environment_values() -> None:
     resolved = resolve_with_postprocessor(
-        {"providers": {"required": {"query": [{"enabled": False}]}}},
+        {
+            "providers": {
+                "required": {
+                    "instances": [
+                        {
+                            "name": "query",
+                            "interface": "academic",
+                            "endpoint": "query",
+                            "enabled": False,
+                        }
+                    ]
+                }
+            }
+        },
         {},
         catalog=_academic_catalog(),
     )
@@ -319,7 +497,20 @@ def test_unpaywall_is_optional_but_enabled_instance_requires_contact() -> None:
     )
     assert (
         not resolve_with_postprocessor(
-            {"providers": {"unpaywall": {"doi": [{"enabled": False}]}}},
+            {
+                "providers": {
+                    "unpaywall": {
+                        "instances": [
+                            {
+                                "name": "doi",
+                                "interface": "resolve",
+                                "endpoint": "doi",
+                                "enabled": False,
+                            }
+                        ]
+                    }
+                }
+            },
             {},
             catalog=registry,
         )
@@ -330,7 +521,9 @@ def test_unpaywall_is_optional_but_enabled_instance_requires_contact() -> None:
     data = {
         "providers": {
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": [{"contact_email_env": "CONTACT_ENV"}],
             }
         }
@@ -351,10 +544,27 @@ def test_unpaywall_is_optional_but_enabled_instance_requires_contact() -> None:
             {
                 "providers": {
                     "unpaywall": {
-                        "doi": [{"enabled": True}],
+                        "instances": [
+                            {
+                                "name": "doi",
+                                "interface": "resolve",
+                                "endpoint": "doi",
+                                "enabled": True,
+                            }
+                        ],
                         "credentials": [{"contact_email_env": "CONTACT_ENV"}],
                     },
-                    "other": {"doi": [{"enabled": True}], "credentials": [{}]},
+                    "other": {
+                        "instances": [
+                            {
+                                "name": "doi",
+                                "interface": "resolve",
+                                "endpoint": "doi",
+                                "enabled": True,
+                            }
+                        ],
+                        "credentials": [{}],
+                    },
                 }
             },
             {"CONTACT_ENV": "test@example.test"},
@@ -391,7 +601,14 @@ def test_academic_and_oa_rate_policy_values(
 ) -> None:
     member = {"api_url": "https://example.test", **rate_fields}
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": True,
+            }
+        ],
         "credentials": [member],
     }
     if kind == "academic":
@@ -473,7 +690,14 @@ def test_academic_and_oa_rate_policy_rejects_invalid_fields(
 ) -> None:
     member = dict(rate_fields)
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": enabled}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": enabled,
+            }
+        ],
         "credentials": [member],
     }
     with pytest.raises(ConfigFailure) as caught:
@@ -499,7 +723,14 @@ def test_disabled_academic_rate_policy_needs_no_credentials() -> None:
         {
             "providers": {
                 "required": {
-                    "query": [{"enabled": False}],
+                    "instances": [
+                        {
+                            "name": "query",
+                            "interface": "academic",
+                            "endpoint": "query",
+                            "enabled": False,
+                        }
+                    ],
                     "credentials": [
                         {
                             "rate_limits": [{"requests": 2, "period_seconds": 1}],
@@ -522,7 +753,14 @@ def test_disabled_oa_rate_policy_needs_no_credentials() -> None:
             {
                 "providers": {
                     "unpaywall": {
-                        "doi": [{"enabled": False}],
+                        "instances": [
+                            {
+                                "name": "doi",
+                                "interface": "resolve",
+                                "endpoint": "doi",
+                                "enabled": False,
+                            }
+                        ],
                         "credentials": [
                             {
                                 "rate_limits": [{"requests": 2, "period_seconds": 1}],
@@ -543,7 +781,14 @@ def test_disabled_oa_rate_policy_needs_no_credentials() -> None:
 @pytest.mark.parametrize("kind", ["academic", "oa"])
 def test_unknown_disabled_academic_or_oa_provider_still_fails(kind: str) -> None:
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": False}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": False,
+            }
+        ],
         "credentials": [{"rate_limits": []}],
     }
     with pytest.raises(
@@ -565,7 +810,14 @@ def test_academic_rate_policy_preserves_required_credential_checks() -> None:
             {
                 "providers": {
                     "required": {
-                        "query": [{"enabled": True}],
+                        "instances": [
+                            {
+                                "name": "query",
+                                "interface": "academic",
+                                "endpoint": "query",
+                                "enabled": True,
+                            }
+                        ],
                         "credentials": [{"rate_limits": []}],
                     }
                 }
@@ -578,7 +830,14 @@ def test_academic_rate_policy_preserves_required_credential_checks() -> None:
             {
                 "providers": {
                     "unpaywall": {
-                        "doi": [{"enabled": True}],
+                        "instances": [
+                            {
+                                "name": "doi",
+                                "interface": "resolve",
+                                "endpoint": "doi",
+                                "enabled": True,
+                            }
+                        ],
                         "credentials": [{"rate_limits": []}],
                     }
                 }
@@ -590,9 +849,16 @@ def test_academic_rate_policy_preserves_required_credential_checks() -> None:
 
 def _active_academic_and_resolver(**limits: object) -> tuple[ResolvedProvider, ResolvedProvider]:
     providers = {
-        "no_auth": {"query": [{"enabled": True}], "credentials": [limits]},
+        "no_auth": {
+            "instances": [
+                {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+            ],
+            "credentials": [limits],
+        },
         "unpaywall": {
-            "doi": [{"enabled": True}],
+            "instances": [
+                {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+            ],
             "credentials": [{"contact_email_env": "EMAIL", **limits}],
         },
     }
@@ -636,7 +902,14 @@ def test_academic_and_oa_provider_use_proxy_defaults_and_boolean_values(
 ) -> None:
     member = {"api_url": "https://provider.example.test"}
     table: dict[str, object] = {
-        "query" if kind == "academic" else "doi": [{"enabled": enabled}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": enabled,
+            }
+        ],
         "credentials": [member],
         **proxy_fields,
     }
@@ -683,7 +956,14 @@ def test_academic_and_oa_provider_use_proxy_is_strict_boolean(
     kind: str, enabled: bool, value: object
 ) -> None:
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": enabled}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": enabled,
+            }
+        ],
         "use_proxy": value,
     }
     with pytest.raises(ConfigFailure) as caught:
@@ -721,8 +1001,13 @@ def test_academic_and_oa_provider_use_proxy_is_strict_boolean(
 def test_config_accepts_arxiv_search_options(enabled: bool, option: str, value: object) -> None:
     registry = builtin_definitions()
     fields = {option: value}
-    interface: dict[str, object] = {"enabled": enabled}
-    table: dict[str, object] = {"query": [interface], "credentials": [{}]}
+    interface: dict[str, object] = {
+        "name": "query",
+        "interface": "academic",
+        "endpoint": "query",
+        "enabled": enabled,
+    }
+    table: dict[str, object] = {"instances": [interface], "credentials": [{}]}
     if option == "query_fields":
         table.update(fields)
     else:
@@ -748,7 +1033,21 @@ def test_config_accepts_arxiv_search_options(enabled: bool, option: str, value: 
 
 def test_config_omitted_arxiv_search_options_remain_empty() -> None:
     [provider, _] = resolve_with_postprocessor(
-        {"providers": {"arxiv": {"query": [{"enabled": True}], "credentials": [{}]}}},
+        {
+            "providers": {
+                "arxiv": {
+                    "instances": [
+                        {
+                            "name": "query",
+                            "interface": "academic",
+                            "endpoint": "query",
+                            "enabled": True,
+                        }
+                    ],
+                    "credentials": [{}],
+                }
+            }
+        },
         {},
     ).providers
     assert dict(provider.credentials[0].options) == {}
@@ -815,8 +1114,13 @@ def test_config_rejects_invalid_arxiv_search_options(
 ) -> None:
     registry = builtin_definitions()
     fields = {option: value}
-    interface: dict[str, object] = {"enabled": enabled}
-    table: dict[str, object] = {"query": [interface], "credentials": [{}]}
+    interface: dict[str, object] = {
+        "name": "query",
+        "interface": "academic",
+        "endpoint": "query",
+        "enabled": enabled,
+    }
+    table: dict[str, object] = {"instances": [interface], "credentials": [{}]}
     if option == "query_fields":
         table.update(fields)
     else:
@@ -824,7 +1128,7 @@ def test_config_rejects_invalid_arxiv_search_options(
     with pytest.raises(ConfigFailure) as caught:
         resolve_with_postprocessor({"providers": {"arxiv": table}}, {}, catalog=registry)
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    path = "query_fields" if option == "query_fields" else "query[0].extra_body"
+    path = "query_fields" if option == "query_fields" else "instances[0].extra_body"
     assert f"providers.arxiv.{path}" in str(caught.value)
     assert "PRIVATE_INVALID_OPTION" not in str(caught.value)
     policy = registry["arxiv"].endpoints["query"].bindings["academic"].policy
@@ -862,15 +1166,24 @@ def test_arxiv_options_are_not_shared_with_other_providers(
         resolve_with_postprocessor(
             {
                 "providers": {
-                    name: {endpoint: [{"enabled": enabled}], "credentials": [{}], option: value}
+                    name: {
+                        "instances": [
+                            {
+                                "name": endpoint,
+                                "endpoint": endpoint,
+                                "interface": "resolve" if name == "unpaywall" else "academic",
+                                "enabled": enabled,
+                            }
+                        ],
+                        "credentials": [{}],
+                        option: value,
+                    }
                 }
             },
             {},
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert caught.value.message == (
-        f"providers.{name}.{option} has an unsupported field. Use endpoint arrays for {endpoint}."
-    )
+    assert caught.value.message == (f"providers.{name}.{option} is not supported")
 
 
 def test_academic_rejects_legacy_default_max_concurrency() -> None:
@@ -898,7 +1211,14 @@ def test_academic_and_oa_validate_all_credentials(kind: str) -> None:
     ]
     environment = {"FIRST_EMAIL": "first@example.test", "SECOND_EMAIL": "second@example.test"}
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": True,
+            }
+        ],
         "credentials": members,
         "credential_strategy": "fill_first",
     }
@@ -953,7 +1273,14 @@ def test_academic_and_oa_credential_strategy_defaults_and_valid_values(
     kind: str, fields: dict[str, object], expected: str
 ) -> None:
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": True,
+            }
+        ],
         "credentials": [{}],
         **fields,
     }
@@ -980,7 +1307,14 @@ def test_academic_and_oa_credential_strategy_rejects_invalid_values(
     kind: str, value: object
 ) -> None:
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": True,
+            }
+        ],
         "credentials": [{}],
         "credential_strategy": value,
     }
@@ -1017,7 +1351,14 @@ def test_academic_and_oa_reject_legacy_fields(
     kind: str, enabled: bool, mixed: bool, field: str
 ) -> None:
     table: dict[str, object] = {
-        "query" if kind == "academic" else "doi": [{"enabled": enabled}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": enabled,
+            }
+        ],
         field: "do-not-echo-legacy-value",
     }
     if mixed:
@@ -1054,7 +1395,14 @@ def test_academic_and_oa_credentials_require_nonempty_table_array(
     kind: str, members: object
 ) -> None:
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": True,
+            }
+        ],
         "credentials": members,
     }
     with pytest.raises(ConfigFailure) as caught:
@@ -1089,7 +1437,14 @@ def test_academic_and_oa_credentials_reject_invalid_second_member(
 ) -> None:
     members = [{"contact_email_env": "EMAIL"}, {"contact_email_env": "EMAIL", **invalid}]
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": True,
+            }
+        ],
         "credentials": members,
     }
     with pytest.raises(ConfigFailure) as caught:
@@ -1123,7 +1478,14 @@ def test_academic_and_oa_credentials_reject_invalid_second_member(
 )
 def test_academic_and_oa_anonymous_limits_must_agree(kind: str, fields: dict[str, object]) -> None:
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": True,
+            }
+        ],
         "credentials": [
             {"contact_email_env": "EMAIL", **fields},
             {"contact_email_env": "EMAIL", **fields},
@@ -1154,7 +1516,14 @@ def test_academic_and_oa_anonymous_limits_must_agree(kind: str, fields: dict[str
 @pytest.mark.parametrize("kind", ["academic", "oa"])
 def test_academic_and_oa_disabled_credentials_do_not_resolve_environment(kind: str) -> None:
     table = {
-        "query" if kind == "academic" else "doi": [{"enabled": False}],
+        "instances": [
+            {
+                "name": "query" if kind == "academic" else "doi",
+                "endpoint": "query" if kind == "academic" else "doi",
+                "interface": "academic" if kind == "academic" else "resolve",
+                "enabled": False,
+            }
+        ],
         "credentials": [
             {"contact_email_env": "[REDACTED_SECRET]"},
             {"contact_email_env": "[REDACTED_SECRET]"},
@@ -1198,7 +1567,14 @@ def test_academic_credentials_do_not_accept_business_or_unregistered_fields(fiel
             {
                 "providers": {
                     "arxiv": {
-                        "query": [{"enabled": True}],
+                        "instances": [
+                            {
+                                "name": "query",
+                                "interface": "academic",
+                                "endpoint": "query",
+                                "enabled": True,
+                            }
+                        ],
                         "credentials": [{field: "do-not-echo-value"}],
                     }
                 }
@@ -1214,7 +1590,15 @@ def test_arxiv_credentials_inherit_compiler_settings_only() -> None:
         {
             "providers": {
                 "arxiv": {
-                    "query": [{"enabled": True, "extra_body": {"max_results": 10}}],
+                    "instances": [
+                        {
+                            "name": "query",
+                            "interface": "academic",
+                            "endpoint": "query",
+                            "enabled": True,
+                            "extra_body": {"max_results": 10},
+                        }
+                    ],
                     "query_fields": ["ti", "abs"],
                     "credentials": [
                         {"api_url": "https://first.example.test"},
@@ -1239,7 +1623,14 @@ def test_openalex_credentials_validate_second_required_key() -> None:
             {
                 "providers": {
                     "openalex": {
-                        "works": [{"enabled": True}],
+                        "instances": [
+                            {
+                                "name": "works",
+                                "interface": "academic",
+                                "endpoint": "works",
+                                "enabled": True,
+                            }
+                        ],
                         "credentials": [
                             {"api_key_env": "FIRST_ENV"},
                             {"api_key_env": "MISSING_ENV"},

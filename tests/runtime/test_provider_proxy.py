@@ -44,15 +44,28 @@ def _proxy_config(*direct: str, disabled_direct: bool = False) -> ResolvedConfig
     providers["primary"]["use_proxy"] = "primary" not in direct
     providers["unreferenced"] = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
-        "instances": [{"enabled": False}],
+        "instances": [
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": False,
+            }
+        ],
         "use_proxy": not disabled_direct,
     }
     providers.update(
         {
             "arxiv": {
-                "query": [{"enabled": "arxiv" in direct}],
+                "instances": [
+                    {
+                        "name": "query",
+                        "interface": "academic",
+                        "endpoint": "query",
+                        "enabled": "arxiv" in direct,
+                    }
+                ],
                 "credentials": [{}],
                 "use_proxy": "arxiv" not in direct and not disabled_direct,
             }
@@ -61,7 +74,14 @@ def _proxy_config(*direct: str, disabled_direct: bool = False) -> ResolvedConfig
     providers.update(
         {
             "unpaywall": {
-                "doi": [{"enabled": "unpaywall" in direct}],
+                "instances": [
+                    {
+                        "name": "doi",
+                        "interface": "resolve",
+                        "endpoint": "doi",
+                        "enabled": "unpaywall" in direct,
+                    }
+                ],
                 "use_proxy": "unpaywall" not in direct and not disabled_direct,
                 "credentials": [{"contact_email_env": "TEST_CONTACT"}],
             }
@@ -266,34 +286,76 @@ def _mixed_config() -> ResolvedConfig:
     raw = runtime_config(
         {
             "zhihu": {
-                "zhihu_search": [{"enabled": True}],
-                "global_search": [{"enabled": True}],
+                "instances": [
+                    {
+                        "name": "zhihu_search",
+                        "interface": "web",
+                        "endpoint": "zhihu_search",
+                        "enabled": True,
+                    },
+                    {
+                        "name": "global_search",
+                        "interface": "web",
+                        "endpoint": "global_search",
+                        "enabled": True,
+                    },
+                ],
                 "credentials": [{"api_key_env": "ENV_A"}],
                 "use_proxy": False,
             },
             "firecrawl": {
-                "search": [{"enabled": True}],
-                "scrape": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                    {"name": "scrape", "interface": "fetch", "endpoint": "scrape", "enabled": True},
+                ],
                 "credentials": [
                     {"api_key_env": "ENV_B", "api_url": "https://firecrawl.example.test"}
                 ],
                 "use_proxy": True,
             },
-            "brave": {"web_search": [{"enabled": False}], "use_proxy": False},
+            "brave": {
+                "instances": [
+                    {
+                        "name": "web_search",
+                        "interface": "web",
+                        "endpoint": "web_search",
+                        "enabled": False,
+                    }
+                ],
+                "use_proxy": False,
+            },
         }
     )
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers.update(
         {
-            "arxiv": {"query": [{"enabled": True}], "use_proxy": True, "credentials": [{}]},
-            "openalex": {"works": [{"enabled": False}], "use_proxy": False},
+            "arxiv": {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "use_proxy": True,
+                "credentials": [{}],
+            },
+            "openalex": {
+                "instances": [
+                    {
+                        "name": "works",
+                        "interface": "academic",
+                        "endpoint": "works",
+                        "enabled": False,
+                    }
+                ],
+                "use_proxy": False,
+            },
         }
     )
     providers.update(
         {
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": [{"contact_email_env": "TEST_CONTACT"}],
                 "use_proxy": False,
             },
@@ -303,9 +365,15 @@ def _mixed_config() -> ResolvedConfig:
     providers["secondary"]["use_proxy"] = True
     providers["unreferenced"] = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
-        "instances": [{"enabled": False}],
+        "instances": [
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": False,
+            }
+        ],
         "use_proxy": False,
     }
     raw["retry"] = {"max_attempts": 2, "base_delay_seconds": 0.001, "max_delay_seconds": 0.001}
@@ -745,7 +813,14 @@ async def test_provider_http_routing_uses_environment_or_direct_connection(
             raw = runtime_config(
                 {
                     "brave": {
-                        "web_search": [{"enabled": True}],
+                        "instances": [
+                            {
+                                "name": "web_search",
+                                "interface": "web",
+                                "endpoint": "web_search",
+                                "enabled": True,
+                            }
+                        ],
                         "credentials": [{"api_key_env": "ENV_B", "api_url": target_url}],
                         "use_proxy": use_proxy,
                     }
@@ -791,9 +866,9 @@ def test_instance_proxy_and_zone_overrides_are_shared_in_member_order() -> None:
         "credential_strategy": "fill_first",
         "search_zone": "search",
         "fetch_zone": "fetch",
-        "request": [
-            {"name": "query", "enabled": True},
-            {"name": "body", "interface": "fetch", "enabled": True},
+        "instances": [
+            {"interface": "web", "endpoint": "request", "name": "query", "enabled": True},
+            {"endpoint": "request", "name": "body", "interface": "fetch", "enabled": True},
         ],
         "credentials": [first, second],
     }

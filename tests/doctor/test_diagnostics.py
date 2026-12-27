@@ -31,7 +31,8 @@ async def test_unsafe_environment_names_are_looked_up_exactly_but_never_printed(
     else:
         provider = "unpaywall"
         config += (
-            "\n[providers.unpaywall]\ndoi = [{enabled = true}]\n"
+            '\n[[providers.unpaywall.instances]]\nname = "doi"\n'
+            'interface = "resolve"\nendpoint = "doi"\nenabled = true\n'
             f'[[providers.unpaywall.credentials]]\n{field} = "{name}"\n'
         )
     paths.config_file.write_text(config)

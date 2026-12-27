@@ -22,9 +22,9 @@ from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
 @pytest.mark.parametrize(
     ("legacy", "target"),
     [
-        ("web_providers", "Native endpoint arrays and fetch.order"),
-        ("academic_providers", "Native endpoint arrays"),
-        ("oa_resolvers", "[[providers.unpaywall.doi]]"),
+        ("web_providers", '[[providers.<name>.instances]], interface = "web" plus fetch.order'),
+        ("academic_providers", '[[providers.<name>.instances]] with interface = "academic"'),
+        ("oa_resolvers", "[[providers.unpaywall.instances]]"),
         ("llm_providers", "[[providers.<name>.instances]]"),
         ("agent_providers", "[[providers.antigravity.instances]]"),
     ],
@@ -79,9 +79,12 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            '[[providers.primary.instances]]\nenabled = true\nmodel = "valid"\n'
+            '[[providers.primary.instances]]\nname = "web"\n'
+            'interface = "web"\nprotocol = "openai"\n'
+            'endpoint = "chat_completions"\nenabled = true\nmodel = "valid"\n'
             "[providers.antigravity]\n"
-            "[[providers.antigravity.instances]]\nenabled = true\n"
+            '[[providers.antigravity.instances]]\nname = "web"\n'
+            'interface = "web"\nenabled = true\n'
             f'[[search_{kind}.providers]]\nprovider = "primary"\nmodel = "private-marker"\n'
         )
     original = paths.config_file.read_bytes()
@@ -114,29 +117,39 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
 @pytest.mark.parametrize(
     ("settings", "path"),
     [
-        ("[[providers.primary.instances]]\nenabled = true", "providers.primary.instances[1].model"),
+        (
+            '[[providers.primary.instances]]\nname = "web"\n'
+            'interface = "web"\nprotocol = "openai"\n'
+            'endpoint = "chat_completions"\nenabled = true\n',
+            "providers.primary.instances[1].model",
+        ),
         ("[[providers.primary.web]]", "providers.primary.web"),
         (
-            '[[providers.primary.instances]]\nenabled = true\nmodel = "ok"\n'
+            '[[providers.primary.instances]]\nname = "web"\n'
+            'interface = "web"\nprotocol = "openai"\n'
+            'endpoint = "chat_completions"\nenabled = true\nmodel = "ok"\n'
             'extra_body.model = "private-marker"',
             "providers.primary.instances[1].extra_body.model",
         ),
         (
-            '[providers.messages]\ntype = "llm"\nprotocol = "anthropic"\n'
-            'api_endpoint = "messages"\n'
-            '[[providers.messages.instances]]\nenabled = true\nmodel = "ok"',
+            '[providers.messages]\ntype = "llm"\n'
+            '[[providers.messages.instances]]\nname = "web"\n'
+            'interface = "web"\nprotocol = "anthropic"\n'
+            'endpoint = "messages"\nenabled = true\nmodel = "ok"',
             "providers.messages.instances[0].extra_body.max_tokens",
         ),
         (
             "[providers.antigravity]\n"
-            '[[providers.antigravity.instances]]\nenabled = true\nmodel = "--private-marker"',
+            '[[providers.antigravity.instances]]\nname = "web"\n'
+            'interface = "web"\nenabled = true\nmodel = "--private-marker"',
             "providers.antigravity.instances[0].model",
         ),
         (
-            "[providers.linkup]\nsearch = [{enabled = true}]\n"
+            '[[providers.linkup.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
             '[[providers.linkup.credentials]]\napi_url = "https://linkup.example.test"\n'
             f'api_key_env = "{environment_name()}"',
-            "providers.linkup.search[0].extra_body.depth",
+            "providers.linkup.instances[0].extra_body.depth",
         ),
     ],
 )
@@ -259,11 +272,12 @@ async def test_doctor_validates_mixed_native_protocols_locally(
         ):
             target.write(
                 f'[providers.{endpoint}]\ntype = "llm"\n'
-                f'protocol = "{protocol}"\napi_endpoint = "{endpoint}"\n'
                 f"[[providers.{endpoint}.credentials]]\n"
                 'api_url = "https://proxy.example.test"\n'
                 f'api_key_env = "{environment_name()}"\n'
-                f"[[providers.{endpoint}.instances]]\nenabled = true\n"
+                f"[[providers.{endpoint}.instances]]\n"
+                'name = "web"\ninterface = "web"\nenabled = true\n'
+                f'protocol = "{protocol}"\nendpoint = "{endpoint}"\n'
                 'model = "custom-model"\n'
             )
             if endpoint == "messages":
@@ -290,7 +304,8 @@ async def test_doctor_resolves_config_once_and_passes_enabled_target(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nfetch_web = [{enabled = true}]\n"
+            '[[providers.open_websearch.instances]]\nname = "fetch_web"\n'
+            'interface = "fetch"\nendpoint = "fetch_web"\nenabled = true\n'
             "[[providers.open_websearch.credentials]]\n"
             'api_url = "http://example.test"\n'
         )
@@ -338,10 +353,16 @@ async def test_doctor_skips_health_for_missing_disabled_or_invalid_config(
             if case == "disabled":
                 target.write(
                     "[providers.open_websearch]\n"
-                    "search = [{enabled = false}]\nfetch_web = [{enabled = false}]\n"
+                    '[[providers.open_websearch.instances]]\nname = "search"\n'
+                    'interface = "web"\nendpoint = "search"\nenabled = false\n'
+                    '[[providers.open_websearch.instances]]\nname = "fetch_web"\n'
+                    'interface = "fetch"\nendpoint = "fetch_web"\nenabled = false\n'
                 )
             elif case != "unconfigured":
-                target.write("[providers.open_websearch]\nsearch = [{enabled = true}]\n")
+                target.write(
+                    '[[providers.open_websearch.instances]]\nname = "search"\n'
+                    'interface = "web"\nendpoint = "search"\nenabled = true\n'
+                )
                 if case == "malformed":
                     target.write("broken = [\n")
                 elif case == "unknown_option":
@@ -376,7 +397,10 @@ async def test_doctor_checks_youcom_protocol_credentials(
     paths = RuntimePaths.from_home(tmp_path)
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
-        target.write("[providers.youcom]\nsearch = [{enabled = true}]\n")
+        target.write(
+            '[[providers.youcom.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
+        )
         target.write("[[providers.youcom.credentials]]\n")
         if api_url is not None:
             target.write(f'api_url = "{api_url}"\n')
@@ -405,18 +429,28 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
     providers.update(
         {
             "alphaxiv": {
-                "discover_papers": [
+                "instances": [
                     {
+                        "name": "discover_papers",
+                        "interface": "academic",
+                        "endpoint": "discover_papers",
                         "enabled": True,
                         "extra_body": {"difficulty": 5} if configured else {},
-                    }
+                    },
+                    {
+                        "name": "get_paper_content",
+                        "interface": "fetch",
+                        "endpoint": "get_paper_content",
+                        "enabled": True,
+                    },
                 ],
-                "get_paper_content": [{"enabled": True}],
                 "credentials": [member],
             },
             "epochal": {
-                "search": [{"enabled": True}],
-                "fetch": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                    {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": True},
+                ],
                 "credentials": [{"api_url": "https://example.test", "api_key_env": "KEY"}],
             },
         }
@@ -430,8 +464,8 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
         assert report.exit_code == 0
         messages = [check.message for check in report.checks]
         assert (
-            "providers.alphaxiv.discover_papers[0]: interface=academic" in messages
-            and "providers.alphaxiv.get_paper_content[0]: interface=fetch" in messages
+            "providers.alphaxiv.instances[0]: interface=academic" in messages
+            and "providers.alphaxiv.instances[1]: interface=fetch" in messages
             and "providers.alphaxiv: credential_strategy=round_robin" in messages
         )
         for key in (
@@ -441,10 +475,7 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
             assert f"{key}.credentials[0]: configuration valid" in messages
     else:
         assert report.exit_code == 1
-        assert (
-            "providers.alphaxiv.discover_papers[0].extra_body.difficulty"
-            in report.checks[0].message
-        )
+        assert "providers.alphaxiv.instances[0].extra_body.difficulty" in report.checks[0].message
 
 
 async def test_doctor_reports_missing_linkup_depth(tmp_path: Path) -> None:
@@ -452,14 +483,15 @@ async def test_doctor_reports_missing_linkup_depth(tmp_path: Path) -> None:
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.linkup]\nsearch = [{enabled = true}]\n"
+            '[[providers.linkup.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
             "[[providers.linkup.credentials]]\n"
             'api_url = "https://linkup.example.test"\napi_key_env = "KEY"\n'
         )
     report = await run_doctor(paths, environ={environment_name(): "present", "KEY": "fixture"})
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
-    assert "providers.linkup.search[0].extra_body.depth" in report.checks[0].message
+    assert "providers.linkup.instances[0].extra_body.depth" in report.checks[0].message
 
 
 async def test_doctor_surfaces_real_config_resolution_failure_safely(tmp_path: Path) -> None:
@@ -483,7 +515,8 @@ async def test_doctor_reports_invalid_agent_configuration(tmp_path: Path, model_
     with paths.config_file.open("a") as target:
         target.write(
             "[providers.antigravity]\n"
-            "[[providers.antigravity.instances]]\nenabled = true\n" + model_line + "\n"
+            '[[providers.antigravity.instances]]\nname = "web"\n'
+            'interface = "web"\nenabled = true\n' + model_line + "\n"
         )
     report = await run_doctor(
         paths,
@@ -511,7 +544,17 @@ async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
     primary = providers["primary"]
     members = [dict(primary["credentials"][0]), dict(primary["credentials"][0])]
     providers["fetch_only"] = {**primary, "credentials": members}
-    primary["instances"] = [*primary["instances"], {"enabled": True, "model": "search"}]
+    primary["instances"] = [
+        *primary["instances"],
+        {
+            "name": "web",
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "enabled": True,
+            "model": "search",
+        },
+    ]
     candidate = {"provider": "fetch_only", "instance": "processing"}
     if reference == "public":
         fetch["providers"].append(candidate)
@@ -583,12 +626,19 @@ async def test_doctor_reports_members_without_merging_shared_environment_referen
     members = providers["primary"]["credentials"]
     members.append(dict(members[0]))
     providers["jina"] = {
-        "reader": [{"enabled": True}],
+        "instances": [
+            {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+        ],
         "credentials": [{"api_url": "https://jina.test"}],
     }
-    providers["arxiv"] = {"query": [{"enabled": True}], "credentials": [{}]}
+    providers["arxiv"] = {
+        "instances": [
+            {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+        ],
+        "credentials": [{}],
+    }
     providers["unpaywall"] = {
-        "doi": [{"enabled": True}],
+        "instances": [{"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}],
         "credentials": [{"contact_email_env": environment_name()}],
     }
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
@@ -626,7 +676,8 @@ async def test_doctor_renders_member_checks_without_authentication_values(
             f'\n[[providers.primary.credentials]]\napi_url = "{endpoint}"\n'
             f'api_key_env = "{second_name}"\n'
             f"{invalid_limit}"
-            "[providers.unpaywall]\ndoi = [{enabled = true}]\n"
+            '[[providers.unpaywall.instances]]\nname = "doi"\n'
+            'interface = "resolve"\nendpoint = "doi"\nenabled = true\n'
             "[[providers.unpaywall.credentials]]\n"
             f'contact_email_env = "{email_name}"\n'
         )
@@ -679,7 +730,8 @@ async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as config:
         config.write(
-            "[providers.deepseek]\nsearch = [{enabled = true}]\n"
+            '[[providers.deepseek.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
             "[[providers.deepseek.credentials]]\n"
             'api_url="https://api.deepseek.com"\napi_key_env="OTHER"\nmax_concurrency=1\n'
         )
@@ -702,10 +754,14 @@ async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_
 @pytest.mark.parametrize(
     ("settings", "location"),
     [
-        ("[providers.tavily.web]", "[[providers.tavily.search]]"),
+        ("[providers.tavily.web]", "[[providers.tavily.instances]]"),
         ("[providers.primary.web]", "[[providers.primary.instances]]"),
         ("[search_agent]", "[[providers.antigravity.instances]]"),
-        ("[providers.tavily]\nsearch = [{enabled = true}]", "providers.tavily.credentials"),
+        (
+            '[[providers.tavily.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n',
+            "providers.tavily.credentials",
+        ),
         ('[fetch]\norder = ["private-marker"]', "fetch.order[0]"),
         (
             '[fetch]\norder = [{provider = "open_websearch", instance = "private-marker"}]',
@@ -725,8 +781,11 @@ async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_
         ),
         (
             "[providers.unpaywall]\n"
-            'doi = [{enabled = true}, {name = "private-marker", enabled = true}]',
-            "providers.unpaywall.doi[1]",
+            '[[providers.unpaywall.instances]]\nname = "doi"\n'
+            'interface = "resolve"\nendpoint = "doi"\nenabled = true\n'
+            '[[providers.unpaywall.instances]]\nname = "private-marker"\n'
+            'interface = "resolve"\nendpoint = "doi"\nenabled = true\n',
+            "providers.unpaywall.instances[1]",
         ),
     ],
 )
@@ -737,8 +796,11 @@ async def test_invalid_instances_match_startup_without_network(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.open_websearch]\nsearch = [{enabled = true}]\ncredentials = [{}]\n"
-            'fetch_web = [{name = "disabled", enabled = false}]\n' + settings
+            "[providers.open_websearch]\ncredentials = [{}]\n"
+            '[[providers.open_websearch.instances]]\nname = "search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = true\n'
+            '[[providers.open_websearch.instances]]\nname = "disabled"\n'
+            'interface = "fetch"\nendpoint = "fetch_web"\nenabled = false\n' + settings
         )
     before = paths.config_file.read_bytes()
     env = {environment_name(): "private-marker"}

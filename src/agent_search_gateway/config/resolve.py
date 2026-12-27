@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from ..contracts.instances import InstanceKey, ProviderDefinition
 from ..credentials.retry import RetryPolicy
 from .connections import ResolvedProvider, bind_connections
-from .declarations import check_unique_resolver, parse_declarations
+from .declarations import parse_declarations
 from .loader import ResolvedInputLimits, resolve_input_limits, resolve_retry_policy
 from .references import ResolvedFetchLLM, resolve_fetch_order, resolve_processing_pools
 
@@ -26,7 +26,6 @@ def resolve_config(
     environ: Mapping[str, str],
 ) -> ResolvedConfig:
     declarations = parse_declarations(data, catalog)
-    check_unique_resolver(declarations)
     order = resolve_fetch_order(data, declarations, catalog)
     pools = resolve_processing_pools(data, declarations)
     return ResolvedConfig(

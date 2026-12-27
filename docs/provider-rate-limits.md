@@ -57,7 +57,7 @@ The provider may impose shared account, organization, endpoint or IP limits; con
 
 ## Native request options and costs
 
-Use the provider and endpoint columns to find the instance table, for example `[[providers.tavily.search]]`. Put request settings under that row’s `extra_body`. Keep connection settings and limits on credentials. **Require** identifies a configuration prerequisite. **Suggest** identifies a useful choice, with a selection shown in the [sample](../config.example.toml). **Skip** explains why a control is left out of the sample. Explicit supported values still pass through. Omission here assumes no configured or per-call value. The provider can change its defaults.
+Match the provider, endpoint and interface columns to an instance row. For example, select `[[providers.tavily.instances]]` with `endpoint = "search"` and `interface = "web"`. Put request settings under that row’s `extra_body`. Keep connection settings and limits on credentials. **Require** identifies a configuration prerequisite. **Suggest** identifies a useful choice, with a selection shown in the [sample](../config.example.toml). **Skip** explains why a control is left out of the sample. Explicit supported values still pass through. Omission here assumes no configured or per-call value. The provider can change its defaults.
 
 - **Search.** Omitting `providers` selects all enabled search instances. An entry without `instance` expands to all enabled searches for that provider. With explicit selections, `include_others = true` adds eligible searches from unlisted providers only. Each occurrence with suitable inputs is a separate call, even when an instance repeats or results merge. Select one named instance to limit that provider to one logical call.
 - **Endpoint choice.** Zhihu site and global search, Qianfan Web and Agentic Search, and alphaXiv discovery and lookup each run independently. Each selected call reserves its own concurrency slot. For multi-interface endpoints, omitting `interface` in the configuration selects one default, `web` for `valyu.search` and `brightdata.request`, or `fetch` for `zenrows.scrape`. Declare distinct instances to use both interfaces.
@@ -208,10 +208,16 @@ The example file omits these two providers. To enable one, copy its table into y
 
 ```toml
 [providers.scrapingdog]
-[[providers.scrapingdog.google]]
+[[providers.scrapingdog.instances]]
+name = "google"
+interface = "web"
+endpoint = "google"
 enabled = true
 
-[[providers.scrapingdog.scrape]]
+[[providers.scrapingdog.instances]]
+name = "scrape"
+interface = "fetch"
+endpoint = "scrape"
 enabled = true
 
 [[providers.scrapingdog.credentials]]
@@ -220,10 +226,16 @@ api_key_env = "SCRAPINGDOG_API_KEY"
 max_concurrency = 1
 
 [providers.scrapegraphai]
-[[providers.scrapegraphai.search]]
+[[providers.scrapegraphai.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 
-[[providers.scrapegraphai.scrape]]
+[[providers.scrapegraphai.instances]]
+name = "scrape"
+interface = "fetch"
+endpoint = "scrape"
 enabled = true
 
 [[providers.scrapegraphai.credentials]]

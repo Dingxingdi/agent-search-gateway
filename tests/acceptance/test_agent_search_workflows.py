@@ -61,9 +61,9 @@ async def test_antigravity_uses_the_selected_search_instance(
         "command": str(command),
         "instances": [
             {"name": "web", "enabled": True, "interface": "academic", "model": "same"},
-            {"name": "academic", "enabled": True, "model": "same"},
-            {"name": "other", "enabled": True, "model": "same"},
-            {"name": "unpinned", "enabled": True},
+            {"interface": "web", "name": "academic", "enabled": True, "model": "same"},
+            {"interface": "web", "name": "other", "enabled": True, "model": "same"},
+            {"interface": "web", "name": "unpinned", "enabled": True},
         ],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
@@ -210,42 +210,52 @@ async def build_agent_acceptance(
         "[providers.antigravity]\n"
         f"command = {json.dumps(str(command))}\n"
         "max_concurrency = 2\ntimeout_seconds = 5\n"
-        '[[providers.antigravity.instances]]\nname = "web"\nenabled = true\n'
+        '[[providers.antigravity.instances]]\nname = "web"\ninterface = "web"\nenabled = true\n'
         + ("" if model is None else "model = " + json.dumps(model) + "\n")
     )
     for name in additional:
         agent_block += (
-            "[[providers.antigravity.instances]]\n"
+            "[[providers.antigravity.instances]]\ninterface = 'web'\n"
             f"name = {json.dumps(name)}\nmodel = {json.dumps(name)}\nenabled = true\n"
         )
     config = (
         """
 [providers.jina]
-reader = [{enabled = true}]
+[[providers.jina.instances]]
+name = "reader"
+interface = "fetch"
+endpoint = "reader"
+enabled = true
 [[providers.jina.credentials]]
 api_url = "https://fetch.example.test"
 
 [providers.openalex]
-works = [{enabled = true}]
+[[providers.openalex.instances]]
+name = "works"
+interface = "academic"
+endpoint = "works"
+enabled = true
 [[providers.openalex.credentials]]
 api_url = "https://academic.example.test"
 api_key_env = "ENV_A"
 
 [providers.fetch]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.fetch.credentials]]
 api_url = "https://llm.example.test"
 api_key_env = "ENV_D"
 
 [[providers.fetch.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 name = "web"
 interface = "web"
 enabled = true
 model = "lookup"
 
 [[providers.fetch.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 name = "processor"
 interface = "processing"
 enabled = true
@@ -540,7 +550,7 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     providers["antigravity"] = {
         "command": str(command),
         "max_concurrency": 1,
-        "instances": [{"enabled": True, "name": "web"}],
+        "instances": [{"interface": "web", "enabled": True, "name": "web"}],
     }
 
     def unexpected_http(request: httpx.Request) -> httpx.Response:

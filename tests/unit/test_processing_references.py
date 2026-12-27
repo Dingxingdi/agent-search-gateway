@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.config.declarations import parse_instance_tables
+from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.references import resolve_processing_pools
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
@@ -35,7 +35,7 @@ def test_processing_reference_can_only_reach_enabled_llm_row() -> None:
         },
         "fetch_llm": stages,
     }
-    declarations = parse_instance_tables(data, builtin_definitions())
+    declarations = parse_declarations(data, builtin_definitions())
     pools = resolve_processing_pools(data, declarations)
     assert not pools.public_pool.keys
     for stage in STAGES:
@@ -58,13 +58,13 @@ def test_model_requirement_follows_duplicate_checks_across_providers() -> None:
         }
     }
     with pytest.raises(ConfigFailure) as duplicate:
-        parse_instance_tables(data, builtin_definitions())
+        parse_declarations(data, builtin_definitions())
     assert "providers.antigravity.instances[1] duplicates" in duplicate.value.message
     assert "providers.antigravity.instances[0]" in duplicate.value.message
 
     pages.pop()
     with pytest.raises(ConfigFailure) as missing:
-        parse_instance_tables(data, builtin_definitions())
+        parse_declarations(data, builtin_definitions())
     assert "providers.local.instances[0].model" in missing.value.message
 
 
@@ -97,12 +97,12 @@ def test_required_defaults_are_scoped_to_the_enabled_row(
     second = {**fields, "name": "other", "enabled": False}
     data = {"providers": {provider: {**settings, "instances": [first, second]}}}
     catalog = builtin_definitions()
-    (declaration,) = parse_instance_tables(data, catalog)
+    (declaration,) = parse_declarations(data, catalog)
     assert declaration.instances[1].defaults == {}
 
     del second["enabled"]
     with pytest.raises(ConfigFailure) as failure:
-        parse_instance_tables(data, catalog)
+        parse_declarations(data, catalog)
     assert f"providers.{provider}.instances[1].extra_body.{required}" in failure.value.message
 
 
@@ -117,12 +117,12 @@ def test_only_one_explicit_resolver_can_be_active_across_providers() -> None:
             "other": {"instances": [second]},
         }
     }
-    first, other = parse_instance_tables(data, definitions)
+    first, other = parse_declarations(data, definitions)
     assert first.active and not other.active
 
     del second["enabled"]
     with pytest.raises(ConfigFailure) as failure:
-        parse_instance_tables(data, definitions)
+        parse_declarations(data, definitions)
     assert "providers.unpaywall.instances[0]" in failure.value.message
     assert "providers.other.instances[0]" in failure.value.message
 
@@ -137,7 +137,7 @@ def test_explicit_stage_pools_need_coverage_without_public_refs(stage: str) -> N
         "providers": {"local": {"type": "llm", "instances": rows}},
         "fetch_llm": stages,
     }
-    declarations = parse_instance_tables(data, builtin_definitions())
+    declarations = parse_declarations(data, builtin_definitions())
     pools = resolve_processing_pools(data, declarations)
     assert getattr(pools, stage).keys == (InstanceKey("local", stage),)
 
@@ -158,6 +158,8 @@ def test_two_processing_instances_of_one_model_are_distinct_references() -> None
         PROCESSOR_TOML
         + """
         [[providers.local.instances]]
+        protocol = "openai"
+        endpoint = "responses"
         name = "B"
         interface = "processing"
         model = "same"
@@ -243,17 +245,24 @@ def test_bad_stage_references_never_fall_back_to_public(entry: str) -> None:
         + PUBLIC_POOL_TOML
         + """
         [[providers.local.instances]]
+        protocol = "openai"
+        endpoint = "responses"
+        enabled = false
         interface = "processing"
         name = "off"
         [[providers.local.instances]]
+        name = "web"
+        interface = "web"
+        protocol = "openai"
+        endpoint = "responses"
         enabled = true
         model = "same"
         [providers.antigravity]
         command = "agy"
-        instances = [{name = "A", enabled = true}]
+        instances = [{name = "A", interface = "web", enabled = true}]
         [providers.tavily]
         credentials = [{api_key_env = "POST_KEY", api_url = "https://search.test"}]
-        search = [{name = "A", enabled = true}]
+        instances = [{name = "A", interface = "web", endpoint = "search", enabled = true}]
         [fetch_llm.safety]
     """
     )
@@ -289,15 +298,20 @@ def test_two_enabled_resolvers_in_one_provider_fail_before_credentials() -> None
             PROCESSOR_TOML
             + PUBLIC_POOL_TOML
             + """
-            [[providers.unpaywall.doi]]
+            [[providers.unpaywall.instances]]
+            name = "doi"
+            interface = "resolve"
+            endpoint = "doi"
             enabled = true
-            [[providers.unpaywall.doi]]
+            [[providers.unpaywall.instances]]
+            interface = "resolve"
+            endpoint = "doi"
             name = "other"
             enabled = true
         """
         )
-    assert "providers.unpaywall.doi[0]" in failure.value.message
-    assert "providers.unpaywall.doi[1]" in failure.value.message
+    assert "providers.unpaywall.instances[0]" in failure.value.message
+    assert "providers.unpaywall.instances[1]" in failure.value.message
 
 
 def test_internal_only_configuration_preserves_settings_and_declaration_order() -> None:
@@ -308,7 +322,10 @@ def test_internal_only_configuration_preserves_settings_and_declaration_order() 
         provider_strategy = "fill_first"
         [providers.unpaywall]
         credentials = [{contact_email_env = "CONTACT"}]
-        doi = [{enabled = true}, {name = "off"}]
+            instances = [
+                {name = "doi", interface = "resolve", endpoint = "doi", enabled = true},
+                {name = "off", interface = "resolve", endpoint = "doi", enabled = false},
+            ]
         [retry]
         max_attempts = 7
         [input_limits]
@@ -331,42 +348,57 @@ def test_internal_only_configuration_preserves_settings_and_declaration_order() 
 @pytest.mark.parametrize(
     ("old", "fixed", "path", "hint"),
     [
-        ("[providers.tavily.web]", "[[providers.tavily.search]]", "providers.tavily.web", "search"),
+        (
+            "[providers.tavily.web]",
+            "[[providers.tavily.instances]]\nname = 'web'\ninterface = 'web'\n"
+            "endpoint = 'search'\nenabled = false",
+            "providers.tavily.web",
+            "search",
+        ),
         (
             "[providers.arxiv.academic]",
-            "[[providers.arxiv.query]]",
+            "[[providers.arxiv.instances]]\nname = 'paper'\n"
+            "interface = 'academic'\nendpoint = 'query'\nenabled = false",
             "providers.arxiv.academic",
             "query",
         ),
         (
             "[providers.doubao.fetch]",
-            "[[providers.doubao.fetch]]",
+            "[[providers.doubao.instances]]\nname = 'fetch'\n"
+            "interface = 'fetch'\nendpoint = 'fetch'\nenabled = false",
             "providers.doubao.fetch",
-            "[[providers.doubao.fetch]]",
+            "[[providers.doubao.instances]]",
         ),
         (
             "[providers.unpaywall.resolve]",
-            "[[providers.unpaywall.doi]]",
+            "[[providers.unpaywall.instances]]\nname = 'doi'\n"
+            "interface = 'resolve'\nendpoint = 'doi'\nenabled = false",
             "providers.unpaywall.resolve",
             "doi",
         ),
         (
             "[providers.local.web]",
-            "[[providers.local.instances]]",
+            "[[providers.local.instances]]\nname = 'web'\ninterface = 'web'\n"
+            "protocol = 'openai'\nendpoint = 'responses'\nenabled = false",
             "providers.local.web",
             "instances",
         ),
         (
             '[providers.antigravity]\ncommand = "agy"\n[providers.antigravity.web]',
-            '[providers.antigravity]\ncommand = "agy"\n[[providers.antigravity.instances]]',
+            '[providers.antigravity]\ncommand = "agy"\n'
+            '[[providers.antigravity.instances]]\nname = "web"\n'
+            'interface = "web"\nenabled = false',
             "providers.antigravity.web",
             "instances",
         ),
         (
-            "[[providers.zhihu.zhihu_search]]\nextra_body = {global_search = {}}",
-            "[[providers.zhihu.global_search]]",
-            "providers.zhihu.zhihu_search[0].extra_body.global_search",
-            "[[providers.zhihu.global_search]]",
+            "[[providers.zhihu.instances]]\nname = 'web'\ninterface = 'web'\n"
+            "endpoint = 'zhihu_search'\nenabled = false\n"
+            "extra_body = {global_search = {}}",
+            "[[providers.zhihu.instances]]\nname = 'web'\ninterface = 'web'\n"
+            "endpoint = 'global_search'\nenabled = false",
+            "providers.zhihu.instances[0].extra_body.global_search",
+            "[[providers.zhihu.instances]]",
         ),
         (
             '[fetch]\norder = ["jina"]',
@@ -436,10 +468,15 @@ def test_complete_snapshot_keeps_fetch_order_and_owns_processing_defaults() -> N
         + """
         extra_body = {temperature = 0.5}
         [[providers.local.instances]]
+        name = "fetch"
+        protocol = "openai"
+        endpoint = "responses"
         interface = "fetch"
         model = "same"
         enabled = true
         [[providers.local.instances]]
+        protocol = "openai"
+        endpoint = "responses"
         interface = "fetch"
         name = "preferred"
         model = "same"

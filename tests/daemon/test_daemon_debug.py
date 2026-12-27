@@ -221,8 +221,16 @@ async def _option_runtime(
     raw["providers"] = {
         **providers,
         "tavily": {
-            "search": [{"enabled": True, "extra_body": configured}],
-            "extract": [{"enabled": True}],
+            "instances": [
+                {
+                    "name": "search",
+                    "interface": "web",
+                    "endpoint": "search",
+                    "enabled": True,
+                    "extra_body": configured,
+                },
+                {"name": "extract", "interface": "fetch", "endpoint": "extract", "enabled": True},
+            ],
             "credentials": [{"api_url": "https://web.test", "api_key_env": "WEB"}],
         },
     }

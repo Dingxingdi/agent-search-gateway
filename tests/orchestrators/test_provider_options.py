@@ -64,7 +64,9 @@ async def test_instance_options_check_every_transport_before_reserving(
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["deepseek"] = {
         "credentials": credentials,
-        "search": [{"enabled": True}],
+        "instances": [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+        ],
     }
     reserve = AsyncMock()
     monkeypatch.setattr(CredentialPool, "try_reserve", reserve)
@@ -88,14 +90,18 @@ async def test_instance_query_limit_uses_longest_member_and_only_drops_auto_cont
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     longest = "https://longer.test/search?ten%61nt=west"
     data["providers"]["tinyfish"] = {
-        "search": [{"enabled": True}],
+        "instances": [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+        ],
         "credentials": [
             {"search_api_url": url, "fetch_api_url": "https://fetch.test", "api_key_env": name}
             for url, name in (("https://a.test/search", "SHORT"), (longest, "LONG"))
         ],
     }
     data["providers"]["arxiv"] = {
-        "query": [{"enabled": True}],
+        "instances": [
+            {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+        ],
         "credentials": [{"api_url": "https://paper.test?tenant=west"}],
     }
     async with _idle_bindings(data, {"SHORT": "one", "LONG": "two"}) as bindings:
@@ -139,6 +145,8 @@ async def test_fetch_options_preflight_all_enabled_instances_and_transports(
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["local"]["instances"].extend(
         {
+            "protocol": "openai",
+            "endpoint": "responses",
             "name": name,
             "interface": "fetch",
             "model": "m",
@@ -158,7 +166,7 @@ async def test_fetch_options_preflight_all_enabled_instances_and_transports(
         credentials.reverse()
     data["providers"]["deepseek"] = {
         "credentials": credentials,
-        "fetch": [{"name": "body", "enabled": True}],
+        "instances": [{"interface": "fetch", "endpoint": "fetch", "name": "body", "enabled": True}],
     }
     monkeypatch.setattr(PooledWebProvider, "supports_url", lambda *_: pytest.fail("premature"))
     reserve = AsyncMock()
@@ -218,7 +226,7 @@ async def test_fetch_instance_overrides_cannot_change_model_or_overflow_any_memb
             {"api_url": f"https://{host}.test", "api_key_env": name}
             for host, name in (("short", "SHORT"), ("longer", "LONG"))
         ],
-        "fetch": [{"name": "read", "enabled": True}],
+        "instances": [{"interface": "fetch", "endpoint": "fetch", "name": "read", "enabled": True}],
     }
     async with _idle_bindings(data, {"SHORT": "one", "LONG": "two"}) as bindings:
         preflight = FetchPreflight(bindings.fetch_view)
@@ -265,14 +273,23 @@ async def _runtime(
         "providers": {
             **providers,
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": _members("oa", 1, contact_email_env="CONTACT"),
             },
             "llm": {
                 "type": "llm",
-                "instances": [{"enabled": True, "interface": "processing", "model": "test"}],
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
+                "instances": [
+                    {
+                        "name": "processing",
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
+                        "enabled": True,
+                        "interface": "processing",
+                        "model": "test",
+                    }
+                ],
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM"}],
             },
         },
@@ -303,14 +320,22 @@ async def _runtime(
 def _web(count: int = 2) -> dict[str, object]:
     return {
         "tavily": {
-            "search": [{"enabled": True}],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
             "credentials": _members("tavily", count, api_key_env="KEY"),
         },
         "parallel": {
-            "search": [{"enabled": True}],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
             "credentials": _members("parallel", api_key_env="KEY"),
         },
-        "firecrawl": {"search": [{"enabled": False}]},
+        "firecrawl": {
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
+            ]
+        },
     }
 
 
@@ -408,9 +433,9 @@ async def test_zenrows_fallback_manual_flag_conflicts_with_explicit_auto(
     members[member]["api_url"] = f"https://zenrows-{member}.test?{query}"
     web: dict[str, object] = {
         "zenrows": {
-            "scrape": [
-                {"enabled": True, "name": "search", "interface": "web"},
-                {"enabled": True, "name": "reader", "interface": "fetch"},
+            "instances": [
+                {"endpoint": "scrape", "enabled": True, "name": "search", "interface": "web"},
+                {"endpoint": "scrape", "enabled": True, "name": "reader", "interface": "fetch"},
             ],
             "credential_strategy": "fill_first",
             "credentials": members,
@@ -472,7 +497,12 @@ async def test_web_query_size_includes_every_member_endpoint_before_fanout(tmp_p
     members = _members("brave", api_key_env="KEY")
     members[1]["api_url"] = "https://brave-1.test/extra?tenant=xy&tenant="
     web = _web()
-    web["brave"] = {"web_search": [{"enabled": True}], "credentials": members}
+    web["brave"] = {
+        "instances": [
+            {"name": "web_search", "interface": "web", "endpoint": "web_search", "enabled": True}
+        ],
+        "credentials": members,
+    }
     full = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&tenant=&q=%C3%A9&foo="
     fits = "x" * (65_536 - len(full))
     async with _runtime(tmp_path, respond, providers=web) as runtime:
@@ -527,7 +557,15 @@ async def test_fetch_query_size_checked_before_ready_cache_reuse(tmp_path: Path)
     fits = "x" * (65_536 - len(full) - len("test-key"))
     web: dict[str, object] = {
         "scraperapi": {
-            "scrape": [{"enabled": True, "extra_body": {"foo": fits + "x"}}],
+            "instances": [
+                {
+                    "name": "scrape",
+                    "interface": "fetch",
+                    "endpoint": "scrape",
+                    "enabled": True,
+                    "extra_body": {"foo": fits + "x"},
+                }
+            ],
             "credentials": members,
         }
     }
@@ -570,7 +608,12 @@ async def test_paper_query_size_tracks_httpx_params_and_static_endpoints(
         params = "https://crossref-0.test/works?tenant=xy&" + params
     fits = "x" * (65_536 - len(params))
     papers = _papers()
-    papers["crossref"] = {"works": [{"enabled": True}], "credentials": members}
+    papers["crossref"] = {
+        "instances": [
+            {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+        ],
+        "credentials": members,
+    }
     async with _runtime(tmp_path, respond, providers=papers) as runtime:
         search = runtime.search_orchestrator.search
         with pytest.raises(InputFailure) as caught:
@@ -612,7 +655,12 @@ async def test_arxiv_checks_compiled_size_and_preserves_compiler_failures(tmp_pa
         return httpx.Response(200, json={"data": []})
 
     papers = _papers()
-    papers["arxiv"] = {"query": [{"enabled": True}], "credentials": _members("arxiv", 1)}
+    papers["arxiv"] = {
+        "instances": [
+            {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+        ],
+        "credentials": _members("arxiv", 1),
+    }
     params = "search_query=%28ti%3Atest+OR+abs%3Atest%29&foo="
     fields: dict[str, object] = {"foo": "x" * (65_537 - len(params))}
     async with _runtime(tmp_path, respond, providers=papers) as runtime:
@@ -710,14 +758,34 @@ async def test_web_options_preserve_selection_dedup_and_body(tmp_path: Path) -> 
 def _papers() -> dict[str, object]:
     return {
         "semantic_scholar": {
-            "paper_search": [{"enabled": True, "extra_body": {"limit": 20}}],
+            "instances": [
+                {
+                    "name": "paper_search",
+                    "interface": "academic",
+                    "endpoint": "paper_search",
+                    "enabled": True,
+                    "extra_body": {"limit": 20},
+                }
+            ],
             "credentials": _members("scholar"),
         },
         "crossref": {
-            "works": [{"enabled": True, "extra_body": {"rows": 7}}],
+            "instances": [
+                {
+                    "name": "works",
+                    "interface": "academic",
+                    "endpoint": "works",
+                    "enabled": True,
+                    "extra_body": {"rows": 7},
+                }
+            ],
             "credentials": _members("crossref", contact_email_env="CONTACT"),
         },
-        "arxiv": {"query": [{"enabled": False}]},
+        "arxiv": {
+            "instances": [
+                {"name": "query", "interface": "academic", "endpoint": "query", "enabled": False}
+            ]
+        },
     }
 
 
@@ -977,11 +1045,11 @@ async def _valyu_runtime(
     if fetch:
         members[0]["max_concurrency"] = 3
     site = {
-        "search": [
-            {"name": "general", "enabled": web},
-            {"name": "papers", "interface": "academic", "enabled": academic},
+        "instances": [
+            {"interface": "web", "endpoint": "search", "name": "general", "enabled": web},
+            {"endpoint": "search", "name": "papers", "interface": "academic", "enabled": academic},
+            {"name": "contents", "interface": "fetch", "endpoint": "contents", "enabled": fetch},
         ],
-        "contents": [{"enabled": fetch}],
         "credentials": members,
     }
     async with _runtime(home, respond, providers={"valyu": site}) as runtime:
@@ -1145,7 +1213,15 @@ async def test_concurrent_overrides_are_isolated_across_credential_fallback(tmp_
 
     web: dict[str, object] = {
         "tavily": {
-            "search": [{"enabled": True, "extra_body": {"nested": {"base": True, "items": [0]}}}],
+            "instances": [
+                {
+                    "name": "search",
+                    "interface": "web",
+                    "endpoint": "search",
+                    "enabled": True,
+                    "extra_body": {"nested": {"base": True, "items": [0]}},
+                }
+            ],
             "credentials": [
                 dict(member, api_key_env=f"TAVILY_{i}")
                 for i, member in enumerate(_members("tavily", 3))
@@ -1193,12 +1269,19 @@ async def test_plain_query_failure_keeps_valid_sibling(tmp_path: Path) -> None:
     web = {
         "tavily": _web()["tavily"],
         "deepseek": {
-            "search": [{"enabled": True}],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
             "credentials": _members("deepseek", 1, api_key_env="KEY"),
         },
     }
     papers: dict[str, object] = {
-        "arxiv": {"query": [{"enabled": True}], "credentials": _members("arxiv", 1)}
+        "arxiv": {
+            "instances": [
+                {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+            ],
+            "credentials": _members("arxiv", 1),
+        }
     }
     async with _runtime(tmp_path, respond, providers={**web, **papers}) as runtime:
         term = '"' + "x" * 128  # Unclosed phrase and longer than DeepSeek's maximum.
@@ -1228,7 +1311,12 @@ async def test_compiled_url_overflow_rejects_even_plain_entries(tmp_path: Path) 
         pytest.fail("unexpected dispatch")
 
     papers: dict[str, object] = {
-        "arxiv": {"query": [{"enabled": True}], "credentials": _members("arxiv", 1)}
+        "arxiv": {
+            "instances": [
+                {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+            ],
+            "credentials": _members("arxiv", 1),
+        }
     }
     async with _runtime(tmp_path, respond, providers={**_web(), **papers}) as runtime:
         with pytest.raises(InputFailure) as caught:
@@ -1250,9 +1338,22 @@ async def test_fallback_size_rejects_the_whole_plan(tmp_path: Path, configured: 
     members[1]["api_url"] = "https://brave-1.test/extra?tenant=xy"
     prefix = "https://brave-1.test/extra/res/v1/web/search?tenant=xy&q=%C3%A9&foo="
     fields: dict[str, object] = {"foo": "x" * (65_537 - len(prefix))}
-    brave: dict[str, object] = {"web_search": [{"enabled": True}], "credentials": members}
+    brave: dict[str, object] = {
+        "instances": [
+            {"name": "web_search", "interface": "web", "endpoint": "web_search", "enabled": True}
+        ],
+        "credentials": members,
+    }
     if configured:
-        brave["web_search"] = [{"enabled": True, "extra_body": fields}]
+        brave["instances"] = [
+            {
+                "name": "web_search",
+                "interface": "web",
+                "endpoint": "web_search",
+                "enabled": True,
+                "extra_body": fields,
+            }
+        ]
     request = SearchRequest(
         keywords=("é",),
         providers=None if configured else {"brave": (SearchEntry(extra_body=fields),)},
